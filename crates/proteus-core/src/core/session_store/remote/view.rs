@@ -139,7 +139,7 @@ impl RemoteSessionStore {
     }
 
     pub(crate) fn saved_read_view(&self) -> Option<(RemoteCacheSource, SessionReadView)> {
-        cache::load_view(self)
+        cache::load_saved_view(self)
     }
 
     pub(crate) fn fresh_read_usage(&self) -> Option<SessionUsageSnapshot> {

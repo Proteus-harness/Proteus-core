@@ -268,6 +268,14 @@ pub(super) fn load_model(store: &RemoteSessionStore) -> Option<SessionReadModel>
 
 pub(super) fn load_view(
     store: &RemoteSessionStore,
+) -> Option<(RemoteCacheSource, SessionReadView, bool)> {
+    let (source, view) = load_saved_view(store)?;
+    let fresh = RemoteCacheSource::read(store).as_ref() == Some(&source);
+    Some((source, view, fresh))
+}
+
+pub(super) fn load_saved_view(
+    store: &RemoteSessionStore,
 ) -> Option<(RemoteCacheSource, SessionReadView)> {
     let header = header(store)?;
     let start = header.transcript.rows.saturating_sub(PAGE_ROWS);
