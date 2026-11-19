@@ -138,7 +138,7 @@ impl RemoteSessionStore {
         let _ = cache::save_model(self, source, model, None);
     }
 
-    pub(crate) fn saved_read_view(&self) -> Option<(RemoteCacheSource, SessionReadView, bool)> {
+    pub(crate) fn saved_read_view(&self) -> Option<(RemoteCacheSource, SessionReadView)> {
         cache::load_view(self)
     }
 

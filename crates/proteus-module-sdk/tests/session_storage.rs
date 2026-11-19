@@ -38,7 +38,7 @@ fn binding() -> ProcessComponentExportInitialize {
     ProcessComponentExportInitialize::new(
         "session_storage",
         "probe",
-        "v1",
+        "v2",
         ProcessModuleComposition::SelectOne,
         json!({}),
         Vec::<String>::new(),
@@ -133,7 +133,7 @@ fn storage_export_rejects_wrong_slot_version_and_composition() {
         ("session_storage", "v0", ProcessModuleComposition::SelectOne),
         (
             "session_storage",
-            "v1",
+            "v2",
             ProcessModuleComposition::OrderedMany,
         ),
     ] {
