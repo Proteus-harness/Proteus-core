@@ -12,6 +12,7 @@ use crate::{
 fn render_config_summary(
     config: &AppConfig,
     config_path: Option<&Path>,
+    config_files: &[String],
     cwd: &Path,
     mode: PermissionMode,
     tools: &[ConfigTool],
@@ -25,11 +26,10 @@ fn render_config_summary(
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "(default discovery / none)".to_owned())
     ));
-    let config_files = config_files(config_path);
     if !config_files.is_empty() {
         lines.push("config files:".to_owned());
         for path in config_files {
-            lines.push(format!("  - {}", path.display()));
+            lines.push(format!("  - {path}"));
         }
     }
     lines.push(format!("cwd: {}", cwd.display()));
@@ -95,11 +95,14 @@ pub(super) fn configured_model_options(config: &AppConfig) -> Vec<crate::domain:
         options.push(crate::domain::ModelRef::new(model.provider, model.model));
     }
     for profile in config.providers.values() {
-        if let Ok(model) = profile.to_model_config() {
-            let model_ref = crate::domain::ModelRef::new(model.provider, model.model);
-            if !options.iter().any(|item| item == &model_ref) {
-                options.push(model_ref);
-            }
+        if !options
+            .iter()
+            .any(|item| item.provider == profile.provider && item.model == profile.model)
+        {
+            options.push(crate::domain::ModelRef::new(
+                &profile.provider,
+                &profile.model,
+            ));
         }
     }
     options
@@ -202,20 +205,22 @@ impl super::AppServerHandle {
         let session_settings =
             super::session_settings::compose(self, mode, &model_ref, &reasoning, &selection).await;
         selection.models.extend(inactive_options);
+        let config_files = config_files(self.config_path.as_deref())
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>();
         let summary = ConfigSummary {
             display_text: render_config_summary(
                 config,
                 self.config_path.as_deref(),
+                &config_files,
                 &self.cwd,
                 mode,
                 &registered_tools,
                 module_epoch,
             ),
             config_path: self.config_path.as_ref().map(|p| p.display().to_string()),
-            config_files: config_files(self.config_path.as_deref())
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect(),
+            config_files,
             cwd: self.cwd.display().to_string(),
             session_dir: self.runtime.session_dir().map(|p| p.display().to_string()),
             profile: config.profile.name.clone(),
