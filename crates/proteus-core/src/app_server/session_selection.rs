@@ -130,6 +130,15 @@ pub(super) async fn read_session<T: serde::de::DeserializeOwned>(
     store: &crate::core::SessionStore,
     key: &str,
 ) -> Result<Option<T>> {
+    Ok(read_session_with_etag(store, key)
+        .await?
+        .map(|(value, _)| value))
+}
+
+pub(super) async fn read_session_with_etag<T: serde::de::DeserializeOwned>(
+    store: &crate::core::SessionStore,
+    key: &str,
+) -> Result<Option<(T, String)>> {
     let Some(document) = store.read_metadata_document(key).await? else {
         return Ok(None);
     };
@@ -149,7 +158,10 @@ pub(super) async fn read_session<T: serde::de::DeserializeOwned>(
         }
     }
     serde_json::to_writer(Bound(0), &document.value)?;
-    Ok(Some(serde_json::from_value(document.value)?))
+    Ok(Some((
+        serde_json::from_value(document.value)?,
+        document.etag,
+    )))
 }
 
 fn read_selection(path: &Path, expected: &str) -> Result<Option<Selection>> {

@@ -7,8 +7,10 @@ use std::sync::Arc;
 
 use super::{AppServerEvent, AppServerHandle, prepare_assembly};
 use crate::{
+    contracts::PROCESS_MODEL_DESCRIBE_METHOD,
     core::{AppConfig, ModelConfig, PreparedAssembly, RuntimeRegistry, SessionConfigSnapshot},
     domain::{ModelRef, ReasoningConfig},
+    process_adapters::{ProcessInvocationError, ProcessInvocationFailure},
 };
 
 const FILE: &str = "model-configuration.json";
@@ -34,6 +36,17 @@ enum Admission {
     Exact,
     Picker,
 }
+
+#[derive(Debug)]
+struct ModelAbsentFromCatalog;
+
+impl std::fmt::Display for ModelAbsentFromCatalog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("selected model is absent from the provider catalog")
+    }
+}
+
+impl std::error::Error for ModelAbsentFromCatalog {}
 
 fn binding(config: &AppConfig, model: &ModelRef) -> Result<String> {
     let route = config
@@ -187,7 +200,7 @@ async fn validate(
                     entry.id == selected.model.model
                         && (!matches!(admission, Admission::Picker) || !entry.hidden)
                 })
-                .context("selected model is absent from the provider catalog")?;
+                .ok_or(ModelAbsentFromCatalog)?;
             if let Some(effort) = &selected.reasoning.effort {
                 ensure!(
                     entry.reasoning_efforts.contains(effort),
@@ -377,12 +390,51 @@ async fn apply(
 }
 
 pub(super) async fn restore(server: &AppServerHandle, fresh: bool) -> Result<()> {
-    if !fresh {
-        let baseline = server.config.read().await.clone();
-        if let Stored::Current(selected) = stored(server, &baseline).await? {
-            apply(server, &baseline, selected, false, Admission::Exact).await?;
+    let Some(store) = server.runtime.session_store().filter(|_| !fresh) else {
+        return Ok(());
+    };
+    let saved: Option<(Configuration, String)> =
+        super::session_selection::read_session_with_etag(store, FILE).await?;
+    let Some((selected, etag)) = saved else {
+        return Ok(());
+    };
+    let baseline = server.config.read().await.clone();
+    if selected.binding != binding(&baseline, &selected.model)? {
+        return Ok(());
+    }
+    let model = selected.model.clone();
+    let Err(error) = apply(server, &baseline, selected, false, Admission::Exact).await else {
+        return Ok(());
+    };
+    if !error.is::<ModelAbsentFromCatalog>() {
+        let rejected_description =
+            error
+                .downcast_ref::<ProcessInvocationError>()
+                .is_some_and(|failure| {
+                    failure.module_id() == model.provider
+                        && failure.method() == PROCESS_MODEL_DESCRIBE_METHOD
+                        && matches!(failure.failure(), ProcessInvocationFailure::Module(_))
+                });
+        if !rejected_description {
+            return Err(error);
+        }
+        // A provider may reject describe before admission reaches the catalog.
+        // Probe the configured export without binding the missing model.
+        let runtime = server.runtime.snapshot().await;
+        let catalog = runtime
+            .registry
+            .inactive_model_catalog(&model.provider)
+            .await;
+        if !matches!(catalog, Ok(Some(catalog)) if !catalog.models.iter().any(|entry| entry.id == model.model))
+        {
+            return Err(error);
         }
     }
+    // Keep the restored baseline and clear the obsolete choice before behavior
+    // restore or profile reload can read it again.
+    store
+        .compare_exchange_metadata(FILE.to_owned(), Some(etag), None)
+        .await?;
     Ok(())
 }
 

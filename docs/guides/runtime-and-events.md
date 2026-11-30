@@ -1188,7 +1188,11 @@ store; stdio остаётся привязанным к одной session пр�
   хранятся в клиенте и не имеют backend endpoint;
 - `POST /resume` - обеспечивает наличие live runtime указанного в body
   `session_dir`, возвращая `SessionOpened {session_dir, workspace_path, activity}`. Не меняет
-  выбор других клиентов и не отменяет running turns;
+  выбор других клиентов и не отменяет running turns. Если каталог провайдера
+  успешно получен и в нём исчезла модель из отдельной конфигурации этой сессии,
+  Core сбрасывает только эту конфигурацию и открывает чат с прежней моделью
+  основного провайдера или моделью профиля. История и общий последний выбор
+  модели сохраняются;
 - `POST /new-session` - регистрирует новый пустой runtime и возвращает его
   `SessionOpened {session_dir, workspace_path, activity}`. Optional `source_session_dir` в body
   явно выбирает live session, от которой берутся workspace и конфигурация;

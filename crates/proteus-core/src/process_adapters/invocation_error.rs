@@ -35,12 +35,10 @@ impl ProcessInvocationError {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn module_id(&self) -> &str {
         &self.module_id
     }
 
-    #[cfg(test)]
     pub(crate) fn method(&self) -> &str {
         &self.method
     }

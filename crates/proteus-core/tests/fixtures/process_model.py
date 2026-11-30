@@ -40,6 +40,10 @@ def invoke(context, method, params):
         if not isinstance(params, dict) or set(params) != {"model"} or set(params["model"]) != {"provider", "model"}:
             raise ProtocolError("describe expects a ModelRef")
         name = params["model"]["model"]
+        if config.get("describe_from_catalog"):
+            models = json.loads(Path(config["catalog_path"]).read_text())["models"]
+            if not any(model["id"] == name for model in models):
+                raise ProtocolError(f"unsupported model {name}")
         if "descriptors" in config:
             if name not in config["descriptors"]:
                 raise ProtocolError(f"unsupported model {name}")
@@ -53,6 +57,8 @@ def invoke(context, method, params):
             while not Path(config["catalog_release"]).exists():
                 context.ensure_active()
                 time.sleep(0.005)
+        if "catalog_path" in config:
+            return json.loads(Path(config["catalog_path"]).read_text())
         return config.get("catalog")
     if method == "estimate_input":
         if config.get("expected_estimate_input") != params:

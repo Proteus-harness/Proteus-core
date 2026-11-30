@@ -428,6 +428,100 @@ async fn scoped_choice_survives_cold_resume_without_changing_another_new_session
 }
 
 #[tokio::test]
+async fn cold_resume_falls_back_when_scoped_model_leaves_catalog() {
+    cold_resume_after_catalog_removal(false).await;
+}
+
+#[tokio::test]
+async fn cold_resume_checks_catalog_when_describe_rejects_scoped_model() {
+    cold_resume_after_catalog_removal(true).await;
+}
+
+async fn cold_resume_after_catalog_removal(describe_from_catalog: bool) {
+    use crate::domain::{BehaviorModeDefinition, new_thread_id};
+    use crate::model_standard::{CanonicalMessage, MessageRole};
+
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let catalog_path = root.path().join("catalog.json");
+    let mut baseline = config();
+    baseline.modes.insert(
+        "quiet".into(),
+        BehaviorModeDefinition {
+            permission_mode: Some(PermissionMode::Plan),
+            ..Default::default()
+        },
+    );
+    let second = baseline
+        .module_config
+        .get_mut("model")
+        .unwrap()
+        .get_mut("second")
+        .unwrap();
+    let mut catalog = second["catalog"].clone();
+    second["catalog_path"] = json!(catalog_path);
+    second["describe_from_catalog"] = json!(describe_from_catalog);
+    std::fs::write(&catalog_path, catalog.to_string()).unwrap();
+
+    let server = launch(baseline.clone(), root.path(), cwd.path()).await;
+    server.set_model_name("first-other".into()).await.unwrap();
+    let defaults = last_files(root.path());
+    assert_eq!(defaults.len(), 1);
+    let scoped = ModelRef::new("second", "second-other");
+    select(&server, scoped.clone()).await.unwrap();
+    server.set_behavior_mode("quiet".into()).await.unwrap();
+    let directory = server.session_dir_path().unwrap();
+    server
+        .runtime
+        .session_store()
+        .unwrap()
+        .append_history(
+            new_thread_id(),
+            None,
+            &[CanonicalMessage::text(MessageRole::User, "saved message")],
+        )
+        .await
+        .unwrap();
+    server.shutdown().await;
+    drop(server);
+
+    catalog["models"].as_array_mut().unwrap().pop().unwrap();
+    std::fs::write(&catalog_path, catalog.to_string()).unwrap();
+    let resumed = AgentAppServer::launch_resumed(
+        baseline,
+        cwd.path().into(),
+        Some(&root.path().join("agent.json")),
+        directory,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resumed.transcript().await.unwrap()[0].text, "saved message");
+    assert_eq!(resumed.permission_mode().await, PermissionMode::Plan);
+    let expected_model = Some(ModelRef::new("first", "first-other"));
+    assert_eq!(resumed.runtime.model_ref().await, expected_model);
+    let error = select(&resumed, scoped).await.unwrap_err();
+    if describe_from_catalog {
+        let failure = error.downcast_ref::<ProcessInvocationError>().unwrap();
+        assert_eq!(failure.method(), PROCESS_MODEL_DESCRIBE_METHOD);
+    } else {
+        assert!(error.is::<ModelAbsentFromCatalog>(), "{error:#}");
+    }
+    assert_eq!(resumed.runtime.model_ref().await, expected_model);
+    assert!(
+        resumed
+            .runtime
+            .session_store()
+            .unwrap()
+            .read_metadata_document(FILE)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(last_files(root.path()), defaults);
+    resumed.shutdown().await;
+}
+
+#[tokio::test]
 async fn unsupported_model_effort_and_route_leave_the_current_configuration_unchanged() {
     let root = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
