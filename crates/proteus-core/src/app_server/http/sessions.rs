@@ -246,6 +246,56 @@ pub(super) async fn usage_json(
     store.usage_snapshot().await.map(Some)
 }
 
+pub(super) async fn latest_usage_json(
+    state: &HttpAppState,
+    query: Option<&str>,
+) -> Result<serde_json::Value> {
+    let [provider, model] = super::workspace::query_params(query, ["provider", "model"])?;
+    anyhow::ensure!(
+        provider.is_some() == model.is_some(),
+        "provider and model must be supplied together"
+    );
+    let usage = usage_json(state, query).await?;
+    Ok(project_latest_usage(
+        usage.as_ref(),
+        provider.as_deref().zip(model.as_deref()),
+    ))
+}
+
+fn project_latest_usage(
+    snapshot: Option<&crate::domain::SessionUsageSnapshot>,
+    model: Option<(&str, &str)>,
+) -> serde_json::Value {
+    use crate::{contracts::ModelCallOrigin, domain::ModelUsageStatus};
+    use serde_json::json;
+
+    let Some(snapshot) = snapshot else {
+        return serde_json::Value::Null;
+    };
+    let latest = snapshot
+        .requests
+        .iter()
+        .filter(|row| {
+            row.origin == ModelCallOrigin::Direct
+                && row.status == ModelUsageStatus::Completed
+                && model.is_none_or(|key| {
+                    key == (row.model.provider.as_str(), row.model.model.as_str())
+                })
+        })
+        .filter_map(|row| Some((row, row.finished_at_ms?)))
+        // Same latest-finish and last-row tie rules as legacy clients.
+        .max_by_key(|&(_, finish)| finish);
+
+    match latest {
+        Some((row, finish)) => json!({"requests":[{
+            "model": &row.model, "origin": row.origin, "status": row.status,
+            "started_at_ms": row.started_at_ms, "finished_at_ms": finish,
+            "usage": row.usage.as_ref().map(|usage| json!({"output_tokens": usage.output_tokens})),
+        }]}),
+        None => json!({"requests":[]}),
+    }
+}
+
 pub(super) async fn history_page_json(
     state: &HttpAppState,
     query: Option<&str>,
@@ -406,4 +456,81 @@ pub(super) async fn tool_state_json(
     })
     .await
     .map_err(|error| anyhow!("tool state task failed: {error}"))?
+}
+
+#[cfg(test)]
+mod latest_usage_tests {
+    use super::*;
+    use crate::{
+        contracts::ModelCallOrigin,
+        domain::{
+            ModelRef, ModelRequestUsage, ModelUsageStatus, SessionUsageSnapshot, new_exchange_id,
+            new_session_id,
+        },
+        model_standard::TokenUsage,
+    };
+
+    fn row(provider: &str, model: &str, finish: i64, output: Option<u32>) -> ModelRequestUsage {
+        ModelRequestUsage {
+            exchange_id: new_exchange_id(),
+            turn_id: None,
+            model: ModelRef::new(provider, model),
+            origin: ModelCallOrigin::Direct,
+            started_at_ms: 1,
+            finished_at_ms: Some(finish),
+            status: ModelUsageStatus::Completed,
+            finish_reason: None,
+            usage: output.map(|tokens| TokenUsage::new(7, tokens)),
+            message_count: 1,
+            tool_count: 0,
+            reasoning_effort: None,
+            max_output_tokens: None,
+        }
+    }
+
+    #[test]
+    fn usage_projection_keeps_last_tie_and_unknown_usage_without_resending_history() {
+        let previous = row("fixture", "model", 4, Some(500));
+        let mut chosen = row("fixture", "model", 4, None);
+        chosen.started_at_ms = 4;
+        let other = row("fixture", "other", 5, Some(0));
+        let foreign_provider = row("different", "model", 6, Some(3));
+        let mut helper = row("fixture", "model", 10, Some(99));
+        helper.origin = ModelCallOrigin::Auxiliary;
+        let mut running = row("fixture", "model", 10, Some(99));
+        running.status = ModelUsageStatus::Unfinished;
+        let mut no_finish = row("fixture", "model", 11, Some(10));
+        no_finish.finished_at_ms = None;
+        let snapshot = SessionUsageSnapshot {
+            session_id: new_session_id(),
+            revision: 1,
+            latest_turn_id: None,
+            requests: vec![
+                previous,
+                chosen,
+                other,
+                foreign_provider,
+                helper,
+                running,
+                no_finish,
+            ],
+        };
+        let sample = project_latest_usage(Some(&snapshot), Some(("fixture", "model")));
+        assert_eq!(
+            sample,
+            serde_json::json!({"requests":[{
+                "model":{"provider":"fixture","model":"model"},"origin":"direct","status":"completed",
+                "started_at_ms":4,"finished_at_ms":4,"usage":null
+            }]})
+        );
+        let selected = project_latest_usage(Some(&snapshot), Some(("fixture", "other")));
+        assert_eq!(selected["requests"][0]["usage"]["output_tokens"], 0);
+        let all = project_latest_usage(Some(&snapshot), None);
+        assert_eq!(all["requests"][0]["model"]["provider"], "different");
+        assert_eq!(
+            project_latest_usage(Some(&snapshot), Some(("absent", "model"))),
+            serde_json::json!({"requests":[]})
+        );
+        assert!(project_latest_usage(None, None).is_null());
+    }
 }

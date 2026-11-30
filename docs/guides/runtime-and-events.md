@@ -853,6 +853,12 @@ HTTP/SSE transport:
 
 - `GET /usage` — расход по canonical model exchanges текущей session;
   `GET /usage?session_dir=<path>` читает выбранную live или cold session.
+  `GET /usage/latest?session_dir=<path>` использует ту же сессию и возвращает
+  только завершённый direct-запрос с самым поздним временем окончания
+  (при равенстве берётся последний в журнале), в `requests` из 0–1 записей.
+  Можно передать пару `provider` и `model`. В записи только модель, статус,
+  origin, времена начала и окончания и выходные токены при наличии usage.
+  При отсутствии снапшота ответ `null`, как у `/usage`.
   `SessionUsageSnapshot` содержит session id, revision, последний turn id и
   запросы в порядке начала: exchange/turn ids, model ref, direct/auxiliary
   origin, время начала и окончания, статус, finish reason, provider TokenUsage,

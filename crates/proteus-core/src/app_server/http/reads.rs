@@ -7,8 +7,8 @@ use super::{
     lifecycle::{bootstrap, config_summary_with_activity},
     responses::{error_response, json_response, text_response},
     sessions::{
-        context_map_json, conversation_json, history_json, server_for_query, session_summaries,
-        usage_json,
+        context_map_json, conversation_json, history_json, latest_usage_json, server_for_query,
+        session_summaries, usage_json,
     },
     sse::sse_response,
     state::HttpAppState,
@@ -72,6 +72,7 @@ async fn read(state: &HttpAppState, path: &str, query: Option<&str>) -> Result<H
         "/conversation" => json_response(StatusCode::OK, &conversation_json(state, query).await?),
         "/context" => json_response(StatusCode::OK, &context_map_json(state, query).await?),
         "/usage" => json_response(StatusCode::OK, &usage_json(state, query).await?),
+        "/usage/latest" => json_response(StatusCode::OK, &latest_usage_json(state, query).await?),
         "/analysis" => json_response(StatusCode::OK, &super::analysis::read(state, query).await?),
         path if path.starts_with("/workspace/") => {
             super::workspace::routes::get(state, path, query).await?

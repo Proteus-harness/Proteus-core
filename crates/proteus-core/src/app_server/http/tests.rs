@@ -292,3 +292,40 @@ mod workspace_git;
 mod workspace_git_history;
 mod workspace_git_sync;
 mod workspace_git_write;
+
+#[tokio::test]
+async fn usage_latest_http_uses_the_existing_addressed_session_and_requires_both_model_parts() {
+    let (state, server, _root) = test_state().await;
+    let endpoint = "/usage/latest";
+    let unauthorized = route_request(
+        state.clone(),
+        Request::builder().uri(endpoint).body(empty_body()).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    let missing = route_request(state.clone(), authed_get_request(endpoint))
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+    let uri = session_uri(endpoint, &server);
+    for suffix in [
+        "&provider=fixture",
+        "&model=fixture",
+        "&model=a&model=b&provider=c",
+    ] {
+        let response = route_request(state.clone(), authed_get_request(&format!("{uri}{suffix}")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    for suffix in ["", "&provider=fixture&model=test"] {
+        let response = route_request(state.clone(), authed_get_request(&format!("{uri}{suffix}")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(&response_bytes(response).await).unwrap();
+        assert_eq!(body, serde_json::json!({"requests":[]}));
+    }
+    server.shutdown().await;
+}
