@@ -99,6 +99,35 @@ pub struct ToolResult {
 }
 
 impl ToolResult {
+    /// Compare a joined result with its accepted outcome, excluding only
+    /// the host-added timing field in object metadata. Does not allocate.
+    pub fn same_outcome_ignoring_duration(&self, other: &Self) -> bool {
+        let ToolResult {
+            call_id,
+            ok,
+            output,
+            content,
+            error,
+            metadata,
+        } = self;
+        call_id == &other.call_id
+            && ok == &other.ok
+            && output == &other.output
+            && content == &other.content
+            && error == &other.error
+            && match (metadata.as_object(), other.metadata.as_object()) {
+                (Some(a), Some(b)) => {
+                    // Match object equality with only the top-level timing removed.
+                    const TIMING: &str = "duration_ms";
+                    a.len() - usize::from(a.contains_key(TIMING))
+                        == b.len() - usize::from(b.contains_key(TIMING))
+                        && a.iter()
+                            .all(|(key, value)| key == TIMING || b.get(key) == Some(value))
+                }
+                _ => metadata == &other.metadata,
+            }
+    }
+
     /// Успешный результат с текстовым выводом.
     pub fn ok(call_id: CallId, output: impl Into<String>) -> Self {
         Self {
@@ -250,6 +279,38 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn comparison_ignores_only_top_level_duration_and_never_other_fields() {
+        let mut accepted = ToolResult::ok("same".into(), "canonical output");
+        accepted.metadata = json!({"duration_ms": 2, "nested": {"duration_ms": 4}});
+        let mut joined = accepted.clone();
+        joined.metadata = json!({"nested": {"duration_ms": 4}, "duration_ms": 9});
+        assert!(accepted.same_outcome_ignoring_duration(&joined));
+        joined
+            .metadata
+            .as_object_mut()
+            .unwrap()
+            .remove("duration_ms");
+        assert!(accepted.same_outcome_ignoring_duration(&joined));
+        for swap in [
+            |r: &mut ToolResult| r.metadata["nested"]["duration_ms"] = json!(5),
+            |r: &mut ToolResult| r.metadata["added"] = serde_json::Value::Null,
+            |r: &mut ToolResult| r.metadata = json!([{"duration_ms": 4}]),
+            |r: &mut ToolResult| r.call_id = "other".into(),
+            |r: &mut ToolResult| r.ok = false,
+            |r: &mut ToolResult| r.output.push('!'),
+            |r: &mut ToolResult| r.content.push(ToolContent::Text { text: "new".into() }),
+            |r: &mut ToolResult| r.error = Some("failed".into()),
+        ] {
+            let mut changed = joined.clone();
+            swap(&mut changed);
+            assert!(!accepted.same_outcome_ignoring_duration(&changed));
+        }
+        accepted.metadata = serde_json::Value::Null;
+        joined.metadata = json!({"duration_ms": 2});
+        assert!(!accepted.same_outcome_ignoring_duration(&joined));
+    }
 
     #[test]
     fn tool_spec_requires_explicit_parallel_permission_on_the_wire() {
