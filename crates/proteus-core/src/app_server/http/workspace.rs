@@ -27,6 +27,8 @@ pub(super) struct WorkspaceEntry {
 #[derive(Serialize)]
 pub(super) struct WorkspaceListing {
     path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_path: Option<String>,
     entries: Vec<WorkspaceEntry>,
     truncated: bool,
 }
@@ -97,7 +99,7 @@ pub(super) fn list(root: &Path, relative: String) -> Result<WorkspaceListing> {
     let path = resolve(root, &relative)?;
     let mut entries = Vec::new();
     let mut truncated = false;
-    for entry in fs::read_dir(path)? {
+    for entry in fs::read_dir(&path)? {
         if entries.len() == MAX_ENTRIES {
             truncated = true;
             break;
@@ -127,7 +129,13 @@ pub(super) fn list(root: &Path, relative: String) -> Result<WorkspaceListing> {
         (a.kind != "directory", a.name.to_lowercase())
             .cmp(&(b.kind != "directory", b.name.to_lowercase()))
     });
+    let workspace_path = if relative.is_empty() {
+        path.to_str().map(str::to_owned)
+    } else {
+        None
+    };
     Ok(WorkspaceListing {
+        workspace_path,
         path: relative,
         entries,
         truncated,

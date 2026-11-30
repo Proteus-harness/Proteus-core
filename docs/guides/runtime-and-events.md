@@ -930,7 +930,8 @@ store; stdio остаётся привязанным к одной session пр�
 - `GET /workspace/list?session_dir=<path>&path=<relative>` — каталог проекта
   адресованной live-сессии: `path`, `entries` (`name`, `path`, `kind`) и `truncated`.
   Максимум 1000 элементов, каталоги идут первыми. `kind` различает `directory`,
-  `file`, `symlink`, `special`.
+  `file`, `symlink`, `special`. Для корневого списка может быть указано поле
+  `workspace_path` с каноническим абсолютным путём рабочей папки.
 - `GET /workspace/file?session_dir=<path>&path=<relative>` — предпросмотр:
   `path`, размер `size` в байтах, `kind: text | binary | too_large`, `text` либо
   `null`. Текст — UTF-8 без NUL, максимум 512 КиБ. Все `/workspace/*`

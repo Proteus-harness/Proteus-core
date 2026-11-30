@@ -66,6 +66,18 @@ async fn workspace_reads_are_authenticated_session_scoped_and_bounded() {
             .iter()
             .any(|entry| entry["path"] == "src" && entry["kind"] == "directory")
     );
+    assert_eq!(
+        body["workspace_path"].as_str(),
+        root.path().canonicalize().unwrap().to_str()
+    );
+    let uri = format!("{}&path=src", session_uri("/workspace/list", &server));
+    let response = route_request(state.clone(), authed_get_request(&uri))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&response_bytes(response).await).unwrap();
+    assert!(body.get("workspace_path").is_none());
+
     for path in [
         "../secret",
         "%2Fetc%2Fpasswd",
