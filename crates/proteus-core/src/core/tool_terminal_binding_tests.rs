@@ -266,6 +266,7 @@ fn context(
             Default::default(),
             events,
             Arc::new(HeadlessUserInputTransport),
+            None,
         )
         .with_tool_recorder(facts);
     ctx.terminal_registry = terminals.map(|host| host as Arc<dyn ToolTerminalHost>);

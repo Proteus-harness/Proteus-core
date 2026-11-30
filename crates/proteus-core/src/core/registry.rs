@@ -6,8 +6,9 @@ mod config_schemas;
 
 use crate::{
     contracts::{
-        AgentControl, AgentWorkflowContext, ApprovalPolicy, ContextBuilder, EventEmitter,
-        ExecutionContext, Model, SessionStorage, ToolRegistry, UserInputTransport, Workflow,
+        AgentControl, AgentWorkflowContext, ApprovalPolicy, ContextBuilder, ConversationReader,
+        EventEmitter, ExecutionContext, Model, SessionStorage, ToolRegistry, UserInputTransport,
+        Workflow,
     },
     core::{
         AgentControlRuntime, AppConfig, AssemblyPlan, BoundModel, ModeAwarePolicy,
@@ -526,6 +527,7 @@ impl RuntimeRegistry {
         reasoning: ReasoningConfig,
         events: Arc<EventEmitter>,
         user_input: Arc<dyn UserInputTransport>,
+        conversation: Option<Arc<dyn ConversationReader>>,
     ) -> AgentWorkflowContext {
         let preparation = Arc::new(super::context_preparation::RuntimeContextPreparation::new(
             execution.clone(),
@@ -536,9 +538,9 @@ impl RuntimeRegistry {
                 turn_id,
             ),
             self.cwd.clone(),
-            None,
+            conversation.clone(),
         ));
-        AgentWorkflowContext::new(
+        let mut workflow = AgentWorkflowContext::new(
             execution,
             session_id,
             thread_id,
@@ -552,7 +554,9 @@ impl RuntimeRegistry {
             preparation,
             self.agent_control.clone(),
         )
-        .with_instructions(self.instructions.clone())
+        .with_instructions(self.instructions.clone());
+        workflow.conversation = conversation;
+        workflow
     }
 
     #[cfg(test)]

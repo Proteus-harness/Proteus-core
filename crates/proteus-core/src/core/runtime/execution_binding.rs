@@ -85,23 +85,10 @@ impl AgentRuntime {
                 snapshot.reasoning.clone(),
                 self.services.events.clone(),
                 self.services.user_input.clone(),
+                Some(conversation),
             )
             .with_tool_recorder(tool_recorder);
         context.model_context = model_context;
-        context.context_preparation = Arc::new(
-            crate::core::context_preparation::RuntimeContextPreparation::new(
-                context.execution.clone(),
-                crate::contracts::ExecutionAttribution::for_turn(
-                    context.execution.scope.execution_id,
-                    context.session_id,
-                    context.thread_id,
-                    context.turn_id,
-                ),
-                snapshot.runtime.registry.cwd.clone(),
-                Some(conversation.clone()),
-            ),
-        );
-        context.conversation = Some(conversation);
         context.terminal_registry = Some(self.services.terminals.clone());
         Ok(context)
     }

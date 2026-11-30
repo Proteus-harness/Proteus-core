@@ -273,6 +273,65 @@ async fn admitted_top_level_tool_freezes_permission_mode() {
     assert!(next.text_or_status().contains("plan allows only read-only"));
 }
 
+struct PreparationTargetProbe;
+
+#[async_trait]
+impl Workflow for PreparationTargetProbe {
+    async fn run(
+        &self,
+        task: AgentTask,
+        history: Vec<CanonicalMessage>,
+        ctx: crate::contracts::WorkflowInvocationContext,
+    ) -> Result<WorkflowOutput> {
+        use crate::contracts::{
+            ContextPreparationInput, ContextPreparationTarget, WorkflowInvocationContext,
+        };
+
+        let WorkflowInvocationContext::Agent(ctx) = ctx else {
+            panic!("expected a turn-bound context");
+        };
+        let conversation = ctx
+            .conversation
+            .as_ref()
+            .expect("turn conversation")
+            .read()
+            .await?;
+        let prepared = ctx
+            .context_preparation
+            .prepare(ContextPreparationInput::new(vec![], None))
+            .await?;
+        assert_eq!(
+            prepared.target,
+            Some(ContextPreparationTarget {
+                execution_id: ctx.execution.scope.execution_id,
+                revision: conversation.revision,
+            }),
+        );
+        Ok(successful_messages(history, task, "turn done"))
+    }
+}
+
+#[tokio::test]
+async fn workflow_and_preparation_use_the_same_turn_conversation() {
+    let cwd = tempfile::tempdir().expect("temp dir");
+    let runtime = AgentRuntime::builder(AppConfig::default(), cwd.path().to_path_buf())
+        .with_module_catalog(test_catalog())
+        .build()
+        .expect("runtime");
+    runtime
+        .services
+        .execution_state
+        .write()
+        .await
+        .registry_mut()
+        .workflow = Arc::new(PreparationTargetProbe);
+
+    runtime
+        .run("prepare context".to_owned())
+        .await
+        .expect("turn completed");
+}
+
 struct BlockingWorkflow {
     started: Arc<Notify>,
     proceed: Arc<Notify>,
