@@ -1,4 +1,4 @@
-//! One settings projection and validator shared by HTTP, extensions and ACP.
+//! Session setting presentation and mutation shared by HTTP, extensions and ACP.
 
 use anyhow::{Result, bail};
 use proteus_contracts::app_protocol::settings::{
@@ -20,6 +20,23 @@ impl std::fmt::Display for InvalidSessionSetting {
 }
 
 impl std::error::Error for InvalidSessionSetting {}
+
+impl InvalidSessionSetting {
+    fn unavailable(id: &str) -> Self {
+        Self(format!("unknown or unavailable session setting {id:?}"))
+    }
+
+    fn absent(id: &str) -> Self {
+        Self(format!("value is absent from session setting {id:?}"))
+    }
+}
+
+fn select_value(value: serde_json::Value) -> Result<String> {
+    match value {
+        serde_json::Value::String(value) => Ok(value),
+        _ => Err(InvalidSessionSetting("select settings require a string value".into()).into()),
+    }
+}
 
 fn choice(
     value: impl Into<String>,
@@ -160,6 +177,30 @@ impl super::AppServerHandle {
     }
 
     pub async fn set_session_setting(&self, update: SessionSettingUpdate) -> Result<()> {
+        // These settings are owned by the session and profile, not the
+        // provider's model catalogue or its presentation choices.
+        if update.id == "mode" {
+            let value = select_value(update.value)?;
+            // Older clients may still submit a cached legacy choice.
+            let mode = PermissionMode::SELECTABLE
+                .into_iter()
+                .chain([PermissionMode::Auto])
+                .find(|mode| mode.as_str() == value)
+                .ok_or_else(|| InvalidSessionSetting::absent(&update.id))?;
+            return self.set_permission_mode(mode).await;
+        }
+        if update.id == "behavior_mode" {
+            let baseline = self.config.read().await;
+            if baseline.modes.is_empty() {
+                return Err(InvalidSessionSetting::unavailable(&update.id).into());
+            }
+            let value = select_value(update.value)?;
+            if value != super::session_behavior::DEFAULT && !baseline.modes.contains_key(&value) {
+                return Err(InvalidSessionSetting::absent(&update.id).into());
+            }
+            drop(baseline);
+            return self.set_behavior_mode(value).await;
+        }
         if update.id == "model" && update.value.is_object() {
             let model: ModelRef = serde_json::from_value(update.value).map_err(|_| {
                 InvalidSessionSetting("model selection requires provider and model".into())
@@ -176,35 +217,15 @@ impl super::AppServerHandle {
         let setting = settings
             .iter()
             .find(|setting| setting.id == update.id)
-            .ok_or_else(|| {
-                InvalidSessionSetting(format!(
-                    "unknown or unavailable session setting {:?}",
-                    update.id
-                ))
-            })?;
+            .ok_or_else(|| InvalidSessionSetting::unavailable(&update.id))?;
         let SessionSettingControl::Select { options, .. } = &setting.control else {
             return Err(InvalidSessionSetting("unsupported session setting control".into()).into());
         };
-        let serde_json::Value::String(value) = update.value else {
-            return Err(
-                InvalidSessionSetting("select settings require a string value".into()).into(),
-            );
-        };
-        // Older clients may still submit their cached legacy mode choice.
-        let legacy_mode = update.id == "mode" && value == PermissionMode::Auto.as_str();
-        if !legacy_mode && !options.iter().any(|option| option.value == value) {
-            return Err(InvalidSessionSetting(format!(
-                "value is absent from session setting {:?}",
-                update.id
-            ))
-            .into());
+        let value = select_value(update.value)?;
+        if !options.iter().any(|option| option.value == value) {
+            return Err(InvalidSessionSetting::absent(&update.id).into());
         }
         match update.id.as_str() {
-            "mode" => {
-                self.set_permission_mode(serde_json::from_value(serde_json::Value::String(value))?)
-                    .await?
-            }
-            "behavior_mode" => self.set_behavior_mode(value).await?,
             "model" => self.set_model_name(value).await?,
             "reasoning_effort" => {
                 self.set_reasoning_effort(value.strip_prefix("effort:").map(str::to_owned))

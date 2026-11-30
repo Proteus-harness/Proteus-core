@@ -109,6 +109,106 @@ async fn local_config_remains_available_while_external_catalog_is_loading() {
 }
 
 #[tokio::test]
+async fn local_permission_and_behavior_settings_do_not_query_model_catalog() {
+    for with_modes in [true, false] {
+        let config_dir = tempfile::tempdir().unwrap();
+        let marker = config_dir.path().join("catalog-started");
+        let release = config_dir.path().join("catalog-release");
+        // Discovery leaves a marker even when released immediately; no timing
+        // threshold or hung worker is needed for this assertion.
+        std::fs::write(&release, "ready").unwrap();
+        let mut fixture = catalog_fixture(&marker, &release);
+        if !with_modes {
+            fixture.as_object_mut().unwrap().remove("modes");
+        }
+        let mut config: AppConfig = serde_json::from_value(fixture).unwrap();
+        crate::test_support::storage_config(&mut config);
+        let server = AgentAppServer::launch(
+            config,
+            config_dir.path().to_owned(),
+            Some(&config_dir.path().join("config.toml")),
+        )
+        .await
+        .unwrap();
+        let (shutdown, _) = broadcast::channel(1);
+        let state = HttpAppState::new(server.clone(), shutdown, test_security()).await;
+        let mut changes = vec![
+            ("mode", json!("plan"), None),
+            (
+                "mode",
+                json!(false),
+                Some("select settings require a string value"),
+            ),
+            (
+                "mode",
+                json!(" Plan "),
+                Some("value is absent from session setting"),
+            ),
+        ];
+        if with_modes {
+            changes.extend([
+                ("behavior_mode", json!("review"), None),
+                ("behavior_mode", json!("_default"), None),
+                (
+                    "behavior_mode",
+                    json!("missing"),
+                    Some("value is absent from session setting"),
+                ),
+            ]);
+        } else {
+            changes.push((
+                "behavior_mode",
+                json!(false),
+                Some("unknown or unavailable session setting"),
+            ));
+        }
+        for (id, value, expected_error) in changes {
+            let response = route_request(
+                state.clone(),
+                authed_json_request(
+                    "/session/setting?catalog=local",
+                    json!({
+                        "session_dir": server.session_dir_path().unwrap(),
+                        "setting": {"id": id, "value": value},
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+            let reply: Value = serde_json::from_slice(&response_bytes(response).await).unwrap();
+            if let Some(error) = expected_error {
+                assert_eq!(reply["ok"], false, "{reply}");
+                assert!(reply.to_string().contains(error), "{reply}");
+            } else {
+                assert_eq!(reply["ok"], true, "{reply}");
+                let output = &reply["output"];
+                assert_eq!(output["catalog_pending"], true);
+                if id == "mode" {
+                    assert_eq!(output["config"]["permission_mode"], "Plan");
+                } else {
+                    let config: ConfigSummary =
+                        serde_json::from_value(output["config"].clone()).unwrap();
+                    let behavior = config
+                        .session_settings
+                        .iter()
+                        .find(|setting| setting.id == id)
+                        .unwrap();
+                    assert_eq!(
+                        serde_json::to_value(&behavior.control).unwrap()["value"],
+                        value
+                    );
+                }
+            }
+            assert!(
+                !marker.exists(),
+                "{id} must not start model discovery: {value}"
+            );
+        }
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn model_setting_can_acknowledge_before_the_inactive_catalog() {
     let config_dir = tempfile::tempdir().unwrap();
     let marker = config_dir.path().join("catalog-started");
