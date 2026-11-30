@@ -6,12 +6,14 @@ use std::sync::{
 use proteus_contracts::{
     contracts::{
         CONTEXT_HOST_PROVIDER_METHOD, OPERATION_HOST_COMPLETE_MODEL_METHOD,
-        OPERATION_HOST_EXECUTE_TOOL_METHOD, WORKFLOW_HOST_BUILD_CONTEXT_METHOD,
-        WORKFLOW_HOST_COMPLETE_MODEL_METHOD, WORKFLOW_HOST_EMIT_EVENT_METHOD,
-        WORKFLOW_HOST_EXECUTE_TOOL_METHOD, WORKFLOW_HOST_EXECUTE_TOOLS_METHOD,
-        WORKFLOW_HOST_PREPARE_CONTEXT_METHOD, WORKFLOW_HOST_RUNTIME_STATUS_METHOD,
-        WORKFLOW_HOST_SELECT_TOOLS_METHOD, WORKFLOW_HOST_VISIBLE_TOOLS_METHOD,
+        OPERATION_HOST_EXECUTE_TOOL_METHOD, ProcessContextProviderInput,
+        WORKFLOW_HOST_BUILD_CONTEXT_METHOD, WORKFLOW_HOST_COMPLETE_MODEL_METHOD,
+        WORKFLOW_HOST_EMIT_EVENT_METHOD, WORKFLOW_HOST_EXECUTE_TOOL_METHOD,
+        WORKFLOW_HOST_EXECUTE_TOOLS_METHOD, WORKFLOW_HOST_PREPARE_CONTEXT_METHOD,
+        WORKFLOW_HOST_RUNTIME_STATUS_METHOD, WORKFLOW_HOST_SELECT_TOOLS_METHOD,
+        WORKFLOW_HOST_VISIBLE_TOOLS_METHOD,
     },
+    domain::ContextChunk,
     process_module::{
         ContextBuilderModuleHost, HookModuleHost, ProcessModuleError, ToolModuleHost,
         WorkflowModuleHost,
@@ -167,12 +169,29 @@ impl ContextBuilderModuleHost for ContextHostBridge {
             ));
         };
         object.insert("provider_id".to_owned(), Value::String(provider_id));
-        match self.0.call(CONTEXT_HOST_PROVIDER_METHOD, input) {
-            Ok(value) => {
-                json_string(value).map_or_else(|error| Err(ProcessModuleError::new(error)), Ok)
-            }
-            Err(error) => Err(ProcessModuleError::new(format!("{error:#}"))),
-        }
+        self.context_provider_response(input)
+    }
+
+    fn context_provider_chunks(
+        &self,
+        input: ProcessContextProviderInput,
+    ) -> Result<Vec<ContextChunk>, ProcessModuleError> {
+        let input = serde_json::to_value(input)
+            .map_err(|error| ProcessModuleError::new(error.to_string()))?;
+        // Keep the legacy response decoder: JSON value conversion alone would
+        // change number/depth handling for arbitrary provider metadata.
+        let response = self.context_provider_response(input)?;
+        serde_json::from_str(&response).map_err(|error| ProcessModuleError::new(error.to_string()))
+    }
+}
+
+impl ContextHostBridge {
+    fn context_provider_response(&self, input: Value) -> Result<String, ProcessModuleError> {
+        let value = self
+            .0
+            .call(CONTEXT_HOST_PROVIDER_METHOD, input)
+            .map_err(|error| ProcessModuleError::new(format!("{error:#}")))?;
+        json_string(value).map_err(ProcessModuleError::new)
     }
 }
 

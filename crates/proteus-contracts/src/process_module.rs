@@ -208,6 +208,19 @@ pub trait ContextBuilderModuleHost: Send + Sync {
         provider_id: String,
         input_json: String,
     ) -> ProcessModuleResult<String>;
+
+    /// Typed context callback for implementations that don't need a JSON string.
+    /// Legacy hosts keep their existing callback implementation.
+    fn context_provider_chunks(
+        &self,
+        input: crate::contracts::ProcessContextProviderInput,
+    ) -> ProcessModuleResult<Vec<crate::domain::ContextChunk>> {
+        let provider_id = input.provider_id.clone();
+        let input = serde_json::to_string(&input)
+            .map_err(|error| ProcessModuleError::new(error.to_string()))?;
+        let response = self.context_provider_json(provider_id, input)?;
+        serde_json::from_str(&response).map_err(|error| ProcessModuleError::new(error.to_string()))
+    }
 }
 
 pub type ContextBuilderModuleHostMut<'a> = dyn ContextBuilderModuleHost + 'a;
