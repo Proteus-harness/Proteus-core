@@ -220,7 +220,7 @@ impl RuntimeRegistry {
             };
         let agent_control_runtime = AgentControlRuntime::from_config(&config.agent_control)?;
         let agent_control = agent_control_runtime.service();
-        let surface = catalog.build_tools(&build_ctx, &addons.skills, &addons.servers)?;
+        let surface = catalog.build_tools(config, cwd, &addons.skills, &addons.servers)?;
         let mut tools = surface.tools;
         agent_control_runtime.register_tools(&mut tools, config.runtime.workflow_timeout_ms)?;
         if let (Some(service), Some(config)) = (&model_service, &model_config) {

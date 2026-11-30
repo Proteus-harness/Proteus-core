@@ -9,7 +9,7 @@ use crate::{
     tools::{BuiltinToolProvider, is_builtin_tool_name, register_mcp_tools},
 };
 
-use super::{ModuleBuildContext, ModuleCatalog};
+use super::ModuleCatalog;
 
 pub(crate) struct BuiltToolSurface {
     pub tools: ToolRegistry,
@@ -27,40 +27,34 @@ impl ModuleCatalog {
         cwd: &Path,
     ) -> Result<ToolRegistry> {
         let addons = crate::core::agent_plugins::resolve(&config.addons, cwd);
-        let context_providers = self.build_context_providers(cwd, &addons.skills)?;
-        let ctx = ModuleBuildContext {
-            config,
-            cwd,
-            context_providers: &context_providers,
-        };
-        self.build_tools(&ctx, &addons.skills, &addons.servers)
+        self.build_tools(config, cwd, &addons.skills, &addons.servers)
             .map(|surface| surface.tools)
     }
 
     pub(crate) fn build_tools(
         &self,
-        ctx: &ModuleBuildContext<'_>,
+        config: &AppConfig,
+        cwd: &Path,
         skills: &crate::domain::SkillRuntimeSettings,
         plugin_servers: &[crate::domain::ConfiguredMcpServerConfig],
     ) -> Result<BuiltToolSurface> {
         let mut tools = ToolRegistry::new();
         let process_tools_by_name =
-            crate::process_adapters::build_process_tools(&self.process_tools, ctx.cwd, skills)?;
+            crate::process_adapters::build_process_tools(&self.process_tools, cwd, skills)?;
         let mut process_tool_specs = process_tools_by_name
             .values()
             .map(|provided| (provided.source.clone(), provided.tool.spec()))
             .collect::<Vec<_>>();
         process_tool_specs.sort_by(|(_, left), (_, right)| left.name.cmp(&right.name));
-        let builtin_names = ctx
-            .config
+        let builtin_names = config
             .tools
             .enabled
             .iter()
             .filter(|name| is_builtin_tool_name(name))
             .cloned()
             .collect::<Vec<_>>();
-        if let Some(name) = ctx.config.tools.enabled.iter().find(|name| {
-            ctx.config.behavior_tools.is_none()
+        if let Some(name) = config.tools.enabled.iter().find(|name| {
+            config.behavior_tools.is_none()
                 && !is_builtin_tool_name(name)
                 && !process_tools_by_name.contains_key(*name)
         }) {
@@ -71,18 +65,14 @@ impl ModuleCatalog {
 
         let builtin_tools = BuiltinToolProvider::new(builtin_names);
         register_provider_tools(&mut tools, &builtin_tools)?;
-        let mut mcp_servers = ctx.config.tools.mcp_servers.clone();
+        let mut mcp_servers = config.tools.mcp_servers.clone();
         mcp_servers.extend_from_slice(plugin_servers);
         for server in &mut mcp_servers {
-            server.enabled &= !ctx
-                .config
-                .addons
-                .disabled_mcp_servers
-                .contains(&server.name);
+            server.enabled &= !config.addons.disabled_mcp_servers.contains(&server.name);
         }
-        let states = register_mcp_tools(&mut tools, &mcp_servers, ctx.cwd)?;
+        let states = register_mcp_tools(&mut tools, &mcp_servers, cwd)?;
 
-        for name in &ctx.config.tools.enabled {
+        for name in &config.tools.enabled {
             let Some(provided) = process_tools_by_name.get(name) else {
                 continue;
             };
@@ -100,5 +90,36 @@ impl ModuleCatalog {
             mcp_servers: states,
             process_tool_specs,
         })
+    }
+}
+
+#[cfg(test)]
+mod inspection_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tool_inspection_is_independent_of_a_non_tool_context_provider() {
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path();
+        let absent_worker = cwd.join("absent-provider-executable");
+        let config: AppConfig = serde_json::from_value(json!({
+            "tools": {"enabled": ["request_user_input"]},
+            "components": {"context-only": {
+                "command": absent_worker,
+                "exports": {"context_provider": {"fixture-only": {}}}
+            }}
+        }))
+        .unwrap();
+        let catalog = ModuleCatalog::from_config(&config).unwrap();
+        // A caller that explicitly builds context providers still observes
+        // the startup failure, while tool-only inspection cannot reach it.
+        assert!(
+            catalog
+                .build_context_providers(cwd, &Default::default())
+                .is_err()
+        );
+        let tools = catalog.build_tools_for_inspection(&config, cwd).unwrap();
+        assert!(tools.get("request_user_input").is_some());
     }
 }
