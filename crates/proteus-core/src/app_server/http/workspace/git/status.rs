@@ -100,6 +100,39 @@ pub(crate) fn changes_summary(root: &Path) -> Result<ChangesSummary> {
     })
 }
 
+#[derive(Default, Serialize)]
+pub(crate) struct ChangesPaths {
+    repository: bool,
+    entries: Vec<PathChange>,
+    truncated: bool,
+}
+
+#[derive(Serialize)]
+struct PathChange {
+    path: String,
+    status: &'static str,
+}
+
+/// Paths and decoration states only, without reading diff stats or revisions.
+pub(crate) fn changes_paths(root: &Path) -> Result<ChangesPaths> {
+    if !repository(root)? {
+        return Ok(ChangesPaths::default());
+    }
+    let scan = scan(root, &[".".to_owned()])?;
+    Ok(ChangesPaths {
+        repository: true,
+        entries: scan
+            .entries
+            .into_iter()
+            .map(|entry| PathChange {
+                path: entry.path,
+                status: entry.status,
+            })
+            .collect(),
+        truncated: scan.truncated,
+    })
+}
+
 pub(crate) fn changes(root: &Path) -> Result<Changes> {
     if !repository(root)? {
         return Ok(Changes {

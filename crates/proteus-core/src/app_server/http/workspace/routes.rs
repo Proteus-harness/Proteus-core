@@ -64,6 +64,10 @@ pub(crate) async fn get(
                 Some(_) => anyhow::bail!("unknown changes view"),
             }
         }
+        "/workspace/changes/paths" => {
+            query_param(query, None)?;
+            in_session_root(server_for_query(state, query).await?, git::changes_paths).await?
+        }
         "/workspace/branches" => {
             query_param(query, None)?;
             in_session_root(server_for_query(state, query).await?, git::branches).await?

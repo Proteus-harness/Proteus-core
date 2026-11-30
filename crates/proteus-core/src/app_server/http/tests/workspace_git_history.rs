@@ -16,6 +16,10 @@ fn workspace_git_badge_summary_matches_scoped_changes() {
         json(workspace_git::changes_summary(root).unwrap())["repository"],
         false
     );
+    assert_eq!(
+        json(workspace_git::changes_paths(root).unwrap()),
+        serde_json::json!({"repository": false, "entries": [], "truncated": false})
+    );
     init(root);
     fs::create_dir(root.join("sub")).unwrap();
     fs::write(root.join("sub/tracked"), "first").unwrap();
@@ -31,6 +35,17 @@ fn workspace_git_badge_summary_matches_scoped_changes() {
     fs::write(root.join("sub/new"), "new").unwrap();
     let sub = root.join("sub");
     let full = json(workspace_git::changes(&sub).unwrap());
+    let simple = json(workspace_git::changes_paths(&sub).unwrap());
+    let expected = full["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| serde_json::json!({"path": entry["path"], "status": entry["status"]}))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        simple,
+        serde_json::json!({"repository": true, "entries": expected, "truncated": full["truncated"]})
+    );
     let badge = json(workspace_git::changes_summary(&sub).unwrap());
     assert_eq!(badge["count"], 2);
     assert_eq!(badge["count"], full["entries"].as_array().unwrap().len());

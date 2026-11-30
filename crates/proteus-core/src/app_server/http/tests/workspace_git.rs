@@ -202,7 +202,11 @@ async fn workspace_git_http_requires_auth_and_explicit_live_session() {
     let (state, server, root) = test_state().await;
     init(root.path());
     fs::write(root.path().join("file.txt"), "new\n").unwrap();
-    for endpoint in ["/workspace/changes", "/workspace/diff"] {
+    for endpoint in [
+        "/workspace/changes",
+        "/workspace/changes/paths",
+        "/workspace/diff",
+    ] {
         let unauthorized = route_request(
             state.clone(),
             Request::builder().uri(endpoint).body(empty_body()).unwrap(),
@@ -230,6 +234,15 @@ async fn workspace_git_http_requires_auth_and_explicit_live_session() {
         let body: Value = serde_json::from_slice(&response_bytes(response).await).unwrap();
         if endpoint.ends_with("diff") {
             assert_eq!(body["kind"], "text");
+        } else if endpoint.ends_with("/paths") {
+            assert_eq!(
+                body,
+                serde_json::json!({
+                    "repository": true,
+                    "entries": [{"path": "file.txt", "status": "untracked"}],
+                    "truncated": false,
+                })
+            );
         } else {
             assert_eq!(body["repository"], true);
         }

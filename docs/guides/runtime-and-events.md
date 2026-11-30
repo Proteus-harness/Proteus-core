@@ -961,6 +961,9 @@ store; stdio остаётся привязанным к одной session пр�
     Git-бейджа с полями `repository, branch, detached_head, upstream, ahead,
     behind, count, truncated`. Число изменённых путей ограничено тем же
     пределом, что и список панели. Для detached HEAD возвращается короткий hash.
+  - `GET /workspace/changes/paths?session_dir=<path>` — `{repository, entries, truncated}`.
+    Записи содержат только `{path, status}` для подсветки дерева. Область и
+    лимиты такие же, как у полной выдачи; статистика diff и ревизии не вычисляются.
   - `GET /workspace/changes?session_dir=<path>` — `{repository, branch,
     head, refs_revision, upstream, ahead, behind, added, deleted, entries, truncated}`.
     `branch` — имя текущей ветки или `null` при detached HEAD и вне
