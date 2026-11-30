@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     contracts::WorkflowHistoryUpdate,
     domain::{CallId, MessageId, PartId, ToolCall, ToolResult, new_message_id, new_part_id},
-    model_standard::{CanonicalMessage, ContentPart, MessageRole},
+    model_standard::{
+        CanonicalMessage, CanonicalPart, ContentPart, MessageRole, PartProvenance, PartScope,
+    },
 };
 
 pub const WORKFLOW_HOST_CHECKPOINT_HISTORY_METHOD: &str = "host.history.checkpoint";
@@ -42,6 +44,40 @@ impl WorkflowToolResultBinding {
         message.id = self.message_id;
         message.parts[0].part_id = self.part_id;
         message
+    }
+
+    /// Checks the exact shape produced by `message` without copying the tool output.
+    pub fn matches_message(&self, message: &CanonicalMessage, expected: &ToolResult) -> bool {
+        let CanonicalMessage {
+            id,
+            role,
+            phase,
+            parts,
+            name,
+            tool_call_id,
+            metadata,
+        } = message;
+        let [
+            CanonicalPart {
+                part_id,
+                provenance,
+                scope,
+                payload,
+            },
+        ] = parts.as_slice()
+        else {
+            return false;
+        };
+        *id == self.message_id
+            && *role == MessageRole::Tool
+            && phase.is_none()
+            && name.is_none()
+            && tool_call_id.as_ref() == Some(&self.call_id)
+            && metadata.is_null()
+            && *part_id == self.part_id
+            && *provenance == PartProvenance::Tool
+            && *scope == PartScope::Conversation
+            && matches!(payload, ContentPart::ToolResult { result } if result == expected)
     }
 }
 
@@ -108,6 +144,45 @@ impl WorkflowHistoryRecorder for NoopWorkflowHistoryRecorder {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn borrowed_match_agrees_with_full_canonical_equality() {
+        use crate::model_standard::MessagePhase;
+
+        let binding = WorkflowToolResultBinding::new(ToolCall::new("call", "probe", json!({})));
+        let result =
+            ToolResult::ok("call".into(), "sample output").with_metadata(json!({"duration_ms": 3}));
+        let canonical = binding.message(result.clone());
+        assert!(binding.matches_message(&canonical, &result));
+
+        let mut variants = Vec::new();
+        let mut edit = |change: fn(&mut CanonicalMessage)| {
+            let mut candidate = canonical.clone();
+            change(&mut candidate);
+            variants.push(candidate);
+        };
+        edit(|m| m.id = new_message_id());
+        edit(|m| m.role = MessageRole::Assistant);
+        edit(|m| m.phase = Some(MessagePhase::FinalAnswer));
+        edit(|m| m.name = Some("probe".into()));
+        edit(|m| m.tool_call_id = None);
+        edit(|m| m.metadata = json!({}));
+        edit(|m| m.parts.clear());
+        edit(|m| m.parts.push(m.parts[0].clone()));
+        edit(|m| m.parts[0].part_id = new_part_id());
+        edit(|m| m.parts[0].provenance = PartProvenance::Runtime);
+        edit(|m| m.parts[0].scope = PartScope::Trace);
+        edit(|m| {
+            let ContentPart::ToolResult { result } = &mut m.parts[0].payload else {
+                panic!("expected tool result");
+            };
+            result.metadata = json!({"duration_ms": 4});
+        });
+        for candidate in variants {
+            assert_ne!(candidate, canonical);
+            assert!(!binding.matches_message(&candidate, &result));
+        }
+    }
 
     #[test]
     fn checkpoint_binding_requires_an_explicit_execution_call() {
