@@ -20,7 +20,6 @@ use crate::{
     model_standard::CanonicalMessage,
 };
 
-mod addons;
 mod admission;
 mod builder;
 mod checkpoint;
@@ -314,7 +313,7 @@ impl AgentRuntime {
         })
     }
 
-    async fn snapshot(&self) -> Arc<RuntimeSnapshot> {
+    pub(crate) async fn snapshot(&self) -> Arc<RuntimeSnapshot> {
         self.services.execution_state.read().await.runtime.clone()
     }
 
