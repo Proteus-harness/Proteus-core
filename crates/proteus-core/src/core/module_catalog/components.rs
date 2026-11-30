@@ -4,7 +4,6 @@ use anyhow::{Result, bail};
 use proteus_module_protocol::{ProcessExportBinding, current_process_contract_authority};
 
 use crate::{
-    contracts::{ContextBuilder, Workflow},
     core::AppConfig,
     domain::{ModuleKind, ModuleManifest, SlotId, slot},
     process_adapters::{
@@ -13,7 +12,7 @@ use crate::{
     },
 };
 
-use super::ModuleCatalog;
+use super::{ModuleCatalog, ModuleFactory};
 
 impl ModuleCatalog {
     pub(super) fn register_process_components(&mut self, config: &AppConfig) -> Result<()> {
@@ -62,10 +61,10 @@ impl ModuleCatalog {
         match slot_name.as_str() {
             "model" => {
                 ensure_process_id_is_free(self, slot::MODEL, &module_id)?;
-                self.register_model(
+                self.insert_entry(
                     &module_id,
                     process_manifest(&export, ModuleKind::Model, description),
-                    move |ctx| {
+                    ModuleFactory::Model(Box::new(move |ctx| {
                         Ok(Arc::new(ProcessModel::new(
                             export.clone(),
                             ctx.cwd,
@@ -73,83 +72,79 @@ impl ModuleCatalog {
                             model_timeout_ms,
                             ctx.config.model_ref(),
                         )?))
-                    },
+                    })),
                 );
             }
             "hook" => {
                 ensure_process_id_is_free(self, slot::HOOK, &module_id)?;
-                self.register_module::<dyn crate::contracts::HookHandler>(
-                    slot::HOOK,
+                self.insert_entry(
                     &module_id,
                     process_manifest(&export, ModuleKind::Hook, description),
-                    move |ctx| {
+                    ModuleFactory::Hook(Box::new(move |ctx| {
                         Ok(Arc::new(crate::process_adapters::ProcessHookAdapter::new(
                             export.clone(),
                             ctx.cwd,
                             ctx.config.runtime.workflow_timeout_ms,
                         )?))
-                    },
+                    })),
                 );
             }
             "tool" => self.process_tools.push(export),
             "context_provider" => self.process_context_providers.push(export),
             "context" => {
                 ensure_process_id_is_free(self, slot::CONTEXT, &module_id)?;
-                self.register_module::<dyn ContextBuilder>(
-                    slot::CONTEXT,
+                self.insert_entry(
                     &module_id,
                     process_manifest(&export, ModuleKind::Context, description),
-                    move |ctx| {
+                    ModuleFactory::Context(Box::new(move |ctx| {
                         Ok(Arc::new(ProcessContextBuilder::new(
                             export.clone(),
                             ctx.cwd,
                             ctx.context_providers.to_vec(),
                         )?))
-                    },
+                    })),
                 );
             }
             "policy" => {
                 ensure_process_id_is_free(self, slot::POLICY, &module_id)?;
-                self.register_policy(
+                self.insert_entry(
                     &module_id,
                     process_manifest(&export, ModuleKind::Policy, description),
-                    move |ctx| {
+                    ModuleFactory::Policy(Box::new(move |ctx| {
                         Ok(Arc::new(ProcessApprovalPolicy::new(
                             export.clone(),
                             ctx.cwd,
                         )?))
-                    },
+                    })),
                 );
             }
             "session_storage" => {
                 ensure_process_id_is_free(self, slot::SESSION_STORAGE, &module_id)?;
-                self.register_module::<dyn crate::contracts::SessionStorage>(
-                    slot::SESSION_STORAGE,
+                self.insert_entry(
                     &module_id,
                     process_manifest(&export, ModuleKind::SessionStorage, description),
-                    move |ctx| {
+                    ModuleFactory::SessionStorage(Box::new(move |ctx| {
                         Ok(Arc::new(
                             crate::process_adapters::ProcessSessionStorage::new(
                                 export.clone(),
                                 ctx.cwd,
                             )?,
                         ))
-                    },
+                    })),
                 );
             }
             "workflow" => {
                 ensure_process_id_is_free(self, slot::WORKFLOW, &module_id)?;
-                self.register_module::<dyn Workflow>(
-                    slot::WORKFLOW,
+                self.insert_entry(
                     &module_id,
                     process_manifest(&export, ModuleKind::Workflow, description),
-                    move |ctx| {
+                    ModuleFactory::Workflow(Box::new(move |ctx| {
                         Ok(Arc::new(ProcessWorkflowAdapter::new(
                             export.clone(),
                             ctx.cwd,
                             ctx.config.runtime.workflow_timeout_ms,
                         )?))
-                    },
+                    })),
                 );
             }
             unsupported => bail!(

@@ -1,12 +1,12 @@
-use std::{any::Any, collections::HashMap, path::Path, sync::Arc};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 mod components;
 mod tools;
 
 use crate::{
-    contracts::{ApprovalPolicy, ContextBuilder, Model, SessionStorage, Workflow},
+    contracts::{ApprovalPolicy, ContextBuilder, HookHandler, Model, SessionStorage, Workflow},
     core::{AppConfig, ModelConfig},
     domain::{ModuleKind, ModuleManifest, SlotId, slot},
     process_adapters::{ProcessContextProvider, ProcessExportConfig},
@@ -34,53 +34,42 @@ pub struct ModelBuildContext<'a> {
     pub cwd: &'a Path,
 }
 
-/// Унифицированный вход для всех build-функций модулей. Разные slot'ы
-/// требуют разный контекст (ядро / policy / model); enum объединяет их
-/// для того, чтобы в Registry можно было хранить одну фабрику любого slot.
-pub enum ModuleBuildInput<'a, 'b: 'a> {
-    Module(&'a ModuleBuildContext<'b>),
-    Policy(&'a PolicyBuildContext<'b>),
-    Model(&'a ModelBuildContext<'b>),
+// The catalog has a fixed set of host factory slots. The process implementations
+// remain independently selectable by ID, but each factory delivers its typed Arc.
+type ModuleBuilder<T> =
+    Box<dyn for<'a> Fn(&ModuleBuildContext<'a>) -> Result<Arc<T>> + Send + Sync>;
+
+enum ModuleFactory {
+    Model(Box<dyn for<'a> Fn(&ModelBuildContext<'a>) -> Result<Arc<dyn Model>> + Send + Sync>),
+    Hook(ModuleBuilder<dyn HookHandler>),
+    Context(ModuleBuilder<dyn ContextBuilder>),
+    Policy(
+        Box<
+            dyn for<'a> Fn(&PolicyBuildContext<'a>) -> Result<Arc<dyn ApprovalPolicy>>
+                + Send
+                + Sync,
+        >,
+    ),
+    SessionStorage(ModuleBuilder<dyn SessionStorage>),
+    Workflow(ModuleBuilder<dyn Workflow>),
 }
 
-impl<'a, 'b: 'a> ModuleBuildInput<'a, 'b> {
-    pub fn module(&self) -> Result<&'a ModuleBuildContext<'b>> {
+impl ModuleFactory {
+    fn slot(&self) -> SlotId {
         match self {
-            Self::Module(ctx) => Ok(ctx),
-            _ => bail!("expected ModuleBuildInput::Module"),
-        }
-    }
-
-    pub fn policy(&self) -> Result<&'a PolicyBuildContext<'b>> {
-        match self {
-            Self::Policy(ctx) => Ok(ctx),
-            _ => bail!("expected ModuleBuildInput::Policy"),
-        }
-    }
-
-    pub fn model(&self) -> Result<&'a ModelBuildContext<'b>> {
-        match self {
-            Self::Model(config) => Ok(config),
-            _ => bail!("expected ModuleBuildInput::Model"),
+            Self::Model(_) => slot::MODEL,
+            Self::Hook(_) => slot::HOOK,
+            Self::Context(_) => slot::CONTEXT,
+            Self::Policy(_) => slot::POLICY,
+            Self::SessionStorage(_) => slot::SESSION_STORAGE,
+            Self::Workflow(_) => slot::WORKFLOW,
         }
     }
 }
-
-/// Type-erased фабрика модуля. Возвращает `Arc<dyn Any + Send + Sync>`,
-/// который потребитель downcast'ит в правильный `Arc<dyn Trait>`.
-///
-/// Безопасность downcast обеспечивается тем, что фабрика строится внутри
-/// typed регистрационного хелпера (register_module и подобные),
-/// который контролирует соответствие SlotId и возвращаемого типа.
-type ErasedFactory = Box<
-    dyn for<'a, 'b> Fn(&ModuleBuildInput<'a, 'b>) -> Result<Arc<dyn Any + Send + Sync>>
-        + Send
-        + Sync,
->;
 
 struct ModuleEntry {
     manifest: ModuleManifest,
-    factory: ErasedFactory,
+    factory: ModuleFactory,
 }
 
 /// Единый каталог реализаций модулей. Все host-defined slot'ы хранятся в
@@ -106,17 +95,13 @@ impl ModuleCatalog {
         &self,
         ids: &[String],
         ctx: &ModuleBuildContext<'_>,
-    ) -> Result<Vec<(String, Arc<dyn crate::contracts::HookHandler>)>> {
+    ) -> Result<Vec<(String, Arc<dyn HookHandler>)>> {
         ids.iter()
             .map(|id| {
-                Ok((
-                    id.clone(),
-                    self.build_typed::<dyn crate::contracts::HookHandler>(
-                        slot::HOOK,
-                        id,
-                        &ModuleBuildInput::Module(ctx),
-                    )?,
-                ))
+                let ModuleFactory::Hook(build) = self.factory(slot::HOOK, id)? else {
+                    return Err(factory_type_mismatch(slot::HOOK, id));
+                };
+                Ok((id.clone(), build(ctx)?))
             })
             .collect()
     }
@@ -127,66 +112,9 @@ impl ModuleCatalog {
         Ok(catalog)
     }
 
-    /// Регистрирует модуль в slot, принимающем `ModuleBuildContext`.
-    /// Typed wrapper: factory возвращает `Arc<dyn T>`, который стирается
-    /// в `Arc<dyn Any + Send + Sync>` для хранения.
-    fn register_module<T>(
-        &mut self,
-        slot_id: SlotId,
-        module_id: &str,
-        manifest: ModuleManifest,
-        build: impl for<'a> Fn(&ModuleBuildContext<'a>) -> Result<Arc<T>> + Send + Sync + 'static,
-    ) where
-        T: ?Sized + Send + Sync + 'static,
-    {
-        let erased: ErasedFactory = Box::new(move |input| {
-            let ctx = input.module()?;
-            let instance = build(ctx)?;
-            Ok(arc_to_any(instance))
-        });
-        self.insert_entry(slot_id, module_id, manifest, erased);
-    }
-
-    fn register_model(
-        &mut self,
-        module_id: &str,
-        manifest: ModuleManifest,
-        build: impl for<'a> Fn(&ModelBuildContext<'a>) -> Result<Arc<dyn Model>> + Send + Sync + 'static,
-    ) {
-        let erased: ErasedFactory = Box::new(move |input| {
-            let config = input.model()?;
-            let instance = build(config)?;
-            Ok(arc_to_any(instance))
-        });
-        self.insert_entry(slot::MODEL, module_id, manifest, erased);
-    }
-
-    fn register_policy(
-        &mut self,
-        module_id: &str,
-        manifest: ModuleManifest,
-        build: impl for<'a> Fn(&PolicyBuildContext<'a>) -> Result<Arc<dyn ApprovalPolicy>>
-        + Send
-        + Sync
-        + 'static,
-    ) {
-        let erased: ErasedFactory = Box::new(move |input| {
-            let ctx = input.policy()?;
-            let instance = build(ctx)?;
-            Ok(arc_to_any(instance))
-        });
-        self.insert_entry(slot::POLICY, module_id, manifest, erased);
-    }
-
-    fn insert_entry(
-        &mut self,
-        slot_id: SlotId,
-        module_id: &str,
-        manifest: ModuleManifest,
-        factory: ErasedFactory,
-    ) {
+    fn insert_entry(&mut self, module_id: &str, manifest: ModuleManifest, factory: ModuleFactory) {
         self.entries.insert(
-            (slot_id, module_id.to_owned()),
+            (factory.slot(), module_id.to_owned()),
             ModuleEntry { manifest, factory },
         );
     }
@@ -258,17 +186,11 @@ impl ModuleCatalog {
             .map(|entry| &entry.manifest)
     }
 
-    fn build_typed<T>(&self, slot_id: SlotId, id: &str, input: &ModuleBuildInput) -> Result<Arc<T>>
-    where
-        T: ?Sized + Send + Sync + 'static,
-    {
-        let entry = self
-            .entries
-            .get(&(slot_id.clone(), id.to_owned()))
-            .ok_or_else(|| anyhow::anyhow!("unsupported {} module: {}", slot_id, id))?;
-        let erased = (entry.factory)(input)?;
-        any_to_arc::<T>(erased)
-            .ok_or_else(|| anyhow::anyhow!("module {} in slot {} has unexpected type", id, slot_id))
+    fn factory(&self, slot: SlotId, id: &str) -> Result<&ModuleFactory> {
+        self.entries
+            .get(&(slot.clone(), id.to_owned()))
+            .map(|entry| &entry.factory)
+            .ok_or_else(|| anyhow::anyhow!("unsupported {} module: {}", slot, id))
     }
 
     pub fn build_model_adapter(
@@ -277,14 +199,13 @@ impl ModuleCatalog {
         cwd: &Path,
     ) -> Result<Arc<dyn Model>> {
         let provider = model_config.provider.as_str();
-        self.build_typed::<dyn Model>(
-            slot::MODEL,
-            provider,
-            &ModuleBuildInput::Model(&ModelBuildContext {
-                config: model_config,
-                cwd,
-            }),
-        )
+        let ModuleFactory::Model(build) = self.factory(slot::MODEL, provider)? else {
+            return Err(factory_type_mismatch(slot::MODEL, provider));
+        };
+        build(&ModelBuildContext {
+            config: model_config,
+            cwd,
+        })
     }
 
     pub(crate) fn build_context(
@@ -292,11 +213,10 @@ impl ModuleCatalog {
         module: &str,
         ctx: &ModuleBuildContext<'_>,
     ) -> Result<Arc<dyn ContextBuilder>> {
-        self.build_typed::<dyn ContextBuilder>(
-            slot::CONTEXT,
-            module,
-            &ModuleBuildInput::Module(ctx),
-        )
+        let ModuleFactory::Context(build) = self.factory(slot::CONTEXT, module)? else {
+            return Err(factory_type_mismatch(slot::CONTEXT, module));
+        };
+        build(ctx)
     }
 
     /// Build only the explicitly selected persistence service. This bootstrap
@@ -322,11 +242,11 @@ impl ModuleCatalog {
         module: &str,
         ctx: &ModuleBuildContext<'_>,
     ) -> Result<Arc<dyn SessionStorage>> {
-        self.build_typed::<dyn SessionStorage>(
-            slot::SESSION_STORAGE,
-            module,
-            &ModuleBuildInput::Module(ctx),
-        )
+        let ModuleFactory::SessionStorage(build) = self.factory(slot::SESSION_STORAGE, module)?
+        else {
+            return Err(factory_type_mismatch(slot::SESSION_STORAGE, module));
+        };
+        build(ctx)
     }
 
     pub(crate) fn build_policy(
@@ -334,7 +254,10 @@ impl ModuleCatalog {
         module: &str,
         ctx: &PolicyBuildContext<'_>,
     ) -> Result<Arc<dyn ApprovalPolicy>> {
-        self.build_typed::<dyn ApprovalPolicy>(slot::POLICY, module, &ModuleBuildInput::Policy(ctx))
+        let ModuleFactory::Policy(build) = self.factory(slot::POLICY, module)? else {
+            return Err(factory_type_mismatch(slot::POLICY, module));
+        };
+        build(ctx)
     }
 
     pub(crate) fn build_workflow(
@@ -342,28 +265,15 @@ impl ModuleCatalog {
         module: &str,
         ctx: &ModuleBuildContext<'_>,
     ) -> Result<Arc<dyn Workflow>> {
-        self.build_typed::<dyn Workflow>(slot::WORKFLOW, module, &ModuleBuildInput::Module(ctx))
+        let ModuleFactory::Workflow(build) = self.factory(slot::WORKFLOW, module)? else {
+            return Err(factory_type_mismatch(slot::WORKFLOW, module));
+        };
+        build(ctx)
     }
 }
 
-/// Преобразует `Arc<T: ?Sized>` в `Arc<dyn Any + Send + Sync>` через
-/// промежуточную обёртку. Это единственный способ стереть `?Sized` тип.
-fn arc_to_any<T>(value: Arc<T>) -> Arc<dyn Any + Send + Sync>
-where
-    T: ?Sized + Send + Sync + 'static,
-{
-    Arc::new(value) as Arc<dyn Any + Send + Sync>
-}
-
-/// Обратное преобразование: downcast обёртки в `Arc<T: ?Sized>`.
-fn any_to_arc<T>(erased: Arc<dyn Any + Send + Sync>) -> Option<Arc<T>>
-where
-    T: ?Sized + Send + Sync + 'static,
-{
-    erased
-        .downcast::<Arc<T>>()
-        .ok()
-        .map(|boxed| (*boxed).clone())
+fn factory_type_mismatch(slot: SlotId, id: &str) -> anyhow::Error {
+    anyhow::anyhow!("module {} in slot {} has unexpected type", id, slot)
 }
 
 impl Default for ModuleCatalog {
@@ -376,30 +286,72 @@ impl Default for ModuleCatalog {
 impl ModuleCatalog {
     pub(crate) fn register_test_context(&mut self, id: &str, module: Arc<dyn ContextBuilder>) {
         let factory = move |_ctx: &ModuleBuildContext<'_>| Ok(Arc::clone(&module));
-        self.register_module::<dyn ContextBuilder>(
-            slot::CONTEXT,
+        self.insert_entry(
             id,
             ModuleManifest::builtin(id, ModuleKind::Context, &["test_only"]),
-            factory,
+            ModuleFactory::Context(Box::new(factory)),
         );
     }
 
     pub(crate) fn register_test_workflow(&mut self, id: &str, module: Arc<dyn Workflow>) {
         let factory = move |_ctx: &ModuleBuildContext<'_>| Ok(Arc::clone(&module));
-        self.register_module::<dyn Workflow>(
-            slot::WORKFLOW,
+        self.insert_entry(
             id,
             ModuleManifest::builtin(id, ModuleKind::Workflow, &["test_only"]),
-            factory,
+            ModuleFactory::Workflow(Box::new(factory)),
         );
     }
 
     pub(crate) fn register_test_policy(&mut self, id: &str, module: Arc<dyn ApprovalPolicy>) {
         let factory = move |_ctx: &PolicyBuildContext<'_>| Ok(Arc::clone(&module));
-        self.register_policy(
+        self.insert_entry(
             id,
             ModuleManifest::builtin(id, ModuleKind::Policy, &["test_only"]),
-            factory,
+            ModuleFactory::Policy(Box::new(factory)),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_id_selects_the_factory_of_the_requested_slot() {
+        let mut catalog = ModuleCatalog::new();
+        let id = "same-id";
+        catalog.insert_entry(
+            id,
+            ModuleManifest::builtin(id, ModuleKind::Context, &["test_only"]),
+            ModuleFactory::Context(Box::new(|_| anyhow::bail!("context fixture"))),
+        );
+        catalog.insert_entry(
+            id,
+            ModuleManifest::builtin(id, ModuleKind::Workflow, &["test_only"]),
+            ModuleFactory::Workflow(Box::new(|_| anyhow::bail!("workflow fixture"))),
+        );
+        let config = AppConfig::default();
+        let ctx = ModuleBuildContext {
+            config: &config,
+            cwd: Path::new("."),
+            context_providers: &[],
+        };
+        assert_eq!(
+            catalog.build_context(id, &ctx).err().unwrap().to_string(),
+            "context fixture"
+        );
+        assert_eq!(
+            catalog.build_workflow(id, &ctx).err().unwrap().to_string(),
+            "workflow fixture"
+        );
+        assert!(
+            catalog
+                .build_policy(id, &PolicyBuildContext { cwd: ctx.cwd })
+                .err()
+                .unwrap()
+                .to_string()
+                .starts_with("unsupported ")
+        );
+        assert_eq!(catalog.entry_summaries().len(), 2);
     }
 }
