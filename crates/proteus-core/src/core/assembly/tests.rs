@@ -141,9 +141,13 @@ fn missing_selection_blocks_prepared_assembly_before_module_build() {
             && check.message.contains("context/missing-context")
     }));
 
+    let inferred = PreparedAssembly::from_config(config.clone(), PathBuf::from("."), None)
+        .err()
+        .expect("invalid plan must block runtime assembly with an inferred catalog");
     let error = PreparedAssembly::from_catalog(config, PathBuf::from("."), None, catalog)
         .err()
-        .expect("invalid plan must block runtime assembly");
+        .expect("invalid plan must block runtime assembly with a supplied catalog");
+    assert_eq!(error.to_string(), inferred.to_string());
     assert!(
         error
             .to_string()

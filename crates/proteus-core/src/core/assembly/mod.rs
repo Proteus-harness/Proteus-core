@@ -243,10 +243,7 @@ impl PreparedAssembly {
         config_path: Option<&Path>,
         catalog: ModuleCatalog,
     ) -> Result<Self> {
-        let plan = AssemblyPlan::resolve(config, config_path, cwd, &catalog)?;
-        plan.ensure_valid()?;
-        let registry = RuntimeRegistry::from_plan(&plan, catalog)?;
-        Ok(Self { plan, registry })
+        Self::from_catalog_with_storage(config.into(), cwd, config_path, Some(catalog), None)
     }
 
     pub(crate) fn from_catalog_with_storage(
@@ -261,8 +258,7 @@ impl PreparedAssembly {
             None => ModuleCatalog::from_config(&config)?,
         };
         let plan = AssemblyPlan::resolve_shared(config, config_path, cwd, &catalog)?;
-        plan.ensure_valid()?;
-        let registry = RuntimeRegistry::from_plan_with_storage(&plan, catalog, storage)?;
+        let registry = RuntimeRegistry::from_plan(&plan, catalog, storage)?;
         Ok(Self { plan, registry })
     }
 

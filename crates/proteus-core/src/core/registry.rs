@@ -183,11 +183,7 @@ impl RuntimeRegistry {
         )
     }
 
-    pub(crate) fn from_plan(plan: &AssemblyPlan, catalog: ModuleCatalog) -> Result<Self> {
-        Self::from_plan_with_storage(plan, catalog, None)
-    }
-
-    pub(crate) fn from_plan_with_storage(
+    pub(crate) fn from_plan(
         plan: &AssemblyPlan,
         catalog: ModuleCatalog,
         storage: Option<super::StorageService>,
