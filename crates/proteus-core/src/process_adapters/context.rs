@@ -30,9 +30,11 @@ use super::{
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
+type ContextProviders = Arc<[(String, Arc<dyn RepoAwareContextProvider>)]>;
+
 pub struct ProcessContextBuilder {
     client: Arc<ProcessExportClient>,
-    providers: Vec<(String, Arc<dyn RepoAwareContextProvider>)>,
+    providers: ContextProviders,
 }
 
 impl ProcessContextBuilder {
@@ -49,7 +51,7 @@ impl ProcessContextBuilder {
                 workspace,
                 DEFAULT_TIMEOUT_MS,
             )?),
-            providers,
+            providers: providers.into(),
         })
     }
 }
@@ -63,8 +65,8 @@ impl ContextBuilder for ProcessContextBuilder {
         };
         let cancellation = input.scope.cancellation.clone();
         let dispatcher: Arc<dyn AsyncHostRequestDispatcher> = Arc::new(ContextDispatcher {
-            input,
-            providers: self.providers.clone(),
+            input: Arc::new(input),
+            providers: Arc::clone(&self.providers),
         });
         let response: ProcessContextResponse = self
             .client
@@ -80,8 +82,8 @@ impl ContextBuilder for ProcessContextBuilder {
 }
 
 struct ContextDispatcher {
-    input: ContextBuildInput,
-    providers: Vec<(String, Arc<dyn RepoAwareContextProvider>)>,
+    input: Arc<ContextBuildInput>,
+    providers: ContextProviders,
 }
 
 impl AsyncHostRequestDispatcher for ContextDispatcher {
@@ -105,7 +107,7 @@ impl AsyncHostRequestDispatcher for ContextDispatcher {
                     );
                     return Box::pin(async move { Err(error) });
                 };
-                let context = self.input.clone();
+                let context = Arc::clone(&self.input);
                 Box::pin(
                     async move { host_result(provider.provide(input, &context).await, &method) },
                 )
