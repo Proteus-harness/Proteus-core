@@ -496,3 +496,80 @@ async fn route_pending_returns_current_pending_requests_with_auth_and_cors() {
     assert_eq!(pending.user_inputs[0].request_id, request_id);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn dedicated_setters_match_addressed_request_responses() {
+    let (state, server, _workspace) = test_state().await;
+    let session_dir = server.session_dir_path().unwrap();
+    let addressed_request = session_uri("/request", &server);
+    for (route, field, command, value, accepted) in [
+        ("/mode", "mode", "set_permission_mode", json!("plan"), true),
+        (
+            "/model",
+            "model",
+            "set_model",
+            json!("deepseek-v4-pro"),
+            true,
+        ),
+        (
+            "/effort",
+            "effort",
+            "set_reasoning_effort",
+            json!("high"),
+            true,
+        ),
+        (
+            "/reasoning",
+            "enabled",
+            "set_reasoning_enabled",
+            json!(false),
+            true,
+        ),
+        (
+            "/effort",
+            "effort",
+            "set_reasoning_effort",
+            Value::Null,
+            true,
+        ),
+        ("/model", "model", "set_model", json!(" "), false),
+    ] {
+        let mut body = json!({"id":"parity-fixture"});
+        body[field] = value;
+        let mut alias = body.clone();
+        alias["session_dir"] = json!(&session_dir);
+        let alias = route_request(state.clone(), authed_json_request(route, alias))
+            .await
+            .unwrap();
+        assert_eq!(alias.status(), StatusCode::OK, "{route}");
+
+        body["type"] = json!(command);
+        let canonical = route_request(state.clone(), authed_json_request(&addressed_request, body))
+            .await
+            .unwrap();
+        assert_eq!(canonical.status(), StatusCode::OK, "{command}");
+        let alias = response_bytes(alias).await;
+        assert_eq!(alias, response_bytes(canonical).await, "{route}");
+        let output: Value = serde_json::from_slice(&alias).unwrap();
+        assert_eq!(output["id"], "parity-fixture");
+        assert_eq!(output["ok"], accepted);
+    }
+
+    // A valid query address may not overwrite the dedicated setter's body.
+    let wrong = route_request(
+        state.clone(),
+        authed_json_request(
+            &session_uri("/mode", &server),
+            json!({"id":"wrong-address","mode":"normal","session_dir":"relative"}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(wrong.status(), StatusCode::OK);
+    assert!(matches!(
+        response_output(wrong).await,
+        StdioOutput::Response { id: Some(id), ok: false, .. } if id == "wrong-address"
+    ));
+    assert_eq!(server.permission_mode().await, PermissionMode::Plan);
+    server.shutdown().await;
+}

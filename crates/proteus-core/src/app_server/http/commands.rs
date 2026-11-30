@@ -8,7 +8,6 @@ use crate::{
     app_server::{AppServerHandle, StdioOutput, StdioRequest},
     contracts::CancellationToken,
     core::SteeringQueueReceipt,
-    domain::PermissionMode,
 };
 
 use super::{config::new_request_id, sessions::server_for_session, state::HttpAppState};
@@ -245,19 +244,16 @@ fn queued_response_with_request_id(receipt: &SteeringQueueReceipt, request_id: &
     response
 }
 
-pub(super) async fn execute_set_permission_mode(
+/// The dedicated HTTP setters get session identity from their typed body.
+pub(super) async fn execute_addressed_request(
     state: &HttpAppState,
-    id: Option<String>,
-    mode: PermissionMode,
+    request: StdioRequest,
     session_dir: PathBuf,
 ) -> StdioOutput {
-    let result = async {
-        let server = server_for_session(state, session_dir).await?;
-        server.set_permission_mode(mode).await?;
-        Ok(Some(json!({ "mode": mode })))
+    match server_for_session(state, session_dir).await {
+        Ok(server) => execute_session_request(state, &server, request).await,
+        Err(error) => command_response(request.id(), Err(error)),
     }
-    .await;
-    command_response(id, result)
 }
 
 pub(super) async fn execute_set_session_setting(
@@ -280,53 +276,6 @@ pub(super) async fn execute_set_session_setting(
     }
     .await;
     command_response(command.id, result)
-}
-
-pub(super) async fn execute_set_model(
-    state: &HttpAppState,
-    id: Option<String>,
-    model: String,
-    session_dir: PathBuf,
-) -> StdioOutput {
-    let result = async {
-        let server = server_for_session(state, session_dir).await?;
-        server.set_model_name(model.clone()).await?;
-        Ok(Some(
-            json!({ "model": model, "config": server.config_summary().await }),
-        ))
-    }
-    .await;
-    command_response(id, result)
-}
-
-pub(super) async fn execute_set_reasoning_effort(
-    state: &HttpAppState,
-    id: Option<String>,
-    effort: Option<String>,
-    session_dir: PathBuf,
-) -> StdioOutput {
-    let result = async {
-        let server = server_for_session(state, session_dir).await?;
-        server.set_reasoning_effort(effort.clone()).await?;
-        Ok(Some(json!({ "effort": effort })))
-    }
-    .await;
-    command_response(id, result)
-}
-
-pub(super) async fn execute_set_reasoning_enabled(
-    state: &HttpAppState,
-    id: Option<String>,
-    enabled: bool,
-    session_dir: PathBuf,
-) -> StdioOutput {
-    let result = async {
-        let server = server_for_session(state, session_dir).await?;
-        server.set_reasoning_enabled(enabled).await?;
-        Ok(Some(json!({ "enabled": enabled })))
-    }
-    .await;
-    command_response(id, result)
 }
 
 pub(super) async fn shutdown_all_servers(state: &HttpAppState) {

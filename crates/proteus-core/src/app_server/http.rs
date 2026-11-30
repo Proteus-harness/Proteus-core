@@ -38,9 +38,8 @@ use super::runs::SendDispatch;
 #[cfg(test)]
 use commands::spawn_send_run;
 use commands::{
-    command_response, execute_app_request, execute_send, execute_send_async, execute_set_model,
-    execute_set_permission_mode, execute_set_reasoning_effort, execute_set_reasoning_enabled,
-    execute_set_session_setting,
+    command_response, execute_addressed_request, execute_app_request, execute_send,
+    execute_send_async, execute_set_session_setting,
 };
 pub use config::HttpServerConfig;
 use lifecycle::{execute_delete_session, execute_new_session, execute_resume};
@@ -333,10 +332,12 @@ where
         }
         (Method::POST, "/mode") => match read_json::<SetPermissionModeRequest, _>(request).await {
             Ok(command) => {
-                let output = execute_set_permission_mode(
+                let output = execute_addressed_request(
                     &state,
-                    command.id,
-                    command.mode,
+                    StdioRequest::SetPermissionMode {
+                        id: command.id,
+                        mode: command.mode,
+                    },
                     command.session_dir,
                 )
                 .await;
@@ -346,8 +347,15 @@ where
         },
         (Method::POST, "/model") => match read_json::<SetModelRequest, _>(request).await {
             Ok(command) => {
-                let output =
-                    execute_set_model(&state, command.id, command.model, command.session_dir).await;
+                let output = execute_addressed_request(
+                    &state,
+                    StdioRequest::SetModel {
+                        id: command.id,
+                        model: command.model,
+                    },
+                    command.session_dir,
+                )
+                .await;
                 json_response(StatusCode::OK, &output)
             }
             Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
@@ -355,10 +363,12 @@ where
         (Method::POST, "/effort") => match read_json::<SetReasoningEffortRequest, _>(request).await
         {
             Ok(command) => {
-                let output = execute_set_reasoning_effort(
+                let output = execute_addressed_request(
                     &state,
-                    command.id,
-                    command.effort,
+                    StdioRequest::SetReasoningEffort {
+                        id: command.id,
+                        effort: command.effort,
+                    },
                     command.session_dir,
                 )
                 .await;
@@ -369,10 +379,12 @@ where
         (Method::POST, "/reasoning") => {
             match read_json::<SetReasoningEnabledRequest, _>(request).await {
                 Ok(command) => {
-                    let output = execute_set_reasoning_enabled(
+                    let output = execute_addressed_request(
                         &state,
-                        command.id,
-                        command.enabled,
+                        StdioRequest::SetReasoningEnabled {
+                            id: command.id,
+                            enabled: command.enabled,
+                        },
                         command.session_dir,
                     )
                     .await;
