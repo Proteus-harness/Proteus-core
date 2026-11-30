@@ -34,6 +34,19 @@ def selected_packages(args):
     return packages
 
 
+def core_lib_only(args):
+    cargo_args = args[:args.index("--")] if "--" in args else args
+    other_targets = {
+        "--all", "--workspace", "--all-targets", "--bin", "--bins", "--test", "--tests",
+        "--example", "--examples", "--bench", "--benches", "--doc",
+    }
+    return (
+        "--lib" in cargo_args
+        and selected_packages(cargo_args) == ["proteus-core"]
+        and not any(arg.split("=", 1)[0] in other_targets for arg in cargo_args)
+    )
+
+
 def main(args):
     if not args or args == ["--help"]:
         print("Usage: scripts/test.py full [Cargo options]\n"
@@ -51,8 +64,10 @@ def main(args):
     start = time.monotonic()
     core = full or "proteus-core" in selected_packages(args)
     if core:
-        if full or "--test" not in args or any(target in args for target in
-                                              ("config_profiles", "capability_environment", "module_swap")):
+        if full or (not core_lib_only(args) and (
+            "--test" not in args or any(target in args for target in
+                                        ("config_profiles", "capability_environment", "module_swap"))
+        )):
             binaries = build_packages(env=env)
             env["PROTEUS_TEST_MODULE_BINARIES"] = json.dumps(binaries)
             directories = list(dict.fromkeys(str(Path(path).parent) for path in binaries.values()))

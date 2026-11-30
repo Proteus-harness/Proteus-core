@@ -33,6 +33,35 @@ class ConformanceSelection(unittest.TestCase):
         self.assertEqual(json.loads(env["PROTEUS_TEST_MODULE_BINARIES"]),
                          {"session-storage": STORAGE})
 
+    def test_core_lib_does_not_build_the_independent_package_inventory(self):
+        arguments = ["-p", "proteus-core", "--lib", "process_adapters", "--", "--nocapture"]
+        with (patch.object(runner, "resolve", return_value=Path("/fixture/modules")) as resolve,
+              patch.object(runner.subprocess, "check_output",
+                           return_value=json.dumps({"session-storage": STORAGE})) as package):
+            command, packages, reference, env = self.invoke(arguments)
+        self.assertEqual(command, ["cargo", "test", "--locked", *arguments])
+        self.assertEqual((packages, reference), (0, 1))
+        resolve.assert_called_once_with("modules")
+        self.assertEqual(package.call_args.args[0][2:], [
+            "--profile", "dev", "--package", "session-storage", "--print-artifacts"
+        ])
+        self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
+        self.assertNotIn("PROTEUS_TEST_MODULE_BINARIES", env)
+
+    def test_core_mixed_default_and_full_selections_keep_the_inventory(self):
+        for arguments in (
+            ["-p", "proteus-core"],
+            ["-p", "proteus-core", "--", "--lib"],
+            ["-p", "proteus-core", "--lib", "--test=config_profiles"],
+            ["-p", "proteus-core", "--lib", "--test", "module_swap"],
+            ["-p", "proteus-core", "--lib", "--all-targets"],
+            ["full", "--lib"],
+        ):
+            with self.subTest(arguments=arguments):
+                _, packages, reference, env = self.invoke(arguments)
+                self.assertEqual((packages, reference), (1, 1))
+                self.assertIn("PROTEUS_TEST_MODULE_BINARIES", env)
+
     def test_selected_protocol_stays_library_only_by_default(self):
         command, packages, reference, env = self.invoke(["-p", "proteus-module-protocol"])
         self.assertEqual(command, [

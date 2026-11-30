@@ -92,6 +92,9 @@ git diff --check
 `scripts/test.py` принимает обычные Cargo arguments с явным `-p`, а `full`
 выбирает весь workspace. Для локального module/helper выбирайте package или
 filter из матрицы; полный прогон не нужен после каждого изменения.
+Для отдельного `-p proteus-core --lib` runner готовит только reference и
+session-storage, не собирая общий комплект независимых модулей. Полный
+прогон и проверки, которым нужен этот комплект, сохраняют прежнюю подготовку.
 
 Runner готовит reference-модуль из отдельного Proteus-modules через
 `scripts/build_module.py` и передаёт его фактический Cargo artifact path в
