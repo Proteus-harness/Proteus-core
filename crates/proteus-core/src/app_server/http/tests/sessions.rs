@@ -277,6 +277,28 @@ async fn route_send_async_targets_requested_session_after_another_is_created() {
 }
 
 #[tokio::test]
+async fn resolve_session_dir_keeps_live_journal_alias_and_missing_path() {
+    let (state, server, root) = test_state().await;
+    let store = server.runtime.session_store().expect("session store");
+    let directory = store.session_dir().to_owned();
+    let journal = store.journal_path();
+    assert_ne!(journal, directory);
+    assert!(!directory.exists(), "session should be unmaterialized");
+
+    for path in [directory.clone(), journal] {
+        assert_eq!(state.resolve_session_dir(path).await.unwrap(), directory);
+    }
+
+    let missing = root.path().canonicalize().unwrap().join("missing-session");
+    assert_eq!(
+        state.resolve_session_dir(missing.clone()).await.unwrap(),
+        missing
+    );
+    assert!(!directory.exists(), "lookup must not create the session");
+    shutdown_test_servers(&state).await;
+}
+
+#[tokio::test]
 async fn route_resume_reuses_live_session_without_persisted_directory() {
     let cwd = tempfile::tempdir().expect("cwd");
     let config_dir = tempfile::tempdir().expect("config dir");

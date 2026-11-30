@@ -141,12 +141,15 @@ impl HttpAppState {
         let key = session_key(path.clone());
         {
             let servers = self.session_servers.lock().await;
+            if servers.contains_key(&key) {
+                return Ok(key);
+            }
+            // The journal locator is a compatibility alias, not a registry key.
             for (dir, server) in servers.iter() {
-                if *dir == key
-                    || server
-                        .runtime
-                        .session_store()
-                        .is_some_and(|store| session_key(store.journal_path()) == key)
+                if server
+                    .runtime
+                    .session_store()
+                    .is_some_and(|store| session_key(store.journal_path()) == key)
                 {
                     return Ok(dir.clone());
                 }
