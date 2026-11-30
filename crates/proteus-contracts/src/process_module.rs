@@ -170,6 +170,19 @@ pub type PolicyModuleObject = Box<dyn PolicyModule>;
 
 pub trait ContextProviderModule: Send + Sync + 'static {
     fn provide_json(&self, input_json: String) -> ProcessModuleResult<String>;
+
+    /// Typed in-process entry point; existing providers may keep the JSON method.
+    /// This does not change the process protocol or move the wire decoder.
+    fn provide(
+        &self,
+        input: crate::contracts::ProcessContextProviderRequest,
+    ) -> ProcessModuleResult<Vec<crate::domain::ContextChunk>> {
+        let input = serde_json::to_string(&input)
+            .map_err(|error| ProcessModuleError::new(error.to_string()))?;
+        let output = self.provide_json(input)?;
+        serde_json::from_str(&output).map_err(|error| ProcessModuleError::new(error.to_string()))
+    }
+
     fn skill_catalog(
         &self,
         _input: crate::contracts::ProcessSkillCatalogInput,
