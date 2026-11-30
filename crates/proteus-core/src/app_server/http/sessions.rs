@@ -34,25 +34,24 @@ pub(super) async fn session_summaries(
         _ => Ok(Vec::new()),
     })
     .await??;
-    let activity_by_dir = state.activity_by_session_dir().await;
-    let mut seen = HashSet::new();
-    let mut summaries = Vec::new();
+    // Merge against one roster, without holding the directory mutex while
+    // reading activity or history from a session.
+    let live = state.session_servers.lock().await.clone();
+    let mut matched_live = HashSet::new();
+    let mut summaries = stored_summaries;
 
-    for mut summary in stored_summaries {
-        let session_key = canonical_session_key(summary.session_dir.clone());
-        seen.insert(session_key.clone());
-        if let Some(activity) = activity_by_dir.get(&session_key) {
-            summary = summary.with_activity(activity.clone());
+    if !live.is_empty() {
+        for summary in &mut summaries {
+            let session_key = canonical_session_key(summary.session_dir.clone());
+            if let Some((key, server)) = live.get_key_value(&session_key) {
+                matched_live.insert(key);
+                summary.activity = Some(state.activity_for_server(server).await);
+            }
         }
-        summaries.push(summary);
     }
 
-    for server in state.all_servers().await {
-        let Some(session_dir) = server.session_dir_path() else {
-            continue;
-        };
-        let session_key = canonical_session_key(session_dir.clone());
-        if seen.contains(&session_key) {
+    for (session_key, server) in &live {
+        if matched_live.contains(session_key) {
             continue;
         }
         if workspace
@@ -61,15 +60,12 @@ pub(super) async fn session_summaries(
         {
             continue;
         }
-        let activity = state.activity_for_server(&server).await;
-        if let Some(summary) = known_session_summary(&server, &session_dir, activity).await? {
-            seen.insert(session_key);
-            summaries.push(summary);
-        }
+        let Some(session_dir) = server.session_dir_path() else {
+            continue;
+        };
+        let activity = state.activity_for_server(server).await;
+        summaries.push(known_session_summary(server, &session_dir, activity).await?);
     }
-
-    // Canonical keys are only needed while merging live sessions.
-    drop(seen);
     summaries.sort_by(|left, right| {
         right
             .updated_at_ms
@@ -83,7 +79,7 @@ async fn known_session_summary(
     server: &AppServerHandle,
     session_dir: &Path,
     activity: AppSessionActivity,
-) -> Result<Option<AppSessionSummary>> {
+) -> Result<AppSessionSummary> {
     let transcript = server.transcript().await?;
     let message_count = transcript.len();
     let mut summary = AppSessionSummary::new(
@@ -99,7 +95,7 @@ async fn known_session_summary(
         .runtime
         .session_store()
         .and_then(|store| store.parent_session_id());
-    Ok(Some(summary))
+    Ok(summary)
 }
 
 fn transcript_preview(transcript: &[AppTranscriptMessage]) -> Option<String> {

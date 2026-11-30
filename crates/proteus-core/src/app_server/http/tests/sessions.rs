@@ -108,6 +108,94 @@ async fn route_new_session_registers_an_independently_addressable_session() {
 }
 
 #[tokio::test]
+async fn session_summaries_join_durable_activity_and_scope_drafts() {
+    use crate::{
+        core::SessionStore,
+        domain::{new_session_id, new_thread_id},
+        model_standard::{CanonicalMessage, MessageRole},
+    };
+
+    let (state, stored_live, root) = test_state().await;
+    let config_path = root.path().join("config.toml");
+    let foreign_cwd = tempfile::tempdir().unwrap();
+    let storage = state.storage_service().unwrap();
+
+    let store = stored_live.runtime.session_store().unwrap();
+    store
+        .append_history(
+            new_thread_id(),
+            None,
+            &[CanonicalMessage::text(MessageRole::User, "durable preview")],
+        )
+        .await
+        .unwrap();
+    let run = CancellationToken::new();
+    stored_live.register_test_run("live-run", run.clone()).await;
+
+    let cold = SessionStore::new(storage, root.path(), root.path(), new_session_id()).unwrap();
+    cold.append_history(
+        new_thread_id(),
+        None,
+        &[CanonicalMessage::text(MessageRole::User, "cold preview")],
+    )
+    .await
+    .unwrap();
+
+    let draft = AgentAppServer::launch(
+        crate::test_model::config(),
+        root.path().to_path_buf(),
+        Some(&config_path),
+    )
+    .await
+    .unwrap();
+    let foreign = AgentAppServer::launch(
+        crate::test_model::config(),
+        foreign_cwd.path().to_path_buf(),
+        Some(&config_path),
+    )
+    .await
+    .unwrap();
+    state.remember_server(draft.clone()).await;
+    state.remember_server(foreign.clone()).await;
+    assert!(!draft.session_dir_path().unwrap().exists());
+
+    let scoped = super::super::sessions::session_summaries(&state, Some(root.path().to_owned()))
+        .await
+        .unwrap();
+    assert_eq!(scoped.len(), 3);
+    let stored = scoped
+        .iter()
+        .find(|row| row.session_id == stored_live.session_id())
+        .unwrap();
+    assert_eq!(stored.message_count, 1);
+    assert_eq!(stored.preview.as_deref(), Some("durable preview"));
+    assert_eq!(
+        stored.activity.as_ref().unwrap().running_run_ids,
+        ["live-run"]
+    );
+    let cold = scoped
+        .iter()
+        .find(|row| row.session_id == cold.session_id())
+        .unwrap();
+    assert_eq!(cold.preview.as_deref(), Some("cold preview"));
+    assert!(cold.activity.is_none());
+    let row = scoped
+        .iter()
+        .find(|row| row.session_id == draft.session_id())
+        .unwrap();
+    assert_eq!(row.message_count, 0);
+    assert_eq!(row.activity.as_ref().unwrap().status.as_str(), "idle");
+
+    let all = super::super::sessions::session_summaries(&state, None)
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 4);
+    assert!(all.iter().any(|row| row.session_id == foreign.session_id()));
+    run.cancel();
+    shutdown_test_servers(&state).await;
+}
+
+#[tokio::test]
 async fn route_new_session_keeps_background_turn_registered() {
     let cwd = tempfile::tempdir().expect("cwd");
     let config_dir = tempfile::tempdir().expect("config dir");

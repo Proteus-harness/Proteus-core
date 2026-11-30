@@ -203,19 +203,6 @@ impl HttpAppState {
             .await
     }
 
-    pub(super) async fn activity_by_session_dir(&self) -> HashMap<PathBuf, AppSessionActivity> {
-        let mut activity = HashMap::new();
-        for server in self.all_servers().await {
-            if let Some(session_dir) = server.session_dir_path() {
-                activity.insert(
-                    session_key(session_dir),
-                    self.activity_for_server(&server).await,
-                );
-            }
-        }
-        activity
-    }
-
     pub(super) async fn emit_session_activity_for_dir(&self, session_dir: &Path) {
         let Some(server) = self.server_for_session_dir(session_dir).await else {
             return;
