@@ -9,12 +9,12 @@ use crate::{
     domain::PermissionMode,
 };
 
-pub(super) fn render_config_summary(
+fn render_config_summary(
     config: &AppConfig,
     config_path: Option<&Path>,
     cwd: &Path,
     mode: PermissionMode,
-    tools: &[(ToolSource, crate::domain::ToolSpec)],
+    tools: &[ConfigTool],
     module_epoch: crate::core::ModuleEpoch,
 ) -> String {
     let mut lines = Vec::new();
@@ -61,13 +61,10 @@ pub(super) fn render_config_summary(
     if tools.is_empty() {
         lines.push("  (none)".to_owned());
     } else {
-        for (source, spec) in tools {
+        for tool in tools {
             lines.push(format!(
-                "  - {} [{} {:?}] {}",
-                spec.name,
-                source.label(),
-                spec.safety,
-                spec.description
+                "  - {} [{} {}] {}",
+                tool.name, tool.source, tool.safety, tool.description
             ));
         }
     }
@@ -201,7 +198,7 @@ impl super::AppServerHandle {
         } else {
             super::model_selection::local_model_options(config, &model_ref, &reasoning)
         };
-        let tools = snapshot.registry.tools.entries();
+        let registered_tools = registered_tool_summaries(snapshot.registry.tools.entries());
         let session_settings =
             super::session_settings::compose(self, mode, &model_ref, &reasoning, &selection).await;
         selection.models.extend(inactive_options);
@@ -211,7 +208,7 @@ impl super::AppServerHandle {
                 self.config_path.as_deref(),
                 &self.cwd,
                 mode,
-                &tools,
+                &registered_tools,
                 module_epoch,
             ),
             config_path: self.config_path.as_ref().map(|p| p.display().to_string()),
@@ -248,7 +245,7 @@ impl super::AppServerHandle {
                 })
                 .collect(),
             tools_enabled: config.tools.enabled.clone(),
-            registered_tools: registered_tool_summaries(tools),
+            registered_tools,
             components: config
                 .components
                 .iter()
@@ -266,5 +263,40 @@ impl super::AppServerHandle {
             activity: None,
         };
         serde_json::to_value(summary).expect("config summary JSON")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proteus_contracts::app_protocol::config::ConfigSummary;
+
+    #[tokio::test]
+    async fn config_text_and_json_use_the_same_registered_tools() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("config.toml");
+        let mut config = crate::test_model::config();
+        crate::test_model::add_direct_patch_tool(&mut config);
+        config.tools.enabled = vec!["apply_patch".into()];
+        std::fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+        let server =
+            super::super::AgentAppServer::launch(config, root.path().into(), Some(&config_path))
+                .await
+                .unwrap();
+        let summary: ConfigSummary =
+            serde_json::from_value(server.local_config_summary().await).unwrap();
+        assert!(!summary.registered_tools.is_empty());
+        let mut lines = summary.display_text.lines();
+        assert!(lines.by_ref().any(|line| line == "registered tools:"));
+        for tool in &summary.registered_tools {
+            let expected = format!(
+                "  - {} [{} {}] {}",
+                tool.name, tool.source, tool.safety, tool.description
+            );
+            for line in expected.lines() {
+                assert_eq!(lines.next(), Some(line));
+            }
+        }
+        assert!(lines.next().is_none());
+        server.shutdown().await;
     }
 }
