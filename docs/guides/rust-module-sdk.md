@@ -27,6 +27,13 @@ reference-модуля.
 - `contracts` и `protocol` реэкспортируют канонические crates. Используйте их,
   чтобы не смешивать Rust DTO из разных Git/path источников одной библиотеки.
 
+Для standalone worker на ревизии с этой возможностью задайте
+`default-features = false` у `proteus-module-sdk`. Он по-прежнему использует
+те же wire-типы, authority и лимит кадра, но не включает host-брокер через
+SDK. По умолчанию feature `host` сохранена для потребителей публичного
+реэкспорта брокера; включите её явно, если используете этот API. Cargo может
+объединить features, если другая зависимость активирует host для той же ревизии.
+
 Собственная реализация не копирует JSON-RPC dispatch. SDK обслуживает strict
 handshake, generation-scoped IDs, concurrent и nested invocations, маршрутизацию
 ответов host callbacks и адресную отмену. Он извлечён из worker runtime
@@ -89,6 +96,7 @@ stderr. Реализации экспортов вызываются concurrent 
 
 ```bash
 cargo test --locked -p proteus-module-sdk
+cargo test --locked -p proteus-module-sdk --no-default-features
 ```
 
 Tests проверяют настоящий двусторонний wire: handshake, list и detached

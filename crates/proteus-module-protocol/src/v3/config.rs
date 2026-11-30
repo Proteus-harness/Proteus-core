@@ -2,10 +2,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use proteus_process_host::{
-    DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_QUEUED_CONTROL_WRITE_BYTES,
-    DEFAULT_MAX_QUEUED_CONTROL_WRITES, DEFAULT_MAX_QUEUED_WRITE_BYTES, DEFAULT_MAX_QUEUED_WRITES,
-    ProcessTransportLimits, ReceiveLimits,
+    DEFAULT_MAX_QUEUED_CONTROL_WRITE_BYTES, DEFAULT_MAX_QUEUED_CONTROL_WRITES,
+    DEFAULT_MAX_QUEUED_WRITE_BYTES, DEFAULT_MAX_QUEUED_WRITES, ProcessTransportLimits,
+    ReceiveLimits,
 };
+
+use super::transport_config::DEFAULT_COMPONENT_MAX_FRAME_BYTES;
 
 pub const DEFAULT_V3_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_V3_CANCEL_GRACE: Duration = Duration::from_millis(250);
@@ -47,8 +49,8 @@ impl Default for ComponentBrokerOptions {
             notification_limits: ReceiveLimits::new(64, 4 * 1024 * 1024),
             data_writer_capacity: DEFAULT_MAX_QUEUED_WRITES,
             control_writer_capacity: DEFAULT_MAX_QUEUED_CONTROL_WRITES,
-            max_outbound_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
-            max_inbound_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            max_outbound_frame_bytes: DEFAULT_COMPONENT_MAX_FRAME_BYTES,
+            max_inbound_frame_bytes: DEFAULT_COMPONENT_MAX_FRAME_BYTES,
             data_writer_byte_capacity: DEFAULT_MAX_QUEUED_WRITE_BYTES,
             control_writer_byte_capacity: DEFAULT_MAX_QUEUED_CONTROL_WRITE_BYTES,
             root_command_capacity: 64,

@@ -4,8 +4,9 @@ version = "0.1.0-alpha.2"
 edition = "2024"
 
 [features]
-default = []
-conformance-cli = ["dep:clap"]
+default = ["host"]
+host = ["dep:proteus-process-host", "dep:tokio"]
+conformance-cli = ["host", "dep:clap"]
 
 [[bin]]
 name = "proteus-component-conformance"
@@ -14,12 +15,20 @@ required-features = ["conformance-cli"]
 
 [dependencies]
 proteus-contracts = { path = "../proteus-contracts" }
-proteus-process-host = { path = "../proteus-process-host" }
+proteus-process-host = { path = "../proteus-process-host", optional = true }
 anyhow = "1"
 clap = { version = "4", features = ["derive"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt", "sync", "time"] }
+tokio = { version = "1", features = ["rt", "sync", "time"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[[test]]
+name = "broker_v3"
+required-features = ["host"]
+
+[[test]]
+name = "startup_deadline"
+required-features = ["host"]

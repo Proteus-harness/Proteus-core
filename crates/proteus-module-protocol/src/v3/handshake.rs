@@ -6,8 +6,10 @@ use proteus_process_host::{NewlineJsonFraming, ProcessTransport};
 
 use crate::{ProcessComponentBinding, handshake::validate_manifest};
 
-use super::wire::{COMPONENT_PROTOCOL_V3, host_id, initialize_request};
-use super::{ComponentFrame, WireDirection, parse_component_frame, parse_wire_id};
+use super::wire::{host_id, initialize_request};
+use super::{
+    COMPONENT_PROTOCOL_V3, ComponentFrame, WireDirection, parse_component_frame, parse_wire_id,
+};
 
 pub(crate) fn initialize_transport(
     transport: &mut ProcessTransport<NewlineJsonFraming>,

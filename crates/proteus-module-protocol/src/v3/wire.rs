@@ -11,9 +11,6 @@ use crate::ProcessModuleRpcError;
 
 use super::invocation::CancelCause;
 
-pub const COMPONENT_PROTOCOL_V3: &str =
-    proteus_contracts::contracts::PROCESS_COMPONENT_PROTOCOL_VERSION;
-
 pub(crate) type CallbackParams = ProcessModuleCallbackParams;
 pub(crate) type NotificationParams = ProcessModuleNotificationParams;
 

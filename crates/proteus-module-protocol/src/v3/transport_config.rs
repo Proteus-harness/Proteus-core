@@ -1,11 +1,14 @@
 //! One host-owned frame budget shared with a worker before initialization.
 use anyhow::{Context, Result, ensure};
-use proteus_process_host::{DEFAULT_MAX_FRAME_BYTES, ReceiveLimits};
+#[cfg(feature = "host")]
+use proteus_process_host::ReceiveLimits;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "host")]
 use super::ComponentBrokerOptions;
 
 pub const COMPONENT_MAX_FRAME_BYTES_ENV: &str = "PROTEUS_MODULE_MAX_FRAME_BYTES";
+pub(super) const DEFAULT_COMPONENT_MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_COMPONENT_FRAME_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -17,7 +20,7 @@ pub struct ComponentTransportConfig {
 impl Default for ComponentTransportConfig {
     fn default() -> Self {
         Self {
-            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            max_frame_bytes: DEFAULT_COMPONENT_MAX_FRAME_BYTES,
         }
     }
 }
@@ -57,6 +60,7 @@ impl ComponentTransportConfig {
 
     /// Raising one component's frame bound also raises its finite aggregate
     /// queues enough for two maximum-sized frames. Other components are unchanged.
+    #[cfg(feature = "host")]
     pub fn apply(self, mut options: ComponentBrokerOptions) -> Result<ComponentBrokerOptions> {
         self.validate()?;
         let aggregate = self
@@ -79,6 +83,7 @@ impl ComponentTransportConfig {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "host")]
     #[test]
     fn ordinary_defaults_stay_identical_and_an_override_is_component_local() {
         let defaults = ComponentBrokerOptions::default();
@@ -103,6 +108,10 @@ mod tests {
 
     #[test]
     fn launch_environment_is_strictly_positive_and_bounded() {
+        assert_eq!(
+            ComponentTransportConfig::default().max_frame_bytes,
+            8 * 1024 * 1024
+        );
         assert_eq!(
             ComponentTransportConfig::from_environment_value(None).unwrap(),
             ComponentTransportConfig::default()

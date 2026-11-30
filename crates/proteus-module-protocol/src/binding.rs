@@ -1,9 +1,9 @@
 use anyhow::{Result, bail};
 use std::collections::BTreeSet;
 
-use proteus_contracts::contracts::{
-    ProcessComponentExportInitialize, ProcessComponentExportRef, ProcessComponentInitialize,
-};
+use proteus_contracts::contracts::ProcessComponentExportRef;
+#[cfg(feature = "host")]
+use proteus_contracts::contracts::{ProcessComponentExportInitialize, ProcessComponentInitialize};
 use serde_json::Value;
 
 use crate::{ProcessContractAuthority, process_contract_authority};
@@ -44,6 +44,7 @@ impl ProcessExportBinding {
         })
     }
 
+    #[cfg(feature = "host")]
     pub(crate) fn initialize(
         &self,
         authority: ProcessContractAuthority,
@@ -113,6 +114,7 @@ impl ProcessComponentBinding {
             })
     }
 
+    #[cfg(feature = "host")]
     pub(crate) fn initialize(&self) -> Result<ProcessComponentInitialize> {
         let exports = self
             .exports

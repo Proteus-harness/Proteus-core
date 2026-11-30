@@ -1,34 +1,48 @@
-//! Component Runtime v2 / strict wire v3 broker.
-//!
-//! This is the sole configured process-component runtime.
+//! Strict wire v3 and, with the host feature, the process-component broker.
 
+#[cfg(feature = "host")]
 mod broker;
+#[cfg(feature = "host")]
 mod callback_ids;
+#[cfg(feature = "host")]
 mod config;
+#[cfg(feature = "host")]
 mod failure;
 mod frame;
+#[cfg(feature = "host")]
 mod handshake;
+#[cfg(feature = "host")]
 mod invocation;
+#[cfg(feature = "host")]
 mod notification;
+#[cfg(feature = "host")]
 mod pending;
+#[cfg(feature = "host")]
 mod routing;
+#[cfg(feature = "host")]
 mod runtime;
+#[cfg(feature = "host")]
 mod signal;
 mod transport_config;
+#[cfg(feature = "host")]
 mod wire;
 mod wire_id;
 
+#[cfg(feature = "host")]
 pub use broker::{ComponentBroker, ComponentBrokerSnapshot, WeakComponentBroker};
+#[cfg(feature = "host")]
 pub use config::ComponentBrokerOptions;
 pub use frame::{ComponentFrame, parse_component_frame};
+#[cfg(feature = "host")]
 pub use invocation::{
     AsyncHostRequestDispatcher, CancelCause, ComponentBrokerError, ComponentBrokerErrorKind,
     ComponentFailure, ComponentHostRequest, HostRequestFuture, InvocationCancelHandle,
     InvocationHandle, InvocationRef, InvocationTerminal, NoAsyncHostRequests,
 };
+#[cfg(feature = "host")]
 pub use notification::{InvocationNotification, InvocationNotificationReceiver};
+pub use proteus_contracts::contracts::PROCESS_COMPONENT_PROTOCOL_VERSION as COMPONENT_PROTOCOL_V3;
 pub use transport_config::{
     COMPONENT_MAX_FRAME_BYTES_ENV, ComponentTransportConfig, MAX_COMPONENT_FRAME_BYTES,
 };
-pub use wire::COMPONENT_PROTOCOL_V3;
 pub use wire_id::{WireDirection, WireId, parse_wire_id};

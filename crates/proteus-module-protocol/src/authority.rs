@@ -78,6 +78,7 @@ impl ProcessContractAuthority {
         self.module_methods.contains(&method)
     }
 
+    #[cfg(any(feature = "host", test))]
     pub(crate) fn feature_for_module_method(self, method: &str) -> Option<&'static str> {
         self.module_method_features
             .iter()

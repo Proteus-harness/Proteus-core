@@ -1,4 +1,4 @@
-//! Strict host-side runtime for Proteus process modules.
+//! Shared process-module wire types and optional host-side runtime.
 //!
 //! `proteus-process-host` owns only child lifecycle and framing. This crate
 //! adds the versioned module handshake, contract authority, bidirectional
@@ -7,6 +7,7 @@
 
 mod authority;
 mod binding;
+#[cfg(feature = "host")]
 mod handshake;
 mod message;
 pub mod v3;
