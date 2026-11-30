@@ -25,6 +25,7 @@ pub use runtime::{run, serve, serve_with_transport};
 /// Concurrent invocations may call the same export. Shared state must therefore
 /// be synchronized by the implementation. No direct cross-export calls are made.
 pub trait Export: Send + Sync {
+    /// The SDK reads and validates this once before acknowledging initialization.
     fn manifest(&self) -> contracts::contracts::ProcessComponentExportManifest;
 
     fn invoke(

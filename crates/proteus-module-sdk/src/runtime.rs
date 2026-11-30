@@ -15,7 +15,7 @@ use proteus_contracts::contracts::{
     ProcessInvocationLineage, ProcessModuleCancel,
 };
 use proteus_module_protocol::{
-    ProcessModuleRpcError, process_contract_authority,
+    ProcessContractAuthority, ProcessModuleRpcError, process_contract_authority,
     v3::{
         ComponentFrame, ComponentTransportConfig, WireDirection, parse_component_frame,
         parse_wire_id,
@@ -33,7 +33,12 @@ const MAX_ACTIVE_INVOCATIONS: usize = 32;
 
 struct ModuleExports {
     component_id: String,
-    exports: BTreeMap<(String, String), Box<dyn Export>>,
+    exports: BTreeMap<(String, String), BoundExport>,
+}
+
+struct BoundExport {
+    implementation: Box<dyn Export>,
+    authority: &'static ProcessContractAuthority,
 }
 
 #[derive(Clone)]
@@ -107,16 +112,29 @@ pub fn serve_with_transport(
     validate_initialize(&binding)?;
 
     let mut exports = BTreeMap::new();
+    let mut manifests = Vec::with_capacity(binding.exports.len());
     for export in binding.exports {
         let key = (export.slot.clone(), export.module_id.clone());
         let implementation = factory(export.clone())?;
-        validate_export_manifest(&export, &implementation.manifest())?;
-        exports.insert(key, implementation);
+        let manifest = implementation.manifest();
+        validate_export_manifest(&export, &manifest)?;
+        let authority = process_contract_authority(&manifest.slot, &manifest.contract_version)
+            .expect("validated export authority");
+        exports.insert(
+            key,
+            BoundExport {
+                implementation,
+                authority,
+            },
+        );
+        manifests.push(manifest);
     }
+    // Preserve the map's wire order without rebuilding the validated manifests.
+    manifests.sort_unstable_by(|a, b| (&a.slot, &a.module_id).cmp(&(&b.slot, &b.module_id)));
     let manifest = ProcessComponentManifest {
         protocol_version: PROCESS_COMPONENT_PROTOCOL_VERSION.to_owned(),
         component_id: binding.component_id.clone(),
-        exports: exports.values().map(|export| export.manifest()).collect(),
+        exports: manifests,
         metadata: Default::default(),
     };
     let transport = Arc::new(ModuleTransport::new(
@@ -371,16 +389,13 @@ impl ModuleExports {
                     call.export.module_id
                 )
             })?;
-        let manifest = export.manifest();
-        let authority = process_contract_authority(&manifest.slot, &manifest.contract_version)
-            .expect("validated export authority");
-        if !authority.allows_module_method(method) {
+        if !export.authority.allows_module_method(method) {
             bail!(
                 "method {method:?} is not allowed for slot {}",
-                manifest.slot
+                export.authority.slot
             );
         }
-        export.invoke(method, call.params, bridge)
+        export.implementation.invoke(method, call.params, bridge)
     }
 }
 

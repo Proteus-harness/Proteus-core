@@ -2,6 +2,10 @@ mod support;
 
 use std::{
     io::{BufRead, BufReader, Write},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -97,6 +101,12 @@ struct Worker {
 
 impl Worker {
     fn new() -> Self {
+        Self::with_factory(factory)
+    }
+
+    fn with_factory(
+        factory: impl Fn(ProcessComponentExportInitialize) -> Result<Box<dyn Export>> + Send + 'static,
+    ) -> Self {
         let (worker_reader, host_writer) = support::stream();
         let (host_reader, worker_writer) = support::stream();
         let task = thread::spawn(move || {
@@ -535,4 +545,69 @@ fn terminal_feature_negotiation_and_side_control_during_long_invoke() {
     assert_eq!(read(&mut reader)["id"], "h:7:1");
     drop(writer);
     task.join().unwrap().unwrap();
+}
+
+#[test]
+fn manifest_is_validated_and_published_once_per_export() {
+    use proteus_module_sdk::{
+        contracts::contracts::ProcessComponentExportManifest, hosts::HostBridge,
+    };
+
+    struct CountManifest {
+        inner: ToolExport<Probe>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Export for CountManifest {
+        fn manifest(&self) -> ProcessComponentExportManifest {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.manifest()
+        }
+
+        fn invoke(&self, method: &str, params: Value, host: &HostBridge) -> Result<Value> {
+            self.inner.invoke(method, params, host)
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let factory_calls = Arc::clone(&calls);
+    let mut worker = Worker::with_factory(move |binding| {
+        Ok(Box::new(CountManifest {
+            inner: ToolExport::new(binding, Probe)?,
+            calls: Arc::clone(&factory_calls),
+        }))
+    });
+    let other = ProcessComponentExportInitialize::new(
+        "tool",
+        "other",
+        "v7",
+        ProcessModuleComposition::OrderedMany,
+        json!({}),
+        Vec::<String>::new(),
+    );
+    let expected = [&other, &binding()]
+        .map(|binding| ToolExport::new(binding.clone(), Probe).unwrap().manifest());
+    worker.send(json!({"jsonrpc":"2.0","id":"h:7:0","method":"initialize",
+        "params":ProcessComponentInitialize::new("sdk-test", [binding(), other])}));
+    let response = worker.read();
+    assert_eq!(response["result"]["exports"], json!(expected));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    for id in ["h:7:1", "h:7:2"] {
+        worker.invoke(id, "ok");
+        assert_eq!(worker.read()["result"]["result"]["output"], "ok");
+    }
+    worker.send(
+        json!({"jsonrpc":"2.0","id":"h:7:3","method":"unknown_method",
+        "params":{"export":{"slot":"tool","module_id":"probe"},
+                  "lineage":ProcessInvocationLineage::root("h:7:3"),"params":null}}),
+    );
+    let rejected = worker.read();
+    assert!(
+        rejected["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not allowed")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
