@@ -12,24 +12,29 @@ impl super::AgentRuntime {
     /// The same read capability used by conversation-bound module operations.
     /// This does not start/resume a turn or mutate durable history.
     pub async fn conversation_snapshot(&self) -> Result<ConversationSnapshot> {
+        self.session.conversation_reader().read().await
+    }
+}
+
+impl super::SessionState {
+    /// Bind only this session's read state, without retaining runtime services.
+    pub(super) fn conversation_reader(&self) -> TurnConversation {
         TurnConversation {
-            history: self.session.history.clone(),
-            resident: self.session.history_resident.clone(),
-            revision: self.session.history_revision.clone(),
-            store: self.session.session_store.clone(),
-            context: self.session.model_context.clone(),
+            history: self.history.clone(),
+            resident: self.history_resident.clone(),
+            revision: self.history_revision.clone(),
+            store: self.session_store.clone(),
+            context: self.model_context.clone(),
         }
-        .read()
-        .await
     }
 }
 
 pub(super) struct TurnConversation {
-    pub history: Arc<Mutex<Vec<CanonicalMessage>>>,
-    pub resident: Arc<std::sync::atomic::AtomicBool>,
-    pub revision: Arc<std::sync::atomic::AtomicU64>,
-    pub store: Option<crate::core::SessionStore>,
-    pub context: Arc<Mutex<crate::core::model_context::ModelContextState>>,
+    history: Arc<Mutex<Vec<CanonicalMessage>>>,
+    resident: Arc<std::sync::atomic::AtomicBool>,
+    revision: Arc<std::sync::atomic::AtomicU64>,
+    store: Option<crate::core::SessionStore>,
+    context: Arc<Mutex<crate::core::model_context::ModelContextState>>,
 }
 
 #[async_trait]

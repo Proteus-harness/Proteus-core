@@ -36,13 +36,7 @@ impl AgentRuntime {
                 .into_iter()
                 .find(|(command, _)| command.name == name)
                 .ok_or_else(|| anyhow!("unknown module command: /{name}"))?;
-            let conversation = Arc::new(super::conversation::TurnConversation {
-                history: self.session.history.clone(),
-                resident: self.session.history_resident.clone(),
-                revision: self.session.history_revision.clone(),
-                store: self.session.session_store.clone(),
-                context: self.session.model_context.clone(),
-            });
+            let conversation = Arc::new(self.session.conversation_reader());
             self.bind_detached_tools(&admission)?
                 .execute_enriched(
                     self.services.cwd.clone(),
