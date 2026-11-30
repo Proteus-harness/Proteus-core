@@ -239,7 +239,9 @@ inline и наследует модель родителя. В отдельно�
 Строгие Codex и подписочная сборки сохраняют пять Codex-shaped tools,
 `codex_base_instructions` и context providers `project_instructions`, `skills`,
 `environment`; transport определяет function/freeform patch. Основной
-`config.toml` дополнительно подключает `code_mode`.
+`config.toml` дополнительно подключает `code_mode`, инструменты чтения и
+поиска по файлам, `git_status` и `git_diff`. В режиме «Только чтение»
+политика оставляет модели инструменты с категорией `ReadOnly`.
 `codex-profile.toml` и общий runtime также используются `proteus init codex`
 с его явно выбранным API-подключением.
 

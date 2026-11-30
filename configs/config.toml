@@ -181,7 +181,12 @@ context = "codex_context"
 policy = "codex_policy"
 
 [tools]
-enabled = ["exec_command", "write_stdin", "apply_patch", "update_plan", "request_user_input", "code_mode"]
+enabled = [
+  "exec_command", "write_stdin", "apply_patch",
+  "update_plan", "request_user_input", "code_mode",
+  "read_file", "read_many_files", "list_dir", "find_files", "grep", "search",
+  "git_status", "git_diff",
+]
 
 [permissions]
 mode = "normal"

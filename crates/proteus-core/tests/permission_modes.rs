@@ -20,6 +20,21 @@ async fn experimental_profile_confirms_writes_and_commands_and_full_access_keeps
     ))
     .await
     .unwrap();
+    for name in [
+        "read_file",
+        "read_many_files",
+        "list_dir",
+        "find_files",
+        "grep",
+        "search",
+        "git_status",
+        "git_diff",
+    ] {
+        assert!(
+            profile.tools.enabled.iter().any(|enabled| enabled == name),
+            "read-only tool {name} is missing from the default profile"
+        );
+    }
     let mut config = test_model::config();
     config.modules.policy = profile.modules.policy.clone();
     config.tools.enabled = vec!["request_permissions".into()];
