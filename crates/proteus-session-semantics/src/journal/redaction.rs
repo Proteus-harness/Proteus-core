@@ -2,14 +2,8 @@ use serde_json::Value;
 
 const REDACTED: &str = "[REDACTED]";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PathSegment {
-    Key(String),
-    ArrayItem,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum PathPattern<'a> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathSegment<'a> {
     Key(&'a str),
     ArrayItem,
 }
@@ -26,7 +20,7 @@ pub fn redacted_history(
     Ok(serde_json::from_value(payload["messages"].take())?)
 }
 
-fn redact_at_path(value: &mut Value, path: &mut Vec<PathSegment>) -> bool {
+fn redact_at_path<'a>(value: &'a mut Value, path: &mut Vec<PathSegment<'a>>) -> bool {
     let mut changed = false;
     match value {
         Value::Object(map) => {
@@ -39,7 +33,7 @@ fn redact_at_path(value: &mut Value, path: &mut Vec<PathSegment>) -> bool {
                     changed = true;
                     continue;
                 }
-                path.push(PathSegment::Key(key.clone()));
+                path.push(PathSegment::Key(key));
                 changed |= redact_at_path(nested, path);
                 path.pop();
             }
@@ -56,122 +50,45 @@ fn redact_at_path(value: &mut Value, path: &mut Vec<PathSegment>) -> bool {
     changed
 }
 
-fn is_schema_definition(path: &[PathSegment], key: &str) -> bool {
-    match key {
-        "input_schema" => {
-            path_matches(
-                path,
-                &[
-                    PathPattern::Key("request"),
-                    PathPattern::Key("tools"),
-                    PathPattern::ArrayItem,
-                ],
-            ) || path_matches(
-                path,
-                &[
-                    PathPattern::Key("config_snapshot"),
-                    PathPattern::Key("tools"),
-                    PathPattern::ArrayItem,
-                    PathPattern::Key("spec"),
-                ],
-            ) || hook_spec_path(path, false)
-                || hook_request_tool_path(path, false)
-        }
-        "output_schema" => {
-            path_matches(
-                path,
-                &[
-                    PathPattern::Key("request"),
-                    PathPattern::Key("tools"),
-                    PathPattern::ArrayItem,
-                    PathPattern::Key("surface"),
-                ],
-            ) || path_matches(
-                path,
-                &[
-                    PathPattern::Key("config_snapshot"),
-                    PathPattern::Key("tools"),
-                    PathPattern::ArrayItem,
-                    PathPattern::Key("spec"),
-                    PathPattern::Key("surface"),
-                ],
-            ) || hook_spec_path(path, true)
-                || hook_request_tool_path(path, true)
-        }
-        "schema" => {
-            path_matches(
-                path,
-                &[
-                    PathPattern::Key("request"),
-                    PathPattern::Key("response_format"),
-                    PathPattern::Key("JsonSchema"),
-                ],
-            ) || hook_event_prefix(path).is_some_and(|suffix| {
-                path_matches(
-                    suffix,
-                    &[
-                        PathPattern::Key("request"),
-                        PathPattern::Key("response_format"),
-                        PathPattern::Key("JsonSchema"),
-                    ],
+fn is_schema_definition(path: &[PathSegment<'_>], key: &str) -> bool {
+    use PathSegment::{ArrayItem, Key};
+
+    match (key, path) {
+        ("input_schema", [Key("request"), Key("tools"), ArrayItem])
+        | ("input_schema", [Key("config_snapshot"), Key("tools"), ArrayItem, Key("spec")])
+        | ("output_schema", [Key("request"), Key("tools"), ArrayItem, Key("surface")])
+        | (
+            "output_schema",
+            [
+                Key("config_snapshot"),
+                Key("tools"),
+                ArrayItem,
+                Key("spec"),
+                Key("surface"),
+            ],
+        )
+        | ("schema", [Key("request"), Key("response_format"), Key("JsonSchema")]) => true,
+        (
+            "input_schema" | "output_schema" | "schema",
+            [Key("output"), suffix @ ..] | [Key("input"), Key("event"), suffix @ ..],
+        ) => {
+            matches!(
+                (key, suffix),
+                (
+                    "input_schema",
+                    [Key("spec")] | [Key("request"), Key("tools"), ArrayItem]
+                ) | (
+                    "output_schema",
+                    [Key("spec"), Key("surface")]
+                        | [Key("request"), Key("tools"), ArrayItem, Key("surface")]
+                ) | (
+                    "schema",
+                    [Key("request"), Key("response_format"), Key("JsonSchema")]
                 )
-            })
+            )
         }
         _ => false,
     }
-}
-
-fn hook_event_prefix(path: &[PathSegment]) -> Option<&[PathSegment]> {
-    if matches!(path.first(), Some(PathSegment::Key(key)) if key == "output") {
-        return Some(&path[1..]);
-    }
-    if path.len() >= 2
-        && path_matches(
-            &path[..2],
-            &[PathPattern::Key("input"), PathPattern::Key("event")],
-        )
-    {
-        return Some(&path[2..]);
-    }
-    None
-}
-
-fn hook_spec_path(path: &[PathSegment], output: bool) -> bool {
-    hook_event_prefix(path).is_some_and(|suffix| {
-        if output {
-            path_matches(
-                suffix,
-                &[PathPattern::Key("spec"), PathPattern::Key("surface")],
-            )
-        } else {
-            path_matches(suffix, &[PathPattern::Key("spec")])
-        }
-    })
-}
-
-fn hook_request_tool_path(path: &[PathSegment], output: bool) -> bool {
-    hook_event_prefix(path).is_some_and(|suffix| {
-        if output {
-            path_matches(
-                suffix,
-                &[
-                    PathPattern::Key("request"),
-                    PathPattern::Key("tools"),
-                    PathPattern::ArrayItem,
-                    PathPattern::Key("surface"),
-                ],
-            )
-        } else {
-            path_matches(
-                suffix,
-                &[
-                    PathPattern::Key("request"),
-                    PathPattern::Key("tools"),
-                    PathPattern::ArrayItem,
-                ],
-            )
-        }
-    })
 }
 
 /// Only argument values at canonical sensitive keys lose their schema semantics.
@@ -187,32 +104,25 @@ pub fn contains_redacted_sensitive_value(value: &Value) -> bool {
     }
 }
 
-fn path_matches(path: &[PathSegment], pattern: &[PathPattern<'_>]) -> bool {
-    if path.len() != pattern.len() {
-        return false;
-    }
-    path.iter()
-        .zip(pattern)
-        .all(|(segment, expected)| match (segment, expected) {
-            (PathSegment::Key(actual), PathPattern::Key(expected)) => actual == expected,
-            (PathSegment::ArrayItem, PathPattern::ArrayItem) => true,
-            _ => false,
-        })
-}
+const SENSITIVE_KEYS: &[&str] = &[
+    "authorization",
+    "api_key",
+    "access_token",
+    "refresh_token",
+    "session_token",
+    "password",
+    "secret",
+    "cookie",
+    "set_cookie",
+];
 
 fn is_sensitive_key(key: &str) -> bool {
-    matches!(
-        key.to_ascii_lowercase().replace('-', "_").as_str(),
-        "authorization"
-            | "api_key"
-            | "access_token"
-            | "refresh_token"
-            | "session_token"
-            | "password"
-            | "secret"
-            | "cookie"
-            | "set_cookie"
-    )
+    SENSITIVE_KEYS.iter().any(|expected| {
+        key.len() == expected.len()
+            && key.bytes().zip(expected.bytes()).all(|(actual, expected)| {
+                actual.eq_ignore_ascii_case(&expected) || (actual == b'-' && expected == b'_')
+            })
+    })
 }
 
 #[cfg(test)]
@@ -220,6 +130,44 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn nested_case_and_separator_aliases_keep_the_same_boundary() {
+        let mut value = json!({
+            "request": {
+                "tools": [{
+                    "input_schema": {"API-Key": "property"},
+                    "surface": {
+                        "output_schema": {"Set-Cookie": "property"},
+                        "metadata": {"sEt-CoOkIe": "synthetic"}
+                    }
+                }]
+            },
+            "items": [{"aCcEsS-tOkEn": 7, "access__token": "untouched"}],
+            "Authorization": {"nested": true},
+            "ѕecret": "untouched"
+        });
+        assert!(!contains_redacted_sensitive_value(&value));
+        assert!(redact_sensitive_values(&mut value));
+        assert!(contains_redacted_sensitive_value(&value));
+        assert_eq!(
+            value,
+            json!({
+                "request": {
+                    "tools": [{
+                        "input_schema": {"API-Key": "property"},
+                        "surface": {
+                            "output_schema": {"Set-Cookie": "property"},
+                            "metadata": {"sEt-CoOkIe": REDACTED}
+                        }
+                    }]
+                },
+                "items": [{"aCcEsS-tOkEn": REDACTED, "access__token": "untouched"}],
+                "Authorization": REDACTED,
+                "ѕecret": "untouched"
+            })
+        );
+    }
 
     #[test]
     fn arbitrary_schema_like_metadata_and_tool_args_are_still_redacted() {

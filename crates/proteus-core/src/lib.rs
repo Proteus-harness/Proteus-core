@@ -4,6 +4,7 @@ pub mod app_server;
 pub mod core;
 #[cfg(feature = "memory-diagnostics")]
 pub(crate) mod memory_diagnostics;
+mod path_gates;
 pub mod process_adapters;
 pub(crate) mod stubs;
 pub(crate) mod tools;

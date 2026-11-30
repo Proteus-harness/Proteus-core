@@ -50,13 +50,13 @@ const UNTRACKED: &str = "untracked";
 const CONFLICT: &str = "conflict";
 
 /// Status of the given literal pathspecs, relative to the session cwd.
-pub(super) struct Scan {
+pub(super) struct Scan<T = Change> {
     head_oid: Option<String>,
     branch: Option<String>,
     upstream: Option<String>,
     ahead: u64,
     behind: u64,
-    pub(super) entries: Vec<Change>,
+    pub(super) entries: Vec<T>,
     pub(super) truncated: bool,
 }
 
@@ -81,7 +81,7 @@ pub(crate) fn changes_summary(root: &Path) -> Result<ChangesSummary> {
         _ if !repository(root)? => return Ok(ChangesSummary::default()),
         result => result?,
     };
-    let (scan, count) = parse_status::<false>(output, "")?;
+    let (scan, count) = parse_status::<()>(output, "", |_| None)?;
     let detached_head = if let (None, Some(oid)) = (&scan.branch, &scan.head_oid) {
         let head = run(root, &["rev-parse", "--short", oid])?.checked("rev-parse")?;
         Some(String::from_utf8(head.bytes)?.trim_end().to_owned())
@@ -118,17 +118,16 @@ pub(crate) fn changes_paths(root: &Path) -> Result<ChangesPaths> {
     if !repository(root)? {
         return Ok(ChangesPaths::default());
     }
-    let scan = scan(root, &[".".to_owned()])?;
+    let prefix = prefix(root)?;
+    let (scan, _) = parse_status(read_status(root, &[".".to_owned()])?, &prefix, |row| {
+        Some(PathChange {
+            path: row.path.to_owned(),
+            status: combined(row.staged, row.unstaged),
+        })
+    })?;
     Ok(ChangesPaths {
         repository: true,
-        entries: scan
-            .entries
-            .into_iter()
-            .map(|entry| PathChange {
-                path: entry.path,
-                status: entry.status,
-            })
-            .collect(),
+        entries: scan.entries,
         truncated: scan.truncated,
     })
 }
@@ -176,7 +175,20 @@ pub(crate) fn changes(root: &Path) -> Result<Changes> {
 
 pub(super) fn scan(root: &Path, pathspecs: &[String]) -> Result<Scan> {
     let prefix = prefix(root)?;
-    parse_status::<true>(read_status(root, pathspecs)?, &prefix).map(|(scan, _)| scan)
+    parse_status(read_status(root, pathspecs)?, &prefix, |row| {
+        Some(Change {
+            path: row.path.to_owned(),
+            original: row.original.map(str::to_owned),
+            status: combined(row.staged, row.unstaged),
+            staged: row.staged,
+            unstaged: row.unstaged,
+            added: None,
+            deleted: None,
+            revision: None,
+            index: row.index.token(),
+        })
+    })
+    .map(|(scan, _)| scan)
 }
 
 fn read_status(root: &Path, pathspecs: &[String]) -> Result<Output> {
@@ -193,8 +205,41 @@ fn read_status(root: &Path, pathspecs: &[String]) -> Result<Output> {
     read(root, &args, MAX_BYTES)
 }
 
-// The badge validates the same records as the detailed view without owning them.
-fn parse_status<const COLLECT: bool>(output: Output, prefix: &str) -> Result<(Scan, usize)> {
+enum Index<'a> {
+    Empty,
+    Normal(&'a str, &'a str),
+    Unmerged([(&'a str, &'a str); 3]),
+}
+
+impl Index<'_> {
+    fn token(self) -> String {
+        match self {
+            Self::Empty => String::new(),
+            Self::Normal(mode, oid) => revision::stage(mode, oid, 0),
+            Self::Unmerged(stages) => stages
+                .into_iter()
+                .enumerate()
+                .map(|(i, (mode, oid))| revision::stage(mode, oid, (i + 1) as u8))
+                .collect(),
+        }
+    }
+}
+
+struct StatusRow<'a> {
+    path: &'a str,
+    original: Option<&'a str>,
+    staged: Option<&'static str>,
+    unstaged: Option<&'static str>,
+    index: Index<'a>,
+}
+
+/// Count, paths-only and full projections validate the same porcelain records.
+/// Materialize only the chosen rows, after prefix and entry-budget checks.
+fn parse_status<T>(
+    output: Output,
+    prefix: &str,
+    mut project: impl FnMut(StatusRow<'_>) -> Option<T>,
+) -> Result<(Scan<T>, usize)> {
     ensure!(
         output.success || output.truncated,
         "cannot read Git changes"
@@ -225,11 +270,7 @@ fn parse_status<const COLLECT: bool>(output: Output, prefix: &str) -> Result<(Sc
                     None,
                     staged,
                     unstaged,
-                    if COLLECT {
-                        revision::stage(fields[4], fields[7], 0)
-                    } else {
-                        String::new()
-                    },
+                    Index::Normal(fields[4], fields[7]),
                 )
             }
             Some(b'2') => {
@@ -245,29 +286,20 @@ fn parse_status<const COLLECT: bool>(output: Output, prefix: &str) -> Result<(Sc
                     Some(original),
                     staged,
                     unstaged,
-                    if COLLECT {
-                        revision::stage(fields[4], fields[7], 0)
-                    } else {
-                        String::new()
-                    },
+                    Index::Normal(fields[4], fields[7]),
                 )
             }
             Some(b'u') => {
                 let fields = status_fields::<11>(record)?;
-                let index = if COLLECT {
-                    (0..3)
-                        .map(|i| revision::stage(fields[3 + i], fields[7 + i], (i + 1) as u8))
-                        .collect::<String>()
-                } else {
-                    String::new()
-                };
+                let index =
+                    Index::Unmerged(std::array::from_fn(|i| (fields[3 + i], fields[7 + i])));
                 (fields[10], None, Some(CONFLICT), Some(CONFLICT), index)
             }
             Some(b'?') => {
                 let path = record
                     .strip_prefix("? ")
                     .context("invalid Git status record")?;
-                (path, None, None, Some(UNTRACKED), String::new())
+                (path, None, None, Some(UNTRACKED), Index::Empty)
             }
             _ => continue,
         };
@@ -279,20 +311,14 @@ fn parse_status<const COLLECT: bool>(output: Output, prefix: &str) -> Result<(Sc
             break;
         }
         count += 1;
-        if COLLECT {
-            scan.entries.push(Change {
-                path: path.to_owned(),
-                original: original
-                    .and_then(|original| original.strip_prefix(prefix))
-                    .map(str::to_owned),
-                status: combined(staged, unstaged),
-                staged,
-                unstaged,
-                added: None,
-                deleted: None,
-                revision: None,
-                index,
-            });
+        if let Some(entry) = project(StatusRow {
+            path,
+            original: original.and_then(|original| original.strip_prefix(prefix)),
+            staged,
+            unstaged,
+            index,
+        }) {
+            scan.entries.push(entry);
         }
     }
     Ok((scan, count))
@@ -310,7 +336,7 @@ fn status_fields<const N: usize>(record: &str) -> Result<[&str; N]> {
     Ok(fields)
 }
 
-impl Scan {
+impl<T> Scan<T> {
     fn header(&mut self, header: &str) -> Result<()> {
         let (key, value) = header.split_once(' ').unwrap_or((header, ""));
         match key {

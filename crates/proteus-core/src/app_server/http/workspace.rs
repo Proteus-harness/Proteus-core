@@ -125,10 +125,7 @@ pub(super) fn list(root: &Path, relative: String) -> Result<WorkspaceListing> {
             .into_owned();
         entries.push(WorkspaceEntry { name, path, kind });
     }
-    entries.sort_by(|a, b| {
-        (a.kind != "directory", a.name.to_lowercase())
-            .cmp(&(b.kind != "directory", b.name.to_lowercase()))
-    });
+    entries.sort_by_cached_key(|entry| (entry.kind != "directory", entry.name.to_lowercase()));
     let workspace_path = if relative.is_empty() {
         path.to_str().map(str::to_owned)
     } else {
@@ -174,4 +171,55 @@ pub(super) fn read(root: &Path, relative: String) -> Result<WorkspaceFile> {
         result.text = Some(text);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listing_keeps_directory_first_unicode_order_and_stable_case_ties() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        for name in ["яя", "Z-dir", "A-dir"] {
+            fs::create_dir(root.path().join(name))?;
+        }
+        for name in ["a.txt", "A.txt", "Ю.txt", "я.txt", "z.txt", "İ.txt"] {
+            fs::write(root.path().join(name), "")?;
+        }
+
+        // Capture directory enumeration, since equal basenames after Unicode
+        // lowercasing retain their order from the filesystem, not a raw tie-break.
+        let mut expected = fs::read_dir(root.path())?
+            .map(|entry| {
+                let entry = entry?;
+                Ok((
+                    !entry.file_type()?.is_dir(),
+                    entry.file_name().into_string().unwrap(),
+                ))
+            })
+            .collect::<std::io::Result<Vec<_>>>()?;
+        expected.sort_by(|(a_dir, a), (b_dir, b)| {
+            (a_dir, a.to_lowercase()).cmp(&(b_dir, b.to_lowercase()))
+        });
+        let listing = list(root.path(), String::new())?;
+        assert!(!listing.truncated);
+        assert!(
+            listing
+                .entries
+                .first()
+                .is_some_and(|entry| entry.kind == "directory")
+        );
+        assert_eq!(
+            listing
+                .entries
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect::<Vec<_>>(),
+            expected
+                .into_iter()
+                .map(|(_, name)| name)
+                .collect::<Vec<_>>()
+        );
+        Ok(())
+    }
 }

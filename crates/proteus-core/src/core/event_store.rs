@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex, OnceLock},
 };
@@ -10,6 +9,7 @@ use tokio::{fs::OpenOptions, io::AsyncWriteExt, sync::Mutex};
 use crate::{
     contracts::EventSink,
     domain::{Event, EventEnvelope},
+    path_gates::PathGates,
 };
 
 #[derive(Debug)]
@@ -53,14 +53,13 @@ impl EventSink for JsonlEventStore {
 }
 
 fn lock_for_path(path: &Path) -> Arc<Mutex<()>> {
-    static LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    static LOCKS: OnceLock<StdMutex<PathGates>> = OnceLock::new();
     let key = canonicalize_lock_path(path);
-    let locks = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
-    let mut locks = locks.lock().expect("event store lock map poisoned");
-    locks
-        .entry(key)
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone()
+    LOCKS
+        .get_or_init(StdMutex::default)
+        .lock()
+        .expect("event store lock map poisoned")
+        .gate(key)
 }
 
 fn canonicalize_lock_path(path: &Path) -> PathBuf {

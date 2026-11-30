@@ -305,6 +305,66 @@ fn workspace_search_respects_gitignore_and_skips_deleted_files() {
 }
 
 #[test]
+fn workspace_search_keeps_directory_first_on_a_literal_path_tie() {
+    let root = tempfile::tempdir().unwrap();
+    init(root.path());
+    let cwd = root.path();
+    fs::write(cwd.join("needle"), "").unwrap();
+    git(cwd, &["add", "needle"]);
+    fs::remove_file(cwd.join("needle")).unwrap();
+    fs::create_dir(cwd.join("needle")).unwrap();
+    fs::write(cwd.join("needle/leaf"), "").unwrap();
+    assert_eq!(
+        search(cwd, "needle"),
+        [
+            ("needle".to_owned(), "directory".to_owned()),
+            ("needle".to_owned(), "file".to_owned()),
+            ("needle/leaf".to_owned(), "file".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn workspace_search_keeps_ranking_and_result_budget_with_deleted_index_entries() {
+    let root = tempfile::tempdir().unwrap();
+    init(root.path());
+    let cwd = root.path();
+    fs::write(cwd.join("needle"), "").unwrap();
+    git(cwd, &["add", "needle"]);
+    fs::remove_file(cwd.join("needle")).unwrap();
+    let expected: Vec<String> = (0..200).map(|n| format!("needle-{n:03}")).collect();
+    for path in &expected {
+        fs::write(cwd.join(path), "").unwrap();
+    }
+    let read = || {
+        serde_json::to_value(
+            super::super::workspace::search::search(cwd, "needle".to_owned()).unwrap(),
+        )
+        .unwrap()
+    };
+    let first = read();
+    assert_eq!(first["truncated"], false);
+    let paths = |body: &Value| {
+        body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["path"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(paths(&first), expected);
+
+    // The cap is checked before probing remaining low-ranked candidates,
+    // even when the only candidate beyond it is a deleted index entry.
+    fs::write(cwd.join("last-needle"), "").unwrap();
+    git(cwd, &["add", "last-needle"]);
+    fs::remove_file(cwd.join("last-needle")).unwrap();
+    let second = read();
+    assert_eq!(second["truncated"], true);
+    assert_eq!(second["entries"], first["entries"]);
+}
+
+#[test]
 fn workspace_git_revisions_track_same_size_edits_and_per_path_index_stages() {
     let root = tempfile::tempdir().unwrap();
     init(root.path());

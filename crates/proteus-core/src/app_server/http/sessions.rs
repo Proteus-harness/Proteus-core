@@ -6,10 +6,9 @@ use std::{
 
 use anyhow::{Result, anyhow};
 
-use crate::app_server::context_map::ContextMapInput;
 use crate::core::{
-    SessionStore, canonicalize_session_dir_path, config_store_root, event_log_path,
-    list_session_summaries, list_workspace_session_summaries,
+    SessionStore, canonicalize_session_dir_path, config_store_root, list_session_summaries,
+    list_workspace_session_summaries,
 };
 
 use super::{HttpAppState, state::session_key as canonical_session_key};
@@ -164,34 +163,12 @@ pub(super) async fn context_map_json(
     let config_path = state.launch.config_path.clone();
     let storage = state.storage_service()?;
     tokio::task::spawn_blocking(move || {
-        let store = SessionStore::open(storage, session_dir.clone())?;
-        let workspace_path = store.workspace_path()?;
-        #[cfg(unix)]
-        let summary = store.fresh_context_summary();
-        #[cfg(not(unix))]
-        let summary = None;
-        let history = if summary.is_some() {
-            Vec::new()
-        } else {
-            crate::app_server::read_model::current_read_model(&store)?
-                .conversation
-                .messages
-        };
-        crate::app_server::context_map::build_context_map_snapshot_with_summary(
-            ContextMapInput {
-                session_dir: Some(session_dir),
-                session_id: Some(store.session_id()),
-                event_log_path: event_log_path(
-                    &event_log_config_path,
-                    config_path.as_deref(),
-                    &workspace_path,
-                ),
-                workspace_path: Some(workspace_path),
-                activity: None,
-                history,
-                diagnostics: Vec::new(),
-            },
-            summary,
+        crate::app_server::context_map::stored_snapshot(
+            storage,
+            session_dir,
+            &event_log_config_path,
+            config_path.as_deref(),
+            None,
         )
     })
     .await

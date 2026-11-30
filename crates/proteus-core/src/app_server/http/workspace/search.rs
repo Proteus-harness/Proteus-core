@@ -50,40 +50,46 @@ fn terms(query: &str) -> Vec<String> {
 
 pub(crate) fn search(root: &Path, query: String) -> Result<WorkspaceSearch> {
     let terms = terms(&query);
-    let (candidates, mut truncated) = candidates(root)?;
-    let mut scored: Vec<(i64, &Candidate)> = candidates
+    let canonical = root.canonicalize()?;
+    let (files, mut truncated) = match super::git::visible_files(&canonical, MAX_LISTING_BYTES)? {
+        Some(listing) => listing,
+        None => walk(&canonical),
+    };
+    // Git lists files, not directories. Borrow parent prefixes and use them
+    // directly in the ranking; only paths in the response need owned strings.
+    let directories: BTreeSet<&str> = files
         .iter()
-        .filter_map(|candidate| Some((score(&terms, &candidate.path)?, candidate)))
+        .flat_map(|path| path.match_indices('/').map(|(index, _)| &path[..index]))
         .collect();
-    scored.sort_by(|(a, x), (b, y)| {
+    let mut scored: Vec<_> = directories
+        .into_iter()
+        .map(|path| (path, true))
+        .chain(files.iter().map(|path| (path.as_str(), false)))
+        .filter_map(|(path, directory)| Some((score(&terms, path)?, path, directory)))
+        .collect();
+    // A tracked file can become a directory at the same path. The old
+    // stable ranking put directory candidates first when all keys tied.
+    scored.sort_unstable_by(|(a, x, x_dir), (b, y, y_dir)| {
         b.cmp(a)
-            .then(x.path.len().cmp(&y.path.len()))
-            .then(x.path.cmp(&y.path))
+            .then(x.len().cmp(&y.len()))
+            .then(x.cmp(y))
+            .then(y_dir.cmp(x_dir))
     });
     let mut entries = Vec::new();
-    for (_, candidate) in scored {
+    for (_, path, directory) in scored {
         if entries.len() == MAX_RESULTS {
             truncated = true;
             break;
         }
         // Tracked files deleted from the work tree are still in the index.
-        if fs::symlink_metadata(root.join(&candidate.path)).is_err() {
+        if fs::symlink_metadata(root.join(path)).is_err() {
             continue;
         }
-        let name = candidate
-            .path
-            .rsplit('/')
-            .next()
-            .unwrap_or(&candidate.path)
-            .to_owned();
+        let name = path.rsplit('/').next().unwrap_or(path).to_owned();
         entries.push(WorkspaceEntry {
             name,
-            path: candidate.path.clone(),
-            kind: if candidate.directory {
-                "directory"
-            } else {
-                "file"
-            },
+            path: path.to_owned(),
+            kind: if directory { "directory" } else { "file" },
         });
     }
     Ok(WorkspaceSearch {
@@ -91,36 +97,6 @@ pub(crate) fn search(root: &Path, query: String) -> Result<WorkspaceSearch> {
         entries,
         truncated,
     })
-}
-
-struct Candidate {
-    path: String,
-    directory: bool,
-}
-
-fn candidates(root: &Path) -> Result<(Vec<Candidate>, bool)> {
-    let root = root.canonicalize()?;
-    let (files, truncated) = match super::git::visible_files(&root, MAX_LISTING_BYTES)? {
-        Some(listing) => listing,
-        None => walk(&root),
-    };
-    // Directories are not listed by Git; they come from the file paths.
-    let directories: BTreeSet<&str> = files
-        .iter()
-        .flat_map(|path| path.match_indices('/').map(|(index, _)| &path[..index]))
-        .collect();
-    let mut candidates: Vec<Candidate> = directories
-        .into_iter()
-        .map(|path| Candidate {
-            path: path.to_owned(),
-            directory: true,
-        })
-        .collect();
-    candidates.extend(files.into_iter().map(|path| Candidate {
-        path,
-        directory: false,
-    }));
-    Ok((candidates, truncated))
 }
 
 /// Non-directory entries below `root`, without following symlinks.

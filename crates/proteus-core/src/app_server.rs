@@ -13,7 +13,7 @@ use crate::{
     core::{
         AgentRuntime, AgentRuntimeBuilder, AppConfig, AssemblyPlan, ChannelApprovalTransport,
         ChannelUserInputTransport, FanoutEventSink, JsonlEventStore, ModuleCatalog,
-        PreparedAssembly, ReservedRunCompletion, SessionStore, StorageService, TopologySnapshot,
+        PreparedAssembly, ReservedRunCompletion, StorageService, TopologySnapshot,
         UserMessageReservation, config_store_root, delete_workspace_session,
         list_session_summaries, list_workspace_session_summaries,
     },
@@ -58,7 +58,7 @@ pub use config_builder::{
     ConfigBuilderModuleSelection, ConfigBuilderSlot, ConfigBuilderSnapshot, ConfigBuilderTool,
     ConfigBuilderWarning,
 };
-use context_map::{ContextMapInput, build_context_map_snapshot};
+use context_map::ContextMapInput;
 use path_utils::paths_equal;
 #[cfg(test)]
 pub(crate) use transcript::journal_transcript_append_committed;
@@ -417,24 +417,13 @@ impl AppServerHandle {
         let config_path = self.config_path.clone();
         let storage = self.storage_service()?;
         tokio::task::spawn_blocking(move || {
-            let session_store = SessionStore::open(storage, session_dir.clone())?;
-            let workspace_path = session_store.workspace_path()?;
-            let event_log_path = crate::core::event_log_path(
+            context_map::stored_snapshot(
+                storage,
+                session_dir,
                 &event_log_config_path,
                 config_path.as_deref(),
-                &workspace_path,
-            );
-            build_context_map_snapshot(ContextMapInput {
-                session_dir: Some(session_dir),
-                session_id: Some(session_store.session_id()),
-                workspace_path: Some(workspace_path),
                 activity,
-                history: read_model::current_read_model(&session_store)?
-                    .conversation
-                    .messages,
-                event_log_path,
-                diagnostics: Vec::new(),
-            })
+            )
         })
         .await
         .map_err(|error| anyhow!("context map task failed: {error}"))?

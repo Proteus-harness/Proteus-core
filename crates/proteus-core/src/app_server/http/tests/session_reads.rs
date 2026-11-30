@@ -327,6 +327,30 @@ async fn route_context_can_read_requested_cold_session_without_changing_live_reg
             .and_then(Value::as_u64),
         Some(1)
     );
+    // The first HTTP read materializes the projection. A later handle read
+    // can use its summary without loading conversation or transcript rows.
+    #[cfg(unix)]
+    assert!(saved_store.fresh_context_summary().is_some());
+    let journal = std::fs::read(saved_store.journal_path()).unwrap();
+    let via_handle = server
+        .context_map_snapshot_for_session_dir(saved_store.session_dir().to_owned(), None)
+        .await
+        .expect("stored context via handle");
+    assert_eq!(snapshot, serde_json::to_value(via_handle).unwrap());
+
+    let activity = crate::app_server::AppSessionActivity::from_counts(1, 2, 0);
+    let via_handle = server
+        .context_map_snapshot_for_session_dir(
+            saved_store.session_dir().to_owned(),
+            Some(activity.clone()),
+        )
+        .await
+        .expect("stored context with independent caller activity");
+    let mut expected = snapshot.clone();
+    expected["activity"] = serde_json::to_value(activity).unwrap();
+    assert_eq!(expected, serde_json::to_value(via_handle).unwrap());
+    assert_eq!(journal, std::fs::read(saved_store.journal_path()).unwrap());
+
     let expected_session_id = saved_session_id.to_string();
     assert_eq!(
         snapshot.get("session_id").and_then(Value::as_str),

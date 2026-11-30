@@ -1,13 +1,13 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex as StdMutex, Weak},
+    sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
 
 use tokio::sync::{Mutex, OwnedMutexGuard, broadcast};
 
-use crate::core::AppConfig;
+use crate::{core::AppConfig, path_gates::PathGates};
 
 use super::{AppServerEvent, AppServerHandle, AppSessionActivity, security::HttpSecurity};
 
@@ -28,7 +28,7 @@ pub(super) struct HttpAppState {
     pub(super) storage: Option<crate::core::StorageService>,
     // Only operations on the same session must wait for terminal settlement.
     // Owners/waiters keep gates alive; the registry keeps only weak references.
-    session_lifecycle: Arc<StdMutex<HashMap<PathBuf, Weak<Mutex<()>>>>>,
+    session_lifecycle: Arc<StdMutex<PathGates>>,
     pub(super) session_servers: Arc<Mutex<HashMap<PathBuf, AppServerHandle>>>,
     activity_events: broadcast::Sender<SessionActivityUpdate>,
     watched_sessions: Arc<StdMutex<HashSet<PathBuf>>>,
@@ -105,21 +105,11 @@ impl HttpAppState {
     /// A delete keeps this gate through settlement and storage removal, so a
     /// resume cannot reopen its retiring generation. Other sessions stay usable.
     pub(super) async fn lock_session_lifecycle(&self, session_dir: &Path) -> OwnedMutexGuard<()> {
-        let gate = {
-            let mut gates = self
-                .session_lifecycle
-                .lock()
-                .expect("session lifecycle lock");
-            gates.retain(|_, gate| gate.strong_count() > 0);
-            match gates.get(session_dir).and_then(Weak::upgrade) {
-                Some(gate) => gate,
-                None => {
-                    let gate = Arc::new(Mutex::new(()));
-                    gates.insert(session_dir.to_path_buf(), Arc::downgrade(&gate));
-                    gate
-                }
-            }
-        };
+        let gate = self
+            .session_lifecycle
+            .lock()
+            .expect("session lifecycle lock")
+            .gate(session_dir);
         gate.lock_owned().await
     }
 

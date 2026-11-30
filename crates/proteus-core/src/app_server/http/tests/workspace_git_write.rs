@@ -136,6 +136,13 @@ fn workspace_git_changes_report_branch_head_and_index_sides() {
         ),
         (&json!("conflict"), &json!("conflict"), &json!("conflict"))
     );
+    assert_eq!(
+        entry(
+            &json(workspace_git::changes_paths(root).unwrap()),
+            "edited.txt"
+        ),
+        json!({"path": "edited.txt", "status": "conflict"})
+    );
     git(root, &["merge", "--abort"]);
     git(root, &["switch", "-q", "--detach"]);
     let detached = json(workspace_git::changes(root).unwrap());

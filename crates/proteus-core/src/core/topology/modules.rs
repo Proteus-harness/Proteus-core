@@ -8,12 +8,16 @@ pub(super) fn build_modules(
     catalog_entries: &[ModuleCatalogEntrySummary],
     active_modules: &BTreeMap<String, String>,
 ) -> Vec<ModuleTopology> {
+    let mut represented = BTreeSet::new();
     let mut modules = catalog_entries
         .iter()
         .map(|entry| {
             let active = active_modules
                 .get(&entry.slot)
                 .is_some_and(|id| id == &entry.id);
+            if active {
+                represented.insert(entry.slot.as_str());
+            }
             ModuleTopology {
                 id: entry.id.clone(),
                 slot: entry.slot.clone(),
@@ -27,12 +31,11 @@ pub(super) fn build_modules(
         })
         .collect::<Vec<_>>();
 
-    let known = catalog_entries
-        .iter()
-        .map(|entry| (entry.slot.clone(), entry.id.clone()))
-        .collect::<BTreeSet<_>>();
+    // Keep only the selected slots that have a matching catalog row, not a
+    // second copy of every catalog identity. A different ID in the same slot
+    // still needs a placeholder for the selected, missing module.
     for (slot, id) in active_modules {
-        if !known.contains(&(slot.clone(), id.clone())) {
+        if !represented.contains(slot.as_str()) {
             modules.push(ModuleTopology {
                 id: id.clone(),
                 slot: slot.clone(),
@@ -77,5 +80,50 @@ mod tests {
         };
 
         assert_eq!(module_source(&entry), ModuleSourceTopology::Process);
+    }
+
+    #[test]
+    fn selected_missing_id_is_reported_even_when_its_slot_has_another_module() {
+        fn entry(slot: &str, id: &str) -> ModuleCatalogEntrySummary {
+            ModuleCatalogEntrySummary {
+                slot: slot.to_owned(),
+                id: id.to_owned(),
+                manifest: ModuleManifest::process(id, ModuleKind::Tool, "v5", &["process"]),
+            }
+        }
+        let catalog = [
+            entry("tools", "present"),
+            entry("context", "alternate"),
+            entry("tools", "present"),
+            entry("tools", "inactive"),
+        ];
+        let selected = BTreeMap::from([
+            ("tools".to_owned(), "present".to_owned()),
+            ("context".to_owned(), "missing".to_owned()),
+            ("workflow".to_owned(), "present".to_owned()),
+        ]);
+        let modules = build_modules(&catalog, &selected);
+        let rows = modules
+            .iter()
+            .map(|module| {
+                (
+                    module.slot.as_str(),
+                    module.id.as_str(),
+                    module.active,
+                    module.source.kind(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            [
+                ("context", "alternate", false, "process"),
+                ("context", "missing", true, "unknown"),
+                ("tools", "inactive", false, "process"),
+                ("tools", "present", true, "process"),
+                ("tools", "present", true, "process"),
+                ("workflow", "present", true, "unknown"),
+            ]
+        );
     }
 }

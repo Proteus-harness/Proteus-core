@@ -49,3 +49,35 @@ async fn fanout_delivers_each_envelope_in_order_and_reports_only_the_first_failu
         }
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn event_sinks_share_only_the_live_gate_for_the_same_physical_path() {
+    let workspace = tempfile::tempdir().unwrap();
+    let real = workspace.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let alias = workspace.path().join("alias");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let first = JsonlEventStore::new(real.join("events.jsonl"));
+    let second = JsonlEventStore::new(alias.join("events.jsonl"));
+    assert!(Arc::ptr_eq(&first.lock, &second.lock));
+    let lifetime = Arc::downgrade(&first.lock);
+    let envelope = EventEnvelope::new(
+        EventContext::new(new_session_id(), new_thread_id(), None),
+        7,
+        Event::AssistantReasoningDelta { text: "δ".into() },
+    );
+    let (a, b) = tokio::join!(
+        first.append(envelope.clone()),
+        second.append(envelope.clone())
+    );
+    a.unwrap();
+    b.unwrap();
+    let written = std::fs::read_to_string(real.join("events.jsonl")).unwrap();
+    let expected = serde_json::to_string(&envelope).unwrap();
+    assert_eq!(written.lines().collect::<Vec<_>>(), [&expected, &expected]);
+    drop(first);
+    assert!(lifetime.upgrade().is_some());
+    drop(second);
+    assert!(lifetime.upgrade().is_none());
+}
