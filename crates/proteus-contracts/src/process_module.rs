@@ -333,6 +333,17 @@ pub trait ModelModule: Send + Sync + 'static {
     fn estimate_input_json(&self, _request_json: String) -> ProcessModuleResult<String> {
         Ok("null".to_owned())
     }
+    /// Typed in-process path; the default retains existing JSON implementations.
+    fn estimate_input(
+        &self,
+        request: crate::contracts::ModelInputEstimateRequest,
+    ) -> ProcessModuleResult<Option<crate::contracts::ModelInputEstimate>> {
+        let json = serde_json::to_string(&request)
+            .map_err(|error| ProcessModuleError::new(error.to_string()))?;
+        drop(request);
+        let response = self.estimate_input_json(json)?;
+        serde_json::from_str(&response).map_err(|error| ProcessModuleError::new(error.to_string()))
+    }
     fn describe(
         &self,
         model: crate::domain::ModelRef,
