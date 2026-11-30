@@ -25,9 +25,10 @@ use serde_json::Value;
 
 use crate::{
     core::{
-        AppConfig, ModuleCatalogEntrySummary, ModuleSourceTopology, ModuleTopology, ModulesConfig,
-        TopologyBuildInput, TopologySnapshot, build_config_builder_topology,
+        AppConfig, AssemblyModuleSource, AssemblyPlan, ModuleCatalogEntrySummary, ModulesConfig,
+        catalog_module_source,
         core_slots::{CoreSlotSelection, core_slot_descriptor_by_id},
+        missing_enabled_tool_messages,
     },
     domain::PermissionMode,
 };
@@ -42,22 +43,15 @@ pub use proteus_contracts::app_protocol::config_builder::{
 
 impl AppServerHandle {
     pub async fn config_builder_snapshot(&self) -> ConfigBuilderSnapshot {
-        let (runtime, _, _, mode) = self.runtime.configuration_view().await;
+        let (runtime, _, _, _) = self.runtime.configuration_view().await;
         let tools = &runtime.registry.tool_inventory;
-        let topology = build_config_builder_topology(TopologyBuildInput {
-            plan: &runtime.assembly_plan,
-            tools,
-            module_epoch: runtime.epoch,
-            permission_mode: mode,
-            extra_warnings: Vec::new(),
-        });
-        let baseline = self.config.read().await;
-        let mut snapshot = config_builder_snapshot_from_topology(
-            &topology,
+        let baseline = self.config.read().await.clone();
+        let mut snapshot = config_builder_snapshot_from_plan(
+            &runtime.assembly_plan,
             &baseline,
+            tools,
             &runtime.registry.process_tool_specs,
         );
-        drop(baseline);
         if let Some(message) = self.profile_error.lock().await.clone() {
             snapshot.warnings.push(ConfigBuilderWarning {
                 severity: "error".into(),
@@ -276,14 +270,18 @@ impl AppServerHandle {
     }
 }
 
-pub(super) fn config_builder_snapshot_from_topology(
-    topology: &TopologySnapshot,
+fn config_builder_snapshot_from_plan(
+    plan: &AssemblyPlan,
     config: &AppConfig,
+    inventory: &[(crate::contracts::ToolSource, crate::domain::ToolSpec)],
     process_tool_specs: &[(crate::contracts::ToolSource, crate::domain::ToolSpec)],
 ) -> ConfigBuilderSnapshot {
-    let target_path = config_builder_target_path(topology.config_path.as_deref().map(Path::new));
-    let modules = &topology.modules;
-    let slots = topology
+    let config_path = plan
+        .config_path
+        .as_deref()
+        .map(|path| path.display().to_string());
+    let target_path = config_builder_target_path(config_path.as_deref().map(Path::new));
+    let mut slots = plan
         .slots
         .iter()
         .filter(|slot| is_config_builder_module_slot(&slot.id))
@@ -291,26 +289,28 @@ pub(super) fn config_builder_snapshot_from_topology(
             id: slot.id.clone(),
             title: slot.title.clone(),
             responsibility: slot.responsibility.clone(),
-            active_module: slot.active_module.clone(),
+            active_module: slot.module_id.clone(),
             required: slot.required,
             category: slot.category.clone(),
             order: slot.order,
-            modules: modules
-                .iter()
-                .filter(|module| module.slot == slot.id)
-                .map(config_builder_module)
-                .collect(),
+            modules: config_builder_modules(plan, &slot.id, |id| {
+                slot.module_id.as_deref() == Some(id)
+            }),
         })
-        .collect();
-
-    let (tools, tool_warnings) = plugins::builder_tools(topology, process_tool_specs, config);
+        .collect::<Vec<_>>();
+    slots.sort_by(|left, right| {
+        left.order
+            .cmp(&right.order)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    let (tools, tool_warnings) = plugins::builder_tools(inventory, process_tool_specs, config);
     let plugins = plugins::builder_plugins(config, &tools);
     ConfigBuilderSnapshot {
         addon_settings: proteus_contracts::app_protocol::addons::AppAddonsUpdate {
             addons: config.addons.clone(),
             mcp_servers: config.tools.mcp_servers.clone(),
         },
-        config_path: topology.config_path.clone(),
+        config_path,
         writable: target_path.is_some(),
         target_path: target_path.map(|path| path.display().to_string()),
         model: models::source_choice(config),
@@ -320,19 +320,14 @@ pub(super) fn config_builder_snapshot_from_topology(
         modes: config.modes.clone(),
         modes_writable: config.behavior_source.writable,
         model_roles: models::roles(config),
-        model_modules: modules
-            .iter()
-            .filter(|module| module.slot == "model")
-            .map(|module| {
-                let mut item = config_builder_module(module);
-                item.active = config
-                    .active_provider
-                    .as_ref()
-                    .and_then(|alias| config.providers.get(alias))
-                    .is_some_and(|preset| preset.provider == module.id);
-                item
-            })
-            .collect(),
+        model_modules: {
+            let provider = config
+                .active_provider
+                .as_ref()
+                .and_then(|alias| config.providers.get(alias))
+                .map(|preset| preset.provider.as_str());
+            config_builder_modules(plan, "model", |id| provider == Some(id))
+        },
         permission_mode: permission_mode_str(config.permissions.mode),
         permission_modes: PermissionMode::SELECTABLE
             .iter()
@@ -347,52 +342,81 @@ pub(super) fn config_builder_snapshot_from_topology(
             })
             .collect(),
         hooks: config.modules.hooks.clone(),
-        hook_modules: modules
-            .iter()
-            .filter(|module| module.slot == "hook")
-            .map(|module| {
-                let mut item = config_builder_module(module);
-                item.active = config.modules.hooks.contains(&module.id);
-                item
-            })
-            .collect(),
+        hook_modules: config_builder_modules(plan, "hook", |id| {
+            config.modules.hooks.iter().any(|hook| hook == id)
+        }),
         module_config: config.module_config.clone(),
         tools_enabled: config.tools.enabled.clone(),
         tools,
         plugins,
-        warnings: topology
-            .warnings
+        warnings: plan
+            .checks
             .iter()
-            .map(|warning| ConfigBuilderWarning {
-                severity: warning.severity.clone(),
-                message: warning.message.clone(),
+            .map(|check| ConfigBuilderWarning {
+                severity: check.severity.as_str().to_owned(),
+                message: check.message.clone(),
             })
+            .chain(
+                missing_enabled_tool_messages(plan.config(), inventory).map(|message| {
+                    ConfigBuilderWarning {
+                        severity: "warning".into(),
+                        message,
+                    }
+                }),
+            )
             .chain(tool_warnings)
             .collect(),
         slots,
     }
 }
 
-fn config_builder_module(module: &ModuleTopology) -> ConfigBuilderModule {
-    ConfigBuilderModule {
-        config_schema: None,
-        id: module.id.clone(),
-        slot: module.slot.clone(),
-        active: module.active,
-        source: module_source_label(&module.source),
-        version: module.version.clone(),
-        api_version: module.api_version.clone(),
-        capabilities: module.capabilities.clone(),
-        description: module.description.clone(),
+fn config_builder_modules(
+    plan: &AssemblyPlan,
+    slot: &str,
+    active: impl Fn(&str) -> bool,
+) -> Vec<ConfigBuilderModule> {
+    let mut modules = plan
+        .catalog_entries()
+        .iter()
+        .filter(|entry| entry.slot == slot)
+        .map(|entry| config_builder_module(entry, active(&entry.id)))
+        .collect::<Vec<_>>();
+    if let Some(id) = plan.active_modules().get(slot)
+        && !modules.iter().any(|module| &module.id == id)
+    {
+        modules.push(ConfigBuilderModule {
+            id: id.clone(),
+            slot: slot.into(),
+            active: active(id),
+            source: "unknown".into(),
+            version: String::new(),
+            api_version: String::new(),
+            capabilities: Vec::new(),
+            description: None,
+            config_schema: None,
+        });
+        modules.sort_by(|left, right| left.id.cmp(&right.id));
     }
+    modules
 }
 
-fn module_source_label(source: &ModuleSourceTopology) -> String {
-    match source {
-        ModuleSourceTopology::Builtin => "builtin".to_owned(),
-        ModuleSourceTopology::Process => "process".to_owned(),
-        ModuleSourceTopology::Config => "config".to_owned(),
-        ModuleSourceTopology::Unknown => "unknown".to_owned(),
+fn config_builder_module(entry: &ModuleCatalogEntrySummary, active: bool) -> ConfigBuilderModule {
+    ConfigBuilderModule {
+        config_schema: None,
+        id: entry.id.clone(),
+        slot: entry.slot.clone(),
+        active,
+        source: match catalog_module_source(entry) {
+            AssemblyModuleSource::Builtin => "builtin",
+            AssemblyModuleSource::Process => "process",
+            AssemblyModuleSource::Config => "config",
+            AssemblyModuleSource::Unknown => "unknown",
+        }
+        .to_owned(),
+        version: entry.manifest.version.clone(),
+        api_version: entry.manifest.api_version.clone(),
+        capabilities: entry.manifest.capabilities.clone(),
+        description: entry.manifest.description.clone(),
     }
 }
 

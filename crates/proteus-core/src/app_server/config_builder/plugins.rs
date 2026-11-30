@@ -8,35 +8,33 @@ use proteus_contracts::app_protocol::config_builder::{
 
 use crate::{
     contracts::ToolSource,
-    core::{AppConfig, TopologySnapshot, tool_safety_label},
+    core::{AppConfig, runtime_managed_tool, tool_safety_label},
     domain::ToolSpec,
 };
 
 use super::{ConfigBuilderTool, ConfigBuilderWarning};
 
 pub(super) fn builder_tools(
-    topology: &TopologySnapshot,
+    inventory: &[(ToolSource, ToolSpec)],
     process_tool_specs: &[(ToolSource, ToolSpec)],
     baseline: &AppConfig,
 ) -> (Vec<ConfigBuilderTool>, Vec<ConfigBuilderWarning>) {
-    let mut tools = topology
-        .tools
+    let mut tools = inventory
         .iter()
-        .map(|tool| {
+        .map(|(source, spec)| {
+            let runtime_managed = runtime_managed_tool(source);
+            let enabled = runtime_managed || baseline.tools.enabled.contains(&spec.name);
             (
-                tool.name.as_str(),
+                spec.name.as_str(),
                 ConfigBuilderTool {
-                    name: tool.name.clone(),
-                    source: tool.source.clone(),
-                    owner: tool.owner.clone(),
-                    safety: tool.safety.clone(),
-                    description: tool.description.clone(),
-                    enabled: baseline.tools.enabled.iter().any(|name| name == &tool.name)
-                        || tool.runtime_managed,
-                    runtime_managed: tool.runtime_managed,
-                    registered: tool.registered
-                        && (baseline.tools.enabled.iter().any(|name| name == &tool.name)
-                            || tool.runtime_managed),
+                    name: spec.name.clone(),
+                    source: source.label(),
+                    owner: source.process_owner().cloned(),
+                    safety: tool_safety_label(&spec.safety).to_owned(),
+                    description: spec.description.clone(),
+                    enabled,
+                    runtime_managed,
+                    registered: enabled,
                 },
             )
         })

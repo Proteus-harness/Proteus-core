@@ -12,54 +12,54 @@ pub(super) fn build_tools(
     config: &AppConfig,
     registered_tools: &[(ToolSource, ToolSpec)],
     warnings: &mut Vec<TopologyWarning>,
-    include_input_schemas: bool,
 ) -> Vec<ToolTopology> {
-    let enabled_names = config
-        .tools
-        .enabled
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>();
-    let mut registered_names = BTreeSet::new();
     let mut tools = registered_tools
         .iter()
-        .map(|(source, spec)| {
-            registered_names.insert(spec.name.as_str());
-            ToolTopology {
-                name: spec.name.clone(),
-                description: spec.description.clone(),
-                safety: tool_safety_label(&spec.safety).to_owned(),
-                source: source.label(),
-                owner: source.process_owner().cloned(),
-                enabled: tool_enabled(config, source, &spec.name),
-                runtime_managed: runtime_managed(source, &spec.name),
-                registered: true,
-                input_schema: if include_input_schemas {
-                    spec.input_schema.clone()
-                } else {
-                    serde_json::Value::Null
-                },
-            }
+        .map(|(source, spec)| ToolTopology {
+            name: spec.name.clone(),
+            description: spec.description.clone(),
+            safety: tool_safety_label(&spec.safety).to_owned(),
+            source: source.label(),
+            owner: source.process_owner().cloned(),
+            enabled: tool_enabled(config, source, &spec.name),
+            runtime_managed: runtime_managed_tool(source),
+            registered: true,
+            input_schema: spec.input_schema.clone(),
         })
         .collect::<Vec<_>>();
 
-    for name in enabled_names {
-        if !registered_names.contains(name) {
-            warnings.push(TopologyWarning::warn(format!(
-                "tools.enabled contains {name}, but no registered tool provides it"
-            )));
-        }
-    }
+    warnings
+        .extend(missing_enabled_tool_messages(config, registered_tools).map(TopologyWarning::warn));
 
     tools.sort_by(|left, right| left.name.cmp(&right.name));
     tools
 }
 
-fn tool_enabled(config: &AppConfig, source: &ToolSource, name: &str) -> bool {
-    config.tools.enabled.iter().any(|enabled| enabled == name) || runtime_managed(source, name)
+pub(crate) fn missing_enabled_tool_messages<'a>(
+    config: &'a AppConfig,
+    tools: &'a [(ToolSource, ToolSpec)],
+) -> impl Iterator<Item = String> + 'a {
+    let enabled = config
+        .tools
+        .enabled
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    let known = tools
+        .iter()
+        .map(|(_, spec)| spec.name.as_str())
+        .collect::<BTreeSet<_>>();
+    enabled.into_iter().filter_map(move |name| {
+        (!known.contains(name))
+            .then(|| format!("tools.enabled contains {name}, but no registered tool provides it"))
+    })
 }
 
-fn runtime_managed(source: &ToolSource, _name: &str) -> bool {
+fn tool_enabled(config: &AppConfig, source: &ToolSource, name: &str) -> bool {
+    config.tools.enabled.iter().any(|enabled| enabled == name) || runtime_managed_tool(source)
+}
+
+pub(crate) fn runtime_managed_tool(source: &ToolSource) -> bool {
     agent_control::owns_tool_source(source)
         || matches!(
             source,
@@ -89,27 +89,24 @@ mod tests {
         };
         let builtin = ToolSource::builtin("core");
 
-        assert!(runtime_managed(&hosted, "web_search"));
+        assert!(runtime_managed_tool(&hosted));
         assert!(tool_enabled(&config, &hosted, "web_search"));
         config.tools.enabled.push("web_search".to_owned());
-        assert!(runtime_managed(&hosted, "web_search"));
+        assert!(runtime_managed_tool(&hosted));
         assert!(tool_enabled(&config, &hosted, "web_search"));
 
-        assert!(!runtime_managed(&builtin, "read_file"));
+        assert!(!runtime_managed_tool(&builtin));
         assert!(!tool_enabled(&config, &builtin, "read_file"));
         config.tools.enabled.push("read_file".to_owned());
         assert!(tool_enabled(&config, &builtin, "read_file"));
-        assert!(!runtime_managed(&builtin, "read_file"));
+        assert!(!runtime_managed_tool(&builtin));
         for provider in ["agent-control-task", "agent-control-collaboration"] {
             let source = ToolSource::builtin(provider);
-            assert!(runtime_managed(&source, "registered_facade_tool"));
+            assert!(runtime_managed_tool(&source));
             assert!(tool_enabled(&config, &source, "registered_facade_tool"));
         }
-        assert!(runtime_managed(
-            &ToolSource::Mcp {
-                server: "local".into()
-            },
-            "remote"
-        ));
+        assert!(runtime_managed_tool(&ToolSource::Mcp {
+            server: "local".into()
+        }));
     }
 }
