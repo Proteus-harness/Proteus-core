@@ -598,3 +598,55 @@ fn component_icon_does_not_invalidate_scoped_model_binding() {
     *component = serde_json::from_value(source).unwrap();
     assert_eq!(binding(&config, &selected).unwrap(), before);
 }
+
+#[tokio::test]
+async fn scoped_model_admission_accepts_equal_republish_but_rejects_changed_profile() {
+    let root = tempfile::tempdir().unwrap();
+    let server = launch(config(), root.path(), root.path()).await;
+    let profile = server.config.read().await.clone();
+    let model = ModelRef::new("first", "first-other");
+    let selected = Configuration {
+        binding: binding(&profile, &model).unwrap(),
+        model: model.clone(),
+        reasoning: reasoning(),
+        stream: true,
+    };
+
+    // A caller may have chosen the model against a previous but identical
+    // profile, e.g. the profile was reloaded during dispatch.
+    *server.config.write().await = Arc::new(profile.as_ref().clone());
+    assert!(!Arc::ptr_eq(&*server.config.read().await, &profile));
+    apply(&server, &profile, selected.clone(), true, Admission::Exact)
+        .await
+        .unwrap();
+    assert_eq!(server.runtime.model_ref().await, Some(model));
+    let store = server.runtime.session_store().unwrap();
+    let before = store.read_metadata_document(FILE).await.unwrap().unwrap();
+    let epoch = server.runtime.configuration_view().await.0.epoch;
+
+    // Change a field unrelated to model routing: the full stale-profile
+    // check, not just the model binding, must still veto this transition.
+    let mut changed = profile.as_ref().clone();
+    changed.permissions.mode = PermissionMode::Plan;
+    *server.config.write().await = Arc::new(changed);
+    let mut stale = selected;
+    stale.model.model = "first-default".into();
+    let error = apply(&server, &profile, stale, true, Admission::Exact)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("profile changed during model configuration"),
+        "{error:#}"
+    );
+    assert_eq!(
+        server.runtime.model_ref().await.unwrap().model,
+        "first-other"
+    );
+    assert_eq!(server.runtime.configuration_view().await.0.epoch, epoch);
+    let after = store.read_metadata_document(FILE).await.unwrap().unwrap();
+    assert_eq!(after.etag, before.etag);
+    assert_eq!(after.value, before.value);
+    server.shutdown().await;
+}

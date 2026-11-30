@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 use super::{AppServerEvent, AppServerHandle, prepare_assembly};
 use crate::{
@@ -293,7 +294,7 @@ pub(super) async fn select(server: &AppServerHandle, model: ModelRef) -> Result<
 
 async fn apply(
     server: &AppServerHandle,
-    baseline: &AppConfig,
+    baseline: &Arc<AppConfig>,
     selected: Configuration,
     write: bool,
     admission: Admission,
@@ -309,11 +310,18 @@ async fn apply(
         Some(lock) => Some(lock.lock_owned().await),
         None => None,
     };
-    ensure!(
-        serde_json::to_value(server.config.read().await.as_ref())?
-            == serde_json::to_value(baseline)?,
-        "profile changed during model configuration; retry selection"
-    );
+    {
+        let current = server.config.read().await;
+        // A selection retains the published, immutable profile. Only a
+        // republish can require the content comparison; equal republishes
+        // still permit the selection as before.
+        ensure!(
+            Arc::ptr_eq(&current, baseline)
+                || serde_json::to_value(current.as_ref())?
+                    == serde_json::to_value(baseline.as_ref())?,
+            "profile changed during model configuration; retry selection"
+        );
+    }
     let _transition = server.settings_transition.lock().await;
     let unchanged = selected.clone();
     if server
