@@ -19,7 +19,6 @@ use crate::{
         ProcessContextChunksResponse, ProcessContextInput, ProcessContextProviderInput,
         ProcessContextResponse,
     },
-    core::RepoAwareContextProvider,
     domain::{ContextBundle, ContextChunk},
 };
 
@@ -30,7 +29,7 @@ use super::{
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
-type ContextProviders = Arc<[(String, Arc<dyn RepoAwareContextProvider>)]>;
+type ContextProviders = Arc<[(String, Arc<ProcessContextProvider>)]>;
 
 pub struct ProcessContextBuilder {
     client: Arc<ProcessExportClient>,
@@ -41,7 +40,7 @@ impl ProcessContextBuilder {
     pub fn new(
         config: ProcessExportConfig,
         workspace: &Path,
-        providers: Vec<(String, Arc<dyn RepoAwareContextProvider>)>,
+        providers: Vec<(String, Arc<ProcessContextProvider>)>,
     ) -> Result<Self> {
         Ok(Self {
             client: Arc::new(ProcessExportClient::connect(
@@ -144,11 +143,8 @@ impl ProcessContextProvider {
             )?),
         })
     }
-}
 
-#[async_trait]
-impl RepoAwareContextProvider for ProcessContextProvider {
-    async fn provide(
+    pub(crate) async fn provide(
         &self,
         input: ProcessContextProviderInput,
         context: &ContextBuildInput,
@@ -170,7 +166,10 @@ impl RepoAwareContextProvider for ProcessContextProvider {
         Ok(response.result)
     }
 
-    async fn skill_catalog(&self, cwd: &Path) -> Result<Option<crate::domain::SkillCatalog>> {
+    pub(crate) async fn skill_catalog(
+        &self,
+        cwd: &Path,
+    ) -> Result<Option<crate::domain::SkillCatalog>> {
         let mut response: crate::contracts::ProcessSkillCatalogResponse = self
             .client
             .invoke(

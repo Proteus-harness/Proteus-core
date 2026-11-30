@@ -7,7 +7,7 @@ mod tools;
 
 use crate::{
     contracts::{ApprovalPolicy, ContextBuilder, Model, SessionStorage, Workflow},
-    core::{AppConfig, ModelConfig, RepoAwareContextProvider},
+    core::{AppConfig, ModelConfig},
     domain::{ModuleKind, ModuleManifest, SlotId, slot},
     process_adapters::{ProcessContextProvider, ProcessExportConfig},
 };
@@ -22,7 +22,7 @@ pub struct ModuleCatalogEntrySummary {
 pub struct ModuleBuildContext<'a> {
     pub config: &'a AppConfig,
     pub cwd: &'a Path,
-    pub context_providers: &'a [(String, Arc<dyn RepoAwareContextProvider>)],
+    pub context_providers: &'a [(String, Arc<ProcessContextProvider>)],
 }
 
 pub struct PolicyBuildContext<'a> {
@@ -234,14 +234,13 @@ impl ModuleCatalog {
         &self,
         cwd: &Path,
         skills: &crate::domain::SkillRuntimeSettings,
-    ) -> Result<Vec<(String, Arc<dyn RepoAwareContextProvider>)>> {
+    ) -> Result<Vec<(String, Arc<ProcessContextProvider>)>> {
         self.process_context_providers
             .iter()
             .cloned()
             .map(|config| {
                 let id = config.module_id().to_owned();
-                let provider: Arc<dyn RepoAwareContextProvider> =
-                    Arc::new(ProcessContextProvider::new(config, cwd, skills.clone())?);
+                let provider = Arc::new(ProcessContextProvider::new(config, cwd, skills.clone())?);
                 Ok((id, provider))
             })
             .collect()

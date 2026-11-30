@@ -49,7 +49,8 @@ pub struct RuntimeRegistry {
     pub agent_control: Option<Arc<dyn AgentControl>>,
     pub workflow: Arc<dyn Workflow>,
     pub session_storage: Option<Arc<dyn SessionStorage>>,
-    pub(crate) context_providers: Vec<(String, Arc<dyn crate::core::RepoAwareContextProvider>)>,
+    pub(crate) context_providers:
+        Vec<(String, Arc<crate::process_adapters::ProcessContextProvider>)>,
     pub(crate) mcp_servers: Vec<proteus_contracts::app_protocol::addons::AppMcpServerState>,
     pub(crate) plugins: Vec<proteus_contracts::app_protocol::addons::AppAgentPluginState>,
 }
