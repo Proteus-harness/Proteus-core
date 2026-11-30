@@ -11,7 +11,7 @@ use crate::{
     contracts::{ApprovalTransport, EventEmitter, EventSink, ToolSource, UserInputTransport},
     core::{
         AppConfig, AssemblyPlan, PreparedAssembly, RuntimeRegistry, SessionConfigSnapshot,
-        SessionStore,
+        SessionStore, TopologyBuildInput, TopologySnapshot, build_topology_snapshot,
     },
     domain::{
         AgentOutput, Event, EventContext, ModelRef, PermissionMode, ReasoningConfig, SessionId,
@@ -295,6 +295,23 @@ impl AgentRuntime {
             state.runtime.assembly_plan.clone(),
             state.runtime.registry.tools.entries(),
         )
+    }
+
+    pub(crate) async fn topology_snapshot(&self) -> TopologySnapshot {
+        // Capture permission and registry at the same publication boundary.
+        // Project after dropping the state lock; the immutable snapshot stays alive.
+        let (runtime, permission_mode) = {
+            let state = self.services.execution_state.read().await;
+            (state.runtime.clone(), state.permission_mode)
+        };
+        let tools = runtime.registry.tools.entries();
+        build_topology_snapshot(TopologyBuildInput {
+            plan: &runtime.assembly_plan,
+            tools: &tools,
+            module_epoch: runtime.epoch,
+            permission_mode,
+            extra_warnings: Vec::new(),
+        })
     }
 
     async fn snapshot(&self) -> Arc<RuntimeSnapshot> {

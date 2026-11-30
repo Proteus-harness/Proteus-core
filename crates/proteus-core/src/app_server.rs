@@ -13,9 +13,9 @@ use crate::{
     core::{
         AgentRuntime, AgentRuntimeBuilder, AppConfig, AssemblyPlan, ChannelApprovalTransport,
         ChannelUserInputTransport, FanoutEventSink, JsonlEventStore, ModuleCatalog,
-        PreparedAssembly, ReservedRunCompletion, SessionStore, StorageService, TopologyBuildInput,
-        TopologySnapshot, UserMessageReservation, build_topology_snapshot, config_store_root,
-        delete_workspace_session, list_session_summaries, list_workspace_session_summaries,
+        PreparedAssembly, ReservedRunCompletion, SessionStore, StorageService, TopologySnapshot,
+        UserMessageReservation, config_store_root, delete_workspace_session,
+        list_session_summaries, list_workspace_session_summaries,
     },
     domain::{AgentOutput, PermissionMode, SessionId, new_thread_id},
 };
@@ -260,15 +260,7 @@ impl AppServerHandle {
     }
 
     pub async fn topology_snapshot(&self) -> TopologySnapshot {
-        let mode = self.permission_mode().await;
-        let (module_epoch, plan, tools) = self.runtime.assembly_observation().await;
-        build_topology_snapshot(TopologyBuildInput {
-            plan: &plan,
-            tools: &tools,
-            module_epoch,
-            permission_mode: mode,
-            extra_warnings: Vec::new(),
-        })
+        self.runtime.topology_snapshot().await
     }
 
     pub async fn assembly_plan(&self) -> AssemblyPlan {

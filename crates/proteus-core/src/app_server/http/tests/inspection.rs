@@ -72,6 +72,33 @@ async fn route_inspect_topology_returns_json_and_mermaid() {
         topology.pointer("/profile").and_then(Value::as_str),
         Some("dev-basic")
     );
+    // A runtime-only permission change must still be visible without rebuilding
+    // the assembly. Compare the whole response with the owned legacy API.
+    let old_mode = server.permission_mode().await;
+    server
+        .runtime
+        .set_permission_mode(crate::domain::PermissionMode::Plan)
+        .await;
+    let (module_epoch, plan, tools) = server.runtime.assembly_observation().await;
+    let expected = crate::core::build_topology_snapshot(crate::core::TopologyBuildInput {
+        plan: &plan,
+        tools: &tools,
+        module_epoch,
+        permission_mode: crate::domain::PermissionMode::Plan,
+        extra_warnings: Vec::new(),
+    });
+    assert_ne!(plan.permission_mode, crate::domain::PermissionMode::Plan);
+    let response = route_request(
+        state.clone(),
+        authed_get_request(&session_uri("/inspect/topology", &server)),
+    )
+    .await
+    .expect("updated topology response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let updated: Value = serde_json::from_slice(&response_bytes(response).await).unwrap();
+    assert_eq!(updated, serde_json::to_value(expected).unwrap());
+    server.runtime.set_permission_mode(old_mode).await;
+
     let slots = topology
         .pointer("/slots")
         .and_then(Value::as_array)
