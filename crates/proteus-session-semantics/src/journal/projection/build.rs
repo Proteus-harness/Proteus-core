@@ -18,7 +18,13 @@ impl JournalProjection {
         let mut unresolved_tool_calls = state
             .tool_calls
             .iter()
-            .filter(|(_, lifecycle)| !lifecycle.result && lifecycle.effect.is_none())
+            .filter(|(call_id, lifecycle)| {
+                !lifecycle.completed
+                    && !lifecycle
+                        .owner
+                        .and_then(|owner| state.pending_tool_effects.get(&owner))
+                        .is_some_and(|effects| effects.contains_key(*call_id))
+            })
             .map(|(call_id, _)| call_id.clone())
             .collect::<Vec<_>>();
         unresolved_tool_calls.sort_unstable();

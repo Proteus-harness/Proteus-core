@@ -6,8 +6,9 @@ use super::*;
 use crate::{
     contracts::{ModelCallOrigin, OperationOwner, WorkflowToolResultBinding},
     domain::{
-        AgentTask, ModelRef, ToolCall, ToolCallResolution, ToolResult, new_exchange_id,
-        new_execution_id, new_record_id, new_session_id, new_thread_id, new_turn_id,
+        AgentTask, ModelRef, SubagentSessionBinding, ToolCall, ToolCallResolution, ToolResult,
+        new_exchange_id, new_execution_id, new_record_id, new_session_id, new_thread_id,
+        new_turn_id,
     },
     model_standard::{CanonicalModelRequest, ContentPart, MessageRole},
 };
@@ -153,6 +154,85 @@ fn capture_reports_the_inserted_index_not_the_last_message() {
 }
 
 #[test]
+fn root_settlement_releases_its_effect_without_discarding_a_child_effect() {
+    let mut fixture = Fixture::new();
+    let child = new_thread_id();
+    let child_call = ToolCall::new("child", "probe", json!({}));
+    let child_effect = ToolResult::ok(child_call.id.clone(), "child result");
+    for entry in [
+        JournalEntry::ToolCallRecorded(ToolCallRecorded {
+            call: child_call.clone(),
+            phase: ToolCallRecordPhase::Requested {
+                owner: OperationOwner::Workflow,
+            },
+        }),
+        JournalEntry::ToolCallRecorded(ToolCallRecorded {
+            call: child_call,
+            phase: ToolCallRecordPhase::Resolved {
+                resolution: ToolCallResolution::Allowed,
+            },
+        }),
+        JournalEntry::ToolEffectRecorded(ToolResultRecorded {
+            result: child_effect.clone(),
+        }),
+    ] {
+        let mut record = fixture.record(entry);
+        record.thread_id = Some(child);
+        fixture.state.apply(&record).unwrap();
+    }
+    let binding = SubagentSessionBinding {
+        source_call_id: "first".into(),
+        child_thread_id: child,
+        session_id: new_session_id(),
+        session_dir: std::env::current_dir().unwrap().join("child-session"),
+    };
+    let mut result = ToolResult::ok(binding.source_call_id.clone(), "large effect ".repeat(8192));
+    result.metadata = json!({
+        "subagent_session": { "session_id": binding.session_id, "session_dir": binding.session_dir },
+        "child_thread_id": child,
+    });
+    let settlement = fixture.completion(result.clone(), true);
+    let before_settlement = fixture.state.clone();
+    fixture.state.apply(&settlement).unwrap();
+    assert_eq!(
+        fixture.state.history.last(),
+        Some(&fixture.bindings[0].message(result))
+    );
+
+    let revision = fixture.state.history_revision;
+    let mut clear = fixture.record(JournalEntry::HistoryMutated(HistoryMutated {
+        previous_revision: revision,
+        new_revision: revision + 1,
+        mutation: HistoryMutationKind::Replace,
+        messages: vec![],
+        compaction: None,
+        tool_results: vec![],
+    }));
+    clear.turn_id = None;
+    clear.thread_id = None;
+    fixture.state.apply(&clear).unwrap();
+    assert!(fixture.state.history().is_empty());
+    assert_eq!(before_settlement.pending_tool_effects.len(), 2);
+    assert_eq!(fixture.state.pending_tool_effects.len(), 1);
+    assert_eq!(
+        JournalProjection::from_validated(vec![], fixture.state.clone()).unresolved_tool_calls,
+        ["second"],
+    );
+    let mut wrong_binding = binding.clone();
+    wrong_binding.session_id = new_session_id();
+    let conflicting = fixture.record(JournalEntry::SubagentSessionBoundRecorded(wrong_binding));
+    assert!(fixture.state.clone().apply(&conflicting).is_err());
+    fixture.apply(JournalEntry::SubagentSessionBoundRecorded(binding));
+
+    let mut late_result = fixture.record(JournalEntry::ToolResultRecorded(ToolResultRecorded {
+        result: child_effect,
+    }));
+    late_result.thread_id = Some(child);
+    fixture.state.apply(&late_result).unwrap();
+    assert!(fixture.state.pending_tool_effects.is_empty());
+}
+
+#[test]
 fn final_results_and_settled_effects_validate_their_new_parts_in_binding_order() {
     let mut fixture = Fixture::new();
     let prefix = fixture.state.history.as_ref().clone();
@@ -223,7 +303,7 @@ fn trace_only_identity_conflicts_reject_both_paths_without_mutating_committed_st
         assert_eq!(fixture.state.known_parts, committed.known_parts);
         assert!(!fixture.state.record_ids.contains(&completion.record_id));
         assert!(fixture.state.capture.contains_call("first"));
-        assert!(!fixture.state.tool_calls.get("first").unwrap().result);
+        assert!(!fixture.state.tool_calls.get("first").unwrap().completed);
         // Failed COW mutation must not mark the committed binding as recorded.
         let mut capture = fixture.state.capture.as_ref().clone();
         let mut history = fixture.state.history.as_ref().clone();

@@ -86,7 +86,7 @@ impl JournalValidationState {
                         self.history = Arc::new(mutation.messages.clone());
                     }
                     HistoryMutationKind::Checkpoint => {
-                        let turn_id = self.require_root_turn(record)?;
+                        let (turn_id, _) = self.require_root_turn(record)?;
                         if mutation.tool_results.iter().any(|binding| {
                             self.known_parts.contains_key(&binding.part_id)
                                 && !self.capture.has_binding(binding)
@@ -252,10 +252,11 @@ impl JournalValidationState {
                     bail!("tool effect {} has no preceding call", tool.result.call_id);
                 };
                 let lifecycle = Arc::make_mut(lifecycle);
+                let effects = self.pending_tool_effects.entry(owner).or_default();
                 if !lifecycle.resolved
                     || lifecycle.owner != Some(owner)
-                    || lifecycle.effect.is_some()
-                    || lifecycle.result
+                    || lifecycle.completed
+                    || effects.contains_key(&tool.result.call_id)
                 {
                     bail!(
                         "tool effect {} violates its call lifecycle",
@@ -263,7 +264,7 @@ impl JournalValidationState {
                     );
                 }
                 subagent::observe_result_binding(lifecycle, &tool.result)?;
-                lifecycle.effect = Some(tool.result.clone());
+                effects.insert(tool.result.call_id.clone(), Arc::new(tool.result.clone()));
             }
             JournalEntry::ToolResultRecorded(tool) => {
                 let owner = self.require_execution_fact(record)?;
@@ -283,10 +284,13 @@ impl JournalValidationState {
                         tool.result.call_id
                     );
                 }
-                if lifecycle.result {
+                if lifecycle.completed {
                     bail!("duplicate tool result {}", tool.result.call_id);
                 }
-                if let Some(actual) = &lifecycle.effect
+                let effects = self.pending_tool_effects.get_mut(&owner);
+                if let Some(actual) = effects
+                    .as_deref()
+                    .and_then(|effects| effects.get(&tool.result.call_id))
                     && (actual.ok != tool.result.ok
                         || actual.error != tool.result.error
                         || actual.content != tool.result.content)
@@ -294,18 +298,15 @@ impl JournalValidationState {
                     bail!("tool result changed its actual status/error/content");
                 }
                 subagent::observe_result_binding(lifecycle, &tool.result)?;
-                lifecycle.result = true;
-                // The effect is only needed until the final result is checked.
-                lifecycle.effect = None;
-                if record.thread_id.zip(record.turn_id) == self.capture_owner
-                    && let Some(index) = self.capture_tool_result(&tool.result)?
-                {
-                    self.history_revision = self.history_revision.saturating_add(1);
-                    self.check_captured_active_ids(index)?;
-                    Self::validate_part_id_stability(
-                        &mut self.known_parts,
-                        &self.history[index..index + 1],
-                    )?;
+                lifecycle.completed = true;
+                if let Some(effects) = effects {
+                    effects.remove(&tool.result.call_id);
+                    if effects.is_empty() {
+                        self.pending_tool_effects.remove(&owner);
+                    }
+                }
+                if record.thread_id.zip(record.turn_id) == self.capture_owner {
+                    self.capture_tool_result(&tool.result)?;
                 }
             }
             JournalEntry::SubagentSessionBoundRecorded(binding) => {
@@ -313,28 +314,22 @@ impl JournalValidationState {
             }
             JournalEntry::TurnSettled(settled) => {
                 reject_execution_id(record)?;
-                let turn_id = self.require_root_turn(record)?;
-                if self.capture_owner == record.thread_id.zip(record.turn_id) {
-                    // Share the lifecycle map, not the pending result payloads.
-                    let tool_calls = self.tool_calls.clone();
-                    let pending = tool_calls
-                        .values()
-                        .filter(|call| {
-                            !call.result
-                                && call.owner.is_some_and(|owner| {
-                                    owner.thread_id == record.thread_id
-                                        && owner.turn_id == record.turn_id
-                                })
-                        })
-                        .filter_map(|call| call.effect.as_ref());
-                    for result in pending {
-                        if let Some(index) = self.capture_tool_result(result)? {
-                            self.history_revision = self.history_revision.saturating_add(1);
-                            self.check_captured_active_ids(index)?;
-                            Self::validate_part_id_stability(
-                                &mut self.known_parts,
-                                &self.history[index..index + 1],
-                            )?;
+                let (turn_id, turn) = self.require_root_turn(record)?;
+                let owner = ExecutionFactOwner {
+                    execution_id: turn.execution_id,
+                    thread_id: record.thread_id,
+                    turn_id: record.turn_id,
+                };
+                let capture_results = self.capture_owner == record.thread_id.zip(record.turn_id);
+                if let Some(effects) = self.pending_tool_effects.remove(&owner) {
+                    for (call_id, result) in &effects {
+                        let call = self
+                            .tool_calls
+                            .get_mut(call_id)
+                            .expect("recorded tool effect");
+                        Arc::make_mut(call).completed = true;
+                        if capture_results {
+                            self.capture_tool_result(result)?;
                         }
                     }
                 }
@@ -352,7 +347,7 @@ impl JournalValidationState {
                         },
                     );
                 }
-                if self.capture_owner == record.thread_id.zip(record.turn_id) {
+                if capture_results {
                     self.capture = Default::default();
                     self.capture_owner = None;
                 }
@@ -439,17 +434,22 @@ impl JournalValidationState {
         self.history_turn = record.turn_id;
     }
 
-    fn capture_tool_result(
-        &mut self,
-        result: &proteus_contracts::domain::ToolResult,
-    ) -> Result<Option<usize>> {
+    fn capture_tool_result(&mut self, result: &ToolResult) -> Result<()> {
         if !self.capture.contains_call(&result.call_id) {
-            return Ok(None);
+            return Ok(());
         }
-        // record_at inserts one message and does not mutate any retained part.
-        // Those parts are already stable; keep the full ID check at the caller
-        // before validating only the new payload against all known identities.
-        Arc::make_mut(&mut self.capture).record_at(Arc::make_mut(&mut self.history), result)
+        let index =
+            Arc::make_mut(&mut self.capture).record_at(Arc::make_mut(&mut self.history), result)?;
+        if let Some(index) = index {
+            self.history_revision = self.history_revision.saturating_add(1);
+            self.check_captured_active_ids(index)?;
+            // Inserting a result leaves the retained parts unchanged.
+            Self::validate_part_id_stability(
+                &mut self.known_parts,
+                &self.history[index..index + 1],
+            )?;
+        }
+        Ok(())
     }
 }
 

@@ -14,7 +14,9 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use proteus_contracts::{
-    domain::{CallId, ExchangeId, ExecutionId, PartId, RecordId, SessionId, ThreadId, TurnId},
+    domain::{
+        CallId, ExchangeId, ExecutionId, PartId, RecordId, SessionId, ThreadId, ToolResult, TurnId,
+    },
     model_standard::{CanonicalMessage, PartScope},
 };
 
@@ -43,6 +45,9 @@ pub struct JournalValidationState {
     model_responses: SharedSet<ExchangeId>,
     context: super::context::ContextLifecycle,
     tool_calls: SharedMap<CallId, Arc<ToolLifecycle>>,
+    // Only results still needed for validation or capture belong to this map.
+    // Settlement can release an owner's effects without scanning past calls.
+    pending_tool_effects: SharedMap<ExecutionFactOwner, SharedMap<CallId, Arc<ToolResult>>>,
 }
 
 type JournalRecordAttributionOwner = (ThreadId, TurnId);
@@ -54,7 +59,7 @@ struct TurnLifecycle {
     history_compactions: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct ExecutionFactOwner {
     execution_id: ExecutionId,
     thread_id: Option<ThreadId>,
@@ -73,8 +78,7 @@ struct ToolLifecycle {
     // must not reserve inline PathBuf/String/UUID payloads.
     subagent_binding: Option<Arc<proteus_contracts::domain::SubagentSessionBinding>>,
     binding_recorded: bool,
-    result: bool,
-    effect: Option<proteus_contracts::domain::ToolResult>,
+    completed: bool,
 }
 
 impl JournalValidationState {
@@ -195,7 +199,7 @@ impl JournalValidationState {
         }
     }
 
-    fn require_root_turn(&self, record: &JournalRecord) -> Result<TurnId> {
+    fn require_root_turn(&self, record: &JournalRecord) -> Result<(TurnId, TurnLifecycle)> {
         let turn_id = required_turn_id(record)?;
         let Some(turn) = self.opened_turns.get(&turn_id) else {
             bail!("turn {turn_id} settled or mutated history before it was opened");
@@ -206,7 +210,7 @@ impl JournalValidationState {
         if self.settled_turns.contains(&turn_id) {
             bail!("turn {turn_id} was already settled");
         }
-        Ok(turn_id)
+        Ok((turn_id, *turn))
     }
 }
 

@@ -16,7 +16,6 @@ fn completed_tool_releases_effect_but_keeps_lifecycle_guards() {
                 turn_id: None,
             }),
             resolved: true,
-            effect: Some(result.clone()),
             ..Default::default()
         }),
     );
@@ -29,10 +28,15 @@ fn completed_tool_releases_effect_but_keeps_lifecycle_guards() {
         execution_id: Some(execution_id),
         thread_id: None,
         turn_id: None,
-        entry: JournalEntry::ToolResultRecorded(ToolResultRecorded {
+        entry: JournalEntry::ToolEffectRecorded(ToolResultRecorded {
             result: result.clone(),
         }),
     };
+    state.apply(&record).unwrap();
+    record.record_id = new_record_id();
+    record.entry = JournalEntry::ToolResultRecorded(ToolResultRecorded {
+        result: result.clone(),
+    });
     let mut conflicting = record.clone();
     if let JournalEntry::ToolResultRecorded(tool) = &mut conflicting.entry {
         tool.result.ok = false;
@@ -40,8 +44,8 @@ fn completed_tool_releases_effect_but_keeps_lifecycle_guards() {
     assert!(state.clone().apply(&conflicting).is_err());
     state.apply(&record).unwrap();
     let lifecycle = state.tool_calls.get(&result.call_id).unwrap();
-    assert!(lifecycle.result);
-    assert!(lifecycle.effect.is_none());
+    assert!(lifecycle.completed);
+    assert!(state.pending_tool_effects.is_empty());
     record.record_id = new_record_id();
     assert!(
         state
