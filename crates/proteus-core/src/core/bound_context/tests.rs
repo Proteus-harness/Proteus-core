@@ -5,7 +5,10 @@ use crate::{
     domain::{AgentTask, ExchangeId, PermissionMode, new_session_id, new_thread_id, new_turn_id},
     model_standard::{CanonicalModelRequest, CanonicalModelResponse, ModelFailure},
 };
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 
 #[derive(Debug, PartialEq)]
 enum Fact {
@@ -19,6 +22,7 @@ struct Recorder {
     facts: Mutex<Vec<Fact>>,
     reject_request: bool,
     reject_response: bool,
+    observed_chunk: AtomicUsize,
 }
 
 #[async_trait]
@@ -37,6 +41,12 @@ impl ExecutionRecorder for Recorder {
         outcome: &ContextBuildOutcome,
     ) -> Result<()> {
         ensure!(!self.reject_response, "response persistence failed");
+        if let ContextBuildOutcome::Success { bundle } = outcome
+            && let Some(chunk) = bundle.chunks.first()
+        {
+            self.observed_chunk
+                .store(chunk.content.as_ptr() as usize, Ordering::Relaxed);
+        }
         self.facts
             .lock()
             .unwrap()
@@ -66,6 +76,7 @@ impl ExecutionRecorder for Recorder {
 
 enum Behavior {
     Success,
+    LargeSuccess,
     Error,
     Pending,
 }
@@ -82,6 +93,12 @@ impl ContextBuilder for Builder {
         match self.behavior {
             Behavior::Success => {
                 Ok(ContextBundle::new(vec![]).with_summary("exact context".into()))
+            }
+            Behavior::LargeSuccess => {
+                Ok(ContextBundle::new(vec![crate::domain::ContextChunk::new(
+                    "fixture",
+                    "Ж🦀".repeat(32_768),
+                )]))
             }
             Behavior::Error => {
                 Err(anyhow!("invalid source parameter").context("provider refused input"))
@@ -135,6 +152,23 @@ fn assert_outcome(recorder: &Recorder, expected: ContextBuildOutcome, effect: bo
 async fn request_effect_and_exact_success_are_recorded_in_order() {
     let (bound, builder, input) = setup(Behavior::Success, Recorder::default(), 1000);
     let bundle = bound.build(input).await.unwrap();
+    assert_outcome(
+        &builder.recorder,
+        ContextBuildOutcome::Success { bundle },
+        true,
+    );
+}
+
+#[tokio::test]
+async fn record_success_borrows_the_same_chunk_that_returns_to_the_caller() {
+    let (bound, builder, input) = setup(Behavior::LargeSuccess, Recorder::default(), 1000);
+    let bundle = bound.build(input).await.unwrap();
+    let content = &bundle.chunks[0].content;
+    assert_eq!(content.len(), 192 * 1024);
+    assert_eq!(
+        builder.recorder.observed_chunk.load(Ordering::Relaxed),
+        content.as_ptr() as usize
+    );
     assert_outcome(
         &builder.recorder,
         ContextBuildOutcome::Success { bundle },

@@ -74,19 +74,30 @@ impl ContextBuilder for BoundContext {
                 },
             }
         };
-        let outcome = match &result {
-            Ok(bundle) => ContextBuildOutcome::Success {
-                bundle: bundle.clone(),
-            },
-            Err(error) => ContextBuildOutcome::Error {
-                message: error.to_string(),
-                causes: error.chain().skip(1).map(ToString::to_string).collect(),
-            },
+        let bundle = match result {
+            Ok(bundle) => bundle,
+            Err(error) => {
+                self.recorder
+                    .context_response_recorded(
+                        invocation_id,
+                        &ContextBuildOutcome::Error {
+                            message: error.to_string(),
+                            causes: error.chain().skip(1).map(ToString::to_string).collect(),
+                        },
+                    )
+                    .await?;
+                return Err(error);
+            }
         };
+        // The recorder borrows the outcome; callers can receive the same bundle.
+        let outcome = ContextBuildOutcome::Success { bundle };
         self.recorder
             .context_response_recorded(invocation_id, &outcome)
             .await?;
-        result
+        let ContextBuildOutcome::Success { bundle } = outcome else {
+            unreachable!("constructed a successful context outcome");
+        };
+        Ok(bundle)
     }
 }
 
