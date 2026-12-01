@@ -47,7 +47,6 @@ pub(crate) struct SessionReadModel<T = Vec<AppTranscriptMessage>> {
 pub(crate) struct SessionReadView {
     pub summary: AppSessionSummary,
     pub revision: u64,
-    pub usage: SessionUsageSnapshot,
     pub transcript: Vec<AppTranscriptMessage>,
     pub cursor: Option<AppTranscriptCursor>,
 }
@@ -157,7 +156,7 @@ impl RemoteSessionStore {
                 revision_key,
                 transcript,
                 projection.context_summary.clone(),
-                usage.clone(),
+                usage,
                 permit,
             ));
             let page = pending.page(None).expect("tail of validated transcript");
@@ -176,7 +175,6 @@ impl RemoteSessionStore {
             return Ok(SessionReadView {
                 summary,
                 revision,
-                usage,
                 transcript: page.messages,
                 cursor: Some(AppTranscriptCursor {
                     revision: page.revision,
@@ -211,7 +209,6 @@ impl RemoteSessionStore {
         Ok(SessionReadView {
             summary,
             revision,
-            usage,
             transcript,
             cursor,
         })

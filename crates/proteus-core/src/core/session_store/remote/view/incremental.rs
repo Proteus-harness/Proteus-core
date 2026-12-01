@@ -101,7 +101,6 @@ impl RemoteSessionStore {
         Ok(SessionReadView {
             summary: model.summary,
             revision: model.conversation.revision,
-            usage: model.usage,
             transcript: model.transcript,
             cursor: None,
         })

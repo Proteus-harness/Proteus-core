@@ -374,7 +374,6 @@ pub(super) fn load_saved_view(
     let view = SessionReadView {
         summary: header.summary,
         revision: header.revision,
-        usage: header.usage,
         transcript,
         cursor: Some(AppTranscriptCursor {
             revision: header.source.revision()?,
