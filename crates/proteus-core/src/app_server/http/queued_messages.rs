@@ -1,5 +1,5 @@
-use super::{commands::command_response, sessions::server_for_session, state::HttpAppState};
-use crate::app_server::StdioOutput;
+use super::{sessions::server_for_session, state::HttpAppState};
+use crate::app_server::{StdioOutput, command_response};
 
 pub(super) use proteus_contracts::app_protocol::http::{
     DeleteQueuedMessageRequest, EditQueuedMessageRequest,

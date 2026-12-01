@@ -417,19 +417,5 @@ async fn send_stdio_response(
     id: Option<String>,
     result: Result<Option<Value>>,
 ) {
-    let output = match result {
-        Ok(output) => StdioOutput::Response {
-            id,
-            ok: true,
-            output,
-            error: None,
-        },
-        Err(error) => StdioOutput::Response {
-            id,
-            ok: false,
-            output: None,
-            error: Some(format!("{error:#}")),
-        },
-    };
-    let _ = output_tx.send(output).await;
+    let _ = output_tx.send(super::command_response(id, result)).await;
 }

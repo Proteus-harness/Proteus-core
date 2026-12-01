@@ -4,9 +4,9 @@ use anyhow::{Context as _, Result, anyhow};
 use proteus_contracts::app_protocol::{AppBootstrap, http::SessionOpened};
 use serde_json::{Value, json};
 
-use super::{commands::command_response, state::HttpAppState};
+use super::state::HttpAppState;
 use crate::{
-    app_server::{AgentAppServer, AppServerHandle, StdioOutput},
+    app_server::{AgentAppServer, AppServerHandle, StdioOutput, command_response},
     core::{canonicalize_session_dir_path, config_store_root, delete_workspace_session},
 };
 

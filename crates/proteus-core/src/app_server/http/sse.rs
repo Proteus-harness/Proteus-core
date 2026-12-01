@@ -9,8 +9,8 @@ use hyper::{
     header::{CACHE_CONTROL, CONNECTION, CONTENT_TYPE},
 };
 
-use super::{HttpAppState, HttpResponse, command_response};
-use crate::app_server::{AppServerEvent, StdioOutput};
+use super::{HttpAppState, HttpResponse};
+use crate::app_server::{AppServerEvent, StdioOutput, command_response};
 
 const SSE_HEARTBEAT_SECS: u64 = 15;
 

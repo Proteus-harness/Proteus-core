@@ -9,6 +9,7 @@ use crate::{
     contracts::CancellationToken,
 };
 
+use super::super::command_response;
 use super::{config::new_request_id, sessions::server_for_session, state::HttpAppState};
 
 pub(super) async fn execute_app_request(
@@ -276,21 +277,4 @@ async fn execute_cancel(
     server.cancel_run(target_id).await?;
     state.emit_session_activity_for_server(server).await;
     Ok(())
-}
-
-pub(super) fn command_response(id: Option<String>, result: Result<Option<Value>>) -> StdioOutput {
-    match result {
-        Ok(output) => StdioOutput::Response {
-            id,
-            ok: true,
-            output,
-            error: None,
-        },
-        Err(error) => StdioOutput::Response {
-            id,
-            ok: false,
-            output: None,
-            error: Some(format!("{error:#}")),
-        },
-    }
 }

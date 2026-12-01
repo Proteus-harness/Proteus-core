@@ -16,7 +16,7 @@ use crate::core::AppConfig;
 
 #[cfg(test)]
 use super::AgentAppServer;
-use super::{AppServerEvent, AppServerHandle, AppSessionActivity, StdioRequest};
+use super::{AppServerEvent, AppServerHandle, AppSessionActivity, StdioRequest, command_response};
 
 mod analysis;
 mod commands;
@@ -38,8 +38,8 @@ use super::runs::SendDispatch;
 #[cfg(test)]
 use commands::spawn_send_run;
 use commands::{
-    command_response, execute_addressed_request, execute_app_request, execute_send,
-    execute_send_async, execute_set_session_setting,
+    execute_addressed_request, execute_app_request, execute_send, execute_send_async,
+    execute_set_session_setting,
 };
 pub use config::HttpServerConfig;
 use lifecycle::{execute_delete_session, execute_new_session, execute_resume};

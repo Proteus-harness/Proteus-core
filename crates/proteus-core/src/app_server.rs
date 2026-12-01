@@ -82,6 +82,23 @@ pub use proteus_contracts::app_protocol::{
     AppSessionActivity, AppSessionSummary, AppUserInputRequestId, StdioOutput, StdioRequest,
 };
 
+fn command_response(id: Option<String>, result: Result<Option<serde_json::Value>>) -> StdioOutput {
+    match result {
+        Ok(output) => StdioOutput::Response {
+            id,
+            ok: true,
+            output,
+            error: None,
+        },
+        Err(error) => StdioOutput::Response {
+            id,
+            ok: false,
+            output: None,
+            error: Some(format!("{error:#}")),
+        },
+    }
+}
+
 impl AppServerHandle {
     pub(crate) fn storage_service(&self) -> Result<StorageService> {
         self.storage
