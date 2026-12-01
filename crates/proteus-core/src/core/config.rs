@@ -257,6 +257,28 @@ impl AppConfig {
             .map(Some)
     }
 
+    /// Execution inputs shared by the two independent model preference bindings.
+    pub(crate) fn model_route_identity<'a>(
+        &'a self,
+        provider: &str,
+    ) -> (Option<&'a serde_json::Value>, impl Serialize + 'a + use<'a>) {
+        let route = self
+            .module_config
+            .get("model")
+            .and_then(|routes| routes.get(provider));
+        let components = self
+            .components
+            .iter()
+            .filter(|(_, component)| {
+                component
+                    .exports()
+                    .any(|(slot, id, _)| slot == "model" && id == provider)
+            })
+            .map(|(id, component)| (id, component.execution_identity()))
+            .collect::<Vec<_>>();
+        (route, components)
+    }
+
     pub fn module_config_or<T>(&self, kind: ModuleKind, id: &str, fallback: T) -> Result<T>
     where
         T: DeserializeOwned,

@@ -49,20 +49,7 @@ impl std::fmt::Display for ModelAbsentFromCatalog {
 impl std::error::Error for ModelAbsentFromCatalog {}
 
 fn binding(config: &AppConfig, model: &ModelRef) -> Result<String> {
-    let route = config
-        .module_config
-        .get("model")
-        .and_then(|routes| routes.get(&model.provider));
-    let components = config
-        .components
-        .iter()
-        .filter(|(_, component)| {
-            component
-                .exports()
-                .any(|(slot, id, _)| slot == "model" && id == model.provider)
-        })
-        .map(|(id, component)| (id, component.execution_identity()))
-        .collect::<Vec<_>>();
+    let (route, components) = config.model_route_identity(&model.provider);
     let bytes = serde_json::to_vec(&(
         &config.active_provider,
         config.selected_model_config()?,

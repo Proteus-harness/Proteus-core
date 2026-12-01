@@ -64,20 +64,7 @@ fn binding(config: &AppConfig, path: &Path) -> Result<Option<String>> {
     // Hash route configuration rather than storing credentials or guessing
     // provider-owned endpoint keys. An explicitly changed profile baseline or
     // adapter/route invalidates an older choice instead of undoing a reload.
-    let route = config
-        .module_config
-        .get("model")
-        .and_then(|models| models.get(&model.provider));
-    let components: Vec<_> = config
-        .components
-        .iter()
-        .filter(|(_, component)| {
-            component
-                .exports()
-                .any(|(slot, id, _)| slot == "model" && id == model.provider)
-        })
-        .map(|(id, component)| (id, component.execution_identity()))
-        .collect();
+    let (route, components) = config.model_route_identity(&model.provider);
     let bytes = serde_json::to_vec(&(
         resolved_path(path)?,
         &config.profile.name,
