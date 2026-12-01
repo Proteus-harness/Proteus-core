@@ -104,41 +104,27 @@ async fn run_with_history(
         if let Some(normalizer) = normalizer {
             normalizer.normalize(&mut output).await?;
         }
-        let progress = WorkflowHistoryUpdate {
-            new_messages: output.new_messages.clone(),
-            history_replacement: output.history_replacement.clone(),
-            compactions: output.compactions.clone(),
-        };
         // Validate and commit the candidate before waiting on its review. A
         // timeout, failed reviewer or cancellation retains this known progress.
         context
             .history_recorder
             .checkpoint(WorkflowHistoryCheckpoint {
-                history: progress.clone(),
+                history: WorkflowHistoryUpdate {
+                    new_messages: output.new_messages.clone(),
+                    history_replacement: output.history_replacement.clone(),
+                    compactions: output.compactions.clone(),
+                },
                 tool_results: vec![],
                 preparation_target: None,
             })
             .await?;
-        history = output
-            .history_replacement
-            .clone()
-            .unwrap_or_else(|| initial_history.to_vec());
-        history.extend(output.new_messages.clone());
-        let mut current_user_message_id = original_user_message_id;
-        for report in &output.compactions {
-            for replacement in &report.user_message_replacements {
-                if replacement.source_message_id == current_user_message_id {
-                    current_user_message_id = replacement.replacement_message_id;
-                }
-            }
-        }
-        let reviewed = context
+        let reason = match context
             .execution
             .hooks
             .apply(HookInput {
                 event: HookEvent::BeforeStop {
                     task: task.clone(),
-                    history: history.clone(),
+                    history: candidate_history(&output, initial_history),
                     output: output.output.clone(),
                     attempt,
                     continuation: None,
@@ -152,13 +138,10 @@ async fn run_with_history(
                 cwd: task.cwd.clone(),
                 conversation: None,
             })
-            .await?;
-        let HookEvent::BeforeStop {
-            continuation: reason,
-            ..
-        } = reviewed
-        else {
-            bail!("hook changed completion review event kind");
+            .await?
+        {
+            HookEvent::BeforeStop { continuation, .. } => continuation,
+            _ => bail!("hook changed completion review event kind"),
         };
         if context.execution.is_cancelled() {
             bail!("workflow execution canceled");
@@ -182,12 +165,36 @@ async fn run_with_history(
         if attempt == MAX_CONTINUATIONS {
             bail!("before_stop continuation limit exceeded ({MAX_CONTINUATIONS})");
         }
+        let mut current_user_message_id = original_user_message_id;
+        for report in &output.compactions {
+            for replacement in &report.user_message_replacements {
+                if replacement.source_message_id == current_user_message_id {
+                    current_user_message_id = replacement.replacement_message_id;
+                }
+            }
+        }
+        history = candidate_history(&output, initial_history);
         continuation = Some(WorkflowContinuation {
             attempt: attempt + 1,
             reason,
             current_user_message_id,
-            history: progress,
+            history: WorkflowHistoryUpdate {
+                new_messages: output.new_messages,
+                history_replacement: output.history_replacement,
+                compactions: output.compactions,
+            },
         });
     }
     unreachable!("bounded completion review loop always settles")
+}
+
+fn candidate_history(
+    output: &WorkflowOutput,
+    initial_history: &[CanonicalMessage],
+) -> Vec<CanonicalMessage> {
+    let base = output
+        .history_replacement
+        .as_deref()
+        .unwrap_or(initial_history);
+    base.iter().chain(&output.new_messages).cloned().collect()
 }
