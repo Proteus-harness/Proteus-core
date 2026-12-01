@@ -283,26 +283,13 @@ pub(crate) fn parse_inspect_plan_command(task: &[String]) -> Result<Option<Inspe
         return Ok(None);
     }
 
-    let mut format = InspectPlanFormat::Text;
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--format" => {
-                let value = iter
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("{}", inspect_plan_usage()))?;
-                format = inspect_plan_format_value(value)?;
-            }
-            value if value.starts_with("--format=") => {
-                let value = value
-                    .strip_prefix("--format=")
-                    .expect("starts_with checked");
-                format = inspect_plan_format_value(value)?;
-            }
-            _ => bail!("{}", inspect_plan_usage()),
-        }
-    }
-    Ok(Some(format))
+    parse_inspect_format(
+        args,
+        InspectPlanFormat::Text,
+        inspect_plan_usage(),
+        inspect_plan_format_value,
+    )
+    .map(Some)
 }
 
 fn inspect_plan_format_value(value: &str) -> Result<InspectPlanFormat> {
@@ -330,32 +317,32 @@ pub(crate) fn parse_inspect_topology_command(
     match rest {
         [] => Ok(Some(InspectTopologyFormat::Markdown)),
         [command, ..] if command == "plan" => Ok(None),
-        [command, args @ ..] if command == "topology" => {
-            Ok(Some(parse_inspect_topology_format(args)?))
-        }
+        [command, args @ ..] if command == "topology" => parse_inspect_format(
+            args,
+            InspectTopologyFormat::Markdown,
+            inspect_topology_usage(),
+            inspect_topology_format_value,
+        )
+        .map(Some),
         _ => bail!("{}", inspect_topology_usage()),
     }
 }
 
-fn parse_inspect_topology_format(args: &[String]) -> Result<InspectTopologyFormat> {
-    let mut format = InspectTopologyFormat::Markdown;
+fn parse_inspect_format<T>(
+    args: &[String],
+    mut format: T,
+    usage: &str,
+    parse_value: impl Fn(&str) -> Result<T>,
+) -> Result<T> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--format" => {
-                let value = iter
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("{}", inspect_topology_usage()))?;
-                format = inspect_topology_format_value(value)?;
-            }
-            value if value.starts_with("--format=") => {
-                let value = value
-                    .strip_prefix("--format=")
-                    .expect("starts_with checked");
-                format = inspect_topology_format_value(value)?;
-            }
-            _ => bail!("{}", inspect_topology_usage()),
+        let value = if arg == "--format" {
+            iter.next().map(String::as_str)
+        } else {
+            arg.strip_prefix("--format=")
         }
+        .ok_or_else(|| anyhow::anyhow!("{usage}"))?;
+        format = parse_value(value)?;
     }
     Ok(format)
 }
