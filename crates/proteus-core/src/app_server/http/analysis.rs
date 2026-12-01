@@ -161,11 +161,24 @@ fn turn_details(mut records: Vec<JournalRecord>, turn_id: TurnId) -> Result<AppT
                         if let crate::contracts::HookStepOutcome::Accepted { response } =
                             &mut contribution.outcome
                         {
-                            let expanded = crate::contracts::expand_context_preparation_response(
-                                &event, response,
-                            )?;
                             event = crate::contracts::apply_hook_response(&event, response)?;
-                            *response = expanded;
+                            if matches!(
+                                response,
+                                crate::contracts::HookResponse::ContextPreparationDiagnostics { .. }
+                            ) {
+                                let crate::contracts::HookEvent::BeforeContext { output, .. } =
+                                    &event
+                                else {
+                                    unreachable!(
+                                        "validated diagnostics belong to context preparation"
+                                    );
+                                };
+                                // The report needs this output, and the next step
+                                // needs the accepted event. Do not reapply the hook.
+                                *response = crate::contracts::HookResponse::ContextPreparation {
+                                    output: output.clone(),
+                                };
+                            }
                         }
                     }
                 }

@@ -229,3 +229,121 @@ async fn cold_analysis_preserves_historical_inputs_failures_and_unknown_effects(
     }
     assert_eq!(std::fs::read(store.journal_path()).unwrap(), before);
 }
+
+#[tokio::test]
+async fn cold_analysis_projects_each_diagnostic_from_the_accepted_hook_step() {
+    use crate::contracts::{
+        ContextPreparationInput, ContextPreparationOutput, HookEvent, HookInput, HookResponse,
+        HookStep, HookStepOutcome, HookTrace, OperationOwner, apply_hook_response,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(
+        crate::test_support::storage(std::path::Path::new(".")),
+        root.path(),
+        root.path(),
+        new_session_id(),
+    )
+    .unwrap();
+    let turn = new_turn_id();
+    let owner = ExecutionAttribution::for_turn(
+        new_execution_id(),
+        store.session_id(),
+        new_thread_id(),
+        turn,
+    );
+    append(
+        &store,
+        owner,
+        JournalEntry::TurnOpened(TurnOpened {
+            task: AgentTask::new("fixture", root.path().into()),
+            intent: None,
+            base_history_revision: 0,
+            module_epoch: 1,
+            config_snapshot: json!({}),
+        }),
+    )
+    .await;
+
+    let messages = vec![CanonicalMessage::text(
+        MessageRole::User,
+        "Ж🦀".repeat(32_768),
+    )];
+    let output = ContextPreparationOutput::unchanged(messages.clone());
+    let event = HookEvent::BeforeContext {
+        input: ContextPreparationInput::new(messages.clone(), None),
+        model_capabilities: None,
+        output: output.clone(),
+        target: None,
+    };
+    let diagnostic = |estimate, source: &str| {
+        let mut diagnostics = output.diagnostics();
+        diagnostics.token_estimate = Some(estimate);
+        diagnostics.summary_source = Some(source.into());
+        HookResponse::ContextPreparationDiagnostics { diagnostics }
+    };
+    let mut accepted = event.clone();
+    let steps = [
+        diagnostic(24, "first"),
+        HookResponse::Continue,
+        diagnostic(48, "last"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, response)| {
+        accepted = apply_hook_response(&accepted, &response).unwrap();
+        HookStep {
+            invocation_id: uuid::Uuid::new_v4(),
+            module_id: format!("fixture-{index}"),
+            outcome: HookStepOutcome::Accepted { response },
+        }
+    })
+    .collect();
+    append(
+        &store,
+        owner,
+        JournalEntry::HookInvoked(HookTrace {
+            owner: OperationOwner::Workflow,
+            input: HookInput {
+                event: event.clone(),
+                attribution: owner,
+                cwd: root.path().into(),
+                conversation: None,
+            },
+            steps,
+            output: Some(accepted.clone()),
+        }),
+    )
+    .await;
+
+    let before = std::fs::read(store.journal_path()).unwrap();
+    let query = format!(
+        "session_dir={}&turn_id={turn}",
+        store.session_dir().display()
+    );
+    let selected = read(Some(&query)).await.unwrap().selected.unwrap();
+    let AppAnalysisStepData::Hook { trace } = &selected.steps[0].data else {
+        panic!("expected the hook step");
+    };
+    assert_eq!(trace.input.event, event);
+    assert_eq!(trace.output, Some(accepted));
+    assert_eq!(trace.steps.len(), 3);
+    for (index, estimate, source) in [(0, 24, "first"), (2, 48, "last")] {
+        let HookStepOutcome::Accepted {
+            response: HookResponse::ContextPreparation { output },
+        } = &trace.steps[index].outcome
+        else {
+            panic!("expected the public full-output shape");
+        };
+        assert_eq!(output.messages, messages);
+        assert_eq!(output.token_estimate, Some(estimate));
+        assert_eq!(output.summary_source.as_deref(), Some(source));
+    }
+    assert!(matches!(
+        trace.steps[1].outcome,
+        HookStepOutcome::Accepted {
+            response: HookResponse::Continue
+        }
+    ));
+    assert_eq!(std::fs::read(store.journal_path()).unwrap(), before);
+}
