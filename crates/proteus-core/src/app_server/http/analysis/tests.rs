@@ -15,12 +15,8 @@ use serde_json::json;
 
 async fn read(query: Option<&str>) -> Result<AppSessionAnalysis> {
     let (session_dir, requested) = parse(query)?;
-    read_stored(
-        crate::test_support::storage(std::path::Path::new(".")),
-        session_dir,
-        requested,
-    )
-    .await
+    let storage = crate::test_support::storage(std::path::Path::new("."));
+    project_from_store(move || SessionStore::open(storage, session_dir), requested).await
 }
 
 async fn append(store: &SessionStore, owner: ExecutionAttribution, entry: JournalEntry) {

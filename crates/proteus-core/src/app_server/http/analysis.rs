@@ -22,13 +22,10 @@ pub(super) async fn read(state: &HttpAppState, query: Option<&str>) -> Result<Ap
             .session_store()
             .cloned()
             .ok_or_else(|| anyhow!("session has no storage"))?;
-        return tokio::task::spawn_blocking(move || {
-            let records = store.load_projection()?.records;
-            project(store.session_id(), records, requested)
-        })
-        .await?;
+        return project_from_store(move || Ok(store), requested).await;
     }
-    read_stored(state.storage_service()?, session_dir, requested).await
+    let storage = state.storage_service()?;
+    project_from_store(move || SessionStore::open(storage, session_dir), requested).await
 }
 
 fn parse(query: Option<&str>) -> Result<(PathBuf, Option<TurnId>)> {
@@ -46,13 +43,12 @@ fn parse(query: Option<&str>) -> Result<(PathBuf, Option<TurnId>)> {
     Ok((session_dir, requested))
 }
 
-async fn read_stored(
-    storage: crate::core::StorageService,
-    session_dir: PathBuf,
+async fn project_from_store(
+    open_store: impl FnOnce() -> Result<SessionStore> + Send + 'static,
     requested: Option<TurnId>,
 ) -> Result<AppSessionAnalysis> {
     tokio::task::spawn_blocking(move || {
-        let store = SessionStore::open(storage, session_dir)?;
+        let store = open_store()?;
         let records = store.load_projection()?.records;
         project(store.session_id(), records, requested)
     })
