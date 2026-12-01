@@ -1,7 +1,10 @@
 use super::super::super::fixture::RecordedToolInvocation;
 use super::*;
 use crate::{
-    contracts::{ExecutionAttribution, HookStep, HookTrace, apply_hook_response},
+    contracts::{
+        ExecutionAttribution, HookStep, HookTrace, OperationOwner, ToolExecutionRecorder,
+        apply_hook_response,
+    },
     domain::{
         AgentTask, ReasoningConfig, ToolCall, ToolCallResolution, ToolResult, new_execution_id,
         new_message_id,
@@ -199,6 +202,46 @@ async fn recorded_hook_replay_preserves_strict_schema_after_sensitive_arguments_
 }
 
 #[tokio::test]
+async fn tool_replay_matches_regenerated_calls_within_their_owner() {
+    let calls = [
+        (OperationOwner::Workflow, "parent", "run_script"),
+        (
+            OperationOwner::Tool {
+                call_id: "parent".into(),
+            },
+            "nested",
+            "read_file",
+        ),
+        (OperationOwner::Workflow, "root", "read_file"),
+    ];
+    let state = state(
+        vec![],
+        calls
+            .into_iter()
+            .map(|(owner, id, name)| RecordedToolInvocation {
+                owner,
+                call: ToolCall::new(id, name, serde_json::json!({})),
+                approval_reason: None,
+                resolution: ToolCallResolution::Allowed,
+                result: ToolResult::ok(id.into(), id),
+                raw_result: None,
+            })
+            .collect(),
+    );
+    let actual = ToolCall::new("replay-root", "read_file", serde_json::json!({}));
+    state
+        .tool_call_requested(
+            ExecutionAttribution::detached(new_execution_id()),
+            OperationOwner::Workflow,
+            &actual,
+        )
+        .await
+        .unwrap();
+    assert_eq!(state.replay_tool_result(&actual.id).unwrap().output, "root");
+    assert!(!state.lock().tools[1].requested);
+}
+
+#[tokio::test]
 async fn tool_replay_uses_raw_outcome_then_applies_recorded_output_once() {
     let call = ToolCall::new("recorded".to_owned(), "read_file", serde_json::json!({}));
     let raw = ToolResult::ok(call.id.clone(), "raw");
@@ -232,7 +275,9 @@ async fn tool_replay_uses_raw_outcome_then_applies_recorded_output_once() {
     );
     let mut actual = call;
     actual.id = "actual".into();
-    state.record_tool_requested(&actual).unwrap();
+    state
+        .record_tool_requested(&OperationOwner::Workflow, &actual)
+        .unwrap();
     let result = state.replay_tool_result(&actual.id).unwrap();
     assert_eq!(result.output, "raw");
     assert_eq!(result.call_id, "actual");

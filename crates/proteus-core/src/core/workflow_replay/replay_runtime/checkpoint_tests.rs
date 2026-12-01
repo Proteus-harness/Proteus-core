@@ -215,7 +215,9 @@ async fn only_declared_in_flight_lifecycles_may_cross_a_checkpoint() {
         };
         recorder.checkpoint(checkpoint.clone()).await.unwrap();
         for index in [1, 0] {
-            state.record_tool_requested(&actual[index]).unwrap();
+            state
+                .record_tool_requested(&OperationOwner::Workflow, &actual[index])
+                .unwrap();
             state
                 .record_tool_resolved(&actual[index], &ToolCallResolution::Allowed)
                 .unwrap();
@@ -229,7 +231,9 @@ async fn only_declared_in_flight_lifecycles_may_cross_a_checkpoint() {
                 .unwrap();
         }
         if unrelated_crosses {
-            state.record_tool_requested(&actual[2]).unwrap();
+            state
+                .record_tool_requested(&OperationOwner::Workflow, &actual[2])
+                .unwrap();
         }
         let result = recorder.checkpoint(checkpoint.clone()).await;
         if unrelated_crosses {

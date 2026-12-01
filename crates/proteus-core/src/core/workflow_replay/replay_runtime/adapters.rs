@@ -148,23 +148,7 @@ impl ToolExecutionRecorder for ReplayState {
         owner: OperationOwner,
         call: &ToolCall,
     ) -> Result<()> {
-        let mut inner = self.lock();
-        let index = match super::match_tool_index(&inner, call) {
-            Ok(index) => index,
-            Err(error) => return super::mismatch(&mut inner, error.to_string()),
-        };
-        if !super::operations::owners_equal(
-            &owner,
-            &inner.tools[index].recorded.owner,
-            &inner.actual_to_expected,
-        ) {
-            return super::mismatch(
-                &mut inner,
-                "tool request owner differs from recorded owner".into(),
-            );
-        }
-        drop(inner);
-        self.record_tool_requested(call)
+        self.record_tool_requested(&owner, call)
     }
 
     async fn tool_call_resolved(

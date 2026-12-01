@@ -367,6 +367,11 @@ recorded/replay outcome и usage, text equality, local/hosted/citation counts и
 
 ### Workflow Replay v0
 
+Команда предназначена для диагностики оркестрации одного завершённого хода.
+При открытии и продолжении сессии runtime загружает состояние через
+`SessionStore`. Записанные вызовы, ответы и исход хода доступны через
+`/analysis` и `proteus eval report`.
+
 Replay сохраняет записанный `ExecutionId`: он доступен workflow/v22 и может
 участвовать в deterministic ids и terminal metadata.
 
@@ -384,6 +389,9 @@ model/tool record, overlap turns или runtime-owned `Canceled`/`Timeout`
 операций и owner graph выбранного turn. Workflow-owned Direct exchanges остаются
 в последовательности workflow. Hook/Tool-owned Auxiliary exchanges потребляются
 с записанным родительским subtree ровно один раз, без повторного исполнения.
+При сопоставлении вызовов инструментов записанные ID и checkpoint bindings
+имеют приоритет. Вызов с новым ID подбирается среди свободных вызовов того же
+владельца с совпадающими входными данными.
 BeforeToolSelection trace проверяет полный immutable input/candidates и
 возвращает точный отобранный набор; BeforeContext trace возвращает результат
 подготовки, включая failure или unchanged. Оба не требуют следующего Direct call. Подробности — в
@@ -428,8 +436,8 @@ timeout в journal не записан, поэтому `Canceled`/`Timeout` не
 получить повторным запуском Workflow: их durable contract проверяется через
 canonical `TurnSettled` и cold `/history`.
 
-Исходный journal читается до и после replay и должен остаться побайтово
-неизменным. Durable replay run и новый storage format не создаются. Human и
+До и после replay Core сверяет идентичность сессии, ревизию и SHA-256
+зафиксированной части журнала через контракт хранилища. Human и
 `--json` report schema v1 используют `comparison.matched` и
 `comparison.issues` как источник результата сравнения; `diverged` является
 успешно сформированным диагностическим отчётом и сам по себе не меняет exit

@@ -1950,7 +1950,7 @@ call, а не live rerun tools.
 
 ## Workflow Replay
 
-Команда `replay workflow` открывает и полностью валидирует canonical journal,
+Диагностическая команда `replay workflow` открывает и полностью валидирует canonical journal,
 после чего выбирает один сохранённый root turn. Без `--turn-id` допустим только
 journal с единственным turn-ом; при нескольких turns команда требует явный id
 и перечисляет доступные значения. Путь может указывать на session directory
@@ -2007,9 +2007,8 @@ workflow `Error` поддерживается при завершённой по
 включая сравнение явно возвращённого workflow history update.
 `Canceled`/`Timeout` принадлежат внешнему runtime control plane, момент сигнала
 не записан в journal и поэтому отклоняется до replay с указанием проверить
-canonical `TurnSettled` и cold `/history`. Исходный journal сравнивается
-побайтово до и после запуска; durable replay session и новый storage format не
-создаются.
+canonical `TurnSettled` и cold `/history`. До и после запуска Core сравнивает
+идентичность сессии, ревизию и SHA-256 зафиксированной части журнала.
 
 Human report и JSON schema v1 (`--json`) содержат recorded/replay outcomes,
 счётчики exchanges/tools, equality итогов/history, список divergences и признак

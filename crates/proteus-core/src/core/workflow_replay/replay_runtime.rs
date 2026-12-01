@@ -405,13 +405,20 @@ impl ReplayState {
         outputs_equal(actual, expected, &inner.actual_to_expected)
     }
 
-    fn record_tool_requested(&self, call: &ToolCall) -> Result<()> {
+    fn record_tool_requested(&self, owner: &OperationOwner, call: &ToolCall) -> Result<()> {
         let mut inner = self.lock();
-        let index = match match_tool_index(&inner, call) {
+        let index = match match_tool_index(&inner, owner, call) {
             Ok(index) => index,
             Err(error) => return mismatch(&mut inner, error.to_string()),
         };
-        if inner.tools[index].requested {
+        let expected = &inner.tools[index];
+        if !operations::owners_equal(owner, &expected.recorded.owner, &inner.actual_to_expected) {
+            return mismatch(
+                &mut inner,
+                "tool request owner differs from recorded owner".into(),
+            );
+        }
+        if expected.requested {
             return mismatch(
                 &mut inner,
                 format!(
@@ -420,18 +427,28 @@ impl ReplayState {
                 ),
             );
         }
-        let expected_id = inner.tools[index].recorded.call.id.clone();
-        inner
+        let expected_id = expected.recorded.call.id.clone();
+        if inner
+            .expected_to_actual
+            .get(&expected_id)
+            .is_some_and(|id| id != &call.id)
+        {
+            return mismatch(
+                &mut inner,
+                format!("recorded call {expected_id} is already bound to another replay call"),
+            );
+        }
+        let previous_id = inner
             .actual_to_expected
             .insert(call.id.clone(), expected_id.clone());
-        inner
-            .expected_to_actual
-            .insert(expected_id.clone(), call.id.clone());
         if !calls_equal(
             call,
             &inner.tools[index].recorded.call,
             &inner.actual_to_expected,
         ) {
+            if previous_id.is_none() {
+                inner.actual_to_expected.remove(&call.id);
+            }
             return mismatch(
                 &mut inner,
                 format!(
@@ -440,6 +457,9 @@ impl ReplayState {
                 ),
             );
         }
+        inner
+            .expected_to_actual
+            .insert(expected_id, call.id.clone());
         inner.tools[index].requested = true;
         Ok(())
     }
@@ -543,7 +563,11 @@ fn replay_capabilities(
         .with_max_output_tokens(request.limits.max_output_tokens)
 }
 
-fn match_tool_index(inner: &ReplayStateInner, actual: &ToolCall) -> Result<usize> {
+fn match_tool_index(
+    inner: &ReplayStateInner,
+    owner: &OperationOwner,
+    actual: &ToolCall,
+) -> Result<usize> {
     // Checkpoints may bind identical calls before their concurrent dispatch.
     // Preserve that bijection even when workers reach the host out of order.
     if let Some(expected_id) = inner.actual_to_expected.get(&actual.id) {
@@ -556,7 +580,7 @@ fn match_tool_index(inner: &ReplayStateInner, actual: &ToolCall) -> Result<usize
     if let Some(index) = inner
         .tools
         .iter()
-        .position(|tool| !tool.requested && tool.recorded.call.id == actual.id)
+        .position(|tool| tool.recorded.call.id == actual.id)
     {
         return Ok(index);
     }
@@ -565,6 +589,10 @@ fn match_tool_index(inner: &ReplayStateInner, actual: &ToolCall) -> Result<usize
         .iter()
         .position(|tool| {
             !tool.requested
+                && !inner
+                    .expected_to_actual
+                    .contains_key(&tool.recorded.call.id)
+                && operations::owners_equal(owner, &tool.recorded.owner, &inner.actual_to_expected)
                 && tool.recorded.call.name == actual.name
                 && tool.recorded.call.args == actual.args
                 && tool.recorded.call.surface == actual.surface

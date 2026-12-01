@@ -23,8 +23,9 @@
   и bounded completion review. Hooks/tools получают execution-bound model/tool
   callbacks; выбранный preparation hook заменяет отдельный compactor slot.
 - Общий tool safety/approval path и execution-bound model/tools/context providers.
-- Canonical journal, history/resume, prompt replay и workflow replay
-  в поддержанной границе.
+- Canonical journal, history/resume и просмотр записанных вызовов.
+  Prompt replay и workflow replay используются для диагностики
+  [в пределах сохранённых данных](../architecture/canonical-turn-data.md#prompt-replay-v0).
 - Workflow checkpoints и явные bindings tool results: выбранный прогресс
   сохраняется при потере процесса, результат неизвестного side effect не
   выдумывается. Используется `coding.single_loop`, `coding.codex_loop`,
