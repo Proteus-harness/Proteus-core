@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     core::SessionStore,
-    domain::{Event, new_session_id, new_thread_id},
+    domain::{Event, ImageAttachment, UserMessageInput, new_session_id, new_thread_id},
     model_standard::{CanonicalMessage, MessageRole},
 };
 
@@ -51,6 +51,47 @@ async fn start(
         panic!("idle admission must start")
     };
     result
+}
+
+#[tokio::test]
+async fn cancellation_reaches_the_active_run_while_an_attachment_waits_for_storage() {
+    use std::{future::Future, task::Poll};
+
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let server = resumed_server(root.path(), cwd.path()).await;
+    let cancellation = CancellationToken::new();
+    server
+        .register_test_run("active", cancellation.clone())
+        .await;
+    let store = server.runtime.session_store().unwrap();
+    let writes = store.pause_writes_for_test().await;
+    let input = UserMessageInput {
+        text: String::new(),
+        images: vec![
+            ImageAttachment::from_bytes("sample.png".into(), b"\x89PNG\r\n\x1a\n").unwrap(),
+        ],
+    };
+    let mut send = std::pin::pin!(server.dispatch_user_message(
+        Some("attachment".into()),
+        input,
+        Default::default(),
+        CancellationToken::new(),
+    ));
+    std::future::poll_fn(|cx| {
+        assert!(send.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+
+    bounded(server.cancel_run("active")).await.unwrap();
+    assert!(cancellation.is_cancelled());
+    drop(writes);
+    assert!(matches!(
+        bounded(send).await,
+        Err(error) if error.to_string().contains("still stopping")
+    ));
+    server.shutdown().await;
 }
 
 #[tokio::test]

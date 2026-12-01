@@ -45,7 +45,7 @@ impl AgentRuntime {
             anyhow::bail!("persisted runtime reload requires a config snapshot");
         }
         let _reload_guard = self.services.reload_lock.lock().await;
-        let snapshot = self.capture_execution_snapshot().await;
+        let snapshot = self.capture_execution_snapshot(None).await;
         anyhow::ensure!(
             crate::core::session_storage_binding(snapshot.runtime.assembly_plan.config())?
                 == crate::core::session_storage_binding(assembly.plan().config())?,

@@ -23,7 +23,7 @@ async fn reasoning_reenable_uses_published_defaults_without_changing_admitted_se
         .with_module_catalog(catalog)
         .build()
         .expect("runtime");
-    let admitted = runtime.capture_execution_snapshot().await;
+    let admitted = runtime.capture_execution_snapshot(None).await;
 
     runtime
         .reload_assembly_with_commit(

@@ -27,7 +27,6 @@ pub(super) struct RunRegistry {
     active: Option<RunningRun>,
     last: Option<AppRun>,
     closed: bool,
-    command_active: bool,
     operations: std::collections::HashMap<String, StandaloneOperation>,
     worker_idle_since: Option<watch::Sender<Option<Instant>>>,
 }
@@ -36,6 +35,7 @@ pub(super) struct RunningRun {
     pub info: AppRun,
     pub cancellation: CancellationToken,
     settled: watch::Receiver<bool>,
+    is_command: bool,
 }
 
 pub(super) enum SendDispatch {
@@ -50,7 +50,7 @@ struct StandaloneOperation {
 
 impl RunRegistry {
     fn is_idle(&self) -> bool {
-        !self.closed && self.active.is_none() && !self.command_active && self.operations.is_empty()
+        !self.closed && self.active.is_none() && self.operations.is_empty()
     }
 
     fn publish_worker_idle(&self) {
@@ -76,25 +76,18 @@ impl RunRegistry {
 
     fn check_admission(&self, run_id: &str, allow_queue: bool) -> Result<()> {
         anyhow::ensure!(!self.closed, "session is shutting down");
-        anyhow::ensure!(!self.command_active, "session has an active command");
-        anyhow::ensure!(
-            !self
-                .active
-                .as_ref()
-                .is_some_and(|run| run.info.status == AppRunStatus::CancelRequested),
-            "session is still stopping the previous request"
-        );
-        anyhow::ensure!(
-            allow_queue || self.active.is_none(),
-            "session already has an active run"
-        );
-        anyhow::ensure!(
-            !self
-                .active
-                .as_ref()
-                .is_some_and(|run| run.info.run_id == run_id),
-            "run id is already active: {run_id}"
-        );
+        if let Some(run) = &self.active {
+            anyhow::ensure!(!run.is_command, "session has an active command");
+            anyhow::ensure!(
+                run.info.status != AppRunStatus::CancelRequested,
+                "session is still stopping the previous request"
+            );
+            anyhow::ensure!(allow_queue, "session already has an active run");
+            anyhow::ensure!(
+                run.info.run_id != run_id,
+                "run id is already active: {run_id}"
+            );
+        }
         anyhow::ensure!(
             !self.operations.contains_key(run_id),
             "run id is already active: {run_id}"
@@ -120,6 +113,10 @@ impl AppServerHandle {
     /// Atomically reserve an idle session for stdio rotation. No new admission
     /// can slip between the idle check and shutdown.
     pub(super) async fn close_idle_runs(&self) -> Result<()> {
+        let _admission = self
+            .message_admission
+            .try_lock()
+            .map_err(|_| anyhow!("new session requires an idle session"))?;
         let mut runs = self.runs.lock().await;
         anyhow::ensure!(runs.is_idle(), "new session requires an idle session");
         runs.closed = true;
@@ -154,6 +151,7 @@ impl AppServerHandle {
         &self,
         expected_idle_since: Option<Instant>,
     ) -> Result<usize> {
+        let _admission = self.message_admission.lock().await;
         let runs = self.runs.lock().await;
         if !runs.is_idle()
             || expected_idle_since.is_some_and(|expected| {
@@ -169,6 +167,7 @@ impl AppServerHandle {
     }
 
     pub async fn clear_history(&self) -> Result<()> {
+        let _admission = self.message_admission.lock().await;
         let runs = self.runs.lock().await;
         if runs.closed {
             return Err(anyhow!("session is shutting down"));
@@ -210,9 +209,15 @@ impl AppServerHandle {
         allow_queue: bool,
     ) -> Result<SendDispatch> {
         let run_id = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let mut runs = self.runs.lock().await;
-        runs.check_admission(&run_id, allow_queue)?;
+        // Serialize user sends while attachment preparation waits for storage,
+        // leaving the run registry available to cancellation and settlement.
+        let _admission = self.message_admission.lock().await;
+        self.runs
+            .lock()
+            .await
+            .check_admission(&run_id, allow_queue)?;
         let mut message = self.runtime.prepare_user_message(input, &options).await?;
+        let mut runs = self.runs.lock().await;
         let reservation = loop {
             runs.check_admission(&run_id, allow_queue)?;
             match self
@@ -252,6 +257,7 @@ impl AppServerHandle {
             },
             cancellation: cancellation.clone(),
             settled,
+            is_command: false,
         });
         runs.publish(self);
         let (tx, rx) = oneshot::channel();
@@ -354,7 +360,6 @@ impl AppServerHandle {
             !runs.operations.contains_key(&id),
             "run id is already active: {id}"
         );
-        runs.command_active = true;
         runs.active = Some(RunningRun {
             info: AppRun {
                 run_id: id.clone(),
@@ -364,6 +369,7 @@ impl AppServerHandle {
             },
             cancellation: cancellation.clone(),
             settled,
+            is_command: true,
         });
         runs.publish(self);
         drop(runs);
@@ -376,7 +382,6 @@ impl AppServerHandle {
                 .await;
             let mut runs = server.runs.lock().await;
             runs.active = None;
-            runs.command_active = false;
             runs.last = Some(AppRun {
                 run_id: id,
                 options: Default::default(),
@@ -422,6 +427,9 @@ impl AppServerHandle {
             // A deleted session must not be recreated by late settlement writes.
             let _ = settled.wait_for(|done| *done).await;
         }
+        // Admission is closed. Drain any in-flight attachment preparation
+        // before the caller can remove session storage.
+        let _admission = self.message_admission.lock().await;
     }
 
     pub(super) async fn running_run_ids(&self) -> Vec<String> {
@@ -457,6 +465,7 @@ impl AppServerHandle {
             },
             cancellation,
             settled,
+            is_command: false,
         });
         runs.publish(self);
     }

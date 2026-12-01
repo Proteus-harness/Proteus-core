@@ -25,19 +25,23 @@ impl ImageStore {
         Self { root }
     }
 
-    pub(super) fn prepare(input: UserMessageInput) -> Result<PreparedImageInput> {
-        ensure!(
-            !input.text.trim().is_empty() || !input.images.is_empty(),
-            "user message is empty"
-        );
+    pub(super) fn validate_input(input: &UserMessageInput) -> Result<()> {
         ensure!(
             input.text.len() <= 256 * 1024,
             "user message exceeds 256 KiB"
         );
         ensure!(
+            !input.images.is_empty() || !input.text.trim().is_empty(),
+            "user message is empty"
+        );
+        ensure!(
             input.images.len() <= MAX_INPUT_IMAGES,
             "at most 4 images are allowed"
         );
+        Ok(())
+    }
+
+    pub(super) fn decode(input: UserMessageInput) -> Result<PreparedImageInput> {
         let mut decoded = Vec::new();
         let mut total = 0;
         for image in input.images {
@@ -61,9 +65,7 @@ impl ImageStore {
 
     pub(super) fn admit(&self, input: PreparedImageInput) -> Result<CanonicalMessage> {
         let mut parts = Vec::new();
-        if !input.decoded.is_empty() {
-            std::fs::create_dir_all(&self.root)?;
-        }
+        std::fs::create_dir_all(&self.root)?;
         for image in input.decoded {
             let digest = ring::digest::digest(&ring::digest::SHA256, &image.bytes);
             let id = digest

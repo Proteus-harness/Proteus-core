@@ -75,40 +75,52 @@ impl AgentRuntime {
             .session
             .steering
             .update_pending(message_id, Some(text))?;
-        self.services
-            .events
-            .emit(
-                EventContext::new(
-                    self.session.session_id,
-                    self.session.thread_id,
-                    Some(receipt.active_turn_id),
-                ),
-                Event::SteeringEdited {
-                    message_id,
-                    text: receipt.text,
-                    queued_count: receipt.queued_count,
-                },
-            )
-            .await?;
+        self.emit_steering_queue_change(
+            receipt.active_turn_id,
+            Event::SteeringEdited {
+                message_id,
+                text: receipt.text,
+                queued_count: receipt.queued_count,
+            },
+        )
+        .await;
         Ok(())
     }
 
     pub(crate) async fn delete_queued_user_message(&self, message_id: MessageId) -> Result<()> {
         let receipt = self.session.steering.update_pending(message_id, None)?;
-        self.services
+        self.emit_steering_queue_change(
+            receipt.active_turn_id,
+            Event::SteeringRemoved {
+                message_id,
+                queued_count: receipt.queued_count,
+            },
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(in crate::core::runtime) async fn emit_steering_queue_change(
+        &self,
+        turn_id: TurnId,
+        event: Event,
+    ) {
+        // The queue watch already published the applied change. Keep the
+        // command successful even if writing its diagnostic event fails.
+        if let Err(error) = self
+            .services
             .events
             .emit(
                 EventContext::new(
                     self.session.session_id,
                     self.session.thread_id,
-                    Some(receipt.active_turn_id),
+                    Some(turn_id),
                 ),
-                Event::SteeringRemoved {
-                    message_id,
-                    queued_count: receipt.queued_count,
-                },
+                event,
             )
-            .await?;
-        Ok(())
+            .await
+        {
+            eprintln!("warning: could not log steering queue change: {error:#}");
+        }
     }
 }

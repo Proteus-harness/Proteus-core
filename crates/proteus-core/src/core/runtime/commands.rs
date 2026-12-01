@@ -9,12 +9,7 @@ use std::sync::Arc;
 
 impl AgentRuntime {
     pub async fn user_commands(&self) -> Vec<(ToolUserCommand, String)> {
-        self.capture_execution_snapshot()
-            .await
-            .runtime
-            .registry
-            .tools
-            .user_commands()
+        self.snapshot().await.registry.tools.user_commands()
     }
 
     /// Explicit user operation: no model/Turn required, normal tool safety applies.

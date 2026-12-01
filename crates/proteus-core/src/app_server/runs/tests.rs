@@ -186,11 +186,19 @@ async fn rotation_reserves_only_idle_registry_and_closes_future_admission() {
             !runs.closed,
             "rejected rotation must not alter active session"
         );
-        runs.active = None;
-        runs.command_active = true;
+        runs.active.as_mut().unwrap().is_command = true;
     }
+    assert!(matches!(
+        server.dispatch_user_message(
+            Some("queued".into()),
+            "queued",
+            Default::default(),
+            CancellationToken::new(),
+        ).await,
+        Err(error) if error.to_string().contains("active command")
+    ));
     assert!(server.close_idle_runs().await.is_err());
-    server.runs.lock().await.command_active = false;
+    server.runs.lock().await.active = None;
     server.close_idle_runs().await.unwrap();
     assert!(
         server

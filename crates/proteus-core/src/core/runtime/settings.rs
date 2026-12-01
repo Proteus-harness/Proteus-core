@@ -31,7 +31,7 @@ impl AgentRuntime {
         Fut: std::future::Future<Output = Result<()>>,
     {
         let _guard = self.services.reload_lock.lock().await;
-        let state = self.capture_execution_snapshot().await;
+        let state = self.capture_execution_snapshot(None).await;
         if !state
             .runtime
             .registry
@@ -105,7 +105,7 @@ impl AgentRuntime {
         let _guard = self.services.reload_lock.lock().await;
         let model = model.trim();
         anyhow::ensure!(!model.is_empty(), "model name must not be empty");
-        let admission = self.capture_execution_snapshot().await;
+        let admission = self.capture_execution_snapshot(None).await;
         let snapshot = admission.runtime;
         let mut model_ref = admission
             .model_ref

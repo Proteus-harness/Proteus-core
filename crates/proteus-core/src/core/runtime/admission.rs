@@ -4,10 +4,12 @@ use super::{
     AgentRuntime, ExecutionAdmissionSnapshot, UserMessageReservation, UserMessageReservationAttempt,
 };
 use crate::{
-    domain::{Event, EventContext},
-    model_standard::CanonicalMessage,
+    domain::Event,
+    model_standard::{CanonicalMessage, MessageRole},
 };
 use anyhow::Result;
+
+use super::images::ImageStore;
 
 impl AgentRuntime {
     /// Atomically reserves an idle root session or appends to its bounded
@@ -31,14 +33,17 @@ impl AgentRuntime {
         // App-server reserves first and validates on its owned execution task.
         self.validate_cached_resume().await?;
         let message = self.prepare_user_message(input, &options).await?;
-        let snapshot = self.capture_run_snapshot(options.permission_mode).await;
+        let snapshot = self
+            .capture_execution_snapshot(options.permission_mode)
+            .await;
         let reservation = self
             .session
             .steering
             .reserve_message_with_options(message, options)
             .await?;
-        self.bind_user_message_reservation(reservation, snapshot)
-            .await
+        Ok(self
+            .bind_user_message_reservation(reservation, snapshot)
+            .await)
     }
 
     pub(crate) async fn prepare_user_message(
@@ -57,13 +62,16 @@ impl AgentRuntime {
             );
         }
         let input = input.into();
-        let input = tokio::task::spawn_blocking(move || super::images::ImageStore::prepare(input))
-            .await??;
+        ImageStore::validate_input(&input)?;
+        if input.images.is_empty() {
+            return Ok(CanonicalMessage::text(MessageRole::User, input.text));
+        }
         if let Some(store) = &self.session.session_store {
-            return super::images::ImageStore::admit_to_session(input, store).await;
+            let input = tokio::task::spawn_blocking(move || ImageStore::decode(input)).await??;
+            return ImageStore::admit_to_session(input, store).await;
         }
         let images = self.services.images.clone();
-        tokio::task::spawn_blocking(move || images.admit(input)).await?
+        tokio::task::spawn_blocking(move || images.admit(ImageStore::decode(input)?)).await?
     }
 
     pub(crate) async fn try_reserve_prepared_user_message(
@@ -71,16 +79,20 @@ impl AgentRuntime {
         message: CanonicalMessage,
         options: crate::domain::RunOptions,
     ) -> Result<UserMessageReservationAttempt> {
-        let snapshot = self.capture_run_snapshot(options.permission_mode).await;
+        let snapshot = self
+            .capture_execution_snapshot(options.permission_mode)
+            .await;
         match self
             .session
             .steering
             .try_reserve_message_with_options(message, options)?
         {
-            UserMessageReservationAttempt::Ready(reservation) => self
-                .bind_user_message_reservation(reservation, snapshot)
-                .await
-                .map(UserMessageReservationAttempt::Ready),
+            UserMessageReservationAttempt::Ready(reservation) => {
+                let reservation = self
+                    .bind_user_message_reservation(reservation, snapshot)
+                    .await;
+                Ok(UserMessageReservationAttempt::Ready(reservation))
+            }
             deferred => Ok(deferred),
         }
     }
@@ -98,27 +110,24 @@ impl AgentRuntime {
         &self,
         mut reservation: UserMessageReservation,
         snapshot: ExecutionAdmissionSnapshot,
-    ) -> Result<UserMessageReservation> {
-        if let UserMessageReservation::Start(reserved) = &mut reservation {
-            reserved.snapshot = Some(snapshot);
-        }
-        if let UserMessageReservation::Queued(receipt) = &reservation {
-            self.services
-                .events
-                .emit(
-                    EventContext::new(
-                        self.session.session_id,
-                        self.session.thread_id,
-                        Some(receipt.active_turn_id),
-                    ),
+    ) -> UserMessageReservation {
+        match &mut reservation {
+            UserMessageReservation::Start(reserved) => {
+                reserved.snapshot =
+                    Some(snapshot.with_config_snapshot(self.services.approval.as_ref()));
+            }
+            UserMessageReservation::Queued(receipt) => {
+                self.emit_steering_queue_change(
+                    receipt.active_turn_id,
                     Event::SteeringQueued {
                         message_id: receipt.message_id,
                         text: receipt.text.clone(),
                         queued_count: receipt.queued_count,
                     },
                 )
-                .await?;
+                .await
+            }
         }
-        Ok(reservation)
+        reservation
     }
 }

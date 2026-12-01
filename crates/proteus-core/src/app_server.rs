@@ -62,8 +62,6 @@ use context_map::{ContextMapInput, HistorySource};
 use path_utils::paths_equal;
 #[cfg(test)]
 pub(crate) use transcript::journal_transcript_append_committed;
-#[cfg(test)]
-pub(crate) use transcript::journal_transcript_messages;
 pub use transcript::{AppTranscriptMessage, AppTranscriptSubagent, AppTranscriptTool};
 pub(crate) use transcript::{
     journal_transcript_append_from_source, journal_transcript_from_source,
@@ -769,7 +767,8 @@ impl AgentAppServer {
                 events,
                 pending_approvals,
                 pending_user_inputs,
-                runs: Arc::new(Mutex::new(runs::RunRegistry::default())),
+                runs: Mutex::new(runs::RunRegistry::default()),
+                message_admission: Mutex::new(()),
                 profile_stop: CancellationToken::new(),
                 profile_error: Mutex::new(None),
                 settings_transition: Mutex::new(()),

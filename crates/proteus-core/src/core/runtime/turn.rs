@@ -179,7 +179,10 @@ impl AgentRuntime {
     ) -> Result<AgentOutput> {
         let snapshot = match reserved.snapshot.take() {
             Some(snapshot) => snapshot,
-            None => self.capture_execution_snapshot().await,
+            None => self
+                .capture_execution_snapshot(None)
+                .await
+                .with_config_snapshot(self.services.approval.as_ref()),
         };
         let execution_scope = ExecutionScope::fresh(cancellation.clone());
         self.ensure_session_started_with_model(|| snapshot.model_ref.clone())

@@ -250,6 +250,11 @@ impl Drop for RemoteWriter {
 }
 
 impl RemoteSessionStore {
+    #[cfg(test)]
+    pub(crate) async fn pause_writes_for_test(&self) -> impl Send + 'static {
+        self.handles.writer.clone().lock_owned().await
+    }
+
     async fn transaction<T: Send + 'static>(
         &self,
         operation: impl for<'a> FnOnce(

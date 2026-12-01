@@ -4,7 +4,8 @@ use anyhow::Result;
 
 use crate::{
     contracts::{
-        CancellationToken, ExecutionScope, NoopToolExecutionRecorder, ToolExecutionRecorder,
+        ApprovalTransport, CancellationToken, ExecutionScope, NoopToolExecutionRecorder,
+        ToolExecutionRecorder,
     },
     core::{BoundTools, SessionConfigSnapshot, SessionToolExecutionRecorder, ToolExecutionBinding},
     domain::{ModelRef, PermissionMode, ReasoningConfig, ToolCall, ToolResult},
@@ -23,6 +24,21 @@ pub(super) struct ExecutionAdmissionSnapshot {
     pub(super) model_ref: Option<ModelRef>,
     pub(super) reasoning: ReasoningConfig,
     pub(super) config_snapshot: Option<Arc<SessionConfigSnapshot>>,
+}
+
+impl ExecutionAdmissionSnapshot {
+    /// Capture journal metadata from the settings already admitted for a root turn.
+    pub(super) fn with_config_snapshot(mut self, approval: &dyn ApprovalTransport) -> Self {
+        if let Some(mut config) = self.runtime.config_snapshot.clone() {
+            config.model = self.model_ref.clone();
+            config.tools = crate::core::SessionConfigTool::capture(&self.runtime.registry.tools);
+            config.reasoning = self.reasoning.clone();
+            config.permission_mode_default = self.permission_mode;
+            config.approval_available = approval.can_request_approval();
+            self.config_snapshot = Some(Arc::new(config));
+        }
+        self
+    }
 }
 
 /// One top-level admission: exactly one immutable snapshot and one scope.
@@ -54,34 +70,21 @@ impl AgentRuntime {
     ) -> ExecutionAdmission {
         ExecutionAdmission {
             scope: ExecutionScope::fresh(cancellation),
-            snapshot: self.capture_execution_snapshot().await,
+            snapshot: self.capture_execution_snapshot(None).await,
         }
     }
 
-    pub(super) async fn capture_execution_snapshot(&self) -> ExecutionAdmissionSnapshot {
-        self.capture_run_snapshot(None).await
-    }
-
-    pub(super) async fn capture_run_snapshot(
+    pub(super) async fn capture_execution_snapshot(
         &self,
         permission_mode: Option<PermissionMode>,
     ) -> ExecutionAdmissionSnapshot {
         let state = self.services.execution_state.read().await;
-        let permission_mode = permission_mode.unwrap_or(state.permission_mode);
-        let mut config_snapshot = state.runtime.config_snapshot.clone();
-        if let Some(config) = &mut config_snapshot {
-            config.model = state.model_ref.clone();
-            config.tools = crate::core::SessionConfigTool::capture(&state.runtime.registry.tools);
-            config.reasoning = state.reasoning.clone();
-            config.permission_mode_default = permission_mode;
-            config.approval_available = self.services.approval.can_request_approval();
-        }
         ExecutionAdmissionSnapshot {
             runtime: state.runtime.clone(),
-            permission_mode,
+            permission_mode: permission_mode.unwrap_or(state.permission_mode),
             model_ref: state.model_ref.clone(),
             reasoning: state.reasoning.clone(),
-            config_snapshot: config_snapshot.map(Arc::new),
+            config_snapshot: None,
         }
     }
 

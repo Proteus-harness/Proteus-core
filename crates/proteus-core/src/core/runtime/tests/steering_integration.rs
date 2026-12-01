@@ -96,6 +96,48 @@ impl EventSink for RuntimeEventSink {
     }
 }
 
+#[tokio::test]
+async fn applied_queue_changes_are_acknowledged_when_the_event_sink_fails() {
+    struct FailingSink;
+
+    #[async_trait]
+    impl EventSink for FailingSink {
+        async fn append(&self, _: EventEnvelope) -> Result<()> {
+            anyhow::bail!("test event sink failure");
+        }
+    }
+
+    let cwd = tempfile::tempdir().unwrap();
+    let runtime = AgentRuntime::builder(AppConfig::default(), cwd.path().to_owned())
+        .with_module_catalog(test_catalog())
+        .with_event_sink(Arc::new(FailingSink))
+        .build()
+        .unwrap();
+    runtime
+        .reserve_user_message("initial".into())
+        .await
+        .unwrap();
+    let UserMessageReservation::Queued(receipt) =
+        runtime.reserve_user_message("queued".into()).await.unwrap()
+    else {
+        panic!("expected queued input");
+    };
+
+    runtime
+        .edit_queued_user_message(receipt.message_id, "edited".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime.queued_user_messages().await,
+        vec![(receipt.message_id, "edited".into())]
+    );
+    runtime
+        .delete_queued_user_message(receipt.message_id)
+        .await
+        .unwrap();
+    assert!(runtime.queued_user_messages().await.is_empty());
+}
+
 async fn replace_model_for_test(runtime: &AgentRuntime, model: Arc<dyn Model>) {
     let mut state = runtime.services.execution_state.write().await;
     state.registry_mut().replace_model_for_test(model);
