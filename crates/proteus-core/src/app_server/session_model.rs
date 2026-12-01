@@ -16,7 +16,7 @@ use crate::{
 const FILE: &str = "model-configuration.json";
 const MAX_BYTES: u64 = 16 * 1024;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Configuration {
     binding: String,
@@ -78,11 +78,11 @@ pub(super) async fn stored(server: &AppServerHandle, baseline: &AppConfig) -> Re
     }
 }
 
-async fn persist(server: &AppServerHandle, selected: Configuration) -> Result<()> {
+async fn persist(server: &AppServerHandle, selected: &Configuration) -> Result<()> {
     let Some(store) = server.runtime.session_store() else {
         return Ok(());
     };
-    let bytes = serde_json::to_vec(&selected)?;
+    let bytes = serde_json::to_vec(selected)?;
     ensure!(
         bytes.len() as u64 <= MAX_BYTES,
         "session model configuration exceeds its size limit"
@@ -241,7 +241,7 @@ impl AppServerHandle {
                 reasoning,
                 stream,
             };
-            apply(&server, &baseline, selected, true, Admission::Exact).await
+            apply(&server, &baseline, &selected, true, Admission::Exact).await
         })
         .await
         .context("session model configuration task failed")?
@@ -286,7 +286,7 @@ pub(super) async fn select(server: &AppServerHandle, model: ModelRef) -> Result<
             stream: exact.unwrap_or(first).stream,
             model,
         };
-        apply(&server, &baseline, selected, true, Admission::Picker).await
+        apply(&server, &baseline, &selected, true, Admission::Picker).await
     })
     .await
     .context("session model selection task failed")?
@@ -295,7 +295,7 @@ pub(super) async fn select(server: &AppServerHandle, model: ModelRef) -> Result<
 async fn apply(
     server: &AppServerHandle,
     baseline: &Arc<AppConfig>,
-    selected: Configuration,
+    selected: &Configuration,
     write: bool,
     admission: Admission,
 ) -> Result<()> {
@@ -323,7 +323,6 @@ async fn apply(
         );
     }
     let _transition = server.settings_transition.lock().await;
-    let unchanged = selected.clone();
     if server
         .runtime
         .apply_bound_model_configuration(
@@ -331,9 +330,9 @@ async fn apply(
             &selected.reasoning,
             selected.stream,
             |snapshot| async move {
-                validate(&snapshot.registry, baseline, &unchanged, admission).await?;
+                validate(&snapshot.registry, baseline, selected, admission).await?;
                 if write {
-                    persist(server, unchanged).await?;
+                    persist(server, selected).await?;
                 }
                 Ok(())
             },
@@ -343,7 +342,7 @@ async fn apply(
         return Ok(());
     }
     let behavior = super::session_behavior::effective(server, baseline).await;
-    let assembly = prepare_with_admission(server, &behavior, &selected, admission).await?;
+    let assembly = prepare_with_admission(server, &behavior, selected, admission).await?;
     let snapshot = SessionConfigSnapshot::from_runtime_config(
         assembly.plan().config(),
         assembly.registry(),
@@ -389,8 +388,8 @@ pub(super) async fn restore(server: &AppServerHandle, fresh: bool) -> Result<()>
     if selected.binding != binding(&baseline, &selected.model)? {
         return Ok(());
     }
-    let model = selected.model.clone();
-    let Err(error) = apply(server, &baseline, selected, false, Admission::Exact).await else {
+    let model = &selected.model;
+    let Err(error) = apply(server, &baseline, &selected, false, Admission::Exact).await else {
         return Ok(());
     };
     if !error.is::<ModelAbsentFromCatalog>() {
@@ -436,7 +435,7 @@ pub(super) async fn persist_if_scoped(
     if let Stored::Current(_) = stored(server, &baseline).await? {
         persist(
             server,
-            Configuration {
+            &Configuration {
                 binding: binding(&baseline, model)?,
                 model: model.clone(),
                 reasoning: reasoning.clone(),

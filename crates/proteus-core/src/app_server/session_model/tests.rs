@@ -710,7 +710,7 @@ async fn scoped_model_admission_accepts_equal_republish_but_rejects_changed_prof
     // profile, e.g. the profile was reloaded during dispatch.
     *server.config.write().await = Arc::new(profile.as_ref().clone());
     assert!(!Arc::ptr_eq(&*server.config.read().await, &profile));
-    apply(&server, &profile, selected.clone(), true, Admission::Exact)
+    apply(&server, &profile, &selected, true, Admission::Exact)
         .await
         .unwrap();
     assert_eq!(server.runtime.model_ref().await, Some(model));
@@ -725,7 +725,7 @@ async fn scoped_model_admission_accepts_equal_republish_but_rejects_changed_prof
     *server.config.write().await = Arc::new(changed);
     let mut stale = selected;
     stale.model.model = "first-default".into();
-    let error = apply(&server, &profile, stale, true, Admission::Exact)
+    let error = apply(&server, &profile, &stale, true, Admission::Exact)
         .await
         .unwrap_err();
     assert!(
