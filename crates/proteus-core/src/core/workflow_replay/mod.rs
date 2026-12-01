@@ -119,14 +119,14 @@ pub async fn replay_workflow(
     replay_config.permissions.mode = fixture.snapshot.permission_mode_default;
     let build_ctx = ModuleBuildContext {
         config: &replay_config,
-        cwd: &fixture.opened.task.cwd,
+        cwd: &fixture.task.cwd,
         context_providers: &[],
     };
     let workflow = catalog
         .build_workflow(&workflow_id, &build_ctx)
         .with_context(|| format!("failed to build recorded workflow module '{}'", workflow_id))?;
     let policy_ctx = PolicyBuildContext {
-        cwd: &fixture.opened.task.cwd,
+        cwd: &fixture.task.cwd,
     };
     let policy = catalog
         .build_policy(&policy_id, &policy_ctx)
@@ -180,11 +180,7 @@ pub async fn replay_workflow(
         );
         Arc::new(
             BoundModel::new(model_service, model_binding, 0)
-                .with_hooks(
-                    hooks.clone(),
-                    hook_attribution,
-                    fixture.opened.task.cwd.clone(),
-                )
+                .with_hooks(hooks.clone(), hook_attribution, fixture.task.cwd.clone())
                 .with_tool_authority(tool_authority),
         )
     };
@@ -234,23 +230,23 @@ pub async fn replay_workflow(
     workflow_context.history_recorder = checkpoint_recorder.clone();
     workflow_context.model_context = fixture.model_context.clone();
     workflow_context.interrupted_turns = fixture.interrupted_turns.clone();
-    workflow_context.intent = fixture.opened.intent.clone();
+    workflow_context.intent = fixture.intent.clone();
     workflow_context.permission_mode = fixture.snapshot.permission_mode_default;
 
     let _ = hooks
         .apply(HookInput {
             event: HookEvent::TurnStarted {
-                task: fixture.opened.task.clone(),
+                task: fixture.task.clone(),
                 history: fixture.initial_history.clone(),
             },
             attribution: hook_attribution,
-            cwd: fixture.opened.task.cwd.clone(),
+            cwd: fixture.task.cwd.clone(),
             conversation: None,
         })
         .await;
     let replay_result = crate::core::reviewed_workflow::run(
         workflow.as_ref(),
-        fixture.opened.task.clone(),
+        fixture.task.clone(),
         &fixture.initial_history,
         workflow_context,
         None,
@@ -346,7 +342,7 @@ pub async fn replay_workflow(
                 error: replay_outcome.error.clone(),
             },
             attribution: hook_attribution,
-            cwd: fixture.opened.task.cwd.clone(),
+            cwd: fixture.task.cwd.clone(),
             conversation: None,
         })
         .await;
@@ -416,7 +412,7 @@ pub async fn replay_workflow(
             session_id: fixture.session_id,
             thread_id: fixture.thread_id,
             turn_id: fixture.turn_id,
-            module_epoch: fixture.opened.module_epoch,
+            module_epoch: fixture.module_epoch,
             profile_name: fixture.snapshot.profile_name,
             workflow_id,
             policy_id,

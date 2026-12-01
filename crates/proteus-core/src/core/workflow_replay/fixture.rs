@@ -1,10 +1,12 @@
 use std::{collections::HashMap, path::Path};
 
 use anyhow::{Context, Result, anyhow, bail};
+use serde::Deserialize;
 
 use crate::{
+    contracts::WorkflowHistoryInterruption,
     core::{
-        HistoryMutationKind, JournalEntry, JournalRecord, ModelResponseOutcome,
+        HistoryMutationKind, JournalEntry, JournalProjection, JournalRecord, ModelResponseOutcome,
         SessionConfigSnapshot, SessionStore, ToolCallRecordPhase, TurnOpened, TurnSettled,
     },
     domain::{
@@ -26,7 +28,7 @@ pub(super) struct WorkflowReplayFixture {
     pub source_store: SessionStore,
     pub source_snapshot: crate::contracts::StorageSnapshot,
     pub model_context: Vec<crate::contracts::ModelContextObservation>,
-    pub interrupted_turns: Vec<crate::contracts::WorkflowHistoryInterruption>,
+    pub interrupted_turns: Vec<WorkflowHistoryInterruption>,
     pub hooks: Vec<crate::contracts::HookTrace>,
     pub checkpoints: Vec<super::replay_runtime::RecordedCheckpoint>,
     pub journal_path: std::path::PathBuf,
@@ -34,7 +36,9 @@ pub(super) struct WorkflowReplayFixture {
     pub session_id: SessionId,
     pub thread_id: ThreadId,
     pub turn_id: TurnId,
-    pub opened: TurnOpened,
+    pub task: AgentTask,
+    pub intent: Option<String>,
+    pub module_epoch: u64,
     pub snapshot: SessionConfigSnapshot,
     pub initial_history: Vec<CanonicalMessage>,
     pub final_history: Vec<CanonicalMessage>,
@@ -88,25 +92,23 @@ pub(super) fn load_fixture(
     path: &Path,
     options: WorkflowReplayOptions,
 ) -> Result<WorkflowReplayFixture> {
-    let session_dir = path.to_path_buf();
-    let store = SessionStore::open(storage, session_dir.clone()).with_context(|| {
+    let store = SessionStore::open(storage, path.to_path_buf()).with_context(|| {
         format!(
             "failed to open canonical session journal at {}",
-            session_dir.display()
+            path.display()
         )
     })?;
-    let (projection, source_snapshot) = store.load_projection_with_snapshot()?;
-    let (turn_id, thread_id, execution_id, opened) =
-        select_turn(&projection.records, options.turn_id)?;
-    let snapshot = parse_snapshot(&opened, turn_id)?;
+    let (JournalProjection { records, .. }, source_snapshot) =
+        store.load_projection_with_snapshot()?;
+    let (turn_id, thread_id, execution_id, opened) = select_turn(&records, options.turn_id)?;
+    let snapshot = parse_snapshot(opened, turn_id)?;
     let (settlement, compactions) =
-        select_settlement_and_compactions(&projection.records, turn_id, thread_id)?;
+        select_settlement_and_compactions(&records, turn_id, thread_id)?;
     ensure_replayable_settlement(turn_id, &settlement)?;
-    let history = select_history(&projection.records, turn_id, thread_id, &opened)?;
-    let exchanges = select_exchanges(&projection.records, execution_id, thread_id, turn_id)?;
-    let tools = select_tools(&projection.records, execution_id, thread_id)?;
-    let hooks = projection
-        .records
+    let history = select_history(&records, turn_id, thread_id, opened)?;
+    let exchanges = select_exchanges(&records, execution_id, thread_id, turn_id)?;
+    let tools = select_tools(&records, execution_id, thread_id)?;
+    let hooks = records
         .iter()
         .filter_map(|record| {
             if record.execution_id != Some(execution_id)
@@ -121,7 +123,7 @@ pub(super) fn load_fixture(
             Some(trace.clone())
         })
         .collect::<Vec<_>>();
-    operations::validate(&projection.records, execution_id, thread_id, turn_id)?;
+    operations::validate(&records, execution_id, thread_id, turn_id)?;
     let (exchanges, auxiliary): (Vec<_>, Vec<_>) = exchanges
         .into_iter()
         .partition(|exchange| exchange.owner == crate::contracts::OperationOwner::Workflow);
@@ -129,31 +131,20 @@ pub(super) fn load_fixture(
         .iter()
         .map(|exchange| exchange.exchange_id)
         .collect();
-    let contexts = context_builds::select(&projection.records, execution_id, thread_id, turn_id)?;
-    let opened_index = projection
-        .records
-        .iter()
-        .position(|record| {
-            record.turn_id == Some(turn_id) && matches!(record.entry, JournalEntry::TurnOpened(_))
-        })
-        .ok_or_else(|| anyhow!("selected turn has no opening record"))?;
-    let prior_projection = crate::core::JournalProjection::build(
-        store.session_id(),
-        projection.records[..opened_index].to_vec(),
-    )?;
+    let contexts = context_builds::select(&records, execution_id, thread_id, turn_id)?;
 
     Ok(WorkflowReplayFixture {
         source_store: store.clone(),
         source_snapshot,
         hooks,
-        interrupted_turns: prior_projection.interrupted_turns,
+        interrupted_turns: history.interrupted_turns,
         model_context: crate::core::model_context::ModelContextState::from_records(
-            &projection.records,
+            &records,
             Some(turn_id),
         )
         .snapshot(),
         checkpoints: super::replay_runtime::recorded_checkpoints(
-            &projection.records,
+            &records,
             thread_id,
             turn_id,
             &direct_exchange_ids,
@@ -163,7 +154,9 @@ pub(super) fn load_fixture(
         session_id: store.session_id(),
         thread_id,
         turn_id,
-        opened,
+        task: opened.task.clone(),
+        intent: opened.intent.clone(),
+        module_epoch: opened.module_epoch,
         snapshot,
         initial_history: history.initial,
         final_history: history.final_history,
@@ -180,10 +173,9 @@ pub(super) fn load_fixture(
 fn select_turn(
     records: &[JournalRecord],
     requested_id: Option<TurnId>,
-) -> Result<(TurnId, ThreadId, ExecutionId, TurnOpened)> {
-    let turns = records
-        .iter()
-        .filter_map(|record| {
+) -> Result<(TurnId, ThreadId, ExecutionId, &TurnOpened)> {
+    let turns = || {
+        records.iter().filter_map(|record| {
             let JournalEntry::TurnOpened(opened) = &record.entry else {
                 return None;
             };
@@ -191,29 +183,30 @@ fn select_turn(
                 record.turn_id?,
                 record.thread_id?,
                 record.execution_id?,
-                opened.clone(),
+                opened,
             ))
         })
-        .collect::<Vec<_>>();
-    if turns.is_empty() {
-        bail!("canonical session journal contains no turns");
+    };
+    let mut candidates = turns();
+    let first = candidates
+        .next()
+        .context("canonical session journal contains no turns")?;
+    let selected = match requested_id {
+        Some(turn_id) => std::iter::once(first)
+            .chain(candidates)
+            .find(|(candidate, _, _, _)| *candidate == turn_id),
+        None if candidates.next().is_none() => Some(first),
+        None => None,
+    };
+    if let Some(selected) = selected {
+        return Ok(selected);
     }
-    let available = turns
-        .iter()
+    let available = turns()
         .map(|(turn_id, _, _, _)| turn_id.to_string())
         .collect::<Vec<_>>()
         .join(", ");
     match requested_id {
-        Some(turn_id) => turns
-            .into_iter()
-            .find(|(candidate, _, _, _)| *candidate == turn_id)
-            .ok_or_else(|| {
-                anyhow!("turn {turn_id} was not found; available turn IDs: {available}")
-            }),
-        None if turns.len() == 1 => turns
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow!("canonical session journal contains no turns")),
+        Some(turn_id) => bail!("turn {turn_id} was not found; available turn IDs: {available}"),
         None => bail!(
             "canonical session journal contains multiple turns; pass --turn-id <id>; available turn IDs: {available}"
         ),
@@ -221,10 +214,8 @@ fn select_turn(
 }
 
 fn parse_snapshot(opened: &TurnOpened, turn_id: TurnId) -> Result<SessionConfigSnapshot> {
-    let snapshot: Option<SessionConfigSnapshot> =
-        serde_json::from_value(opened.config_snapshot.clone()).with_context(|| {
-            format!("turn {turn_id} contains an invalid runtime config snapshot")
-        })?;
+    let snapshot = Option::<SessionConfigSnapshot>::deserialize(&opened.config_snapshot)
+        .with_context(|| format!("turn {turn_id} contains an invalid runtime config snapshot"))?;
     let snapshot = snapshot.ok_or_else(|| {
         anyhow!(
             "turn {turn_id} has no runtime config snapshot; workflow replay cannot resolve the recorded workflow and policy"
@@ -258,6 +249,7 @@ struct SelectedHistory {
     initial_revision: u64,
     initial: Vec<CanonicalMessage>,
     final_history: Vec<CanonicalMessage>,
+    interrupted_turns: Vec<WorkflowHistoryInterruption>,
 }
 
 fn select_history(
@@ -269,8 +261,8 @@ fn select_history(
     let mut state = crate::core::session_journal::JournalValidationState::default();
     let mut turn_open = false;
     let mut initial = None;
-    let mut initial_revision = None;
     let mut final_history = None;
+    let mut interrupted_turns = Vec::new();
 
     for record in records {
         if matches!(&record.entry, JournalEntry::TurnOpened(_)) && record.turn_id == Some(turn_id) {
@@ -282,16 +274,13 @@ fn select_history(
                     opened.base_history_revision
                 );
             }
+            interrupted_turns = state.interrupted_turns();
         }
 
         state.apply(record)?;
         let history = state.history();
         if let JournalEntry::HistoryMutated(mutation) = &record.entry {
-            if turn_open
-                && final_history.is_none()
-                && record.turn_id.is_some()
-                && record.turn_id != Some(turn_id)
-            {
+            if turn_open && record.turn_id.is_some() && record.turn_id != Some(turn_id) {
                 bail!(
                     "turn {turn_id} overlaps another turn's history mutation; concurrent same-session workflow replay is not supported"
                 );
@@ -301,9 +290,8 @@ fn select_history(
                     if mutation.mutation != HistoryMutationKind::Append {
                         bail!("turn {turn_id} did not begin with a persisted user-message append");
                     }
-                    validate_current_user_message(&history, opened, turn_id)?;
-                    initial = Some(history.to_vec());
-                    initial_revision = Some(state.history_revision());
+                    validate_current_user_message(history, opened, turn_id)?;
+                    initial = Some((state.history_revision(), history.to_vec()));
                 } else if mutation.mutation == HistoryMutationKind::Append
                     && mutation
                         .messages
@@ -321,20 +309,20 @@ fn select_history(
             && record.turn_id == Some(turn_id)
             && record.thread_id == Some(thread_id)
         {
-            final_history = Some(history.to_vec());
-            turn_open = false;
+            // The full journal was already validated before turn selection.
+            // This fold only needs the history through this settlement.
+            final_history = Some(state.into_history());
+            break;
         }
     }
 
+    let (initial_revision, initial) = initial.context("selected turn has no initial revision")?;
     Ok(SelectedHistory {
-        initial_revision: initial_revision.context("selected turn has no initial revision")?,
-        initial: initial.ok_or_else(|| {
-            anyhow!(
-                "turn {turn_id} has no persisted current user message before workflow execution"
-            )
-        })?,
+        initial_revision,
+        initial,
         final_history: final_history
             .ok_or_else(|| anyhow!("turn {turn_id} has no terminal turn_settled record"))?,
+        interrupted_turns,
     })
 }
 
@@ -473,3 +461,7 @@ fn message_text(message: &CanonicalMessage) -> String {
 #[cfg(test)]
 #[path = "fixture/tool_effect_tests.rs"]
 mod tool_effect_tests;
+
+#[cfg(test)]
+#[path = "fixture/history_tests.rs"]
+mod history_tests;
