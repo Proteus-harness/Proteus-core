@@ -5,8 +5,8 @@ use proteus_contracts::{
     contracts::{
         PROCESS_TOOL_CONTRACT_VERSION, PROCESS_TOOL_INVOKE_METHOD, PROCESS_TOOL_LIST_METHOD,
         PROCESS_TOOL_TERMINAL_METHOD, ProcessComponentExportInitialize,
-        ProcessComponentExportManifest, ProcessToolDefinition, ProcessToolInvokeInput,
-        ProcessToolInvokeResponse, ProcessToolListResponse, ProcessToolTerminalInput,
+        ProcessComponentExportManifest, ProcessModuleResponse, ProcessToolDefinition,
+        ProcessToolInvokeInput, ProcessToolInvokeResponse, ProcessToolTerminalInput,
         TOOL_TERMINAL_FEATURE, ToolTerminalRequest, ToolTerminalResponse,
     },
     domain::{ToolResult, tool_validation::validate_tool_input_schema, validate_tool_call_args},
@@ -118,8 +118,8 @@ impl<T: ToolModule> Export for ToolExport<T> {
                 if !params.is_null() {
                     bail!("tool list params must be null");
                 }
-                Ok(serde_json::to_value(ProcessToolListResponse::new(
-                    self.definitions.clone(),
+                Ok(serde_json::to_value(ProcessModuleResponse::new(
+                    self.definitions.as_slice(),
                 ))?)
             }
             PROCESS_TOOL_INVOKE_METHOD => {

@@ -18,6 +18,7 @@ use proteus_module_sdk::{
             ExecutionAttribution, ProcessComponentExportInitialize, ProcessComponentInitialize,
             ProcessInvocationLineage, ProcessModuleCancel, ProcessModuleCancelCause,
             ProcessModuleComposition, ProcessToolDefinition, ProcessToolInvokeInput,
+            ProcessToolListResponse, ToolUserCommand,
         },
         domain::{
             SkillRuntimeSettings, ToolCall, ToolResult, ToolSafety, ToolSpec, new_execution_id,
@@ -191,6 +192,86 @@ fn actual_wire_handshake_list_and_detached_tool_invocation() {
     let response = worker.read();
     assert_eq!(response["result"]["result"]["call_id"], "tool-h:7:2");
     assert_eq!(response["result"]["result"]["output"], "ok");
+}
+
+#[test]
+fn list_reuses_the_validated_catalog_and_matches_the_owned_wire_response() {
+    struct Catalog {
+        definitions: Vec<ProcessToolDefinition>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ToolModule for Catalog {
+        fn definitions(&self) -> Vec<ProcessToolDefinition> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.definitions.clone()
+        }
+
+        fn invoke(
+            &self,
+            input: ProcessToolInvokeInput,
+            _: &mut dyn ToolModuleHost,
+        ) -> Result<ToolResult> {
+            Ok(ToolResult::ok(input.call.id, "fixture"))
+        }
+    }
+
+    let mut definitions = Probe.definitions();
+    for number in 0..24 {
+        let name = format!("probe-{number}");
+        let mut spec = ToolSpec::new(
+            name.clone(),
+            "Описание 🧪".repeat(2048),
+            json!({"type":"object","properties":{"part":{"type":"string",
+                "description":"synthetic description"}}, "additionalProperties":false}),
+            ToolSafety::ReadOnly,
+        );
+        spec.metadata = json!({"part": [null, {"пример": [1.5, false]}]});
+        definitions.push(ProcessToolDefinition {
+            spec,
+            model_visible: number % 2 == 0,
+            user_command: (number % 2 == 1).then(|| ToolUserCommand {
+                name,
+                description: "Пример".into(),
+                arguments: "{}".into(),
+            }),
+        });
+    }
+    let expected = serde_json::to_value(ProcessToolListResponse::new(definitions.clone())).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let worker_calls = calls.clone();
+    let mut worker = Worker::with_factory(move |binding| {
+        Ok(Box::new(ToolExport::new(
+            binding,
+            Catalog {
+                definitions: definitions.clone(),
+                calls: worker_calls.clone(),
+            },
+        )?))
+    });
+    worker.initialize();
+
+    for (id, args) in [
+        ("h:7:1", Value::Null),
+        ("h:7:2", json!({})),
+        ("h:7:3", Value::Null),
+    ] {
+        worker.send(json!({"jsonrpc":"2.0", "id":id, "method":"list", "params":{
+            "export":{"slot":"tool","module_id":"probe"},
+            "lineage":ProcessInvocationLineage::root(id), "params":args,
+        }}));
+        let response = worker.read();
+        assert_eq!(response["id"], id);
+        if args.is_null() {
+            assert_eq!(response["result"].to_string(), expected.to_string());
+        } else {
+            assert_eq!(
+                response["error"]["message"],
+                "tool list params must be null"
+            );
+        }
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
 }
 
 #[test]
