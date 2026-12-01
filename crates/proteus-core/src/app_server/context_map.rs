@@ -12,19 +12,19 @@ mod telemetry;
 #[cfg(test)]
 mod tests;
 
+pub(super) enum HistorySource {
+    Summary(AppContextHistorySummary),
+    Messages(Vec<CanonicalMessage>),
+}
+
 pub(super) struct ContextMapInput {
     pub session_dir: Option<PathBuf>,
     pub session_id: Option<SessionId>,
     pub workspace_path: Option<PathBuf>,
     pub activity: Option<AppSessionActivity>,
-    pub history: Vec<CanonicalMessage>,
+    pub history: HistorySource,
     pub event_log_path: PathBuf,
     pub diagnostics: Vec<String>,
-}
-
-#[cfg(test)]
-fn build_context_map_snapshot(input: ContextMapInput) -> Result<AppContextMapSnapshot> {
-    build_context_map_snapshot_with_summary(input, None)
 }
 
 /// The caller keeps its own session path resolution and access policy.
@@ -41,37 +41,33 @@ pub(super) fn stored_snapshot(
     let summary = store.fresh_context_summary();
     #[cfg(not(unix))]
     let summary = None;
-    let history = if summary.is_some() {
-        Vec::new()
-    } else {
-        super::read_model::current_read_model(&store)?
-            .conversation
-            .messages
+    let history = match summary {
+        Some(summary) => HistorySource::Summary(summary),
+        None => HistorySource::Messages(
+            super::read_model::current_read_model(&store)?
+                .conversation
+                .messages,
+        ),
     };
     let log = event_log_path(event_log_config_path, config_path, &workspace_path);
-    build_context_map_snapshot_with_summary(
-        ContextMapInput {
-            session_dir: Some(session_dir),
-            session_id: Some(store.session_id()),
-            workspace_path: Some(workspace_path),
-            activity,
-            history,
-            event_log_path: log,
-            diagnostics: Vec::new(),
-        },
-        summary,
-    )
+    build_context_map_snapshot(ContextMapInput {
+        session_dir: Some(session_dir),
+        session_id: Some(store.session_id()),
+        workspace_path: Some(workspace_path),
+        activity,
+        history,
+        event_log_path: log,
+        diagnostics: Vec::new(),
+    })
 }
 
-pub(super) fn build_context_map_snapshot_with_summary(
-    input: ContextMapInput,
-    summary: Option<AppContextHistorySummary>,
-) -> Result<AppContextMapSnapshot> {
+pub(super) fn build_context_map_snapshot(input: ContextMapInput) -> Result<AppContextMapSnapshot> {
     let mut diagnostics = input.diagnostics;
-    let history = summary.unwrap_or_else(|| summarize_context_history(&input.history));
-    // Only the counts survive in the response. Do not hold the canonical messages
-    // while the telemetry reader is decoding potentially large event payloads.
-    drop(input.history);
+    // Drop canonical messages before decoding potentially large telemetry events.
+    let history = match input.history {
+        HistorySource::Summary(summary) => summary,
+        HistorySource::Messages(messages) => summarize_context_history(&messages),
+    };
     let telemetry = telemetry::read(
         &input.event_log_path,
         input.session_id,

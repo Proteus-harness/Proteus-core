@@ -38,7 +38,10 @@ fn input(path: &Path, session: SessionId) -> ContextMapInput {
         session_id: Some(session),
         workspace_path: Some(path.parent().unwrap().into()),
         activity: None,
-        history: vec![CanonicalMessage::text(MessageRole::User, "current history")],
+        history: HistorySource::Messages(vec![CanonicalMessage::text(
+            MessageRole::User,
+            "current history",
+        )]),
         event_log_path: path.into(),
         diagnostics: vec!["caller diagnostic".into()],
     }
@@ -137,10 +140,12 @@ fn telemetry_cache_reuses_ready_state_but_keeps_caller_history_and_activity_curr
     let initial = build_context_map_snapshot(input(&path, session)).unwrap();
     let mut changed = input(&path, session);
     changed.activity = Some(AppSessionActivity::from_counts(1, 2, 0));
-    changed.history.push(CanonicalMessage::text(
-        MessageRole::Assistant,
-        "new history",
-    ));
+    // A precomputed storage summary is the alternative to full messages,
+    // not a second optional input that a caller has to keep in sync.
+    changed.history = HistorySource::Summary(summarize_context_history(&[
+        CanonicalMessage::text(MessageRole::User, "current history"),
+        CanonicalMessage::text(MessageRole::Assistant, "new history"),
+    ]));
     changed.diagnostics = vec!["different caller".into()];
     let changed = build_context_map_snapshot(changed).unwrap();
     assert_eq!(changed.history.messages, 2);

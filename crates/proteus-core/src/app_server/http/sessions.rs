@@ -98,42 +98,11 @@ async fn known_session_summary(
 }
 
 fn transcript_preview(transcript: &[AppTranscriptMessage]) -> Option<String> {
-    transcript
-        .iter()
-        .find(|message| message.role == "user" && !message.text.trim().is_empty())
-        .or_else(|| {
-            transcript
-                .iter()
-                .find(|message| !message.text.trim().is_empty())
-        })
-        .map(|message| truncate_session_preview(message.text.trim()))
-}
-
-fn truncate_session_preview(text: &str) -> String {
-    const LIMIT: usize = 160;
-    if text.len() > LIMIT
-        && let Some((end, _)) = text.char_indices().nth(LIMIT)
-    {
-        let mut preview = String::with_capacity(end + 3);
-        preview.push_str(&text[..end]);
-        preview.push_str("...");
-        return preview;
-    }
-    text.to_owned()
-}
-
-#[test]
-fn live_session_preview_caps_unicode_scalars_before_the_tail() {
-    let prefix = "éЖ界🦀".repeat(40);
-    for text in ["simple".to_owned(), "x".repeat(160), prefix.clone()] {
-        assert_eq!(truncate_session_preview(&text), text);
-    }
-    let expected = format!("{prefix}...");
-    assert_eq!(truncate_session_preview(&format!("{prefix}x")), expected);
-    assert_eq!(
-        truncate_session_preview(&format!("{prefix}{}", "🦀".repeat(65_536))),
-        expected,
-    );
+    proteus_session_semantics::session_preview::from_text_rows(
+        transcript,
+        |message| message.role == "user",
+        |message| &message.text,
+    )
 }
 
 fn current_time_ms() -> u64 {

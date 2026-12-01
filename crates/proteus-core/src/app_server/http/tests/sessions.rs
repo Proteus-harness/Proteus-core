@@ -132,11 +132,14 @@ async fn session_summaries_join_durable_activity_and_scope_drafts() {
     let run = CancellationToken::new();
     stored_live.register_test_run("live-run", run.clone()).await;
 
+    let prefix = "a界🙂е\u{301}".repeat(32);
+    let input = format!("\u{2003}{prefix}尾 ");
+    let preview = format!("{prefix}...");
     let cold = SessionStore::new(storage, root.path(), root.path(), new_session_id()).unwrap();
     cold.append_history(
         new_thread_id(),
         None,
-        &[CanonicalMessage::text(MessageRole::User, "cold preview")],
+        &[CanonicalMessage::text(MessageRole::User, input.clone())],
     )
     .await
     .unwrap();
@@ -158,6 +161,10 @@ async fn session_summaries_join_durable_activity_and_scope_drafts() {
     state.remember_server(draft.clone()).await;
     state.remember_server(foreign.clone()).await;
     assert!(!draft.session_dir_path().unwrap().exists());
+    let _ = draft.events.send(AppServerEvent::UserMessageSubmitted {
+        text: input,
+        images: Vec::new(),
+    });
 
     let scoped = super::super::sessions::session_summaries(&state, Some(root.path().to_owned()))
         .await
@@ -177,13 +184,15 @@ async fn session_summaries_join_durable_activity_and_scope_drafts() {
         .iter()
         .find(|row| row.session_id == cold.session_id())
         .unwrap();
-    assert_eq!(cold.preview.as_deref(), Some("cold preview"));
+    assert_eq!(cold.preview.as_deref(), Some(preview.as_str()));
     assert!(cold.activity.is_none());
     let row = scoped
         .iter()
         .find(|row| row.session_id == draft.session_id())
         .unwrap();
-    assert_eq!(row.message_count, 0);
+    assert_eq!(row.message_count, 1);
+    assert_eq!(row.preview, cold.preview);
+    assert!(!draft.session_dir_path().unwrap().exists());
     assert_eq!(row.activity.as_ref().unwrap().status.as_str(), "idle");
 
     let all = super::super::sessions::session_summaries(&state, None)

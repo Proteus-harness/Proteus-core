@@ -8,7 +8,7 @@ use super::{
     command::{Output, os, read, run},
     complete_records,
     history::{CommitSummary, head_commit},
-    prefix, repository, revision, stats,
+    prefix, repository, revision, stats, worktree_prefix,
 };
 
 #[derive(Serialize)]
@@ -115,10 +115,9 @@ struct PathChange {
 
 /// Paths and decoration states only, without reading diff stats or revisions.
 pub(crate) fn changes_paths(root: &Path) -> Result<ChangesPaths> {
-    if !repository(root)? {
+    let Some(prefix) = worktree_prefix(root)? else {
         return Ok(ChangesPaths::default());
-    }
-    let prefix = prefix(root)?;
+    };
     let (scan, _) = parse_status(read_status(root, &[".".to_owned()])?, &prefix, |row| {
         Some(PathChange {
             path: row.path.to_owned(),

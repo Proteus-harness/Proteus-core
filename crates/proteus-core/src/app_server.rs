@@ -58,7 +58,7 @@ pub use config_builder::{
     ConfigBuilderModuleSelection, ConfigBuilderSlot, ConfigBuilderSnapshot, ConfigBuilderTool,
     ConfigBuilderWarning,
 };
-use context_map::ContextMapInput;
+use context_map::{ContextMapInput, HistorySource};
 use path_utils::paths_equal;
 #[cfg(test)]
 pub(crate) use transcript::journal_transcript_append_committed;
@@ -364,9 +364,9 @@ impl AppServerHandle {
     }
 
     pub async fn transcript(&self) -> Result<Vec<AppTranscriptMessage>> {
-        let snapshot = self.events.session_snapshot()?;
+        let parts = self.events.transcript_parts()?;
         #[cfg(unix)]
-        if let Some(cursor) = &snapshot.history
+        if let Some(cursor) = &parts.history.cursor
             && cursor.before > 0
         {
             let store = self
@@ -379,10 +379,12 @@ impl AppServerHandle {
                 read_model::transcript_at_revision(&store, &revision)
             })
             .await??;
-            history.extend(snapshot.transcript.into_iter().skip(50));
+            // The named revision supplies the completed page. Do not clone it
+            // into a temporary session snapshot just to discard it here.
+            parts.append_after(&mut history, 50);
             return Ok(history);
         }
-        Ok(snapshot.transcript)
+        Ok(parts.into_rows())
     }
 
     pub async fn context_map_snapshot(
@@ -400,10 +402,9 @@ impl AppServerHandle {
         };
         #[cfg(not(unix))]
         let summary = None;
-        let history = if summary.is_some() {
-            Vec::new()
-        } else {
-            self.runtime.history().await?
+        let history = match summary {
+            Some(summary) => HistorySource::Summary(summary),
+            None => HistorySource::Messages(self.runtime.history().await?),
         };
         let event_log_path = self.context_event_log_path(&self.cwd).await;
         let input = ContextMapInput {
@@ -415,11 +416,9 @@ impl AppServerHandle {
             event_log_path,
             diagnostics: Vec::new(),
         };
-        tokio::task::spawn_blocking(move || {
-            context_map::build_context_map_snapshot_with_summary(input, summary)
-        })
-        .await
-        .map_err(|error| anyhow!("context map task failed: {error}"))?
+        tokio::task::spawn_blocking(move || context_map::build_context_map_snapshot(input))
+            .await
+            .map_err(|error| anyhow!("context map task failed: {error}"))?
     }
 
     pub async fn context_map_snapshot_for_session_dir(

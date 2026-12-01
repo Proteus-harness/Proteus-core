@@ -131,3 +131,50 @@ async fn workspace_reads_are_authenticated_session_scoped_and_bounded() {
     }
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn workspace_wire_matches_legacy_json_projection() {
+    use super::super::workspace as api;
+
+    let (state, server, root) = test_state().await;
+    let name = "preview.txt".to_owned();
+    let contents = "Кавычки: \"foo\"; слэш: \\; новый ряд\n".repeat(8000);
+    let change = "Файл new.txt";
+    std::fs::write(root.path().join(&name), contents).unwrap();
+    workspace_fixture::init(root.path());
+    workspace_fixture::commit_all(root.path(), "test");
+    std::fs::write(root.path().join(change), "new\n").unwrap();
+    let old = |value: Value| {
+        // Previous path: typed value -> JSON Value -> encoded response.
+        serde_json::to_vec(&value).unwrap()
+    };
+    for (route, expected) in [
+        (
+            "/workspace/list",
+            old(serde_json::to_value(api::list(root.path(), String::new()).unwrap()).unwrap()),
+        ),
+        (
+            "/workspace/file?path=preview.txt",
+            old(serde_json::to_value(api::read(root.path(), name).unwrap()).unwrap()),
+        ),
+        (
+            "/workspace/changes/paths",
+            old(serde_json::to_value(api::git::changes_paths(root.path()).unwrap()).unwrap()),
+        ),
+    ] {
+        let uri = session_uri(route, &server);
+        let response = route_request(state.clone(), authed_get_request(&uri))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{route}");
+        assert_eq!(response.headers()["content-type"], "application/json");
+        let body = response_bytes(response).await;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            serde_json::from_slice::<Value>(&expected).unwrap(),
+            "{route}"
+        );
+        assert_eq!(body.len(), expected.len(), "{route}");
+    }
+    server.shutdown().await;
+}

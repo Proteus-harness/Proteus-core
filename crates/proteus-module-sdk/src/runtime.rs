@@ -114,10 +114,26 @@ pub fn serve_with_transport(
     let mut exports = BTreeMap::new();
     let mut manifests = Vec::with_capacity(binding.exports.len());
     for export in binding.exports {
+        // Keep only the handshake metadata needed to check the manifest. The
+        // implementation takes ownership of the original configuration.
         let key = (export.slot.clone(), export.module_id.clone());
-        let implementation = factory(export.clone())?;
+        let contract_version = export.contract_version.clone();
+        let composition = export.composition;
+        let host_features = export.host_features.clone();
+        let implementation = factory(export)?;
         let manifest = implementation.manifest();
-        validate_export_manifest(&export, &manifest)?;
+        if (&manifest.slot, &manifest.module_id) != (&key.0, &key.1)
+            || manifest.contract_version != contract_version
+            || manifest.composition != composition
+        {
+            bail!("export factory changed requested identity or contract");
+        }
+        let mut seen = BTreeSet::new();
+        for feature in &manifest.module_features {
+            if !host_features.contains(feature) || !seen.insert(feature) {
+                bail!("export confirmed an unoffered or duplicate feature {feature:?}");
+            }
+        }
         let authority = process_contract_authority(&manifest.slot, &manifest.contract_version)
             .expect("validated export authority");
         exports.insert(
@@ -500,26 +516,6 @@ fn validate_initialize(binding: &ProcessComponentInitialize) -> Result<()> {
                 export.slot,
                 export.module_id
             );
-        }
-    }
-    Ok(())
-}
-
-fn validate_export_manifest(
-    binding: &ProcessComponentExportInitialize,
-    manifest: &proteus_contracts::contracts::ProcessComponentExportManifest,
-) -> Result<()> {
-    if manifest.slot != binding.slot
-        || manifest.module_id != binding.module_id
-        || manifest.contract_version != binding.contract_version
-        || manifest.composition != binding.composition
-    {
-        bail!("export factory changed requested identity or contract");
-    }
-    let mut seen = BTreeSet::new();
-    for feature in &manifest.module_features {
-        if !binding.host_features.contains(feature) || !seen.insert(feature) {
-            bail!("export confirmed an unoffered or duplicate feature {feature:?}");
         }
     }
     Ok(())

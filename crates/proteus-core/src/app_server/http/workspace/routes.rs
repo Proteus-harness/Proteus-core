@@ -9,7 +9,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use super::{
     super::{
         HttpResponse, read_json,
-        responses::{error_response, json_response},
+        responses::{error_response, response_with_body},
         sessions::{server_for_query, server_for_session},
         state::HttpAppState,
     },
@@ -26,7 +26,7 @@ pub(crate) async fn get(
     path: &str,
     query: Option<&str>,
 ) -> Result<HttpResponse> {
-    let value = match path {
+    let body = match path {
         "/workspace/list" => {
             let relative = query_path(query)?;
             in_session_root(server_for_query(state, query).await?, move |root| {
@@ -103,7 +103,7 @@ pub(crate) async fn get(
             ));
         }
     };
-    Ok(json_response(StatusCode::OK, &value))
+    Ok(response_with_body(StatusCode::OK, "application/json", body))
 }
 
 fn log_query(query: Option<&str>) -> Result<git::LogQuery> {
@@ -218,17 +218,13 @@ where
         _ => return error_response(StatusCode::NOT_FOUND, "unknown app-server HTTP endpoint"),
     };
     match result {
-        Ok(value) => json_response(StatusCode::OK, &value),
+        Ok(body) => response_with_body(StatusCode::OK, "application/json", body),
         Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
     }
 }
 
 /// Parses a strict body, resolves its live session and runs `work` in its cwd.
-async fn act<R, T, B, F>(
-    state: &HttpAppState,
-    request: Request<B>,
-    work: F,
-) -> Result<serde_json::Value>
+async fn act<R, T, B, F>(state: &HttpAppState, request: Request<B>, work: F) -> Result<Bytes>
 where
     R: DeserializeOwned + Addressed + Send + 'static,
     T: Serialize,
@@ -242,18 +238,13 @@ where
 }
 
 /// Runs blocking filesystem/Git work against the live session cwd.
-async fn in_session_root<T, F>(
-    server: crate::app_server::AppServerHandle,
-    work: F,
-) -> Result<serde_json::Value>
+async fn in_session_root<T, F>(server: crate::app_server::AppServerHandle, work: F) -> Result<Bytes>
 where
     T: Serialize,
     F: FnOnce(&Path) -> Result<T> + Send + 'static,
 {
     let root = server.cwd_path().to_path_buf();
-    let value = tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
-        Ok(serde_json::to_value(work(&root)?)?)
-    })
-    .await??;
-    Ok(value)
+    // Keep both filesystem work and encoding off the async runtime; move
+    // the final bytes directly into the response without a JSON value tree.
+    tokio::task::spawn_blocking(move || Ok(serde_json::to_vec(&work(&root)?)?.into())).await?
 }

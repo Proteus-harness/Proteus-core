@@ -16,7 +16,7 @@ use serde_json::Value;
 use super::super::plain_history::PlainHistoryMessage;
 use super::*;
 use crate::core::session_store::remote::snapshot::RemoteJournalCursor;
-pub(super) use preview::{plain_preview, session_preview};
+pub(super) use proteus_session_semantics::session_preview::canonical as session_preview;
 
 const FORMAT: u32 = 1;
 pub(super) const PAGE_ROWS: usize = 50;
@@ -24,7 +24,6 @@ const HEAD: &str = "display-view-v1-head";
 const PREFIX: &str = "display-view-v1-prefix";
 
 mod pages;
-mod preview;
 pub(super) use pages::{
     Section, append_section, extend_known_section, read_section, visit_section, write_section,
     write_transcript,
@@ -847,6 +846,16 @@ fn rebuild_tools(
         revision: header.source.revision()?,
         tool: requested,
     })
+}
+
+pub(super) fn plain_preview(messages: &[PlainHistoryMessage]) -> Option<String> {
+    proteus_session_semantics::session_preview::from_text_rows(
+        messages,
+        |message| {
+            *message.role_and_text().0 == proteus_contracts::model_standard::MessageRole::User
+        },
+        |message| message.role_and_text().1,
+    )
 }
 
 pub(super) fn summary(

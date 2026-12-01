@@ -653,6 +653,12 @@ fn manifest_is_validated_and_published_once_per_export() {
     let calls = Arc::new(AtomicUsize::new(0));
     let factory_calls = Arc::clone(&calls);
     let mut worker = Worker::with_factory(move |binding| {
+        let expected = match binding.module_id.as_str() {
+            "probe" => json!({}),
+            "other" => json!({"fixture":{"value":"second export"}}),
+            id => panic!("unexpected export {id}"),
+        };
+        assert_eq!(binding.module_config, expected);
         Ok(Box::new(CountManifest {
             inner: ToolExport::new(binding, Probe)?,
             calls: Arc::clone(&factory_calls),
@@ -663,7 +669,7 @@ fn manifest_is_validated_and_published_once_per_export() {
         "other",
         "v7",
         ProcessModuleComposition::OrderedMany,
-        json!({}),
+        json!({"fixture":{"value":"second export"}}),
         Vec::<String>::new(),
     );
     let expected = [&other, &binding()]
@@ -691,4 +697,61 @@ fn manifest_is_validated_and_published_once_per_export() {
             .contains("not allowed")
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn worker_keeps_identity_and_feature_validation_after_factory() {
+    use proteus_module_sdk::{
+        contracts::contracts::{ProcessComponentExportManifest, TOOL_TERMINAL_FEATURE},
+        hosts::HostBridge,
+    };
+
+    struct FixedManifest(ProcessComponentExportManifest);
+
+    impl Export for FixedManifest {
+        fn manifest(&self) -> ProcessComponentExportManifest {
+            self.0.clone()
+        }
+
+        fn invoke(&self, _: &str, _: Value, _: &HostBridge) -> Result<Value> {
+            unreachable!("invalid manifest prevents serving calls")
+        }
+    }
+
+    let mut binding = binding();
+    binding.host_features.push(TOOL_TERMINAL_FEATURE.into());
+    let manifest = ToolExport::new(binding.clone(), Probe).unwrap().manifest();
+    for (invalid, expected) in [
+        (
+            ProcessComponentExportManifest {
+                module_id: "other".into(),
+                ..manifest.clone()
+            },
+            "export factory changed requested identity or contract".into(),
+        ),
+        (
+            ProcessComponentExportManifest {
+                module_features: vec!["not-offered".into()],
+                ..manifest.clone()
+            },
+            "export confirmed an unoffered or duplicate feature \"not-offered\"".into(),
+        ),
+        (
+            ProcessComponentExportManifest {
+                module_features: vec![TOOL_TERMINAL_FEATURE.into(); 2],
+                ..manifest.clone()
+            },
+            format!("export confirmed an unoffered or duplicate feature {TOOL_TERMINAL_FEATURE:?}"),
+        ),
+    ] {
+        let init = json!({"jsonrpc":"2.0","id":"h:7:0","method":"initialize",
+            "params":ProcessComponentInitialize::new("sdk-test", [binding.clone()])});
+        let error = proteus_module_sdk::serve(
+            std::io::Cursor::new(format!("{init}\n")),
+            std::io::sink(),
+            |_| Ok(Box::new(FixedManifest(invalid.clone()))),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), expected);
+    }
 }

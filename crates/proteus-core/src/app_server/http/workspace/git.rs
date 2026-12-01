@@ -69,7 +69,29 @@ fn prefix(root: &Path) -> Result<String> {
         prefix.success && !prefix.truncated,
         "cannot resolve Git workspace prefix"
     );
-    Ok(std::str::from_utf8(&prefix.bytes)?
+    decode_prefix(&prefix.bytes)
+}
+
+/// Worktree detection and session prefix from the same Git discovery.
+fn worktree_prefix(root: &Path) -> Result<Option<String>> {
+    const INSIDE: &[u8] = b"true\n";
+    let output = read(
+        root,
+        &os(&["rev-parse", "--is-inside-work-tree", "--show-prefix"]),
+        super::MAX_BYTES + INSIDE.len(),
+    )?;
+    let Some(prefix) = output.bytes.strip_prefix(INSIDE) else {
+        return Ok(None);
+    };
+    ensure!(
+        output.success && !output.truncated,
+        "cannot resolve Git workspace prefix"
+    );
+    decode_prefix(prefix).map(Some)
+}
+
+fn decode_prefix(bytes: &[u8]) -> Result<String> {
+    Ok(std::str::from_utf8(bytes)?
         .strip_suffix('\n')
         .unwrap_or_default()
         .to_owned())

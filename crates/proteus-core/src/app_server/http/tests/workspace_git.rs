@@ -197,6 +197,52 @@ fn workspace_git_subdirectory_scope_and_deleted_path_validation() {
     }
 }
 
+#[test]
+fn workspace_git_path_poll_keeps_worktree_scope_and_empty_nonworktrees() {
+    let fixture = tempfile::tempdir().unwrap();
+    let paths = |root: &Path| {
+        serde_json::to_value(super::super::workspace::git::changes_paths(root).unwrap()).unwrap()
+    };
+    let empty = json!({"repository": false, "entries": [], "truncated": false});
+    assert_eq!(paths(fixture.path()), empty);
+    let bare = fixture.path().join("bare");
+    fs::create_dir(&bare).unwrap();
+    git(&bare, &["init", "-q", "--bare"]);
+    assert_eq!(paths(&bare), empty);
+
+    let root = fixture.path().join("worktree");
+    fs::create_dir(&root).unwrap();
+    init(&root);
+    assert_eq!(paths(&root.join(".git")), empty);
+    let folder_name = if cfg!(unix) {
+        "под\nпапка "
+    } else {
+        "под папка"
+    };
+    let subdir = root.join(folder_name);
+    fs::create_dir(&subdir).unwrap();
+    fs::write(subdir.join("tracked"), "before\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "base"]);
+    fs::remove_file(subdir.join("tracked")).unwrap();
+    fs::write(subdir.join("new"), "").unwrap();
+    fs::write(root.join("outside"), "").unwrap();
+    for cwd in [&root, &subdir] {
+        let detailed = changes(cwd);
+        let projection: Vec<_> = detailed["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| json!({"path": entry["path"], "status": entry["status"]}))
+            .collect();
+        assert_eq!(projection.len(), if cwd == &root { 3 } else { 2 });
+        assert_eq!(
+            paths(cwd),
+            json!({"repository": true, "entries": projection, "truncated": false})
+        );
+    }
+}
+
 #[tokio::test]
 async fn workspace_git_http_requires_auth_and_explicit_live_session() {
     let (state, server, root) = test_state().await;

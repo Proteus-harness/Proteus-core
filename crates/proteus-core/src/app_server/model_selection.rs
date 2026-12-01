@@ -4,7 +4,6 @@ use futures_util::{StreamExt, stream};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::time::{Instant, timeout_at};
 
-use super::config_summary::{configured_model_options, configured_reasoning_effort_options};
 use crate::{
     contracts::ModelCatalog,
     core::{AppConfig, RuntimeRegistry},
@@ -176,6 +175,59 @@ pub(super) fn selection_summary(
             error: Some(format!("{error:#}")),
         },
     }
+}
+
+fn configured_model_options(config: &AppConfig) -> Vec<ModelRef> {
+    let mut options = Vec::new();
+    if let Ok(model) = config.active_model_config() {
+        options.push(ModelRef::new(model.provider, model.model));
+    }
+    for profile in config.providers.values() {
+        if !options
+            .iter()
+            .any(|item| item.provider == profile.provider && item.model == profile.model)
+        {
+            options.push(ModelRef::new(&profile.provider, &profile.model));
+        }
+    }
+    options
+}
+
+fn configured_reasoning_effort_options(
+    config: &AppConfig,
+    active_model: &ModelRef,
+    reasoning: &ReasoningConfig,
+) -> Vec<String> {
+    let active_id = config.active_provider.as_deref();
+    let selected = active_id.and_then(|id| config.providers.get(id));
+    let matching = config.providers.iter().filter_map(|(id, profile)| {
+        (Some(id.as_str()) != active_id
+            && profile.provider == active_model.provider
+            && profile.model == active_model.model)
+            .then_some(profile)
+    });
+
+    let mut options = Vec::new();
+    let mut push_unique = |value: &str| {
+        let value = value.trim();
+        if !value.is_empty() && !options.iter().any(|item| item == value) {
+            options.push(value.to_owned());
+        }
+    };
+    // The selected alias has priority even when the session currently
+    // uses a different model. Never visit the same configured alias twice.
+    for profile in selected.into_iter().chain(matching) {
+        for effort in &profile.reasoning_efforts {
+            push_unique(effort);
+        }
+        if let Some(effort) = profile.reasoning.effort.as_deref() {
+            push_unique(effort);
+        }
+    }
+    if let Some(effort) = reasoning.effort.as_deref() {
+        push_unique(effort);
+    }
+    options
 }
 
 fn configured_selection(

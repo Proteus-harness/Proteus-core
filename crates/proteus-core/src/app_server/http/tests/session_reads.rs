@@ -115,6 +115,18 @@ async fn paged_snapshot_full_history_and_revision_checked_pages_agree() {
             .is_err()
     );
     assert_eq!(std::fs::read(store.journal_path()).unwrap(), before);
+    let _ = server.events.send(AppServerEvent::UserMessageSubmitted {
+        text: "pending live row".into(),
+        images: Vec::new(),
+    });
+    let live = server.transcript().await.unwrap();
+    assert_eq!(live.len(), full.len() + 1);
+    assert_eq!(live.last().unwrap().text, "pending live row");
+    assert_eq!(
+        serde_json::to_value(&live[..full.len()]).unwrap(),
+        serde_json::to_value(&full).unwrap()
+    );
+    assert_eq!(std::fs::read(store.journal_path()).unwrap(), before);
     server.shutdown().await;
     let query = format!(
         "session_dir={}&before=71&revision={}",

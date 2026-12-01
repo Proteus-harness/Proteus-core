@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{fmt::Write, path::Path};
 
 use proteus_contracts::app_protocol::config::ConfigTool;
 use serde_json::Value;
@@ -18,58 +18,61 @@ fn render_config_summary(
     tools: &[ConfigTool],
     module_epoch: crate::core::ModuleEpoch,
 ) -> String {
-    let mut lines = Vec::new();
-    lines.push("Config summary".to_owned());
-    lines.push(format!(
-        "config path: {}",
-        config_path
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "(default discovery / none)".to_owned())
-    ));
+    let mut text = String::from("Config summary\nconfig path: ");
+    match config_path {
+        Some(path) => write!(text, "{}", path.display()).unwrap(),
+        None => text.push_str("(default discovery / none)"),
+    }
     if !config_files.is_empty() {
-        lines.push("config files:".to_owned());
+        text.push_str("\nconfig files:");
         for path in config_files {
-            lines.push(format!("  - {path}"));
+            write!(text, "\n  - {path}").unwrap();
         }
     }
-    lines.push(format!("cwd: {}", cwd.display()));
-    lines.push(format!("profile: {}", config.profile.name));
-    lines.push(format!("module epoch: {}", module_epoch.as_u64()));
+    write!(
+        text,
+        "\ncwd: {}\nprofile: {}\nmodule epoch: {}",
+        cwd.display(),
+        config.profile.name,
+        module_epoch.as_u64()
+    )
+    .unwrap();
     if let Ok(model) = config.active_model_config() {
-        lines.push(format!("model: {}/{}", model.provider, model.model));
+        write!(text, "\nmodel: {}/{}", model.provider, model.model).unwrap();
     }
-    lines.push(format!("permission mode: {mode:?}"));
-    lines.push("modules:".to_owned());
+    write!(text, "\npermission mode: {mode:?}\nmodules:").unwrap();
     for (kind, id) in config.modules.iter() {
-        lines.push(format!("  {}: {id}", kind.as_str()));
+        write!(text, "\n  {}: {id}", kind.as_str()).unwrap();
     }
-    lines.push(format!(
-        "subagent surface: {}",
+    write!(
+        text,
+        "\nsubagent surface: {}\ntools.enabled:",
         config.agent_control.surface.as_str()
-    ));
-
-    lines.push("tools.enabled:".to_owned());
+    )
+    .unwrap();
     if config.tools.enabled.is_empty() {
-        lines.push("  (none)".to_owned());
+        text.push_str("\n  (none)");
     } else {
         for tool in &config.tools.enabled {
-            lines.push(format!("  - {tool}"));
+            write!(text, "\n  - {tool}").unwrap();
         }
     }
 
-    lines.push("registered tools:".to_owned());
+    text.push_str("\nregistered tools:");
     if tools.is_empty() {
-        lines.push("  (none)".to_owned());
+        text.push_str("\n  (none)");
     } else {
         for tool in tools {
-            lines.push(format!(
-                "  - {} [{} {}] {}",
+            write!(
+                text,
+                "\n  - {} [{} {}] {}",
                 tool.name, tool.source, tool.safety, tool.description
-            ));
+            )
+            .unwrap();
         }
     }
 
-    lines.join("\n")
+    text
 }
 
 fn registered_tool_summaries(tools: Vec<(ToolSource, crate::domain::ToolSpec)>) -> Vec<ConfigTool> {
@@ -87,80 +90,6 @@ fn registered_tool_summaries(tools: Vec<(ToolSource, crate::domain::ToolSpec)>) 
         });
     }
     summaries
-}
-
-pub(super) fn configured_model_options(config: &AppConfig) -> Vec<crate::domain::ModelRef> {
-    let mut options = Vec::new();
-    if let Ok(model) = config.active_model_config() {
-        options.push(crate::domain::ModelRef::new(model.provider, model.model));
-    }
-    for profile in config.providers.values() {
-        if !options
-            .iter()
-            .any(|item| item.provider == profile.provider && item.model == profile.model)
-        {
-            options.push(crate::domain::ModelRef::new(
-                &profile.provider,
-                &profile.model,
-            ));
-        }
-    }
-    options
-}
-
-pub(super) fn configured_reasoning_effort_options(
-    config: &AppConfig,
-    active_model: &crate::domain::ModelRef,
-    reasoning: &crate::domain::ReasoningConfig,
-) -> Vec<String> {
-    let mut options = Vec::new();
-    for profile in matching_provider_profiles(config, active_model) {
-        push_unique_strings(&mut options, &profile.reasoning_efforts);
-        if let Some(effort) = profile.reasoning.effort.as_deref() {
-            push_unique(&mut options, effort);
-        }
-    }
-
-    if let Some(effort) = reasoning.effort.as_deref() {
-        push_unique(&mut options, effort);
-    }
-
-    options
-}
-
-fn matching_provider_profiles<'a>(
-    config: &'a AppConfig,
-    active_model: &crate::domain::ModelRef,
-) -> Vec<&'a crate::core::ProviderProfileConfig> {
-    let mut profiles = Vec::new();
-    if let Some(profile) = active_provider_profile(config) {
-        profiles.push(profile);
-    }
-    profiles.extend(config.providers.values().filter(|profile| {
-        profile.provider == active_model.provider && profile.model == active_model.model
-    }));
-    profiles
-}
-
-fn active_provider_profile(config: &AppConfig) -> Option<&crate::core::ProviderProfileConfig> {
-    config
-        .active_provider
-        .as_ref()
-        .and_then(|id| config.providers.get(id))
-}
-
-fn push_unique_strings(options: &mut Vec<String>, values: &[String]) {
-    for value in values {
-        push_unique(options, value);
-    }
-}
-
-fn push_unique(options: &mut Vec<String>, value: &str) {
-    let value = value.trim();
-    if value.is_empty() || options.iter().any(|item| item == value) {
-        return;
-    }
-    options.push(value.to_owned());
 }
 
 impl super::AppServerHandle {

@@ -1,0 +1,184 @@
+//! Shared catalogue preview policy for Core and storage implementations.
+
+use proteus_contracts::{
+    domain::ToolResult,
+    model_standard::{CanonicalMessage, ContentPart, MessageRole},
+};
+
+/// A catalogue excerpt from canonical conversation messages.
+pub fn canonical(messages: &[CanonicalMessage]) -> Option<String> {
+    preferred_session_preview(
+        messages,
+        |message| message.role == MessageRole::User,
+        |message| {
+            message.parts.iter().find_map(|part| match &part.payload {
+                ContentPart::Text { text }
+                | ContentPart::Reasoning { text, .. }
+                | ContentPart::ReasoningSummary { text } => session_preview_text(text),
+                ContentPart::ToolResult { result } => preview_tool_result(result),
+                _ => None,
+            })
+        },
+    )
+}
+
+/// A catalogue excerpt from already-projected rows. The caller owns row extraction.
+pub fn from_text_rows<T>(
+    rows: &[T],
+    is_user: impl Fn(&T) -> bool,
+    text: impl Fn(&T) -> &str,
+) -> Option<String> {
+    preferred_session_preview(rows, is_user, |row| session_preview_text(text(row)))
+}
+
+fn preview_tool_result(result: &ToolResult) -> Option<String> {
+    // text_or_status chooses nonempty fields before formatting compound content.
+    // Borrow the direct value until trimming and truncation.
+    if let Some(error) = result.error.as_deref().filter(|error| !error.is_empty()) {
+        return session_preview_text(error);
+    }
+    if !result.output.is_empty() {
+        return session_preview_text(&result.output);
+    }
+    session_preview_text(&result.text_or_status())
+}
+
+/// User text takes precedence; otherwise use the first usable entry in order.
+fn preferred_session_preview<T>(
+    messages: &[T],
+    is_user: impl Fn(&T) -> bool,
+    preview: impl FnMut(&T) -> Option<String>,
+) -> Option<String> {
+    messages
+        .iter()
+        .filter(|message| is_user(message))
+        .chain(messages.iter())
+        .find_map(preview)
+}
+
+fn session_preview_text(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    // The public preview limit counts Unicode scalar values, not bytes.
+    const LIMIT: usize = 160;
+    if text.len() > LIMIT
+        && let Some((end, _)) = text.char_indices().nth(LIMIT)
+    {
+        let mut preview = String::with_capacity(end + 3);
+        preview.push_str(&text[..end]);
+        preview.push_str("...");
+        return Some(preview);
+    }
+    Some(text.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_trims_before_testing_the_unicode_limit() {
+        let exact = "a界🙂е\u{301}".repeat(32);
+        assert_eq!(
+            session_preview_text(&format!("\u{2003}{exact}\n")),
+            Some(exact.clone())
+        );
+        assert_eq!(
+            session_preview_text(&format!(" {exact}Ж ")),
+            Some(format!("{exact}..."))
+        );
+        let ends_in_space = format!("{} ", "Ж".repeat(159));
+        assert_eq!(
+            session_preview_text(&format!("{ends_in_space}字")),
+            Some(format!("{ends_in_space}..."))
+        );
+        assert_eq!(session_preview_text("\t\u{a0}\n"), None);
+    }
+
+    #[test]
+    fn preview_prefers_nonblank_user_parts_then_falls_back_in_history_order() {
+        let assistant = CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![ContentPart::ReasoningSummary {
+                text: " fallback ".into(),
+            }],
+        );
+        let blank = CanonicalMessage::text(MessageRole::User, " \n ");
+        let visible = CanonicalMessage::text(MessageRole::User, " preferred ");
+        assert_eq!(
+            canonical(&[assistant.clone(), blank.clone()]).as_deref(),
+            Some("fallback")
+        );
+        assert_eq!(
+            canonical(&[assistant, blank, visible]).as_deref(),
+            Some("preferred")
+        );
+        assert_eq!(canonical(&[]), None);
+    }
+    #[test]
+    fn a_raw_error_wins_before_trim_even_if_the_result_has_output() {
+        let make_message = |raw_error: &str| {
+            let mut result =
+                ToolResult::ok("fixture".into(), "output must not replace a raw error");
+            result.error = Some(raw_error.into());
+            CanonicalMessage::new(
+                MessageRole::Tool,
+                vec![
+                    ContentPart::ToolResult { result },
+                    ContentPart::Text {
+                        text: " next part ".into(),
+                    },
+                ],
+            )
+        };
+        assert_eq!(
+            canonical(&[make_message(" \t ")]).as_deref(),
+            Some("next part")
+        );
+        assert_eq!(
+            canonical(&[make_message(" actual error ")]).as_deref(),
+            Some("actual error")
+        );
+    }
+
+    #[test]
+    fn preview_caps_unicode_scalars_before_the_tail() {
+        let prefix = "éЖ界🦀".repeat(40);
+        for text in ["simple".to_owned(), "x".repeat(160), prefix.clone()] {
+            assert_eq!(session_preview_text(&text), Some(text));
+        }
+        let expected = format!("{prefix}...");
+        assert_eq!(
+            session_preview_text(&format!("{prefix}x")),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            session_preview_text(&format!("{prefix}{}", "🦀".repeat(65_536))),
+            Some(expected),
+        );
+    }
+
+    #[test]
+    fn combining_mark_at_the_scalar_limit_is_not_retained() {
+        let inputs = ["界".repeat(159), format!("{}e", "界".repeat(159))];
+        for text in &inputs {
+            assert_eq!(session_preview_text(text).as_ref(), Some(text));
+        }
+        let at_limit = &inputs[1];
+        let longer = format!("{at_limit}\u{301}");
+        assert_eq!(
+            session_preview_text(&longer),
+            Some(format!("{at_limit}..."))
+        );
+        assert_eq!(
+            from_text_rows(
+                &[(false, " fallback "), (true, " "), (true, longer.as_str())],
+                |row| row.0,
+                |row| row.1
+            ),
+            canonical(&[CanonicalMessage::text(MessageRole::User, longer)]),
+        );
+    }
+}

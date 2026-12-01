@@ -35,30 +35,51 @@ struct SnapshotParts {
     stream_id: String,
     seq: u64,
     root_thread_id: Option<crate::domain::ThreadId>,
-    history: Arc<CompletedTranscript>,
-    progress: Vec<AppTranscriptMessage>,
+    transcript: TranscriptParts,
     execution: AppExecutionState,
+}
+
+pub(in crate::app_server) struct TranscriptParts {
+    pub history: Arc<CompletedTranscript>,
+    progress: Vec<AppTranscriptMessage>,
+}
+
+impl TranscriptParts {
+    pub(in crate::app_server) fn into_rows(self) -> Vec<AppTranscriptMessage> {
+        if self.history.messages.is_empty() && self.progress.len() == self.progress.capacity() {
+            self.progress
+        } else {
+            let mut rows = Vec::with_capacity(self.history.messages.len() + self.progress.len());
+            self.append_after(&mut rows, 0);
+            rows
+        }
+    }
+
+    pub(in crate::app_server) fn append_after(
+        self,
+        rows: &mut Vec<AppTranscriptMessage>,
+        skip: usize,
+    ) {
+        let completed = &self.history.messages;
+        rows.extend_from_slice(&completed[skip.min(completed.len())..]);
+        rows.extend(
+            self.progress
+                .into_iter()
+                .skip(skip.saturating_sub(completed.len())),
+        );
+    }
 }
 
 impl SnapshotParts {
     fn into_snapshot(self) -> AppSessionSnapshot {
-        let transcript = if self.history.messages.is_empty()
-            && self.progress.len() == self.progress.capacity()
-        {
-            self.progress
-        } else {
-            let mut rows = Vec::with_capacity(self.history.messages.len() + self.progress.len());
-            rows.extend_from_slice(&self.history.messages);
-            rows.extend(self.progress);
-            rows
-        };
+        let history = self.transcript.history.cursor.clone();
         AppSessionSnapshot {
             session_id: self.session_id,
             stream_id: self.stream_id,
             seq: self.seq,
             root_thread_id: self.root_thread_id,
-            transcript,
-            history: self.history.cursor.clone(),
+            transcript: self.transcript.into_rows(),
+            history,
             execution: self.execution,
         }
     }
@@ -105,19 +126,25 @@ impl SessionView {
         }
     }
 
-    fn snapshot_parts(&self) -> Result<SnapshotParts> {
+    fn transcript_parts(&self) -> Result<TranscriptParts> {
         let history = self
             .history
             .as_ref()
             .map_err(|error| anyhow!("{error}"))?
             .clone();
+        Ok(TranscriptParts {
+            history,
+            progress: self.progress.snapshot(),
+        })
+    }
+
+    fn snapshot_parts(&self) -> Result<SnapshotParts> {
         Ok(SnapshotParts {
             session_id: self.session_id,
             stream_id: self.stream_id.clone(),
             seq: self.seq,
             root_thread_id: self.progress.thread_id(),
-            history,
-            progress: self.progress.snapshot(),
+            transcript: self.transcript_parts()?,
             execution: self.execution.clone(),
         })
     }
@@ -182,6 +209,14 @@ impl AppEventPublisher {
         let mut view = self.0.view.lock().expect("session view lock");
         view.runtime = Arc::downgrade(runtime);
         view.history = Ok(Arc::new(history));
+    }
+
+    pub(in crate::app_server) fn transcript_parts(&self) -> Result<TranscriptParts> {
+        self.0
+            .view
+            .lock()
+            .expect("session view lock")
+            .transcript_parts()
     }
 
     pub(in crate::app_server) fn session_snapshot(&self) -> Result<AppSessionSnapshot> {
