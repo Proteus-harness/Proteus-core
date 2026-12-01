@@ -43,3 +43,65 @@ fn slot_tables_follow_display_order_without_changing_their_membership() {
         .collect::<Vec<_>>();
     assert_eq!(markdown_rows, ["first", "beta", "alpha", "custom"]);
 }
+
+#[test]
+fn map_keeps_stable_slot_order_and_alternative_limit() {
+    use super::render_topology_map;
+    use crate::core::ModuleTopology;
+
+    let slot = |id: &str, order, active: Option<&str>| SlotTopology {
+        id: id.to_owned(),
+        order,
+        active_module: active.map(str::to_owned),
+        ..Default::default()
+    };
+    let module = |slot: &str, id: &str| ModuleTopology {
+        id: id.to_owned(),
+        slot: slot.to_owned(),
+        ..Default::default()
+    };
+    let snapshot = TopologySnapshot {
+        slots: vec![
+            slot("beta", 10, Some("active")),
+            slot("first", 1, None),
+            slot("alpha", 10, Some("alone")),
+        ],
+        modules: vec![
+            module("beta", "β"),
+            module("alpha", "alone"),
+            module("beta", "active"),
+            module("beta", "second"),
+            module("first", "-"),
+            module("beta", "second"),
+            module("beta", "fourth"),
+            module("beta", "hidden"),
+            module("beta", "last"),
+            module("beta", "active"),
+        ],
+        ..Default::default()
+    };
+    let map = render_topology_map(&snapshot);
+    let (_, remainder) = map.split_once("Runtime path\n").unwrap();
+    let (runtime, remainder) = remainder.split_once("\nSlot/module map\n").unwrap();
+    let (slots, _) = remainder.split_once("\nToolRegistry map\n").unwrap();
+    let runtime = runtime
+        .lines()
+        .map(|row| {
+            row.split("slot:")
+                .nth(1)
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(runtime, ["beta", "alpha"]);
+    let slots = slots.lines().collect::<Vec<_>>();
+    assert_eq!(slots.len(), 3);
+    assert!(slots[0].starts_with("  slot:first"));
+    assert!(slots[1].starts_with("  slot:beta"));
+    assert!(slots[2].starts_with("  slot:alpha"));
+    assert!(slots[1].ends_with(" | available: β, second, second, fourth, +2 more"));
+    assert!(!slots[0].contains("available:"));
+    assert!(!slots[2].contains("available:"));
+}

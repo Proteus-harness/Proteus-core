@@ -1,6 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+};
 
-use crate::core::{ModuleTopology, ToolTopology, TopologyEdge, TopologySnapshot};
+use crate::core::{ToolTopology, TopologyEdge, TopologySnapshot};
 
 use super::helpers::{active_module_source, ordered_slots, plain_text};
 
@@ -28,10 +31,8 @@ pub fn render_topology_map(snapshot: &TopologySnapshot) -> String {
             .join(" -> ")
     ));
     out.push_str("\nRuntime path\n");
-    for slot in ordered_slots(snapshot)
-        .into_iter()
-        .filter(|slot| slot.active_module.is_some())
-    {
+    let slots = ordered_slots(snapshot);
+    for slot in slots.iter().filter(|slot| slot.active_module.is_some()) {
         let active = slot.active_module.as_deref().unwrap_or("-");
         let source = active_module_source(snapshot, &slot.id, active);
         out.push_str(&format!(
@@ -41,15 +42,13 @@ pub fn render_topology_map(snapshot: &TopologySnapshot) -> String {
     }
 
     out.push_str("\nSlot/module map\n");
-    for slot in ordered_slots(snapshot) {
+    for slot in slots {
         let active = slot.active_module.as_deref().unwrap_or("-");
         let source = slot
             .active_module
             .as_deref()
             .map(|active| active_module_source(snapshot, &slot.id, active))
             .unwrap_or("-");
-        let modules = modules_for_slot(snapshot, &slot.id);
-        let alternatives = module_alternatives(&modules, active);
         let requirement = if slot.required {
             "required"
         } else {
@@ -59,9 +58,7 @@ pub fn render_topology_map(snapshot: &TopologySnapshot) -> String {
             "  slot:{:<14} active={:<24} source={:<20} {}",
             slot.id, active, source, requirement
         ));
-        if !alternatives.is_empty() {
-            out.push_str(&format!(" | available: {}", alternatives.join(", ")));
-        }
+        write_module_alternatives(&mut out, snapshot, &slot.id, active);
         out.push('\n');
     }
 
@@ -119,30 +116,28 @@ pub fn render_topology_map(snapshot: &TopologySnapshot) -> String {
     out.trim_end().to_owned()
 }
 
-fn modules_for_slot<'a>(snapshot: &'a TopologySnapshot, slot_id: &str) -> Vec<&'a ModuleTopology> {
-    snapshot
+fn write_module_alternatives(
+    out: &mut String,
+    snapshot: &TopologySnapshot,
+    slot_id: &str,
+    active: &str,
+) {
+    const VISIBLE: usize = 4;
+    let mut count = 0;
+    for module in snapshot
         .modules
         .iter()
-        .filter(|module| module.slot == slot_id)
-        .collect()
-}
-
-fn module_alternatives(modules: &[&ModuleTopology], active: &str) -> Vec<String> {
-    let mut alternatives = modules
-        .iter()
-        .filter(|module| module.id != active)
-        .map(|module| module.id.clone())
-        .take(4)
-        .collect::<Vec<_>>();
-    let remaining = modules
-        .iter()
-        .filter(|module| module.id != active)
-        .count()
-        .saturating_sub(alternatives.len());
-    if remaining > 0 {
-        alternatives.push(format!("+{remaining} more"));
+        .filter(|module| module.slot == slot_id && module.id != active)
+    {
+        if count < VISIBLE {
+            out.push_str(if count == 0 { " | available: " } else { ", " });
+            out.push_str(&module.id);
+        }
+        count += 1;
     }
-    alternatives
+    if count > VISIBLE {
+        write!(out, ", +{} more", count - VISIBLE).expect("writing to String cannot fail");
+    }
 }
 
 fn tool_state(tool: &ToolTopology) -> &'static str {
