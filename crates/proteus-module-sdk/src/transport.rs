@@ -121,15 +121,14 @@ impl ModuleTransport {
                 bail!("worker callback id was reused: {id}");
             }
         }
-        let frame = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": ProcessModuleCallbackParams {
+        let frame = callback_request(
+            &id,
+            method,
+            ProcessModuleCallbackParams {
                 invocation_id: invocation_id.to_owned(),
                 params,
-            }
-        });
+            },
+        );
         if let Err(error) = self.write(&frame) {
             self.remove_callback(&id);
             return Err(error).context("failed to write host callback request");
@@ -192,6 +191,21 @@ impl Write for FrameByteCounter {
     }
 }
 
+fn callback_request(id: &str, method: &str, callback: ProcessModuleCallbackParams) -> Value {
+    let ProcessModuleCallbackParams {
+        invocation_id,
+        params,
+    } = callback;
+    // The callback payload is already JSON. Move it into the same envelope
+    // rather than feeding it through the Value serializer again.
+    let mut body = serde_json::Map::new();
+    body.insert("invocation_id".into(), Value::String(invocation_id));
+    body.insert("params".into(), params);
+    let mut frame = json!({"jsonrpc": "2.0", "id": id, "method": method});
+    frame["params"] = Value::Object(body);
+    frame
+}
+
 pub fn rpc_success(id: &str, result: Value) -> Value {
     // The result is already JSON. Move it into the envelope instead of
     // serializing it into a second Value tree (potentially a full record page).
@@ -231,6 +245,31 @@ mod tests {
         assert_eq!(serde_json::to_vec(&frame).unwrap(), expected);
         let actual = frame["result"]["nested"][1]["text"].as_str().unwrap();
         assert_eq!(actual.as_ptr(), text);
+    }
+
+    #[test]
+    fn callback_request_preserves_wire_and_moves_nested_payload() {
+        let callback = ProcessModuleCallbackParams {
+            invocation_id: "h:7:66".into(),
+            params: json!({"nested": [null, {"text": "Ж🦀".repeat(32_768)}]}),
+        };
+        let expected = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "id": "m:7:11", "method": "example", "params": callback
+        }))
+        .unwrap();
+        let text = callback.params["nested"][1]["text"]
+            .as_str()
+            .unwrap()
+            .as_ptr();
+        let frame = callback_request("m:7:11", "example", callback);
+        assert_eq!(serde_json::to_vec(&frame).unwrap(), expected);
+        assert_eq!(
+            frame["params"]["params"]["nested"][1]["text"]
+                .as_str()
+                .unwrap()
+                .as_ptr(),
+            text
+        );
     }
 
     #[test]
