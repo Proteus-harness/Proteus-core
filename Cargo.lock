@@ -1537,7 +1537,6 @@ dependencies = [
  "proteus-contracts",
  "proteus-module-protocol",
  "proteus-process-host",
- "serde",
  "serde_json",
 ]
 
