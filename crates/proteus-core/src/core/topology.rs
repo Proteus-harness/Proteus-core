@@ -227,4 +227,32 @@ mod tests {
         assert!(!required("model"));
         assert!(!slots.iter().any(|slot| slot.id == "tool"));
     }
+
+    #[test]
+    fn slots_deduplicate_catalog_ids_before_building_owned_rows() {
+        let entries = (0..1027)
+            .map(|index| {
+                let slot = ["custom-z", "model", "custom-a", "tool"][index % 4];
+                ModuleCatalogEntrySummary {
+                    slot: slot.to_owned(),
+                    id: format!("fixture-{index}"),
+                    manifest: ModuleManifest::builtin("fixture", ModuleKind::Model, &[]),
+                }
+            })
+            .collect::<Vec<_>>();
+        let active = BTreeMap::from([("custom-a".to_owned(), "fixture-2".to_owned())]);
+        let slots = build_slots(&entries, &active);
+        let builtins = build_slots(&[], &BTreeMap::new());
+        let mut expected = builtins
+            .into_iter()
+            .map(|slot| slot.id)
+            .collect::<Vec<_>>();
+        expected.extend(["custom-a".to_owned(), "custom-z".to_owned()]);
+        assert!(slots.iter().map(|slot| &slot.id).eq(&expected));
+        let custom = slots.iter().find(|slot| slot.id == "custom-a").unwrap();
+        assert_eq!(custom.active_module.as_deref(), Some("fixture-2"));
+        assert_eq!(custom.category, "custom");
+        assert!(!custom.required);
+    }
+
 }

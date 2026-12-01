@@ -14,19 +14,19 @@ pub(super) fn build_slots(
 ) -> Vec<SlotTopology> {
     let mut slot_ids = CORE_SLOT_DESCRIPTORS
         .iter()
-        .map(|descriptor| descriptor.kind.as_str().to_owned())
+        .map(|descriptor| descriptor.kind.as_str())
         .collect::<BTreeSet<_>>();
     slot_ids.extend(
         catalog_entries
             .iter()
             .filter(|entry| entry.slot != ModuleKind::Tool.as_str())
-            .map(|entry| entry.slot.clone()),
+            .map(|entry| entry.slot.as_str()),
     );
 
     let mut slots = slot_ids
         .into_iter()
         .map(|id| {
-            let descriptor = core_slot_descriptor_by_id(&id);
+            let descriptor = core_slot_descriptor_by_id(id);
             SlotTopology {
                 title: descriptor
                     .map(|descriptor| descriptor.title)
@@ -36,14 +36,14 @@ pub(super) fn build_slots(
                     .map(|descriptor| descriptor.responsibility)
                     .unwrap_or("Custom catalog namespace without a core-owned lifecycle.")
                     .to_owned(),
-                active_module: active_modules.get(&id).cloned(),
+                active_module: active_modules.get(id).cloned(),
                 required: descriptor.is_some_and(|descriptor| descriptor.required),
                 category: descriptor
                     .map(|descriptor| descriptor.category)
                     .unwrap_or("custom")
                     .to_owned(),
                 order: descriptor.map(|descriptor| descriptor.order).unwrap_or(100),
-                id,
+                id: id.to_owned(),
             }
         })
         .collect::<Vec<_>>();
