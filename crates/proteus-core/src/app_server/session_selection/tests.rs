@@ -419,6 +419,48 @@ fn oversized_and_invalid_metadata_are_explicit_errors_and_wrong_binding_is_ignor
     assert!(read_selection(&path, "expected").unwrap().is_none());
 }
 
+#[tokio::test]
+async fn profile_and_session_apply_the_same_saved_model_validation_before_binding() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let server = launch(root.path(), cwd.path()).await;
+    let profile = root.path().join("config.toml");
+    let config = crate::test_model::config();
+    let last = last_path(&config, &profile).unwrap();
+    let expected = binding(&config, &profile).unwrap().unwrap();
+    let original = server.runtime.model_ref().await;
+    let store = server.runtime.session_store().unwrap();
+    for (version, name, error) in [
+        (2, " ", Some("unsupported selection version 2")),
+        (1, " ", Some("saved model is empty")),
+        (1, "do-not-apply", None),
+    ] {
+        let selection = Selection {
+            version,
+            model: ModelRef::new("fake", name),
+            reasoning: ReasoningConfig::default(),
+            binding: "stale-binding".into(),
+        };
+        std::fs::create_dir_all(last.parent().unwrap()).unwrap();
+        std::fs::write(&last, serde_json::to_vec(&selection).unwrap()).unwrap();
+        store
+            .write_metadata(FILE, serde_json::to_value(&selection).unwrap())
+            .await
+            .unwrap();
+        let profile_result = read_selection(&last, &expected);
+        let session_result = restore(&server.runtime, &config, Some(&profile), false).await;
+        if let Some(error) = error {
+            assert_eq!(profile_result.unwrap_err().to_string(), error);
+            assert_eq!(session_result.unwrap_err().to_string(), error);
+        } else {
+            assert!(profile_result.unwrap().is_none());
+            session_result.unwrap();
+        }
+        assert_eq!(server.runtime.model_ref().await, original);
+    }
+    server.shutdown().await;
+}
+
 struct PersistencePause {
     entered: tokio::sync::oneshot::Sender<()>,
     release: std::sync::mpsc::Receiver<()>,

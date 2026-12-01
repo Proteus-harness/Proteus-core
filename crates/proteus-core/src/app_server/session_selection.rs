@@ -26,6 +26,18 @@ struct Selection {
     reasoning: ReasoningConfig,
 }
 
+impl Selection {
+    fn for_binding(self, expected: &str) -> Result<Option<Self>> {
+        ensure!(
+            self.version == 1,
+            "unsupported selection version {}",
+            self.version
+        );
+        ensure!(!self.model.model.trim().is_empty(), "saved model is empty");
+        Ok((self.binding == expected).then_some(self))
+    }
+}
+
 fn sha256(bytes: &[u8]) -> String {
     encode_digest(digest(&SHA256, bytes).as_ref())
 }
@@ -157,16 +169,7 @@ fn read_selection(path: &Path, expected: &str) -> Result<Option<Selection>> {
     };
     let selection: Selection = serde_json::from_slice(&bytes)
         .with_context(|| format!("invalid selection {}", path.display()))?;
-    ensure!(
-        selection.version == 1,
-        "unsupported selection version {}",
-        selection.version
-    );
-    ensure!(
-        !selection.model.model.trim().is_empty(),
-        "saved model is empty"
-    );
-    Ok((selection.binding == expected).then_some(selection))
+    selection.for_binding(expected)
 }
 
 pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -314,7 +317,7 @@ impl super::AppServerHandle {
         );
         let selection = Selection {
             version: 1,
-            binding: binding.clone(),
+            binding,
             model,
             reasoning,
         };
@@ -357,18 +360,7 @@ pub(super) async fn restore(
     } else {
         let selected: Option<Selection> = read_session(store, FILE).await?;
         match selected {
-            Some(selection) => {
-                ensure!(
-                    selection.version == 1,
-                    "unsupported selection version {}",
-                    selection.version
-                );
-                ensure!(
-                    !selection.model.model.trim().is_empty(),
-                    "saved model is empty"
-                );
-                (selection.binding == binding).then_some(selection)
-            }
+            Some(selection) => selection.for_binding(&binding)?,
             None => None,
         }
     };
