@@ -7,13 +7,10 @@ use tokio::{
     sync::mpsc,
 };
 
-use crate::{
-    contracts::CancellationToken,
-    core::{AppConfig, SteeringQueueReceipt},
-};
+use crate::{contracts::CancellationToken, core::AppConfig};
 
-use super::runs::SendDispatch;
 use super::{StdioOutput, StdioRequest};
+use super::{queued_messages::queued_response, runs::SendDispatch};
 
 mod session;
 
@@ -203,8 +200,12 @@ pub async fn run_stdio_app_server(
                     .await
                 {
                     Ok(SendDispatch::Queued(receipt)) => {
-                        send_stdio_response(&output_tx, id, Ok(Some(queued_response(&receipt))))
-                            .await;
+                        send_stdio_response(
+                            &output_tx,
+                            id,
+                            Ok(Some(queued_response(&receipt, None))),
+                        )
+                        .await;
                     }
                     Ok(SendDispatch::Started(result)) => {
                         let tx = output_tx.clone();
@@ -409,16 +410,6 @@ pub async fn run_stdio_app_server(
     drop(output_tx);
     writer.await??;
     Ok(())
-}
-
-fn queued_response(receipt: &SteeringQueueReceipt) -> Value {
-    serde_json::json!({
-        "accepted": true,
-        "queued": true,
-        "message_id": receipt.message_id,
-        "active_turn_id": receipt.active_turn_id,
-        "queued_count": receipt.queued_count,
-    })
 }
 
 async fn send_stdio_response(

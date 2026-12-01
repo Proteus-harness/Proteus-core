@@ -5,9 +5,8 @@ use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 
 use crate::{
-    app_server::{AppServerHandle, StdioOutput, StdioRequest},
+    app_server::{AppServerHandle, StdioOutput, StdioRequest, queued_messages::queued_response},
     contracts::CancellationToken,
-    core::SteeringQueueReceipt,
 };
 
 use super::{config::new_request_id, sessions::server_for_session, state::HttpAppState};
@@ -168,7 +167,7 @@ pub(super) async fn execute_send(
                 .map_err(|_| anyhow!("send run task dropped before completion"))??;
             serde_json::to_value(output).map_err(anyhow::Error::from)
         }
-        SendDispatch::Queued(receipt) => Ok(queued_response(&receipt)),
+        SendDispatch::Queued(receipt) => Ok(queued_response(&receipt, None)),
     }
 }
 
@@ -222,26 +221,10 @@ pub(super) async fn execute_send_async(
         ),
         Ok(SendDispatch::Queued(receipt)) => command_response(
             Some(run_id.clone()),
-            Ok(Some(queued_response_with_request_id(&receipt, &run_id))),
+            Ok(Some(queued_response(&receipt, Some(&run_id)))),
         ),
         Err(error) => command_response(Some(run_id), Err(error)),
     }
-}
-
-fn queued_response(receipt: &SteeringQueueReceipt) -> Value {
-    json!({
-        "accepted": true,
-        "queued": true,
-        "message_id": receipt.message_id,
-        "active_turn_id": receipt.active_turn_id,
-        "queued_count": receipt.queued_count,
-    })
-}
-
-fn queued_response_with_request_id(receipt: &SteeringQueueReceipt, request_id: &str) -> Value {
-    let mut response = queued_response(receipt);
-    response["request_id"] = Value::String(request_id.to_owned());
-    response
 }
 
 /// The dedicated HTTP setters get session identity from their typed body.
