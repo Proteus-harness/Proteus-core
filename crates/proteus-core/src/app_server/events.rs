@@ -58,34 +58,38 @@ impl AppSubscription {
     }
 
     pub(crate) async fn recv(&mut self) -> anyhow::Result<AppServerEvent> {
+        self.recv_shared().await.map(Arc::unwrap_or_clone)
+    }
+
+    pub(crate) async fn recv_shared(&mut self) -> anyhow::Result<Arc<AppServerEvent>> {
         if self.initial {
             self.initial = false;
-            return Ok(self.pending_event());
+            return Ok(Arc::new(self.pending_event()));
         }
         loop {
             if self.resync {
                 let snapshot = self.publisher.session_snapshot()?;
                 self.seq = snapshot.seq;
                 self.resync = false;
-                return Ok(AppServerEvent::SessionSnapshot {
+                return Ok(Arc::new(AppServerEvent::SessionSnapshot {
                     snapshot: Box::new(snapshot),
-                });
+                }));
             }
             tokio::select! {
                 biased;
                 changed = self.pending.changed() => {
                     changed?;
-                    return Ok(self.pending_event());
+                    return Ok(Arc::new(self.pending_event()));
                 }
                 event = self.events.recv() => match event {
                     Ok(event) if event.seq > self.seq || matches!(&*event.event, AppServerEvent::Shutdown) => {
                         self.seq = event.seq;
-                        return Ok(Arc::unwrap_or_clone(event.event));
+                        return Ok(event.event);
                     }
                     Ok(_) => {}, // Already included in the snapshot.
                     Err(broadcast::error::RecvError::Lagged(count)) => {
                         self.resync = true;
-                        return Ok(AppServerEvent::EventStreamLagged { count });
+                        return Ok(Arc::new(AppServerEvent::EventStreamLagged { count }));
                     }
                     Err(error) => return Err(error.into()),
                 }

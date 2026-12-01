@@ -317,6 +317,7 @@ async fn subscription_snapshot_covers_buffered_events_and_recovers_after_overflo
             .await
             .is_err()
     );
+    let mut observer = events.subscribe_events();
     sink.append(EventEnvelope::new(
         context.clone(),
         12,
@@ -329,7 +330,9 @@ async fn subscription_snapshot_covers_buffered_events_and_recovers_after_overflo
     ))
     .await
     .unwrap();
-    let AppServerEvent::Runtime { envelope } = subscription.recv().await.unwrap() else {
+    let event = subscription.recv_shared().await.unwrap();
+    assert!(Arc::ptr_eq(&event, &observer.recv().await.unwrap().event));
+    let AppServerEvent::Runtime { envelope } = &*event else {
         panic!("new delta")
     };
     assert!(matches!(envelope.event, Event::AssistantTextDelta { ref text, .. } if text == "y"));

@@ -10,7 +10,7 @@ use hyper::{
 };
 
 use super::{HttpAppState, HttpResponse};
-use crate::app_server::{AppServerEvent, StdioOutput, command_response};
+use crate::app_server::{AppServerEvent, command_response};
 
 const SSE_HEARTBEAT_SECS: u64 = 15;
 
@@ -56,14 +56,13 @@ pub(super) async fn sse_response(
                 _ = heartbeat.tick() => {
                     yield Ok(Frame::data(Bytes::from_static(b": keep-alive\n\n")));
                 }
-                event = events.recv() => {
+                event = events.recv_shared() => {
                     match event {
                         Ok(event) => {
-                            let should_stop = matches!(event, AppServerEvent::Shutdown);
-                            let output = StdioOutput::Event {
-                                event: Box::new(event),
-                            };
-                            yield Ok(Frame::data(encode_sse_output(&output)));
+                            let should_stop = matches!(*event, AppServerEvent::Shutdown);
+                            let bytes = encode_sse_event(&event);
+                            drop(event);
+                            yield Ok(Frame::data(bytes));
                             if should_stop {
                                 break;
                             }
@@ -74,20 +73,15 @@ pub(super) async fn sse_response(
                 event = activity_events.recv() => {
                     match event {
                         Ok(update) => {
-                            let output = StdioOutput::Event {
-                                event: Box::new(AppServerEvent::SessionActivityUpdated {
-                                    session_dir: update.session_dir,
-                                    activity: update.activity,
-                                }),
-                            };
-                            yield Ok(Frame::data(encode_sse_output(&output)));
+                            let bytes = encode_sse_event(&AppServerEvent::SessionActivityUpdated {
+                                session_dir: update.session_dir,
+                                activity: update.activity,
+                            });
+                            yield Ok(Frame::data(bytes));
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
                             events.request_snapshot();
-                            let output = StdioOutput::Event {
-                                event: Box::new(AppServerEvent::EventStreamLagged { count }),
-                            };
-                            yield Ok(Frame::data(encode_sse_output(&output)));
+                            yield Ok(Frame::data(encode_sse_event(&AppServerEvent::EventStreamLagged { count })));
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
@@ -109,15 +103,22 @@ pub(super) async fn sse_response(
 fn catalog_update_frame() -> Frame<Bytes> {
     // This notification has no request, session or user fields. Use the
     // ordinary serializer once, then share the immutable framed bytes.
-    static UPDATE: LazyLock<Bytes> = LazyLock::new(|| {
-        encode_sse_output(&StdioOutput::Event {
-            event: Box::new(AppServerEvent::SessionCatalogUpdated),
-        })
-    });
+    static UPDATE: LazyLock<Bytes> =
+        LazyLock::new(|| encode_sse_event(&AppServerEvent::SessionCatalogUpdated));
     Frame::data((*UPDATE).clone())
 }
 
-pub(super) fn encode_sse_output(output: &StdioOutput) -> Bytes {
+pub(super) fn encode_sse_event(event: &AppServerEvent) -> Bytes {
+    // Mirror StdioOutput::Event while borrowing from the broadcast ring.
+    #[derive(serde::Serialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum Output<'a> {
+        Event { event: &'a AppServerEvent },
+    }
+    encode_sse_output(&Output::Event { event })
+}
+
+pub(super) fn encode_sse_output(output: &impl serde::Serialize) -> Bytes {
     const PREFIX: &[u8] = b"event: output\ndata: ";
     let mut frame = Vec::with_capacity(128);
     frame.extend_from_slice(PREFIX);

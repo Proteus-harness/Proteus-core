@@ -14,6 +14,16 @@ fn sse_output_wraps_protocol_output_as_json_data() {
     assert!(text.contains(r#""type":"response""#));
     assert!(text.contains(r#""id":"req-1""#));
     assert!(text.ends_with("\n\n"));
+
+    let event = AppServerEvent::Error {
+        message: "строка\nс \"кавычками\"".to_owned(),
+    };
+    assert_eq!(
+        super::super::sse::encode_sse_event(&event),
+        encode_sse_output(&StdioOutput::Event {
+            event: Box::new(event.clone()),
+        }),
+    );
 }
 
 #[cfg(unix)]
