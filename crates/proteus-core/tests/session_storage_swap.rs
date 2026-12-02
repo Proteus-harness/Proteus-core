@@ -4,8 +4,8 @@ mod test_model;
 
 use proteus_contracts::domain::{new_session_id, new_thread_id};
 use proteus_core::core::{
-    AgentControlSurface, AgentRuntime, AppConfig, JournalEntry, ModuleCatalog, SessionStore,
-    TurnSettlementStatus, WorkflowReplayOptions, configured_session_storage, replay_workflow,
+    AgentControlSurface, AgentRuntime, AppConfig, JournalEntry, ModelResponseOutcome, SessionStore,
+    TurnSettlementStatus, configured_session_storage,
 };
 use serde_json::json;
 
@@ -36,7 +36,7 @@ fn config(backend: &str) -> AppConfig {
     config
 }
 
-async fn durable_resume_and_replay(backend: &str) {
+async fn durable_resume_and_verify(backend: &str) {
     const FIRST: &str = "Remember this first conversation turn";
     const SECOND: &str = "Continue the same conversation after cold resume";
     let root = tempfile::tempdir().unwrap();
@@ -90,62 +90,77 @@ async fn durable_resume_and_replay(backend: &str) {
     assert_eq!(projection.history, history);
     assert!(before.revision.session_seq > first_snapshot.revision.session_seq);
     assert!(before.revision.history_revision > first_snapshot.revision.history_revision);
-    let turns = projection
-        .records
-        .iter()
-        .filter_map(|record| {
-            if let JournalEntry::TurnSettled(settlement) = &record.entry {
-                assert_eq!(settlement.status, TurnSettlementStatus::Success);
-                assert_eq!(record.thread_id, Some(thread_id));
-                Some(record.turn_id.unwrap())
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(turns.len(), 2);
-    assert_ne!(turns[0], turns[1]);
-    let request = projection
-        .records
-        .iter()
-        .rev()
-        .find_map(|record| match &record.entry {
-            JournalEntry::ModelRequestRecorded(model) => Some(&model.request),
-            _ => None,
-        })
-        .unwrap();
-    for text in [FIRST, first_output.text.as_str(), SECOND] {
-        assert!(
-            request
-                .messages
-                .iter()
-                .any(|message| message.display_text() == text),
-            "{backend}: resumed model request lost conversation message {text:?}"
-        );
-    }
-
-    let catalog = ModuleCatalog::from_config(&config).unwrap();
-    for turn_id in turns {
-        let replay = replay_workflow(
-            &session,
-            &config,
-            &catalog,
-            WorkflowReplayOptions {
-                turn_id: Some(turn_id),
-            },
+    assert!(projection.interrupted_turns.is_empty());
+    let mut lifecycle = projection.records.iter().filter(|record| {
+        matches!(
+            record.entry,
+            JournalEntry::TurnOpened(_)
+                | JournalEntry::ModelRequestRecorded(_)
+                | JournalEntry::ModelResponseRecorded(_)
+                | JournalEntry::TurnSettled(_)
         )
-        .await
-        .unwrap();
+    });
+    let mut previous_turn = None;
+    let mut previous_exchange = None;
+    for (input, output) in [(FIRST, &first_output), (SECOND, &second_output)] {
+        let opened = lifecycle.next().expect("one durable opening per turn");
+        let request_record = lifecycle
+            .next()
+            .expect("one durable model request per turn");
+        let response_record = lifecycle
+            .next()
+            .expect("one durable model response per turn");
+        let settled = lifecycle.next().expect("one durable settlement per turn");
         assert!(
-            replay.comparison.matched,
-            "{backend}: {:?}",
-            replay.comparison.issues
+            matches!(opened.entry, JournalEntry::TurnOpened(_)),
+            "{backend}"
         );
-        assert!(replay.source_journal_unchanged);
-        assert_eq!(replay.source.session_id, session_id);
-        assert_eq!(replay.model_exchanges.recorded, 1);
-        assert_eq!(replay.model_exchanges.replayed, 1);
+        let turn_id = opened.turn_id.expect("opening has a turn ID");
+        assert_ne!(Some(turn_id), previous_turn);
+        previous_turn = Some(turn_id);
+        for record in [opened, request_record, response_record, settled] {
+            assert_eq!(record.session_id, session_id);
+            assert_eq!(record.thread_id, Some(thread_id));
+            assert_eq!(record.turn_id, Some(turn_id));
+        }
+        let JournalEntry::ModelRequestRecorded(request) = &request_record.entry else {
+            panic!("{backend}: expected durable model request");
+        };
+        let JournalEntry::ModelResponseRecorded(response) = &response_record.entry else {
+            panic!("{backend}: expected durable model response");
+        };
+        assert_eq!(request.exchange_id, response.exchange_id);
+        assert_ne!(Some(request.exchange_id), previous_exchange);
+        previous_exchange = Some(request.exchange_id);
+        let ModelResponseOutcome::Response { response } = &response.outcome else {
+            panic!("{backend}: expected successful model response");
+        };
+        assert_eq!(
+            response.messages.last().unwrap().display_text(),
+            output.text
+        );
+        let JournalEntry::TurnSettled(settlement) = &settled.entry else {
+            panic!("{backend}: expected durable settlement");
+        };
+        assert_eq!(settlement.status, TurnSettlementStatus::Success);
+        assert!(settlement.error.is_none());
+        assert_eq!(settlement.output.as_ref().unwrap().text, output.text);
+        let messages = &request.request.messages;
+        assert_eq!(messages.last().unwrap().display_text(), input);
+        if input == SECOND {
+            let prefix = &messages[..messages.len() - 1];
+            for text in [FIRST, first_output.text.as_str()] {
+                assert!(
+                    prefix.iter().any(|message| message.display_text() == text),
+                    "{backend}: resumed model request lost conversation message {text:?}"
+                );
+            }
+        }
     }
+    assert!(
+        lifecycle.next().is_none(),
+        "{backend}: unexpected model or turn record"
+    );
     let after = cold.journal_snapshot().unwrap();
     assert_eq!(before.session, after.session);
     assert_eq!(before.revision, after.revision);
@@ -154,11 +169,11 @@ async fn durable_resume_and_replay(backend: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn jsonl_persists_cold_resumes_and_replays_without_mutation() {
-    durable_resume_and_replay("jsonl").await;
+async fn jsonl_persists_cold_resumes_and_reads_without_mutation() {
+    durable_resume_and_verify("jsonl").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sqlite_persists_cold_resumes_and_replays_without_mutation() {
-    durable_resume_and_replay("sqlite").await;
+async fn sqlite_persists_cold_resumes_and_reads_without_mutation() {
+    durable_resume_and_verify("sqlite").await;
 }
