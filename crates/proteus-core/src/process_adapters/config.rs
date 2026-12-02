@@ -47,6 +47,8 @@ pub struct ProcessComponentConfig {
     transport: Option<ComponentTransportConfig>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     release_when_idle: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    release_after_discovery: bool,
     #[serde(default)]
     description: Option<String>,
     /// Opaque presentation reference; this process host never opens or fetches it.
@@ -140,6 +142,8 @@ impl ProcessComponentConfig {
             transport: &'a Option<ComponentTransportConfig>,
             #[serde(skip_serializing_if = "std::ops::Not::not")]
             release_when_idle: bool,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            release_after_discovery: bool,
             description: &'a Option<String>,
             exports: &'a BTreeMap<String, BTreeMap<String, ProcessExportLaunchConfig>>,
         }
@@ -153,6 +157,7 @@ impl ProcessComponentConfig {
             handshake_timeout_ms: &self.handshake_timeout_ms,
             transport: &self.transport,
             release_when_idle: self.release_when_idle,
+            release_after_discovery: self.release_after_discovery,
             description: &self.description,
             exports: &self.exports,
         }
@@ -187,6 +192,9 @@ impl ProcessComponentConfig {
         }
         if self.exports.is_empty() {
             bail!("{path}.exports must not be empty");
+        }
+        if self.release_after_discovery && !self.exports.keys().all(|slot| slot == "tool") {
+            bail!("{path}.release_after_discovery requires a tool-only component");
         }
         if self.release_when_idle && self.exports.contains_key("session_storage") {
             bail!("{path}.release_when_idle cannot be used with session_storage exports");
@@ -337,7 +345,7 @@ impl ProcessComponentLauncher {
 
     fn start_broker(&self, workspace: &Path) -> Result<ComponentBroker> {
         ComponentBroker::connect(
-            self.config.process_spec(&workspace)?,
+            self.config.process_spec(workspace)?,
             self.binding.clone(),
             self.config
                 .transport
@@ -371,6 +379,9 @@ impl ProcessComponentLauncher {
     }
 
     fn release_discovery_brokers(&self) -> Result<()> {
+        let park_tools = self.config.release_after_discovery
+            || (self.config.release_when_idle
+                && self.config.exports.keys().all(|slot| slot == "tool"));
         let released: Vec<_> = {
             let mut brokers = self.brokers.lock().map_err(|_| {
                 anyhow::anyhow!("component {:?} broker cache poisoned", self.component_id)
@@ -379,11 +390,14 @@ impl ProcessComponentLauncher {
             // cached owner means no runtime adapter retained this worker.
             let mut released = Vec::new();
             for entry in brokers.values_mut() {
-                if let ComponentEntry::Connected(broker) = entry
-                    && Arc::strong_count(broker) == 1
-                {
+                let ComponentEntry::Connected(broker) = entry else {
+                    continue;
+                };
+                if Arc::strong_count(broker) == 1 {
                     let metadata = ComponentEntry::Discovered(broker.discovery_manifest()?);
                     released.push(std::mem::replace(entry, metadata));
+                } else if park_tools {
+                    broker.release_after_discovery()?;
                 }
             }
             released

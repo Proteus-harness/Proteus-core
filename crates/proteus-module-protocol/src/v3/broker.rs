@@ -81,6 +81,9 @@ impl CancelAck {
 }
 
 pub(crate) enum ControlCommand {
+    ReleaseAfterDiscovery {
+        ack: mpsc::Sender<Result<bool, ComponentBrokerError>>,
+    },
     EnsureInitialized {
         allow_retired_metadata: bool,
         ack: mpsc::Sender<Result<proteus_contracts::contracts::ProcessComponentManifest, String>>,
@@ -208,6 +211,21 @@ impl ComponentBroker {
         };
         broker.ensure_initialized()?;
         Ok(broker)
+    }
+
+    /// Park an opted-in worker after the catalog probes have completed. Once
+    /// runtime traffic starts, that generation can own state between calls.
+    pub fn release_after_discovery(&self) -> Result<bool, ComponentBrokerError> {
+        let (ack, result) = mpsc::channel();
+        self.inner
+            .control_tx
+            .send(ControlCommand::ReleaseAfterDiscovery { ack })
+            .map_err(|_| {
+                ComponentBrokerError::stopped("component broker stopped before discovery release")
+            })?;
+        result.recv_timeout(COMMAND_ACK_SLACK).map_err(|_| {
+            ComponentBrokerError::stopped("component broker did not settle discovery release")
+        })?
     }
 
     pub fn binding(&self) -> &ProcessComponentBinding {

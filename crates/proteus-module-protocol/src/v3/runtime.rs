@@ -114,6 +114,14 @@ impl LoopState {
 
     fn handle_control(&mut self, command: ControlCommand) -> bool {
         match command {
+            ControlCommand::ReleaseAfterDiscovery { ack } => {
+                let result = if self.runtime_started {
+                    Ok(false)
+                } else {
+                    self.release_idle_worker()
+                };
+                let _ = ack.send(result);
+            }
             ControlCommand::EnsureInitialized {
                 allow_retired_metadata,
                 ack,

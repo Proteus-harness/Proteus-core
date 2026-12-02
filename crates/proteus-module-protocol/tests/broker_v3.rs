@@ -247,6 +247,8 @@ async fn idle_release_preserves_pending_calls_and_restarts_lazily() -> Result<()
         max_active_roots: 1,
         ..ComponentBrokerOptions::default()
     })?;
+    ensure!(broker.release_after_discovery()?);
+    ensure!(broker.snapshot()?.pid.is_none());
     let workflow = export("workflow", "fixture.workflow");
     let mut active = broker
         .start_invocation(
@@ -275,6 +277,8 @@ async fn idle_release_preserves_pending_calls_and_restarts_lazily() -> Result<()
         .await?;
     ensure!(active.result().await? == InvocationTerminal::Canceled);
     ensure!(value(queued.result().await?)? == json!("queued"));
+    ensure!(!broker.release_after_discovery()?);
+    ensure!(broker.snapshot()?.pid == before.pid);
     ensure!(broker.release_if_idle().await?);
 
     let released = broker.snapshot()?;

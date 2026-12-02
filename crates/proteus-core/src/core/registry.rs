@@ -291,8 +291,11 @@ impl RuntimeRegistry {
         // including disabled entries. Once all runtime slots are assembled,
         // only components retained by a live adapter need to remain running.
         // Config discovery can reconnect on demand using the same descriptors.
+        let mut seen = std::collections::HashSet::new();
         for export in &catalog.config_exports {
-            export.release_discovery_brokers()?;
+            if seen.insert(export.component_id()) {
+                export.release_discovery_brokers()?;
+            }
         }
         Ok(Self {
             config_exports: Arc::new(catalog.config_exports),

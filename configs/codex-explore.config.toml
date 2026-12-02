@@ -55,6 +55,7 @@ env_allowlist = ["HOME", "PROTEUS_HOME"]
 [components.rg-search.exports.context_provider.rg_search]
 
 [components.memory-pack]
+release_after_discovery = true
 command = "proteus-memory-pack-module"
 env_allowlist = ["HOME", "PROTEUS_HOME"]
 
@@ -81,6 +82,7 @@ env_allowlist = ["HOME", "PROTEUS_HOME"]
 [components.git-tools.exports.tool.git_tools]
 
 [components.shell-tool]
+release_after_discovery = true
 command = "proteus-shell-tool-module"
 env_allowlist = ["HOME", "PROTEUS_HOME"]
 
@@ -93,6 +95,7 @@ env_allowlist = ["HOME", "PROTEUS_HOME"]
 [components.plan-tool.exports.tool.plan_tool]
 
 [components.rust-lsp]
+release_after_discovery = true
 command = "proteus-rust-lsp-module"
 env_allowlist = ["HOME", "PROTEUS_HOME"]
 
