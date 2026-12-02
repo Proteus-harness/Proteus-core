@@ -101,16 +101,25 @@ async fn workspace_reads_are_authenticated_session_scoped_and_bounded() {
     let body: Value = serde_json::from_slice(&response_bytes(response).await).unwrap();
     assert_eq!(body["entries"][0]["path"], "src/hello world.txt");
     assert_eq!(body["truncated"], false);
-    for suffix in ["&q=", "&q=a&q=b", "&q=a&path=src"] {
+    for (suffix, expected) in [
+        ("&q=", "search requires a non-empty q"),
+        ("&q=+%20", "search requires a non-empty q"),
+        (
+            "&q=a&q=b",
+            "unknown or duplicate workspace search parameter: q",
+        ),
+        (
+            "&q=a&path=src",
+            "unknown or duplicate workspace search parameter: path",
+        ),
+    ] {
         let uri = format!("{}{suffix}", session_uri("/workspace/search", &server));
-        assert_eq!(
-            route_request(state.clone(), authed_get_request(&uri))
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::BAD_REQUEST,
-            "{suffix}"
-        );
+        let response = route_request(state.clone(), authed_get_request(&uri))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{suffix}");
+        let body: Value = serde_json::from_slice(&response_bytes(response).await).unwrap();
+        assert_eq!(body["error"], expected, "{suffix}");
     }
     #[cfg(unix)]
     {

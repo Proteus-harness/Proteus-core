@@ -22,6 +22,15 @@ pub(super) fn query_params<const N: usize>(
     query: Option<&str>,
     names: [&str; N],
 ) -> Result<[Option<String>; N]> {
+    query_params_for(query, names, "query")
+}
+
+/// Same validation for the search route, retaining its historical error label.
+pub(super) fn query_params_for<const N: usize>(
+    query: Option<&str>,
+    names: [&str; N],
+    context: &str,
+) -> Result<[Option<String>; N]> {
     let mut found = [const { None }; N];
     for pair in query
         .unwrap_or_default()
@@ -36,7 +45,7 @@ pub(super) fn query_params<const N: usize>(
             Some(index) if found[index].is_none() => {
                 found[index] = Some(percent_decode_query_value(value)?)
             }
-            _ => bail!("unknown or duplicate workspace query parameter: {key}"),
+            _ => bail!("unknown or duplicate workspace {context} parameter: {key}"),
         }
     }
     Ok(found)

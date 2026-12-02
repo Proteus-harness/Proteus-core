@@ -7,10 +7,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use serde::Serialize;
 
-use super::WorkspaceEntry;
+use super::{super::query::query_params_for, WorkspaceEntry};
 
 const MAX_RESULTS: usize = 200;
 const MAX_WALK_ENTRIES: usize = 50_000;
@@ -24,21 +24,7 @@ pub(crate) struct WorkspaceSearch {
 }
 
 pub(crate) fn query_text(query: Option<&str>) -> Result<String> {
-    let mut text = None;
-    for pair in query
-        .unwrap_or_default()
-        .split('&')
-        .filter(|s| !s.is_empty())
-    {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        match key {
-            "q" if text.is_none() => {
-                text = Some(super::super::query::percent_decode_query_value(value)?)
-            }
-            "session_dir" | "token" => {}
-            _ => bail!("unknown or duplicate workspace search parameter: {key}"),
-        }
-    }
+    let [text] = query_params_for(query, ["q"], "search")?;
     let text = text.unwrap_or_default();
     ensure!(!text.trim().is_empty(), "search requires a non-empty q");
     Ok(text)
