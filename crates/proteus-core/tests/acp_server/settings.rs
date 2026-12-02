@@ -155,10 +155,9 @@ async fn selectors_use_external_catalog_and_apply_to_journaled_request() {
     );
     for (id, session) in [(13, &session), (14, &second_session)] {
         client.prompt(id, session, "hello").await;
-        assert_eq!(
-            client.response(id).await.0["result"]["stopReason"],
-            "end_turn"
-        );
+        let (response, updates) = client.response(id).await;
+        assert_eq!(response["result"]["stopReason"], "end_turn");
+        assert_eq!(text(&updates), "selected model answered");
     }
     client.close().await;
     for (session, model, effort) in [
@@ -167,27 +166,30 @@ async fn selectors_use_external_catalog_and_apply_to_journaled_request() {
     ] {
         let store = client.store(session);
         let records = store.load_records().unwrap();
-        let request = records
-            .iter()
-            .find_map(|r| match &r.entry {
-                JournalEntry::ModelRequestRecorded(r) => Some(&r.request),
-                _ => None,
-            })
-            .unwrap();
+        let mut requests = records.iter().filter_map(|r| match &r.entry {
+            JournalEntry::ModelRequestRecorded(r) => Some(&r.request),
+            _ => None,
+        });
+        let request = requests.next().unwrap();
+        assert!(requests.next().is_none());
         assert_eq!(request.model.model, model);
         assert_eq!(request.reasoning.effort.as_deref(), Some(effort));
         if effort == "none" {
             assert!(!request.reasoning.summary);
         }
-        let replay = replay_workflow(
-            store.journal_path(),
-            &client.config,
-            &ModuleCatalog::from_config(&client.config).unwrap(),
-            Default::default(),
-        )
-        .await
-        .unwrap();
-        assert!(replay.comparison.matched, "{:?}", replay.comparison);
+        let settlements = records
+            .iter()
+            .filter_map(|record| match &record.entry {
+                JournalEntry::TurnSettled(turn) => Some(turn),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(settlements.len(), 1);
+        assert_eq!(settlements[0].status, TurnSettlementStatus::Success);
+        assert_eq!(
+            settlements[0].output.as_ref().unwrap().text,
+            "selected model answered"
+        );
     }
 }
 

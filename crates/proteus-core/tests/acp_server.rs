@@ -6,11 +6,12 @@ mod settings;
 mod test_model;
 
 use fixture::{Client, text};
-use proteus_core::core::{JournalEntry, ModuleCatalog, TurnSettlementStatus, replay_workflow};
+use proteus_contracts::domain::ToolCallResolution;
+use proteus_core::core::{JournalEntry, ToolCallRecordPhase, TurnSettlementStatus};
 use serde_json::json;
 
 #[tokio::test]
-async fn stdio_sessions_stream_once_preserve_history_and_replay() {
+async fn stdio_sessions_stream_once_and_preserve_history() {
     let mut client = Client::launch(1).await;
     client
         .request(0, "session/new", json!({"cwd":client.cwd,"mcpServers":[]}))
@@ -47,16 +48,30 @@ async fn stdio_sessions_stream_once_preserve_history_and_replay() {
             .iter()
             .any(|m| m.display_text().contains("Привет ACP"))
     );
-    let replay = replay_workflow(
-        first_store.journal_path(),
-        &client.config,
-        &ModuleCatalog::from_config(&client.config).unwrap(),
-        Default::default(),
-    )
-    .await
-    .unwrap();
-    assert!(replay.comparison.matched, "{:?}", replay.comparison);
-    assert!(replay.source_journal_unchanged);
+    let before = std::fs::read(first_store.journal_path()).unwrap();
+    let projection = first_store.load_projection().unwrap();
+    assert_eq!(projection.history, history);
+    assert!(projection.interrupted_turns.is_empty());
+    let mut opened = projection
+        .records
+        .iter()
+        .filter(|record| matches!(record.entry, JournalEntry::TurnOpened(_)));
+    let opened_turn = opened.next().unwrap().turn_id;
+    assert!(opened.next().is_none());
+    let settled = projection
+        .records
+        .iter()
+        .filter_map(|record| match &record.entry {
+            JournalEntry::TurnSettled(settled) => Some((record, settled)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(settled.len(), 1);
+    let (record, settled) = settled[0];
+    assert_eq!(record.turn_id, opened_turn);
+    assert_eq!(settled.status, TurnSettlementStatus::Success);
+    assert_eq!(settled.output.as_ref().unwrap().text, rendered);
+    assert_eq!(std::fs::read(first_store.journal_path()).unwrap(), before);
 }
 
 #[tokio::test]
@@ -88,24 +103,59 @@ async fn approval_allow_deny_and_invalid_option_use_the_runtime_policy_path() {
                 .iter()
                 .any(|u| u["params"]["update"]["sessionUpdate"] == "tool_call_update")
         );
-        assert_eq!(
-            client.cwd.join("smoke.txt").exists(),
-            option == "allow_once"
-        );
+        let written = std::fs::read_to_string(client.cwd.join("smoke.txt"));
+        if option == "allow_once" {
+            assert_eq!(written.unwrap(), "smoke\n");
+        } else {
+            assert_eq!(written.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        }
         client.close().await;
-        let replay = replay_workflow(
-            client.store(&session).journal_path(),
-            &client.config,
-            &ModuleCatalog::from_config(&client.config).unwrap(),
-            Default::default(),
-        )
-        .await
-        .unwrap();
-        assert!(
-            replay.comparison.matched,
-            "{option}: {:?}",
-            replay.comparison
-        );
+        let store = client.store(&session);
+        let projection = store.load_projection().unwrap();
+        let mut calls = projection
+            .records
+            .iter()
+            .filter_map(|record| match &record.entry {
+                JournalEntry::ToolCallRecorded(call) if call.call.name == "apply_patch" => {
+                    Some(call)
+                }
+                _ => None,
+            });
+        let requested = calls.next().unwrap();
+        let approval = calls.next().unwrap();
+        let resolved = calls.next().unwrap();
+        assert!(calls.next().is_none());
+        assert!(matches!(
+            requested.phase,
+            ToolCallRecordPhase::Requested { .. }
+        ));
+        assert!(matches!(
+            approval.phase,
+            ToolCallRecordPhase::ApprovalRequested { .. }
+        ));
+        assert_eq!(requested.call.id, approval.call.id);
+        assert_eq!(requested.call.id, resolved.call.id);
+        let ToolCallRecordPhase::Resolved { resolution } = &resolved.phase else {
+            panic!("missing durable resolution for {option}");
+        };
+        match option {
+            "allow_once" => assert_eq!(*resolution, ToolCallResolution::Approved),
+            _ => assert!(
+                matches!(resolution, ToolCallResolution::ApprovalDenied { .. }),
+                "{option}: {resolution:?}"
+            ),
+        }
+        let results = projection
+            .records
+            .iter()
+            .filter_map(|record| match &record.entry {
+                JournalEntry::ToolResultRecorded(result) => Some(&result.result),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].call_id, requested.call.id);
+        assert_eq!(results[0].ok, option == "allow_once", "{option}");
     }
 }
 

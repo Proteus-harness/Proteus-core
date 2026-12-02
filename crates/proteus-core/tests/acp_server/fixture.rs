@@ -11,7 +11,6 @@ pub struct Client {
     pub stdin: Option<ChildStdin>,
     lines: Lines<BufReader<ChildStdout>>,
     pub dir: tempfile::TempDir,
-    pub config: AppConfig,
     pub cwd: PathBuf,
 }
 
@@ -76,7 +75,6 @@ impl Client {
             stdin,
             lines,
             dir,
-            config,
             cwd,
         }
     }
