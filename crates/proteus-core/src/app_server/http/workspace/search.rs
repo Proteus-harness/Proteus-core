@@ -2,7 +2,8 @@
 //! repository the candidates are the files Git does not ignore; elsewhere
 //! a bounded walk that skips `.git` provides them.
 use std::{
-    collections::BTreeSet,
+    cmp::Ordering,
+    collections::{BTreeSet, BinaryHeap},
     fs,
     path::{Path, PathBuf},
 };
@@ -34,6 +35,30 @@ fn terms(query: &str) -> Vec<String> {
     query.split_whitespace().map(str::to_lowercase).collect()
 }
 
+#[derive(Eq, PartialEq)]
+struct Ranked<'a> {
+    score: i64,
+    path: &'a str,
+    directory: bool,
+}
+
+impl Ord for Ranked<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.score
+            .cmp(&other.score)
+            .then_with(|| other.path.len().cmp(&self.path.len()))
+            .then_with(|| other.path.cmp(self.path))
+            // A directory precedes a tracked file at the same path.
+            .then_with(|| self.directory.cmp(&other.directory))
+    }
+}
+
+impl PartialOrd for Ranked<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 pub(crate) fn search(root: &Path, query: String) -> Result<WorkspaceSearch> {
     let terms = terms(&query);
     let canonical = root.canonicalize()?;
@@ -55,7 +80,7 @@ fn rank<'a>(
     root: &Path,
     terms: &[String],
     files: impl Iterator<Item = &'a str>,
-    mut truncated: bool,
+    truncated: bool,
 ) -> (Vec<WorkspaceEntry>, bool) {
     // Git lists files, not directories. Collect the unique borrowed parent
     // prefixes while ranking files; only response paths need owned strings.
@@ -63,29 +88,35 @@ fn rank<'a>(
     let mut scored = Vec::new();
     for path in files {
         directories.extend(path.match_indices('/').map(|(index, _)| &path[..index]));
-        if let Some(points) = score(terms, path) {
-            scored.push((points, path, false));
+        if let Some(score) = score(terms, path) {
+            scored.push(Ranked {
+                score,
+                path,
+                directory: false,
+            });
         }
     }
     scored.extend(
         directories
             .into_iter()
-            .filter_map(|path| Some((score(terms, path)?, path, true))),
+            .filter_map(|path| {
+                Some(Ranked {
+                    score: score(terms, path)?,
+                    path,
+                    directory: true,
+                })
+            }),
     );
-    // A tracked file can become a directory at the same path. The old
-    // stable ranking put directory candidates first when all keys tied.
-    scored.sort_unstable_by(|(a, x, x_dir), (b, y, y_dir)| {
-        b.cmp(a)
-            .then(x.len().cmp(&y.len()))
-            .then(x.cmp(y))
-            .then(y_dir.cmp(x_dir))
-    });
+    // Heapify the borrowed candidates and rank only the matches we need.
+    let mut scored = BinaryHeap::from(scored);
     let mut entries = Vec::new();
-    for (_, path, directory) in scored {
-        if entries.len() == MAX_RESULTS {
-            truncated = true;
+    while entries.len() < MAX_RESULTS {
+        let Some(Ranked {
+            path, directory, ..
+        }) = scored.pop()
+        else {
             break;
-        }
+        };
         // Tracked files deleted from the work tree are still in the index.
         if fs::symlink_metadata(root.join(path)).is_err() {
             continue;
@@ -97,7 +128,7 @@ fn rank<'a>(
             kind: if directory { "directory" } else { "file" },
         });
     }
-    (entries, truncated)
+    (entries, truncated || !scored.is_empty())
 }
 
 /// Non-directory entries below `root`, without following symlinks.

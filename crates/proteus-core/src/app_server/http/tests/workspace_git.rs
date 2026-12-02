@@ -426,6 +426,29 @@ fn workspace_search_keeps_ranking_and_result_budget_with_deleted_index_entries()
 }
 
 #[test]
+fn workspace_search_keeps_lower_ranked_matches_after_many_missing_index_paths() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path();
+    init(cwd);
+    let missing: Vec<_> = (0..250).map(|n| format!("needle-{n:03}")).collect();
+    for path in &missing {
+        fs::write(cwd.join(path), "").unwrap();
+    }
+    git(cwd, &["add", "."]);
+    for path in &missing {
+        fs::remove_file(cwd.join(path)).unwrap();
+    }
+    for n in (0..220).rev() {
+        fs::write(cwd.join(format!("z-needle-{n:03}")), "").unwrap();
+    }
+
+    let expected: Vec<_> = (0..200)
+        .map(|n| (format!("z-needle-{n:03}"), "file".to_owned()))
+        .collect();
+    assert_eq!(search(cwd, "needle"), expected);
+}
+
+#[test]
 fn workspace_git_revisions_track_same_size_edits_and_per_path_index_stages() {
     let root = tempfile::tempdir().unwrap();
     init(root.path());
