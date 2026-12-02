@@ -204,11 +204,26 @@ fn workspace_git_path_poll_keeps_worktree_scope_and_empty_nonworktrees() {
         serde_json::to_value(super::super::workspace::git::changes_paths(root).unwrap()).unwrap()
     };
     let empty = json!({"repository": false, "entries": [], "truncated": false});
+    let empty_detail = json!({
+        "repository": false,
+        "branch": null,
+        "head": null,
+        "refs_revision": null,
+        "upstream": null,
+        "ahead": 0,
+        "behind": 0,
+        "added": 0,
+        "deleted": 0,
+        "entries": [],
+        "truncated": false,
+    });
     assert_eq!(paths(fixture.path()), empty);
+    assert_eq!(changes(fixture.path()), empty_detail);
     let bare = fixture.path().join("bare");
     fs::create_dir(&bare).unwrap();
     git(&bare, &["init", "-q", "--bare"]);
     assert_eq!(paths(&bare), empty);
+    assert_eq!(changes(&bare), empty_detail);
 
     let root = fixture.path().join("worktree");
     fs::create_dir(&root).unwrap();

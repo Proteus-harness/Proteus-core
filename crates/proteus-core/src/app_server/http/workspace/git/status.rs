@@ -11,7 +11,7 @@ use super::{
     prefix, repository, revision, stats, worktree_prefix,
 };
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 pub(crate) struct Changes {
     repository: bool,
     branch: Option<String>,
@@ -132,22 +132,10 @@ pub(crate) fn changes_paths(root: &Path) -> Result<ChangesPaths> {
 }
 
 pub(crate) fn changes(root: &Path) -> Result<Changes> {
-    if !repository(root)? {
-        return Ok(Changes {
-            repository: false,
-            branch: None,
-            head: None,
-            refs_revision: None,
-            upstream: None,
-            ahead: 0,
-            behind: 0,
-            added: 0,
-            deleted: 0,
-            entries: Vec::new(),
-            truncated: false,
-        });
-    }
-    let mut scan = scan(root, &[".".to_owned()])?;
+    let Some(prefix) = worktree_prefix(root)? else {
+        return Ok(Changes::default());
+    };
+    let mut scan = scan_with_prefix(root, &[".".to_owned()], &prefix)?;
     let refs_revision = revision::refs(root, scan.head_oid.as_deref(), scan.branch.as_deref())?;
     stats::annotate(root, &mut scan.entries)?;
     for entry in &mut scan.entries {
@@ -173,8 +161,11 @@ pub(crate) fn changes(root: &Path) -> Result<Changes> {
 }
 
 pub(super) fn scan(root: &Path, pathspecs: &[String]) -> Result<Scan> {
-    let prefix = prefix(root)?;
-    parse_status(read_status(root, pathspecs)?, &prefix, |row| {
+    scan_with_prefix(root, pathspecs, &prefix(root)?)
+}
+
+fn scan_with_prefix(root: &Path, pathspecs: &[String], prefix: &str) -> Result<Scan> {
+    parse_status(read_status(root, pathspecs)?, prefix, |row| {
         Some(Change {
             path: row.path.to_owned(),
             original: row.original.map(str::to_owned),
