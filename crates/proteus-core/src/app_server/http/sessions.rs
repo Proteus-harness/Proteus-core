@@ -11,7 +11,11 @@ use crate::core::{
     list_workspace_session_summaries,
 };
 
-use super::{HttpAppState, state::session_key as canonical_session_key};
+use super::{
+    HttpAppState,
+    query::{query_params, required_session_query},
+    state::session_key as canonical_session_key,
+};
 use crate::app_server::{
     AppContextMapSnapshot, AppServerHandle, AppSessionActivity, AppSessionSummary,
     AppTranscriptMessage,
@@ -210,7 +214,7 @@ pub(super) async fn latest_usage_json(
     state: &HttpAppState,
     query: Option<&str>,
 ) -> Result<serde_json::Value> {
-    let [provider, model] = super::workspace::query_params(query, ["provider", "model"])?;
+    let [provider, model] = query_params(query, ["provider", "model"])?;
     anyhow::ensure!(
         provider.is_some() == model.is_some(),
         "provider and model must be supplied together"
@@ -265,7 +269,7 @@ pub(super) async fn history_page_json(
             query,
         )?)?)
         .await?;
-    let [before, revision] = super::workspace::query_params(query, ["before", "revision"])?;
+    let [before, revision] = query_params(query, ["before", "revision"])?;
     let before = before.map(|value| value.parse::<usize>()).transpose()?;
     let storage = state.storage_service()?;
     tokio::task::spawn_blocking(move || {
@@ -317,72 +321,11 @@ pub(super) async fn server_for_session(
         })
 }
 
-pub(super) fn required_session_query(query: Option<&str>) -> Result<PathBuf> {
-    let mut session_dir = None;
-    for pair in query
-        .unwrap_or_default()
-        .split('&')
-        .filter(|part| !part.is_empty())
-    {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        if key == "session_dir" {
-            if session_dir.is_some() {
-                return Err(anyhow!("duplicate session_dir query parameter"));
-            }
-            let path = PathBuf::from(percent_decode_query_value(value)?);
-            if !path.is_absolute() {
-                return Err(anyhow!("session_dir must be an absolute path"));
-            }
-            session_dir = Some(path);
-        }
-    }
-    session_dir.ok_or_else(|| anyhow!("missing required session_dir query parameter"))
-}
-
 pub(super) async fn server_for_query(
     state: &HttpAppState,
     query: Option<&str>,
 ) -> Result<AppServerHandle> {
     server_for_session(state, required_session_query(query)?).await
-}
-
-pub(super) fn percent_decode_query_value(value: &str) -> Result<String> {
-    let bytes = value.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'+' => {
-                decoded.push(b' ');
-                index += 1;
-            }
-            b'%' if index + 2 < bytes.len() => {
-                if let (Some(high), Some(low)) =
-                    (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
-                {
-                    decoded.push((high << 4) | low);
-                    index += 3;
-                } else {
-                    decoded.push(bytes[index]);
-                    index += 1;
-                }
-            }
-            byte => {
-                decoded.push(byte);
-                index += 1;
-            }
-        }
-    }
-    String::from_utf8(decoded).map_err(anyhow::Error::from)
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 /// Compact read never activates a runtime or rebuilds the canonical projection.
@@ -395,7 +338,7 @@ pub(super) async fn tool_state_json(
             query,
         )?)?)
         .await?;
-    let [name] = super::workspace::query_params(query, ["name"])?;
+    let [name] = query_params(query, ["name"])?;
     let name = name.ok_or_else(|| anyhow!("name query parameter is required"))?;
     anyhow::ensure!(
         !name.is_empty() && !name.chars().any(char::is_control),

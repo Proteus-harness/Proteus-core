@@ -6,7 +6,7 @@ use proteus_contracts::{app_protocol::analysis::*, domain::TurnId};
 
 use super::{
     HttpAppState,
-    sessions::{percent_decode_query_value, required_session_query},
+    query::{percent_decode_query_value, required_session_query},
 };
 use crate::core::{
     JournalEntry, JournalRecord, ModelResponseOutcome, SessionStore, ToolCallRecordPhase,

@@ -1,7 +1,7 @@
 use super::{
+    query::query_params,
     sessions::{server_for_query, server_for_session},
     state::HttpAppState,
-    workspace::query_params,
 };
 use crate::contracts::{ToolTerminalAction, ToolTerminalResponse};
 use anyhow::{Result, bail};

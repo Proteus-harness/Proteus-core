@@ -41,44 +41,6 @@ pub(super) struct WorkspaceFile {
     text: Option<String>,
 }
 
-pub(super) fn query_path(query: Option<&str>) -> Result<String> {
-    Ok(query_param(query, Some("path"))?.unwrap_or_default())
-}
-
-/// The single optional parameter `name` of a workspace query; any other key
-/// except addressing and auth is rejected.
-fn query_param(query: Option<&str>, name: Option<&str>) -> Result<Option<String>> {
-    match name {
-        Some(name) => Ok(query_params(query, [name])?.into_iter().next().flatten()),
-        None => query_params(query, []).map(|_| None),
-    }
-}
-
-/// Optional parameters `names` of a workspace query, each at most once.
-pub(super) fn query_params<const N: usize>(
-    query: Option<&str>,
-    names: [&str; N],
-) -> Result<[Option<String>; N]> {
-    let mut found = [const { None }; N];
-    for pair in query
-        .unwrap_or_default()
-        .split('&')
-        .filter(|s| !s.is_empty())
-    {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        if matches!(key, "session_dir" | "token") {
-            continue;
-        }
-        match names.iter().position(|name| *name == key) {
-            Some(index) if found[index].is_none() => {
-                found[index] = Some(super::sessions::percent_decode_query_value(value)?)
-            }
-            _ => bail!("unknown or duplicate workspace query parameter: {key}"),
-        }
-    }
-    Ok(found)
-}
-
 fn resolve(root: &Path, relative: &str) -> Result<PathBuf> {
     let path = Path::new(relative);
     if path

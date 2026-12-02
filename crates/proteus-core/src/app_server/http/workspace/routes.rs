@@ -8,12 +8,14 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use super::{
     super::{
-        HttpResponse, read_json,
+        HttpResponse,
+        query::{query_param, query_params, query_path},
+        read_json,
         responses::{error_response, response_with_body},
         sessions::{server_for_query, server_for_session},
         state::HttpAppState,
     },
-    files, git, query_param, query_params, query_path,
+    files, git,
     requests::{
         Addressed, CheckoutRequest, CommitRequest, CreateRequest, DeleteRequest, IgnoreRequest,
         PathsRequest, PullRequest, PushRequest, RenameRequest, SessionRequest, StashRequest,

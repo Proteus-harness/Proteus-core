@@ -48,7 +48,7 @@ async fn read(state: &HttpAppState, path: &str, query: Option<&str>) -> Result<H
         }
         "/image" => {
             let server = server_for_query(state, query).await?;
-            let id = super::workspace::query_path(query)?;
+            let id = super::query::query_path(query)?;
             let runtime = server.runtime.clone();
             let (bytes, mime) =
                 tokio::task::spawn_blocking(move || runtime.image_bytes(&id)).await??;

@@ -33,7 +33,7 @@ pub(crate) fn query_text(query: Option<&str>) -> Result<String> {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         match key {
             "q" if text.is_none() => {
-                text = Some(super::super::sessions::percent_decode_query_value(value)?)
+                text = Some(super::super::query::percent_decode_query_value(value)?)
             }
             "session_dir" | "token" => {}
             _ => bail!("unknown or duplicate workspace search parameter: {key}"),

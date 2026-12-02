@@ -22,6 +22,7 @@ mod analysis;
 mod commands;
 mod config;
 mod lifecycle;
+mod query;
 mod queued_messages;
 mod reads;
 mod requests;
