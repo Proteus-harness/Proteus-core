@@ -26,7 +26,7 @@ pub(super) fn js_component(config: &mut AppConfig, entries: &[(&str, &str, serde
 }
 
 #[tokio::test]
-async fn ported_js_and_ts_handlers_compose_veto_and_replay_through_the_existing_slot() {
+async fn ported_js_and_ts_handlers_compose_and_veto_through_the_existing_slot() {
     let workspace = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("probe.txt"), "x".repeat(2000)).unwrap();
     let mut config = config().await;
@@ -38,12 +38,13 @@ async fn ported_js_and_ts_handlers_compose_veto_and_replay_through_the_existing_
             ("ported-opencode", "opencode.mjs", json!({})),
         ],
     );
-    let runtime = AgentRuntime::builder(config.clone(), workspace.path().into())
+    let runtime = AgentRuntime::builder(config, workspace.path().into())
         .with_config_path(Some(&workspace.path().join("config.toml")))
         .build_async()
         .await
         .unwrap();
-    runtime.run("read_file probe.txt".into()).await.unwrap();
+    let read = runtime.run("read_file probe.txt".into()).await;
+    assert!(read.is_ok(), "{read:?}");
     assert!(
         records(&runtime).iter().any(|record| match &record.entry {
             JournalEntry::ToolResultRecorded(tool) =>
@@ -52,14 +53,15 @@ async fn ported_js_and_ts_handlers_compose_veto_and_replay_through_the_existing_
             _ => false,
         })
     );
-    assert_replay(&runtime, &config).await;
-    runtime.run("apply_patch".into()).await.unwrap();
+    let edit = runtime.run("apply_patch".into()).await;
+    assert!(edit.is_ok(), "{edit:?}");
     assert!(!workspace.path().join("smoke.txt").exists());
-    assert_replay(&runtime, &config).await;
+    let journal = records(&runtime);
+    assert_committed_turn(runtime, &journal, &[&read, &edit]).await;
 }
 
 #[tokio::test]
-async fn ported_codex_claude_command_veto_prevents_effect_and_replays() {
+async fn ported_codex_claude_command_veto_prevents_effect_and_preserves_cold_history() {
     let workspace = tempfile::tempdir().unwrap();
     let mut config = config().await;
     config.tools.enabled = vec!["apply_patch".into()];
@@ -74,12 +76,13 @@ async fn ported_codex_claude_command_veto_prevents_effect_and_replays() {
             }),
         )],
     );
-    let runtime = AgentRuntime::builder(config.clone(), workspace.path().into())
+    let runtime = AgentRuntime::builder(config, workspace.path().into())
         .with_config_path(Some(&workspace.path().join("config.toml")))
         .build_async()
         .await
         .unwrap();
-    runtime.run("apply_patch".into()).await.unwrap();
+    let edit = runtime.run("apply_patch".into()).await;
+    assert!(edit.is_ok(), "{edit:?}");
     assert!(!workspace.path().join("smoke.txt").exists());
     assert!(records(&runtime).iter().any(|record| match &record.entry {
         JournalEntry::HookInvoked(trace) => matches!(&trace.output,
@@ -87,5 +90,6 @@ async fn ported_codex_claude_command_veto_prevents_effect_and_replays() {
             if reason.contains("Изменение файлов запрещено")),
         _ => false,
     }));
-    assert_replay(&runtime, &config).await;
+    let journal = records(&runtime);
+    assert_committed_turn(runtime, &journal, &[&edit]).await;
 }

@@ -6,8 +6,8 @@ mod review;
 mod test_model;
 use proteus_contracts::contracts::HookEvent;
 use proteus_core::core::{
-    AgentRuntime, AppConfig, JournalEntry, ModuleCatalog, SessionStore, WorkflowReplayOptions,
-    replay_workflow,
+    AgentRuntime, AppConfig, JOURNAL_FILE, JournalEntry, JournalRecord, SessionStore,
+    TurnSettlementStatus,
 };
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -83,12 +83,13 @@ async fn assert_instruction_and_budget_hooks(filtered: bool) {
         }))
         .unwrap();
     }
-    let runtime = AgentRuntime::builder(config.clone(), workspace.path().into())
+    let runtime = AgentRuntime::builder(config, workspace.path().into())
         .with_config_path(Some(&workspace.path().join("config.toml")))
         .build_async()
         .await
         .unwrap();
-    runtime.run("read_file probe.txt".into()).await.unwrap();
+    let result = runtime.run("read_file probe.txt".into()).await;
+    assert!(result.is_ok(), "{result:?}");
     let records = records(&runtime);
     assert!(records.iter().any(|record| {
         match &record.entry {
@@ -136,10 +137,8 @@ async fn assert_instruction_and_budget_hooks(filtered: bool) {
             }
             assert_eq!(trace.steps.len(), 1);
         }
-        // Replay must use the recorded subscriptions even if the profile has changed.
-        config.modules.hook_events = Default::default();
     }
-    assert_replay(&runtime, &config).await;
+    assert_committed_turn(runtime, &records, &[&result]).await;
 }
 #[tokio::test]
 async fn process_block_prevents_file_effect_and_after_failure_keeps_actual_tool_result() {
@@ -160,7 +159,7 @@ async fn process_block_prevents_file_effect_and_after_failure_keeps_actual_tool_
             serde_json::from_value(fixture_component).unwrap(),
         );
         config.tools.enabled = vec!["apply_patch".into()];
-        let runtime = AgentRuntime::builder(config.clone(), workspace.path().into())
+        let runtime = AgentRuntime::builder(config, workspace.path().into())
             .with_config_path(Some(&workspace.path().join("config.toml")))
             .build_async()
             .await
@@ -189,32 +188,73 @@ async fn process_block_prevents_file_effect_and_after_failure_keeps_actual_tool_
                     .any(|r| matches!(&r.entry,JournalEntry::ToolResultRecorded(t) if t.result.ok))
             );
         }
-        assert_replay(&runtime, &config).await;
+        assert_committed_turn(runtime, &records, &[&result]).await;
     }
 }
 
-async fn assert_replay(runtime: &AgentRuntime, config: &AppConfig) {
-    let catalog = ModuleCatalog::from_config(config).unwrap();
-    let replay = replay_workflow(
-        runtime.session_dir().unwrap(),
-        config,
-        &catalog,
-        WorkflowReplayOptions {
-            turn_id: records(runtime)
-                .iter()
-                .rev()
-                .find_map(|record| record.turn_id),
-        },
+// Inspect the original run after dropping its runtime, without restarting any
+// hook or tool process. The on-disk records must still describe that same turn.
+async fn assert_committed_turn(
+    runtime: AgentRuntime,
+    live_records: &[JournalRecord],
+    results: &[&anyhow::Result<proteus_contracts::domain::AgentOutput>],
+) {
+    let live_history = runtime.history().await.unwrap();
+    let session_dir = runtime.session_dir().unwrap().to_owned();
+    drop(runtime);
+    let journal = session_dir.join(JOURNAL_FILE);
+    let original_bytes = std::fs::read(&journal).unwrap();
+    let cold = SessionStore::open(
+        session_storage_fixture::storage(Path::new(".")),
+        session_dir,
     )
-    .await
+    .unwrap()
+    .load_projection()
     .unwrap();
-    assert!(
-        replay.comparison.matched,
-        "issues={:?}; replay error={:?}",
-        replay.comparison.issues, replay.replay.error
-    );
-    assert!(replay.source_journal_unchanged);
-    assert_eq!(replay.recorded.status, replay.replay.status);
+    assert_eq!(cold.records, live_records);
+    assert_eq!(cold.history, live_history);
+    assert!(cold.unsettled_turns.is_empty());
+
+    let openings = cold
+        .records
+        .iter()
+        .filter(|record| matches!(record.entry, JournalEntry::TurnOpened(_)))
+        .collect::<Vec<_>>();
+    let settlements = cold
+        .records
+        .iter()
+        .filter_map(|record| {
+            if let JournalEntry::TurnSettled(settled) = &record.entry {
+                Some((record, settled))
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(openings.len(), results.len());
+    assert_eq!(settlements.len(), results.len());
+    for ((opened, (record, settled)), result) in openings.into_iter().zip(settlements).zip(results)
+    {
+        assert!(opened.turn_id.is_some());
+        assert_eq!(record.turn_id, opened.turn_id);
+        assert!(record.session_seq > opened.session_seq);
+        match result {
+            Ok(output) => {
+                assert_eq!(settled.status, TurnSettlementStatus::Success);
+                assert_eq!(settled.output.as_ref(), Some(output));
+                assert!(settled.error.is_none());
+            }
+            Err(error) => {
+                assert_eq!(settled.status, TurnSettlementStatus::Error);
+                assert!(settled.output.is_none());
+                assert_eq!(
+                    settled.error.as_deref(),
+                    Some(format!("{error:#}").as_str())
+                );
+            }
+        }
+    }
+    assert_eq!(std::fs::read(journal).unwrap(), original_bytes);
 }
 
 #[tokio::test]

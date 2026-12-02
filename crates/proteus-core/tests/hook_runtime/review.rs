@@ -14,7 +14,7 @@ async fn review_config(settings: serde_json::Value) -> AppConfig {
 }
 
 #[tokio::test]
-async fn rewritten_arguments_execute_and_replay_with_original_model_provenance() {
+async fn rewritten_arguments_execute_and_record_original_model_provenance() {
     #[derive(Default)]
     struct Approval(std::sync::Mutex<Vec<proteus_contracts::domain::ToolCall>>);
     #[async_trait::async_trait]
@@ -49,7 +49,7 @@ async fn rewritten_arguments_execute_and_replay_with_original_model_provenance()
             .or_default()
             .insert("ask_write".into(), json!({"ask_before":["read_file"]}));
         let approval = Arc::new(Approval::default());
-        let runtime = AgentRuntime::builder(config.clone(), workspace.path().into())
+        let runtime = AgentRuntime::builder(config, workspace.path().into())
             .with_approval(approval.clone())
             .with_config_path(Some(&workspace.path().join("config.toml")))
             .build_async()
@@ -82,12 +82,12 @@ async fn rewritten_arguments_execute_and_replay_with_original_model_provenance()
                 if t.result.ok && t.result.output == "effective"))
             );
         }
-        assert_replay(&runtime, &config).await;
+        assert_committed_turn(runtime, &journal, &[&result]).await;
     }
 }
 
 #[tokio::test]
-async fn stop_review_resumes_same_turn_and_limit_failure_retains_progress_in_replay() {
+async fn stop_review_resumes_same_turn_and_limit_failure_retains_progress_on_cold_read() {
     for (workflow, continuations) in [
         ("coding.codex_loop", 1),
         ("coding.codex_loop", 99),
@@ -102,7 +102,7 @@ async fn stop_review_resumes_same_turn_and_limit_failure_retains_progress_in_rep
                 "exports":{"workflow":{workflow:{}}}
             })).unwrap());
         }
-        let runtime = AgentRuntime::builder(config.clone(), workspace.path().into())
+        let runtime = AgentRuntime::builder(config, workspace.path().into())
             .with_config_path(Some(&workspace.path().join("config.toml")))
             .build_async()
             .await
@@ -178,7 +178,7 @@ async fn stop_review_resumes_same_turn_and_limit_failure_retains_progress_in_rep
                 .count(),
             if continuations == 1 { 1 } else { 0 }
         );
-        assert_replay(&runtime, &config).await;
+        assert_committed_turn(runtime, &journal, &[&result]).await;
     }
 }
 
