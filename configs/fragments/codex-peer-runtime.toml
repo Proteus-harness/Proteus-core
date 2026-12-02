@@ -6,6 +6,7 @@ include = "codex-components.toml"
 [modules]
 session_storage = "jsonl"
 hooks = ["codex_compact"]
+hook_events.codex_compact = ["before_context"]
 workflow = "coding.codex_loop"
 context = "codex_context"
 

@@ -18,6 +18,8 @@ workflow = "opencode_loop"
 context = "opencode_context"
 policy = "opencode_policy"
 hooks = ["opencode_prompt", "opencode_compact"]
+hook_events.opencode_prompt = ["before_model"]
+hook_events.opencode_compact = ["before_context"]
 
 [agent_control]
 surface = "none"

@@ -141,6 +141,8 @@ env_allowlist = ["HOME", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "
 [modules]
 session_storage = "jsonl"
 hooks = ["codex_compact", "codex_base_instructions"]
+hook_events.codex_compact = ["before_context"]
+hook_events.codex_base_instructions = ["before_model"]
 workflow = "coding.codex_loop"
 context = "codex_context"
 policy = "codex_policy"

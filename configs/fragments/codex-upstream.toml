@@ -4,6 +4,8 @@ instructions = []
 
 [modules]
 hooks = ["codex_compact", "codex_base_instructions"]
+hook_events.codex_compact = ["before_context"]
+hook_events.codex_base_instructions = ["before_model"]
 
 [components.codex-context-preparation.exports.hook.codex_base_instructions]
 

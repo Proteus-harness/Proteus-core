@@ -179,6 +179,8 @@ release_when_idle = true
 [modules]
 session_storage = "jsonl"
 hooks = ["codex_compact", "codex_base_instructions"]
+hook_events.codex_compact = ["before_context"]
+hook_events.codex_base_instructions = ["before_model"]
 workflow = "coding.codex_loop"
 context = "codex_context"
 policy = "codex_policy"
@@ -340,6 +342,8 @@ transport.max_frame_bytes = 134217728
 [agent_control.roles.config.modules]
 session_storage = "jsonl"
 hooks = ["codex_compact", "codex_base_instructions"]
+hook_events.codex_compact = ["before_context"]
+hook_events.codex_base_instructions = ["before_model"]
 workflow = "coding.codex_loop"
 context = "codex_context"
 policy = "codex_policy"
