@@ -1,9 +1,6 @@
 use super::*;
 use proteus_contracts::contracts::{CancellationToken, OperationOwner, ProcessModelDescriptor};
-use proteus_core::core::{
-    JournalEntry, SessionStore, ToolCallRecordPhase, TurnSettlementStatus, WorkflowReplayOptions,
-    replay_workflow,
-};
+use proteus_core::core::{JournalEntry, SessionStore, ToolCallRecordPhase, TurnSettlementStatus};
 
 const RAW_MARKER: &str = "PRIVATE_SYNTHETIC_RAW_RESULT";
 const SUMMARY: &str = "SUMMARY:2:1";
@@ -75,7 +72,7 @@ fn config(code: &str, independent: bool) -> AppConfig {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn scripts_preserve_policy_nested_ownership_compact_context_and_replay_in_both_packages() {
+async fn scripts_preserve_policy_nested_ownership_and_persist_compact_context_in_both_packages() {
     for (independent, script_error, root_error) in [
         (false, false, false),
         (true, false, false),
@@ -115,13 +112,17 @@ async fn scripts_preserve_policy_nested_ownership_compact_context_and_replay_in_
             "approved script write\n"
         );
         let session = runtime.session_dir().unwrap().to_owned();
-        let projection = SessionStore::open(
-            session_storage_fixture::storage(std::path::Path::new(".")),
-            session.clone(),
-        )
-        .unwrap()
-        .load_projection()
-        .unwrap();
+        let expected = runtime.history().await.unwrap();
+        drop(runtime);
+        // A cold read must not need the workspace inputs or repeat the script.
+        for path in ["one.txt", "two.txt", "patched.txt"] {
+            std::fs::remove_file(root.path().join(path)).unwrap();
+        }
+        let store =
+            SessionStore::open(session_storage_fixture::storage(Path::new(".")), session).unwrap();
+        let journal = std::fs::read(store.journal_path()).unwrap();
+        let projection = store.load_projection().unwrap();
+        assert_eq!(projection.history, expected);
         let requested: Vec<_> = projection
             .records
             .iter()
@@ -190,35 +191,24 @@ async fn scripts_preserve_policy_nested_ownership_compact_context_and_replay_in_
             "nested data leaked into model request"
         );
         assert!(projection.unsettled_turns.is_empty());
-        drop(runtime);
-        // Replay must consume facts without reading files or executing JS again.
-        for path in ["one.txt", "two.txt"] {
-            std::fs::remove_file(root.path().join(path)).unwrap();
-        }
-        std::fs::remove_file(root.path().join("patched.txt")).unwrap();
-        let replay = replay_workflow(
-            &session,
-            &config,
-            &ModuleCatalog::from_config(&config).unwrap(),
-            WorkflowReplayOptions::default(),
-        )
-        .await
-        .unwrap();
-        assert!(replay.comparison.matched, "{replay:#?}");
-        assert!(replay.source_journal_unchanged);
-        assert!(
-            !root.path().join("patched.txt").exists(),
-            "replay must not repeat the script's write"
-        );
+        let mut settled = projection
+            .records
+            .iter()
+            .filter_map(|record| match &record.entry {
+                JournalEntry::TurnSettled(turn) => Some(turn),
+                _ => None,
+            });
         assert_eq!(
-            replay.recorded.status,
+            settled.next().expect("settled turn").status,
             if root_error {
                 TurnSettlementStatus::Error
             } else {
                 TurnSettlementStatus::Success
             }
         );
-        assert_eq!(replay.recorded.status, replay.replay.status);
+        assert!(settled.next().is_none());
+        assert!(!root.path().join("patched.txt").exists());
+        assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
         config.tools.enabled.retain(|name| name != "code_mode");
         let disabled = registry(&config, root.path()).unwrap();
         assert!(disabled.tools.get("code_mode").is_none());

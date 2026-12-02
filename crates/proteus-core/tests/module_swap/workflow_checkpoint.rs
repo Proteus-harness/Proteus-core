@@ -1,7 +1,5 @@
 use super::*;
-use proteus_core::core::{
-    HistoryMutationKind, JournalEntry, SessionStore, WorkflowReplayOptions, replay_workflow,
-};
+use proteus_core::core::{HistoryMutationKind, JournalEntry, SessionStore, TurnSettlementStatus};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rust_and_python_workflows_share_the_checkpoint_contract() {
@@ -35,35 +33,53 @@ async fn rust_and_python_workflows_share_the_checkpoint_contract() {
             "reference".into(),
             serde_json::from_value(reference).unwrap(),
         );
-        let runtime = AgentRuntime::builder(config.clone(), workspace)
+        let runtime = AgentRuntime::builder(config, workspace)
             .with_config_path(Some(&config_path))
             .build_async()
             .await
             .unwrap();
-        runtime.run("hello".into()).await.unwrap();
-        let store = SessionStore::open(
-            session_storage_fixture::storage(std::path::Path::new(".")),
-            runtime.session_dir().unwrap().to_owned(),
-        )
-        .unwrap();
+        let output = runtime.run("hello".into()).await.unwrap();
+        let expected = runtime.history().await.unwrap();
+        let session = runtime.session_dir().unwrap().to_owned();
+        drop(runtime);
+        let store =
+            SessionStore::open(session_storage_fixture::storage(Path::new(".")), session).unwrap();
+        let journal = std::fs::read(store.journal_path()).unwrap();
         let projection = store.load_projection().unwrap();
-        assert!(projection.records.iter().any(|record| matches!(&record.entry,
-            JournalEntry::HistoryMutated(mutation) if mutation.mutation == HistoryMutationKind::Checkpoint)));
-        assert_eq!(projection.history, runtime.history().await.unwrap());
-        let catalog = ModuleCatalog::from_config(&config).unwrap();
-        let replay = replay_workflow(
-            store.session_dir(),
-            &config,
-            &catalog,
-            WorkflowReplayOptions::default(),
-        )
-        .await
-        .unwrap();
-        assert!(
-            replay.comparison.matched,
-            "{workflow}: {:?}",
-            replay.comparison.issues
+        assert_eq!(projection.history, expected, "{workflow}");
+        assert!(projection.unsettled_turns.is_empty(), "{workflow}");
+        let mut settlements =
+            projection
+                .records
+                .iter()
+                .enumerate()
+                .filter_map(|(index, record)| match &record.entry {
+                    JournalEntry::TurnSettled(settlement) => Some((index, record, settlement)),
+                    _ => None,
+                });
+        let (index, record, settlement) = settlements.next().expect("settled turn");
+        assert!(settlements.next().is_none(), "{workflow}");
+        assert!(record.turn_id.is_some(), "{workflow}");
+        assert_eq!(
+            settlement.status,
+            TurnSettlementStatus::Success,
+            "{workflow}"
         );
+        assert_eq!(
+            settlement.output.as_ref().unwrap().text,
+            output.text,
+            "{workflow}"
+        );
+        assert!(
+            projection.records[..index].iter().any(|checkpoint| {
+                checkpoint.turn_id == record.turn_id
+                    && matches!(&checkpoint.entry,
+                JournalEntry::HistoryMutated(mutation)
+                if mutation.mutation == HistoryMutationKind::Checkpoint)
+            }),
+            "{workflow}: checkpoint before settlement"
+        );
+        assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
     }
 }
 
