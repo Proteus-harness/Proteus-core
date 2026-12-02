@@ -24,7 +24,7 @@
   callbacks; выбранный preparation hook заменяет отдельный compactor slot.
 - Общий tool safety/approval path и execution-bound model/tools/context providers.
 - Canonical journal, history/resume и просмотр записанных вызовов.
-  Prompt replay и workflow replay используются для диагностики
+  Prompt replay используется для диагностики запросов модели
   [в пределах сохранённых данных](../architecture/canonical-turn-data.md#prompt-replay-v0).
 - Workflow checkpoints и явные bindings tool results: выбранный прогресс
   сохраняется при потере процесса, результат неизвестного side effect не
@@ -71,7 +71,7 @@ DCP отложен в [Proteus-modules/research/dcp](https://github.com/Proteus-
 | Workflow | Standalone invocation допускает пустую history, отсутствие conversation и модели; chat events и root history checkpoints требуют разговорного контекста; preparation частной истории возможна без модели и conversation |
 | Исполнение вне чата | `Workflow` сохраняет `AgentTask` с текстом и `cwd`, history и `AgentOutput`; отдельный вызов через registry не даёт публичного admission и durable settlement произвольной задачи в `AgentRuntime` |
 | Предметные контракты | `ModuleKind`, таблица process authority, config и adapters задают известный host набор; подключение нового семейства контрактов без согласованных изменений этих границ пока отсутствует |
-| Replay | Model-free Turn поддержан. Context build воспроизводится по точным input/outcome records, включая ошибки до модели; отбор tools и preparation — по typed hook trace, включая failure и unchanged. Owner/parent tree связывает дочерние model/tool records с hook/tool invocation; алгоритмы и effects повторно не исполняются. Root steering и внешние Canceled/Timeout не эмулируются |
+| Диагностика хода | Записанные model, tool, context и hook outcomes доступны через журнал. Открытие истории не исполняет прошлый ход заново. Prompt replay повторяет только записанный запрос модели для диагностики |
 | Collaboration | Spawn принимает только parallel_safe роли с isolation=none; настроенный coder с worktree в эту surface не входит |
 | Peer recovery | Resume зависит от живого process; durable tree, attach и reconnect отсутствуют |
 | Доверие к модулям | Trusted default сохраняет OS-права владельца. Opt-in Linux `restricted` ограничивает один configured export явными filesystem/network grants и optional executable file grant. Рабочий профиль `restricted` применяет это к шести процессам; model, skills и writable tools сохраняют прежние права. Stdio MCP server допускает ту же явную policy в `tools.mcp_servers[].sandbox` для всех remote tools процесса. LSP, peers и Desktop extensions сохраняют отдельные launch paths. Нет общей изоляции агента, resource quotas и гарантии очистки OS descendants после cooperative component invocation cancel |

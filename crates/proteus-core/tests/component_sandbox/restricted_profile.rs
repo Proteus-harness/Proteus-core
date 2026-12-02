@@ -1,13 +1,12 @@
 use super::*;
 use proteus_core::core::{
-    AgentControlSurface, AgentRuntime, AppConfig, JournalEntry, ModuleCatalog, SessionStore,
-    WorkflowReplayOptions, replay_workflow,
+    AgentControlSurface, AgentRuntime, AppConfig, JournalEntry, SessionStore, TurnSettlementStatus,
 };
 
 /// Exercise the packaged fixture with real restricted workers. Only the
 /// model, executable locations and personal state are fixtures.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shipped_restricted_profile_runs_search_callbacks_and_replays_a_file_turn() -> Result<()> {
+async fn shipped_restricted_profile_runs_search_callbacks_and_persists_a_file_turn() -> Result<()> {
     let state = tempfile::tempdir()?;
     let workspace = state.path().join("workspace");
     let home = state.path().join("home");
@@ -92,7 +91,7 @@ async fn shipped_restricted_profile_runs_search_callbacks_and_replays_a_file_tur
     );
     drop(registry);
 
-    let runtime = AgentRuntime::builder(config.clone(), workspace.clone())
+    let runtime = AgentRuntime::builder(config, workspace.clone())
         .with_config_path(Some(&state.path().join("profile.toml")))
         .build_async()
         .await?;
@@ -101,12 +100,14 @@ async fn shipped_restricted_profile_runs_search_callbacks_and_replays_a_file_tur
         .await?;
     assert!(output.text.contains("smoke.txt"), "{output:?}");
     assert_eq!(fs::read_to_string(workspace.join("smoke.txt"))?, "smoke\n");
-    let store = SessionStore::open(
-        session_storage_fixture::storage(std::path::Path::new(".")),
-        runtime.session_dir().unwrap().to_owned(),
-    )?;
+    let history = runtime.history().await?;
+    let session = runtime.session_dir().unwrap().to_owned();
+    drop(runtime);
+    let store = SessionStore::open(session_storage_fixture::storage(Path::new(".")), session)?;
+    let journal = fs::read(store.journal_path())?;
     let projection = store.load_projection()?;
-    assert_eq!(projection.history, runtime.history().await.unwrap());
+    assert_eq!(projection.history, history);
+    assert!(projection.unsettled_turns.is_empty());
     assert!(projection.records.iter().any(|record| matches!(&record.entry,
         JournalEntry::ToolResultRecorded(tool) if tool.result.ok && tool.result.output.contains("smoke.txt"))));
     let contexts = projection
@@ -130,20 +131,20 @@ async fn shipped_restricted_profile_runs_search_callbacks_and_replays_a_file_tur
     );
     assert!(projection.records.iter().any(|record| matches!(&record.entry,
         JournalEntry::HookInvoked(trace) if trace.steps.iter().any(|step| step.module_id == "codex_compact"))), "missing codex_compact hook");
-    let catalog = ModuleCatalog::from_config(&config)?;
-    let replay = replay_workflow(
-        store.session_dir(),
-        &config,
-        &catalog,
-        WorkflowReplayOptions::default(),
-    )
-    .await?;
-    assert!(
-        replay.comparison.matched,
-        "{:?}; {:?}",
-        replay.comparison.issues, replay.replay.error
-    );
-    assert!(replay.source_journal_unchanged);
+    let mut settled = projection
+        .records
+        .iter()
+        .filter_map(|record| match &record.entry {
+            JournalEntry::TurnSettled(settlement) => Some((record, settlement)),
+            _ => None,
+        });
+    let (turn, settlement) = settled.next().expect("settled restricted turn");
+    assert!(settled.next().is_none());
+    assert!(turn.turn_id.is_some());
+    assert_eq!(settlement.status, TurnSettlementStatus::Success);
+    assert_eq!(settlement.output.as_ref().unwrap().text, output.text);
+    assert_eq!(fs::read(store.journal_path())?, journal);
+    assert_eq!(fs::read_to_string(workspace.join("smoke.txt"))?, "smoke\n");
     Ok(())
 }
 

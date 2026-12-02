@@ -1,7 +1,7 @@
 # Canonical Turn Data
 
 Текущий формат — journal schema v21, config snapshot v8 и session metadata v4. Resume history,
-transcript, eval, prompt replay и workflow replay читают canonical journal.
+transcript, eval и prompt replay читают canonical journal.
 
 Canonical context parts сохраняют обязательный `ContextChunk.render_mode`:
 `source_annotated` или `verbatim`. Model requests сохраняют обязательный
@@ -10,9 +10,7 @@ Canonical context parts сохраняют обязательный `ContextChun
 текущую journal schema; миграций и автоматического выбора старой формы нет.
 
 Config snapshot сохраняет для каждого registered tool его `source`, `spec` и
-обязательный `model_visible`. Workflow replay восстанавливает эту видимость:
-user-only команды не попадают в model context и не требуют запуска исходного
-tool component. Старый snapshot без этого поля не читается.
+обязательный `model_visible`. User-only команды не попадают в model context. Старый snapshot без этого поля не читается.
 
 ## Решение
 
@@ -99,8 +97,7 @@ chain-of-thought не становится обязательной частью
 `Image` хранит provider-neutral `ImageRef` на байты, сохранённые host-ом в
 session attachment store. Ссылка входит в conversation history; Base64
 provider payload собирает model adapter при вызове. Cold resume использует
-сохранённые байты, а workflow replay — записанный model outcome без повторной
-отправки изображения. Вход и ограничения описаны в [images.md](../guides/images.md).
+сохранённые байты. Вход и ограничения описаны в [images.md](../guides/images.md).
 
 `HostedToolActivity` и `Citation` являются canonical response parts для
 provider-side execution и сохраняются в journal/transcript/eval projections,
@@ -204,8 +201,7 @@ session recorder записывает canonical error с обязательны�
 Запись error сама по себе не изменяет history: workflow выбирает progress через
 checkpoint или `WorkflowFailure.history`. `coding.codex_loop` сохраняет
 завершённые сообщения прямого model call и исполняет завершённые calls через
-общую tool boundary до retry либо возврата ошибки. Workflow replay получает
-progress вместе с записанной ошибкой и использует записанные tool outcomes.
+общую tool boundary до retry либо возврата ошибки.
 Этот путь требует terminal Error; crash или внешняя отмена до его записи
 не получают неявной history mutation из live events.
 
@@ -223,10 +219,8 @@ Checkpoint и выбранные им tool results переживают поте
 update; стек и локальное состояние workflow не восстанавливаются.
 
 `model_response_recorded/error.failure.message` содержит текст ошибки, переданной
-вызывающему workflow, без дополнительных префиксов writer-а. Это позволяет
-workflow replay сравнивать terminal error без удаления диагностик по эвристике.
-`failure.kind` сохраняется вместе с сообщениями; replay передаёт тот же
-`ModelFailure`, поэтому workflow может выбрать ту же ветку по типу ошибки.
+вызывающему workflow, без дополнительных префиксов writer-а.
+`failure.kind` сохраняется вместе с сообщениями.
 Текст ошибки не используется для восстановления её класса. Старый error payload
 с отдельными `message`/`completed_messages` не принимается.
 
@@ -326,9 +320,7 @@ sensitive keys в value-bearing metadata, client metadata и tool arguments
 - eval rows — task, exact shaped requests/responses, tool decisions/results и
   outcome без парсинга UI-текста (**реализовано**);
 - prompt replay — повтор provider call по сохранённому request
-  (**реализовано** командой `proteus replay prompt`);
-- workflow replay — подстановка записанных model/tool результатов без внешних
-  side effects (внутренний тестовый API, не команда CLI).
+  (**реализовано** командой `proteus replay prompt`).
 
 «Живой rerun tools» — отдельный опасный режим, не replay по умолчанию.
 Provider wire replay также не является canonical: adapter снова формирует wire
@@ -365,87 +357,13 @@ recorded/replay outcome и usage, text equality, local/hosted/citation counts и
 длительность adapter call. Различие текста является результатом
 недетерминированной генерации, а не ошибкой команды.
 
-### Workflow Replay v0
+### Продолжение сессии
 
-Команда предназначена для диагностики оркестрации одного завершённого хода.
-При открытии и продолжении сессии runtime загружает состояние через
-`SessionStore`. Записанные вызовы, ответы и исход хода доступны через
-`/analysis` и `proteus eval report`.
-
-Replay сохраняет записанный `ExecutionId`: он доступен workflow/v22 и может
-участвовать в deterministic ids и terminal metadata.
-
-Внутренний API для существующих интеграционных тестов повторяет один
-сохранённый root turn через записанный Workflow и Policy. Он использует
-module ids, model/reasoning, tool specs, default permission mode и approval
-availability из `turn_opened.config_snapshot`. Это не механизм открытия или
-продолжения чата.
-
-До построения последовательности replay проверяет завершённость всех model/tool
-операций и owner graph выбранного turn. Workflow-owned Direct exchanges остаются
-в последовательности workflow. Hook/Tool-owned Auxiliary exchanges потребляются
-с записанным родительским subtree ровно один раз, без повторного исполнения.
-При сопоставлении вызовов инструментов записанные ID и checkpoint bindings
-имеют приоритет. Вызов с новым ID подбирается среди свободных вызовов того же
-владельца с совпадающими входными данными.
-BeforeToolSelection trace проверяет полный immutable input/candidates и
-возвращает точный отобранный набор; BeforeContext trace возвращает результат
-подготовки, включая failure или unchanged. Оба не требуют следующего Direct call. Подробности — в
-[hook-tool-operations.md](hook-tool-operations.md).
-
-Replay runtime строит выбранные Workflow и Policy, но не вызывает real provider
-adapters, subagents или настоящие tools. Model responses и tool results последовательно берутся из
-`model_response_recorded`/`tool_result_recorded`; context возвращается по
-точным context request/response records, отбор tools и preparation — из typed hook traces. Approval
-проходит обычный `ApprovalPolicy -> ToolOrchestrator` path, но ответ transport-а
-и результат tool invocation уже записаны в journal. Поэтому mutating tool и
-provider-hosted side effect повторно не выполняются.
-
-Runner проверяет каждый context build input и consumption записанного outcome.
-Для concurrent builds с разными входами выбирается первый ещё не потреблённый
-record с точным `AgentTask`; одинаковые входы потребляются в порядке request
-records. Replay не воспроизводит timing завершения read-only builds.
-Незаписанный, изменённый или пропущенный вызов означает divergence, даже если
-workflow игнорирует ошибку и возвращает прежний итог. Model request не служит
-источником context bundle; compaction не требует placeholder chunks.
-
-Runner сравнивает каждый post-shaping model request, tool request/approval/
-resolution/result, changed compaction report, settlement, `AgentOutput` и
-итоговую persistent history. Workflow output проходит тот же core-owned
-history validation, что и обычный root runtime. Для terminal `WorkflowFailure`
-проверяется также явно возвращённый history update; успешный `AgentOutput`
-при этом не создаётся.
-Checkpoint snapshots, набор выбранных calls и положение callback относительно
-model/tool boundaries также сравниваются; одинаковый final output не скрывает
-потерю промежуточной durable записи. Lifecycles объявленных in-flight calls
-могут пересекать checkpoint независимо от исходного момента завершения, но
-replay всё равно требует их полное исполнение и правильный final drain.
-Нормализация ограничена заново создаваемыми `MessageId`/`PartId`, внутренними
-generated call ids, описанным выше scheduling объявленных in-flight calls,
-недетерминированным `ToolResult.metadata.duration_ms` и
-зависящим от него итоговым `AgentOutput.metadata.context.token_estimate`;
-остальные различия остаются divergence. Доставленный steering/follow-up внутри
-выбранного turn-а пока отклоняется fail-closed: v0 не эмулирует root steering
-decorator. Обычный terminal `Error` воспроизводится как workflow outcome при
-наличии завершённых records. Внешний момент client cancellation и runtime
-timeout в journal не записан, поэтому `Canceled`/`Timeout` нельзя честно
-получить повторным запуском Workflow: их durable contract проверяется через
-canonical `TurnSettled` и cold `/history`.
-
-До и после replay Core сверяет идентичность сессии, ревизию и SHA-256
-зафиксированной части журнала через контракт хранилища. Human и
-`--json` report schema v1 используют `comparison.matched` и
-`comparison.issues` как источник результата сравнения; `diverged` является
-успешно сформированным диагностическим отчётом и сам по себе не меняет exit
-status команды. Ошибки выбора fixture, построения записанных modules или самого
-replay path завершают команду ошибкой.
-
-Оба replay-режима являются повторным вычислением/сравнением по сохранённым
-facts, а не crash continuation. Journal не сохраняет program counter,
-suspended future, stack/local variables, live cancellation token или
-process-resident steering queue. Projection может показать незавершённый Turn
-и неизвестный результат side effect, но не умеет продолжить вычисление с места
-остановки.
+Открытие и продолжение чата используют `SessionStore` и проекцию записанного
+журнала. Они не запускают прошлый Workflow, модель или инструменты. Записанные
+вызовы, ответы и исход хода доступны в анализе и `proteus eval report`.
+Восстановление истории не восстанавливает стек, незавершённую операцию или
+очередь в памяти. Причину и исход незавершённых операций нужно читать из журнала.
 
 ## Текущий Execution Owner
 

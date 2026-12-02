@@ -630,7 +630,7 @@ HTTP server также проверяет эту привязку при отк�
 cursor и конкурентный next завершаются явной ошибкой. Terminal item гасит cursor;
 выход, cancellation или потеря workflow освобождают pump и provider stream.
 Success с неполученным terminal отклоняется. Прерванный незавершённый model
-exchange не получает synthetic response и не поддерживается workflow replay.
+exchange не получает synthetic response.
 `host.model.complete` остаётся самостоятельной операцией полного запроса,
 в том числе для подготовки контекста; скрытого перехода между двумя операциями нет.
 
@@ -1078,9 +1078,8 @@ event; это причина, а не команда Core повторить з�
 Передача `ToolCall` в существующем `CanonicalMessage` не меняет wire/storage DTO.
 
 Journal schema v21 записывает `ModelMessageRecorded { exchange_id, message }`
-до доставки completed item и сохраняет полный `ModelFailure`; workflow replay
-воспроизводит последовательность completed items и возвращает тот же
-`kind`, текст и `completed_messages`. Ветвление workflow по типу ошибки прямого
+до доставки completed item и сохраняет `kind`, текст и `completed_messages`
+в записи ошибки модели. Ветвление workflow по типу ошибки прямого
 model call воспроизводится без разбора текста. Это не запуск внутреннего
 алгоритма подготовки: replay подставляет BeforeContext trace и проверенное
 дочернее дерево операций, включая failure и unchanged результаты.

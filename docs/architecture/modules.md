@@ -205,9 +205,8 @@ block или замена args без изменения id/name/surface; пос
 turn-start/turn-end best-effort. Cancellation и deadline адресуются отдельной
 invocation; state после reload/restart принадлежит реализации, host его
 автоматически не восстанавливает. Canonical journal записывает input,
-accepted responses/failures и output цепочки. Workflow replay применяет
-записанные responses к raw boundaries без запуска hook-модулей. Nested
-model/tool subtree проверяется и потребляется вместе с родительским trace.
+accepted responses/failures и output цепочки. Родительский trace связан с
+дочерними model/tool records через owner attribution.
 
 `before_stop` проверяет успешный кандидат root turn. `continue_turn` с
 непустой причиной запускает тот же workflow, сохраняя историю и идентичность

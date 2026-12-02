@@ -1,5 +1,5 @@
 //! Synthetic canonical history for native startup/RAM comparisons; no model invocation.
-//! Optional detached model exchanges exercise cold journal payload hydration, not workflow replay.
+//! Optional detached model exchanges exercise cold journal payload hydration.
 use anyhow::{Result, ensure};
 use proteus_contracts::{
     contracts::{ExecutionAttribution, ModelCallOrigin, OperationOwner},
@@ -173,7 +173,7 @@ async fn main() -> Result<()> {
             "total_request_payload_bytes": observed_payload_bytes,
             "request_record_bytes_per_request": request_record_bytes,
             "total_request_record_bytes": request_record_bytes * observed_requests,
-            "canonical_validation": "passed", "workflow_replay_verified": false})
+            "canonical_validation": "passed"})
     );
     Ok(())
 }

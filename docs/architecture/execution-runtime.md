@@ -87,7 +87,6 @@ Conversation history, user/assistant messages, turns и compaction относя�
 | Разрешённые действия | [WorkflowHostRuntime](../../crates/proteus-core/src/core/workflow_host.rs) исполняет detached tools через `BoundTools` | Общий policy/approval/safety path уже применяется без чата |
 | События и checkpoint | [EventEnvelope](../../crates/proteus-contracts/src/domain/events.rs) требует session/thread; `host.events.emit`, history checkpoint и compaction требуют `Agent` context | Для standalone вычисления отсутствуют предметный progress stream и checkpoint состояния |
 | Journal и завершение | [Execution attribution](canonical-turn-data.md#текущий-execution-owner) допускает detached model/tool facts; `TurnSettled` относится к chat lifecycle | Запись отдельных effects не даёт общего durable `ExecutionSettled` и cold result произвольной задачи |
-| Replay | [Workflow replay](../../crates/proteus-core/src/core/workflow_replay/mod.rs) восстанавливает conversational context из записанного Turn | Model-free Turn поддержан, но самостоятельный предметный алгоритм не получает автоматически checkpoint/replay |
 | Каталог контрактов | [ModuleKind](../../crates/proteus-contracts/src/domain/module_manifest.rs), [authority table](../../crates/proteus-module-protocol/src/authority.rs), config и adapters задают host-defined набор | Новое семейство контрактов пока требует согласованного изменения этих границ |
 
 Ненастроенная модель действительно отсутствует. Другие невыбранные services

@@ -2,7 +2,7 @@
 
 Baseline: `openai/codex` commit
 `67cc3c318dc8b5532db6ade4182b1dc6f3870889`, зафиксирован 2026-09-01.
-Этот документ описывает существующее evidence. Критерии проверки сборки
+Этот документ фиксирует историческое evidence. Упоминания Workflow Replay относятся к тому срезу и не описывают действующую поверхность Core. Критерии проверки сборки
 Codex определяются в [roadmap.md](../product/roadmap.md).
 
 ## Ordered Commentary И Final

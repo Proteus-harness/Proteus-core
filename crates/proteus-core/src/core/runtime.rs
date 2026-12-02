@@ -43,7 +43,7 @@ pub use builder::AgentRuntimeBuilder;
 pub use paths::{config_store_root, event_log_path};
 
 use execution::ExecutionAdmissionSnapshot;
-pub(crate) use history::{prepare_failed_history_update, prepare_history_update};
+use history::prepare_failed_history_update;
 pub(crate) use steering::{
     QueuedMessagesSnapshot, SteeringQueueReceipt, UserMessageReservation,
     UserMessageReservationAttempt,

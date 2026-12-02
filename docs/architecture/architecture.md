@@ -286,9 +286,8 @@ git_status
 model и не читает history. Runnable profile:
 `examples/configs/proteus.project-check.example.toml`.
 
-Canonical journal, cold history и workflow replay принимают его Turn без model
-records. Replay повторяет controller на записанных tool outcomes, включая
-approval и ошибку инструмента; исходные tools и model provider не создаются.
+Canonical journal и cold history принимают его Turn без model records. При
+чтении сохранённых tool outcomes инструменты повторно не запускаются.
 
 `AppConfig` без `active_provider` собирается без model export. Ошибка тестов
 возвращается с выводом команды; при настроенной модели controller добавляет
@@ -380,8 +379,7 @@ InvocationRef не взаимозаменяемы; broker lineage не пере�
 | Memory | Module-owned durable storage с tools записи/чтения и optional context provider | Не chat history и не generic checkpoint store |
 | `RuntimeSnapshot` | Coherent assembly/config/registry snapshot для хода | Не continuation snapshot вычисления |
 
-Prompt replay повторяет один сохранённый provider-neutral model request;
-workflow replay заново запускает Workflow с записанными model/tool outcomes.
+Prompt replay повторяет один сохранённый provider-neutral model request.
 Core записывает typed origin model exchange (`direct`/`auxiliary`) и
 `OperationOwner` на host callback boundary отдельно от `ExecutionScope` и
 provider request. Workflow-owned exchanges составляют последовательность

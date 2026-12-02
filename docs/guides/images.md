@@ -62,11 +62,8 @@ Local hook `codex_compact` повторяет pinned upstream: в рабочем
 сохраняется текст recent user messages, а исторические image parts удаляются.
 Image-only input сохраняет пустой текстовый anchor. Исходные refs и байты остаются
 в journal/store. Текущий ввод при pre-turn compaction добавляется после сжатия
-и сохраняет изображения. Workflow replay
-использует записанные model outcomes и не повторяет provider invocation.
-Ошибка capability validation возникает до model exchange; она сохраняется
-в `TurnSettled` и cold history. Для отказов до записи model exchange текущий
-workflow replay не имеет oracle и не подтверждает их эквивалентность.
+и сохраняет изображения. Ошибка capability validation возникает до model
+exchange; она сохраняется в `TurnSettled` и cold history.
 
 Доставка очереди передаёт canonical refs в `SteeringDelivered.images`. Live
 transcript и reconnect snapshot показывают их до settlement; Base64 в событие

@@ -15,7 +15,8 @@ pub(crate) struct PreparedHistoryUpdate {
     pub(crate) replace: bool,
 }
 
-pub(crate) fn prepare_history_update(
+#[cfg(test)]
+fn prepare_history_update(
     current_history: &[CanonicalMessage],
     persisted_user_message: &CanonicalMessage,
     new_messages: &[CanonicalMessage],

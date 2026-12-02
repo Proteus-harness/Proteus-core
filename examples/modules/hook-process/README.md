@@ -240,4 +240,4 @@ cargo run -p proteus-module-protocol --features conformance-cli --bin proteus-co
 
 Node checks проверяют перенос handlers, явные ошибки, TS loading,
 multiplexing, `BeforeContext`, model/tool callbacks и targeted cancellation. Rust integration использует настоящий
-component/slot, tool effect, canonical journal и workflow replay.
+component/slot, tool effect и canonical journal.

@@ -33,7 +33,6 @@ pub(crate) use topology::{missing_enabled_tool_messages, runtime_managed_tool, t
 mod topology_render;
 mod user_input;
 pub(crate) mod workflow_host;
-mod workflow_replay;
 
 pub use agent_control::AgentControlRuntime;
 pub(crate) use agent_control::{PROCESS_PEER_EVENTS_ENV, process_peer_observes};
@@ -106,11 +105,6 @@ pub use topology_render::{
     render_topology_runtime_mermaid, render_topology_runtime_path, render_topology_table,
 };
 pub use user_input::HeadlessUserInputTransport;
-pub use workflow_replay::{
-    WORKFLOW_REPLAY_REPORT_SCHEMA_VERSION, WorkflowReplayComparison, WorkflowReplayCounts,
-    WorkflowReplayOptions, WorkflowReplayOutcome, WorkflowReplayReport, WorkflowReplaySource,
-    replay_workflow,
-};
 
 pub(crate) use approval::{CachedApprovalTransport, ChannelApprovalTransport, PendingApproval};
 pub(crate) use assembly::catalog_module_source;
@@ -121,7 +115,7 @@ pub(crate) use module_catalog::{ModuleBuildContext, PolicyBuildContext};
 pub(crate) use permission_mode::ModeAwarePolicy;
 pub(crate) use runtime::{
     QueuedMessagesSnapshot, ReservedRunCompletion, SteeringQueueReceipt, UserMessageReservation,
-    UserMessageReservationAttempt, prepare_failed_history_update, prepare_history_update,
+    UserMessageReservationAttempt,
 };
 pub(crate) use tool_orchestrator::ToolOrchestrator;
 pub(crate) use user_input::{

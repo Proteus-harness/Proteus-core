@@ -57,8 +57,8 @@ GitHub Actions запускаются вручную через `workflow_dispat
 | Component sandbox/OS launch | Реальные Rust/Python workers: grants, protected fixture вне grants, network deny, teardown descendants и fail-closed; config → registry/tool в `component_sandbox` |
 | Module implementation | Module target; реальный invocation при изменении process boundary или side effects |
 | Tool/policy | Поведение tool и общий registry/policy/approval path по изменённой ветке |
-| Session storage | Оба backend через один контракт; durable ACK/потеря ACK, lease/restart, fixed-prefix paging, corruption, metadata CAS; Core cold resume и replay |
-| Workflow/runtime | Canonical journal и replay в поддержанной границе; cold history/terminal при изменении recovery |
+| Session storage | Оба backend через один контракт; durable ACK/потеря ACK, lease/restart, fixed-prefix paging, corruption, metadata CAS; Core cold resume |
+| Workflow/runtime | Canonical journal и проверка живого исполнения; cold history/terminal при изменении recovery |
 | Agent control | Real process peers, адресная доставка/отмена и независимые child configs |
 | HTTP/session | Затронутые handlers; reconnect/cold history/auth/SSE при изменении этих границ |
 | MCP/ACP | Реальный stdio peer; prompt/tools/approval/cancel и cold history по изменению |
@@ -215,11 +215,8 @@ performance probes, описанные ниже, а не новый обязат
 
 ### Process И Modules
 
-Context build проверяют `proteus-core --lib bound_context`,
-`core::session_journal::context_tests` и `workflow_replay::tests::context_builds`:
-общая запись прямого/host вызова, model-free success/error, full bundle и цепочка
-ошибки, concurrent inputs, лишний/изменённый/пропущенный вызов даже при caught
-error, pending и cold read после interruption. Process wire/authority не меняются;
+Запись и восстановление context build проверяют `proteus-core --lib bound_context`
+и `core::session_journal::context_tests`. Process wire/authority не меняются;
 подмена context implementation продолжает проверяться `module_swap` и profile swap.
 
 | Граница | Target / исходники |
@@ -231,12 +228,12 @@ error, pending и cold read после interruption. Process wire/authority не
 | Подмена implementation, structural absence, shared component и failure/restart | [`proteus-core --test module_swap`](../../crates/proteus-core/tests/module_swap.rs) |
 | Rust worker SDK: framing, typed tool, errors, reentrancy, cancellation и закрытие transport | `proteus-module-sdk --test worker`; внешний executable — [rust-tool smoke](../../examples/modules/rust-tool/README.md) |
 | Reference exports, descriptors, tools и callbacks | [`proteus-reference-module --test conformance`](https://github.com/Proteus-harness/Proteus-modules/blob/main/components/process-module/tests/conformance.rs) |
-| Ordered hooks, actual effect и следующий живой turn после interruption, replay Success/Error | [`proteus-core --test hook_runtime`](../../crates/proteus-core/tests/hook_runtime.rs) |
-| JS/TS hook SDK, перенос handlers, multiplexing и targeted cancel | `node --test examples/modules/hook-process/tests/*.test.mjs`; настоящие slot/journal/replay — `hook_runtime::js_ports` и `hook_runtime::review` |
+| Ordered hooks, actual effect и следующий живой turn после interruption и recorded Success/Error | [`proteus-core --test hook_runtime`](../../crates/proteus-core/tests/hook_runtime.rs) |
+| JS/TS hook SDK, перенос handlers, multiplexing и targeted cancel | `node --test examples/modules/hook-process/tests/*.test.mjs`; настоящие slot/journal — `hook_runtime::js_ports` и `hook_runtime::review` |
 | Model process, catalog/quota/local input estimates и cancellation | `proteus-core --test model_process`, `proteus-reference-module --test model_exports` |
 | Skills/MCP/Agent Plugins management и автоподхват профиля | `proteus-core --lib app_server::http::tests::addons`, `app_server::profile_watch`, `core::agent_plugins`; загрузка и фильтрация — `skill-pack` |
 | Execution attribution и операции без chat identity | `proteus-core --test execution_boundary`, `core::runtime::tests::execution`, `core::bound_model`, `core::bound_tools` |
-| Один process с callback-связанными exports и journal/replay | `proteus-reference-module --test topology_journal` |
+| Один process с callback-связанными exports и journal | `proteus-reference-module --test topology_journal` |
 | Patch transaction через заменяемые process tools | `proteus-reference-module --test patch_transaction`; runtime workdir/freeform — `module_swap::patch` |
 
 Для изменения restricted launcher Linux gate использует настоящий `/usr/bin/bwrap`;
@@ -299,15 +296,11 @@ Conformance CLI без probe проверяет handshake, но не повед�
 Для runtime-поведения источник истины — canonical journal:
 
 - prompt replay сверяет post-shaping model request;
-- workflow replay сверяет orchestration на записанных outcomes;
 - cold `/history` подтверждает durable projection;
 - `TurnSettled` фиксирует terminal state.
 
-Workflow replay поддерживает root `Success`/`Error` в описанной
-[границе](../architecture/canonical-turn-data.md#workflow-replay-v0).
-Внешние `Canceled`/`Timeout` проверяются через settlement и cold history.
-Replay должен обходиться без исходного model/tool effect и не менять source
-journal. Для checkpoints проверяются history revision, точный
+Исходы хода проверяются через settlement и cold history. Чтение не должно
+повторять вызовы модели или инструментов либо менять исходный журнал. Для checkpoints проверяются history revision, точный
 `execution_call`, выбранные results и их положение относительно model/tool
 facts; совпавший final output не заменяет эти проверки.
 
@@ -315,7 +308,7 @@ facts; совпавший final output не заменяет эти провер
 |---|---|
 | History, settlement, recovery, redaction | `proteus-core --lib core::session_journal`, `core::session_store`, `core::runtime` |
 | Единственный OS writer | `proteus-core --test session_writer_lock` |
-| Prompt/workflow replay | `proteus-core --lib core::prompt_replay`, `core::workflow_replay` |
+| Prompt replay | `proteus-core --lib core::prompt_replay` |
 | Codex stream/retry/tool progress/cold resume | `proteus-reference-module --test codex_model_resume` |
 | Context preparation и совместимость стратегий | `codex-context-preparation`, `context-pack`, module targets `codex_compaction`, `context_preparation_interop` |
 | Model-free controller | `coding-workflow project_check`, module target `project_check_workflow` |
@@ -432,7 +425,7 @@ Core на reference crates. Shell fixtures разбирают JSON-RPC id JSON-�
 ## Ordered Hook Evidence
 
 `hook_runtime` проверяет реальные process hooks: изменение instructions и
-результатов tools, pre-tool block, ошибки, отмену и workflow replay.
+результатов tools, pre-tool block, ошибки, отмену и сохранение записей.
 Подготовка Codex/Python history проверяется существующими runtime targets.
 
 DCP отложен: общий gate не устанавливает его npm dependencies и не запускает
@@ -451,8 +444,7 @@ User-only tool не попадает в model catalog и отклоняется 
 Отбор tools через `BeforeToolSelection` проверяется существующим
 `module_swap::tool_selection`: реальные Rust/Python hooks, ordered narrowing,
 metadata, запрещённое восстановление ранее скрытого tool и неизменность specs.
-Workflow replay сверяет полный selection input и outcome, включая failure
-без следующего model request и schemas скрытых tools. Standalone selection
+Standalone selection
 проверяет отсутствие модели/conversation и общий policy/cancellation path.
 
 Для `hook/v8` проверяются strict DTO/response validation, одинаковая authority
@@ -460,10 +452,9 @@ Workflow replay сверяет полный selection input и outcome, вклю
 Boundary chain покрывает A→B/B→A, pre-effect failure, actual tool outcome
 при post-effect failure, targeted cancellation и component restart. Config
 builder roundtrip сохраняет order при изменении других slots. Изменение model
-request/tool result проверяется canonical journal и workflow replay в
-поддержанной границе; записанные transformed outcomes не применяются повторно.
+request/tool result проверяется через canonical journal; чтение истории не
+применяет записанные transformed outcomes повторно.
 `context_preparation_interop` проверяет model-aware Codex и model-free Python с
 nullable request и detached attribution. Failed/unchanged preparation также
-сохраняет hook trace и owner/parent tree дочерних операций; replay потребляет
-его ровно один раз, без требования changed checkpoint. Объём production gate
+сохраняет hook trace и owner/parent tree дочерних операций без требования changed checkpoint. Объём production gate
 для новой общей границы остаётся full workspace плюс `module_swap`.

@@ -446,9 +446,8 @@ override применяется общий workflow budget с запасом 100
 либо 30000 мс при отключённом workflow timeout. Outer deadline и cancellation
 ограничивают дочернюю работу независимо от export budget. Snapshot и порядок handlers неизменны в пределах хода.
 
-Workflow replay применяет записанные responses и failures без запуска hook
-процессных модулей. Он проверяет входы и consumption traces; owner/parent tree дочерних model/tool records проверяется и потребляется
-вместе с outcome вызывающего hook/tool. Для `BeforeContext` сохраняются также
+Журнал связывает дочерние model/tool records с вызвавшим hook/tool. Для
+`BeforeContext` сохраняются также
 failed и unchanged результаты, которым не нужен changed checkpoint.
 Раздел «Анализ ходов» в настройках показывает hook traces. Пример включения —
 [`hooks.config.toml`](../../examples/configs/hooks.config.toml).
@@ -2162,7 +2161,7 @@ planning-запуска. Live `AppRun.options` содержит намерени
 snapshot восстанавливает карточку после переподключения независимо от default
 режима сессии. `Выйти` скрывает карточку в данном окне и возвращает обычный
 режим без запуска turn. Journal `TurnOpened.intent` вместе с эффективным
-config snapshot позволяет workflow replay восстановить те же входы.
+config snapshot сохраняет входы хода для диагностики.
 Если модель вызывает tool `request_user_input` или alias `AskUserQuestion`,
 app-server публикует `AppServerEvent::UserInputRequested`, UI показывает
 пошаговую карточку в transcript с question tabs для
@@ -2309,8 +2308,7 @@ session отправляет cancel и после bounded grace reset-ит/ос�
 `runtime.model_timeout_ms` исполняется в `BoundModel`: единый deadline охватывает
 запуск запроса и чтение model stream, включая provider retry/backoff. При его
 истечении journal получает terminal model error того же exchange, root turn
-завершается как `Error`, а выполненные tools сохраняются. Workflow replay
-воспроизводит эту ошибку из journal без wall-clock deadline. Внешний Cancel
+завершается как `Error`, а выполненные tools сохраняются. Внешний Cancel
 и workflow timeout остаются отдельными путями settlement `Canceled`/`Timeout`.
 
 `runtime.model_timeout_ms = 0` отключает timeout одного model request,
