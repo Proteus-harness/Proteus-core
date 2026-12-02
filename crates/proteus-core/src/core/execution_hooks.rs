@@ -1,5 +1,5 @@
 //! Ordered host-owned hook execution and durable accepted boundary facts.
-use super::config::HookSubscriptions;
+use super::{cancellation::cancel_and_settle, config::HookSubscriptions};
 use crate::{
     contracts::{
         CancellationToken, ExecutionHooks, ExecutionRecorder, ExecutionScope, HookEvent,
@@ -11,6 +11,9 @@ use crate::{
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use std::sync::{Arc, OnceLock};
+use tokio::time::{Duration, Instant, sleep_until};
+
+const TURN_SETTLED_HOOK_BUDGET: Duration = Duration::from_secs(5);
 
 pub struct RuntimeHookChain {
     handlers: Vec<(String, Arc<dyn HookHandler>)>,
@@ -80,6 +83,17 @@ impl ExecutionHooks for RuntimeHookChain {
         } else {
             super::model_call_scope::operation_cancellation(&self.scope.cancellation).child_token()
         };
+        let deadline = cleanup.then(|| Instant::now() + TURN_SETTLED_HOOK_BUDGET);
+        let stop = async {
+            if let Some(deadline) = deadline {
+                sleep_until(deadline).await;
+                "turn_settled hook chain timed out"
+            } else {
+                cancellation.cancelled().await;
+                "hook execution canceled"
+            }
+        };
+        tokio::pin!(stop);
         let mut accepted = None;
         let mut trace = HookTrace {
             owner: super::model_call_scope::current_operation_owner(),
@@ -115,20 +129,18 @@ impl ExecutionHooks for RuntimeHookChain {
             let outcome = if cancellation.is_cancelled() {
                 Err(anyhow!("hook execution canceled"))
             } else {
-                let handler_cancellation = host.cancellation.clone();
                 let invocation = super::model_call_scope::with_operation_scope(
                     crate::contracts::OperationOwner::Hook { invocation_id },
                     host.lineage.clone(),
-                    handler_cancellation.clone(),
+                    host.cancellation.clone(),
                     handler.invoke(invocation, host),
                 );
                 tokio::pin!(invocation);
                 tokio::select! {
                     biased;
-                    _ = cancellation.cancelled() => {
-                        handler_cancellation.cancel();
-                        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), &mut invocation).await;
-                        Err(anyhow!("hook execution canceled"))
+                    reason = &mut stop => {
+                        cancel_and_settle(&cancellation, &mut invocation).await;
+                        Err(anyhow!(reason))
                     },
                     result = &mut invocation => result,
                 }
@@ -207,6 +219,9 @@ impl ExecutionHooks for RuntimeHookChain {
                     if !notification {
                         self.recorder.hook_recorded(&trace).await?;
                         return Err(error);
+                    }
+                    if cleanup && cancellation.is_cancelled() {
+                        break;
                     }
                 }
             }

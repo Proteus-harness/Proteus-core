@@ -437,14 +437,17 @@ outcome. После settlement он доступен следующему turn �
 runtime без session store. Raw tool result также содержится во входе завершённого hook trace, поэтому
 replay не применяет output contribution дважды и не повторяет инструмент.
 
-`turn_started` и `turn_settled` — best-effort notifications: ошибка handler
-сохраняется в trace, следующие handlers продолжают работу, исход хода не
-меняется. Terminal notification получает вычисленный outcome перед записью
-`TurnSettled`; даже при cancellation/timeout она имеет отдельный bounded
-cleanup token. Каждый process export ограничен своим `timeout_ms`; без
-override применяется общий workflow budget с запасом 1000 мс на settlement,
-либо 30000 мс при отключённом workflow timeout. Outer deadline и cancellation
-ограничивают дочернюю работу независимо от export budget. Snapshot и порядок handlers неизменны в пределах хода.
+`turn_started` и `turn_settled` уведомляют обработчики о ходе. Хост сохраняет ошибку
+отдельного обработчика в hook trace и продолжает цепочку. Для `turn_settled`
+у всех обработчиков вместе есть 5 секунд, в том числе после отмены или тайм-аута
+основной работы. Когда срок истёк, хост отменяет текущий вызов и даёт адаптеру
+до 500 мс на завершение. Ошибка тайм-аута попадает в trace, остальные обработчики
+пропускаются. Затем хост записывает исходный результат хода в `TurnSettled`.
+Ожидание подтверждения записей хранилищем учитывается отдельно.
+
+У каждого process export также действует его `timeout_ms`. По умолчанию это
+срок workflow плюс 1000 мс или 30000 мс при отключённом тайм-ауте workflow.
+Состав и порядок обработчиков определяет snapshot хода.
 
 Журнал связывает дочерние model/tool records с вызвавшим hook/tool. Для
 `BeforeContext` сохраняются также

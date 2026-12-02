@@ -22,6 +22,7 @@ mod execution;
 mod interruption;
 mod reasoning_reload;
 mod resume_cache;
+mod settlement;
 mod snapshot_atomicity;
 mod steering_integration;
 mod tool_admission;

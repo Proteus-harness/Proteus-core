@@ -5,6 +5,7 @@ mod assembly;
 mod bound_context;
 mod bound_model;
 mod bound_tools;
+mod cancellation;
 mod config;
 mod context_preparation;
 pub(crate) use config::{CONFIG_BUILDER_OVERLAY, config_files};

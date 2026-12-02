@@ -1,11 +1,11 @@
 //! Invocation timing, cancellation settlement, and bound extension callbacks.
 use super::*;
+use crate::core::cancellation::cancel_and_settle;
 use std::{
     future,
     time::{Duration, Instant},
 };
-use tokio::time::{sleep, timeout};
-const CANCELLATION_SETTLEMENT_GRACE: Duration = Duration::from_millis(500);
+use tokio::time::sleep;
 impl BoundTools {
     pub(super) async fn invoke_allowed<F>(
         &self,
@@ -95,11 +95,7 @@ impl BoundTools {
                     .with_metadata(json!({ "tool": call.name })),
             },
             InvocationOutcome::TimedOut => {
-                tool_cancellation.cancel();
-                // Keep polling process-backed tools long enough for the
-                // invocation handle to forward protocol cancel and settle.
-                // A tool that ignores cancellation is still bounded here.
-                let _ = timeout(CANCELLATION_SETTLEMENT_GRACE, &mut invocation).await;
+                cancel_and_settle(&tool_cancellation, &mut invocation).await;
                 ToolResult::error(
                     call.id.clone(),
                     format!("tool timed out after {timeout_ms}ms"),
@@ -111,8 +107,7 @@ impl BoundTools {
                 }))
             }
             InvocationOutcome::Canceled => {
-                tool_cancellation.cancel();
-                let _ = timeout(CANCELLATION_SETTLEMENT_GRACE, &mut invocation).await;
+                cancel_and_settle(&tool_cancellation, &mut invocation).await;
                 ToolResult::error(call.id.clone(), "tool call canceled").with_metadata(json!({
                     "tool": call.name,
                     "canceled": true,
