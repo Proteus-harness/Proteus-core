@@ -367,7 +367,12 @@ async fn execute_tool_batch(
     task: &AgentTask,
     calls: Vec<ToolCall>,
 ) -> Result<Vec<ToolResult>> {
-    let specs = host.visible_tools(task.cwd.clone())?;
+    host.ensure_active()?;
+    // A batch needs scheduling metadata only for its own names. Full discovery
+    // would synchronously query policy for every enabled but uncalled tool.
+    let specs = host
+        .detached_tools()
+        .visible_specs_for(&task.cwd, calls.iter().map(|call| call.name.as_str()));
     let parallel = |call: &ToolCall| {
         specs
             .iter()
@@ -437,3 +442,7 @@ mod selection_tests;
 #[cfg(test)]
 #[path = "workflow_host/event_tests.rs"]
 mod event_tests;
+
+#[cfg(test)]
+#[path = "workflow_host/batch_tests.rs"]
+mod batch_tests;

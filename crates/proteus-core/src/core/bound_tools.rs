@@ -195,25 +195,49 @@ impl BoundTools {
         self.registry
             .specs()
             .into_iter()
-            .filter(|spec| {
-                if !self
-                    .registry
-                    .get(&spec.name)
-                    .is_some_and(|tool| tool.model_visible())
-                {
-                    return false;
-                }
-                visibility_decision_allows(
-                    spec,
-                    self.policy
-                        .evaluate_visibility(&PolicyVisibilityContext::new(
-                            cwd.to_path_buf(),
-                            spec.clone(),
-                        )),
-                    self.approval.can_request_approval(),
-                )
-            })
+            .filter(|spec| self.spec_is_visible(cwd, spec))
             .collect()
+    }
+
+    /// Capture only the distinct names needed by a batch's scheduling decision.
+    /// This is the same model-visibility gate as the full discovery catalog;
+    /// execution still performs fresh argument and policy checks per call.
+    pub(crate) fn visible_specs_for<'a>(
+        &self,
+        cwd: &Path,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<ToolSpec> {
+        let mut names = names.into_iter().collect::<Vec<_>>();
+        names.sort_unstable();
+        names.dedup();
+        let specs = names
+            .into_iter()
+            .filter_map(|name| {
+                let spec = self.registry.spec(name).ok()?;
+                // A changed identity cannot grant parallel scheduling to the
+                // registry entry captured under the original name.
+                (spec.name == name).then_some(spec)
+            })
+            .collect::<Vec<_>>();
+        specs
+            .into_iter()
+            .filter(|spec| self.spec_is_visible(cwd, spec))
+            .collect()
+    }
+
+    fn spec_is_visible(&self, cwd: &Path, spec: &ToolSpec) -> bool {
+        self.registry
+            .get(&spec.name)
+            .is_some_and(|tool| tool.model_visible())
+            && visibility_decision_allows(
+                spec,
+                self.policy
+                    .evaluate_visibility(&PolicyVisibilityContext::new(
+                        cwd.to_path_buf(),
+                        spec.clone(),
+                    )),
+                self.approval.can_request_approval(),
+            )
     }
 
     pub(crate) fn validate_model_tools(&self, tools: &[ToolSpec], cwd: &Path) -> Result<()> {

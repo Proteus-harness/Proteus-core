@@ -31,3 +31,27 @@ cargo run --locked --release -p proteus-core --example tool_registry_cost -- 200
 с runtime-замером. Указывайте median по независимым запускам, число повторов
 и состояние кэша. Число элементов каталога должно соответствовать реальной
 конфигурации; 1024 — проверка масштабирования, а не оценка обычного профиля.
+
+## Планирование пачки с процессной policy
+
+```sh
+python3 scripts/test.py -p proteus-core --lib core::workflow_host::batch_tests::benchmark::batch_process_policy_cost -- --ignored --exact --nocapture --test-threads=1
+```
+
+Этот отдельный ignored probe вызывает настоящий `WorkflowHostRuntime`,
+`ProcessApprovalPolicy`, v3 broker и `policy.py` через pipe. В Python нет
+искусственных задержек или файлового логирования каждого вызова. Два
+синтетических инструмента возвращают `done`; проверяется результат каждого
+вызова и отдельно считаются visibility RPC, execution policy RPC и реальные
+invocations. Наборы содержат 16, 64 и 256 tools, вызваны два различных имени.
+Handshake, построение каталога и одна прогревающая пачка исключены из времени.
+
+По умолчанию измеряется 3 samples по 10 пачек. Настройки стенда:
+`PROTEUS_BENCH_BATCH_ITERATIONS` и `PROTEUS_BENCH_BATCH_SAMPLES`. Строки
+`BATCH_POLICY_BENCH` содержат JSON. Профиль — тот, с которым собран тестовый
+бинарник; команда выше использует обычный test profile. Его нельзя называть
+release без явной сборки с `--release` и проверки Cargo artifacts.
+Это время синтетической host/policy границы: tool-процессы, persisted journal,
+модель и UI в замер не входят. Для изоляции второго изменения сравнивайте
+вариант с одним COW registry с вариантом COW + ограничение visibility запросов;
+файлы стенда и Python runtime должны быть идентичны.

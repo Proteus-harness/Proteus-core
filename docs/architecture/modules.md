@@ -429,6 +429,16 @@ host-owned `ExecutionAttribution`: обязательный `ExecutionId` и opt
 изменившаяся схема не заменяется старой. Стоимость этой границы измеряет
 [синтетический стенд привязки tools](../../examples/performance/tool-registry/README.md).
 
+Для планирования `host.tools.execute_batch` Core запрашивает свежие specs и
+visibility только для различных имён из самой пачки, в порядке имён. Повтор
+имени использует тот же снимок scheduling metadata внутри пачки; следующая
+пачка заново проверяет spec и visibility. Полное discovery по-прежнему проверяет
+весь выбранный каталог. Неизвестные, user-only и policy-hidden инструменты
+не получают parallel scheduling; последовательные вызовы разделяют группы,
+а `task` сохраняет отдельную проверку роли. Каждый вызов независимо проходит
+обычные validation, policy, approval, timeout, cancellation и запись результата.
+Запрос visibility для неиспользуемого имени больше не задерживает эту пачку.
+
 `reference.tools` агрегирует:
 
 - file tools: `read_file`, `read_many_files`, `list_dir`, `find_files`,
