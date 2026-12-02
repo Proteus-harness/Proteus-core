@@ -22,7 +22,7 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def config(module, delay_ms):
+def config(module, delay_ms, storage):
     command = json.dumps(str(module))
     return f'''active_provider = "fake"
 [providers.fake]
@@ -33,7 +33,11 @@ stream = true
 workflow = "coding.codex_loop"
 context = "codex_context"
 policy = "allow_all"
+session_storage = "jsonl"
 hooks = ["codex_compact"]
+[components.session-storage]
+command = {json.dumps(str(storage))}
+[components.session-storage.exports.session_storage.jsonl]
 [components.reference-model]
 command = {command}
 [components.reference-model.exports.model.fake]
@@ -66,50 +70,89 @@ path = ".proteus/events.jsonl"
 '''
 
 
-def verified_journals(binary, work, env, peers, rounds):
+def verified_journals(work, observations, peers, rounds, expected_payload):
     journals = sorted((work/'config/sessions').rglob('journal.jsonl'))
     assert len(journals) == peers, f'{len(journals)} journals, expected {peers}'
-    result = []
-    for index, journal in enumerate(journals):
-        before = digest(journal)
-        records = [json.loads(line) for line in journal.read_text().splitlines()]
-        settled = [r for r in records if r.get('kind') == 'turn_settled']
-        assert len(settled) == rounds, f'{len(settled)} settled turns, expected {rounds}'
-        for turn_index, record in enumerate(settled):
-            command = [str(binary), '--config', str(work/'config/configs/peer.toml'),
-                       '--cwd', str(work/'workspace'), 'replay', 'workflow', str(journal),
-                       '--turn-id', record['turn_id'], '--json']
-            replay = subprocess.run(command, cwd=work/'workspace', env=env,
-                                    capture_output=True, text=True, timeout=120)
-            (work/f'replay-{index}-{turn_index}.log').write_text(replay.stdout+replay.stderr)
-            assert replay.returncode == 0, f'replay failed: {replay.stderr[-1500:]}'
-            payload = json.loads(replay.stdout)
-            assert payload['comparison']['matched'], payload
-            assert payload['source_journal_unchanged'] and before == digest(journal)
+    result, seen_sessions, verified_turns = [], set(), set()
+    expected_answer = f'Fake final answer after tool result:\n{expected_payload}'
+    for journal in journals:
+        original = hashlib.sha256()
+        opened, settled, owners = set(), set(), set()
+        with journal.open('rb') as stream:
+            for line in stream:
+                original.update(line)
+                record = json.loads(line)
+                owner = (record['session_id'], record['thread_id'])
+                owners.add(owner)
+                key = (*owner, record['turn_id'])
+                if record['kind'] == 'turn_opened':
+                    assert key[-1] and key not in opened, 'duplicate or missing opened turn'
+                    opened.add(key)
+                elif record['kind'] == 'turn_settled':
+                    assert key in opened and key not in settled, 'settlement without one open turn'
+                    # The fixture response is <=128 KiB and the JSONL worker
+                    # stores these bounded settlements inline.
+                    stored = record['payload']
+                    assert stored['storage'] == 'inline', 'expected inline synthetic settlement'
+                    value = stored['value']
+                    assert value['status'] == 'success' and value['error'] is None
+                    assert value['output']['text'] == expected_answer, 'incorrect persisted answer'
+                    settled.add(key)
+        assert len(owners) == 1, 'journal must belong to exactly one peer session and thread'
+        session, _ = owners.pop()
+        assert session not in seen_sessions, 'duplicate peer session'
+        seen_sessions.add(session)
+        assert opened == settled and len(settled) == rounds, f'expected {rounds} settled turns'
+        for key in settled:
+            events = observations.get(key, [])
+            assert [kind for kind, _ in events] == [
+                'ModelRequestPrepared', 'ToolCallRequested', 'ToolFinished',
+                'ModelResponseReceived', 'ModelRequestPrepared', 'ModelResponseReceived', 'TurnFinished',
+            ], 'unexpected model/tool/turn sequence'
+            call = events[1][1]['call']
+            tool = events[2][1]['result']
+            assert call['name'] == 'read_file' and call['args'] == {'path': 'payload.txt'}
+            assert tool['call_id'] == call['id'] and tool['ok'], 'incorrect tool call result'
+            assert tool['output'] == expected_payload, 'incorrect tool payload'
+            assert events[-1][1]['output']['text'] == expected_answer, 'incorrect final answer'
+        verified_turns.update(settled)
+        before = original.hexdigest()
+        assert before == digest(journal), 'verification changed journal bytes'
         result.append(dict(bytes=journal.stat().st_size, sha256=before,
-                           settled_turns=len(settled), replay_matched=True))
+                           settled_turns=len(settled), recorded_round_trips=len(settled)))
+    assert verified_turns == observations.keys(), 'runtime turns differ from journal settlements'
     return result
 
 
-def model_overlap(work, peers):
-    records = [json.loads(line) for line in (work/'config/.proteus/events.jsonl').read_text().splitlines()]
+def runtime_observations(work, peers):
+    observations, model_events = {}, []
+    kinds = {'ModelRequestPrepared', 'ModelResponseReceived', 'ToolCallRequested', 'ToolFinished', 'TurnFinished'}
+    model_kinds = {'ModelRequestPrepared', 'ModelResponseReceived'}
+    # Preserve append order per turn. Only model timestamps are needed for overlap.
+    with (work/'config/.proteus/events.jsonl').open() as stream:
+        for line in stream:
+            record = json.loads(line)
+            kind, value = next(iter(record['event'].items()))
+            if kind in kinds:
+                key = (record['session_id'], record['thread_id'], record['turn_id'])
+                observations.setdefault(key, []).append((kind, value))
+                if kind in model_kinds:
+                    model_events.append((record['timestamp_ms'], key[:2], kind))
     active = set()
     maximum = 0
     calls = 0
-    # timestamp_ms is wall-clock time shared by the local processes. Preserve
-    # append order for ties; each individual peer's request/response order holds.
-    for record in sorted(records,key=lambda record:record['timestamp_ms']):
-        key = (record['session_id'],record['thread_id'])
-        if 'ModelRequestPrepared' in record['event']:
+    # Wall-clock time is shared by local processes; keep append order for ties.
+    for _, key, kind in sorted(model_events, key=lambda event: event[0]):
+        if kind == 'ModelRequestPrepared':
             assert key not in active, 'overlapping requests inside one sequential fake peer'
             active.add(key)
             calls += 1
             maximum = max(maximum,len(active))
-        elif 'ModelResponseReceived' in record['event']:
+        else:
             assert key in active, 'response without a request'
             active.remove(key)
     assert not active and maximum == peers, f'only {maximum}/{peers} concurrent model calls'
-    return dict(maximum_in_flight=maximum,model_calls=calls)
+    return observations, dict(maximum_in_flight=maximum,model_calls=calls)
 
 
 def cleanup(process, tree):
@@ -144,7 +187,7 @@ def measure(args, peers, repeat):
     (workspace/'payload.txt').write_text(payload)
     (workspace/'AGENTS.md').write_text('Synthetic local resource benchmark.\n')
     profile = configs/'peer.toml'
-    profile.write_text(config(args.module, args.delay_ms))
+    profile.write_text(config(args.module, args.delay_ms, args.storage))
     idle_cap = peers if args.idle_cap is None else args.idle_cap
     driver_input = dict(binary=str(args.binary),config=str(profile),workspace=str(workspace),
                         peers=peers,rounds=args.rounds,idle_cap=idle_cap)
@@ -192,8 +235,8 @@ def measure(args, peers, repeat):
     assert any(e['phase']=='done' for e in events), 'missing driver completion'
     last = tree.sample()
     assert not last['processes'], 'owned descendants survived driver teardown'
-    verification = verified_journals(args.binary,work,env,peers,args.rounds)
-    overlap = model_overlap(work,peers)
+    observations, overlap = runtime_observations(work,peers)
+    verification = verified_journals(work,observations,peers,args.rounds,payload)
     assert overlap['model_calls']==peers*args.rounds*2, overlap
     resident = [s['pss_swap_kib'] for s in samples if s['phase']=='resident_idle']
     teardown = [s['pss_swap_kib'] for s in samples if s['phase']=='teardown']
@@ -212,6 +255,7 @@ def main():
     parser.add_argument('--driver',type=Path,default=ROOT/'target/release/examples/multiagent_perf')
     parser.add_argument('--binary',type=Path,required=True)
     parser.add_argument('--module',type=Path,required=True)
+    parser.add_argument('--storage',type=Path,help='JSONL worker (default: beside --module)')
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--counts',type=int,nargs='+',default=[1,5,10])
     parser.add_argument('--rounds',type=int,default=3)
@@ -223,9 +267,11 @@ def main():
     parser.add_argument('--timeout',type=int,default=180)
     parser.add_argument('--max-pss-mib',type=int,default=4096)
     args = parser.parse_args()
-    for key in ('driver','binary','module'):
+    if args.storage is None:
+        args.storage = args.module.parent/'proteus-session-storage-module'
+    for key in ('driver','binary','module','storage'):
         path = getattr(args,key).resolve()
-        assert path.is_file(),path
+        assert path.is_file() and os.access(path, os.X_OK),path
         setattr(args,key,path)
     args.output=args.output.resolve()
     assert all(1<=count<=10 for count in args.counts)
@@ -235,7 +281,7 @@ def main():
     if args.output.exists() and any(args.output.iterdir()):
         raise FileExistsError(f"refusing to overwrite evidence: {args.output}")
     args.output.mkdir(parents=True,exist_ok=True)
-    manifest={key:dict(path=str(getattr(args,key)),sha256=digest(getattr(args,key))) for key in ('driver','binary','module')}
+    manifest={key:dict(path=str(getattr(args,key)),sha256=digest(getattr(args,key))) for key in ('driver','binary','module','storage')}
     (args.output/'binaries.json').write_text(json.dumps(manifest,indent=2)+'\n')
     results=[]
     for repeat in range(args.repeats):

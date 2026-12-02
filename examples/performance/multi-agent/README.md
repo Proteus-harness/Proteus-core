@@ -12,12 +12,14 @@ CARGO_BUILD_JOBS=2 cargo build --locked --release -p proteus-core --example mult
 python3 examples/performance/multi-agent/run.py \
   --binary /absolute/before/bin/proteus \
   --module /absolute/before/bin/proteus-reference-module \
+  --storage /absolute/before/bin/proteus-session-storage-module \
   --output target/performance/multi-agent/before
 ```
 
-Для `after` передайте другую пару executables и новый `--output`, оставив
-**тот же driver**, параметры и входные данные. Скрипт сохраняет SHA256 всех трёх
-executables, полный config, payload, события этапов, выборки и результаты replay.
+Для `after` передайте соответствующие Core, reference и JSONL executables и новый `--output`, оставив
+**тот же driver**, параметры и входные данные. Скрипт сохраняет SHA256 всех четырёх
+executables Core, driver, reference и JSONL, полный config, payload, события этапов и выборки.
+Если `--storage` не задан, JSONL worker ищется рядом с `--module`.
 Он отказывается перезаписывать существующую папку случая.
 
 По умолчанию запускаются 1, 5 и 10 peers, по три последовательных хода каждого:
@@ -36,8 +38,10 @@ executables, полный config, payload, события этапов, выбо
   первого terminal result; event log дополнительно подтверждает максимум
   одновременно ожидающих model calls и ровно два model calls на ход;
 - затем измеряются resident idle и teardown. Журнал каждой сессии содержит
-  ожидаемое число settled turns; каждый ход проходит workflow replay с явным
-  `--turn-id` без изменения source.
+  ровно ожидаемые открытые и завершённые ходы. Они сверяются по
+  session/thread/turn с исходными событиями Core: два вызова модели, один
+  успешный `read_file` с точным содержимым и окончательный ответ с тем же
+  содержимым. Проверка только читает данные, не повторяет выполнение workflow.
 
 Лимиты global/role выставлены в 10. Resident cap по умолчанию равен числу peers,
 чтобы все задачи можно было продолжить во втором и третьем ходе. Это **явное
@@ -63,7 +67,7 @@ python3 examples/performance/multi-agent/run.py \
 - CPU seconds, minor/major faults и последние наблюдавшиеся `/proc/PID/io`
   counters всех процессов, включая завершившиеся;
 - отметки времени до каждого model-produced tool call, полного readiness и settlement;
-- размер и digest canonical journals, результат replay.
+- размер и digest canonical journals, количество проверенных ходов.
 
 Выборки по умолчанию идут раз в 200 мс. Sampled peak — нижняя оценка пика;
 последние counters могут пропустить финальные операции короткоживущего процесса.
