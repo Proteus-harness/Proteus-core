@@ -3,7 +3,7 @@ use proteus_contracts::contracts::SESSION_STORAGE_MAX_CACHE_BYTES;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{PAGE_ROWS, RemoteCacheSource, RemoteSessionStore, read_content};
-use crate::core::session_store::json_size::encoded_len;
+use crate::json_size::encoded_len;
 
 mod packs;
 use packs::{LeafScratch, PackRef, PendingPack};

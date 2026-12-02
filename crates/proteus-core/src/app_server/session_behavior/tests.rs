@@ -526,3 +526,38 @@ async fn legacy_client_can_set_auto_without_it_becoming_a_default_choice() {
     assert_eq!(server.permission_mode().await, PermissionMode::FullAccess);
     server.shutdown().await;
 }
+
+#[test]
+fn metadata_value_matches_old_encoding_at_the_byte_limit() {
+    for selection in [
+        Selection::default(),
+        Selection {
+            selected: Some("режим 🦀 \n\t\0\\\"".into()),
+            permission_override: Some(PermissionMode::Plan),
+        },
+    ] {
+        let binding = "путь/\"🦀\n";
+        let old = |binding: &str| {
+            serde_json::to_vec(&Stored {
+                binding: binding.into(),
+                selection: &selection,
+            })
+            .unwrap()
+        };
+        let binding = format!("{binding}{}", "x".repeat(MAX_BYTES - old(binding).len()));
+        let bytes = old(&binding);
+        assert_eq!(bytes.len(), MAX_BYTES);
+        assert_eq!(
+            selection_value(binding.clone(), &selection).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        );
+        let oversized = format!("{binding}x");
+        assert_eq!(old(&oversized).len(), MAX_BYTES + 1);
+        assert_eq!(
+            selection_value(oversized, &selection)
+                .unwrap_err()
+                .to_string(),
+            "behavior selection exceeds its size limit"
+        );
+    }
+}

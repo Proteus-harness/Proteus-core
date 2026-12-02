@@ -8,7 +8,7 @@ use serde_json::Value;
 const NULL_JSON_BYTES: usize = b"null".len();
 
 fn json_bytes(value: &impl serde::Serialize) -> usize {
-    super::json_size::encoded_len(value, usize::MAX).unwrap_or_default()
+    crate::json_size::encoded_len(value, usize::MAX).unwrap_or_default()
 }
 
 // Null is the canonical default metadata; its JSON representation is literal.

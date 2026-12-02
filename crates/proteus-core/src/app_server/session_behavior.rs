@@ -12,7 +12,7 @@ use crate::{
 };
 
 const FILE: &str = "behavior-selection.json";
-const MAX_BYTES: u64 = 16 * 1024;
+const MAX_BYTES: usize = 16 * 1024;
 pub(super) const DEFAULT: &str = "_default";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,9 +24,9 @@ pub(super) struct Selection {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Stored {
+struct Stored<S = Selection> {
     binding: String,
-    selection: Selection,
+    selection: S,
 }
 
 fn binding(server: &AppServerHandle) -> Result<String> {
@@ -109,25 +109,24 @@ pub(super) async fn prepare(
     }
 }
 
-fn selection_bytes(server: &AppServerHandle, selected: &Selection) -> Result<Vec<u8>> {
-    let bytes = serde_json::to_vec(&Stored {
-        binding: binding(server)?,
-        selection: selected.clone(),
-    })?;
+fn selection_value(binding: String, selected: &Selection) -> Result<serde_json::Value> {
+    let stored = Stored {
+        binding,
+        selection: selected,
+    };
     ensure!(
-        bytes.len() as u64 <= MAX_BYTES,
+        crate::json_size::encoded_len(&stored, MAX_BYTES).is_some(),
         "behavior selection exceeds its size limit"
     );
-    Ok(bytes)
+    Ok(serde_json::to_value(stored)?)
 }
 
 async fn persist(server: &AppServerHandle, selected: &Selection) -> Result<()> {
     let Some(store) = server.runtime.session_store() else {
         return Ok(());
     };
-    let bytes = selection_bytes(server, selected)?;
     store
-        .write_metadata(FILE, serde_json::from_slice(&bytes)?)
+        .write_metadata(FILE, selection_value(binding(server)?, selected)?)
         .await
 }
 
@@ -145,13 +144,13 @@ where
     let Some(store) = server.runtime.session_store().filter(|_| invalidate) else {
         return Box::pin(commit()).await;
     };
-    let bytes = selection_bytes(server, &Selection::default())?;
+    let value = selection_value(binding(server)?, &Selection::default())?;
     let previous = store.read_metadata_document(FILE).await?;
     let document = store
         .compare_exchange_metadata(
             FILE.to_owned(),
             previous.as_ref().map(|document| document.etag.clone()),
-            Some(serde_json::from_slice(&bytes)?),
+            Some(value),
         )
         .await?
         .context("behavior selection write did not return a document")?;

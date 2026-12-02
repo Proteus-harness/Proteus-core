@@ -54,7 +54,7 @@ impl<C: Serialize> Packed<C, GeneratedBase64> {
             parts: "",
             calls: &self.calls,
         };
-        crate::core::session_store::json_size::encoded_len(&overhead, limit).map(|_| ())
+        crate::json_size::encoded_len(&overhead, limit).map(|_| ())
     }
 
     pub(in crate::core::session_store::remote::view) fn into_bounded_value(self) -> Option<Value> {

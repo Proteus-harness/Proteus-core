@@ -172,7 +172,7 @@ fn write_prefix_value(
 fn bounded_value(value: &impl Serialize) -> Option<Value> {
     // Reject oversized groups before building an owned Value copy. The common
     // path serializes at most one display page; larger caches remain misses.
-    crate::core::session_store::json_size::encoded_len(
+    crate::json_size::encoded_len(
         value,
         proteus_contracts::contracts::SESSION_STORAGE_MAX_CACHE_BYTES,
     )?;
