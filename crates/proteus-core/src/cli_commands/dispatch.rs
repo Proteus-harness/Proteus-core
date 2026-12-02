@@ -8,7 +8,6 @@ pub(crate) enum CliCommand<'a> {
     ToolsList,
     EvalReport(&'a str),
     PromptReplay(PromptReplayCommand),
-    WorkflowReplay(WorkflowReplayCommand),
     InspectPlan(InspectPlanFormat),
     InspectTopology(InspectTopologyFormat),
     Doctor(SessionScope),
@@ -28,13 +27,10 @@ pub(crate) fn parse_cli_command(task: &[String]) -> Result<CliCommand<'_>> {
         Some("tools") if is_tools_list_command(task) => Some(CliCommand::ToolsList),
         Some("tools") => bail!("usage: proteus [options] tools list"),
         Some("eval") => parse_eval_report_command(task)?.map(CliCommand::EvalReport),
-        Some("replay") => {
-            if let Some(command) = parse_prompt_replay_command(task)? {
-                Some(CliCommand::PromptReplay(command))
-            } else {
-                parse_workflow_replay_command(task)?.map(CliCommand::WorkflowReplay)
-            }
-        }
+        Some("replay") => Some(CliCommand::PromptReplay(
+            parse_prompt_replay_command(task)?
+                .ok_or_else(|| anyhow::anyhow!("{}", prompt_replay_usage()))?,
+        )),
         Some("inspect") => {
             if let Some(format) = parse_inspect_plan_command(task)? {
                 Some(CliCommand::InspectPlan(format))

@@ -1,6 +1,6 @@
 use super::*;
-use crate::cli_commands::{PromptReplayCommand, WorkflowReplayCommand};
-use proteus_contracts::domain::{ExchangeId, TurnId};
+use crate::cli_commands::PromptReplayCommand;
+use proteus_contracts::domain::ExchangeId;
 
 fn args(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_owned()).collect()
@@ -218,7 +218,6 @@ fn prompt_replay_command_parses_options_strictly() {
         parse_prompt_replay_command(&args(&["replay"])).expect("prompt parser"),
         None
     );
-    assert!(parse_workflow_replay_command(&args(&["replay"])).is_err());
     assert!(
         parse_prompt_replay_command(&args(&[
             "replay",
@@ -244,53 +243,21 @@ fn prompt_replay_command_parses_options_strictly() {
 }
 
 #[test]
-fn workflow_replay_command_parses_options_strictly() {
-    let turn_id: TurnId = "71a908f9-e7f2-45ce-afbf-4eaf0f4f3bad"
-        .parse()
-        .expect("turn id");
-    assert_eq!(
-        parse_workflow_replay_command(&args(&[
-            "replay",
-            "workflow",
-            "/tmp/session/journal.jsonl",
-            &format!("--turn-id={turn_id}"),
-            "--json"
-        ]))
-        .expect("parse"),
-        Some(WorkflowReplayCommand {
-            source: PathBuf::from("/tmp/session/journal.jsonl"),
-            turn_id: Some(turn_id),
-            json: true,
-        })
-    );
-    assert_eq!(
-        parse_workflow_replay_command(&args(&["replay", "workflow", "/tmp/session"]))
-            .expect("parse"),
-        Some(WorkflowReplayCommand {
-            source: PathBuf::from("/tmp/session"),
-            turn_id: None,
-            json: false,
-        })
-    );
-    assert!(
-        parse_workflow_replay_command(&args(&[
-            "replay",
-            "workflow",
-            "/tmp/session",
-            "--turn-id",
-            "bad-id"
-        ]))
-        .is_err()
-    );
-    assert!(
-        parse_workflow_replay_command(&args(&["replay", "workflow", "/tmp/session", "extra"]))
-            .is_err()
-    );
-    assert_eq!(
-        parse_workflow_replay_command(&args(&["replay", "prompt", "/tmp/session"]))
-            .expect("workflow parser ignores prompt replay"),
-        None
-    );
+fn removed_workflow_replay_does_not_fall_through_to_inference() {
+    for task in [&["replay"][..], &["replay", "workflow", "/tmp/session"][..]] {
+        match parse_cli_command(&args(task)) {
+            Err(error) => assert!(
+                error
+                    .to_string()
+                    .starts_with("usage: proteus replay prompt ")
+            ),
+            Ok(_) => panic!("reserved replay command was accepted: {task:?}"),
+        }
+    }
+    assert!(matches!(
+        parse_cli_command(&args(&["replay", "prompt", "/tmp/session"])).unwrap(),
+        CliCommand::PromptReplay(_)
+    ));
 }
 
 #[test]

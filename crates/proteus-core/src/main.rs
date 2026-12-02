@@ -24,7 +24,6 @@ mod cli_commands;
 mod cli_doctor;
 mod cli_init;
 mod cli_prompt_replay;
-mod cli_workflow_replay;
 mod process_memory;
 
 use cli_app::CliAppClient;
@@ -32,12 +31,11 @@ use cli_commands::{CliCommand, InspectPlanFormat, InspectTopologyFormat, parse_c
 #[cfg(test)]
 use cli_commands::{
     parse_app_server_http_command, parse_eval_report_command, parse_inspect_plan_command,
-    parse_inspect_topology_command, parse_prompt_replay_command, parse_workflow_replay_command,
+    parse_inspect_topology_command, parse_prompt_replay_command,
 };
 use cli_doctor::run_doctor;
 use cli_init::run_init;
 use cli_prompt_replay::run_prompt_replay;
-use cli_workflow_replay::run_workflow_replay;
 
 #[cfg(test)]
 use cli_doctor::{
@@ -154,10 +152,6 @@ async fn run_cli() -> Result<()> {
     let mut config = AppConfig::load(cli.config.as_deref()).await?;
     if let CliCommand::PromptReplay(command) = command {
         println!("{}", run_prompt_replay(&config, &cwd, command).await?);
-        return Ok(());
-    }
-    if let CliCommand::WorkflowReplay(command) = command {
-        println!("{}", run_workflow_replay(&config, command).await?);
         return Ok(());
     }
     config.permissions.mode = resolve_permission_mode(&cli, config.permissions.mode)?;

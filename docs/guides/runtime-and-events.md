@@ -42,14 +42,6 @@ cargo run --bin proteus -- --config codex replay prompt \
   [--exchange-id <id>] [--allow-hosted-tools] [--json]
 ```
 
-Side-effect-free повтор сохранённого root workflow:
-
-```bash
-cargo run --bin proteus -- --config codex replay workflow \
-  "/path/to/session-dir-or-journal.jsonl" \
-  [--turn-id <id>] [--json]
-```
-
 `init [coding|codex|full|safe]` создаёт TOML profile в default config file
 (`~/.config/Proteus-harness/configs/config.toml`) или в путь, переданный через
 `--config` (явный `.json` получает JSON). Если `--config <name>` передан как bare name, init пишет строгий
@@ -1947,75 +1939,6 @@ model, adapter, оба outcome и usage, text equality,
 adapter call. Несовпадение текста не меняет exit status само по себе:
 генерация может быть недетерминированной. Это prompt replay одного provider
 call, а не live rerun tools.
-
-## Workflow Replay
-
-Диагностическая команда `replay workflow` открывает и полностью валидирует canonical journal,
-после чего выбирает один сохранённый root turn. Без `--turn-id` допустим только
-journal с единственным turn-ом; при нескольких turns команда требует явный id
-и перечисляет доступные значения. Путь может указывать на session directory
-или прямо на `journal.jsonl`.
-
-Module ids, model/reasoning, tool specs и default permission mode берутся из
-`turn_opened.config_snapshot`. Текущий `--config` предоставляет module factory
-settings и instruction blocks, необходимые для построения записанных Workflow и
-Policy. Их process implementations запускаются; реальные model adapters,
-context providers, subagents и tool implementations не создаются: model
-responses, approval decisions и tool results последовательно подставляются из
-journal; полный context bundle или ошибка возвращаются по записанным context
-request/response facts с проверкой точного task input и однократного consumption;
-selection — по typed
-`BeforeToolSelection` trace, preparation — по typed `BeforeContext` trace. `origin`
-различает `direct` и `auxiliary`, а `OperationOwner` связывает exchange с
-workflow, hook invocation или tool call. Workflow-owned exchanges составляют
-его последовательность; дочернее дерево model/tool records проверяется и
-потребляется вместе с подставляемым outcome родителя ровно один раз.
-Summary вызовы остаются в journal для prompt replay, usage и eval. Failed и
-unchanged preparation не требуют changed checkpoint или следующего direct
-request; внутренний алгоритм hook и его side effects повторно не исполняются.
-
-Ошибки прямых model calls возвращаются как сохранённый `ModelFailure` с исходными
-`kind`, текстом и completed messages. Это позволяет workflow при replay выбрать
-ту же ветку обработки ошибки. Типизированная модельная ошибка не заменяет
-внешние runtime-owned статусы `Canceled`/`Timeout` и не эмулирует их timing.
-
-Replay идёт через обычные Workflow, `ApprovalPolicy`,
-`ToolRegistry`, agent-адаптер `ToolOrchestrator` и generic mechanism
-`BoundTools`, поэтому проверяет фактический orchestration path, но не повторяет
-provider-hosted или local tool side effects. При наличии model exchanges
-запросы проходят обычный `ModelService` с записанным model outcome. Он сравнивает
-post-shaping model requests, tool request/approval/resolution/result, changed
-compaction reports, settlement, output и итоговую history; построение финальной
-history проходит общий runtime validator. Допустимая нормализация ограничена
-заново создаваемыми message/part ids, generated inner call ids и
-`ToolResult.metadata.duration_ms`, включая зависящий от него итоговый
-`AgentOutput.metadata.context.token_estimate`.
-
-Turn без model exchanges также поддерживается: например, `coding.project_check`
-воспроизводит passing tests или остановку на tool failure по tool facts и
-settlement. Фиктивная модель не вызывается. Context build не требует последующего
-model request: успех и ошибка воспроизводятся по собственным records.
-Selection и preparation без модели воспроизводятся по записанным
-`BeforeToolSelection` и `BeforeContext` traces. Запрос
-незаписанных данных отмечается как divergence. Незаписанный model/tool call также остаётся
-divergence, даже если Workflow перехватил ошибку и вернул прежний итог.
-
-Текущий workflow replay не эмулирует root steering decorator: turn с доставленным steering или
-follow-up отклоняется fail-closed. Незавершённые context/model/tool pairs, overlap turns
-и отсутствующий snapshot также являются ошибкой выбора fixture. Terminal
-workflow `Error` поддерживается при завершённой последовательности records,
-включая сравнение явно возвращённого workflow history update.
-`Canceled`/`Timeout` принадлежат внешнему runtime control plane, момент сигнала
-не записан в journal и поэтому отклоняется до replay с указанием проверить
-canonical `TurnSettled` и cold `/history`. До и после запуска Core сравнивает
-идентичность сессии, ревизию и SHA-256 зафиксированной части журнала.
-
-Human report и JSON schema v1 (`--json`) содержат recorded/replay outcomes,
-счётчики exchanges/tools, equality итогов/history, список divergences и признак
-неизменности journal. Машинным источником результата являются
-`comparison.matched` и `comparison.issues`. Полученный `diverged` report сам по
-себе не меняет exit status; ошибки чтения, выбора или выполнения replay
-завершают команду ошибкой.
 
 ### Root-Session Steering
 

@@ -28,13 +28,5 @@ proteus --config PROFILE eval report "/path/to/session-dir"
 | Разрешение было выдано, но действие завершилось ошибкой | Найдите ответ политики и результат вызова в том же ходе. [Разрешения и проверки инструментов](../guides/security-and-policy.md). |
 | После отмены или тайм-аута пропал финальный статус | Найдите `TurnSettled` в журнале. Перезапустите app-server и проверьте статус через `GET /history` для того же `session_dir`. |
 
-Для корневого хода со статусом `Success` или `Error` без доставленных steering/follow-up
-можно повторить workflow по журналу. Если ходов несколько, укажите нужный `--turn-id`.
-[Условия воспроизведения](../guides/runtime-and-events.md#workflow-replay).
-
-```sh
-proteus --config PROFILE replay workflow "/path/to/session-dir" --turn-id TURN_ID --json
-```
-
 Для передачи сбоя достаточно указать профиль, действие, ожидаемый и фактический
 результат и место в журнале, где впервые видно расхождение.

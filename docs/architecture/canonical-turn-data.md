@@ -328,7 +328,7 @@ sensitive keys в value-bearing metadata, client metadata и tool arguments
 - prompt replay — повтор provider call по сохранённому request
   (**реализовано** командой `proteus replay prompt`);
 - workflow replay — подстановка записанных model/tool результатов без внешних
-  side effects (**реализовано** командой `proteus replay workflow`).
+  side effects (внутренний тестовый API, не команда CLI).
 
 «Живой rerun tools» — отдельный опасный режим, не replay по умолчанию.
 Provider wire replay также не является canonical: adapter снова формирует wire
@@ -375,15 +375,11 @@ recorded/replay outcome и usage, text equality, local/hosted/citation counts и
 Replay сохраняет записанный `ExecutionId`: он доступен workflow/v22 и может
 участвовать в deterministic ids и terminal metadata.
 
-`proteus --config <profile> replay workflow
-<session-dir-or-journal-path> [--turn-id <id>] [--json]` повторяет один
-сохранённый root turn через записанный Workflow и Policy. Команда берёт module
-ids, model/reasoning, tool specs, default permission mode и approval availability из
-`turn_opened.config_snapshot`; текущий profile нужен для доступных module
-factories, их settings и instruction blocks. Если journal содержит несколько
-turns, `--turn-id` обязателен. Неизвестный id, child turn, незавершённый
-model/tool record, overlap turns или runtime-owned `Canceled`/`Timeout`
-отклоняется без эвристики.
+Внутренний API для существующих интеграционных тестов повторяет один
+сохранённый root turn через записанный Workflow и Policy. Он использует
+module ids, model/reasoning, tool specs, default permission mode и approval
+availability из `turn_opened.config_snapshot`. Это не механизм открытия или
+продолжения чата.
 
 До построения последовательности replay проверяет завершённость всех model/tool
 операций и owner graph выбранного turn. Workflow-owned Direct exchanges остаются
