@@ -471,11 +471,14 @@ async fn malformed_or_unsupported_initialize_is_reported_without_registering_too
 }
 
 #[tokio::test]
-async fn discovered_mcp_tool_uses_runtime_approval_journal_and_replay_path() {
-    use proteus_contracts::contracts::ApprovalCacheScope;
+async fn discovered_mcp_tool_preserves_approval_and_structured_result_in_cold_history() {
+    use proteus_contracts::contracts::OperationOwner;
+    use proteus_contracts::{contracts::ApprovalCacheScope, domain::ToolCallResolution};
     use proteus_core::{
         app_server::AgentAppServer,
-        core::{JournalEntry, replay_workflow},
+        core::{
+            JOURNAL_FILE, JournalEntry, SessionStore, ToolCallRecordPhase, TurnSettlementStatus,
+        },
     };
 
     let fixture = Fixture::new(2_000, None);
@@ -524,13 +527,10 @@ async fn discovered_mcp_tool_uses_runtime_approval_journal_and_replay_path() {
     let config_path = fixture.dir.path().join("runtime-config.json");
     std::fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
 
-    let server = AgentAppServer::launch(
-        config.clone(),
-        fixture.dir.path().to_path_buf(),
-        Some(&config_path),
-    )
-    .await
-    .expect("launch runtime");
+    let server =
+        AgentAppServer::launch(config, fixture.dir.path().to_path_buf(), Some(&config_path))
+            .await
+            .expect("launch runtime");
     server.start_session().await.expect("start session");
     let sender = server.clone();
     let turn = tokio::spawn(async move {
@@ -569,24 +569,86 @@ async fn discovered_mcp_tool_uses_runtime_approval_journal_and_replay_path() {
     let expected_output = serde_json::to_string(&expected).unwrap();
     assert!(output.text.ends_with(&expected_output), "{}", output.text);
 
-    let store = proteus_core::core::SessionStore::open(
+    let session_dir = server
+        .session_dir_path()
+        .expect("runtime session directory");
+    server.shutdown().await;
+    drop(server);
+    let journal = session_dir.join(JOURNAL_FILE);
+    let original_bytes = std::fs::read(&journal).unwrap();
+    let cold = SessionStore::open(
         session_storage_fixture::storage(std::path::Path::new(".")),
-        server
-            .session_dir_path()
-            .expect("runtime session directory"),
+        session_dir,
     )
+    .unwrap()
+    .load_projection()
     .unwrap();
-    let records = store.load_records().unwrap();
-    assert!(records.iter().any(|record| matches!(
-        &record.entry,
-        JournalEntry::ToolCallRecorded(call) if call.call.name == "fixture__echo"
-    )));
-    assert!(records.iter().any(|record| matches!(
-        &record.entry,
-        JournalEntry::ToolResultRecorded(result)
-            if result.result.ok && result.result.output == expected_output
-                && result.result.metadata["structured_content"] == expected
-    )));
+    assert!(cold.unsettled_turns.is_empty());
+    assert!(cold.interrupted_model_exchanges.is_empty());
+    assert!(cold.unresolved_tool_calls.is_empty());
+    let records = &cold.records;
+    let mut opened = records
+        .iter()
+        .filter(|record| matches!(&record.entry, JournalEntry::TurnOpened(_)));
+    let opening = opened.next().expect("MCP turn");
+    assert!(opened.next().is_none());
+    let turn_id = opening.turn_id.expect("persisted turn");
+    let execution_id = opening.execution_id.expect("persisted execution");
+    let phases = records
+        .iter()
+        .filter_map(|record| match &record.entry {
+            JournalEntry::ToolCallRecorded(call) => {
+                assert_eq!(call.call, approval.call);
+                assert_eq!(record.turn_id, Some(turn_id));
+                assert_eq!(record.execution_id, Some(execution_id));
+                Some((&call.phase, record.session_seq))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [
+        (
+            ToolCallRecordPhase::Requested {
+                owner: OperationOwner::Workflow,
+            },
+            request_seq,
+        ),
+        (ToolCallRecordPhase::ApprovalRequested { .. }, approval_seq),
+        (
+            ToolCallRecordPhase::Resolved {
+                resolution: ToolCallResolution::Approved,
+            },
+            resolved_seq,
+        ),
+    ] = phases.as_slice()
+    else {
+        panic!("unexpected MCP tool phases: {phases:?}")
+    };
+    assert!(request_seq < approval_seq && approval_seq < resolved_seq);
+    let mut results = records.iter().filter_map(|record| match &record.entry {
+        JournalEntry::ToolResultRecorded(result) => Some((record, &result.result)),
+        _ => None,
+    });
+    let (record, result) = results.next().expect("one persisted MCP result");
+    assert!(results.next().is_none());
+    assert_eq!(record.turn_id, Some(turn_id));
+    assert_eq!(record.execution_id, Some(execution_id));
+    assert!(*resolved_seq < record.session_seq);
+    assert_eq!(result.call_id, approval.call.id);
+    assert!(result.ok);
+    assert_eq!(result.output, expected_output);
+    assert_eq!(result.metadata["structured_content"], expected);
+    let mut settlements = records.iter().filter_map(|record| match &record.entry {
+        JournalEntry::TurnSettled(settled) => Some((record, settled)),
+        _ => None,
+    });
+    let (settlement, settled) = settlements.next().expect("MCP turn outcome");
+    assert!(settlements.next().is_none());
+    assert_eq!(settlement.turn_id, Some(turn_id));
+    assert!(record.session_seq < settlement.session_seq);
+    assert_eq!(settled.status, TurnSettlementStatus::Success);
+    assert!(settled.error.is_none());
+    assert_eq!(settled.output.as_ref(), Some(&output));
     assert!(
         records.iter().any(|record| match &record.entry {
             JournalEntry::ModelRequestRecorded(model) =>
@@ -595,7 +657,7 @@ async fn discovered_mcp_tool_uses_runtime_approval_journal_and_replay_path() {
                         matches!(
                             &part.payload,
                             proteus_contracts::model_standard::ContentPart::ToolResult { result }
-                                if result.ok && result.text_or_status() == expected_output
+                                if result.call_id == approval.call.id && result.ok && result.text_or_status() == expected_output
                                     && result.metadata["structured_content"] == expected
                         )
                     })
@@ -605,29 +667,27 @@ async fn discovered_mcp_tool_uses_runtime_approval_journal_and_replay_path() {
         "structured-only result must reach the next canonical model request"
     );
     assert!(
-        store.load_messages().unwrap().iter().any(|message| {
+        cold.history.iter().any(|message| {
             message.parts.iter().any(|part| {
                 matches!(
                     &part.payload,
                     proteus_contracts::model_standard::ContentPart::ToolResult { result }
-                        if result.ok && result.output == expected_output
+                        if result.call_id == approval.call.id && result.ok && result.output == expected_output
                 )
             })
         }),
         "structured-only result must survive cold history readback"
     );
-    server.shutdown().await;
-
-    let replay = replay_workflow(
-        store.journal_path(),
-        &config,
-        &ModuleCatalog::from_config(&config).unwrap(),
-        Default::default(),
-    )
-    .await
-    .expect("workflow replay");
-    assert!(replay.comparison.matched, "{:?}", replay.comparison);
-    assert!(replay.source_journal_unchanged);
+    assert_eq!(
+        fixture
+            .event_lines()
+            .iter()
+            .filter(|line| line.contains(":call_started:") && line.ends_with(":echo"))
+            .count(),
+        1,
+        "the approved MCP call must run once",
+    );
+    assert_eq!(std::fs::read(journal).unwrap(), original_bytes);
 }
 
 #[path = "support/model.rs"]
