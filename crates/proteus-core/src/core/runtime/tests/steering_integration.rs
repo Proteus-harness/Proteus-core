@@ -700,7 +700,7 @@ async fn queued_message_without_tool_boundary_runs_as_followup_turn() {
     crate::test_support::select_test_modules(&mut config, "coding.single_loop");
     let event_sink = Arc::new(RuntimeEventSink::default());
     let runtime = Arc::new(
-        AgentRuntime::builder(config.clone(), cwd.path().to_path_buf())
+        AgentRuntime::builder(config, cwd.path().to_path_buf())
             .with_session_storage(crate::test_support::storage(std::path::Path::new(".")))
             .with_config_path(Some(&config_path))
             .with_module_catalog(test_catalog())
@@ -768,15 +768,16 @@ async fn queued_message_without_tool_boundary_runs_as_followup_turn() {
         options[1].permission_mode,
         Some(crate::domain::PermissionMode::Plan)
     );
-    let execution_ids = workflow.execution_ids.lock().await;
+    let execution_ids = workflow.execution_ids.lock().await.clone();
     assert_eq!(execution_ids.len(), 2);
     assert_ne!(execution_ids[0], execution_ids[1]);
-    drop(execution_ids);
     assert!(runtime.queued_user_messages().await.is_empty());
     let history = runtime.history().await.unwrap();
     assert_eq!(history.len(), 4);
     assert_eq!(message_text_for_test(&history[0]), "initial");
+    assert_eq!(message_text_for_test(&history[1]), "answer: initial");
     assert_eq!(message_text_for_test(&history[2]), "later");
+    assert_eq!(message_text_for_test(&history[3]), "answer: later");
 
     let events = event_sink.events.lock().await;
     let delivered = events
@@ -793,20 +794,65 @@ async fn queued_message_without_tool_boundary_runs_as_followup_turn() {
         .expect("follow-up delivery event");
     assert_ne!(delivered.turn_id, Some(first_turn_id));
     assert_eq!(delivered.thread_id, runtime.session.thread_id);
-    let replay_turn_id = delivered.turn_id;
+    let followup_turn_id = delivered.turn_id.expect("follow-up turn identity");
+    assert!(
+        matches!(&delivered.event, Event::SteeringDelivered { message_id, text, .. }
+        if *message_id == receipt.message_id && text == "later")
+    );
     drop(events);
-    let mut catalog = test_catalog();
-    catalog.register_test_workflow("coding.single_loop", workflow);
-    let replay = crate::core::replay_workflow(
-        runtime.session_dir().expect("recorded session"),
-        &config,
-        &catalog,
-        crate::core::WorkflowReplayOptions {
-            turn_id: replay_turn_id,
-        },
+
+    let session_dir = runtime.session_dir().expect("recorded session").to_owned();
+    drop(runtime);
+    let journal = session_dir.join(crate::core::JOURNAL_FILE);
+    let original_bytes = std::fs::read(&journal).unwrap();
+    let cold = crate::core::SessionStore::open(
+        crate::test_support::storage(std::path::Path::new(".")),
+        session_dir,
     )
-    .await
-    .expect("edited follow-up replay");
-    assert!(replay.comparison.matched, "{:?}", replay.comparison.issues);
-    assert!(replay.source_journal_unchanged);
+    .unwrap()
+    .load_projection()
+    .unwrap();
+    assert_eq!(cold.history, history);
+    assert!(cold.unsettled_turns.is_empty());
+    use crate::core::{JournalEntry, TurnSettlementStatus};
+    let turns = cold
+        .records
+        .iter()
+        .filter(|record| {
+            matches!(
+                &record.entry,
+                JournalEntry::TurnOpened(_) | JournalEntry::TurnSettled(_)
+            )
+        })
+        .collect::<Vec<_>>();
+    let [opened, settled, followup_opened, followup_settled] = turns.as_slice() else {
+        panic!("the original and follow-up must each open and settle once");
+    };
+    for (opening, settlement, turn_id, execution_id, input) in [
+        (opened, settled, first_turn_id, execution_ids[0], "initial"),
+        (
+            followup_opened,
+            followup_settled,
+            followup_turn_id,
+            execution_ids[1],
+            "later",
+        ),
+    ] {
+        assert_eq!(opening.turn_id, Some(turn_id));
+        assert_eq!(opening.execution_id, Some(execution_id));
+        assert_eq!(settlement.turn_id, Some(turn_id));
+        assert!(opening.session_seq < settlement.session_seq);
+        let JournalEntry::TurnOpened(turn) = &opening.entry else {
+            unreachable!()
+        };
+        assert_eq!(turn.task.text, input);
+        assert_eq!(turn.intent.as_deref(), Some("custom.plan"));
+        let JournalEntry::TurnSettled(turn) = &settlement.entry else {
+            unreachable!()
+        };
+        assert_eq!(turn.status, TurnSettlementStatus::Success);
+        assert_eq!(turn.output.as_ref().unwrap().text, "done");
+        assert!(turn.error.is_none());
+    }
+    assert_eq!(std::fs::read(journal).unwrap(), original_bytes);
 }
