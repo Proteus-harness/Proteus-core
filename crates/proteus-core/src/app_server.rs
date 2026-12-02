@@ -363,6 +363,19 @@ impl AppServerHandle {
 
     pub async fn transcript(&self) -> Result<Vec<AppTranscriptMessage>> {
         let parts = self.events.transcript_parts()?;
+        if let Some(mut history) = self.archived_transcript(&parts).await? {
+            // The named revision supplies the completed page. Do not clone it
+            // into a temporary session snapshot just to discard it here.
+            parts.append_after(&mut history, 50);
+            return Ok(history);
+        }
+        Ok(parts.into_rows())
+    }
+
+    async fn archived_transcript(
+        &self,
+        parts: &events::TranscriptParts,
+    ) -> Result<Option<Vec<AppTranscriptMessage>>> {
         #[cfg(unix)]
         if let Some(cursor) = &parts.history.cursor
             && cursor.before > 0
@@ -373,16 +386,31 @@ impl AppServerHandle {
                 .cloned()
                 .ok_or_else(|| anyhow!("paged history has no session store"))?;
             let revision = cursor.revision.clone();
-            let mut history = tokio::task::spawn_blocking(move || {
-                read_model::transcript_at_revision(&store, &revision)
+            return tokio::task::spawn_blocking(move || {
+                read_model::transcript_at_revision(&store, &revision).map(Some)
             })
-            .await??;
-            // The named revision supplies the completed page. Do not clone it
-            // into a temporary session snapshot just to discard it here.
-            parts.append_after(&mut history, 50);
-            return Ok(history);
+            .await?;
         }
-        Ok(parts.into_rows())
+        #[cfg(not(unix))]
+        let _ = parts;
+        Ok(None)
+    }
+
+    pub(in crate::app_server) async fn transcript_summary(
+        &self,
+    ) -> Result<(usize, Option<String>)> {
+        let parts = self.events.transcript_parts()?;
+        let archive = self.archived_transcript(&parts).await?;
+        // The full archive already contains the completed page.
+        let skip = if archive.is_some() { 50 } else { 0 };
+        let count = archive.as_ref().map_or(0, Vec::len) + parts.len().saturating_sub(skip);
+        let rows = archive.iter().flatten().chain(parts.iter().skip(skip));
+        let preview = proteus_session_semantics::session_preview::from_text_row_iter(
+            rows,
+            |message| message.role == "user",
+            |message| &message.text,
+        );
+        Ok((count, preview))
     }
 
     pub async fn context_map_snapshot(

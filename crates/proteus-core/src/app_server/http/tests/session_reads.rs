@@ -52,6 +52,10 @@ async fn paged_snapshot_full_history_and_revision_checked_pages_agree() {
     let full = server.transcript().await.unwrap();
     assert_eq!(full.len(), 121);
     assert_eq!(full[0].text, "row 0");
+    assert_eq!(
+        server.transcript_summary().await.unwrap(),
+        (121, Some("row 0".into()))
+    );
     assert!(full.iter().all(|row| row.timestamp_ms.is_some()));
     let query = format!(
         "session_dir={}&before=71&revision={}",
@@ -122,6 +126,10 @@ async fn paged_snapshot_full_history_and_revision_checked_pages_agree() {
     let live = server.transcript().await.unwrap();
     assert_eq!(live.len(), full.len() + 1);
     assert_eq!(live.last().unwrap().text, "pending live row");
+    assert_eq!(
+        server.transcript_summary().await.unwrap(),
+        (122, Some("row 0".into()))
+    );
     assert_eq!(
         serde_json::to_value(&live[..full.len()]).unwrap(),
         serde_json::to_value(&full).unwrap()

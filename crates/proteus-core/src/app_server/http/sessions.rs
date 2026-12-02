@@ -83,15 +83,14 @@ async fn known_session_summary(
     session_dir: &Path,
     activity: AppSessionActivity,
 ) -> Result<AppSessionSummary> {
-    let transcript = server.transcript().await?;
-    let message_count = transcript.len();
+    let (message_count, preview) = server.transcript_summary().await?;
     let mut summary = AppSessionSummary::new(
         session_dir.to_path_buf(),
         server.session_id(),
         server.cwd_path().to_path_buf(),
         message_count,
         Some(current_time_ms()),
-        transcript_preview(&transcript),
+        preview,
     )
     .with_activity(activity);
     summary.parent_session_id = server
@@ -99,14 +98,6 @@ async fn known_session_summary(
         .session_store()
         .and_then(|store| store.parent_session_id());
     Ok(summary)
-}
-
-fn transcript_preview(transcript: &[AppTranscriptMessage]) -> Option<String> {
-    proteus_session_semantics::session_preview::from_text_rows(
-        transcript,
-        |message| message.role == "user",
-        |message| &message.text,
-    )
 }
 
 fn current_time_ms() -> u64 {

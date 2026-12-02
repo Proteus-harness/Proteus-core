@@ -12,7 +12,7 @@ mod binding_refresh;
 mod session;
 use crate::{core::QueuedMessagesSnapshot, domain::SessionId};
 use session::SessionView;
-pub(super) use session::{RuntimeEventSink, SequencedEvent};
+pub(super) use session::{RuntimeEventSink, SequencedEvent, TranscriptParts};
 
 #[derive(Clone)]
 pub(super) struct AppEventPublisher(Arc<Inner>);

@@ -8,7 +8,7 @@ use proteus_contracts::{
 /// A catalogue excerpt from canonical conversation messages.
 pub fn canonical(messages: &[CanonicalMessage]) -> Option<String> {
     preferred_session_preview(
-        messages,
+        messages.iter(),
         |message| message.role == MessageRole::User,
         |message| {
             message.parts.iter().find_map(|part| match &part.payload {
@@ -28,6 +28,15 @@ pub fn from_text_rows<T>(
     is_user: impl Fn(&T) -> bool,
     text: impl Fn(&T) -> &str,
 ) -> Option<String> {
+    from_text_row_iter(rows.iter(), is_user, text)
+}
+
+/// The same excerpt policy over a borrowed projection assembled from slices.
+pub fn from_text_row_iter<'a, T: 'a>(
+    rows: impl Iterator<Item = &'a T> + Clone,
+    is_user: impl Fn(&T) -> bool,
+    text: impl Fn(&T) -> &str,
+) -> Option<String> {
     preferred_session_preview(rows, is_user, |row| session_preview_text(text(row)))
 }
 
@@ -44,15 +53,15 @@ fn preview_tool_result(result: &ToolResult) -> Option<String> {
 }
 
 /// User text takes precedence; otherwise use the first usable entry in order.
-fn preferred_session_preview<T>(
-    messages: &[T],
+fn preferred_session_preview<'a, T: 'a>(
+    messages: impl Iterator<Item = &'a T> + Clone,
     is_user: impl Fn(&T) -> bool,
     preview: impl FnMut(&T) -> Option<String>,
 ) -> Option<String> {
     messages
-        .iter()
+        .clone()
         .filter(|message| is_user(message))
-        .chain(messages.iter())
+        .chain(messages)
         .find_map(preview)
 }
 

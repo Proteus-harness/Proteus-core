@@ -45,11 +45,21 @@ pub(in crate::app_server) struct TranscriptParts {
 }
 
 impl TranscriptParts {
+    pub(in crate::app_server) fn iter(
+        &self,
+    ) -> impl Iterator<Item = &AppTranscriptMessage> + Clone {
+        self.history.messages.iter().chain(self.progress.iter())
+    }
+
+    pub(in crate::app_server) fn len(&self) -> usize {
+        self.history.messages.len() + self.progress.len()
+    }
+
     pub(in crate::app_server) fn into_rows(self) -> Vec<AppTranscriptMessage> {
         if self.history.messages.is_empty() && self.progress.len() == self.progress.capacity() {
             self.progress
         } else {
-            let mut rows = Vec::with_capacity(self.history.messages.len() + self.progress.len());
+            let mut rows = Vec::with_capacity(self.len());
             self.append_after(&mut rows, 0);
             rows
         }
