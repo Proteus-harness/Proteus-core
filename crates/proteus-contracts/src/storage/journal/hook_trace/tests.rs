@@ -94,6 +94,8 @@ fn changed_outputs_and_failed_traces_keep_their_complete_evidence() {
     let entry = JournalEntry::HookInvoked(trace.clone());
     let value = entry.stored_payload_value().unwrap();
     assert_eq!(value["unchanged_output"], false);
+    assert_eq!(value["encoding"], SHARED_INPUT_ENCODING);
+    assert_eq!(value.pointer("/trace/output/input"), Some(&Value::Null));
     assert_eq!(
         JournalEntry::from_stored_kind_and_payload(JournalKind::HookInvoked, value).unwrap(),
         entry
@@ -116,6 +118,59 @@ fn changed_outputs_and_failed_traces_keep_their_complete_evidence() {
         .unwrap(),
         entry
     );
+}
+
+#[test]
+fn selection_restores_the_original_catalog_then_its_unchanged_output() {
+    use crate::{
+        contracts::{ToolSelectionInput, ToolSelectionOutput, ToolSelectionRequest},
+        domain::{AgentTask, ToolSafety, ToolSpec},
+    };
+    let mut trace = trace();
+    let tools = vec![ToolSpec::new(
+        "read",
+        "schema ".repeat(1500),
+        serde_json::json!({}),
+        ToolSafety::ReadOnly,
+    )];
+    let event = HookEvent::BeforeToolSelection {
+        input: ToolSelectionInput::new(
+            ToolSelectionRequest::new(AgentTask::new("task", ".".into())),
+            tools.clone(),
+        ),
+        output: ToolSelectionOutput::new(tools),
+    };
+    trace.input.event = event.clone();
+    trace.output = Some(event);
+    trace.steps.clear();
+    let value = to_value(&trace).unwrap();
+    assert_eq!(value["encoding"], SHARED_INPUT_ENCODING);
+    assert_eq!(
+        value.pointer("/trace/input/event/output/tools"),
+        Some(&Value::Null)
+    );
+    assert!(
+        serde_json::to_vec(&value).unwrap().len() < serde_json::to_vec(&trace).unwrap().len() / 3
+    );
+    assert_eq!(from_value(value.clone()).unwrap(), trace);
+    let mut malformed = value.clone();
+    malformed["trace"]["input"]["event"]["output"]["tools"] = serde_json::json!([]);
+    assert!(from_value(malformed).is_err());
+    let mut missing = value;
+    missing["trace"]["input"]["event"]["input"]["candidates"] = Value::Null;
+    assert!(from_value(missing).is_err());
+
+    if let HookEvent::BeforeToolSelection { output, .. } = &mut trace.input.event {
+        output.tools.clear();
+    }
+    assert_eq!(from_value(to_value(&trace).unwrap()).unwrap(), trace);
+}
+
+#[test]
+fn restored_subtrees_count_towards_the_expanded_limit_before_copying() {
+    let mut value = serde_json::json!({"source":"abcdefghij","target":null});
+    assert!(restore_field(&mut value, "/source", "/target", MAX_BYTES - 1).is_err());
+    assert!(value["target"].is_null());
 }
 
 #[test]

@@ -1,11 +1,12 @@
 //! Lossless journal representation; live hook and analysis DTOs keep their wire format.
 use crate::contracts::{HookEvent, HookInput, HookStep, HookTrace, OperationOwner};
 use ring::digest::{SHA256, digest};
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error, ser::Error as _};
+use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 const ENCODING: &str = "shared_hook_messages_v1";
+const SHARED_INPUT_ENCODING: &str = "shared_hook_input_v2";
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MIN_SHARED_BYTES: usize = 4096;
 const MAX_REFERENCES: usize = 4096;
@@ -33,6 +34,20 @@ struct TraceFields<'a> {
     input: &'a HookInput,
     steps: &'a [HookStep],
     output: Option<&'a HookEvent>,
+}
+
+// The discriminator fixes both paths. A stored document cannot select an
+// arbitrary source, replace a hook decision, or refer to another record.
+fn shared_input_paths(trace: &Value) -> Option<(&'static str, &'static str)> {
+    match trace.pointer("/input/event/event")?.as_str()? {
+        "before_tool_selection" => {
+            Some(("/input/event/input/candidates", "/input/event/output/tools"))
+        }
+        "before_context" if trace.pointer("/output/event")?.as_str()? == "before_context" => {
+            Some(("/input/event/input", "/output/input"))
+        }
+        _ => None,
+    }
 }
 
 fn event_paths(value: &Value, base: &str, paths: &mut Vec<String>) {
@@ -69,35 +84,41 @@ fn message_paths(trace: &Value) -> Vec<String> {
     paths
 }
 
-pub(super) fn serialize<S: Serializer>(
-    trace: &HookTrace,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
+pub(super) fn to_value(trace: &HookTrace) -> serde_json::Result<Value> {
     let unchanged_output = trace.output.as_ref() == Some(&trace.input.event);
     let mut value = serde_json::to_value(TraceFields {
         owner: &trace.owner,
         input: &trace.input,
         steps: &trace.steps,
         output: trace.output.as_ref().filter(|_| !unchanged_output),
-    })
-    .map_err(S::Error::custom)?;
-    let mut expanded_bytes = serde_json::to_vec(&value).map_err(S::Error::custom)?.len();
+    })?;
+    let mut expanded_bytes = serde_json::to_vec(&value)?.len();
     if unchanged_output {
-        expanded_bytes = expanded_bytes.saturating_sub(4).saturating_add(
-            serde_json::to_vec(&value["input"]["event"])
-                .map_err(S::Error::custom)?
-                .len(),
-        );
+        expanded_bytes = expanded_bytes
+            .saturating_sub(4)
+            .saturating_add(serde_json::to_vec(&value["input"]["event"])?.len());
     }
     if expanded_bytes > MAX_BYTES {
-        return Err(S::Error::custom("expanded hook trace exceeds maximum"));
+        return Err(serde_json::Error::custom(
+            "expanded hook trace exceeds maximum",
+        ));
+    }
+    let shared_input = (expanded_bytes >= MIN_SHARED_BYTES)
+        .then(|| shared_input_paths(&value))
+        .flatten()
+        .and_then(|(source, target)| {
+            let input = value.pointer(source)?;
+            (!input.is_null() && value.pointer(target) == Some(input)).then_some(target)
+        });
+    if let Some(target) = shared_input {
+        value.pointer_mut(target).expect("matched input").take();
     }
     let mut groups: HashMap<Vec<u8>, Vec<String>> = HashMap::new();
     for path in message_paths(&value) {
         let Some(array) = value.pointer(&path).filter(|value| value.is_array()) else {
             continue;
         };
-        let bytes = serde_json::to_vec(array).map_err(S::Error::custom)?;
+        let bytes = serde_json::to_vec(array)?;
         if bytes.len() < MIN_SHARED_BYTES {
             continue;
         }
@@ -135,98 +156,142 @@ pub(super) fn serialize<S: Serializer>(
         }
     }
     if references.len() > MAX_REFERENCES {
-        return trace.serialize(serializer);
+        return serde_json::to_value(trace);
     }
-    if !unchanged_output && references.is_empty() {
-        return value.serialize(serializer);
+    if shared_input.is_none() && !unchanged_output && references.is_empty() {
+        return Ok(value);
     }
-    let compact = Compact {
-        encoding: ENCODING.into(),
-        trace: value,
-        unchanged_output,
-        messages,
-        references,
+    let encoding = if shared_input.is_some() {
+        SHARED_INPUT_ENCODING
+    } else {
+        ENCODING
     };
+    let mut compact = serde_json::to_value(Compact {
+        encoding: encoding.into(),
+        trace: Value::Null,
+        unchanged_output,
+        messages: Vec::new(),
+        references,
+    })?;
+    // Move the potentially large JSON trees into the derived envelope.
+    compact["trace"] = value;
+    compact["messages"] = Value::Array(messages);
     // Small events can cost more as an envelope. Near the payload limit the
     // canonical representation must remain available instead of emitting an
     // encoding that the bounded storage reader would reject.
-    let compact_bytes = serde_json::to_vec(&compact).map_err(S::Error::custom)?;
+    let compact_bytes = serde_json::to_vec(&compact)?;
     if compact_bytes.len() >= expanded_bytes {
-        return trace.serialize(serializer);
+        return serde_json::to_value(trace);
     }
-    compact.serialize(serializer)
+    Ok(compact)
 }
 
 pub(super) fn deserialize<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<HookTrace, D::Error> {
-    let value = Value::deserialize(deserializer)?;
+    from_value(Value::deserialize(deserializer)?).map_err(D::Error::custom)
+}
+
+pub(super) fn from_value(value: Value) -> serde_json::Result<HookTrace> {
     if value.get("encoding").is_none() {
-        return serde_json::from_value(value).map_err(D::Error::custom);
+        return serde_json::from_value(value);
     }
-    let mut compact: Compact = serde_json::from_value(value).map_err(D::Error::custom)?;
-    if compact.encoding != ENCODING
+    let mut compact: Compact = serde_json::from_value(value)?;
+    let shared_input = compact.encoding == SHARED_INPUT_ENCODING;
+    if (!shared_input && compact.encoding != ENCODING)
         || compact.references.len() > MAX_REFERENCES
         || compact.messages.len() > compact.references.len()
     {
-        return Err(D::Error::custom(
+        return Err(serde_json::Error::custom(
             "unsupported or oversized hook trace encoding",
         ));
     }
     let allowed: HashSet<_> = message_paths(&compact.trace).into_iter().collect();
     let mut restored = HashSet::new();
-    let mut bytes = serde_json::to_vec(&compact.trace)
-        .map_err(D::Error::custom)?
-        .len();
+    let mut bytes = serde_json::to_vec(&compact.trace)?.len();
+    if bytes > MAX_BYTES {
+        return Err(serde_json::Error::custom(
+            "expanded hook trace exceeds maximum",
+        ));
+    }
     let sizes: Vec<_> = compact
         .messages
         .iter()
         .map(|messages| {
             if !messages.is_array() {
-                return Err(D::Error::custom("hook message pool contains a non-array"));
+                return Err(serde_json::Error::custom(
+                    "hook message pool contains a non-array",
+                ));
             }
-            serde_json::to_vec(messages)
-                .map(|bytes| bytes.len())
-                .map_err(D::Error::custom)
+            serde_json::to_vec(messages).map(|bytes| bytes.len())
         })
         .collect::<Result<_, _>>()?;
     for reference in compact.references {
         if !allowed.contains(&reference.path) || !restored.insert(reference.path.clone()) {
-            return Err(D::Error::custom(
+            return Err(serde_json::Error::custom(
                 "hook message reference has an invalid or repeated path",
             ));
         }
         let messages = compact
             .messages
             .get(reference.index)
-            .ok_or_else(|| D::Error::custom("hook message reference is out of range"))?;
+            .ok_or_else(|| serde_json::Error::custom("hook message reference is out of range"))?;
         bytes = bytes
             .saturating_sub(4)
             .saturating_add(sizes[reference.index]);
         if bytes > MAX_BYTES {
-            return Err(D::Error::custom("expanded hook trace exceeds maximum"));
+            return Err(serde_json::Error::custom(
+                "expanded hook trace exceeds maximum",
+            ));
         }
         let target = compact
             .trace
             .pointer_mut(&reference.path)
             .filter(|target| target.is_null())
-            .ok_or_else(|| D::Error::custom("hook message reference overwrites existing data"))?;
+            .ok_or_else(|| {
+                serde_json::Error::custom("hook message reference overwrites existing data")
+            })?;
         *target = messages.clone();
     }
-    if compact.unchanged_output {
-        if !compact.trace.get("output").is_some_and(Value::is_null) {
-            return Err(D::Error::custom("unchanged hook output has existing data"));
-        }
-        let event = &compact.trace["input"]["event"];
-        bytes = bytes
-            .saturating_sub(4)
-            .saturating_add(serde_json::to_vec(event).map_err(D::Error::custom)?.len());
-        if bytes > MAX_BYTES {
-            return Err(D::Error::custom("expanded hook trace exceeds maximum"));
-        }
-        compact.trace["output"] = event.clone();
+    if shared_input {
+        let (source, target) = shared_input_paths(&compact.trace).ok_or_else(|| {
+            serde_json::Error::custom("shared hook input requires a matching event")
+        })?;
+        bytes = restore_field(&mut compact.trace, source, target, bytes)?;
     }
-    serde_json::from_value(compact.trace).map_err(D::Error::custom)
+    if compact.unchanged_output {
+        restore_field(&mut compact.trace, "/input/event", "/output", bytes)?;
+    }
+    serde_json::from_value(compact.trace)
+}
+
+// Every restored tree is charged at its expanded size before cloning.
+fn restore_field(
+    trace: &mut Value,
+    source: &str,
+    target: &str,
+    bytes: usize,
+) -> serde_json::Result<usize> {
+    if !trace.pointer(target).is_some_and(Value::is_null) {
+        return Err(serde_json::Error::custom(
+            "shared hook field overwrites existing data",
+        ));
+    }
+    let input = trace
+        .pointer(source)
+        .filter(|input| !input.is_null())
+        .ok_or_else(|| serde_json::Error::custom("shared hook field is missing"))?;
+    let bytes = bytes
+        .saturating_sub(4)
+        .saturating_add(serde_json::to_vec(input)?.len());
+    if bytes > MAX_BYTES {
+        return Err(serde_json::Error::custom(
+            "expanded hook trace exceeds maximum",
+        ));
+    }
+    let input = input.clone();
+    *trace.pointer_mut(target).expect("checked target") = input;
+    Ok(bytes)
 }
 
 #[cfg(test)]

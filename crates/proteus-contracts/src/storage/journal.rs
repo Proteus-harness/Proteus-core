@@ -16,10 +16,6 @@ mod hook_trace;
 #[serde(transparent)]
 struct StoredHookTrace(#[serde(with = "hook_trace")] crate::contracts::HookTrace);
 
-#[derive(Serialize)]
-#[serde(transparent)]
-struct StoredHookTraceRef<'a>(#[serde(with = "hook_trace")] &'a crate::contracts::HookTrace);
-
 pub const JOURNAL_SCHEMA_VERSION: u32 = 21;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -241,7 +237,7 @@ impl JournalEntry {
     /// continues to use the full canonical representation.
     pub fn stored_payload_value(&self) -> serde_json::Result<serde_json::Value> {
         match self {
-            Self::HookInvoked(trace) => serde_json::to_value(StoredHookTraceRef(trace)),
+            Self::HookInvoked(trace) => hook_trace::to_value(trace),
             _ => self.payload_value(),
         }
     }
@@ -251,8 +247,7 @@ impl JournalEntry {
         payload: serde_json::Value,
     ) -> serde_json::Result<Self> {
         match kind {
-            JournalKind::HookInvoked => serde_json::from_value::<StoredHookTrace>(payload)
-                .map(|trace| Self::HookInvoked(trace.0)),
+            JournalKind::HookInvoked => hook_trace::from_value(payload).map(Self::HookInvoked),
             _ => Self::from_kind_and_payload(kind, payload),
         }
     }
