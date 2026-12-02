@@ -60,7 +60,11 @@ async fn registry_releases_discovery_only_brokers_and_can_reconnect_for_schema()
 }
 
 #[tokio::test]
-async fn registry_releases_only_opted_in_workers_once_per_component() {
+async fn opted_in_tool_worker_parks_after_discovery_and_restarts_for_invocation() {
+    use crate::{
+        contracts::{ExecutionAttribution, ToolContext},
+        domain::{ToolCall, new_execution_id},
+    };
     let workspace = tempfile::tempdir().unwrap();
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/process_probe_tool.py");
     let config: AppConfig = serde_json::from_value(json!({
@@ -94,18 +98,37 @@ async fn registry_releases_only_opted_in_workers_once_per_component() {
     let persistent = broker("persistent_probe");
     let registry = RuntimeRegistry::from_catalog(&config, workspace.path().to_owned(), catalog)
         .expect("tool discovery and registry assembly");
-    let before = releasable.snapshot().unwrap();
+    let parked = releasable.snapshot().unwrap();
     let persistent_before = persistent.snapshot().unwrap();
-    assert!(before.pid.is_some() && persistent_before.pid.is_some());
+    assert_eq!(parked.pid, None);
+    assert!(persistent_before.pid.is_some());
+    assert_eq!(registry.release_idle_component_workers().await.unwrap(), 0);
+    assert!(registry.config_schemas().await.errors.is_empty());
+    assert_eq!(releasable.snapshot().unwrap(), parked);
+    assert!(registry.tools.get("releasable_two").is_some());
+
+    let result = registry
+        .tools
+        .get("releasable_one")
+        .unwrap()
+        .invoke(
+            &ToolCall::new("probe-call", "releasable_one", json!({})),
+            ToolContext::new(
+                workspace.path().to_owned(),
+                ExecutionAttribution::detached(new_execution_id()),
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(result.ok);
+    assert_eq!(result.output, "ok");
+    let active = releasable.snapshot().unwrap();
+    assert!(active.pid.is_some());
 
     assert_eq!(registry.release_idle_component_workers().await.unwrap(), 1);
     let after = releasable.snapshot().unwrap();
     assert_eq!(after.pid, None);
-    assert_eq!(after.generation, before.generation + 1);
+    assert_eq!(after.generation, active.generation + 1);
     assert_eq!(persistent.snapshot().unwrap(), persistent_before);
-    assert!(registry.tools.get("releasable_one").is_some());
-    assert!(registry.tools.get("releasable_two").is_some());
     assert_eq!(registry.release_idle_component_workers().await.unwrap(), 0);
-    assert!(registry.config_schemas().await.errors.is_empty());
-    assert!(releasable.snapshot().unwrap().pid.is_some());
 }
