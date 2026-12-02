@@ -326,6 +326,34 @@ fn full_cache_reads_keep_physical_order_and_pinned_history() {
 }
 
 #[test]
+fn conversation_projection_validates_every_transcript_page_without_reading_history() {
+    let (backend, store) = Backend::store();
+    backend.append(75);
+    let model = store.project_read_model(full).unwrap();
+    let reads = backend.0.lock().unwrap().record_reads;
+    assert_eq!(store.fresh_read_conversation().unwrap(), model.conversation);
+    assert_eq!(backend.0.lock().unwrap().record_reads, reads);
+
+    let header = cache::header(&store).unwrap();
+    let last = format!(
+        "display-data-{}",
+        header.transcript.pages.last().unwrap().hash
+    );
+    backend.0.lock().unwrap().append_on_cache_read = Some(last.clone());
+    assert!(store.fresh_read_conversation().is_none());
+    assert_eq!(backend.0.lock().unwrap().record_reads, reads);
+
+    store.project_read_model(full).unwrap();
+    let header = cache::header(&store).unwrap();
+    let last = format!(
+        "display-data-{}",
+        header.transcript.pages.last().unwrap().hash
+    );
+    backend.0.lock().unwrap().cache.remove(&last);
+    assert!(store.fresh_read_conversation().is_none());
+}
+
+#[test]
 fn full_cache_reads_reject_bad_unused_manifest_and_bad_typed_body() {
     use serde_json::json;
 

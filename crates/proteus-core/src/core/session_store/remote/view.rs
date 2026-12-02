@@ -214,8 +214,13 @@ impl RemoteSessionStore {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn fresh_read_model(&self) -> Option<SessionReadModel> {
         cache::load_model(self)
+    }
+
+    pub(crate) fn fresh_read_conversation(&self) -> Option<ConversationSnapshot> {
+        cache::load_conversation(self)
     }
 
     pub(crate) fn fresh_read_transcript(&self) -> Option<Vec<AppTranscriptMessage>> {

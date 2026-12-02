@@ -293,30 +293,34 @@ pub(super) fn publish(store: &RemoteSessionStore, header: &Header) -> Option<()>
 
 fn load_cached<T>(
     store: &RemoteSessionStore,
-    read_conversation: impl FnOnce(&CheckedHeader) -> Option<(T, usize)>,
-) -> Option<(Header, T, Vec<AppTranscriptMessage>)> {
+    read: impl FnOnce(&CheckedHeader) -> Option<(T, usize)>,
+) -> Option<(Header, T)> {
     let checked = fresh_checked_header(store)?;
-    let (conversation, message_count) = read_conversation(&checked)?;
-    let transcript = checked.transcript().read_full(store)?;
+    let (value, message_count) = read(&checked)?;
     let CheckedHeader(header) = checked;
     (SessionReadModel::matches_parts(store, &header.summary, &header.usage, message_count)
         && RemoteCacheSource::read(store).as_ref() == Some(&header.source))
-    .then_some((header, conversation, transcript))
+    .then_some((header, value))
 }
 
+fn read_conversation(
+    store: &RemoteSessionStore,
+    checked: &CheckedHeader,
+) -> Option<ConversationSnapshot> {
+    Some(ConversationSnapshot {
+        revision: checked.0.revision,
+        messages: checked.conversation().read_full(store)?,
+        model_context: checked.context().read_full(store)?,
+    })
+}
+
+#[cfg(test)]
 pub(super) fn load_model(store: &RemoteSessionStore) -> Option<SessionReadModel> {
-    let (header, conversation, transcript) = load_cached(store, |checked| {
-        let messages: Vec<CanonicalMessage> = checked.conversation().read_full(store)?;
-        let message_count = messages.len();
-        let model_context = checked.context().read_full(store)?;
-        Some((
-            ConversationSnapshot {
-                revision: checked.0.revision,
-                messages,
-                model_context,
-            },
-            message_count,
-        ))
+    let (header, (conversation, transcript)) = load_cached(store, |checked| {
+        let conversation = read_conversation(store, checked)?;
+        let message_count = conversation.messages.len();
+        let transcript = checked.transcript().read_full(store)?;
+        Some(((conversation, transcript), message_count))
     })?;
     Some(SessionReadModel {
         summary: header.summary,
@@ -325,6 +329,20 @@ pub(super) fn load_model(store: &RemoteSessionStore) -> Option<SessionReadModel>
         usage: header.usage,
         prefix: None,
     })
+}
+
+pub(super) fn load_conversation(store: &RemoteSessionStore) -> Option<ConversationSnapshot> {
+    load_cached(store, |checked| {
+        let conversation = read_conversation(store, checked)?;
+        let message_count = conversation.messages.len();
+        // Keep typed and hash validation of every transcript page without
+        // retaining a second complete projection beside the conversation.
+        checked
+            .transcript()
+            .visit_full::<AppTranscriptMessage>(store, |_| Some(()))?;
+        Some((conversation, message_count))
+    })
+    .map(|(_, conversation)| conversation)
 }
 
 pub(super) fn load_transcript(store: &RemoteSessionStore) -> Option<Vec<AppTranscriptMessage>> {
@@ -340,9 +358,9 @@ pub(super) fn load_transcript(store: &RemoteSessionStore) -> Option<Vec<AppTrans
         checked
             .context()
             .visit_full::<ModelContextObservation>(store, |_| Some(()))?;
-        Some(((), message_count))
+        Some((checked.transcript().read_full(store)?, message_count))
     })
-    .map(|(_, _, transcript)| transcript)
+    .map(|(_, transcript)| transcript)
 }
 
 pub(super) fn load_named_transcript(

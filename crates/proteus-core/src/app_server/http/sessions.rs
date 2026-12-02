@@ -176,7 +176,7 @@ pub(super) async fn conversation_json(
         Ok(crate::contracts::ConversationView::new(
             store.session_id(),
             env!("CARGO_PKG_VERSION"),
-            crate::app_server::read_model::current_read_model(&store)?.conversation,
+            crate::app_server::read_model::current_conversation(&store)?,
         ))
     })
     .await

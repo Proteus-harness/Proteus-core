@@ -43,11 +43,7 @@ pub(super) fn stored_snapshot(
     let summary = None;
     let history = match summary {
         Some(summary) => HistorySource::Summary(summary),
-        None => HistorySource::Messages(
-            super::read_model::current_read_model(&store)?
-                .conversation
-                .messages,
-        ),
+        None => HistorySource::Messages(super::read_model::current_conversation(&store)?.messages),
     };
     let log = event_log_path(event_log_config_path, config_path, &workspace_path);
     build_context_map_snapshot(ContextMapInput {

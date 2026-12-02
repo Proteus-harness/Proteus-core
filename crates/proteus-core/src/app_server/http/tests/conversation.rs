@@ -91,6 +91,16 @@ async fn conversation_read_addresses_warm_and_cold_sessions_without_resuming_or_
         .unwrap();
     let cold_journal = std::fs::read(cold_store.journal_path()).unwrap();
     let cold = read_conversation(&state, cold_store.session_dir()).await;
+    // The second read can use the display cache without materializing all
+    // rendered messages, and returns the same canonical conversation.
+    assert_eq!(
+        cold_store.fresh_read_conversation().unwrap(),
+        cold.conversation
+    );
+    assert_eq!(
+        read_conversation(&state, cold_store.session_dir()).await,
+        cold
+    );
     assert_eq!(cold.source.session_id, cold_id);
     assert_ne!(cold.source.session_id, live.source.session_id);
     assert_eq!(cold.source.revision, 2);

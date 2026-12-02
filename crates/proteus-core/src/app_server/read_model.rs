@@ -3,7 +3,7 @@ use super::{
     AppServerEvent, AppServerHandle, journal_transcript_append_from_source,
     journal_transcript_from_source,
 };
-use crate::core::{SessionReadModel, SessionStore};
+use crate::{contracts::ConversationSnapshot, core::SessionStore};
 
 use proteus_contracts::app_protocol::{AppTranscriptCursor, AppTranscriptMessage};
 
@@ -106,11 +106,13 @@ fn rebuild_transcript(
     Ok((revision, transcript))
 }
 
-/// Cold HTTP reads share the same current projection without opening a runtime.
-pub(super) fn current_read_model(store: &SessionStore) -> anyhow::Result<SessionReadModel> {
-    match store.fresh_read_model() {
-        Some(model) => Ok(model),
-        None => store.project_read_model(|source| journal_transcript_from_source(source, None)),
+/// Read the current conversation without retaining the cached display transcript.
+pub(super) fn current_conversation(store: &SessionStore) -> anyhow::Result<ConversationSnapshot> {
+    match store.fresh_read_conversation() {
+        Some(conversation) => Ok(conversation),
+        None => store
+            .project_read_model(|source| journal_transcript_from_source(source, None))
+            .map(|model| model.conversation),
     }
 }
 
