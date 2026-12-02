@@ -192,11 +192,20 @@ pub(super) fn deserialize<'de, D: Deserializer<'de>>(
     from_value(Value::deserialize(deserializer)?).map_err(D::Error::custom)
 }
 
-pub(super) fn from_value(value: Value) -> serde_json::Result<HookTrace> {
+pub(super) fn from_value(mut value: Value) -> serde_json::Result<HookTrace> {
     if value.get("encoding").is_none() {
         return serde_json::from_value(value);
     }
+    // Validate the same envelope without deserializing its largest owned
+    // trees into fresh Values. Missing fields and wrong types still fail.
+    let trace = value.get_mut("trace").map(Value::take);
+    let messages = value
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take);
     let mut compact: Compact = serde_json::from_value(value)?;
+    compact.trace = trace.expect("validated required trace field");
+    compact.messages = messages.expect("validated required messages array");
     let shared_input = compact.encoding == SHARED_INPUT_ENCODING;
     if (!shared_input && compact.encoding != ENCODING)
         || compact.references.len() > MAX_REFERENCES
@@ -253,25 +262,34 @@ pub(super) fn from_value(value: Value) -> serde_json::Result<HookTrace> {
             })?;
         *target = messages.clone();
     }
+    // Each remaining copy takes a subtree already counted in the current
+    // trace. When even doubling per copy fits, avoid encoding the copied
+    // fields a second time merely to obtain their individual lengths.
+    let copies = u32::from(shared_input) + u32::from(compact.unchanged_output);
+    let mut exact_bytes = (bytes > MAX_BYTES >> copies).then_some(bytes);
     if shared_input {
         let (source, target) = shared_input_paths(&compact.trace).ok_or_else(|| {
             serde_json::Error::custom("shared hook input requires a matching event")
         })?;
-        bytes = restore_field(&mut compact.trace, source, target, bytes)?;
+        restore_field(&mut compact.trace, source, target, &mut exact_bytes)?;
     }
     if compact.unchanged_output {
-        restore_field(&mut compact.trace, "/input/event", "/output", bytes)?;
+        restore_field(
+            &mut compact.trace,
+            "/input/event",
+            "/output",
+            &mut exact_bytes,
+        )?;
     }
     serde_json::from_value(compact.trace)
 }
 
-// Every restored tree is charged at its expanded size before cloning.
 fn restore_field(
     trace: &mut Value,
     source: &str,
     target: &str,
-    bytes: usize,
-) -> serde_json::Result<usize> {
+    exact_bytes: &mut Option<usize>,
+) -> serde_json::Result<()> {
     if !trace.pointer(target).is_some_and(Value::is_null) {
         return Err(serde_json::Error::custom(
             "shared hook field overwrites existing data",
@@ -281,17 +299,19 @@ fn restore_field(
         .pointer(source)
         .filter(|input| !input.is_null())
         .ok_or_else(|| serde_json::Error::custom("shared hook field is missing"))?;
-    let bytes = bytes
-        .saturating_sub(4)
-        .saturating_add(serde_json::to_vec(input)?.len());
-    if bytes > MAX_BYTES {
-        return Err(serde_json::Error::custom(
-            "expanded hook trace exceeds maximum",
-        ));
+    if let Some(bytes) = exact_bytes {
+        *bytes = bytes
+            .saturating_sub(4)
+            .saturating_add(serde_json::to_vec(input)?.len());
+        if *bytes > MAX_BYTES {
+            return Err(serde_json::Error::custom(
+                "expanded hook trace exceeds maximum",
+            ));
+        }
     }
     let input = input.clone();
     *trace.pointer_mut(target).expect("checked target") = input;
-    Ok(bytes)
+    Ok(())
 }
 
 #[cfg(test)]

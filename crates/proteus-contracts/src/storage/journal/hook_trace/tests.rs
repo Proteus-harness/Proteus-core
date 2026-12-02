@@ -169,8 +169,21 @@ fn selection_restores_the_original_catalog_then_its_unchanged_output() {
 #[test]
 fn restored_subtrees_count_towards_the_expanded_limit_before_copying() {
     let mut value = serde_json::json!({"source":"abcdefghij","target":null});
-    assert!(restore_field(&mut value, "/source", "/target", MAX_BYTES - 1).is_err());
+    assert!(restore_field(&mut value, "/source", "/target", &mut Some(MAX_BYTES - 1)).is_err());
     assert!(value["target"].is_null());
+}
+
+#[test]
+fn compact_envelope_still_requires_its_trace_and_message_pool() {
+    let value = to_value(&trace()).unwrap();
+    for key in ["trace", "messages"] {
+        let mut missing = value.clone();
+        missing.as_object_mut().unwrap().remove(key);
+        assert!(from_value(missing).is_err());
+    }
+    let mut invalid = value;
+    invalid["messages"] = Value::Null;
+    assert!(from_value(invalid).is_err());
 }
 
 #[test]
