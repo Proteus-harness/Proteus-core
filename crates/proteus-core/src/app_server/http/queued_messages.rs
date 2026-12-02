@@ -1,9 +1,7 @@
 use super::{sessions::server_for_session, state::HttpAppState};
 use crate::app_server::{StdioOutput, command_response};
 
-pub(super) use proteus_contracts::app_protocol::http::{
-    DeleteQueuedMessageRequest, EditQueuedMessageRequest,
-};
+use proteus_contracts::app_protocol::http::{DeleteQueuedMessageRequest, EditQueuedMessageRequest};
 
 pub(super) async fn edit(state: &HttpAppState, request: EditQueuedMessageRequest) -> StdioOutput {
     let result = async {

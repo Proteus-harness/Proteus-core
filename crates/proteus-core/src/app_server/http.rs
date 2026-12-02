@@ -7,6 +7,12 @@ use hyper::{
     Method, Request, Response, StatusCode, body::Body, server::conn::http1, service::service_fn,
 };
 use hyper_util::rt::TokioIo;
+use proteus_contracts::app_protocol::http::{
+    ApprovalRequest, CancelRequest, DeleteQueuedMessageRequest, DeleteSessionRequest,
+    EditQueuedMessageRequest, NewSessionRequest, ResumeSessionRequest, SendRequest,
+    SetConfigBuilderRequest, SetModelRequest, SetPermissionModeRequest, SetReasoningEffortRequest,
+    SetReasoningEnabledRequest, SetSessionSettingRequest, UserInputRequest,
+};
 use serde::de::DeserializeOwned;
 #[cfg(test)]
 use serde_json::json;
@@ -25,7 +31,6 @@ mod lifecycle;
 mod query;
 mod queued_messages;
 mod reads;
-mod requests;
 mod responses;
 mod security;
 mod sessions;
@@ -44,12 +49,6 @@ use commands::{
 };
 pub use config::HttpServerConfig;
 use lifecycle::{execute_delete_session, execute_new_session, execute_resume};
-use requests::{
-    ApprovalRequest, CancelRequest, DeleteSessionRequest, NewSessionRequest, ResumeSessionRequest,
-    SendRequest, SetConfigBuilderRequest, SetModelRequest, SetPermissionModeRequest,
-    SetReasoningEffortRequest, SetReasoningEnabledRequest, SetSessionSettingRequest,
-    UserInputRequest,
-};
 use responses::{add_cors_headers, error_response, json_response, options_response};
 use security::{
     HttpSecurity, request_has_valid_token, request_requires_session_token, validate_origin,
@@ -253,7 +252,7 @@ where
             Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
         },
         (Method::POST, "/queue/edit") => {
-            match read_json::<queued_messages::EditQueuedMessageRequest, _>(request).await {
+            match read_json::<EditQueuedMessageRequest, _>(request).await {
                 Ok(command) => json_response(
                     StatusCode::OK,
                     &queued_messages::edit(&state, command).await,
@@ -262,7 +261,7 @@ where
             }
         }
         (Method::POST, "/queue/delete") => {
-            match read_json::<queued_messages::DeleteQueuedMessageRequest, _>(request).await {
+            match read_json::<DeleteQueuedMessageRequest, _>(request).await {
                 Ok(command) => json_response(
                     StatusCode::OK,
                     &queued_messages::delete(&state, command).await,
