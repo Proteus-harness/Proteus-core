@@ -181,25 +181,25 @@ limits остаются штатными; большой случай может
 После успешных активных ходов отдельный нетаймируемый verifier проверяет
 неизменность исходного journal prefix и blobs, число/IDs/текст seeded сообщений
 во всех model requests и checkpoints, отсутствие новых compactions, ожидаемые settled
-turns, два fake model calls на ход и фактическое пересечение ожиданий peers.
-Каждый выполненный turn проходит workflow replay; comparison должен matched,
-source journal — неизменным. JSONL читается по записи/blob, а не целиком в
-память процесса измерения.
+turns, два fake model calls для каждого уникального завершённого хода и
+фактическое пересечение ожиданий peers. JSONL читается по записи/blob, вне
+измерения. Стенд не выполняет workflow повторно и не проверяет его детерминизм.
 
 В compacted варианте каждый model request должен содержать все исходные
 100 tail messages без изменений и не содержать старые compacted-away IDs.
 До измерения отдельный HTTP preflight проверяет UI count и исходные head/tail
-IDs/текст; этот этап прогревает derived read caches. После turns и replay
-ещё один свежий HTTP runtime подтверждает `snapshot`/`/history/page.total`
-не меньше исходного числа display rows и проверяет исходные первые/последние
-страницы. Эти probes выполняются вне sampled RAM/CPU интервала и сохраняют
-свои результаты. Исходный journal prefix и blobs также остаются неизменными;
+IDs/текст; этот этап прогревает derived read caches. После активных ходов,
+и с compaction, и без неё, свежий HTTP runtime сверяет `snapshot` и
+`/history/page.total`: число видимых строк не ниже исходного, а первые и
+последние страницы исходной истории совпадают. Эти probes выполняются вне sampled RAM/CPU интервала и сохраняют
+свои результаты. Чтение HTTP не меняет journal (SHA-256 до и после
+совпадает). Исходный journal prefix и blobs также остаются неизменными;
 plain history replacement, сбрасывающий UI transcript, отвергается.
 
 Каждый случай сохраняет configs, manifest, launcher/driver events, stderr,
 gzip исходных SSE snapshots, `samples.jsonl`, `measurement.json`, verification,
-replay logs и `report.json`. Общий `invocation.json` содержит аргументы,
-SHA256 executables/источников и allocator environment. На ошибке остаются
+результаты холодного открытия и `report.json`. Общий `invocation.json`
+содержит аргументы, SHA256 executables/источников и allocator environment. На ошибке остаются
 partial samples, `failure.log` и failed report; следующие случаи выполняются
 отдельно. Папка общих fixtures хранит исходные canonical файлы и seed summaries.
 
@@ -292,7 +292,7 @@ python3 examples/performance/history-scale/run.py \
 
 `--memory-trace` задаёт `PROTEUS_MEMORY_TRACE=OUTPUT/memory-trace.jsonl` только
 измеряемым runtime subprocesses. Создание seed и нетаймируемые verification,
-replay/UI probes получают environment без этой переменной. Наличие feature
+HTTP probes получают environment без этой переменной. Наличие feature
 в готовом binary runner автоматически не определяет: проверяйте, что trace
 создан и содержит PID измеренного backend. Без feature production runtime
 вообще не компилирует logger или probe calls; runtime flags/wire не меняются.

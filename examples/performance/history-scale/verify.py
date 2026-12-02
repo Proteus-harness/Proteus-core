@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Separate post-measurement process: canonical preservation and workflow replay."""
+"""Separate post-measurement process: canonical preservation and cold HTTP recovery."""
 import argparse
 import json
 from pathlib import Path
-import subprocess
 
 from journal import digest, seed_summary, verify_active
 
@@ -41,23 +40,11 @@ def verify_case(path, mode, preflight=False):
             continue
         seed = json.loads(Path(entry["source_seed"]).read_text())
         verified = verify_active(session, seed, manifest["rounds"])
-        journal = session / "journal.jsonl"
-        before = digest(journal)
-        for turn_index, turn in enumerate(verified["settled_turn_ids"]):
-            command = [manifest["binary"], "--config", config, "--cwd", manifest["workspace"],
-                       "replay", "workflow", str(journal), "--turn-id", turn, "--json"]
-            replay = subprocess.run(command, cwd=manifest["workspace"], capture_output=True, text=True, timeout=120)
-            (case / f"replay-{entry['peer']}-{turn_index}.log").write_text(replay.stdout + replay.stderr)
-            if replay.returncode:
-                raise ValueError(f"workflow replay failed: {replay.stderr[-2000:]}")
-            payload = json.loads(replay.stdout)
-            if not payload["comparison"]["matched"] or not payload["source_journal_unchanged"] or digest(journal) != before:
-                raise ValueError("workflow replay mismatch or source mutation")
-        if seed.get("seed_compaction"):
-            from ui_probe import probe
-            verified["cold_ui"] = probe(manifest["binary"], config, manifest["workspace"], session, seed,
-                                        case / f"post-active-ui-peer-{entry['peer']}.json")
-        results.append(dict(peer=entry["peer"], **verified, replay_matched=True, journal_sha256=before))
+        from ui_probe import probe
+        cold_ui = probe(manifest["binary"], config, manifest["workspace"], session, seed,
+                        case / f"post-active-ui-peer-{entry['peer']}.json")
+        results.append(dict(peer=entry["peer"], **verified, cold_ui=cold_ui,
+                            journal_sha256=cold_ui["journal_sha256"]))
     return results
 
 

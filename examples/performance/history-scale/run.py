@@ -109,7 +109,7 @@ def main():
         path.mkdir(parents=True)
         args.env[key] = str(path)
     args.env.update(NO_PROXY="localhost,127.0.0.1,::1", no_proxy="localhost,127.0.0.1,::1")
-    # Only the measured runtime receives probes. Seed generation and replay/UI
+    # Only the measured runtime receives probes. Seed generation and cold UI
     # verification use their own subprocess environment without this variable.
     args.env.pop("PROTEUS_MEMORY_TRACE", None)
     if args.memory_trace:
@@ -163,8 +163,8 @@ def main():
                                  if args.model_history_rows is not None else "Each session contains the full requested uncompacted model/display history; ") +
                                 "OS caches are uncontrolled/warm. "
                                 "resume-idle measures independent read-only HTTP Core backends; agent-control measures real spawn/wait/resume "
-                                "with fake model and read_file. Compacted active cases have untimed cold-UI preflight and post-turn probes; "
-                                "preflight warms derived read caches before active measurement. Sampled peaks/last-observed counters are lower bounds.",
+                                "with fake model and read_file. All active cases verify the journal and reopen history over HTTP after measurement; "
+                                "compacted active cases also warm derived read caches in the untimed preflight. Sampled peaks/last-observed counters are lower bounds.",
                           runs=results)
             write_json(args.output / "report.json", report)
             print(json.dumps({key: result[key] for key in ("messages_per_session", "peers", "repeat", "mode", "status")}, ensure_ascii=False), flush=True)

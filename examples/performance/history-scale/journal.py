@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+from collections import Counter
 from itertools import islice
 from pathlib import Path
 
@@ -220,7 +221,7 @@ def verify_active(session, seed, rounds):
     settled = []
     final_seed_sha = None
     count = 0
-    requests = 0
+    requests = Counter()
     initial_mutations = 0
     seeded_ui_verified = False
     declared_compaction_seen = False
@@ -266,8 +267,8 @@ def verify_active(session, seed, rounds):
                         raise ValueError("seed append changed")
                     final_seed_sha = sha
         elif kind == "model_request_recorded":
-            requests += 1
             turn = record["turn_id"]
+            requests[turn] += 1
             messages = payload["request"]["messages"]
             seen_count, sha = message_digest(message for message in messages if message["id"] in ids)
             if (seen_count != active_rows or sha != active_sha
@@ -278,12 +279,14 @@ def verify_active(session, seed, rounds):
             if payload["status"] != "success":
                 raise ValueError(f"peer turn failed: {payload}")
             settled.append(record["turn_id"])
-    if len(settled) != rounds or len(first_requests) != rounds or requests != rounds * 2:
-        raise ValueError(f"turn/model request count mismatch: {len(settled)}, {len(first_requests)}, {requests}")
+    total_requests = sum(requests.values())
+    if (len(settled) != rounds or len(set(settled)) != rounds or None in settled
+            or requests != dict.fromkeys(settled, 2)):
+        raise ValueError(f"turn/model request count mismatch: {len(settled)}, {len(requests)}, {total_requests}")
     if (not seeded_ui_verified or declared_compaction_seen != bool(seed.get("seed_compaction"))
             or count <= active_rows or final_seed_sha != active_sha):
         raise ValueError("active history did not preserve seeded corpus")
-    return dict(settled_turn_ids=settled, model_requests=requests, final_messages=count,
+    return dict(settled_turn_ids=settled, model_requests=total_requests, final_messages=count,
                 seeded_messages=seed["rows"], seeded_messages_sha256=seed["messages_sha256"],
                 display_rows=seed["rows"], model_history_rows=active_rows,
                 active_seed_messages_sha256=final_seed_sha,

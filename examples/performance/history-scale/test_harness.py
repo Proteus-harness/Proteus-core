@@ -215,6 +215,13 @@ class PreservationTests(unittest.TestCase):
             verified = verify_active(session, seed, 1)
             self.assertEqual((verified["display_rows"], verified["model_history_rows"]), (8, 3))
             self.assertEqual(verified["first_requests"]["turn-1"]["seeded_messages"], 3)
+            self.assertEqual(verified["model_requests"], 2)
+            # Same global counts, but the requests belong to a different turn.
+            changed = copy.deepcopy(rows)
+            changed[-1]["turn_id"] = "unrelated-turn"
+            write(changed)
+            with self.assertRaisesRegex(ValueError, "turn/model request count mismatch"):
+                verify_active(session, seed, 1)
             changed = copy.deepcopy(rows)
             changed[2]["payload"]["value"]["request"]["messages"].insert(0, message(0))
             write(changed)

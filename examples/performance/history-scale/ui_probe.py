@@ -1,4 +1,4 @@
-"""Untimed, fresh-runtime display checks for compacted active-history fixtures."""
+"""Untimed, fresh-runtime display checks for active-history fixtures."""
 import json
 from pathlib import Path
 import selectors
@@ -90,4 +90,4 @@ def probe(binary, config, workspace, session, seed, output, *, exact=False, time
             abort_unobserved_group(process)
     if digest(journal) != original:
         raise ValueError("read-only cold UI probe changed the canonical journal")
-    return dict(summary, seeded_display_anchors_matched=True, journal_unchanged=True)
+    return dict(summary, seeded_display_anchors_matched=True, journal_unchanged=True, journal_sha256=original)
