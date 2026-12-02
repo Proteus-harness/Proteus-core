@@ -87,7 +87,6 @@ impl RemoteSessionStore {
         next.prefix = cache::write_prefix(self, &source, &prefix);
         cache::update_tools(self, &source, &mut next.tools, &added.transcript)?;
         cache::publish(self, &next)?;
-        let (published, view, fresh) = cache::load_view(self)?;
-        (fresh && published == source).then_some(view)
+        cache::load_published_view(self, &source)
     }
 }

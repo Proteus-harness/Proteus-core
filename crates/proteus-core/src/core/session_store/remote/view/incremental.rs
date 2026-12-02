@@ -60,8 +60,7 @@ impl RemoteSessionStore {
                 });
                 cache::update_tools(self, &source, &mut next.tools, &suffix.transcript)?;
                 cache::publish(self, &next)?;
-                let (published, view, fresh) = cache::load_view(self)?;
-                (fresh && published == source).then_some(view)
+                cache::load_published_view(self, &source)
             };
             if let Some(view) = publish() {
                 #[cfg(feature = "memory-diagnostics")]
@@ -92,8 +91,7 @@ impl RemoteSessionStore {
             prefix: Some(prefix),
         };
         if cache::save_model(self, &source, &model, Some(&cursor)).is_some()
-            && let Some((published, view, true)) = cache::load_view(self)
-            && published == source
+            && let Some(view) = cache::load_published_view(self, &source)
         {
             return Ok(view);
         }

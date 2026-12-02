@@ -372,18 +372,29 @@ pub(super) fn load_named_transcript(
         .read_full(store)
 }
 
-pub(super) fn load_view(
+pub(super) fn load_published_view(
     store: &RemoteSessionStore,
-) -> Option<(RemoteCacheSource, SessionReadView, bool)> {
-    let (source, view) = load_saved_view(store)?;
-    let fresh = RemoteCacheSource::read(store).as_ref() == Some(&source);
-    Some((source, view, fresh))
+    expected: &RemoteCacheSource,
+) -> Option<SessionReadView> {
+    let checked = CheckedHeader::read(store, HEAD)?;
+    if &checked.0.source != expected {
+        return None;
+    }
+    let (_, view) = read_saved_view(store, checked)?;
+    // Verify the journal only after reading all pages for this view.
+    (RemoteCacheSource::read(store).as_ref() == Some(expected)).then_some(view)
 }
 
 pub(super) fn load_saved_view(
     store: &RemoteSessionStore,
 ) -> Option<(RemoteCacheSource, SessionReadView)> {
-    let checked = CheckedHeader::read(store, HEAD)?;
+    read_saved_view(store, CheckedHeader::read(store, HEAD)?)
+}
+
+fn read_saved_view(
+    store: &RemoteSessionStore,
+    checked: CheckedHeader,
+) -> Option<(RemoteCacheSource, SessionReadView)> {
     let end = checked.0.transcript.rows;
     let start = end.saturating_sub(PAGE_ROWS);
     let transcript = read_checked_transcript(store, &checked, start, end)?;

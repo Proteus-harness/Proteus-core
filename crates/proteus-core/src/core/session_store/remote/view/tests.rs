@@ -149,6 +149,34 @@ fn remote_display_append_reuses_prefix_pages_and_matches_full_projection() {
 }
 
 #[test]
+fn published_view_rejects_displaced_head_and_rechecks_source_after_page_read() {
+    let (backend, store) = Backend::store();
+    backend.append(51);
+    store.project_read_view(full, append).unwrap();
+    let old = RemoteCacheSource::read(&store).unwrap();
+    backend.append(1);
+    store.project_read_view(full, append).unwrap();
+    let latest_header = cache::header(&store).unwrap();
+    backend.0.lock().unwrap().cache_reads.clear();
+
+    assert!(cache::load_published_view(&store, &old).is_none());
+    assert_eq!(
+        backend.0.lock().unwrap().cache_reads,
+        ["display-view-v1-head"]
+    );
+
+    assert!(cache::load_published_view(&store, &latest_header.source).is_some());
+    let last_page = latest_header.transcript.pages.last().unwrap();
+    backend.0.lock().unwrap().append_on_cache_read =
+        Some(format!("display-data-{}", last_page.hash));
+    assert!(cache::load_published_view(&store, &latest_header.source).is_none());
+    // A prepared display can intentionally use the saved view without claiming
+    // that it is still the current journal revision.
+    let (source, _) = cache::load_saved_view(&store).unwrap();
+    assert_eq!(source, latest_header.source);
+}
+
+#[test]
 fn stale_remote_view_is_display_only_and_old_revision_remains_coherent() {
     let (backend, store) = Backend::store();
     backend.append(75);
