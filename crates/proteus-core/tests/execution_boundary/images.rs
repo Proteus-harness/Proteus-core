@@ -1,4 +1,5 @@
 use super::*;
+use proteus_contracts::storage::journal::ModelResponseOutcome;
 use proteus_contracts::{
     contracts::ProcessModelDescriptor,
     domain::{ImageAttachment, UserMessageInput, new_session_id, new_thread_id},
@@ -7,9 +8,7 @@ use proteus_contracts::{
         MessageRole, ModelCapabilities,
     },
 };
-use proteus_core::core::{
-    ModuleCatalog, TurnSettlementStatus, WorkflowReplayOptions, replay_workflow,
-};
+use proteus_core::core::TurnSettlementStatus;
 
 const PNG: &[u8] = include_bytes!("../fixtures/pixel.png");
 
@@ -43,7 +42,7 @@ fn input(text: &str) -> UserMessageInput {
 }
 
 #[tokio::test]
-async fn image_input_survives_process_workflow_cold_resume_and_replay() {
+async fn image_input_survives_process_workflow_cold_resume() {
     let workspace = tempfile::tempdir().unwrap();
     let capture = workspace.path().join("requests.jsonl");
     let config = config(true, &capture);
@@ -102,41 +101,32 @@ async fn image_input_survives_process_workflow_cold_resume_and_replay() {
             .text,
         "Images received: 1"
     );
-    assert!(runtime.history().await.unwrap()[0].parts.iter().any(
+    let history = runtime.history().await.unwrap();
+    assert!(history[0].parts.iter().any(
         |part| matches!(&part.payload, ContentPart::Image { image: restored } if restored == &image)
     ));
-    let turn_id = SessionStore::open(
-        session_storage_fixture::storage(std::path::Path::new(".")),
-        session_dir.clone(),
+    drop(runtime);
+    let cold = SessionStore::open(
+        session_storage_fixture::storage(Path::new(".")),
+        session_dir,
     )
-    .unwrap()
-    .load_records()
-    .unwrap()
-    .iter()
-    .rev()
-    .find_map(|record| match &record.entry {
-        JournalEntry::TurnSettled(_) => record.turn_id,
-        _ => None,
-    })
     .unwrap();
-    let replay = replay_workflow(
-        &session_dir,
-        &config,
-        &ModuleCatalog::from_config(&config).unwrap(),
-        WorkflowReplayOptions {
-            turn_id: Some(turn_id),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    assert!(replay.comparison.matched, "{:?}", replay.comparison.issues);
-    assert!(replay.source_journal_unchanged);
-    assert_eq!(
-        std::fs::read_to_string(capture).unwrap().lines().count(),
-        2,
-        "replay must not invoke the provider"
-    );
+    let journal = std::fs::read(cold.journal_path()).unwrap();
+    assert_eq!(cold.load_messages().unwrap(), history);
+    let requests = assert_recorded_vision_exchanges(&cold, &capture, 2);
+    for request in &requests {
+        let images = request
+            .messages
+            .iter()
+            .flat_map(|message| &message.parts)
+            .filter_map(|part| match &part.payload {
+                ContentPart::Image { image } => Some(image),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(images, [&image]);
+    }
+    assert_eq!(std::fs::read(cold.journal_path()).unwrap(), journal);
 }
 
 #[tokio::test]
@@ -238,38 +228,13 @@ async fn codex_compaction_strips_working_images_but_keeps_original_journal_and_s
         session_dir.clone(),
     )
     .unwrap();
+    let journal = std::fs::read(cold.journal_path()).unwrap();
     assert_eq!(cold.load_messages().unwrap(), working);
     let records = cold.load_records().unwrap();
     assert!(records.iter().any(|record| matches!(&record.entry,
         JournalEntry::HistoryMutated(mutation) if mutation.messages.iter().any(|message| message == &original))));
     assert_eq!(std::fs::read(&image.path).unwrap(), PNG);
-    let turn_id = records
-        .iter()
-        .rev()
-        .find_map(|record| match &record.entry {
-            JournalEntry::TurnSettled(_) => record.turn_id,
-            _ => None,
-        })
-        .unwrap();
-    let replay = replay_workflow(
-        &session_dir,
-        &config,
-        &ModuleCatalog::from_config(&config).unwrap(),
-        WorkflowReplayOptions {
-            turn_id: Some(turn_id),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    assert!(replay.comparison.matched, "{:?}", replay.comparison.issues);
-    assert!(replay.source_journal_unchanged);
-    let requests = std::fs::read_to_string(capture)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str::<CanonicalModelRequest>(line).unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(requests.len(), 5, "replay must not invoke the provider");
+    let requests = assert_recorded_vision_exchanges(&cold, &capture, 5);
     let image_counts = requests
         .iter()
         .map(|request| {
@@ -282,6 +247,53 @@ async fn codex_compaction_strips_working_images_but_keeps_original_journal_and_s
         })
         .collect::<Vec<_>>();
     assert_eq!(image_counts, [1, 1, 1, 1, 0]);
+    assert_eq!(std::fs::read(cold.journal_path()).unwrap(), journal);
+}
+
+fn assert_recorded_vision_exchanges(
+    store: &SessionStore,
+    capture: &Path,
+    expected: usize,
+) -> Vec<CanonicalModelRequest> {
+    let requests: Vec<CanonicalModelRequest> = std::fs::read_to_string(capture)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let records = store.load_records().unwrap();
+    let sent: Vec<_> = records
+        .iter()
+        .enumerate()
+        .filter_map(|(index, record)| match &record.entry {
+            JournalEntry::ModelRequestRecorded(request) => Some((index, record, request)),
+            _ => None,
+        })
+        .collect();
+    let received: Vec<_> = records
+        .iter()
+        .enumerate()
+        .filter_map(|(index, record)| match &record.entry {
+            JournalEntry::ModelResponseRecorded(response) => Some((index, record, response)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(requests.len(), expected);
+    assert_eq!(sent.len(), expected);
+    assert_eq!(received.len(), expected);
+    for ((sent, received), captured) in sent.iter().zip(&received).zip(&requests) {
+        let (sent_index, sent_record, request) = sent;
+        let (received_index, received_record, response) = received;
+        assert!(sent_index < received_index);
+        assert_eq!(request.exchange_id, response.exchange_id);
+        assert!(sent_record.turn_id.is_some());
+        assert_eq!(sent_record.turn_id, received_record.turn_id);
+        assert!(matches!(
+            response.outcome,
+            ModelResponseOutcome::Response { .. }
+        ));
+        assert_eq!(&request.request.messages, &captured.messages);
+    }
+    requests
 }
 
 #[path = "../support/model.rs"]
