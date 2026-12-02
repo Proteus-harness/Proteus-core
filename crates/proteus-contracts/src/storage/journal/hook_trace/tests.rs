@@ -232,3 +232,23 @@ fn references_reject_out_of_bounds_duplicate_and_non_message_paths() {
     invalid["references"][0]["path"] = serde_json::json!("/input/conversation");
     assert!(JournalEntry::from_stored_kind_and_payload(JournalKind::HookInvoked, invalid).is_err());
 }
+
+#[test]
+fn hook_count_matches_compact_json_at_the_byte_boundary() {
+    let value = serde_json::json!({
+        "escaped": "\u{0000} \n \t \" \\",
+        "unicode": "🙂 кириллица",
+        "numbers": [0, -0.0, 1e-15, u64::MAX],
+        "nested": [{"x": null}, [], true],
+    });
+    let expanded = serde_json::to_value(trace()).unwrap();
+    let compact = JournalEntry::HookInvoked(trace())
+        .stored_payload_value()
+        .unwrap();
+    for item in [&value, &expanded, &compact] {
+        assert_eq!(
+            encoded_len(item).unwrap(),
+            serde_json::to_vec(item).unwrap().len()
+        );
+    }
+}

@@ -3,7 +3,10 @@ use crate::contracts::{HookEvent, HookInput, HookStep, HookTrace, OperationOwner
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    io::{self, Write},
+};
 
 const ENCODING: &str = "shared_hook_messages_v1";
 const SHARED_INPUT_ENCODING: &str = "shared_hook_input_v2";
@@ -64,6 +67,30 @@ fn matching_json_bytes<T: Serialize + PartialEq>(
     Ok((left == serde_json::to_vec(right)?).then_some(left.len()))
 }
 
+// Preserve the exact persisted JSON length without retaining its bytes.
+fn encoded_len(value: &Value) -> serde_json::Result<usize> {
+    #[derive(Default)]
+    struct Count(usize);
+
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_add(bytes.len())
+                .ok_or_else(|| io::Error::other("hook trace length overflow"))?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut count = Count::default();
+    serde_json::to_writer(&mut count, value)?;
+    Ok(count.0)
+}
+
 fn event_paths(value: &Value, base: &str, paths: &mut Vec<String>) {
     let suffixes: &[&str] = match value.get("event").and_then(Value::as_str) {
         Some("turn_started" | "before_stop") => &["/history"],
@@ -112,7 +139,7 @@ pub(super) fn to_value(trace: &HookTrace) -> serde_json::Result<Value> {
         steps: &trace.steps,
         output: trace.output.as_ref().filter(|_| !unchanged_output),
     })?;
-    let mut expanded_bytes = serde_json::to_vec(&value)?.len();
+    let mut expanded_bytes = encoded_len(&value)?;
     if let Some(bytes) = unchanged_bytes {
         expanded_bytes = expanded_bytes.saturating_sub(4).saturating_add(bytes);
     }
@@ -200,8 +227,7 @@ pub(super) fn to_value(trace: &HookTrace) -> serde_json::Result<Value> {
     // Small events can cost more as an envelope. Near the payload limit the
     // canonical representation must remain available instead of emitting an
     // encoding that the bounded storage reader would reject.
-    let compact_bytes = serde_json::to_vec(&compact)?;
-    if compact_bytes.len() >= expanded_bytes {
+    if encoded_len(&compact)? >= expanded_bytes {
         return serde_json::to_value(trace);
     }
     Ok(compact)
@@ -238,7 +264,7 @@ pub(super) fn from_value(mut value: Value) -> serde_json::Result<HookTrace> {
     }
     let allowed: HashSet<_> = message_paths(&compact.trace).into_iter().collect();
     let mut restored = HashSet::new();
-    let mut bytes = serde_json::to_vec(&compact.trace)?.len();
+    let mut bytes = encoded_len(&compact.trace)?;
     if bytes > MAX_BYTES {
         return Err(serde_json::Error::custom(
             "expanded hook trace exceeds maximum",
@@ -253,7 +279,7 @@ pub(super) fn from_value(mut value: Value) -> serde_json::Result<HookTrace> {
                     "hook message pool contains a non-array",
                 ));
             }
-            serde_json::to_vec(messages).map(|bytes| bytes.len())
+            encoded_len(messages)
         })
         .collect::<Result<_, _>>()?;
     for reference in compact.references {
@@ -321,9 +347,7 @@ fn restore_field(
         .filter(|input| !input.is_null())
         .ok_or_else(|| serde_json::Error::custom("shared hook field is missing"))?;
     if let Some(bytes) = exact_bytes {
-        *bytes = bytes
-            .saturating_sub(4)
-            .saturating_add(serde_json::to_vec(input)?.len());
+        *bytes = bytes.saturating_sub(4).saturating_add(encoded_len(input)?);
         if *bytes > MAX_BYTES {
             return Err(serde_json::Error::custom(
                 "expanded hook trace exceeds maximum",
