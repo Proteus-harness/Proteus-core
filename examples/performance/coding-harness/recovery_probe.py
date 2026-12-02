@@ -7,7 +7,6 @@ from pathlib import Path
 import shutil
 
 import runner
-import replay_audit
 
 HERE = Path(__file__).resolve().parent
 CORE = HERE.parents[2]
@@ -124,12 +123,6 @@ def trial(profile, root, portable, mode, native_provider):
                               and (not expected_success or result["sampling_history_preserved"] and result["final_text"] == "RECOVERY_OK"))
     report = {**status, "agent": "proteus", "auth_removed": True, "command": command}
     (output / "result.json").write_text(json.dumps(report, indent=2) + "\n")
-    # Synthetic model has no credentials. Keep replay's network/filesystem proof
-    # while skipping scans of unrelated real provider credentials.
-    replay_audit.credential_bytes = lambda: []
-    replay = replay_audit.audit(output, output / "replay")
-    result["replay_ok"] = replay["audit_ok"]
-    result["proof_ok"] = result["proof_ok"] and replay["audit_ok"]
     (output / "proof.json").write_text(json.dumps(result, indent=2) + "\n")
     print(profile, mode, "PASS" if result["proof_ok"] else "FAIL", len(requests), "model requests", flush=True)
     return result

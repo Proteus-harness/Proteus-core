@@ -265,21 +265,6 @@ Python 3.14.8, grader — закреплённый Python 3.13.9. Pytest уст�
 Python-задач. Длинные разговоры, большие репозитории, UI, background jobs и
 реальная compaction проверяются отдельными сценариями.
 
-## Offline replay Proteus
-
-```sh
-python3 -B examples/performance/coding-harness/replay_audit.py \
-  --source target/performance/coding-harness/one-pi-forth \
-  --output target/performance/coding-harness/replay-one-pi-forth
-```
-
-Проверка использует сохранённые model/tool outcomes, `--unshare-net` и
-read-only source mounts. `audit.json` содержит matched, количество model/tool
-exchanges, issues и hashes до/после. Журнал, session files и workspace должны
-сохраниться. При доступном локальном Go credential scanner проверяет его байты
-в артефактах без вывода значения, число проверенных ключей записывается явно.
-Replay требует ту же версию workflow и модулей, что использовалась при записи.
-
 ## Длинные задачи и продолжение сессии
 
 Расширенная серия работает на DeepSeek V4.1 Flash/high. Она использует те же пять
