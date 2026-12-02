@@ -114,7 +114,14 @@ impl LoopState {
 
     fn handle_control(&mut self, command: ControlCommand) -> bool {
         match command {
-            ControlCommand::EnsureInitialized { ack } => {
+            ControlCommand::EnsureInitialized {
+                allow_retired_metadata,
+                ack,
+            } => {
+                if allow_retired_metadata && let Some(manifest) = &self.retired_manifest {
+                    let _ = ack.send(Ok(manifest.clone()));
+                    return false;
+                }
                 let result = self
                     .ensure_worker()
                     .map(|_| {
@@ -184,6 +191,7 @@ impl LoopState {
                 reason,
             ));
         }
+        self.retired_manifest = Some(worker.manifest);
         self.advance_generation();
         Ok(true)
     }
@@ -192,6 +200,7 @@ impl LoopState {
         if let Some(worker) = &self.worker {
             return Ok(worker.pid);
         }
+        self.retired_manifest = None;
         let mut transport = match ProcessTransport::spawn_with_wake(
             &self.spec,
             NewlineJsonFraming::new(self.options.max_inbound_frame_bytes),

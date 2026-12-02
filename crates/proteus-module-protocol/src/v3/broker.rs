@@ -82,6 +82,7 @@ impl CancelAck {
 
 pub(crate) enum ControlCommand {
     EnsureInitialized {
+        allow_retired_metadata: bool,
         ack: mpsc::Sender<Result<proteus_contracts::contracts::ProcessComponentManifest, String>>,
     },
     StartNested(Box<StartRequest>),
@@ -232,10 +233,28 @@ impl ComponentBroker {
 
     /// Validated metadata of the current process generation; no invocation.
     pub fn manifest(&self) -> Result<proteus_contracts::contracts::ProcessComponentManifest> {
+        self.read_manifest(false)
+    }
+
+    /// Presentation metadata may outlive an orderly idle release. Callers
+    /// making admission or capability decisions must use the live generation.
+    pub fn discovery_manifest(
+        &self,
+    ) -> Result<proteus_contracts::contracts::ProcessComponentManifest> {
+        self.read_manifest(true)
+    }
+
+    fn read_manifest(
+        &self,
+        allow_retired_metadata: bool,
+    ) -> Result<proteus_contracts::contracts::ProcessComponentManifest> {
         let (ack_tx, ack_rx) = mpsc::channel();
         self.inner
             .control_tx
-            .send(ControlCommand::EnsureInitialized { ack: ack_tx })
+            .send(ControlCommand::EnsureInitialized {
+                allow_retired_metadata,
+                ack: ack_tx,
+            })
             .map_err(|_| anyhow::anyhow!("component broker is stopped"))?;
         ack_rx
             .recv_timeout(

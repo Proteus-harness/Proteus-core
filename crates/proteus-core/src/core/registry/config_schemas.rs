@@ -17,12 +17,22 @@ impl super::RuntimeRegistry {
         let cwd = self.cwd.clone();
         match tokio::task::spawn_blocking(move || {
             let mut result = ConfigSchemas::default();
+            let cwd = match cwd.canonicalize() {
+                Ok(cwd) => cwd,
+                Err(error) => {
+                    result.errors.push(format!(
+                        "Не удалось открыть каталог {}: {error}",
+                        cwd.display()
+                    ));
+                    return result;
+                }
+            };
             let mut seen = BTreeSet::new();
             for export in exports.iter() {
                 if !seen.insert(export.component_id().to_owned()) {
                     continue;
                 }
-                match export.connect(&cwd).and_then(|broker| broker.manifest()) {
+                match export.discovery_manifest(&cwd) {
                     Ok(manifest) => {
                         for export in manifest.exports {
                             if let Some(schema) = export.config_schema {

@@ -26,8 +26,8 @@ use serde_json::{Value, json};
 
 const INVOCATION_TIMEOUT: Duration = Duration::from_secs(3);
 
-#[test]
-fn configuration_metadata_is_validated_and_read_without_invocation() -> Result<()> {
+#[tokio::test]
+async fn configuration_metadata_is_validated_and_read_without_invocation() -> Result<()> {
     let schema = json!({"fields":[{
         "key":"enabled", "title":"Включено", "description":"", "value":{"type":"boolean"},
         "default":true, "required":false, "advanced":false, "unit":null,
@@ -48,6 +48,12 @@ fn configuration_metadata_is_validated_and_read_without_invocation() -> Result<(
         manifest.exports[0].config_schema.as_ref().unwrap().fields[0].default == Some(json!(true))
     );
     ensure!(broker.snapshot()?.active_invocations == 0);
+    ensure!(broker.release_if_idle().await?);
+    let retired = broker.snapshot()?;
+    ensure!(broker.discovery_manifest()? == manifest);
+    ensure!(broker.snapshot()? == retired && retired.pid.is_none());
+    broker.ensure_initialized()?;
+    ensure!(broker.snapshot()?.pid.is_some());
     let mut invalid = schema;
     invalid["fields"][0]["default"] = json!("true");
     let binding = ProcessComponentBinding::new(

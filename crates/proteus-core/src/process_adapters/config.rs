@@ -16,7 +16,7 @@ use proteus_module_protocol::{
 use proteus_process_host::ProcessSpec;
 use serde::{Deserialize, Serialize};
 
-use crate::contracts::ProcessComponentExportRef;
+use crate::contracts::{ProcessComponentExportRef, ProcessComponentManifest};
 use proteus_contracts::domain::ProcessSandboxConfig;
 
 use super::sandbox::{resolve_process_cwd, resolve_sandbox};
@@ -252,7 +252,12 @@ pub(crate) struct ProcessComponentLauncher {
     component_id: String,
     config: ProcessComponentConfig,
     binding: ProcessComponentBinding,
-    brokers: Mutex<HashMap<PathBuf, Arc<ComponentBroker>>>,
+    brokers: Mutex<HashMap<PathBuf, ComponentEntry>>,
+}
+
+enum ComponentEntry {
+    Connected(Arc<ComponentBroker>),
+    Discovered(ProcessComponentManifest),
 }
 
 impl std::fmt::Debug for ProcessComponentLauncher {
@@ -322,10 +327,16 @@ impl ProcessComponentLauncher {
         let mut brokers = self.brokers.lock().map_err(|_| {
             anyhow::anyhow!("component {:?} broker cache poisoned", self.component_id)
         })?;
-        if let Some(broker) = brokers.get(&workspace) {
+        if let Some(ComponentEntry::Connected(broker)) = brokers.get(&workspace) {
             return Ok(Arc::clone(broker));
         }
-        let broker = Arc::new(ComponentBroker::connect(
+        let broker = Arc::new(self.start_broker(&workspace)?);
+        brokers.insert(workspace, ComponentEntry::Connected(Arc::clone(&broker)));
+        Ok(broker)
+    }
+
+    fn start_broker(&self, workspace: &Path) -> Result<ComponentBroker> {
+        ComponentBroker::connect(
             self.config.process_spec(&workspace)?,
             self.binding.clone(),
             self.config
@@ -335,9 +346,28 @@ impl ProcessComponentLauncher {
                     handshake_timeout: self.config.handshake_timeout(),
                     ..ComponentBrokerOptions::default()
                 })?,
-        )?);
-        brokers.insert(workspace, Arc::clone(&broker));
-        Ok(broker)
+        )
+    }
+
+    fn discovery_manifest(&self, workspace: &Path) -> Result<ProcessComponentManifest> {
+        let mut brokers = self.brokers.lock().map_err(|_| {
+            anyhow::anyhow!("component {:?} broker cache poisoned", self.component_id)
+        })?;
+        match brokers.get(workspace) {
+            Some(ComponentEntry::Connected(broker)) => broker.discovery_manifest(),
+            Some(ComponentEntry::Discovered(manifest)) => Ok(manifest.clone()),
+            None => {
+                let broker = self.start_broker(workspace)?;
+                let manifest = broker.manifest()?;
+                brokers.insert(
+                    workspace.to_owned(),
+                    ComponentEntry::Discovered(manifest.clone()),
+                );
+                drop(brokers);
+                drop(broker);
+                Ok(manifest)
+            }
+        }
     }
 
     fn release_discovery_brokers(&self) -> Result<()> {
@@ -347,9 +377,16 @@ impl ProcessComponentLauncher {
             })?;
             // The cache is the only source of new broker owners. A sole
             // cached owner means no runtime adapter retained this worker.
-            brokers
-                .extract_if(|_, broker| Arc::strong_count(broker) == 1)
-                .collect()
+            let mut released = Vec::new();
+            for entry in brokers.values_mut() {
+                if let ComponentEntry::Connected(broker) = entry
+                    && Arc::strong_count(broker) == 1
+                {
+                    let metadata = ComponentEntry::Discovered(broker.discovery_manifest()?);
+                    released.push(std::mem::replace(entry, metadata));
+                }
+            }
+            released
         };
         // Worker shutdown can wait for the broker thread. Drop outside the lock.
         drop(released);
@@ -360,7 +397,10 @@ impl ProcessComponentLauncher {
         let brokers = self.brokers.lock().map_err(|_| {
             anyhow::anyhow!("component {:?} broker cache poisoned", self.component_id)
         })?;
-        Ok(brokers.get(workspace).cloned())
+        Ok(match brokers.get(workspace) {
+            Some(ComponentEntry::Connected(broker)) => Some(Arc::clone(broker)),
+            _ => None,
+        })
     }
 }
 
@@ -423,6 +463,10 @@ impl ProcessExportConfig {
 
     pub(crate) fn connect(&self, workspace: &Path) -> Result<Arc<ComponentBroker>> {
         self.launcher.connect(workspace)
+    }
+
+    pub(crate) fn discovery_manifest(&self, workspace: &Path) -> Result<ProcessComponentManifest> {
+        self.launcher.discovery_manifest(workspace)
     }
 
     pub(crate) fn release_discovery_brokers(&self) -> Result<()> {

@@ -273,6 +273,7 @@ impl LoopState {
     }
 
     fn reset_generation_with_reason(&mut self, failure: ComponentFailure, reason: Option<String>) {
+        self.retired_manifest = None;
         if let Some(mut worker) = self.worker.take() {
             let _ = worker.transport.terminate();
         }
