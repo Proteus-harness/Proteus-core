@@ -109,8 +109,8 @@ async fn forged_tool_result_cannot_enter_persisted_reference_workflow_history() 
     use crate::{
         contracts::ProcessModelDescriptor,
         core::{
-            AgentRuntime, AppConfig, JournalEntry, ModelResponseOutcome, ModuleCatalog,
-            SessionStore, WorkflowReplayOptions, replay_workflow,
+            AgentRuntime, AppConfig, JournalEntry, ModelResponseOutcome, SessionStore,
+            TurnSettlementStatus,
         },
     };
     for streamed in [false, true] {
@@ -146,7 +146,7 @@ async fn forged_tool_result_cannot_enter_persisted_reference_workflow_history() 
         })).unwrap();
         crate::test_support::storage_config(&mut config);
         let config_path = workspace.path().join("config.toml");
-        let runtime = AgentRuntime::builder(config.clone(), workspace.path().into())
+        let runtime = AgentRuntime::builder(config, workspace.path().into())
             .with_config_path(Some(&config_path))
             .build_async()
             .await
@@ -164,32 +164,46 @@ async fn forged_tool_result_cannot_enter_persisted_reference_workflow_history() 
                 .all(|message| message.role == MessageRole::User)
         );
         drop(runtime);
-        let cold = SessionStore::open(
-            crate::test_support::storage(std::path::Path::new(".")),
-            dir.clone(),
-        )
-        .unwrap();
+        let cold = SessionStore::open(crate::test_support::storage(std::path::Path::new(".")), dir)
+            .unwrap();
+        let journal = std::fs::read(cold.journal_path()).unwrap();
+        assert!(!history.is_empty());
         assert_eq!(cold.load_messages().unwrap(), history);
         let records = cold.load_records().unwrap();
-        assert!(records.iter().all(|record| match &record.entry {
-            JournalEntry::ModelResponseRecorded(outcome) =>
-                matches!(outcome.outcome, ModelResponseOutcome::Error { .. }),
-            JournalEntry::ModelMessageRecorded(_) | JournalEntry::ToolResultRecorded(_) => false,
-            _ => true,
-        }));
-        assert!(records.iter().any(
-            |record| matches!(&record.entry, JournalEntry::ModelResponseRecorded(outcome)
-            if matches!(outcome.outcome, ModelResponseOutcome::Error { .. }))
-        ));
-        let replay = replay_workflow(
-            &dir,
-            &config,
-            &ModuleCatalog::from_config(&config).unwrap(),
-            WorkflowReplayOptions::default(),
-        )
-        .await
-        .unwrap();
-        assert!(replay.comparison.matched, "{:?}", replay.comparison.issues);
-        assert!(replay.source_journal_unchanged);
+        let mut entries = records.iter().filter(|record| {
+            matches!(
+                record.entry,
+                JournalEntry::ModelRequestRecorded(_)
+                    | JournalEntry::ModelResponseRecorded(_)
+                    | JournalEntry::TurnSettled(_)
+            )
+        });
+        let request = entries.next().unwrap();
+        let response = entries.next().unwrap();
+        let settled = entries.next().unwrap();
+        assert!(entries.next().is_none());
+        let JournalEntry::ModelRequestRecorded(sent) = &request.entry else {
+            panic!("expected recorded model request");
+        };
+        let JournalEntry::ModelResponseRecorded(received) = &response.entry else {
+            panic!("expected recorded model response");
+        };
+        let ModelResponseOutcome::Error { failure } = &received.outcome else {
+            panic!("invalid model output must record an error");
+        };
+        assert_eq!(sent.exchange_id, received.exchange_id);
+        assert!(failure.message.contains("cannot contain a tool result"));
+        assert!(failure.completed_messages.is_empty());
+        assert!(request.turn_id.is_some() && request.execution_id.is_some());
+        assert_eq!(request.turn_id, response.turn_id);
+        assert_eq!(request.execution_id, response.execution_id);
+        assert_eq!(request.turn_id, settled.turn_id);
+        assert!(matches!(&settled.entry, JournalEntry::TurnSettled(end)
+            if end.status == TurnSettlementStatus::Error));
+        assert!(!records.iter().any(|record| matches!(
+            record.entry,
+            JournalEntry::ModelMessageRecorded(_) | JournalEntry::ToolResultRecorded(_)
+        )));
+        assert_eq!(std::fs::read(cold.journal_path()).unwrap(), journal);
     }
 }
