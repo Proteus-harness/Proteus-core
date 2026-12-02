@@ -50,6 +50,20 @@ fn shared_input_paths(trace: &Value) -> Option<(&'static str, &'static str)> {
     }
 }
 
+// PartialEq treats the signs of floating-point zero as equal. With ordered
+// JSON maps it also ignores object insertion order. Both remain observable
+// in a recorded hook's canonical JSON.
+fn matching_json_bytes<T: Serialize + PartialEq>(
+    left: &T,
+    right: &T,
+) -> serde_json::Result<Option<usize>> {
+    if left != right {
+        return Ok(None);
+    }
+    let left = serde_json::to_vec(left)?;
+    Ok((left == serde_json::to_vec(right)?).then_some(left.len()))
+}
+
 fn event_paths(value: &Value, base: &str, paths: &mut Vec<String>) {
     let suffixes: &[&str] = match value.get("event").and_then(Value::as_str) {
         Some("turn_started" | "before_stop") => &["/history"],
@@ -85,7 +99,13 @@ fn message_paths(trace: &Value) -> Vec<String> {
 }
 
 pub(super) fn to_value(trace: &HookTrace) -> serde_json::Result<Value> {
-    let unchanged_output = trace.output.as_ref() == Some(&trace.input.event);
+    let unchanged_bytes = trace
+        .output
+        .as_ref()
+        .map(|output| matching_json_bytes(&trace.input.event, output))
+        .transpose()?
+        .flatten();
+    let unchanged_output = unchanged_bytes.is_some();
     let mut value = serde_json::to_value(TraceFields {
         owner: &trace.owner,
         input: &trace.input,
@@ -93,23 +113,24 @@ pub(super) fn to_value(trace: &HookTrace) -> serde_json::Result<Value> {
         output: trace.output.as_ref().filter(|_| !unchanged_output),
     })?;
     let mut expanded_bytes = serde_json::to_vec(&value)?.len();
-    if unchanged_output {
-        expanded_bytes = expanded_bytes
-            .saturating_sub(4)
-            .saturating_add(serde_json::to_vec(&value["input"]["event"])?.len());
+    if let Some(bytes) = unchanged_bytes {
+        expanded_bytes = expanded_bytes.saturating_sub(4).saturating_add(bytes);
     }
     if expanded_bytes > MAX_BYTES {
         return Err(serde_json::Error::custom(
             "expanded hook trace exceeds maximum",
         ));
     }
-    let shared_input = (expanded_bytes >= MIN_SHARED_BYTES)
-        .then(|| shared_input_paths(&value))
-        .flatten()
-        .and_then(|(source, target)| {
-            let input = value.pointer(source)?;
-            (!input.is_null() && value.pointer(target) == Some(input)).then_some(target)
-        });
+    let shared_input = if expanded_bytes >= MIN_SHARED_BYTES
+        && let Some((source, target)) = shared_input_paths(&value)
+        && let (Some(input), Some(output)) = (value.pointer(source), value.pointer(target))
+        && !input.is_null()
+        && matching_json_bytes(input, output)?.is_some()
+    {
+        Some(target)
+    } else {
+        None
+    };
     if let Some(target) = shared_input {
         value.pointer_mut(target).expect("matched input").take();
     }

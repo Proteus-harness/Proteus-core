@@ -160,10 +160,40 @@ fn selection_restores_the_original_catalog_then_its_unchanged_output() {
     missing["trace"]["input"]["event"]["input"]["candidates"] = Value::Null;
     assert!(from_value(missing).is_err());
 
+    if let HookEvent::BeforeToolSelection { input, output } = &mut trace.input.event {
+        input.candidates[0].metadata = serde_json::json!({"score":0.0});
+        output.tools[0].metadata = serde_json::json!({"score":-0.0});
+    }
+    trace.output = Some(trace.input.event.clone());
+    let restored = from_value(to_value(&trace).unwrap()).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&restored).unwrap(),
+        serde_json::to_vec(&trace).unwrap()
+    );
+    if let Some(HookEvent::BeforeToolSelection { output, .. }) = &mut trace.output {
+        output.tools[0].metadata = serde_json::json!({"score":0.0});
+    }
+    let restored = from_value(to_value(&trace).unwrap()).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&restored).unwrap(),
+        serde_json::to_vec(&trace).unwrap()
+    );
+
     if let HookEvent::BeforeToolSelection { output, .. } = &mut trace.input.event {
         output.tools.clear();
     }
     assert_eq!(from_value(to_value(&trace).unwrap()).unwrap(), trace);
+}
+
+#[test]
+fn sharing_respects_the_json_maps_order_in_the_current_serializer() {
+    let left: Value = serde_json::from_str(r#"{"a":1,"b":2}"#).unwrap();
+    let right: Value = serde_json::from_str(r#"{"b":2,"a":1}"#).unwrap();
+    assert_eq!(left, right);
+    assert_eq!(
+        matching_json_bytes(&left, &right).unwrap().is_some(),
+        serde_json::to_vec(&left).unwrap() == serde_json::to_vec(&right).unwrap()
+    );
 }
 
 #[test]
