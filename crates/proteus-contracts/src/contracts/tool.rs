@@ -275,8 +275,11 @@ pub struct ToolEntry {
 
 #[derive(Clone, Default)]
 pub struct ToolRegistry {
-    tools: HashMap<String, ToolEntry>,
-    schema_caches: HashMap<String, Arc<crate::domain::tool_validation::ToolSchemaCache>>,
+    // Execution bindings and nested tool hosts clone the registry per call.
+    // Share its immutable catalog until registration actually changes it;
+    // Tool::spec() and the per-tool validation caches remain live as before.
+    tools: Arc<HashMap<String, ToolEntry>>,
+    schema_caches: Arc<HashMap<String, Arc<crate::domain::tool_validation::ToolSchemaCache>>>,
 }
 
 impl ToolRegistry {
@@ -365,8 +368,8 @@ impl ToolRegistry {
                 return Err(anyhow!("invalid command tool: {error}"));
             }
         }
-        self.schema_caches.insert(spec.name.clone(), cache);
-        self.tools.insert(spec.name, ToolEntry { source, tool });
+        Arc::make_mut(&mut self.schema_caches).insert(spec.name.clone(), cache);
+        Arc::make_mut(&mut self.tools).insert(spec.name, ToolEntry { source, tool });
         Ok(())
     }
 

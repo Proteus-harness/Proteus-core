@@ -114,3 +114,95 @@ fn unknown_name_keeps_standalone_validation_behavior() {
         crate::domain::validate_tool_call_args(&call, &spec)
     );
 }
+
+#[test]
+fn registration_after_clone_keeps_catalogs_independent_and_specs_live() {
+    let (mut original, probe) = registry(json!({"type": "integer", "minimum": 1}));
+    let mut selected = original.clone();
+    let snapshot = selected.clone();
+
+    let new_tool = |name: &str, schema: Value| {
+        ChangingTool(Arc::new(Mutex::new(ToolSpec::new(
+            name,
+            "added after the registry was cloned",
+            schema,
+            ToolSafety::ReadOnly,
+        ))))
+    };
+    selected
+        .register(new_tool("selected_only", json!({"type": "string"})))
+        .unwrap();
+    original
+        .register(new_tool("original_only", json!({"type": "boolean"})))
+        .unwrap();
+
+    let names = |registry: &ToolRegistry| {
+        registry
+            .specs()
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&original), ["original_only", "probe"]);
+    assert_eq!(names(&selected), ["probe", "selected_only"]);
+    assert_eq!(names(&snapshot), ["probe"]);
+    assert!(snapshot.get("selected_only").is_none());
+    assert!(selected.get("original_only").is_none());
+
+    // Catalog sharing must not freeze a tool's current authority or schema.
+    {
+        let mut current = probe.lock().unwrap();
+        current.description = "changed after both registries were extended".into();
+        current.safety = ToolSafety::Dangerous;
+        current.input_schema = json!({"type": "integer", "minimum": 7});
+    }
+    for registry in [&original, &selected, &snapshot] {
+        let spec = registry.spec("probe").unwrap();
+        assert_eq!(spec.safety, ToolSafety::Dangerous);
+        assert_eq!(
+            spec.description,
+            "changed after both registries were extended"
+        );
+        assert!(
+            registry
+                .validate_call_args(&ToolCall::new("c", "probe", json!(6)), &spec)
+                .is_some()
+        );
+        assert!(
+            registry
+                .validate_call_args(&ToolCall::new("c", "probe", json!(7)), &spec)
+                .is_none()
+        );
+    }
+
+    // Selecting an entry still preserves its source and existing cache, and
+    // adding it to one clone must not expose it to the other registries.
+    selected.register_from(&original, "original_only").unwrap();
+    assert_eq!(
+        names(&selected),
+        ["original_only", "probe", "selected_only"]
+    );
+    assert_eq!(names(&original), ["original_only", "probe"]);
+    assert_eq!(names(&snapshot), ["probe"]);
+    assert!(Arc::ptr_eq(
+        &original.schema_caches["original_only"],
+        &selected.schema_caches["original_only"]
+    ));
+
+    // Failed registrations are still atomic with respect to every clone.
+    assert!(selected.register_from(&snapshot, "probe").is_err());
+    assert!(
+        selected
+            .register(new_tool(
+                "invalid",
+                json!({"type": "not-a-json-schema-type"})
+            ))
+            .is_err()
+    );
+    assert!(selected.get("invalid").is_none());
+    assert!(!selected.schema_caches.contains_key("invalid"));
+    assert_eq!(
+        names(&selected),
+        ["original_only", "probe", "selected_only"]
+    );
+}
