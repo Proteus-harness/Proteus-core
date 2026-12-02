@@ -203,7 +203,8 @@ fn registry(wait: bool, deny_leaf: bool) -> RuntimeRegistry {
             .unwrap();
     }
     RuntimeRegistry {
-        config_exports: Arc::default(),
+        components: Arc::default(),
+        model_exports: Arc::default(),
         hook_subscriptions: Default::default(),
         hooks: vec![("fixture".into(), Arc::new(Hook))],
         cwd: "/workspace".into(),

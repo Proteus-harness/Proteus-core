@@ -25,16 +25,20 @@ async fn registry_releases_discovery_only_brokers_and_can_reconnect_for_schema()
     }))
     .unwrap();
     let catalog = ModuleCatalog::from_config(&config).unwrap();
-    let export = |id| {
+    assert_eq!(
         catalog
-            .config_exports
+            .components
             .iter()
-            .find(|export| export.module_id() == id)
-            .unwrap()
-            .clone()
-    };
-    let active = export("active_probe");
-    let discovery = export("discovery_probe");
+            .map(|c| c.component_id())
+            .collect::<Vec<_>>(),
+        ["active-component", "discovery-component"]
+    );
+    let active = catalog.components[0]
+        .export("tool", "active_probe")
+        .unwrap();
+    let discovery = catalog.components[1]
+        .export("tool", "discovery_probe")
+        .unwrap();
     let active_broker = Arc::downgrade(&active.connect(workspace.path()).unwrap());
     let discovery_broker = Arc::downgrade(&discovery.connect(workspace.path()).unwrap());
 
@@ -87,9 +91,9 @@ async fn opted_in_tool_worker_parks_after_discovery_and_restarts_for_invocation(
     let catalog = ModuleCatalog::from_config(&config).unwrap();
     let broker = |name| {
         catalog
-            .config_exports
+            .components
             .iter()
-            .find(|export| export.module_id() == name)
+            .find_map(|launcher| launcher.export("tool", name).ok())
             .unwrap()
             .connect(workspace.path())
             .unwrap()

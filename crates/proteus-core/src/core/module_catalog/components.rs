@@ -45,6 +45,7 @@ impl ModuleCatalog {
                 });
                 self.register_process_export(export, description, config.runtime.model_timeout_ms)?;
             }
+            self.components.push(launcher);
         }
         Ok(())
     }
@@ -57,10 +58,10 @@ impl ModuleCatalog {
     ) -> Result<()> {
         let slot_name = export.slot().to_owned();
         let module_id = export.module_id().to_owned();
-        self.config_exports.push(export.clone());
         match slot_name.as_str() {
             "model" => {
                 ensure_process_id_is_free(self, slot::MODEL, &module_id)?;
+                self.model_exports.insert(module_id.clone(), export.clone());
                 self.insert_entry(
                     &module_id,
                     process_manifest(&export, ModuleKind::Model, description),

@@ -357,7 +357,27 @@ impl ProcessComponentLauncher {
         )
     }
 
-    fn discovery_manifest(&self, workspace: &Path) -> Result<ProcessComponentManifest> {
+    pub(crate) fn component_id(&self) -> &str {
+        &self.component_id
+    }
+
+    pub(crate) fn releases_when_idle(&self) -> bool {
+        self.config.release_when_idle
+    }
+
+    pub(crate) async fn release_idle_broker(&self, workspace: &Path) -> Result<bool> {
+        let Some(broker) = self.cached_broker(workspace)? else {
+            return Ok(false);
+        };
+        broker.release_if_idle().await.with_context(|| {
+            format!(
+                "release idle worker for component {:?}",
+                self.component_id()
+            )
+        })
+    }
+
+    pub(crate) fn discovery_manifest(&self, workspace: &Path) -> Result<ProcessComponentManifest> {
         let mut brokers = self.brokers.lock().map_err(|_| {
             anyhow::anyhow!("component {:?} broker cache poisoned", self.component_id)
         })?;
@@ -378,7 +398,7 @@ impl ProcessComponentLauncher {
         }
     }
 
-    fn release_discovery_brokers(&self) -> Result<()> {
+    pub(crate) fn release_discovery_brokers(&self) -> Result<()> {
         let park_tools = self.config.release_after_discovery
             || (self.config.release_when_idle
                 && self.config.exports.keys().all(|slot| slot == "tool"));
@@ -429,7 +449,7 @@ pub(crate) struct ProcessExportConfig {
 
 impl ProcessExportConfig {
     pub(crate) fn component_id(&self) -> &str {
-        &self.launcher.component_id
+        self.launcher.component_id()
     }
 
     pub(crate) fn module_id(&self) -> &str {
@@ -477,30 +497,6 @@ impl ProcessExportConfig {
 
     pub(crate) fn connect(&self, workspace: &Path) -> Result<Arc<ComponentBroker>> {
         self.launcher.connect(workspace)
-    }
-
-    pub(crate) fn discovery_manifest(&self, workspace: &Path) -> Result<ProcessComponentManifest> {
-        self.launcher.discovery_manifest(workspace)
-    }
-
-    pub(crate) fn release_discovery_brokers(&self) -> Result<()> {
-        self.launcher.release_discovery_brokers()
-    }
-
-    pub(crate) fn releases_when_idle(&self) -> bool {
-        self.launcher.config.release_when_idle
-    }
-
-    pub(crate) async fn release_idle_broker(&self, workspace: &Path) -> Result<bool> {
-        let Some(broker) = self.launcher.cached_broker(workspace)? else {
-            return Ok(false);
-        };
-        broker.release_if_idle().await.with_context(|| {
-            format!(
-                "release idle worker for component {:?}",
-                self.component_id()
-            )
-        })
     }
 }
 

@@ -1,9 +1,6 @@
 //! Read-only configuration discovery, independent of behavior slot dispatch.
 use crate::domain::ModuleConfigSchema;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Default)]
 pub(crate) struct ConfigSchemas {
@@ -13,7 +10,7 @@ pub(crate) struct ConfigSchemas {
 
 impl super::RuntimeRegistry {
     pub(crate) async fn config_schemas(&self) -> ConfigSchemas {
-        let exports = Arc::clone(&self.config_exports);
+        let components = Arc::clone(&self.components);
         let cwd = self.cwd.clone();
         match tokio::task::spawn_blocking(move || {
             let mut result = ConfigSchemas::default();
@@ -27,12 +24,8 @@ impl super::RuntimeRegistry {
                     return result;
                 }
             };
-            let mut seen = BTreeSet::new();
-            for export in exports.iter() {
-                if !seen.insert(export.component_id().to_owned()) {
-                    continue;
-                }
-                match export.discovery_manifest(&cwd) {
+            for component in components.iter() {
+                match component.discovery_manifest(&cwd) {
                     Ok(manifest) => {
                         for export in manifest.exports {
                             if let Some(schema) = export.config_schema {
@@ -44,7 +37,7 @@ impl super::RuntimeRegistry {
                     }
                     Err(error) => result.errors.push(format!(
                         "Не удалось прочитать описание настроек компонента {}: {error:#}",
-                        export.component_id()
+                        component.component_id()
                     )),
                 }
             }

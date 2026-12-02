@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use anyhow::Result;
 
@@ -16,6 +16,7 @@ use crate::{
         PreparedAssembly,
     },
     domain::{ModelRef, ReasoningConfig, SessionId, ThreadId, TurnId},
+    process_adapters::{ProcessComponentLauncher, ProcessExportConfig},
     stubs::{DenyAllPolicy, EmptyContextBuilder, NoWorkflow},
 };
 
@@ -32,7 +33,8 @@ mod tool_terminal_tests;
 #[derive(Clone)]
 pub struct RuntimeRegistry {
     // Immutable per registry generation, also retained by schema discovery tasks.
-    config_exports: Arc<Vec<crate::process_adapters::ProcessExportConfig>>,
+    components: Arc<[Arc<ProcessComponentLauncher>]>,
+    model_exports: Arc<HashMap<String, ProcessExportConfig>>,
     pub hooks: Vec<(String, Arc<dyn crate::contracts::HookHandler>)>,
     hook_subscriptions: super::config::HookSubscriptions,
     pub cwd: PathBuf,
@@ -99,19 +101,18 @@ impl RuntimeRegistry {
     pub(crate) async fn release_idle_component_workers(&self) -> Result<usize> {
         use futures_util::stream::{FuturesUnordered, StreamExt};
 
-        if !self
-            .config_exports
+        let Some(first) = self
+            .components
             .iter()
-            .any(|export| export.releases_when_idle())
-        {
+            .position(|component| component.releases_when_idle())
+        else {
             return Ok(0);
-        }
+        };
         let workspace = self.cwd.canonicalize()?;
-        let mut seen = std::collections::HashSet::new();
         let mut workers = FuturesUnordered::new();
-        for export in self.config_exports.iter() {
-            if export.releases_when_idle() && seen.insert(export.component_id()) {
-                workers.push(export.release_idle_broker(&workspace));
+        for component in &self.components[first..] {
+            if component.releases_when_idle() {
+                workers.push(component.release_idle_broker(&workspace));
             }
         }
         let mut released = 0;
@@ -137,12 +138,7 @@ impl RuntimeRegistry {
         use crate::contracts::PROCESS_MODEL_CONTRACT_VERSION;
         use crate::process_adapters::ProcessExportClient;
 
-        let Some(export) = self
-            .config_exports
-            .iter()
-            .find(|export| export.slot() == "model" && export.module_id() == provider)
-            .cloned()
-        else {
+        let Some(export) = self.model_exports.get(provider).cloned() else {
             return Ok(None);
         };
         let cwd = self.cwd.clone();
@@ -291,14 +287,12 @@ impl RuntimeRegistry {
         // including disabled entries. Once all runtime slots are assembled,
         // only components retained by a live adapter need to remain running.
         // Config discovery can reconnect on demand using the same descriptors.
-        let mut seen = std::collections::HashSet::new();
-        for export in &catalog.config_exports {
-            if seen.insert(export.component_id()) {
-                export.release_discovery_brokers()?;
-            }
+        for component in &catalog.components {
+            component.release_discovery_brokers()?;
         }
         Ok(Self {
-            config_exports: Arc::new(catalog.config_exports),
+            components: catalog.components.into(),
+            model_exports: Arc::new(catalog.model_exports),
             session_storage,
             hooks,
             hook_subscriptions: config.modules.hook_events.clone(),

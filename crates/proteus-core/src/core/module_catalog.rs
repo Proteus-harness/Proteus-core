@@ -9,7 +9,7 @@ use crate::{
     contracts::{ApprovalPolicy, ContextBuilder, HookHandler, Model, SessionStorage, Workflow},
     core::{AppConfig, ModelConfig},
     domain::{ModuleKind, ModuleManifest, SlotId, slot},
-    process_adapters::{ProcessContextProvider, ProcessExportConfig},
+    process_adapters::{ProcessComponentLauncher, ProcessContextProvider, ProcessExportConfig},
 };
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -78,7 +78,8 @@ pub struct ModuleCatalog {
     entries: HashMap<(SlotId, String), ModuleEntry>,
     process_tools: Vec<ProcessExportConfig>,
     process_context_providers: Vec<ProcessExportConfig>,
-    pub(crate) config_exports: Vec<ProcessExportConfig>,
+    pub(crate) components: Vec<Arc<ProcessComponentLauncher>>,
+    pub(crate) model_exports: HashMap<String, ProcessExportConfig>,
 }
 
 impl ModuleCatalog {
@@ -87,7 +88,8 @@ impl ModuleCatalog {
             entries: HashMap::new(),
             process_tools: Vec::new(),
             process_context_providers: Vec::new(),
-            config_exports: Vec::new(),
+            components: Vec::new(),
+            model_exports: HashMap::new(),
         }
     }
 
