@@ -1,6 +1,7 @@
 //! Line counts of changes: one bounded `git diff --numstat` plus capped
 //! reads of untracked files.
 use std::{
+    borrow::Cow,
     collections::HashMap,
     fs,
     io::{ErrorKind, Read},
@@ -11,7 +12,7 @@ use anyhow::Result;
 
 use super::{
     super::MAX_BYTES,
-    command::{os, read},
+    command::{Output, os, read},
     complete_records, empty_tree, has_head,
     status::Change,
 };
@@ -26,17 +27,22 @@ pub(super) type LineCounts = Option<(u64, u64)>;
 /// Fills `added`/`deleted` of entries from the work tree against HEAD.
 pub(super) fn annotate(root: &Path, entries: &mut [Change]) -> Result<()> {
     // An empty view or one with only untracked files cannot use numstat.
-    let counts = if entries.iter().all(Change::untracked) {
-        HashMap::new()
+    let output = if entries.iter().all(Change::untracked) {
+        None
     } else {
-        tracked_counts(root)?
+        Some(tracked_numstat(root)?)
     };
+    let counts = output
+        .as_ref()
+        .filter(|output| output.success || output.truncated)
+        .map(|output| parse_numstat(&output.bytes))
+        .unwrap_or_default();
     let mut budget = MAX_UNTRACKED_TOTAL_BYTES;
     for entry in entries {
         let lines = if entry.untracked() {
             count_untracked(root, &entry.path, &mut budget)
         } else {
-            counts.get(&entry.path).copied().flatten()
+            counts.get(entry.path.as_str()).copied().flatten()
         };
         entry.added = lines.map(|(added, _)| added);
         entry.deleted = lines.map(|(_, deleted)| deleted);
@@ -44,13 +50,13 @@ pub(super) fn annotate(root: &Path, entries: &mut [Change]) -> Result<()> {
     Ok(())
 }
 
-fn tracked_counts(root: &Path) -> Result<HashMap<String, LineCounts>> {
+fn tracked_numstat(root: &Path) -> Result<Output> {
     let base = if has_head(root)? {
         "HEAD".to_owned()
     } else {
         empty_tree(root)?
     };
-    let output = read(
+    read(
         root,
         &os(&[
             "diff",
@@ -65,16 +71,11 @@ fn tracked_counts(root: &Path) -> Result<HashMap<String, LineCounts>> {
             "--",
         ]),
         MAX_BYTES,
-    )?;
-    Ok(if output.success || output.truncated {
-        parse_numstat(&output.bytes)
-    } else {
-        HashMap::new()
-    })
+    )
 }
 
 /// `-z` numstat keyed by the new path; a record cut at the output cap is dropped.
-pub(super) fn parse_numstat(bytes: &[u8]) -> HashMap<String, LineCounts> {
+pub(super) fn parse_numstat(bytes: &[u8]) -> HashMap<Cow<'_, str>, LineCounts> {
     let mut counts = HashMap::new();
     let mut records = complete_records(bytes);
     while let Some(record) = records.next() {
@@ -92,9 +93,9 @@ pub(super) fn parse_numstat(bytes: &[u8]) -> HashMap<String, LineCounts> {
             let (Some(_), Some(path)) = (records.next(), records.next()) else {
                 break;
             };
-            String::from_utf8_lossy(path).into_owned()
+            String::from_utf8_lossy(path)
         } else {
-            path.to_owned()
+            Cow::Borrowed(path)
         };
         let lines = added.parse().ok().zip(deleted.parse().ok());
         counts.insert(path, lines);
@@ -142,4 +143,27 @@ fn count_text_lines(mut input: impl Read) -> LineCounts {
         }
     }
     (!binary).then_some((newlines + u64::from(last != b'\n'), 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numstat_borrows_valid_paths_and_keeps_lossy_rename_and_truncation_rules() {
+        let counts = parse_numstat(
+            b"1\t2\tordinary\x003\t4\t\x00old\x00new\x005\t6\t\x00old2\x00invalid\xff\x00-\t-\tbinary\x007\t8\tcut",
+        );
+        for (path, expected) in [("ordinary", (1, 2)), ("new", (3, 4))] {
+            let (key, lines) = counts.get_key_value(path).unwrap();
+            assert!(matches!(key, Cow::Borrowed(_)));
+            assert_eq!(*lines, Some(expected));
+        }
+        let (key, lines) = counts.get_key_value("invalid�").unwrap();
+        assert!(matches!(key, Cow::Owned(_)));
+        assert_eq!(*lines, Some((5, 6)));
+        assert_eq!(counts.get("binary"), Some(&None));
+        assert!(!counts.contains_key("cut"));
+        assert_eq!(counts.len(), 4);
+    }
 }
