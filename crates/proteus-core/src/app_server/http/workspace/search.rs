@@ -37,22 +37,41 @@ fn terms(query: &str) -> Vec<String> {
 pub(crate) fn search(root: &Path, query: String) -> Result<WorkspaceSearch> {
     let terms = terms(&query);
     let canonical = root.canonicalize()?;
-    let (files, mut truncated) = match super::git::visible_files(&canonical, MAX_LISTING_BYTES)? {
-        Some(listing) => listing,
-        None => walk(&canonical),
+    let (entries, truncated) = match super::git::visible_files(&canonical, MAX_LISTING_BYTES)? {
+        Some(listing) => rank(root, &terms, listing.paths(), listing.truncated),
+        None => {
+            let (files, truncated) = walk(&canonical);
+            rank(root, &terms, files.iter().map(String::as_str), truncated)
+        }
     };
-    // Git lists files, not directories. Borrow parent prefixes and use them
-    // directly in the ranking; only paths in the response need owned strings.
-    let directories: BTreeSet<&str> = files
-        .iter()
-        .flat_map(|path| path.match_indices('/').map(|(index, _)| &path[..index]))
-        .collect();
-    let mut scored: Vec<_> = directories
-        .into_iter()
-        .map(|path| (path, true))
-        .chain(files.iter().map(|path| (path.as_str(), false)))
-        .filter_map(|(path, directory)| Some((score(&terms, path)?, path, directory)))
-        .collect();
+    Ok(WorkspaceSearch {
+        query,
+        entries,
+        truncated,
+    })
+}
+
+fn rank<'a>(
+    root: &Path,
+    terms: &[String],
+    files: impl Iterator<Item = &'a str>,
+    mut truncated: bool,
+) -> (Vec<WorkspaceEntry>, bool) {
+    // Git lists files, not directories. Collect the unique borrowed parent
+    // prefixes while ranking files; only response paths need owned strings.
+    let mut directories = BTreeSet::new();
+    let mut scored = Vec::new();
+    for path in files {
+        directories.extend(path.match_indices('/').map(|(index, _)| &path[..index]));
+        if let Some(points) = score(terms, path) {
+            scored.push((points, path, false));
+        }
+    }
+    scored.extend(
+        directories
+            .into_iter()
+            .filter_map(|path| Some((score(terms, path)?, path, true))),
+    );
     // A tracked file can become a directory at the same path. The old
     // stable ranking put directory candidates first when all keys tied.
     scored.sort_unstable_by(|(a, x, x_dir), (b, y, y_dir)| {
@@ -78,11 +97,7 @@ pub(crate) fn search(root: &Path, query: String) -> Result<WorkspaceSearch> {
             kind: if directory { "directory" } else { "file" },
         });
     }
-    Ok(WorkspaceSearch {
-        query,
-        entries,
-        truncated,
-    })
+    (entries, truncated)
 }
 
 /// Non-directory entries below `root`, without following symlinks.
@@ -187,6 +202,50 @@ fn subsequence(term: &str, path: &str, name_start: usize) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_workspace_search_keeps_ties_ignores_and_result_cap() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{:?}: {:?}", args, output.stderr);
+        };
+        git(&["init", "-q"]);
+        fs::write(root.join(".gitignore"), "report-hidden\n").unwrap();
+        fs::write(root.join("report"), "").unwrap();
+        fs::write(root.join("report-missing"), "").unwrap();
+        git(&["add", "--", "report", "report-missing"]);
+        fs::remove_file(root.join("report")).unwrap();
+        fs::remove_file(root.join("report-missing")).unwrap();
+        fs::create_dir(root.join("report")).unwrap();
+        fs::write(root.join("report/data.txt"), "").unwrap();
+        fs::write(root.join("report-hidden"), "").unwrap();
+        for index in 0..205 {
+            fs::write(root.join(format!("report-{index:03}.txt")), "").unwrap();
+        }
+
+        let result = search(root, "REPORT".to_owned()).unwrap();
+        assert!(result.truncated);
+        assert_eq!(result.entries.len(), MAX_RESULTS);
+        assert_eq!(result.entries[0].path, "report");
+        assert_eq!(result.entries[0].kind, "directory");
+        // The index still knows a file at the same path. Preserve the
+        // existing directory-before-file tie and the bounded ranking.
+        assert_eq!(result.entries[1].path, "report");
+        assert_eq!(result.entries[1].kind, "file");
+        for (index, entry) in result.entries[2..].iter().enumerate() {
+            assert_eq!(entry.path, format!("report-{index:03}.txt"));
+            assert_eq!(entry.kind, "file");
+        }
+        let result = search(root, "report-hidden".to_owned()).unwrap();
+        assert!(result.entries.is_empty());
+        assert!(!result.truncated);
+    }
 
     #[test]
     fn name_matches_rank_above_scattered_ones() {

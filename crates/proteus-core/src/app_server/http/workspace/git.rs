@@ -100,7 +100,7 @@ fn decode_prefix(bytes: &[u8]) -> Result<String> {
 /// Files of the workspace that Git does not ignore, relative to `root`:
 /// tracked and untracked ones. `None` outside a repository; the flag
 /// reports a listing cut at `limit` bytes.
-pub(super) fn visible_files(root: &Path, limit: usize) -> Result<Option<(Vec<String>, bool)>> {
+pub(super) fn visible_files(root: &Path, limit: usize) -> Result<Option<VisibleFiles>> {
     if !repository(root)? {
         return Ok(None);
     }
@@ -122,10 +122,21 @@ pub(super) fn visible_files(root: &Path, limit: usize) -> Result<Option<(Vec<Str
         output.success || output.truncated,
         "cannot list workspace files"
     );
-    let files = complete_records(&output.bytes)
-        .filter_map(|path| std::str::from_utf8(path).ok().map(str::to_owned))
-        .collect();
-    Ok(Some((files, output.truncated)))
+    Ok(Some(VisibleFiles {
+        bytes: output.bytes,
+        truncated: output.truncated,
+    }))
+}
+
+pub(super) struct VisibleFiles {
+    bytes: Vec<u8>,
+    pub(super) truncated: bool,
+}
+
+impl VisibleFiles {
+    pub(super) fn paths(&self) -> impl Iterator<Item = &str> {
+        complete_records(&self.bytes).filter_map(|path| std::str::from_utf8(path).ok())
+    }
 }
 
 /// NUL-terminated records; an incomplete final record cut at the cap is dropped.
