@@ -80,7 +80,7 @@ impl ExecutionHooks for RuntimeHookChain {
         } else {
             super::model_call_scope::operation_cancellation(&self.scope.cancellation).child_token()
         };
-        let mut event = input.event.clone();
+        let mut accepted = None;
         let mut trace = HookTrace {
             owner: super::model_call_scope::current_operation_owner(),
             input,
@@ -91,6 +91,7 @@ impl ExecutionHooks for RuntimeHookChain {
             if !self.subscriptions.includes(module_id, kind) {
                 continue;
             }
+            let event = accepted.as_ref().unwrap_or(&trace.input.event);
             let invocation = HookInput {
                 event: event.clone(),
                 attribution: trace.input.attribution,
@@ -107,7 +108,7 @@ impl ExecutionHooks for RuntimeHookChain {
                 model_allowed: !notification,
                 tools_allowed: !notification
                     && !matches!(
-                        &event,
+                        event,
                         HookEvent::BeforeTool { .. } | HookEvent::AfterTool { .. }
                     ),
             });
@@ -141,6 +142,7 @@ impl ExecutionHooks for RuntimeHookChain {
                 }
                 // Parts removed by an earlier contribution remain immutable at this boundary.
                 if !unchanged
+                    && accepted.is_some()
                     && matches!(
                         &trace.input.event,
                         HookEvent::BeforeModel { .. } | HookEvent::BeforeToolSelection { .. }
@@ -148,14 +150,17 @@ impl ExecutionHooks for RuntimeHookChain {
                 {
                     apply_hook_response(&trace.input.event, &response)?;
                 }
-                let mut next = apply_hook_response(&event, &response)?;
-                if let HookEvent::BeforeModel { request, .. } = &mut next {
-                    *request = self
-                        .model_service
-                        .as_ref()
-                        .ok_or_else(|| anyhow!("no model is configured"))?
-                        .prepare_request(request.clone())?;
-                }
+                let next = match apply_hook_response(event, &response)? {
+                    HookEvent::BeforeModel { origin, request } => HookEvent::BeforeModel {
+                        origin,
+                        request: self
+                            .model_service
+                            .as_ref()
+                            .ok_or_else(|| anyhow!("no model is configured"))?
+                            .prepare_request(request)?,
+                    },
+                    other => other,
+                };
                 Ok((response, Some(next)))
             });
             match validated {
@@ -166,10 +171,10 @@ impl ExecutionHooks for RuntimeHookChain {
                         outcome: HookStepOutcome::Accepted { response },
                     });
                     if let Some(next) = next {
-                        event = next;
+                        accepted = Some(next);
                     }
                     if matches!(
-                        &event,
+                        accepted.as_ref().unwrap_or(&trace.input.event),
                         HookEvent::BeforeTool {
                             blocked: Some(_),
                             ..
@@ -206,7 +211,7 @@ impl ExecutionHooks for RuntimeHookChain {
                 }
             }
         }
-        trace.output = Some(event);
+        trace.output = Some(accepted.unwrap_or_else(|| trace.input.event.clone()));
         self.recorder.hook_recorded(&trace).await?;
         Ok(trace.output.expect("completed hook trace has an output"))
     }
