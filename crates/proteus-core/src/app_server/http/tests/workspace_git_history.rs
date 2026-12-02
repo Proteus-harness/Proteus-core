@@ -289,6 +289,48 @@ fn workspace_git_commit_details_and_file_diff() {
 }
 
 #[test]
+fn workspace_git_commit_discovery_preserves_worktree_edges() {
+    let dir = tempfile::tempdir().unwrap();
+    let bare = dir.path().join("bare");
+    git(dir.path(), &["init", "-q", "--bare", "bare"]);
+    let repo = dir
+        .path()
+        .join(if cfg!(unix) { "work\ntree" } else { "worktree" });
+    fs::create_dir(&repo).unwrap();
+    init(&repo);
+    fs::write(repo.join("file"), "root\n").unwrap();
+    commit_all(&repo, "root");
+    let hash = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    let linked = dir.path().join("linked");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            linked.to_str().unwrap(),
+            &hash,
+        ],
+    );
+    for worktree in [&repo, &linked] {
+        let body = json(workspace_git::commit_details(worktree, &hash).unwrap());
+        assert_eq!(body["hash"], hash);
+        assert_eq!(body["files"][0]["path"], "file");
+        let diff = json(workspace_git::commit_diff(worktree, &hash, "file".to_owned()).unwrap());
+        assert!(diff["patch"].as_str().unwrap().contains("+root\n"));
+    }
+    for outside in [dir.path(), &bare, &repo.join(".git")] {
+        assert_eq!(
+            workspace_git::commit_details(outside, &hash)
+                .err()
+                .unwrap()
+                .to_string(),
+            "session workspace is not a Git repository"
+        );
+    }
+}
+
+#[test]
 fn workspace_git_branches_report_last_commit() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();

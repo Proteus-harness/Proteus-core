@@ -1,5 +1,5 @@
 //! One commit of the history: metadata, changed files and its patch.
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
@@ -9,9 +9,8 @@ use super::{
     command::{os, read, run},
     complete_records,
     diff::Diff,
-    empty_tree, prefix, require_repository,
+    empty_tree, prefix,
     stats::parse_numstat,
-    toplevel,
 };
 
 #[derive(Serialize)]
@@ -45,7 +44,7 @@ const DIFF_FLAGS: [&str; 5] = ["diff", "-M", "--no-color", "--no-ext-diff", "--n
 /// Metadata and diff of a commit against its first parent (a root commit
 /// against the empty tree). Paths are relative to the repository root.
 pub(crate) fn commit_details(root: &Path, hash: &str) -> Result<CommitDetails> {
-    let (hash, parents) = resolve(root, hash)?;
+    let (top, hash, parents) = resolve(root, hash)?;
     let output = run(
         root,
         &[
@@ -64,7 +63,6 @@ pub(crate) fn commit_details(root: &Path, hash: &str) -> Result<CommitDetails> {
         bail!("invalid Git commit record");
     };
     let base = base(root, &parents)?;
-    let top = toplevel(root)?;
     let (files, files_truncated) = files(&top, &base, &hash)?;
     let mut args = DIFF_FLAGS.to_vec();
     args.extend([base.as_str(), hash.as_str(), "--"]);
@@ -100,24 +98,24 @@ pub(crate) fn commit_diff(root: &Path, hash: &str, path: String) -> Result<Diff>
             .all(|part| matches!(part, Component::Normal(_))),
         "commit path must be relative to the repository root and cannot contain '..'"
     );
-    let (hash, parents) = resolve(root, hash)?;
+    let (top, hash, parents) = resolve(root, hash)?;
     let base = base(root, &parents)?;
     let mut args = DIFF_FLAGS.to_vec();
     args.extend([base.as_str(), hash.as_str(), "--", path.as_str()]);
-    let output = read(&toplevel(root)?, &os(&args), MAX_BYTES)?;
+    let output = read(&top, &os(&args), MAX_BYTES)?;
     if output.success && !output.truncated && output.bytes.is_empty() {
         return Ok(Diff::unavailable(path));
     }
     Diff::unavailable(path).classify(output)
 }
 
-/// Full hash and parents of a hex commit id (4..64 digits).
-fn resolve(root: &Path, hash: &str) -> Result<(String, Vec<String>)> {
+/// Worktree, full hash and parents of a hex commit id (4..64 digits).
+fn resolve(root: &Path, hash: &str) -> Result<(PathBuf, String, Vec<String>)> {
     ensure!(
         (4..=64).contains(&hash.len()) && hash.bytes().all(|b| b.is_ascii_hexdigit()),
         "commit hash must be 4 to 64 hexadecimal digits"
     );
-    require_repository(root)?;
+    let top = commit_worktree(root)?;
     let revision = format!("{hash}^{{commit}}");
     let output = run(root, &["rev-parse", "--verify", "--quiet", &revision])?;
     ensure!(output.success, "unknown commit: {hash}");
@@ -127,7 +125,24 @@ fn resolve(root: &Path, hash: &str) -> Result<(String, Vec<String>)> {
         .split_whitespace()
         .map(str::to_owned)
         .collect();
-    Ok((full, parents))
+    Ok((top, full, parents))
+}
+
+fn commit_worktree(root: &Path) -> Result<PathBuf> {
+    const INSIDE: &[u8] = b"true\n";
+    let output = read(
+        root,
+        &os(&["rev-parse", "--is-inside-work-tree", "--show-toplevel"]),
+        MAX_BYTES + INSIDE.len(),
+    )?;
+    ensure!(
+        output.bytes.starts_with(INSIDE),
+        "session workspace is not a Git repository"
+    );
+    let output = output.checked("rev-parse")?;
+    // The root can contain newlines; split off only the leading status.
+    let top = std::str::from_utf8(&output.bytes[INSIDE.len()..])?;
+    Ok(PathBuf::from(top.trim_end_matches('\n')))
 }
 
 fn base(root: &Path, parents: &[String]) -> Result<String> {
