@@ -7,7 +7,7 @@ use super::{
     super::{MAX_BYTES, MAX_ENTRIES},
     command::{Output, os, read, run},
     complete_records,
-    history::{CommitSummary, head_commit},
+    history::{CommitSummary, commit_summary, head_commit},
     prefix, repository, revision, stats, worktree_prefix,
 };
 
@@ -137,17 +137,22 @@ pub(crate) fn changes(root: &Path) -> Result<Changes> {
     };
     let mut scan = scan_with_prefix(root, &[".".to_owned()], &prefix)?;
     let refs_revision = revision::refs(root, scan.head_oid.as_deref(), scan.branch.as_deref())?;
-    stats::annotate(root, &mut scan.entries)?;
+    // Use the same full OID for derived commit metadata and line counts.
+    // An absent or incomplete status header keeps the original fallback.
+    let head = scan.head_oid.as_deref();
+    let snapshot_head = head
+        .filter(|oid| matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()));
+    stats::annotate(root, &mut scan.entries, snapshot_head)?;
     for entry in &mut scan.entries {
         entry.revision = revision::token(root, &entry.path, scan.head_oid.as_deref(), &entry.index);
     }
     Ok(Changes {
         repository: true,
         refs_revision: Some(refs_revision),
-        head: if scan.head_oid.is_some() {
-            head_commit(root)?
-        } else {
-            None
+        head: match (snapshot_head, head) {
+            (Some(oid), _) => Some(commit_summary(root, oid)?),
+            (None, Some(_)) => head_commit(root)?,
+            (None, None) => None,
         },
         branch: scan.branch,
         upstream: scan.upstream,
@@ -367,4 +372,48 @@ fn combined(staged: Option<&'static str>, unstaged: Option<&'static str>) -> &'s
         .into_iter()
         .find(|status| sides.contains(&Some(status)))
         .unwrap_or("modified")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derived_git_status_uses_the_captured_commit_when_head_moves() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.name", "Fixture"],
+            &["config", "user.email", "fixture@example.invalid"],
+        ] {
+            run(root, args)?.checked(args[0])?;
+        }
+        std::fs::write(root.join("tracked"), "before\n")?;
+        run(root, &["add", "--", "tracked"])?.checked("add")?;
+        run(root, &["commit", "-qm", "first"])?.checked("commit")?;
+        std::fs::write(root.join("tracked"), "before\nafter\n")?;
+        run(root, &["add", "--", "tracked"])?.checked("add")?;
+
+        let mut scan = scan(root, &[".".to_owned()])?;
+        let captured = scan
+            .head_oid
+            .as_deref()
+            .context("status must record HEAD")?;
+        run(root, &["commit", "-qm", "second"])?.checked("commit")?;
+
+        stats::annotate(root, &mut scan.entries, Some(captured))?;
+        assert_eq!(scan.entries.len(), 1);
+        assert_eq!(scan.entries[0].added, Some(1));
+        assert_eq!(scan.entries[0].deleted, Some(0));
+        let summary = serde_json::to_value(commit_summary(root, captured)?)?;
+        assert_eq!(summary["summary"], "first");
+        assert_eq!(
+            serde_json::to_value(head_commit(root)?)?["summary"],
+            "second"
+        );
+        stats::annotate(root, &mut scan.entries, None)?;
+        assert_eq!(scan.entries[0].added, None);
+        Ok(())
+    }
 }

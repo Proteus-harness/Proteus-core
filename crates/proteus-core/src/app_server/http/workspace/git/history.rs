@@ -31,6 +31,10 @@ pub(super) fn head_commit(root: &Path) -> Result<Option<CommitSummary>> {
     if !has_head(root)? {
         return Ok(None);
     }
+    commit_summary(root, "HEAD").map(Some)
+}
+
+pub(super) fn commit_summary(root: &Path, revision: &str) -> Result<CommitSummary> {
     let output = run(
         root,
         &[
@@ -38,7 +42,7 @@ pub(super) fn head_commit(root: &Path) -> Result<Option<CommitSummary>> {
             "-1",
             "--no-show-signature",
             "--format=%h%x00%s",
-            "HEAD",
+            revision,
             "--",
         ],
     )?
@@ -48,10 +52,10 @@ pub(super) fn head_commit(root: &Path) -> Result<Option<CommitSummary>> {
         .trim_end_matches('\n')
         .split_once('\0')
         .context("invalid Git commit summary")?;
-    Ok(Some(CommitSummary {
+    Ok(CommitSummary {
         short: short.to_owned(),
         summary: summary.to_owned(),
-    }))
+    })
 }
 
 /// Local branches, most recently committed first.

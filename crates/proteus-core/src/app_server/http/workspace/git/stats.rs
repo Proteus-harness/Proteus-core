@@ -25,12 +25,12 @@ const MAX_UNTRACKED_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
 pub(super) type LineCounts = Option<(u64, u64)>;
 
 /// Fills `added`/`deleted` of entries from the work tree against HEAD.
-pub(super) fn annotate(root: &Path, entries: &mut [Change]) -> Result<()> {
+pub(super) fn annotate(root: &Path, entries: &mut [Change], head: Option<&str>) -> Result<()> {
     // An empty view or one with only untracked files cannot use numstat.
     let output = if entries.iter().all(Change::untracked) {
         None
     } else {
-        Some(tracked_numstat(root)?)
+        Some(tracked_numstat(root, head)?)
     };
     let counts = output
         .as_ref()
@@ -50,11 +50,15 @@ pub(super) fn annotate(root: &Path, entries: &mut [Change]) -> Result<()> {
     Ok(())
 }
 
-fn tracked_numstat(root: &Path) -> Result<Output> {
-    let base = if has_head(root)? {
-        "HEAD".to_owned()
+fn tracked_numstat(root: &Path, head: Option<&str>) -> Result<Output> {
+    let empty;
+    let base = if let Some(head) = head {
+        head
+    } else if has_head(root)? {
+        "HEAD"
     } else {
-        empty_tree(root)?
+        empty = empty_tree(root)?;
+        &empty
     };
     read(
         root,
@@ -67,7 +71,7 @@ fn tracked_numstat(root: &Path) -> Result<Output> {
             "--no-ext-diff",
             "--no-textconv",
             "--ignore-submodules=all",
-            &base,
+            base,
             "--",
         ]),
         MAX_BYTES,
