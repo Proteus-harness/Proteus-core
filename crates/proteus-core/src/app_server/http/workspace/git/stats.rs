@@ -25,6 +25,26 @@ pub(super) type LineCounts = Option<(u64, u64)>;
 
 /// Fills `added`/`deleted` of entries from the work tree against HEAD.
 pub(super) fn annotate(root: &Path, entries: &mut [Change]) -> Result<()> {
+    // An empty view or one with only untracked files cannot use numstat.
+    let counts = if entries.iter().all(Change::untracked) {
+        HashMap::new()
+    } else {
+        tracked_counts(root)?
+    };
+    let mut budget = MAX_UNTRACKED_TOTAL_BYTES;
+    for entry in entries {
+        let lines = if entry.untracked() {
+            count_untracked(root, &entry.path, &mut budget)
+        } else {
+            counts.get(&entry.path).copied().flatten()
+        };
+        entry.added = lines.map(|(added, _)| added);
+        entry.deleted = lines.map(|(_, deleted)| deleted);
+    }
+    Ok(())
+}
+
+fn tracked_counts(root: &Path) -> Result<HashMap<String, LineCounts>> {
     let base = if has_head(root)? {
         "HEAD".to_owned()
     } else {
@@ -46,22 +66,11 @@ pub(super) fn annotate(root: &Path, entries: &mut [Change]) -> Result<()> {
         ]),
         MAX_BYTES,
     )?;
-    let counts = if output.success || output.truncated {
+    Ok(if output.success || output.truncated {
         parse_numstat(&output.bytes)
     } else {
         HashMap::new()
-    };
-    let mut budget = MAX_UNTRACKED_TOTAL_BYTES;
-    for entry in entries {
-        let lines = if entry.untracked() {
-            count_untracked(root, &entry.path, &mut budget)
-        } else {
-            counts.get(&entry.path).copied().flatten()
-        };
-        entry.added = lines.map(|(added, _)| added);
-        entry.deleted = lines.map(|(_, deleted)| deleted);
-    }
-    Ok(())
+    })
 }
 
 /// `-z` numstat keyed by the new path; a record cut at the output cap is dropped.

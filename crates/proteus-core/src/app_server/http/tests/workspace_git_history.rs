@@ -102,6 +102,44 @@ fn workspace_git_changes_count_lines_against_head() {
 }
 
 #[test]
+fn workspace_git_numstat_only_when_tracked_entries_need_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    init(root);
+    fs::create_dir(root.join("sub")).unwrap();
+    fs::write(root.join("sub/tracked"), "first\n").unwrap();
+    fs::write(root.join("outside"), "one\n").unwrap();
+    commit_all(root, "base");
+    // Changes outside the session directory do not count toward this view.
+    fs::write(root.join("outside"), "two\n").unwrap();
+    let sub = root.join("sub");
+    let clean = json(workspace_git::changes(&sub).unwrap());
+    assert_eq!(clean["entries"], json!([]));
+    assert_eq!(
+        (clean["added"].as_u64(), clean["deleted"].as_u64()),
+        (Some(0), Some(0))
+    );
+    assert_eq!(clean["head"]["summary"], "base");
+
+    fs::write(sub.join("new"), "a\nb").unwrap();
+    fs::write(sub.join("binary"), [7, 0, 7]).unwrap();
+    let untracked = json(workspace_git::changes(&sub).unwrap());
+    assert_eq!(untracked["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(entry(&untracked, "new")["added"], 2);
+    assert!(entry(&untracked, "binary")["added"].is_null());
+    assert_eq!(untracked["refs_revision"], clean["refs_revision"]);
+    assert_eq!(untracked["added"], 2);
+
+    fs::write(sub.join("tracked"), "first\nsecond\n").unwrap();
+    let mixed = json(workspace_git::changes(&sub).unwrap());
+    assert_eq!(mixed["entries"].as_array().unwrap().len(), 3);
+    assert_eq!(entry(&mixed, "tracked")["added"], 1);
+    assert_eq!(entry(&mixed, "new")["added"], 2);
+    assert_eq!(mixed["added"], 3);
+    assert_eq!(mixed["deleted"], 0);
+}
+
+#[test]
 fn workspace_git_log_pages_graph_parents_and_refs() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
