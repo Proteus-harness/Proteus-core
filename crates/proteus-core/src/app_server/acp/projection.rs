@@ -1,4 +1,5 @@
 //! Append-only ACP projection of one canonical root turn.
+use super::super::text_delta::{OverlapError, matching_overlap};
 use crate::domain::{Event, EventEnvelope, MessageId, SessionId as RuntimeSessionId, ThreadId};
 use agent_client_protocol::{Result, schema::v1::*};
 use std::collections::{HashMap, HashSet};
@@ -42,19 +43,12 @@ impl Projection {
                 ..
             } => {
                 let current = self.texts.entry(message_id).or_default();
-                if offset > current.len() || !current.is_char_boundary(offset) {
-                    return Err(super::internal("assistant stream has a gap"));
-                }
-                let overlap = current.len() - offset;
-                let shared = overlap.min(text.len());
-                if !current.is_char_boundary(offset + shared)
-                    || !text.is_char_boundary(shared)
-                    || current[offset..offset + shared] != text[..shared]
-                {
-                    return Err(super::internal(
-                        "assistant stream changed already published text",
-                    ));
-                }
+                let shared = matching_overlap(current, offset, &text).map_err(|error| {
+                    super::internal(match error {
+                        OverlapError::Gap => "assistant stream has a gap",
+                        OverlapError::Conflict => "assistant stream changed already published text",
+                    })
+                })?;
                 let suffix = append_delta(current, text, shared);
                 self.message_chunk(message_id, suffix)
             }
@@ -143,16 +137,12 @@ impl Projection {
     ) -> Result<Option<SessionUpdate>> {
         let current = self.thoughts.entry(message_id).or_default();
         let suffix = if let Some(offset) = offset {
-            if offset > current.len() || !current.is_char_boundary(offset) {
-                return Err(super::internal("reasoning stream has a gap"));
-            }
-            let overlap = (current.len() - offset).min(text.len());
-            if !text.is_char_boundary(overlap)
-                || !current.is_char_boundary(offset + overlap)
-                || current[offset..offset + overlap] != text[..overlap]
-            {
-                return Err(super::internal("reasoning stream changed published text"));
-            }
+            let overlap = matching_overlap(current, offset, &text).map_err(|error| {
+                super::internal(match error {
+                    OverlapError::Gap => "reasoning stream has a gap",
+                    OverlapError::Conflict => "reasoning stream changed published text",
+                })
+            })?;
             append_delta(current, text, overlap)
         } else {
             let Some(suffix) = text.strip_prefix(current.as_str()) else {

@@ -70,16 +70,11 @@ impl TurnProgress {
             }
             let message = &mut self.messages[index];
             if let Some(offset) = offset {
-                if offset > message.text.len() || !message.text.is_char_boundary(offset) {
+                let Ok(overlap) =
+                    crate::app_server::text_delta::matching_overlap(&message.text, offset, text)
+                else {
                     return;
-                }
-                let overlap = (message.text.len() - offset).min(text.len());
-                if !text.is_char_boundary(overlap)
-                    || !message.text.is_char_boundary(offset + overlap)
-                    || message.text[offset..offset + overlap] != text[..overlap]
-                {
-                    return;
-                }
+                };
                 message.text.push_str(&text[overlap..]);
             } else {
                 message.text = text.to_owned();
