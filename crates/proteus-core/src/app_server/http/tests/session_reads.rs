@@ -312,6 +312,21 @@ async fn route_history_can_read_requested_cold_session_without_changing_live_reg
         Value::Array(transcript)
     );
     assert_eq!(faults.journal_reads(), reads_after_rebuild);
+    let turns_route = format!(
+        "/history/turns?session_dir={}&revision={}",
+        saved_store.session_dir().display(),
+        page.revision
+    );
+    let response = route_request(state.clone(), authed_get_request(&turns_route))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let turns: proteus_contracts::app_protocol::AppTranscriptTurns =
+        serde_json::from_slice(&response_bytes(response).await).unwrap();
+    assert_eq!(turns.revision, page.revision);
+    assert_eq!(turns.total, 1);
+    assert_eq!(turns.user_rows, [0]);
+    assert_eq!(faults.journal_reads(), reads_after_rebuild);
     faults.set("checksum");
     let response = route_request(state.clone(), authed_get_request(&preview))
         .await

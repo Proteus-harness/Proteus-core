@@ -394,6 +394,47 @@ pub(super) fn load_named_transcript_summary(
     Some((checked.0.transcript.rows, preview))
 }
 
+/// Keep the navigation index separate so page reads and startup never decode it.
+pub(super) fn load_named_transcript_turns(
+    store: &RemoteSessionStore,
+    revision: &str,
+) -> Option<AppTranscriptTurns> {
+    let checked = checked_header_at_revision(store, revision)?;
+    let key = format!("display-turns-v1-{revision}");
+    let total = checked.0.transcript.rows;
+    if let Some(turns) = read_value(store, &key)
+        .and_then(|value| serde_json::from_value::<AppTranscriptTurns>(value).ok())
+        && turns.revision == revision
+        && turns.total == total
+        && turns.user_rows.last().is_none_or(|&last| last < total)
+        && turns.user_rows.windows(2).all(|pair| pair[0] < pair[1])
+    {
+        return Some(turns);
+    }
+
+    let mut turns = AppTranscriptTurns {
+        revision: revision.into(),
+        total,
+        user_rows: Vec::new(),
+    };
+    let mut ix = 0;
+    checked
+        .transcript()
+        .visit_full(store, |row: AppTranscriptMessage| {
+            if row.role == "user" {
+                turns.user_rows.push(ix);
+            }
+            ix += 1;
+            Some(())
+        })?;
+    // A retained older revision can still be read if its pages survive.
+    // Its source-bound cache write may be rejected after the journal advances.
+    if let Some(value) = bounded_value(&turns) {
+        let _ = write_value(store, &checked.0.source, &key, value);
+    }
+    Some(turns)
+}
+
 pub(super) fn load_published_view(
     store: &RemoteSessionStore,
     expected: &RemoteCacheSource,

@@ -46,6 +46,7 @@ pub use live::{AppExecutionState, AppRun, AppRunStatus, AppSessionSnapshot};
 pub use transcript::{
     AppLatestToolState, AppSubagentSession, AppToolState, AppTranscriptBase, AppTranscriptCursor,
     AppTranscriptMessage, AppTranscriptPage, AppTranscriptSubagent, AppTranscriptTool,
+    AppTranscriptTurns,
 };
 
 mod pending;

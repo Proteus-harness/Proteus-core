@@ -12,6 +12,15 @@ pub struct AppTranscriptPage {
     pub base: Option<AppTranscriptBase>,
 }
 
+/// Zero-based positions of the user rows in one immutable display revision.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppTranscriptTurns {
+    pub revision: String,
+    pub total: usize,
+    pub user_rows: Vec<usize>,
+}
+
 /// Older completed rows exist before this position in the named display revision.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]

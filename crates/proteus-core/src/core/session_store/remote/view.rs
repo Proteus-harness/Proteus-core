@@ -3,7 +3,7 @@ use anyhow::Result;
 use proteus_contracts::{
     app_protocol::{
         AppContextHistorySummary, AppLatestToolState, AppSessionSummary, AppTranscriptCursor,
-        AppTranscriptMessage, AppTranscriptPage,
+        AppTranscriptMessage, AppTranscriptPage, AppTranscriptTurns,
     },
     contracts::ConversationSnapshot,
     domain::SessionUsageSnapshot,
@@ -308,6 +308,17 @@ impl RemoteSessionStore {
             return Some((pending.rows.len(), pending.rows.preview()));
         }
         cache::load_named_transcript_summary(self, revision)
+    }
+
+    pub(crate) fn saved_transcript_turns(&self, revision: &str) -> Option<AppTranscriptTurns> {
+        if let Some(pending) = self.publishing_transcript(Some(revision)) {
+            return Some(AppTranscriptTurns {
+                revision: pending.revision.clone(),
+                total: pending.rows.len(),
+                user_rows: pending.rows.user_rows(),
+            });
+        }
+        cache::load_named_transcript_turns(self, revision)
     }
 
     pub(crate) fn saved_tool_state(&self, name: &str) -> Option<AppLatestToolState> {

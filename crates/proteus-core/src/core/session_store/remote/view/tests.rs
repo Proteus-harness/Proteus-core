@@ -507,3 +507,58 @@ fn named_summary_does_not_stop_validation_after_it_finds_a_preview() {
     assert!(store.saved_transcript(&revision).is_none());
     assert!(store.saved_transcript_summary(&revision).is_none());
 }
+
+#[test]
+fn named_turns_cover_unloaded_pages_and_reuse_the_compact_index() {
+    let (backend, store) = Backend::store();
+    let positions = [0, 11, 25, 37, 52, 69, 72, 91, 110];
+    let render = |source: &mut RemoteJournalSnapshot| {
+        let mut rows = full(source)?;
+        for (ix, row) in rows.iter_mut().enumerate() {
+            row.role = if positions.contains(&ix) || ix == 121 {
+                "user"
+            } else {
+                "assistant"
+            }
+            .into();
+        }
+        Ok(rows)
+    };
+    backend.append(121);
+    store.project_read_model(render).unwrap();
+    let first = store.saved_transcript_page(None, None).unwrap();
+    assert_eq!(
+        first
+            .messages
+            .iter()
+            .filter(|row| row.role == "user")
+            .count(),
+        3
+    );
+    let reads = backend.0.lock().unwrap().record_reads;
+    let turns = store.saved_transcript_turns(&first.revision).unwrap();
+    assert_eq!(turns.total, 121);
+    assert_eq!(turns.user_rows, positions);
+    assert_eq!(backend.0.lock().unwrap().record_reads, reads);
+    backend.0.lock().unwrap().cache_reads.clear();
+    assert_eq!(
+        store.saved_transcript_turns(&first.revision),
+        Some(turns.clone())
+    );
+    assert_eq!(
+        backend.0.lock().unwrap().cache_reads,
+        [
+            format!("display-revision-{}", first.revision),
+            format!("display-turns-v1-{}", first.revision),
+        ]
+    );
+
+    backend.append(1);
+    store.project_read_model(render).unwrap();
+    let current = store.saved_transcript_page(None, None).unwrap();
+    let index = store.saved_transcript_turns(&current.revision).unwrap();
+    assert_eq!(index.total, 122);
+    assert_eq!(index.user_rows, [positions.as_slice(), &[121]].concat());
+    assert_eq!(store.saved_transcript_turns(&first.revision), Some(turns));
+    assert!(store.saved_transcript_turns(&"a".repeat(64)).is_none());
+}

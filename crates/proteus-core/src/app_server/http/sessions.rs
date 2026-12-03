@@ -20,7 +20,7 @@ use crate::app_server::{
     AppContextMapSnapshot, AppServerHandle, AppSessionActivity, AppSessionSummary,
     AppTranscriptMessage,
 };
-use proteus_contracts::app_protocol::AppTranscriptPage;
+use proteus_contracts::app_protocol::{AppTranscriptPage, AppTranscriptTurns};
 
 pub(super) async fn session_summaries(
     state: &HttpAppState,
@@ -277,6 +277,28 @@ pub(super) async fn history_page_json(
     })
     .await
     .map_err(|error| anyhow!("history page task failed: {error}"))?
+}
+
+/// Read the prompt positions in a named projection without opening a runtime.
+pub(super) async fn history_turns_json(
+    state: &HttpAppState,
+    query: Option<&str>,
+) -> Result<AppTranscriptTurns> {
+    let dir = state
+        .resolve_session_dir(canonicalize_session_dir_path(required_session_query(
+            query,
+        )?)?)
+        .await?;
+    let [revision] = query_params(query, ["revision"])?;
+    let revision = revision.ok_or_else(|| anyhow!("missing required revision query parameter"))?;
+    let storage = state.storage_service()?;
+    tokio::task::spawn_blocking(move || {
+        SessionStore::open(storage, dir)?
+            .saved_transcript_turns(&revision)
+            .ok_or_else(|| anyhow!("history revision unavailable; refresh the session snapshot"))
+    })
+    .await
+    .map_err(|error| anyhow!("history turns task failed: {error}"))?
 }
 
 /// Read the same provisional tail as resume, without opening the journal.

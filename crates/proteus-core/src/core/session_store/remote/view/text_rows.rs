@@ -41,6 +41,21 @@ impl DisplayRows {
         preview
     }
 
+    pub(super) fn user_rows(&self) -> Vec<usize> {
+        match self {
+            Self::Full(rows) => rows
+                .iter()
+                .enumerate()
+                .filter_map(|(ix, row)| (row.role == "user").then_some(ix))
+                .collect(),
+            Self::Text { rows, .. } => rows
+                .iter()
+                .enumerate()
+                .filter_map(|(ix, row)| (row.role == MessageRole::User).then_some(ix))
+                .collect(),
+        }
+    }
+
     pub(super) fn copy_range(&self, range: std::ops::Range<usize>) -> Vec<AppTranscriptMessage> {
         match self {
             Self::Full(rows) => rows[range].to_vec(),
