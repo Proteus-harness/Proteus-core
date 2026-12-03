@@ -113,7 +113,7 @@ impl EvalAccumulator {
             }
             JournalEntry::ModelRequestRecorded(model) => {
                 self.model_calls += 1;
-                let bytes = serde_json::to_vec(&model.request)?.len();
+                let bytes = crate::json_size::exact_encoded_len(&model.request)?;
                 self.estimated_input_tokens = self
                     .estimated_input_tokens
                     .saturating_add((bytes / 4).max(1) as u64);
@@ -326,8 +326,12 @@ mod tests {
         let exchange_id = new_exchange_id();
         let request = CanonicalModelRequest::new(
             ModelRef::new("fake", "model"),
-            vec![CanonicalMessage::text(MessageRole::User, "edit")],
+            vec![CanonicalMessage::text(
+                MessageRole::User,
+                "edit \"ключ\"\n🦀\\tail",
+            )],
         );
+        let estimated_input_tokens = (serde_json::to_vec(&request).unwrap().len() / 4).max(1);
         store
             .append_execution_journal_entry(
                 attribution,
@@ -464,6 +468,7 @@ mod tests {
         assert_eq!(report.approvals_requested, 1);
         assert_eq!(report.approvals_resolved, 1);
         assert_eq!(report.approvals_approved, 1);
+        assert_eq!(report.estimated_input_tokens, estimated_input_tokens as u64);
         assert_eq!(report.provider_input_tokens, 120);
         assert_eq!(report.provider_output_tokens, 30);
         assert_eq!(report.changed_files, vec!["src/effective.rs"]);
