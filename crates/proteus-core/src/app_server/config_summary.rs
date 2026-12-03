@@ -4,7 +4,7 @@ use proteus_contracts::app_protocol::config::ConfigTool;
 use serde_json::Value;
 
 use crate::{
-    contracts::ToolSource,
+    contracts::ToolRegistry,
     core::{AppConfig, config_files},
     domain::PermissionMode,
 };
@@ -75,20 +75,29 @@ fn render_config_summary(
     text
 }
 
-fn registered_tool_summaries(tools: Vec<(ToolSource, crate::domain::ToolSpec)>) -> Vec<ConfigTool> {
-    let mut summaries = Vec::with_capacity(tools.len());
-    for (source, mut spec) in tools {
-        // A Tool can return spare capacity; don't retain it in the summary.
-        spec.name.shrink_to_fit();
-        spec.description.shrink_to_fit();
-        summaries.push(ConfigTool {
-            name: spec.name,
-            source: source.label(),
-            safety: format!("{:?}", spec.safety),
-            supports_parallel_tool_calls: spec.supports_parallel_tool_calls,
-            description: spec.description,
-        });
-    }
+fn registered_tool_summaries(tools: &ToolRegistry) -> Vec<ConfigTool> {
+    let mut summaries: Vec<_> = tools
+        .iter()
+        .map(|entry| {
+            // A live spec may own a large schema, which the summary doesn't
+            // use. Project one tool at a time instead of collecting schemas.
+            let mut spec = entry.tool.spec();
+            spec.name.shrink_to_fit();
+            spec.description.shrink_to_fit();
+            ConfigTool {
+                name: spec.name,
+                source: entry.source.label(),
+                safety: format!("{:?}", spec.safety),
+                supports_parallel_tool_calls: spec.supports_parallel_tool_calls,
+                description: spec.description,
+            }
+        })
+        .collect();
+    summaries.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left.source.cmp(&right.source))
+    });
     summaries
 }
 
@@ -130,7 +139,7 @@ impl super::AppServerHandle {
         } else {
             super::model_selection::local_model_options(config, &model_ref, &reasoning)
         };
-        let registered_tools = registered_tool_summaries(snapshot.registry.tools.entries());
+        let registered_tools = registered_tool_summaries(&snapshot.registry.tools);
         let session_settings =
             super::session_settings::compose(self, mode, &model_ref, &reasoning, &selection).await;
         let model_options = if selection.models.is_empty() {

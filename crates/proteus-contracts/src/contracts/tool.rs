@@ -435,16 +435,15 @@ impl ToolRegistry {
         entries.into_iter().map(|(spec, _source)| spec).collect()
     }
 
+    /// Visit registered tools without cloning their metadata or imposing an order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &ToolEntry> {
+        self.tools.values().map(|registered| &registered.entry)
+    }
+
     pub fn entries(&self) -> Vec<(ToolSource, ToolSpec)> {
         let mut entries = self
-            .tools
-            .values()
-            .map(|registered| {
-                (
-                    registered.entry.source.clone(),
-                    registered.entry.tool.spec(),
-                )
-            })
+            .iter()
+            .map(|entry| (entry.source.clone(), entry.tool.spec()))
             .collect::<Vec<_>>();
         entries.sort_by(|(left_source, left), (right_source, right)| {
             left.name
