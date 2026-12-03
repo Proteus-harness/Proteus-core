@@ -57,7 +57,7 @@ fn nested_display_calls_remain_bound_to_their_root_thread_and_turn() {
             other_thread,
             turn,
             4,
-            requested("wrong-thread"),
+            requested("child"),
         ),
         record(
             session,
@@ -65,7 +65,7 @@ fn nested_display_calls_remain_bound_to_their_root_thread_and_turn() {
             other_thread,
             turn,
             5,
-            result("wrong-thread", "hidden"),
+            result("child", "same call id from the wrong thread stays hidden"),
         ),
         record(
             session,

@@ -702,3 +702,55 @@ fn terminal_button_is_bound_before_tool_result_and_survives_final_metadata() {
 
 #[path = "tests/reasoning.rs"]
 mod reasoning;
+
+#[test]
+fn live_history_routes_same_tool_call_id_to_its_owning_thread() {
+    let root = root_thread_id();
+    let child = child_thread_id();
+    for order in [[root, child], [child, root]] {
+        let mut progress = TurnProgress::default();
+        apply(
+            &mut progress,
+            Event::TurnStarted {
+                session_id: new_session_id(),
+                thread_id: root,
+                turn_id: new_turn_id(),
+            },
+        );
+        let request = |name| Event::ToolCallRequested {
+            call: ToolCall::new("same", name, json!({})),
+        };
+        apply(&mut progress, request("root_read"));
+        apply(
+            &mut progress,
+            Event::SubagentStarted {
+                role: "reviewer".into(),
+                description: None,
+                child_thread_id: child,
+            },
+        );
+        progress.apply(&envelope(child, request("child_read")));
+        apply(
+            &mut progress,
+            Event::ToolCallResolved {
+                call: ToolCall::new("same", "root_read", json!({"owner": "root"})),
+            },
+        );
+        for thread in order {
+            let value = if thread == root { "root" } else { "child" };
+            progress.apply(&envelope(
+                thread,
+                Event::ToolFinished {
+                    result: ToolResult::ok("same".to_owned(), value),
+                },
+            ));
+        }
+        let rows = progress.snapshot();
+        let root_row = rows[0].tool.as_ref().unwrap();
+        let child_row = &rows[1].subagent.as_ref().unwrap().tools[0];
+        assert_eq!(root_row.result.as_deref(), Some("root"));
+        assert_eq!(child_row.result.as_deref(), Some("child"));
+        assert_eq!(root_row.effective_args, Some(json!({"owner": "root"})));
+        assert_eq!(child_row.effective_args, None);
+    }
+}

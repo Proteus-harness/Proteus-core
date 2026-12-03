@@ -116,63 +116,28 @@ impl TurnProgress {
                 });
             }
             Event::ToolCallRequested { call } => {
-                self.append_tool_call(&envelope.thread_id.to_string(), call, envelope.timestamp_ms);
+                self.append_tool_call(envelope.thread_id, call, envelope.timestamp_ms);
             }
             Event::ToolCallResolved { call } => {
-                for message in self
-                    .messages
-                    .iter_mut()
-                    .chain(&mut self.background_subagents)
-                {
-                    if let Some(tool) = message.tool.as_mut().filter(|tool| tool.call_id == call.id)
-                    {
-                        tool.effective_args = Some(call.args.clone());
-                    }
-                    if let Some(subagent) = message.subagent.as_mut() {
-                        if let Some(tool) = subagent
-                            .tools
-                            .iter_mut()
-                            .find(|tool| tool.call_id == call.id)
-                        {
-                            tool.effective_args = Some(call.args.clone());
-                        }
-                    }
+                if let Some((tool, _)) = self.tool_mut(envelope.thread_id, &call.id) {
+                    tool.effective_args = Some(call.args.clone());
                 }
             }
             Event::ToolTerminalBound { call_id, terminal } => {
-                for message in self
-                    .messages
-                    .iter_mut()
-                    .chain(&mut self.background_subagents)
-                {
-                    if let Some(tool) = message
-                        .tool
-                        .as_mut()
-                        .filter(|tool| tool.call_id == *call_id)
-                    {
-                        tool.terminal = Some(terminal.clone());
-                    }
-                    if let Some(subagent) = message.subagent.as_mut() {
-                        if let Some(tool) = subagent
-                            .tools
-                            .iter_mut()
-                            .find(|tool| tool.call_id == *call_id)
-                        {
-                            tool.terminal = Some(terminal.clone());
-                        }
-                    }
+                if let Some((tool, _)) = self.tool_mut(envelope.thread_id, call_id) {
+                    tool.terminal = Some(terminal.clone());
                 }
             }
             Event::ApprovalRequested { call_id, .. } => {
-                self.set_tool_status(call_id, "waiting_approval", None);
+                self.set_tool_status(envelope.thread_id, call_id, "waiting_approval", None);
             }
             Event::ApprovalResolved { call_id, approved } => {
                 let status = if *approved { "approved" } else { "denied" };
-                self.set_tool_status(call_id, status, None);
+                self.set_tool_status(envelope.thread_id, call_id, status, None);
             }
             Event::ToolFinished { result } => {
                 let status = if result.ok { "done" } else { "failed" };
-                self.set_tool_status(&result.call_id, status, Some(result));
+                self.set_tool_status(envelope.thread_id, &result.call_id, status, Some(result));
             }
             Event::SubagentStarted {
                 role,
@@ -351,11 +316,15 @@ impl TurnProgress {
         messages
     }
 
-    fn append_tool_call(&mut self, thread_id: &str, call: &ToolCall, timestamp_ms: i64) {
-        if append_subagent_tool(&mut self.background_subagents, thread_id, call, true)
-            || append_subagent_tool(&mut self.messages, thread_id, call, false)
-        {
-            return;
+    fn append_tool_call(&mut self, thread_id: ThreadId, call: &ToolCall, timestamp_ms: i64) {
+        if self.turn_thread_id != Some(thread_id) {
+            let child = thread_id.to_string();
+            if append_subagent_tool(&mut self.background_subagents, &child, call, true)
+                || append_subagent_tool(&mut self.messages, &child, call, false)
+                || self.turn_thread_id.is_some()
+            {
+                return;
+            }
         }
 
         for message in &mut self.messages {
@@ -383,16 +352,71 @@ impl TurnProgress {
         });
     }
 
-    fn set_tool_status(&mut self, call_id: &str, status: &str, result: Option<&ToolResult>) {
-        if set_tool_status_in(&mut self.messages, call_id, status, result, false) {
-            return;
+    // Only the owner can update a card. A missing child row (late or evicted)
+    // never falls through to a root or sibling row with the same call id.
+    fn tool_mut(
+        &mut self,
+        thread_id: ThreadId,
+        call_id: &str,
+    ) -> Option<(&mut AppTranscriptTool, bool)> {
+        if self.turn_thread_id != Some(thread_id) {
+            let child = thread_id.to_string();
+            let mut child_has_card = false;
+            let mut find_tool = |messages: &[AppTranscriptMessage]| {
+                messages.iter().enumerate().rev().find_map(|(index, row)| {
+                    let card = row
+                        .subagent
+                        .as_ref()
+                        .filter(|card| card.child_thread_id == child)?;
+                    child_has_card = true;
+                    let tool = card
+                        .tools
+                        .iter()
+                        .rposition(|tool| tool.call_id == call_id)?;
+                    Some((index, tool))
+                })
+            };
+            if let Some((index, tool)) = find_tool(&self.messages) {
+                return Some((
+                    &mut self.messages[index].subagent.as_mut()?.tools[tool],
+                    false,
+                ));
+            }
+            if let Some((index, tool)) = find_tool(&self.background_subagents) {
+                return Some((
+                    &mut self.background_subagents[index].subagent.as_mut()?.tools[tool],
+                    true,
+                ));
+            }
+            if child_has_card || self.turn_thread_id.is_some() {
+                return None;
+            }
         }
-        set_tool_status_in(
-            &mut self.background_subagents,
-            call_id,
+        self.messages
+            .iter_mut()
+            .rev()
+            .filter_map(|message| message.tool.as_mut())
+            .find(|tool| tool.call_id == call_id)
+            .map(|tool| (tool, false))
+    }
+
+    fn set_tool_status(
+        &mut self,
+        thread_id: ThreadId,
+        call_id: &str,
+        status: &str,
+        result: Option<&ToolResult>,
+    ) {
+        let Some((tool, compact)) = self.tool_mut(thread_id, call_id) else {
+            return;
+        };
+        let text = result.map(tool_result_text);
+        update_tool(
+            tool,
             status,
-            result,
-            true,
+            text.as_deref(),
+            result.map(|r| &r.metadata),
+            compact,
         );
     }
 
@@ -478,38 +502,6 @@ fn append_subagent_tool(
             metadata: serde_json::Value::Null,
         });
     }
-    true
-}
-
-fn set_tool_status_in(
-    messages: &mut [AppTranscriptMessage],
-    call_id: &str,
-    status: &str,
-    result: Option<&ToolResult>,
-    compact: bool,
-) -> bool {
-    let Some(tool) = messages.iter_mut().rev().find_map(|message| {
-        if let Some(tool) = message.tool.as_mut().filter(|tool| tool.call_id == call_id) {
-            return Some(tool);
-        }
-        message.subagent.as_mut().and_then(|subagent| {
-            subagent
-                .tools
-                .iter_mut()
-                .find(|tool| tool.call_id == call_id)
-        })
-    }) else {
-        return false;
-    };
-    // A late result for an absent card has nowhere to render its text.
-    let text = result.map(tool_result_text);
-    update_tool(
-        tool,
-        status,
-        text.as_deref(),
-        result.map(|r| &r.metadata),
-        compact,
-    );
     true
 }
 
