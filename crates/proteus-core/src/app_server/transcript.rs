@@ -297,13 +297,16 @@ fn push_transcript_text(
 }
 
 fn append_transcript_tool_result(transcript: &mut TranscriptRows, result: &ToolResult) {
-    let status = if result.ok { "done" } else { "failed" }.to_owned();
-    let result_text = result.text_or_status();
-    apply_transcript_tool_result(transcript, result, status, result_text);
+    apply_transcript_tool_result(
+        transcript,
+        &result.call_id,
+        result.ok,
+        result.text_or_status(),
+        result.metadata.clone(),
+    );
 }
 
 fn append_owned_transcript_tool_result(transcript: &mut TranscriptRows, result: &mut ToolResult) {
-    let status = if result.ok { "done" } else { "failed" }.to_owned();
     let selected = match &mut result.error {
         Some(error) if !error.is_empty() => Some(error),
         _ if !result.output.is_empty() => Some(&mut result.output),
@@ -314,24 +317,47 @@ fn append_owned_transcript_tool_result(transcript: &mut TranscriptRows, result: 
         Some(text) if text.len() == text.capacity() => std::mem::take(text),
         _ => result.text_or_status(),
     };
-    apply_transcript_tool_result(transcript, result, status, result_text);
+    let mut metadata = std::mem::take(&mut result.metadata);
+    compact_transcript_metadata(&mut metadata);
+    apply_transcript_tool_result(
+        transcript,
+        &result.call_id,
+        result.ok,
+        result_text,
+        metadata,
+    );
+}
+
+fn compact_transcript_metadata(value: &mut Value) {
+    // The row outlives the decoded record. Reuse its payload, not the
+    // spare capacity that a borrowed projection sheds when cloning.
+    match value {
+        Value::String(text) => text.shrink_to_fit(),
+        Value::Array(items) => {
+            items.shrink_to_fit();
+            items.iter_mut().for_each(compact_transcript_metadata);
+        }
+        Value::Object(object) => object.values_mut().for_each(compact_transcript_metadata),
+        _ => {}
+    }
 }
 
 fn apply_transcript_tool_result(
     transcript: &mut TranscriptRows,
-    result: &ToolResult,
-    status: String,
+    call_id: &str,
+    ok: bool,
     result_text: String,
+    metadata: Value,
 ) {
-    let terminal = result
-        .metadata
+    let status = if ok { "done" } else { "failed" }.to_owned();
+    let terminal = metadata
         .get("tool_terminal")
         .and_then(|value| serde::Deserialize::deserialize(value).ok());
-    if let Some(tool) = transcript.tool_mut(&result.call_id) {
+    if let Some(tool) = transcript.tool_mut(call_id) {
         tool.terminal = terminal;
         tool.status = status;
         tool.result = Some(result_text);
-        tool.metadata = result.metadata.clone();
+        tool.metadata = metadata;
         return;
     }
 
@@ -345,12 +371,12 @@ fn apply_transcript_tool_result(
         tool: Some(AppTranscriptTool {
             terminal,
             effective_args: None,
-            call_id: result.call_id.clone(),
+            call_id: call_id.to_owned(),
             name: "tool".to_owned(),
             args: Value::Null,
             status,
             result: Some(result_text),
-            metadata: result.metadata.clone(),
+            metadata,
         }),
         subagent: None,
         streaming: false,
@@ -554,6 +580,50 @@ mod tests {
                 assert_eq!(tool.metadata, metadata);
                 assert_eq!(tool.status, "done");
             }
+        }
+    }
+
+    #[test]
+    fn owned_final_metadata_matches_borrowed_rows_and_does_not_keep_spare_capacity() {
+        let result =
+            ToolResult::error("call-1".to_owned(), "synthetic failure").with_metadata(json!({
+                "payload": ["fixture"],
+                "tool_terminal": {"id": uuid::Uuid::from_u128(1), "title": "fixture", "tty": true},
+            }));
+        for has_call in [true, false] {
+            let mut owned = TranscriptRows::default();
+            let mut borrowed = TranscriptRows::default();
+            if has_call {
+                let call = ToolCall::new("call-1", "tool_fixture", Value::Null);
+                append_transcript_tool_call(&mut owned, &call);
+                append_transcript_tool_call(&mut borrowed, &call);
+            }
+            // Recreate a generously reserved input independently each time.
+            let mut donor = result.clone();
+            donor.metadata["payload"]
+                .as_array_mut()
+                .unwrap()
+                .reserve(128);
+            let Value::String(text) = &mut donor.metadata["payload"][0] else {
+                unreachable!("fixture payload");
+            };
+            text.reserve(4096);
+            append_transcript_tool_result(&mut borrowed, &result);
+            append_owned_transcript_tool_result(&mut owned, &mut donor);
+            assert_eq!(donor.call_id, result.call_id);
+            assert!(donor.metadata.is_null());
+            assert_eq!(
+                serde_json::to_vec(&owned.rows).unwrap(),
+                serde_json::to_vec(&borrowed.rows).unwrap(),
+            );
+            let output = owned.rows[0].tool.as_ref().unwrap().metadata["payload"]
+                .as_array()
+                .unwrap();
+            assert_eq!(output.len(), output.capacity());
+            let Value::String(text) = &output[0] else {
+                unreachable!("fixture payload");
+            };
+            assert_eq!(text.len(), text.capacity());
         }
     }
 
