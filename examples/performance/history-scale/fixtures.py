@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import sys
 
-from journal import digest
+from journal import canonical_paths, digest, require_canonical_file_set
 
 HERE = Path(__file__).resolve().parent
 
@@ -43,8 +43,10 @@ def prepare_fixtures(args, *, storage_record=None):
         if Path(manifest["workspace"]).resolve() != root / "workspace" or digest(root / "workspace/payload.txt") != manifest["payload_sha256"]:
             raise ValueError("shared synthetic workspace/payload changed")
         for item in manifest["sessions"]:
+            session = Path(item["session_dir"])
+            require_canonical_file_set(session, item["canonical_files"])
             for relative, sha in item["canonical_files"].items():
-                if digest(Path(item["session_dir"]) / relative) != sha:
+                if digest(session / relative) != sha:
                     raise ValueError("immutable source fixture changed")
         return manifest
     if storage_record is None:
@@ -88,9 +90,7 @@ def prepare_fixtures(args, *, storage_record=None):
                                    "--request-payload-kib", str(args.request_payload_kib)]
             subprocess.run(verify_command,
                            check=True, capture_output=True, text=True, timeout=args.timeout, env=environment)
-            canonical = {str(file.relative_to(session)): digest(file)
-                         for file in sorted(session.rglob("*"))
-                         if file.is_file() and (file.name == "journal.jsonl" or "blobs" in file.relative_to(session).parts)}
+            canonical = {str(relative): digest(session / relative) for relative in canonical_paths(session)}
             sessions.append(dict(messages=rows, peer=peer, session_dir=str(session),
                                  relative_session=str(session.relative_to(config_root)),
                                  seed_summary=str(summary_path), canonical_files=canonical))

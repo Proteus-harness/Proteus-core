@@ -12,6 +12,22 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def canonical_paths(session):
+    """The durable paths captured in synthetic history-scale fixture manifests."""
+    for path in sorted(session.rglob("*")):
+        relative = path.relative_to(session)
+        if (relative.name == "journal.jsonl" or "blobs" in relative.parts) and path.is_file():
+            yield relative
+
+
+def require_canonical_file_set(session, expected):
+    actual = {str(path) for path in canonical_paths(session)}
+    added = sorted(actual - expected.keys())
+    deleted = sorted(expected.keys() - actual)
+    if added or deleted:
+        raise ValueError(f"canonical seed file set changed: added={added}, deleted={deleted}")
+
+
 def read_blob(session, stored):
     sha, size = stored["sha256"], stored["bytes"]
     relative = Path(stored["relative_path"])

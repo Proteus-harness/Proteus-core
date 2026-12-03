@@ -15,6 +15,7 @@ from launcher import MANIFEST_ENV, plan
 from resume_idle import check_snapshot
 from fixtures import prepare_case, prepare_fixtures
 from measurement import Metrics
+from verify import verify_case
 
 HERE = Path(__file__).resolve().parent
 
@@ -153,6 +154,41 @@ class PreservationTests(unittest.TestCase):
             args.seed_model_requests = 1
             with self.assertRaisesRegex(ValueError, "specification differs"):
                 prepare_fixtures(args)
+
+    def test_read_only_case_and_reused_fixture_reject_new_canonical_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            session = root / "session"
+            (session / "blobs/shared").mkdir(parents=True)
+            journal = session / "journal.jsonl"
+            journal.write_bytes(b"original journal")
+            known = session / "blobs/original.json"
+            known.write_bytes(b"original blob")
+            workspace = root / "workspace"
+            workspace.mkdir()
+            payload = workspace / "payload.txt"
+            payload.write_bytes(b"synthetic")
+            canonical = {"journal.jsonl": digest(journal), "blobs/original.json": digest(known)}
+            entry = dict(session_dir=str(session), canonical_files=canonical, peer=0, rows=8)
+            spec = dict(version=1, messages=[8], peers=1, text_repeats=1, payload_kib=1,
+                        model_history_rows=None, seed_model_requests=0, request_payload_kib=0)
+            fixture = dict(spec=spec, workspace=str(workspace), payload_sha256=digest(payload),
+                           sessions=[entry])
+            (root / "fixtures.json").write_text(json.dumps(fixture))
+            args = SimpleNamespace(fixtures=root, **spec)
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps(dict(entries={"profile.toml": entry})))
+
+            (session / "derived-cache").write_bytes(b"permitted derived data")
+            self.assertEqual(prepare_fixtures(args), fixture)
+            self.assertEqual(verify_case(manifest, "resume-idle"),
+                             [dict(peer=0, rows=8, canonical_unchanged=True)])
+
+            added = session / "blobs/shared/extra.bin"
+            added.write_bytes(b"unplanned canonical bytes")
+            for check in (lambda: prepare_fixtures(args), lambda: verify_case(manifest, "resume-idle")):
+                with self.subTest(check=check), self.assertRaisesRegex(ValueError, r"added=.*extra\.bin"):
+                    check()
 
     def test_auxiliary_payload_seed_verifies_bytes_and_paired_exchanges(self):
         with tempfile.TemporaryDirectory() as temporary:

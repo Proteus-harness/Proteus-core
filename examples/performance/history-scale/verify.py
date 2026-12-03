@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from journal import digest, seed_summary, verify_active
+from journal import digest, require_canonical_file_set, seed_summary, verify_active
 
 
 def verify_case(path, mode, preflight=False):
@@ -13,6 +13,8 @@ def verify_case(path, mode, preflight=False):
     results = []
     for config, entry in manifest["entries"].items():
         session = Path(entry["session_dir"])
+        if preflight or mode == "resume-idle":
+            require_canonical_file_set(session, entry["canonical_files"])
         for relative, original in entry["canonical_files"].items():
             file = session / relative
             if relative == "journal.jsonl" and mode == "agent-control" and not preflight:
