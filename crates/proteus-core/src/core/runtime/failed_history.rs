@@ -87,8 +87,9 @@ impl AgentRuntime {
         let mut history = self.session.history.lock().await;
         let messages = deliveries
             .iter()
-            .map(|delivery| delivery.message.clone())
+            .map(|delivery| &delivery.message)
             .filter(|message| !history.iter().any(|stored| stored.id == message.id))
+            .cloned()
             .collect::<Vec<_>>();
         if messages.is_empty() {
             return Ok(());
