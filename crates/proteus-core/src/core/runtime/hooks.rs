@@ -4,7 +4,8 @@ use crate::{
         ExecutionAttribution, ExecutionRecorder, ExecutionScope, HookEvent, HookEventKind,
         HookInput, HookTurnStatus, NoopExecutionRecorder,
     },
-    core::{SessionExecutionRecorder, TurnSettled, TurnSettlementStatus},
+    core::{SessionExecutionRecorder, TurnSettlementStatus},
+    domain::AgentOutput,
 };
 use std::sync::Arc;
 
@@ -50,7 +51,9 @@ impl AgentRuntime {
         snapshot: &ExecutionAdmissionSnapshot,
         scope: ExecutionScope,
         attribution: ExecutionAttribution,
-        settlement: &TurnSettled,
+        status: TurnSettlementStatus,
+        output: Option<&AgentOutput>,
+        error: Option<&str>,
     ) {
         let recorder: Arc<dyn ExecutionRecorder> = match &self.session.session_store {
             Some(store) => Arc::new(SessionExecutionRecorder::for_turn(
@@ -61,7 +64,7 @@ impl AgentRuntime {
             )),
             None => Arc::new(NoopExecutionRecorder),
         };
-        let status = match settlement.status {
+        let status = match status {
             TurnSettlementStatus::Success => HookTurnStatus::Success,
             TurnSettlementStatus::Error => HookTurnStatus::Error,
             TurnSettlementStatus::Canceled => HookTurnStatus::Canceled,
@@ -72,8 +75,8 @@ impl AgentRuntime {
             .apply(HookInput {
                 event: HookEvent::TurnSettled {
                     status,
-                    output: settlement.output.clone(),
-                    error: settlement.error.clone(),
+                    output: output.cloned(),
+                    error: error.map(str::to_owned),
                 },
                 attribution,
                 cwd: self.services.cwd.clone(),

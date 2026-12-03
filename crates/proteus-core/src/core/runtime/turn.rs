@@ -229,31 +229,29 @@ impl AgentRuntime {
                 interrupted_turns,
             )
             .await;
-        let settlement = match &result {
-            Ok(output) => crate::core::TurnSettled {
-                status: crate::core::TurnSettlementStatus::Success,
-                output: Some(output.clone()),
-                error: None,
-            },
+        let (status, output, error_text) = match &result {
+            Ok(output) => (
+                crate::core::TurnSettlementStatus::Success,
+                Some(output),
+                None,
+            ),
             Err(error) => {
                 let message = format!("{error:#}");
                 let status = turn_settlement_status(error, cancellation.is_cancelled());
-                crate::core::TurnSettled {
-                    status,
-                    output: None,
-                    error: Some(message),
-                }
+                (status, None, Some(message))
             }
         };
         self.notify_turn_settled(
             &snapshot,
             execution_scope,
             execution_attribution,
-            &settlement,
+            status,
+            output,
+            error_text.as_deref(),
         )
         .await;
         if self.session.session_store.is_none()
-            && settlement.status == crate::core::TurnSettlementStatus::Canceled
+            && status == crate::core::TurnSettlementStatus::Canceled
         {
             let history_belongs_to_turn = *self.session.history_turn.lock().await == Some(turn_id);
             let anchor = self
@@ -277,7 +275,11 @@ impl AgentRuntime {
                 .append_journal_entry(
                     self.session.thread_id,
                     Some(turn_id),
-                    crate::core::JournalEntry::TurnSettled(settlement),
+                    crate::core::JournalEntry::TurnSettled(crate::core::TurnSettled {
+                        status,
+                        output: output.cloned(),
+                        error: error_text,
+                    }),
                 )
                 .await
         {
