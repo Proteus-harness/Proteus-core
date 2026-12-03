@@ -67,10 +67,26 @@ pub(super) fn builder_tools(
     (tools.into_values().collect(), warnings)
 }
 
+fn pack_members(tools: &[ConfigBuilderTool]) -> BTreeMap<(&str, &str), (Vec<&str>, bool)> {
+    let mut packs = BTreeMap::<_, (Vec<_>, bool)>::new();
+    for tool in tools {
+        if let Some(owner) = tool.owner.as_ref() {
+            let (names, active) = packs
+                .entry((owner.component_id.as_str(), owner.module_id.as_str()))
+                .or_default();
+            names.push(tool.name.as_str());
+            *active |= tool.enabled && tool.registered;
+        }
+    }
+    packs
+}
+
 pub(super) fn builder_plugins(
     config: &AppConfig,
     tools: &[ConfigBuilderTool],
 ) -> Vec<ConfigBuilderPlugin> {
+    // Build the index only if a configured component has a tool export.
+    let mut members_by_pack = None;
     config
         .components
         .iter()
@@ -81,19 +97,15 @@ pub(super) fn builder_plugins(
                 .map(|(slot, module_id, launch)| {
                     let active = match slot {
                         "tool" => {
-                            let members = tools
-                                .iter()
-                                .filter(|tool| {
-                                    tool.owner.as_ref().is_some_and(|owner| {
-                                        owner.component_id == *component_id
-                                            && owner.module_id == module_id
-                                    })
-                                })
-                                .collect::<Vec<_>>();
-                            let active = members.iter().any(|tool| tool.enabled && tool.registered);
+                            // The component's exports are unique by slot and
+                            // module ID, so consume this pack's members once.
+                            let (members, active) = members_by_pack
+                                .get_or_insert_with(|| pack_members(tools))
+                                .remove(&(component_id.as_str(), module_id))
+                                .unwrap_or_default();
                             tool_packs.push(ConfigBuilderToolPack {
                                 id: module_id.to_owned(),
-                                tools: members.iter().map(|tool| tool.name.clone()).collect(),
+                                tools: members.into_iter().map(str::to_owned).collect(),
                             });
                             active
                         }
@@ -131,4 +143,61 @@ pub(super) fn builder_plugins(
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contracts::ProcessToolOwner;
+
+    #[test]
+    fn packs_group_tools_by_full_owner_and_keep_empty_and_inactive_exports() {
+        let config: AppConfig = serde_json::from_value(serde_json::json!({
+            "components": {
+                "alpha": {
+                    "command": "inert-alpha",
+                    "description": "plugin",
+                    "exports": {"tool": {"empty": {}, "shared": {"description": "pack"}}}
+                },
+                "beta": {
+                    "command": "inert-beta",
+                    "exports": {"tool": {"shared": {}}}
+                }
+            }
+        }))
+        .unwrap();
+        let tool = |name: &str, owner, enabled, registered| ConfigBuilderTool {
+            name: name.to_owned(),
+            owner,
+            enabled,
+            registered,
+            ..Default::default()
+        };
+        let owner = |component: &str| {
+            Some(ProcessToolOwner {
+                component_id: component.to_owned(),
+                module_id: "shared".into(),
+            })
+        };
+        let plugins = builder_plugins(
+            &config,
+            &[
+                tool("z", owner("alpha"), false, true),
+                tool("external", None, true, true),
+                tool("outside", owner("not-declared"), true, true),
+                tool("a", owner("alpha"), true, false),
+                tool("beta", owner("beta"), true, true),
+            ],
+        );
+        assert_eq!(plugins[0].id, "alpha");
+        assert_eq!(plugins[0].tool_packs[0].id, "empty");
+        assert!(plugins[0].tool_packs[0].tools.is_empty());
+        assert!(!plugins[0].exports[0].active);
+        assert_eq!(plugins[0].tool_packs[1].tools, ["z", "a"]);
+        assert!(!plugins[0].exports[1].active);
+        assert_eq!(plugins[0].exports[1].description.as_deref(), Some("pack"));
+        assert_eq!(plugins[1].id, "beta");
+        assert_eq!(plugins[1].tool_packs[0].tools, ["beta"]);
+        assert!(plugins[1].exports[0].active);
+    }
 }
