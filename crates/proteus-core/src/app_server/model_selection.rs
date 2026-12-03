@@ -1,7 +1,10 @@
 pub(super) use proteus_contracts::app_protocol::config::ModelOption;
 
 use futures_util::{StreamExt, stream};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 use tokio::time::{Instant, timeout_at};
 
 use crate::{
@@ -56,24 +59,21 @@ fn discovered_options(provider: &str, catalog: ModelCatalog) -> impl Iterator<It
     })
 }
 
-fn configured_option(model: ModelRef) -> ModelOption {
+fn configured_option(provider: &str, model: &str) -> ModelOption {
     ModelOption {
-        label: model.model.clone(),
-        provider: model.provider,
-        name: model.model,
+        provider: provider.to_owned(),
+        name: model.to_owned(),
+        label: model.to_owned(),
         ..Default::default()
     }
 }
 
-fn group_configured_options(
-    models: impl IntoIterator<Item = ModelRef>,
-) -> BTreeMap<String, Vec<ModelOption>> {
+fn group_configured_models<'a>(
+    models: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> BTreeMap<&'a str, Vec<&'a str>> {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
-    for model in models {
-        groups
-            .entry(model.provider.clone())
-            .or_default()
-            .push(configured_option(model));
+    for (provider, model) in models {
+        groups.entry(provider).or_default().push(model);
     }
     groups
 }
@@ -83,32 +83,28 @@ pub(super) fn local_model_options(
     active: &Option<ModelRef>,
     reasoning: &ReasoningConfig,
 ) -> (SelectionSummary, Vec<ModelOption>) {
-    let mut active_options = Vec::new();
-    let inactive =
-        group_configured_options(configured_model_options(config).into_iter().filter_map(
-            |model| {
-                if active
-                    .as_ref()
-                    .is_some_and(|active| active.provider == model.provider)
-                {
-                    active_options.push(model);
-                    None
-                } else {
-                    Some(model)
-                }
-            },
-        ))
-        .into_values()
-        .flatten()
-        .collect();
+    let mut groups = group_configured_models(configured_models(config));
     let summary = match active {
-        Some(active) => configured_selection(config, active, reasoning, active_options),
+        Some(active) => configured_selection(
+            config,
+            active,
+            reasoning,
+            groups.remove(active.provider.as_str()).unwrap_or_default(),
+        ),
         None => SelectionSummary {
             models: Vec::new(),
             efforts: Vec::new(),
             error: None,
         },
     };
+    let inactive = groups
+        .into_iter()
+        .flat_map(|(provider, models)| {
+            models
+                .into_iter()
+                .map(move |model| configured_option(provider, model))
+        })
+        .collect();
     (summary, inactive)
 }
 
@@ -120,26 +116,32 @@ pub(super) async fn inactive_model_options(
     active: Option<&ModelRef>,
     registry: &RuntimeRegistry,
 ) -> Vec<ModelOption> {
-    let groups = group_configured_options(
-        configured_model_options(config)
-            .into_iter()
-            .filter(|model| !active.is_some_and(|active| active.provider == model.provider)),
+    let groups = group_configured_models(
+        configured_models(config)
+            .filter(|(provider, _)| !active.is_some_and(|active| active.provider == *provider)),
     );
     let deadline = Instant::now() + INACTIVE_CATALOG_LIMIT;
-    stream::iter(groups.into_iter().map(|(provider, configured)| async move {
-        if Instant::now() >= deadline {
-            return Vec::new();
-        }
-        match timeout_at(deadline, registry.inactive_model_catalog(&provider)).await {
-            Ok(Ok(Some(catalog))) => discovered_options(&provider, catalog).collect(),
-            Ok(Ok(None)) => configured,
-            _ => Vec::new(),
-        }
-    }))
-    .buffered(INACTIVE_CATALOG_CONCURRENCY)
-    .flat_map(stream::iter)
-    .collect()
-    .await
+    let lookups: Vec<_> = groups
+        .into_iter()
+        .map(|(provider, configured)| async move {
+            if Instant::now() >= deadline {
+                return Vec::new();
+            }
+            match timeout_at(deadline, registry.inactive_model_catalog(provider)).await {
+                Ok(Ok(Some(catalog))) => discovered_options(provider, catalog).collect(),
+                Ok(Ok(None)) => configured
+                    .into_iter()
+                    .map(|model| configured_option(provider, model))
+                    .collect(),
+                _ => Vec::new(),
+            }
+        })
+        .collect();
+    stream::iter(lookups)
+        .buffered(INACTIVE_CATALOG_CONCURRENCY)
+        .flat_map(stream::iter)
+        .collect()
+        .await
 }
 
 pub(super) fn selection_summary(
@@ -166,9 +168,14 @@ pub(super) fn selection_summary(
             models: discovered_options(&active.provider, catalog).collect(),
             error: None,
         },
-        Ok(None) => {
-            configured_selection(config, active, reasoning, configured_model_options(config))
-        }
+        Ok(None) => configured_selection(
+            config,
+            active,
+            reasoning,
+            configured_models(config)
+                .filter(|(provider, _)| active.provider == *provider)
+                .map(|(_, model)| model),
+        ),
         Err(error) => SelectionSummary {
             models: Vec::new(),
             efforts: Vec::new(),
@@ -177,20 +184,16 @@ pub(super) fn selection_summary(
     }
 }
 
-fn configured_model_options(config: &AppConfig) -> Vec<ModelRef> {
-    let mut options = Vec::new();
-    if let Ok(Some(model)) = config.selected_provider_profile() {
-        options.push(ModelRef::new(&model.provider, &model.model));
-    }
-    for profile in config.providers.values() {
-        if !options
-            .iter()
-            .any(|item| item.provider == profile.provider && item.model == profile.model)
-        {
-            options.push(ModelRef::new(&profile.provider, &profile.model));
-        }
-    }
-    options
+fn configured_models(config: &AppConfig) -> impl Iterator<Item = (&str, &str)> {
+    // Match active_model_config's selected alias order without building an
+    // owned model configuration (including its unused reasoning settings).
+    let selected = config.selected_provider_profile().ok().flatten();
+    let mut seen = BTreeSet::new();
+    selected
+        .into_iter()
+        .chain(config.providers.values())
+        .map(|profile| (profile.provider.as_str(), profile.model.as_str()))
+        .filter(move |&model| seen.insert(model))
 }
 
 fn configured_reasoning_effort_options(
@@ -230,25 +233,25 @@ fn configured_reasoning_effort_options(
     options
 }
 
-fn configured_selection(
+fn configured_selection<'a>(
     config: &AppConfig,
     active: &ModelRef,
     reasoning: &ReasoningConfig,
-    mut configured: Vec<ModelRef>,
+    configured: impl IntoIterator<Item = &'a str>,
 ) -> SelectionSummary {
     let mut efforts = configured_reasoning_effort_options(config, active, reasoning);
     if !efforts.iter().any(|value| value == "none") {
         efforts.insert(0, "none".into());
     }
-    if !configured.contains(active) {
-        configured.insert(0, active.clone());
+    let mut models: Vec<_> = configured
+        .into_iter()
+        .map(|model| configured_option(&active.provider, model))
+        .collect();
+    if !models.iter().any(|model| model.name == active.model) {
+        models.insert(0, configured_option(&active.provider, &active.model));
     }
     SelectionSummary {
-        models: configured
-            .into_iter()
-            .filter(|model| model.provider == active.provider)
-            .map(configured_option)
-            .collect(),
+        models,
         efforts,
         error: None,
     }
@@ -269,20 +272,63 @@ mod tests {
             }
         }))
         .unwrap();
-        let first = ModelRef::new("fake", "first");
-        let selected = ModelRef::new("fake", "chosen");
+        let first = ("fake", "first");
+        let selected = ("fake", "chosen");
         assert_eq!(
-            configured_model_options(&config),
-            [selected.clone(), first.clone()]
+            configured_models(&config).collect::<Vec<_>>(),
+            [selected, first]
         );
         assert!(!config.active_model_config().unwrap().stream);
 
         for alias in [None, Some(" "), Some("missing")] {
             config.active_provider = alias.map(str::to_owned);
             assert_eq!(
-                configured_model_options(&config),
-                [first.clone(), selected.clone()]
+                configured_models(&config).collect::<Vec<_>>(),
+                [first, selected]
             );
         }
+    }
+
+    #[test]
+    fn configured_projection_preserves_alias_order_route_identity_and_live_model() {
+        let config: AppConfig = serde_json::from_value(serde_json::json!({
+            "active_provider": "z-selected",
+            "providers": {
+                "a-codex": {"provider": "codex", "model": "shared"},
+                "b-alt": {"provider": "open", "model": "alternate"},
+                "c-alias": {"provider": "open", "model": "shared"},
+                "d-fake": {"provider": "fake", "model": "local"},
+                "z-selected": {
+                    "provider": "open", "model": "shared", "reasoning_efforts": ["high"]
+                }
+            }
+        }))
+        .unwrap();
+        let active = Some(ModelRef::new("open", "live-only"));
+        let reasoning = ReasoningConfig::default();
+        let (local, inactive) = local_model_options(&config, &active, &reasoning);
+        let fallback = selection_summary(&config, &active, &reasoning, Ok(None));
+
+        assert_eq!(
+            local
+                .models
+                .iter()
+                .map(|model| model.name.as_str())
+                .collect::<Vec<_>>(),
+            ["live-only", "shared", "alternate"],
+        );
+        assert_eq!(
+            inactive
+                .iter()
+                .map(|model| (model.provider.as_str(), model.name.as_str()))
+                .collect::<Vec<_>>(),
+            [("codex", "shared"), ("fake", "local")],
+        );
+        assert_eq!(local.efforts, ["none", "high"]);
+        assert_eq!(fallback.efforts, local.efforts);
+        assert_eq!(
+            serde_json::to_vec(&local.models).unwrap(),
+            serde_json::to_vec(&fallback.models).unwrap(),
+        );
     }
 }
