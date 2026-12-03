@@ -1,5 +1,8 @@
 //! Immutable content pages with a source-bound header published last.
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{
+    borrow::{Borrow, Cow},
+    collections::BTreeMap,
+};
 
 use anyhow::{Result, bail, ensure};
 use proteus_contracts::{
@@ -74,12 +77,13 @@ impl RemoteCacheSource {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Header {
+// Reads own the usage report. A save can serialize the already available report.
+pub(super) struct Header<U = SessionUsageSnapshot> {
     pub(super) format: u32,
     pub(super) source: RemoteCacheSource,
     pub(super) summary: AppSessionSummary,
     pub(super) revision: u64,
-    pub(super) usage: SessionUsageSnapshot,
+    pub(super) usage: U,
     pub(super) context_summary: AppContextHistorySummary,
     pub(super) conversation: Section,
     pub(super) transcript: Section,
@@ -204,7 +208,10 @@ fn write_content_value(
     write_value(store, source, &key, value)
 }
 
-fn matches(store: &RemoteSessionStore, header: &Header) -> bool {
+fn matches<U: Borrow<SessionUsageSnapshot>>(
+    store: &RemoteSessionStore,
+    header: &Header<U>,
+) -> bool {
     header.format == FORMAT
         && header.source.snapshot.session == store.descriptor.session
         && header.summary.session_id == store.session_id()
@@ -213,7 +220,7 @@ fn matches(store: &RemoteSessionStore, header: &Header) -> bool {
         && header.summary.workspace_path == store.descriptor.workspace_path
         && header.summary.message_count == header.conversation.rows
         && header.revision == header.source.snapshot.revision.history_revision
-        && header.usage.session_id == store.session_id()
+        && header.usage.borrow().session_id == store.session_id()
         && [&header.conversation, &header.transcript, &header.context]
             .into_iter()
             .all(valid_section)
@@ -271,7 +278,10 @@ fn fresh_checked_header(store: &RemoteSessionStore) -> Option<CheckedHeader> {
     (RemoteCacheSource::read(store).as_ref() == Some(&checked.0.source)).then_some(checked)
 }
 
-pub(super) fn publish(store: &RemoteSessionStore, header: &Header) -> Option<()> {
+pub(super) fn publish<U: Borrow<SessionUsageSnapshot> + Serialize>(
+    store: &RemoteSessionStore,
+    header: &Header<U>,
+) -> Option<()> {
     if !matches(store, header) {
         return None;
     }
@@ -712,7 +722,7 @@ fn save_model_sections(
             source: source.clone(),
             summary: metadata.summary.clone(),
             revision: metadata.revision,
-            usage: metadata.usage.clone(),
+            usage: metadata.usage,
             context_summary: context_summary.finish(),
             conversation,
             transcript,
