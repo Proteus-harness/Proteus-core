@@ -15,9 +15,16 @@ pub fn redact_sensitive_values(value: &mut Value) -> bool {
 pub fn redacted_history(
     messages: &[crate::model_standard::CanonicalMessage],
 ) -> anyhow::Result<Vec<crate::model_standard::CanonicalMessage>> {
-    let mut payload = serde_json::json!({"messages": messages});
-    redact_sensitive_values(&mut payload);
-    Ok(serde_json::from_value(payload["messages"].take())?)
+    let mut redacted = Vec::with_capacity(messages.len());
+    for message in messages {
+        // This row still occupies messages[] in the journal document.
+        let mut row = serde_json::to_value(message)?;
+        let mut path = Vec::with_capacity(8);
+        path.extend([PathSegment::Key("messages"), PathSegment::ArrayItem]);
+        redact_at_path(&mut row, &mut path);
+        redacted.push(serde_json::from_value(row)?);
+    }
+    Ok(redacted)
 }
 
 fn redact_at_path<'a>(value: &'a mut Value, path: &mut Vec<PathSegment<'a>>) -> bool {
@@ -130,6 +137,41 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn message_rows_keep_their_journal_path() {
+        use crate::model_standard::{CanonicalMessage, MessageRole};
+        let row = CanonicalMessage::text(MessageRole::User, "one").with_metadata(json!({
+            "request": {"tools": [{"input_schema": {"password": "private"}}]},
+            "keep": [1, 2]
+        }));
+        let mut expected = serde_json::json!({"messages": [&row, &row]});
+        redact_sensitive_values(&mut expected);
+        let rows = redacted_history(&[row.clone(), row]).unwrap();
+        assert_eq!(serde_json::to_value(&rows).unwrap(), expected["messages"]);
+        assert_eq!(
+            rows[0].metadata["request"]["tools"][0]["input_schema"]["password"],
+            "[REDACTED]"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unserializable_history_row_returns_an_error() {
+        use crate::model_standard::{CanonicalMessage, ContentPart, MessageRole};
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        let rows = [
+            CanonicalMessage::text(MessageRole::User, "one"),
+            CanonicalMessage::new(
+                MessageRole::User,
+                vec![ContentPart::FileRef {
+                    path: OsString::from_vec(vec![0xff]).into(),
+                    content: None,
+                }],
+            ),
+        ];
+        assert!(redacted_history(&rows).is_err());
+    }
 
     #[test]
     fn nested_case_and_separator_aliases_keep_the_same_boundary() {
