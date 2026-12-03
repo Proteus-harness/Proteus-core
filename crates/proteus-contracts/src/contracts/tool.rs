@@ -421,18 +421,17 @@ impl ToolRegistry {
         let mut entries = self
             .tools
             .values()
-            .map(|registered| {
-                (
-                    registered.entry.tool.spec(),
-                    registered.entry.source.label(),
-                )
-            })
+            .map(|registered| (registered.entry.tool.spec(), &registered.entry.source))
             .collect::<Vec<_>>();
-        entries.sort_by(|(left, left_source), (right, right_source)| {
-            left.name
-                .cmp(&right.name)
-                .then_with(|| left_source.cmp(right_source))
-        });
+        entries.sort_by(|(left, _), (right, _)| left.name.cmp(&right.name));
+        // Registration names are unique, but a current Tool::spec() may have
+        // changed its name. Preserve the source-label tie order in that case,
+        // formatting each colliding entry's label only once, not per comparison.
+        for group in entries.chunk_by_mut(|(left, _), (right, _)| left.name == right.name) {
+            if group.len() > 1 {
+                group.sort_by_cached_key(|(_, source)| source.label());
+            }
+        }
         entries.into_iter().map(|(spec, _source)| spec).collect()
     }
 

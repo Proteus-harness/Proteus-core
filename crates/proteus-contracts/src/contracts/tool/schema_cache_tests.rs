@@ -207,3 +207,81 @@ fn registration_after_clone_keeps_catalogs_independent_and_specs_live() {
         ["original_only", "probe", "selected_only"]
     );
 }
+
+#[test]
+fn specs_keep_fresh_names_and_source_label_tie_order() {
+    let sources = [
+        ToolSource::builtin("zeta"),
+        ToolSource::Dynamic {
+            origin: "alpha".into(),
+        },
+        ToolSource::Mcp {
+            server: "zeta".into(),
+        },
+        ToolSource::builtin("alpha"),
+        ToolSource::builtin("alpha"),
+        ToolSource::ProviderHosted {
+            provider: "alpha".into(),
+        },
+        ToolSource::Process {
+            owner: ProcessToolOwner {
+                component_id: "a".into(),
+                module_id: "z".into(),
+            },
+        },
+        ToolSource::Process {
+            owner: ProcessToolOwner {
+                component_id: "a/z".into(),
+                module_id: "a".into(),
+            },
+        },
+    ];
+    let mut registry = ToolRegistry::new();
+    let mut states = Vec::new();
+    for (index, source) in sources.into_iter().enumerate() {
+        let state = Arc::new(Mutex::new(ToolSpec::new(
+            format!("registered_{index}"),
+            source.label(),
+            json!({"type": "object"}),
+            ToolSafety::ReadOnly,
+        )));
+        state.lock().unwrap().metadata = json!({"registration_order": index});
+        registry
+            .register_with_source(source, ChangingTool(Arc::clone(&state)))
+            .unwrap();
+        states.push(state);
+    }
+
+    // Current specs can have colliding names even though registration keys
+    // were unique. Sorting must still use source.label(), not HashMap order.
+    for state in &states {
+        state.lock().unwrap().name = "shared".into();
+    }
+    let mut labels: Vec<_> = states
+        .iter()
+        .map(|state| state.lock().unwrap().description.clone())
+        .collect();
+    labels.sort();
+    let specs = registry.specs();
+    assert!(specs.iter().all(|spec| spec.name == "shared"));
+    assert_eq!(
+        specs
+            .iter()
+            .map(|spec| &spec.description)
+            .collect::<Vec<_>>(),
+        labels.iter().collect::<Vec<_>>()
+    );
+
+    states[0].lock().unwrap().name = "first".into();
+    let specs = registry.specs();
+    assert_eq!(specs[0].name, "first");
+    assert_eq!(specs[0].description, "builtin:zeta");
+    assert_eq!(
+        specs,
+        registry
+            .entries()
+            .into_iter()
+            .map(|(_, spec)| spec)
+            .collect::<Vec<_>>()
+    );
+}
