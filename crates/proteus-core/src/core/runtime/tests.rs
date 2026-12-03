@@ -18,6 +18,7 @@ use crate::{
 
 mod admission_latency;
 mod clear_history;
+mod config_snapshot;
 mod execution;
 mod interruption;
 mod reasoning_reload;

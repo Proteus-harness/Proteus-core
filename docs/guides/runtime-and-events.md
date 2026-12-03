@@ -510,6 +510,14 @@ source/spec, `agent_control_surface`, default permission mode и
 permission mode и фактической approval availability в immutable
 `ExecutionAdmissionSnapshot`; Turn journal, model
 binding, policy и Workflow используют только эти значения до settlement.
+При сборке journal snapshot Core копирует сохранённые metadata и сразу
+подставляет admitted settings и свежий список tools. Старые схемы tools перед
+заменой не копируются. `Tool::spec()` и `model_visible()` по-прежнему читаются
+для текущего registry при каждом admission; schema v8, timestamp сохранённой
+конфигурации и правила выбора прав остаются прежними. Локальный release probe
+этого участка: `scripts/test.py -p proteus-core --lib --release snapshot_refresh_cost
+-- --ignored --nocapture --test-threads=1`; он сравнивает refresh snapshot, а
+не время всего хода или FPS приложения.
 `AgentRuntime::execute_tool`, включая app-server `/remember`, использует тот же
 capture primitive и удерживают selected capability до terminal result. Поэтому concurrent `/model`, `/mode`, `/effort`,
 `/reasoning` или reload относятся уже к следующей execution и не создают смесь

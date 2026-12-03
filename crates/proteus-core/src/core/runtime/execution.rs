@@ -29,13 +29,22 @@ pub(super) struct ExecutionAdmissionSnapshot {
 impl ExecutionAdmissionSnapshot {
     /// Capture journal metadata from the settings already admitted for a root turn.
     pub(super) fn with_config_snapshot(mut self, approval: &dyn ApprovalTransport) -> Self {
-        if let Some(mut config) = self.runtime.config_snapshot.clone() {
-            config.model = self.model_ref.clone();
-            config.tools = crate::core::SessionConfigTool::capture(&self.runtime.registry.tools);
-            config.reasoning = self.reasoning.clone();
-            config.permission_mode_default = self.permission_mode;
-            config.approval_available = approval.can_request_approval();
-            self.config_snapshot = Some(Arc::new(config));
+        if let Some(config) = &self.runtime.config_snapshot {
+            // The effective fields are refreshed for this admission. Cloning
+            // the old tool schemas first would immediately discard that copy.
+            self.config_snapshot = Some(Arc::new(SessionConfigSnapshot {
+                schema_version: config.schema_version,
+                ts: config.ts,
+                profile_name: config.profile_name.clone(),
+                active_provider: config.active_provider.clone(),
+                model: self.model_ref.clone(),
+                reasoning: self.reasoning.clone(),
+                modules: config.modules.clone(),
+                agent_control_surface: config.agent_control_surface.clone(),
+                tools: crate::core::SessionConfigTool::capture(&self.runtime.registry.tools),
+                permission_mode_default: self.permission_mode,
+                approval_available: approval.can_request_approval(),
+            }));
         }
         self
     }
