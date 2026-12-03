@@ -70,6 +70,10 @@ pub(super) fn resolved_path(path: &Path) -> Result<PathBuf> {
 }
 
 fn binding(config: &AppConfig, path: &Path) -> Result<Option<String>> {
+    Ok(binding_with_provider(config, path)?.map(|(binding, _)| binding))
+}
+
+fn binding_with_provider(config: &AppConfig, path: &Path) -> Result<Option<(String, String)>> {
     let Some(model) = config.selected_model_config()? else {
         return Ok(None);
     };
@@ -85,7 +89,7 @@ fn binding(config: &AppConfig, path: &Path) -> Result<Option<String>> {
         route,
         components,
     ))?;
-    Ok(Some(sha256(&bytes)))
+    Ok(Some((sha256(&bytes), model.provider)))
 }
 
 /// Hot publication follows the same invalidation as cold preference restore.
@@ -309,10 +313,10 @@ impl super::AppServerHandle {
         let (Some(path), Some(store)) = (&self.config_path, self.runtime.session_store()) else {
             return Ok(());
         };
-        let binding = binding(&config, path)?.context("selection has no active provider")?;
-        let configured = config.active_model_config()?;
+        let (binding, provider) =
+            binding_with_provider(&config, path)?.context("selection has no active provider")?;
         ensure!(
-            model.provider == configured.provider,
+            model.provider == provider,
             "selection provider does not match published profile"
         );
         let selection = Selection {
@@ -349,7 +353,7 @@ pub(super) async fn restore(
     let (Some(path), Some(store)) = (config_path, runtime.session_store()) else {
         return Ok(());
     };
-    let Some(binding) = binding(config, path)? else {
+    let Some((binding, provider)) = binding_with_provider(config, path)? else {
         return Ok(());
     };
     let selected = if is_new {
@@ -365,9 +369,8 @@ pub(super) async fn restore(
         }
     };
     if let Some(selection) = selected {
-        let configured = config.active_model_config()?;
         ensure!(
-            configured.provider == selection.model.provider,
+            provider == selection.model.provider,
             "saved selection provider mismatch"
         );
         runtime
