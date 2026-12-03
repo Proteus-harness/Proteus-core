@@ -254,19 +254,21 @@ fn collect_section<T: DeserializeOwned>(
         start,
         end,
         checked,
-        |rows: Vec<T>, selected| {
+        |mut rows: Vec<T>, selected| {
+            let whole_page = selected == (0..rows.len());
             if result.is_none()
-                && selected == (0..rows.len())
+                && whole_page
                 && rows.len() == end - start
                 && rows.capacity() == rows.len()
             {
                 // Return the exact decoded allocation without retaining spare rows.
                 result = Some(rows);
             } else {
-                for row in rows.into_iter().skip(selected.start).take(selected.len()) {
-                    result
-                        .get_or_insert_with(|| Vec::with_capacity(end - start))
-                        .push(row);
+                let result = result.get_or_insert_with(|| Vec::with_capacity(end - start));
+                if whole_page {
+                    result.append(&mut rows);
+                } else {
+                    result.extend(rows.into_iter().skip(selected.start).take(selected.len()));
                 }
             }
             Some(())

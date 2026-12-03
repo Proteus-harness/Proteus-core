@@ -485,6 +485,29 @@ fn full_reprojection_compares_changed_archived_leaf_and_preserves_pinned_history
 mod startup_save;
 
 #[test]
+fn transcript_collection_keeps_order_across_whole_and_partial_pages() {
+    let (backend, store) = Backend::store();
+    backend.append(173);
+    let model = store.project_read_model(full).unwrap();
+    let header = cache::header(&store).unwrap();
+    let revision = header.source.revision().unwrap();
+
+    for (start, end) in [(0, 0), (12, 25), (50, 100), (12, 173), (0, 173)] {
+        let rows: Vec<AppTranscriptMessage> =
+            cache::read_section(&store, &header.transcript, start, end).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&rows).unwrap(),
+            serde_json::to_vec(&model.transcript[start..end]).unwrap(),
+        );
+    }
+    let named = store.saved_transcript(&revision).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&named).unwrap(),
+        serde_json::to_vec(&model.transcript).unwrap(),
+    );
+}
+
+#[test]
 fn named_summary_does_not_stop_validation_after_it_finds_a_preview() {
     let (backend, store) = Backend::store();
     backend.append(121);
