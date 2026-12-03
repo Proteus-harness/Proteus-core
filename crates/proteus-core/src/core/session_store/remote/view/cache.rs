@@ -258,15 +258,19 @@ pub(super) fn header(store: &RemoteSessionStore) -> Option<Header> {
 
 #[cfg(test)]
 pub(super) fn header_at_revision(store: &RemoteSessionStore, revision: &str) -> Option<Header> {
-    checked_header_at_revision(store, revision).map(|checked| checked.0)
+    checked_header_at_revision(store, revision).map(|(checked, _)| checked.0)
 }
 
-fn checked_header_at_revision(store: &RemoteSessionStore, revision: &str) -> Option<CheckedHeader> {
+fn checked_header_at_revision(
+    store: &RemoteSessionStore,
+    revision: &str,
+) -> Option<(CheckedHeader, String)> {
     if revision.len() != 64 || !revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     let header = CheckedHeader::read(store, &format!("display-revision-{revision}"))?;
-    (header.0.source.revision().as_deref() == Some(revision)).then_some(header)
+    let verified_revision = header.0.source.revision()?;
+    (verified_revision == revision).then_some((header, verified_revision))
 }
 
 pub(super) fn fresh_header(store: &RemoteSessionStore) -> Option<Header> {
@@ -373,16 +377,15 @@ pub(super) fn load_named_transcript(
     store: &RemoteSessionStore,
     revision: &str,
 ) -> Option<Vec<AppTranscriptMessage>> {
-    checked_header_at_revision(store, revision)?
-        .transcript()
-        .read_full(store)
+    let (checked, _) = checked_header_at_revision(store, revision)?;
+    checked.transcript().read_full(store)
 }
 
 pub(super) fn load_named_transcript_summary(
     store: &RemoteSessionStore,
     revision: &str,
 ) -> Option<(usize, TextPreview)> {
-    let checked = checked_header_at_revision(store, revision)?;
+    let (checked, _) = checked_header_at_revision(store, revision)?;
     let mut preview = TextPreview::default();
     // Visit every typed row to preserve the full-read integrity checks.
     checked
@@ -399,7 +402,7 @@ pub(super) fn load_named_transcript_turns(
     store: &RemoteSessionStore,
     revision: &str,
 ) -> Option<AppTranscriptTurns> {
-    let checked = checked_header_at_revision(store, revision)?;
+    let (checked, verified_revision) = checked_header_at_revision(store, revision)?;
     let key = format!("display-turns-v1-{revision}");
     let total = checked.0.transcript.rows;
     if let Some(turns) = read_value(store, &key)
@@ -413,7 +416,7 @@ pub(super) fn load_named_transcript_turns(
     }
 
     let mut turns = AppTranscriptTurns {
-        revision: revision.into(),
+        revision: verified_revision,
         total,
         user_rows: Vec::new(),
     };
@@ -483,16 +486,17 @@ pub(super) fn transcript_page(
 ) -> Option<AppTranscriptPage> {
     if let Some(revision) = expected {
         // A retained, explicitly named revision can be older than the journal.
-        return page_from_header(store, checked_header_at_revision(store, revision)?, before);
+        let (header, revision) = checked_header_at_revision(store, revision)?;
+        return page_from_header(store, header, before, Some(revision));
     }
     let head = CheckedHeader::read(store, HEAD)?;
     if stale_display {
-        return page_from_header(store, head, before);
+        return page_from_header(store, head, before, None);
     }
     // All page content is addressed by hash. Check the complete source identity
     // AFTER the read: an earlier probe adds no proof to a successful final check.
     let source = head.0.source.clone();
-    let page = page_from_header(store, head, before);
+    let page = page_from_header(store, head, before, None);
     let current = RemoteCacheSource::read(store)?;
     if source == current {
         return page;
@@ -501,11 +505,11 @@ pub(super) fn transcript_page(
     // A publisher stores the named index before HEAD. If the last write failed,
     // a complete index for the current source may survive behind an older HEAD.
     // This remains a latest-page request; recheck after reading that index too.
-    let saved = checked_header_at_revision(store, &current.revision()?)?;
+    let (saved, revision) = checked_header_at_revision(store, &current.revision()?)?;
     if saved.0.source != current {
         return None;
     }
-    let page = page_from_header(store, saved, before)?;
+    let page = page_from_header(store, saved, before, Some(revision))?;
     (RemoteCacheSource::read(store)? == current).then_some(page)
 }
 
@@ -513,6 +517,7 @@ fn page_from_header(
     store: &RemoteSessionStore,
     checked: CheckedHeader,
     before: Option<usize>,
+    verified_revision: Option<String>,
 ) -> Option<AppTranscriptPage> {
     let end = before.unwrap_or(checked.0.transcript.rows);
     if end > checked.0.transcript.rows {
@@ -522,7 +527,7 @@ fn page_from_header(
     let messages = read_checked_transcript(store, &checked, start, end)?;
     let CheckedHeader(header) = checked;
     Some(AppTranscriptPage {
-        revision: header.source.revision()?,
+        revision: verified_revision.or_else(|| header.source.revision())?,
         start,
         total: header.transcript.rows,
         messages,

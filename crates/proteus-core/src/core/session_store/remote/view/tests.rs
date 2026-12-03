@@ -532,6 +532,42 @@ fn named_summary_does_not_stop_validation_after_it_finds_a_preview() {
 }
 
 #[test]
+fn named_read_reuses_only_a_revision_verified_against_the_header() {
+    let (backend, store) = Backend::store();
+    backend.append(73);
+    store.project_read_model(full).unwrap();
+    let head = store.saved_transcript_page(None, None).unwrap();
+    let revision = head.revision.clone();
+    let named = store.saved_transcript_page(None, Some(&revision)).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&named).unwrap(),
+        serde_json::to_vec(&head).unwrap(),
+    );
+    assert_eq!(
+        store.saved_transcript_turns(&revision).unwrap().revision,
+        revision
+    );
+
+    // A valid header stored under a different name still cannot serve that name.
+    let alias = "0".repeat(64);
+    assert_ne!(alias, revision);
+    let mut state = backend.0.lock().unwrap();
+    let header = state.cache[&format!("display-revision-{revision}")].clone();
+    state
+        .cache
+        .insert(format!("display-revision-{alias}"), header);
+    state.cache_reads.clear();
+    drop(state);
+
+    assert!(store.saved_transcript_page(None, Some(&alias)).is_none());
+    assert!(store.saved_transcript_turns(&alias).is_none());
+    assert_eq!(
+        backend.0.lock().unwrap().cache_reads,
+        vec![format!("display-revision-{alias}"); 2],
+    );
+}
+
+#[test]
 fn named_turns_cover_unloaded_pages_and_reuse_the_compact_index() {
     let (backend, store) = Backend::store();
     let positions = [0, 11, 25, 37, 52, 69, 72, 91, 110];
