@@ -329,5 +329,52 @@ async fn task_groups_still_require_agent_role_eligibility() {
     );
 }
 
+#[tokio::test]
+async fn task_calls_between_ordinary_parallel_groups_keep_the_role_fence() {
+    let events = Arc::new(Mutex::new(vec![]));
+    let mut registry = ToolRegistry::new();
+    add_tool(&mut registry, &events, "probe", true, true);
+    add_tool(&mut registry, &events, TASK_TOOL, true, true);
+    let policy = Arc::new(Policy::default());
+    let host = host(registry, policy.clone());
+    let results = host
+        .execute_tools(
+            task(),
+            vec![
+                call("before-a", "probe"),
+                call("before-b", "probe"),
+                call("task-a", TASK_TOOL),
+                call("task-b", TASK_TOOL),
+                call("after-a", "probe"),
+                call("after-b", "probe"),
+            ],
+        )
+        .await
+        .unwrap();
+    let ids = [
+        "before-a", "before-b", "task-a", "task-b", "after-a", "after-b",
+    ];
+    assert!(results.iter().all(|r| r.ok));
+    assert_eq!(
+        results
+            .iter()
+            .map(|r| r.call_id.as_str())
+            .collect::<Vec<_>>(),
+        ids
+    );
+    assert_eq!(*policy.executions.lock().unwrap(), ids);
+    let events = events.lock().unwrap();
+    assert!(position(&events, "start:before-b") < position(&events, "end:before-a"));
+    assert!(position(&events, "start:after-b") < position(&events, "end:after-a"));
+    for before in ["end:before-a", "end:before-b"] {
+        assert!(
+            position(&events, before) < position(&events, "start:task-a"),
+            "{events:?}"
+        );
+    }
+    assert!(position(&events, "end:task-a") < position(&events, "start:task-b"));
+    assert!(position(&events, "end:task-b") < position(&events, "start:after-a"));
+}
+
 #[path = "batch_benchmark.rs"]
 mod benchmark;

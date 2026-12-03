@@ -379,11 +379,14 @@ async fn execute_tool_batch(
     let specs = host
         .detached_tools()
         .visible_specs_for(&task.cwd, calls.iter().map(|call| call.name.as_str()));
-    let parallel = |call: &ToolCall| {
-        specs
-            .iter()
-            .find(|spec| spec.name == call.name)
-            .is_some_and(|spec| spec.supports_parallel_tool_calls)
+    let ordinary_parallel = |call: &ToolCall| {
+        // Task calls belong to the separate role-based scheduler, even
+        // when a registered spec advertises ordinary parallel execution.
+        call.name != TASK_TOOL
+            && specs
+                .iter()
+                .find(|spec| spec.name == call.name)
+                .is_some_and(|spec| spec.supports_parallel_tool_calls)
     };
 
     let mut results = Vec::with_capacity(calls.len());
@@ -420,9 +423,9 @@ async fn execute_tool_batch(
             }
             continue;
         }
-        if parallel(&call) {
+        if ordinary_parallel(&call) {
             let mut group = vec![call];
-            while queue.peek().is_some_and(&parallel) {
+            while queue.peek().is_some_and(&ordinary_parallel) {
                 group.push(queue.next().expect("peeked call"));
             }
             let outputs = futures_util::future::join_all(
