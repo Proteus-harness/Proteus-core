@@ -105,6 +105,49 @@ async fn terminal_suffix_rejects_reused_part_and_request_message_ids() {
 }
 
 #[tokio::test]
+async fn terminal_only_items_do_not_escape_when_a_later_item_conflicts() {
+    let prefix = completed("prefix", MessagePhase::Commentary);
+    let first = completed("first terminal item", MessagePhase::Commentary);
+    let mut duplicate = first.clone();
+    duplicate.parts[0].part_id = new_part_id();
+    let changed = completed("changed terminal item", MessagePhase::Commentary).with_id(first.id);
+    let mut reused_part = completed("reused part", MessagePhase::FinalAnswer);
+    reused_part.parts[0].part_id = first.parts[0].part_id;
+    for (invalid, diagnostic) in [
+        (
+            duplicate,
+            "terminal response reused completed model message",
+        ),
+        (changed, "was reused"),
+        (reused_part, "contains reused part id"),
+    ] {
+        let (model, recorder) = recording_model(vec![
+            ModelStreamEvent::MessageCompleted {
+                message: prefix.clone(),
+            },
+            ModelStreamEvent::Response {
+                response: CanonicalModelResponse::from_messages(
+                    vec![prefix.clone(), first.clone(), invalid],
+                    vec![],
+                    FinishReason::Stop,
+                ),
+            },
+        ]);
+        let error = model
+            .complete(request("failure-progress", "repeated terminal identities"))
+            .await
+            .unwrap_err();
+        let failure = ModelFailure::from_error(&error);
+        assert!(failure.message.contains(diagnostic), "{failure:?}");
+        assert_eq!(failure.completed_messages, [prefix.clone()]);
+        let facts = recorder.facts.lock().await;
+        assert!(facts.responses.is_empty());
+        assert_eq!(facts.errors.len(), 1);
+        assert_eq!(facts.errors[0].2, [prefix.clone()]);
+    }
+}
+
+#[tokio::test]
 async fn forged_tool_result_cannot_enter_persisted_reference_workflow_history() {
     use crate::{
         contracts::ProcessModelDescriptor,

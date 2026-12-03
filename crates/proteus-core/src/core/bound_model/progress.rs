@@ -21,6 +21,18 @@ pub(super) struct CompletedMessageProgress {
     response_validation: ModelResponseValidationContext<'static>,
 }
 
+#[derive(Default)]
+struct CompletedPartIds {
+    parts: HashSet<PartId>,
+    calls: HashSet<CallId>,
+}
+
+#[derive(Default)]
+struct TerminalSuffix<'a> {
+    messages: HashMap<MessageId, &'a CanonicalMessage>,
+    ids: CompletedPartIds,
+}
+
 impl CompletedMessageProgress {
     pub(super) fn new(request: &CanonicalModelRequest) -> Self {
         Self {
@@ -47,6 +59,23 @@ impl CompletedMessageProgress {
     }
 
     pub(super) fn accept(&mut self, message: CanonicalMessage) -> Result<bool> {
+        let Some(ids) = self.check_message(&message, None)? else {
+            return Ok(false);
+        };
+        self.part_ids.extend(ids.parts);
+        self.call_ids.extend(ids.calls);
+        self.positions.insert(message.id, self.messages.len());
+        self.messages.push(message);
+        Ok(true)
+    }
+
+    /// Validate against streamed progress and, for a terminal-only message,
+    /// the earlier terminal-only prefix. Neither is modified on error.
+    fn check_message(
+        &self,
+        message: &CanonicalMessage,
+        suffix: Option<&TerminalSuffix<'_>>,
+    ) -> Result<Option<CompletedPartIds>> {
         if message.role != MessageRole::Assistant {
             bail!("completed model message must have the assistant role");
         }
@@ -66,17 +95,21 @@ impl CompletedMessageProgress {
                 message.id
             );
         }
-        if let Some(index) = self.positions.get(&message.id).copied() {
-            if !same_message_ignoring_part_ids(&self.messages[index], &message) {
+        let known = self
+            .positions
+            .get(&message.id)
+            .map(|&index| &self.messages[index])
+            .or_else(|| suffix?.messages.get(&message.id).copied());
+        if let Some(known) = known {
+            if !same_message_ignoring_part_ids(known, message) {
                 bail!("completed model message id {} was reused", message.id);
             }
-            return Ok(false);
+            return Ok(None);
         }
         // A completed item must be safe to retain as conversation history.
         // Check before accepting it so malformed progress cannot invalidate a
         // later workflow checkpoint containing previously accepted messages.
-        let mut message_part_ids = HashSet::new();
-        let mut message_call_ids = HashSet::new();
+        let mut ids = CompletedPartIds::default();
         for part in &message.parts {
             if part.scope != PartScope::Conversation {
                 bail!(
@@ -85,7 +118,10 @@ impl CompletedMessageProgress {
                     part.part_id
                 );
             }
-            if self.part_ids.contains(&part.part_id) || !message_part_ids.insert(part.part_id) {
+            if self.part_ids.contains(&part.part_id)
+                || suffix.is_some_and(|suffix| suffix.ids.parts.contains(&part.part_id))
+                || !ids.parts.insert(part.part_id)
+            {
                 bail!(
                     "completed model message {} contains reused part id {}",
                     message.id,
@@ -96,7 +132,10 @@ impl CompletedMessageProgress {
                 self.response_validation
                     .validate_tool_call(call)
                     .map_err(anyhow::Error::msg)?;
-                if self.call_ids.contains(&call.id) || !message_call_ids.insert(call.id.clone()) {
+                if self.call_ids.contains(&call.id)
+                    || suffix.is_some_and(|suffix| suffix.ids.calls.contains(&call.id))
+                    || !ids.calls.insert(call.id.clone())
+                {
                     bail!(
                         "completed model message {} reused tool call id '{}'",
                         message.id,
@@ -105,11 +144,7 @@ impl CompletedMessageProgress {
                 }
             }
         }
-        self.part_ids.extend(message_part_ids);
-        self.call_ids.extend(message_call_ids);
-        self.positions.insert(message.id, self.messages.len());
-        self.messages.push(message);
-        Ok(true)
+        Ok(Some(ids))
     }
 
     /// Accepted completed items are authoritative. Terminal output must retain
@@ -136,14 +171,17 @@ impl CompletedMessageProgress {
         // A provider may omit MessageCompleted entirely, or add a suffix only
         // at terminal time. Apply identical history-safe invariants without
         // publishing synthetic/duplicate completion events.
-        let mut terminal = self.clone();
+        let mut suffix = TerminalSuffix::default();
         for message in &response.messages[self.messages.len()..] {
-            if !terminal.accept(message.clone())? {
+            let Some(ids) = self.check_message(message, Some(&suffix))? else {
                 bail!(
                     "terminal response reused completed model message {}",
                     message.id
                 );
-            }
+            };
+            suffix.messages.insert(message.id, message);
+            suffix.ids.parts.extend(ids.parts);
+            suffix.ids.calls.extend(ids.calls);
         }
         Ok(())
     }
