@@ -98,17 +98,18 @@ fn working_diff(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
-    let in_head = if head {
-        !run(
-            root,
-            &["ls-tree", "--name-only", "HEAD", "--", &result.path],
-        )?
-        .bytes
-        .is_empty()
-    } else {
-        false
-    };
-    let output = if head && (tracked || in_head) {
+    // Index membership already selects the HEAD comparison. Only an
+    // index-absent path needs a tree lookup to distinguish a staged deletion
+    // from a genuinely untracked file.
+    let against_head = head
+        && (tracked
+            || !run(
+                root,
+                &["ls-tree", "--name-only", "HEAD", "--", &result.path],
+            )?
+            .bytes
+            .is_empty());
+    let output = if against_head {
         run(
             root,
             &[

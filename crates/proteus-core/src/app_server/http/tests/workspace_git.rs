@@ -52,7 +52,9 @@ fn workspace_git_combines_staged_and_unstaged_changes_against_head() {
     git(root.path(), &["add", "edited.txt"]);
     fs::write(root.path().join("edited.txt"), "working\n").unwrap();
     fs::remove_file(root.path().join("deleted.txt")).unwrap();
-    git(root.path(), &["rm", "-q", "removed-index.txt"]);
+    // Still present in the working tree, but absent from the index. Do not
+    // classify it as an ordinary new file when it exists in HEAD.
+    git(root.path(), &["rm", "--cached", "-q", "removed-index.txt"]);
     git(root.path(), &["mv", "old.txt", "renamed.txt"]);
     fs::write(root.path().join(":(glob)*.txt"), "literal\n").unwrap();
     fs::write(root.path().join("new name\nline.txt"), "new\n").unwrap();
