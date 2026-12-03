@@ -9,30 +9,20 @@ pub(super) fn build_edges(
 ) -> Vec<TopologyEdge> {
     let mut edges = Vec::new();
     for (slot, module) in active_modules {
-        edges.push(edge(
-            "config",
-            &format!("slot:{slot}"),
-            "selects",
-            Some(module),
-        ));
+        edges.push(edge("config", ["slot:", slot].concat(), "selects", module));
     }
     for module in modules {
-        let module_node = format!("module:{}:{}", module.slot, module.id);
-        if module.active {
-            edges.push(edge(
-                &format!("slot:{}", module.slot),
-                &module_node,
-                "active_module",
-                Some("active"),
-            ));
+        let (kind, label) = if module.active {
+            ("active_module", "active")
         } else {
-            edges.push(edge(
-                &format!("slot:{}", module.slot),
-                &module_node,
-                "available_module",
-                Some("available"),
-            ));
-        }
+            ("available_module", "available")
+        };
+        edges.push(edge(
+            ["slot:", &module.slot].concat(),
+            ["module:", &module.slot, ":", &module.id].concat(),
+            kind,
+            label,
+        ));
     }
     for (from, to, label) in [
         ("slot:workflow", "slot:context", "builds context"),
@@ -42,40 +32,31 @@ pub(super) fn build_edges(
         ("slot:hook", "tools", "tool selection"),
         ("slot:policy", "tools", "execution policy"),
     ] {
-        edges.push(edge(from, to, "runtime", Some(label)));
+        edges.push(edge(from, to, "runtime", label));
     }
 
-    for tool in tools.iter().filter(|tool| tool.registered) {
-        let tool_node = format!("tool:{}", tool.name);
-        edges.push(edge(
-            "tools",
-            &tool_node,
-            "registered_tool",
-            Some(if tool.enabled {
+    // Registered and unregistered edges have distinct sort keys. A shared
+    // config -> tool 'enables' edge has the same label in both cases.
+    for tool in tools {
+        let node = ["tool:", &tool.name].concat();
+        if tool.enabled {
+            edges.push(edge("config", node.clone(), "enables", "enabled"));
+        }
+        edges.push(if tool.registered {
+            let label = if tool.enabled {
                 "enabled"
             } else {
                 "registered"
-            }),
-        ));
-        if tool.enabled {
-            edges.push(edge("config", &tool_node, "enables", Some("enabled")));
-        }
-    }
-    for tool in tools.iter().filter(|tool| !tool.registered) {
-        let tool_node = format!("tool:{}", tool.name);
-        edges.push(edge(
-            &tool_node,
-            "tools",
-            "unregistered_tool",
-            Some(if tool.enabled {
+            };
+            edge("tools", node, "registered_tool", label)
+        } else {
+            let label = if tool.enabled {
                 "enabled but not registered"
             } else {
                 "provided but disabled"
-            }),
-        ));
-        if tool.enabled {
-            edges.push(edge("config", &tool_node, "enables", Some("enabled")));
-        }
+            };
+            edge(node, "tools", "unregistered_tool", label)
+        });
     }
 
     edges.sort_by(|left, right| {
@@ -93,11 +74,45 @@ pub(super) fn build_edges(
     edges
 }
 
-fn edge(from: &str, to: &str, kind: &str, label: Option<&str>) -> TopologyEdge {
+fn edge(from: impl Into<String>, to: impl Into<String>, kind: &str, label: &str) -> TopologyEdge {
     TopologyEdge {
-        from: from.to_owned(),
-        to: to.to_owned(),
+        from: from.into(),
+        to: to.into(),
         kind: kind.to_owned(),
-        label: label.map(str::to_owned),
+        label: Some(label.to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_tool_name_preserves_distinct_edges_and_label_order() {
+        let tools = [(false, false), (true, true), (false, true), (true, false)]
+            .into_iter()
+            .map(|(registered, enabled)| ToolTopology {
+                name: "same".into(),
+                registered,
+                enabled,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        let edges = build_edges(&BTreeMap::new(), &[], &tools);
+        let tool_edges = edges
+            .iter()
+            .filter(|edge| edge.to == "tool:same" || edge.from == "tool:same")
+            .map(|edge| (edge.kind.as_str(), edge.label.as_deref().unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            tool_edges,
+            [
+                ("enables", "enabled"),
+                ("unregistered_tool", "provided but disabled"),
+                ("unregistered_tool", "enabled but not registered"),
+                ("registered_tool", "enabled"),
+                ("registered_tool", "registered"),
+            ]
+        );
     }
 }
