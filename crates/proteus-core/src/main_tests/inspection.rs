@@ -167,6 +167,26 @@ fn doctor_uses_child_path_for_an_explicit_executable_grant() {
 }
 
 #[test]
+fn cli_table_keeps_unicode_padding_and_empty_cells() {
+    let rows = [
+        ["é界", ""].map(str::to_owned),
+        ["", "🦀"].map(str::to_owned),
+        ["ß", "x"].map(str::to_owned),
+    ];
+    assert_eq!(
+        render_table(["鍵", "text"], &rows),
+        concat!(
+            "鍵   text\n",
+            "--  ----\n",
+            "é界      \n",
+            "    🦀   \n",
+            "ß   x   "
+        )
+    );
+    assert_eq!(render_table([""], &[]), "\n");
+}
+
+#[test]
 fn module_list_output_contains_catalog_rows() {
     let manifests = vec![ModuleManifest::builtin(
         "rg",

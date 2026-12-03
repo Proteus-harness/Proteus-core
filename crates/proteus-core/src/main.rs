@@ -467,39 +467,63 @@ fn render_eval_report(report: &proteus_core::core::EvalReport) -> String {
 }
 
 fn render_table<const N: usize>(headers: [&str; N], rows: &[[String; N]]) -> String {
-    let mut widths = headers
-        .iter()
-        .map(|header| header.chars().count())
-        .collect::<Vec<_>>();
+    let mut utf8_extra = Some(0usize);
+    let mut measure_cell = |cell: &str| {
+        let width = cell.chars().count();
+        utf8_extra = utf8_extra.and_then(|bytes| bytes.checked_add(cell.len() - width));
+        width
+    };
+    let mut widths = headers.map(&mut measure_cell);
     for row in rows {
-        for (index, cell) in row.iter().enumerate() {
-            widths[index] = widths[index].max(cell.chars().count());
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(measure_cell(cell));
         }
     }
 
-    let mut rendered = String::new();
-    rendered.push_str(&render_table_row(&headers.map(str::to_owned), &widths));
-    rendered.push('\n');
-    rendered.push_str(
-        &widths
+    let capacity = (|| {
+        let separators = N.saturating_sub(1).checked_mul(2)?;
+        let width = widths
             .iter()
-            .map(|width| "-".repeat(*width))
-            .collect::<Vec<_>>()
-            .join("  "),
-    );
+            .try_fold(separators, |sum, width| sum.checked_add(*width))?;
+        let lines = rows.len().checked_add(2)?; // header, rule, and data rows
+        width
+            .checked_mul(lines)?
+            .checked_add(lines - 1)?
+            .checked_add(utf8_extra?)
+    })();
+    let mut rendered = String::new();
+    if let Some(bytes) = capacity {
+        let _ = rendered.try_reserve_exact(bytes);
+    }
+    write_table_row(&mut rendered, &headers, &widths);
+    rendered.push('\n');
+    for (index, width) in widths.into_iter().enumerate() {
+        if index != 0 {
+            rendered.push_str("  ");
+        }
+        rendered.extend(std::iter::repeat_n('-', width));
+    }
     for row in rows {
         rendered.push('\n');
-        rendered.push_str(&render_table_row(row, &widths));
+        write_table_row(&mut rendered, row, &widths);
     }
     rendered
 }
 
-fn render_table_row<const N: usize>(row: &[String; N], widths: &[usize]) -> String {
-    row.iter()
-        .enumerate()
-        .map(|(index, cell)| format!("{cell:width$}", width = widths[index]))
-        .collect::<Vec<_>>()
-        .join("  ")
+fn write_table_row<const N: usize>(
+    rendered: &mut String,
+    row: &[impl AsRef<str>; N],
+    widths: &[usize; N],
+) {
+    use std::fmt::Write as _;
+
+    for (index, (cell, &width)) in row.iter().zip(widths).enumerate() {
+        if index != 0 {
+            rendered.push_str("  ");
+        }
+        let cell = cell.as_ref();
+        write!(rendered, "{cell:width$}").expect("writing to a String cannot fail");
+    }
 }
 
 fn tool_safety_label(safety: &ToolSafety) -> &'static str {
