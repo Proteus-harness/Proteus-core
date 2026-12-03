@@ -2,6 +2,18 @@
 use super::{AppTranscriptMessage, TurnProgress};
 
 impl TurnProgress {
+    fn text_row_index(&self, id: crate::domain::MessageId, role: &str) -> Option<usize> {
+        // Each item has at most one answer and one reasoning row. These
+        // usually occupy the last two rows; late revisions can be anywhere.
+        let split = self.messages.len().saturating_sub(2);
+        let (earlier, tail) = self.messages.split_at(split);
+        let matches = |row: &AppTranscriptMessage| row.message_id == Some(id) && row.role == role;
+        tail.iter()
+            .position(matches)
+            .map(|index| index + split)
+            .or_else(|| earlier.iter().position(matches))
+    }
+
     pub(super) fn update_text(
         &mut self,
         message_id: crate::domain::MessageId,
@@ -10,11 +22,8 @@ impl TurnProgress {
         completed: bool,
         timestamp_ms: i64,
     ) {
-        if let Some(message) = self
-            .messages
-            .iter_mut()
-            .find(|message| message.message_id == Some(message_id) && message.role == "assistant")
-        {
+        if let Some(index) = self.text_row_index(message_id, "assistant") {
+            let message = &mut self.messages[index];
             if completed {
                 message.text = text.to_owned();
             } else {
@@ -54,9 +63,7 @@ impl TurnProgress {
         text: &str,
         timestamp_ms: i64,
     ) {
-        if let Some(index) = self.messages.iter().position(|message| {
-            message.message_id == Some(message_id) && message.role == "reasoning"
-        }) {
+        if let Some(index) = self.text_row_index(message_id, "reasoning") {
             if offset.is_none() && text.trim().is_empty() {
                 self.messages.remove(index);
                 return;
@@ -90,11 +97,7 @@ impl TurnProgress {
             message.streaming = false;
         }
         let index = self
-            .messages
-            .iter()
-            .position(|message| {
-                message.message_id == Some(message_id) && message.role == "assistant"
-            })
+            .text_row_index(message_id, "assistant")
             .unwrap_or(self.messages.len());
         self.messages.insert(
             index,

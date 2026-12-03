@@ -103,3 +103,50 @@ fn completed_reasoning_without_live_deltas_precedes_answer_and_empty_completion_
     assert_eq!(progress.snapshot().len(), 1);
     assert_eq!(progress.snapshot()[0].role, "assistant");
 }
+
+#[test]
+fn late_text_and_reasoning_keep_their_original_rows_behind_the_live_tail() {
+    let mut progress = TurnProgress::default();
+    let first = uuid::Uuid::from_u128(1);
+    let last = uuid::Uuid::from_u128(2);
+    let reasoning = |message_id, offset, text: &str| Event::AssistantReasoningTextDelta {
+        message_id,
+        offset,
+        text: text.into(),
+    };
+    apply(&mut progress, delta_for(1, "earlier answer"));
+    apply(&mut progress, reasoning(first, 0, "мысль"));
+    apply(
+        &mut progress,
+        Event::ToolCallRequested {
+            call: ToolCall::new("fixture-call", "display_fixture", json!({})),
+        },
+    );
+    apply(&mut progress, delta_for(2, "current answer"));
+    apply(&mut progress, reasoning(last, 0, "current reasoning"));
+    apply(&mut progress, delta_for(2, " continues"));
+    apply(&mut progress, reasoning(first, "мысль".len(), " ещё"));
+    apply(
+        &mut progress,
+        Event::AssistantMessageCompleted {
+            message_id: first,
+            phase: None,
+            text: "earlier final".into(),
+        },
+    );
+    let rows = progress.snapshot();
+    let shape: Vec<_> = rows
+        .iter()
+        .map(|row| (row.message_id, row.role.as_str(), row.text.as_str()))
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            (Some(first), "reasoning", "мысль ещё"),
+            (Some(first), "assistant", "earlier final"),
+            (None, "system", ""),
+            (Some(last), "reasoning", "current reasoning"),
+            (Some(last), "assistant", "current answer continues"),
+        ]
+    );
+}
