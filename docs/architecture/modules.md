@@ -260,7 +260,7 @@ Plan-фаза ограничивает и выбранные tools, и compariso
 `runtime.permission_mode`; Core не знает их инструкций. Подробности и команды —
 в [runtime-and-events.md](../guides/runtime-and-events.md).
 
-`workflow/v22` возвращает success с `WorkflowOutput` либо error с
+`workflow/v23` возвращает success с `WorkflowOutput` либо error с
 `WorkflowFailure`. Ошибка может явно вернуть выполненную часть истории через
 `WorkflowHistoryUpdate`; Core проверяет её и сохраняет до terminal `Error`.
 `coding.codex_loop` использует этот путь после сбоя model call, включая
@@ -313,7 +313,7 @@ Checkpoint связывает исходный call в history с явно об�
 исполнение без преобразования. Подмена module не требует имени Codex в host.
 
 `coding.project_check` — reference code-heavy controller на том же
-`workflow/v22`. Он детерминированно вызывает `git_status`, определяет project по
+`workflow/v23`. Он детерминированно вызывает `git_status`, определяет project по
 root marker, запускает фиксированную test command и, если модель настроена, обращается к ней только
 один раз для объяснения failed test. Success path не вызывает model, context
 или context preparation. Это architecture probe, не default workflow и не special
@@ -391,6 +391,12 @@ Workflow вызывает `host.tools.select` до подготовки конт
 Host собирает policy-visible candidates и создаёт `BeforeToolSelection` с
 immutable `ToolSelectionInput` и начальным `ToolSelectionOutput` из всего набора.
 Это операция workflow host, не выбираемый behavior slot.
+
+Ответ host — `ToolSelectionSnapshot { output, candidates }`: `output` сохраняет
+контракт hook, а `candidates` содержит только name/safety исходного разрешённого
+набора. Сводка принадлежит host и позволяет workflow обнаружить наличие скрытых
+tools без повторного запроса полного каталога. Она действует для одного отбора;
+новые selection и явные dynamic lookup не используют устаревший кэш visibility.
 
 Input содержит task/cwd, nullable query/max_tools/reason/phase и candidates.
 Hook возвращает Continue либо `ToolSelection { output }`: каждый contribution

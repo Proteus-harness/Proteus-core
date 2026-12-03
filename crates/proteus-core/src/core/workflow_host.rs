@@ -12,9 +12,9 @@ use anyhow::{Result, anyhow};
 use crate::{
     contracts::{
         ContextBuildInput, ContextPreparationInput, ContextPreparationResult, ExecutionAttribution,
-        HookEvent, HookEventKind, HookInput, ModelCallOrigin, ToolSelectionInput,
-        ToolSelectionOutput, ToolSelectionRequest, WorkflowInvocationContext,
-        WorkflowRuntimeStatus,
+        HookEvent, HookEventKind, HookInput, ModelCallOrigin, ToolSelectionCandidate,
+        ToolSelectionInput, ToolSelectionOutput, ToolSelectionRequest, ToolSelectionSnapshot,
+        WorkflowInvocationContext, WorkflowRuntimeStatus,
     },
     domain::{AgentTask, Event, HistoryCompactionReport, ToolCall, ToolResult, ToolSpec},
     model_standard::{CanonicalModelRequest, CanonicalModelResponse},
@@ -242,7 +242,7 @@ impl WorkflowHostRuntime {
     pub(crate) async fn select_tools(
         &self,
         request: ToolSelectionRequest,
-    ) -> Result<ToolSelectionOutput> {
+    ) -> Result<ToolSelectionSnapshot> {
         let candidates = self.visible_tools(request.cwd.clone())?;
         let input = ToolSelectionInput::new(request, candidates.clone());
         let execution = self.ctx.execution();
@@ -296,7 +296,13 @@ impl WorkflowHostRuntime {
                 "tool selection changed bound input"
             );
             output.validate_against(&candidates)?;
-            Ok(output)
+            // These identities come from the same policy evaluation as the
+            // hook input, never from hook metadata or a second catalog scan.
+            let candidates = candidates
+                .iter()
+                .map(|tool| ToolSelectionCandidate::new(tool.name.clone(), tool.safety.clone()))
+                .collect();
+            Ok(ToolSelectionSnapshot::new(output, candidates))
         })
         .await
     }
@@ -438,6 +444,10 @@ async fn execute_tool_batch(
 #[cfg(test)]
 #[path = "workflow_host/selection_tests.rs"]
 mod selection_tests;
+
+#[cfg(test)]
+#[path = "workflow_host/selection_benchmark.rs"]
+mod selection_benchmark;
 
 #[cfg(test)]
 #[path = "workflow_host/event_tests.rs"]

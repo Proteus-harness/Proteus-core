@@ -1,4 +1,4 @@
-"""Exercise workflow/v22 using execution capabilities without conversation state."""
+"""Exercise workflow/v23 using execution capabilities without conversation state."""
 import json
 import sys
 import uuid
@@ -10,8 +10,8 @@ from component_runtime import HostError, ProtocolError, run_component
 def initialize(params):
     exports = []
     for export in params["exports"]:
-        if (export["slot"], export["contract_version"], export["composition"]) != ("workflow", "v22", "select_one"):
-            raise ProtocolError("expected workflow/v22")
+        if (export["slot"], export["contract_version"], export["composition"]) != ("workflow", "v23", "select_one"):
+            raise ProtocolError("expected workflow/v23")
         exports.append({key: export[key] for key in ("slot", "module_id", "contract_version", "composition")})
         exports[-1]["module_features"] = []
         exports[-1]["config_schema"] = None
@@ -29,7 +29,7 @@ def invoke(context, method, params):
     if context.host_call("host.tools.visible", {"cwd": params["task"]["cwd"]}):
         raise ProtocolError("unexpected tools")
     selected = context.host_call("host.tools.select", {"request": {"task": params["task"], "cwd": params["task"]["cwd"], "phase": "private"}})
-    if selected != {"tools": [], "metadata": None}:
+    if selected != {"output": {"tools": [], "metadata": None}, "candidates": []}:
         raise ProtocolError("unexpected standalone selection")
     context.host_call("host.context.build", {"task": params["task"]})
     private = [{"id": str(uuid.uuid4()), "role": "User", "phase": None,

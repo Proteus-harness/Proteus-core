@@ -11,7 +11,7 @@ use crate::domain::{
 use async_trait::async_trait;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 struct ProbeTool(&'static str, bool);
@@ -82,6 +82,10 @@ fn host() -> (WorkflowHostRuntime, Arc<Mutex<Vec<HookInput>>>) {
         Arc::new(crate::core::HeadlessApprovalTransport),
     )
     .with_hooks(hooks);
+    (host_for(execution), captured)
+}
+
+fn host_for(execution: ExecutionContext) -> WorkflowHostRuntime {
     let ctx = WorkflowInvocationContext::Execution(WorkflowExecutionContext {
         execution,
         context: Arc::new(crate::stubs::EmptyContextBuilder),
@@ -92,14 +96,22 @@ fn host() -> (WorkflowHostRuntime, Arc<Mutex<Vec<HookInput>>>) {
         intent: None,
         permission_mode: PermissionMode::Normal,
     });
-    (WorkflowHostRuntime::new(ctx, "/tmp".into()), captured)
+    WorkflowHostRuntime::new(ctx, "/tmp".into())
 }
 #[tokio::test]
 async fn selection_without_model_or_conversation_filters_private_and_denied_tools() {
     let (host, captured) = host();
     let request =
         ToolSelectionRequest::new(AgentTask::new("select", "/tmp".into())).with_phase("plan");
-    let output = host.select_tools(request.clone()).await.unwrap();
+    let snapshot = host.select_tools(request.clone()).await.unwrap();
+    assert_eq!(
+        snapshot.candidates,
+        vec![ToolSelectionCandidate::new(
+            "available",
+            ToolSafety::ReadOnly
+        )]
+    );
+    let output = snapshot.output;
     assert_eq!(
         output
             .tools
@@ -201,7 +213,7 @@ async fn only_active_selection_hooks_read_agent_history() {
             )))
             .await
             .unwrap();
-        assert_eq!(output.tools[0].name, "available");
+        assert_eq!(output.output.tools[0].name, "available");
         assert_eq!(reads.load(Ordering::Relaxed), usize::from(subscribed));
         let captured = captured.lock().unwrap();
         if subscribed {
@@ -210,4 +222,111 @@ async fn only_active_selection_hooks_read_agent_history() {
             assert!(captured.is_empty());
         }
     }
+}
+
+struct CountingPolicy {
+    calls: Arc<AtomicUsize>,
+    deny_available: Arc<AtomicBool>,
+}
+
+impl ApprovalPolicy for CountingPolicy {
+    fn evaluate(&self, _: &ToolCall, _: &PolicyContext) -> PolicyDecision {
+        panic!("selection must not authorize execution")
+    }
+
+    fn evaluate_visibility(&self, ctx: &PolicyVisibilityContext) -> PolicyDecision {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        if self.deny_available.load(Ordering::Relaxed) && ctx.tool_spec.name == "available" {
+            PolicyDecision::Deny {
+                reason: "changed".into(),
+            }
+        } else {
+            Policy.evaluate_visibility(ctx)
+        }
+    }
+}
+
+struct WritingProbe;
+
+#[async_trait]
+impl Tool for WritingProbe {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::new(
+            "cold_write",
+            "write",
+            serde_json::json!({}),
+            ToolSafety::WritesFiles,
+        )
+    }
+
+    async fn invoke(&self, _: &ToolCall, _: ToolContext) -> Result<ToolResult> {
+        panic!("selection must not invoke tools")
+    }
+}
+
+struct NarrowingSelector;
+
+#[async_trait]
+impl HookHandler for NarrowingSelector {
+    async fn invoke(&self, input: HookInput, _: Arc<dyn HookHost>) -> Result<HookResponse> {
+        let HookEvent::BeforeToolSelection { mut output, .. } = input.event else {
+            unreachable!()
+        };
+        output.tools.retain(|tool| tool.name == "available");
+        // Metadata is opaque hook data; it cannot redefine the host snapshot.
+        output.metadata =
+            serde_json::json!({"candidates":[{"name":"private","safety":"Dangerous"}]});
+        Ok(HookResponse::ToolSelection { output })
+    }
+}
+
+#[tokio::test]
+async fn selection_snapshot_uses_one_fresh_policy_pass_and_host_owned_candidates() {
+    let (initial, _) = host();
+    let mut execution = initial.ctx.execution().clone();
+    execution.tools.register(WritingProbe).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let deny_available = Arc::new(AtomicBool::new(false));
+    execution.policy = Arc::new(CountingPolicy {
+        calls: calls.clone(),
+        deny_available: deny_available.clone(),
+    });
+    execution.hooks = Arc::new(crate::core::RuntimeHookChain::new(
+        vec![("narrow".into(), Arc::new(NarrowingSelector))],
+        execution.scope.clone(),
+        Arc::new(NoopExecutionRecorder),
+        None,
+    ));
+    let host = host_for(execution);
+    let request = ToolSelectionRequest::new(AgentTask::new("select", "/tmp".into()));
+    let first = host.select_tools(request.clone()).await.unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    assert_eq!(first.output.tools.len(), 1);
+    assert_eq!(first.output.tools[0].name, "available");
+    assert_eq!(first.output.metadata["candidates"][0]["name"], "private");
+    assert_eq!(
+        first.candidates,
+        vec![
+            ToolSelectionCandidate::new("available", ToolSafety::ReadOnly),
+            ToolSelectionCandidate::new("cold_write", ToolSafety::WritesFiles),
+        ]
+    );
+
+    deny_available.store(true, Ordering::Relaxed);
+    let second = host.select_tools(request).await.unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 6);
+    assert!(second.output.tools.is_empty());
+    assert_eq!(
+        second.candidates,
+        vec![ToolSelectionCandidate::new(
+            "cold_write",
+            ToolSafety::WritesFiles
+        )]
+    );
+
+    // Explicit dynamic discovery remains fresh and is not served from a cache.
+    deny_available.store(false, Ordering::Relaxed);
+    let visible = host.visible_tools("/tmp".into()).unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 9);
+    assert_eq!(visible.len(), 2);
 }

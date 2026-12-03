@@ -1,6 +1,6 @@
 # Операции Hooks И Tools
 
-Действующая граница: `hook/v8`, `tool/v7`, `workflow/v22`, journal schema v21.
+Действующая граница: `hook/v8`, `tool/v7`, `workflow/v23`, journal schema v21.
 
 Запрос модели явно задаёт `CanonicalModelRequest.operation`: обычный `Complete`
 или нативный `Compact`. Отсутствие operation означает обычный Complete;
@@ -69,6 +69,14 @@ policy-visible candidates из registry и передаёт их в `BeforeToolS
 и изменение любого поля отклоняются. Последующий handler не возвращает tools,
 которые удалил предыдущий. Input и authority не изменяются. Итог снова
 валидируется на host boundary и перед model request/tool execution.
+
+Ответ `host.tools.select` в `workflow/v23` — `ToolSelectionSnapshot`: проверенный
+`output` и компактные `candidates` (`name`, `safety`) из того же policy-visible
+набора. Сводку создаёт Core; metadata hook не может её переопределить. Workflow
+использует её для решения о показе dynamic meta-tools, включая read-only фильтр
+фазы plan. Второй `host.tools.visible` только ради этого решения не нужен.
+Каждый новый selection снова проверяет visibility; явные search/describe и
+фактическое исполнение инструмента сохраняют собственную актуальную проверку.
 
 Это host-owned workflow operation с общей hook chain, без выбираемого сервиса,
 нового slot или обязательной модели/conversation. Скрытие schema уменьшает

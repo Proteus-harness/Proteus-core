@@ -30,7 +30,7 @@ from checkpoint import accept_checkpoint  # noqa: E402
 
 SLOT = "workflow"
 MODULE_ID = "python_agent_loop"
-CONTRACT_VERSION = "v22"
+CONTRACT_VERSION = "v23"
 
 EXPORT_INITIALIZE_FIELDS = {
     "slot",
@@ -153,7 +153,7 @@ def runtime_status(peer: Peer) -> dict[str, Any]:
 
 
 def select_tools(peer: Peer, task: dict[str, Any]) -> list[dict[str, Any]]:
-    output = peer.host_call(
+    snapshot = peer.host_call(
         "host.tools.select",
         {
             "request": {
@@ -166,6 +166,10 @@ def select_tools(peer: Peer, task: dict[str, Any]) -> list[dict[str, Any]]:
             }
         },
     )
+    require_object(snapshot, {"output", "candidates"}, "tool selection snapshot")
+    output = snapshot["output"]
+    if not isinstance(snapshot["candidates"], list):
+        raise ProtocolError("host.tools.select snapshot must contain candidates array")
     if not isinstance(output, dict) or not isinstance(output.get("tools"), list):
         raise ProtocolError("host.tools.select result must contain tools array")
     return output["tools"]

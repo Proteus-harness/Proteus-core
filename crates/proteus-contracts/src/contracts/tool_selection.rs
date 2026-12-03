@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{AgentTask, ToolSpec};
+use crate::domain::{AgentTask, ToolSafety, ToolSpec};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -106,5 +106,76 @@ impl ToolSelectionOutput {
             );
         }
         Ok(())
+    }
+}
+
+/// Compact, host-owned identity from the policy-visible selection snapshot.
+/// It carries no schema and does not grant permission to invoke a tool.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ToolSelectionCandidate {
+    pub name: String,
+    pub safety: ToolSafety,
+}
+
+impl ToolSelectionCandidate {
+    pub fn new(name: impl Into<String>, safety: ToolSafety) -> Self {
+        Self {
+            name: name.into(),
+            safety,
+        }
+    }
+}
+
+/// One selection operation: validated hook output and the same visible catalog.
+/// The host builds `candidates`; a selection hook cannot supply or amend it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ToolSelectionSnapshot {
+    pub output: ToolSelectionOutput,
+    pub candidates: Vec<ToolSelectionCandidate>,
+}
+
+impl ToolSelectionSnapshot {
+    pub fn new(output: ToolSelectionOutput, candidates: Vec<ToolSelectionCandidate>) -> Self {
+        Self { output, candidates }
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn selection_snapshot_is_strict_and_keeps_hook_output_separate() {
+        let mut output = ToolSelectionOutput::new(vec![]);
+        output.metadata = json!({"candidates":"opaque hook metadata"});
+        let snapshot = ToolSelectionSnapshot::new(
+            output,
+            vec![ToolSelectionCandidate::new("read", ToolSafety::ReadOnly)],
+        );
+        let wire = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(
+            wire,
+            json!({
+                "output":{"tools":[],"metadata":{"candidates":"opaque hook metadata"}},
+                "candidates":[{"name":"read","safety":"ReadOnly"}]
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<ToolSelectionSnapshot>(wire.clone()).unwrap(),
+            snapshot
+        );
+        for invalid in [
+            json!({"tools":[],"metadata":null}),
+            json!({"output":{"tools":[],"metadata":null}}),
+            json!({"output":{"tools":[],"metadata":null},"candidates":[],"extra":true}),
+            json!({"output":{"tools":[],"metadata":null},"candidates":[{"name":"read","safety":"ReadOnly","input_schema":{}}]}),
+        ] {
+            assert!(serde_json::from_value::<ToolSelectionSnapshot>(invalid).is_err());
+        }
     }
 }
