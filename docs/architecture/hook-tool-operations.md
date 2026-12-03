@@ -96,11 +96,14 @@ Policy visibility зависит и от возможности transport зап
 Host сохраняет фактический `approval_available` в admission/config snapshot;
 replay использует этот факт вместо предположения об интерактивном transport.
 
-Selection trace записывается даже для пустой chain, поэтому replay проверяет
-точные request/candidates и воспроизводит результат или failure без следующего
-model request. Записанный input сохраняет schemas скрытых, даже не вызванных
-tools, которые могут понадобиться при replay discovery. Обработчики и их
-дочерние effects повторно не исполняются.
+Selection trace записывается, когда хотя бы один обработчик подписан на
+`before_tool_selection`; она сохраняет полный набор кандидатов, решения и
+итог отбора. Без подписчиков Core возвращает исходный event после проверки
+execution attribution, не создавая пустую trace и отдельный storage commit.
+Это также относится к chain с обработчиками других событий. Проверки
+policy visibility и результата selection остаются в WorkflowHost. Reader
+продолжает принимать и проверять старые selection traces с пустыми `steps`.
+Prompt replay использует записанный model request и не требует такой trace.
 
 ## Подготовка Контекста
 

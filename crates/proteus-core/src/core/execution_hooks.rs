@@ -67,10 +67,10 @@ impl ExecutionHooks for RuntimeHookChain {
         if input.attribution.execution_id != self.scope.execution_id {
             anyhow::bail!("hook attribution conflicts with bound execution scope");
         }
-        // Replay still needs the policy-visible candidates when no handler
-        // changes the selection.
         let kind = input.event.kind();
-        if kind != HookEventKind::BeforeToolSelection && !self.is_active_for(kind) {
+        // An unsubscribed boundary has no hook decision to journal. Keep the
+        // scope check above even when the event can be returned unchanged.
+        if !self.is_active_for(kind) {
             return Ok(input.event);
         }
         let notification = matches!(
@@ -235,3 +235,7 @@ impl ExecutionHooks for RuntimeHookChain {
 #[cfg(test)]
 #[path = "execution_hooks_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "execution_hooks_selection_benchmark.rs"]
+mod selection_benchmark;

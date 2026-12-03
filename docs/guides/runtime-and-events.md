@@ -401,8 +401,10 @@ Core вызывает её в восьми точках: `turn_started`, `before
 `HookInput.conversation` — обязательный nullable read-only snapshot: у
 conversation-bound `before_model` и `before_context` он содержит canonical
 history, revision и context observations; `BeforeToolSelection` получает
-bound snapshot при наличии обработчиков этого события. Без получателей Core записывает
-`BeforeToolSelection` с полным набором кандидатов для replay и `conversation: null`.
+bound snapshot при наличии обработчиков этого события. Без получателей Core
+проверяет execution attribution и возвращает исходный `BeforeToolSelection` без
+чтения conversation, создания hook trace и storage commit. Если обработчик
+подписан, в trace сохраняются полный набор кандидатов и принятые решения.
 У остальных events и standalone операций — `null`. Hook response
 меняет только разрешённые поля event. Journal schema v21 записывает snapshot
 как часть trace; replay использует записанный transformed outcome как oracle,

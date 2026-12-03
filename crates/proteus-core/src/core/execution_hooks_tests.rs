@@ -289,3 +289,129 @@ async fn continuing_before_model_still_shapes_the_accepted_request() {
     );
     assert_eq!(descriptions.load(Ordering::SeqCst), 1);
 }
+
+#[derive(Default)]
+struct RecordedHooks(Mutex<Vec<HookTrace>>);
+
+#[async_trait]
+impl ExecutionRecorder for RecordedHooks {
+    async fn hook_recorded(&self, trace: &HookTrace) -> Result<()> {
+        self.0.lock().unwrap().push(trace.clone());
+        Ok(())
+    }
+
+    async fn model_request_recorded(
+        &self,
+        _: crate::domain::ExchangeId,
+        _: ModelCallOrigin,
+        _: crate::contracts::OperationOwner,
+        _: &CanonicalModelRequest,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    async fn model_response_recorded(
+        &self,
+        _: crate::domain::ExchangeId,
+        _: &crate::model_standard::CanonicalModelResponse,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    async fn model_error_recorded(
+        &self,
+        _: crate::domain::ExchangeId,
+        _: &crate::model_standard::ModelFailure,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn selection_event() -> HookEvent {
+    use crate::{
+        contracts::{ToolSelectionInput, ToolSelectionOutput, ToolSelectionRequest},
+        domain::{AgentTask, ToolSafety, ToolSpec},
+    };
+    let candidates = vec![ToolSpec::new(
+        "read",
+        "Read a requested file",
+        serde_json::json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+            "additionalProperties": false
+        }),
+        ToolSafety::ReadOnly,
+    )];
+    HookEvent::BeforeToolSelection {
+        input: ToolSelectionInput::new(
+            ToolSelectionRequest::new(AgentTask::new("read a file", "/tmp".into())),
+            candidates.clone(),
+        ),
+        output: ToolSelectionOutput::new(candidates),
+    }
+}
+
+#[tokio::test]
+async fn selection_without_subscribers_keeps_event_and_scope_without_journal_writes() {
+    for configured in [false, true] {
+        let names = if configured {
+            vec![("context_only", false, false)]
+        } else {
+            vec![]
+        };
+        let (mut chain, calls) = chain(&names, CancellationToken::new());
+        chain.subscriptions = serde_json::from_value(serde_json::json!({
+            "context_only": ["before_context"]
+        }))
+        .unwrap();
+        let recorded = Arc::new(RecordedHooks::default());
+        chain.recorder = recorded.clone();
+        let event = selection_event();
+        assert_eq!(
+            chain
+                .apply(bound_input(&chain, event.clone()))
+                .await
+                .unwrap(),
+            event
+        );
+        let error = chain.apply(input(event)).await.unwrap_err();
+        assert!(error.to_string().contains("bound execution scope"));
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(recorded.0.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn subscribed_unchanged_selection_still_records_the_complete_boundary() {
+    let (mut chain, calls) = chain(&[("selection", false, false)], CancellationToken::new());
+    let recorded = Arc::new(RecordedHooks::default());
+    chain.recorder = recorded.clone();
+    let event = selection_event();
+    let input = bound_input(&chain, event.clone());
+    assert_eq!(chain.apply(input.clone()).await.unwrap(), event);
+    assert_eq!(*calls.lock().unwrap(), ["selection"]);
+    let recorded = recorded.0.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].input, input);
+    assert_eq!(recorded[0].output.as_ref(), Some(&event));
+    assert_eq!(recorded[0].steps.len(), 1);
+    assert!(matches!(
+        recorded[0].steps[0].outcome,
+        HookStepOutcome::Accepted {
+            response: HookResponse::Continue
+        }
+    ));
+}
+
+#[tokio::test]
+async fn selection_without_subscribers_still_requires_a_live_weak_binding() {
+    let (chain, _) = chain(&[], CancellationToken::new());
+    let input = bound_input(&chain, selection_event());
+    let chain: Arc<dyn ExecutionHooks> = Arc::new(chain);
+    let weak = crate::core::extension_operations::WeakExecutionHooks(Arc::downgrade(&chain));
+    assert_eq!(weak.apply(input.clone()).await.unwrap(), input.event);
+    drop(chain);
+    let error = weak.apply(input).await.unwrap_err();
+    assert!(error.to_string().contains("binding has expired"));
+}
