@@ -51,6 +51,13 @@ impl JournalProjection {
     }
 }
 
+impl JournalValidationState {
+    /// Apply the same strict validation as a collected journal projection.
+    pub fn validate_records(session_id: SessionId, records: &[JournalRecord]) -> Result<()> {
+        validate_records(session_id, records).map(drop)
+    }
+}
+
 fn validate_records(
     session_id: SessionId,
     records: &[JournalRecord],

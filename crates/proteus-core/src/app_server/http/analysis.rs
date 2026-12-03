@@ -49,7 +49,7 @@ async fn project_from_store(
 ) -> Result<AppSessionAnalysis> {
     tokio::task::spawn_blocking(move || {
         let store = open_store()?;
-        let records = store.load_projection()?.records;
+        let records = store.load_validated_records()?;
         project(store.session_id(), records, requested)
     })
     .await?

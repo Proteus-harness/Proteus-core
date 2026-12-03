@@ -7,6 +7,7 @@ use proteus_contracts::{
     },
     domain::{HistoryCompactionReport, SessionId, ThreadId, TurnId},
     model_standard::CanonicalMessage,
+    storage::journal::JournalRecord,
 };
 use std::{
     path::{Path, PathBuf},
@@ -193,15 +194,30 @@ impl RemoteSessionStore {
     pub fn load_messages(&self) -> Result<Vec<CanonicalMessage>> {
         Ok(self.conversation_snapshot()?.messages)
     }
-    pub fn load_records(&self) -> Result<Vec<proteus_contracts::storage::journal::JournalRecord>> {
+    fn snapshot_records(&self) -> Result<(snapshot::RemoteJournalSnapshot, Vec<JournalRecord>)> {
         let mut snapshot = self.snapshot()?;
         let mut records = Vec::new();
         snapshot.scan(|record| {
             records.push(record);
             Ok(())
         })?;
+        Ok((snapshot, records))
+    }
+
+    pub fn load_records(&self) -> Result<Vec<JournalRecord>> {
+        Ok(self.snapshot_records()?.1)
+    }
+
+    pub(crate) fn load_validated_records(&self) -> Result<Vec<JournalRecord>> {
+        let (snapshot, records) = self.snapshot_records()?;
+        proteus_session_semantics::JournalValidationState::validate_records(
+            self.session_id(),
+            &records,
+        )?;
+        drop(snapshot);
         Ok(records)
     }
+
     pub fn load_projection(&self) -> Result<proteus_session_semantics::JournalProjection> {
         Ok(self.load_projection_with_snapshot()?.0)
     }
@@ -212,12 +228,7 @@ impl RemoteSessionStore {
         proteus_session_semantics::JournalProjection,
         proteus_contracts::contracts::StorageSnapshot,
     )> {
-        let mut snapshot = self.snapshot()?;
-        let mut records = Vec::new();
-        snapshot.scan(|record| {
-            records.push(record);
-            Ok(())
-        })?;
+        let (snapshot, records) = self.snapshot_records()?;
         let projection =
             proteus_session_semantics::JournalProjection::build(self.session_id(), records)?;
         Ok((projection, snapshot.descriptor().clone()))
