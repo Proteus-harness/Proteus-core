@@ -174,17 +174,16 @@ impl super::AgentRuntime {
         preserve_completed_suffix: bool,
     ) -> Result<()> {
         let mut history = self.session.history.lock().await;
-        let mut pending_compaction = compactions
-            .iter()
-            .rev()
-            .find(|report| report.changed)
-            .cloned();
+        let mut changed = compactions.iter().filter(|report| report.changed);
+        let mut pending_compaction = changed.next_back();
+        let had_compactions = pending_compaction.is_some();
         if let Some(store) = &self.session.session_store {
             // A callback can lose its acknowledgement after its journal append.
             let (committed_history, recorded_compactions) = store
                 .committed_history(self.session.thread_id, turn_id)
                 .await?;
-            let offered_compactions = compactions.iter().filter(|report| report.changed).count();
+            // The latest changed report was already removed from the iterator.
+            let offered_compactions = usize::from(had_compactions) + changed.count();
             if recorded_compactions > offered_compactions {
                 refresh_committed_history(&mut history, committed_history)?;
                 ensure!(
@@ -193,17 +192,14 @@ impl super::AgentRuntime {
                 );
                 return Ok(());
             }
-            pending_compaction = compactions
-                .iter()
-                .filter(|report| report.changed)
-                .skip(recorded_compactions)
-                .last()
-                .cloned();
+            if recorded_compactions == offered_compactions {
+                pending_compaction = None;
+            }
             refresh_committed_history(&mut history, committed_history)?;
         }
         if history.starts_with(&update.final_messages) {
             ensure!(
-                preserve_completed_suffix || *history == update.final_messages,
+                preserve_completed_suffix || history.len() == update.final_messages.len(),
                 "successful workflow omitted committed checkpoint progress"
             );
             if let Some(store) = &self.session.session_store
@@ -214,52 +210,56 @@ impl super::AgentRuntime {
                         self.session.thread_id,
                         Some(turn_id),
                         &history,
-                        pending_compaction,
+                        pending_compaction.cloned(),
                     )
                     .await?;
                 self.session.model_context.lock().await.compacted();
             }
-            if compactions.iter().any(|report| report.changed) {
+            if had_compactions {
                 self.session.interrupted_turns.lock().await.clear();
             }
             return Ok(());
         }
-        let suffix = update.final_messages.strip_prefix(history.as_slice());
+        // An equal-length prefix was already compared above.
+        let suffix = if history.len() < update.final_messages.len() {
+            update.final_messages.strip_prefix(history.as_slice())
+        } else {
+            None
+        };
         ensure!(
             suffix.is_some() || update.replace,
             "workflow terminal history disagrees with committed checkpoints"
         );
+        let replace_history = suffix.is_none() || pending_compaction.is_some();
         if let Some(store) = &self.session.session_store {
-            if suffix.is_none() || pending_compaction.is_some() {
-                store
-                    .replace_history(
-                        self.session.thread_id,
-                        Some(turn_id),
-                        &update.final_messages,
-                        pending_compaction.clone(),
-                    )
-                    .await?;
-            } else {
-                store
-                    .append_history(
-                        self.session.thread_id,
-                        Some(turn_id),
-                        suffix.expect("validated history suffix"),
-                    )
-                    .await?;
+            match (suffix, pending_compaction) {
+                (Some(suffix), None) => {
+                    store
+                        .append_history(self.session.thread_id, Some(turn_id), suffix)
+                        .await?;
+                }
+                (_, pending_compaction) => {
+                    store
+                        .replace_history(
+                            self.session.thread_id,
+                            Some(turn_id),
+                            &update.final_messages,
+                            pending_compaction.cloned(),
+                        )
+                        .await?;
+                }
             }
         }
-        if suffix.is_none() || pending_compaction.is_some() {
+        if replace_history {
             self.session.model_context.lock().await.compacted();
         }
-        if compactions.iter().any(|report| report.changed) {
+        if had_compactions {
             self.session.interrupted_turns.lock().await.clear();
         }
-        if *history != update.final_messages {
-            self.session
-                .history_revision
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
+        // Falling through the initial prefix check proved this history changed.
+        self.session
+            .history_revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         *history = update.final_messages;
         Ok(())
     }
