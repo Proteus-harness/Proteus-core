@@ -13,8 +13,8 @@ use serde_json::Value;
 
 use crate::{
     contracts::{
-        CONTEXT_HOST_PROVIDER_METHOD, ContextBuildInput, ContextBuilder,
-        PROCESS_CONTEXT_BUILD_METHOD, PROCESS_CONTEXT_CONTRACT_VERSION,
+        CONTEXT_HOST_PROVIDER_METHOD, CancellationToken, ContextBuildInput, ContextBuilder,
+        ExecutionAttribution, PROCESS_CONTEXT_BUILD_METHOD, PROCESS_CONTEXT_CONTRACT_VERSION,
         PROCESS_CONTEXT_PROVIDER_CONTRACT_VERSION, PROCESS_CONTEXT_PROVIDER_METHOD,
         ProcessContextChunksResponse, ProcessContextInput, ProcessContextProviderInput,
         ProcessContextResponse,
@@ -59,19 +59,20 @@ impl ProcessContextBuilder {
 impl ContextBuilder for ProcessContextBuilder {
     async fn build(&self, input: ContextBuildInput) -> Result<ContextBundle> {
         let request = ProcessContextInput {
-            task: input.task.clone(),
+            task: input.task,
             attribution: input.attribution,
         };
-        let cancellation = input.scope.cancellation.clone();
+        let cancellation = input.scope.cancellation;
         let dispatcher: Arc<dyn AsyncHostRequestDispatcher> = Arc::new(ContextDispatcher {
-            input: Arc::new(input),
+            attribution: input.attribution,
+            cancellation: cancellation.clone(),
             providers: Arc::clone(&self.providers),
         });
         let response: ProcessContextResponse = self
             .client
             .invoke_with_dispatcher_and_cancellation(
                 PROCESS_CONTEXT_BUILD_METHOD,
-                &request,
+                request,
                 dispatcher,
                 &cancellation,
             )
@@ -81,7 +82,8 @@ impl ContextBuilder for ProcessContextBuilder {
 }
 
 struct ContextDispatcher {
-    input: Arc<ContextBuildInput>,
+    attribution: ExecutionAttribution,
+    cancellation: CancellationToken,
     providers: ContextProviders,
 }
 
@@ -106,10 +108,14 @@ impl AsyncHostRequestDispatcher for ContextDispatcher {
                     );
                     return Box::pin(async move { Err(error) });
                 };
-                let context = Arc::clone(&self.input);
-                Box::pin(
-                    async move { host_result(provider.provide(input, &context).await, &method) },
-                )
+                let attribution = self.attribution;
+                let cancellation = self.cancellation.clone();
+                Box::pin(async move {
+                    host_result(
+                        provider.provide(input, attribution, &cancellation).await,
+                        &method,
+                    )
+                })
             }
             _ => Box::pin(async move {
                 Err(ProcessModuleRpcError::new(
@@ -144,23 +150,24 @@ impl ProcessContextProvider {
         })
     }
 
-    pub(crate) async fn provide(
+    async fn provide(
         &self,
         input: ProcessContextProviderInput,
-        context: &ContextBuildInput,
+        attribution: ExecutionAttribution,
+        cancellation: &CancellationToken,
     ) -> Result<Vec<ContextChunk>> {
         let request = crate::contracts::ProcessContextProviderRequest {
             input,
-            attribution: context.attribution,
+            attribution,
             skills: self.skills.clone(),
         };
         let response: ProcessContextChunksResponse = self
             .client
             .invoke_with_dispatcher_and_cancellation(
                 PROCESS_CONTEXT_PROVIDER_METHOD,
-                &request,
+                request,
                 Arc::new(NoAsyncHostRequests),
-                &context.scope.cancellation,
+                cancellation,
             )
             .await?;
         Ok(response.result)
