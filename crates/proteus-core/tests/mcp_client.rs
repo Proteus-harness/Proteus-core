@@ -132,6 +132,22 @@ fn assert_echo_output(result: &ToolResult, label: &str, generation: u64) {
     assert_eq!(output, result.metadata["structured_content"]);
 }
 
+async fn wait_for_delayed_write(fixture: &Fixture) -> String {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(id) = fixture.event_lines().iter().find_map(|line| {
+                line.strip_prefix("1:call_started:")?
+                    .strip_suffix(":delay_write")
+            }) {
+                break id.to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("first MCP generation did not start the delayed write")
+}
+
 #[tokio::test]
 async fn discovery_paginates_and_persistent_calls_preserve_content_error_and_environment() {
     let fixture = Fixture::new(2_000, None);
@@ -303,12 +319,12 @@ async fn cancellation_prevents_late_side_effect_and_next_use_starts_a_new_genera
     let cancel = cancellation.clone();
     let delayed_call = call("delay_write", json!({"marker":marker,"delay_ms":800}));
     let invoke = delayed.invoke(&delayed_call, context(cancellation, fixture.dir.path()));
-    let cancel_task = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    let (result, id) = tokio::join!(invoke, async {
+        let id = wait_for_delayed_write(&fixture).await;
         cancel.cancel();
+        id
     });
-    let error = invoke.await.expect_err("cancelled MCP call must fail");
-    cancel_task.await.expect("cancel task");
+    let error = result.expect_err("cancelled MCP call must fail");
     assert!(
         error.to_string().to_lowercase().contains("cancel"),
         "{error:#}"
@@ -318,6 +334,18 @@ async fn cancellation_prevents_late_side_effect_and_next_use_starts_a_new_genera
         !marker.exists(),
         "cancelled call performed a late side effect"
     );
+    assert_eq!(
+        fixture.generation_count(),
+        1,
+        "cancel must not replay the call"
+    );
+    // The client attempts notification before terminating the generation.
+    // The peer can be killed before its reader handles the queued notification.
+    for event in fixture.event_lines() {
+        if let Some(observed_id) = event.strip_prefix("1:cancel_notification:") {
+            assert_eq!(observed_id, id, "cancel must target the admitted request");
+        }
+    }
 
     let restarted = fixture
         .tool(&registry, "echo")
@@ -329,12 +357,6 @@ async fn cancellation_prevents_late_side_effect_and_next_use_starts_a_new_genera
         .expect("next explicit invocation restarts MCP generation");
     assert_echo_output(&restarted, "restart", 2);
     assert_eq!(fixture.generation_count(), 2);
-    assert!(
-        fixture
-            .event_lines()
-            .iter()
-            .any(|line| line.starts_with("1:cancel_notification:"))
-    );
 }
 
 #[tokio::test]
@@ -352,13 +374,18 @@ async fn dropping_an_in_flight_call_stops_its_generation_without_a_late_side_eff
             )
             .await
     });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_delayed_write(&fixture).await;
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     tokio::time::sleep(Duration::from_millis(900)).await;
     assert!(
         !fixture.dir.path().join("dropped-side-effect").exists(),
         "dropped call performed a late side effect"
+    );
+    assert_eq!(
+        fixture.generation_count(),
+        1,
+        "drop must not replay the call"
     );
 
     let restarted = fixture
