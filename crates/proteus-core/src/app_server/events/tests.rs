@@ -1,6 +1,43 @@
 use super::*;
 
 #[tokio::test]
+async fn pending_queue_refresh_reaches_new_and_existing_subscribers() {
+    let (queue, receiver) = watch::channel(QueuedMessagesSnapshot::default());
+    let publisher = AppEventPublisher::new(4, crate::domain::new_session_id(), Some(receiver));
+    let mut first = publisher.subscribe_pending();
+    let id = crate::domain::new_message_id();
+    queue.send_replace(QueuedMessagesSnapshot {
+        revision: 1,
+        messages: vec![(id, "queued".into(), 2)],
+    });
+
+    // No yield yet: the late subscription must synchronize the queue itself.
+    let mut late = publisher.subscribe_pending();
+    assert_eq!(first.borrow_and_update().seq, 1);
+    {
+        let snapshot = late.borrow_and_update();
+        let row = &snapshot.queued_user_messages[0];
+        assert_eq!(
+            (row.message_id, row.text.as_str(), row.image_count),
+            (id, "queued", 2)
+        );
+    }
+
+    queue.send_replace(QueuedMessagesSnapshot {
+        revision: 2,
+        messages: Vec::new(),
+    });
+    // No snapshot read: the background task must still publish the new state.
+    tokio::time::timeout(std::time::Duration::from_secs(1), first.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    let snapshot = publisher.pending_snapshot();
+    assert_eq!(snapshot.seq, 2);
+    assert!(snapshot.queued_user_messages.is_empty());
+}
+
+#[tokio::test]
 async fn raw_event_subscribers_do_not_pin_an_extra_channel_to_every_session() {
     let publisher = AppEventPublisher::new(4, crate::domain::new_session_id(), None);
     let EventOutput::Session { raw_events, .. } = &publisher.0.output else {

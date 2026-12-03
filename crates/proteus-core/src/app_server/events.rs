@@ -1,7 +1,7 @@
 //! Transport-neutral pending projection. State, revision and publication share
 //! one lock; readers never assemble a snapshot from independently sampled maps.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
@@ -155,7 +155,7 @@ impl AppEventPublisher {
                 while queue.changed().await.is_ok() {
                     // Read the latest value under the projection lock, never
                     // replay a possibly superseded notification payload.
-                    events.pending_snapshot();
+                    drop(events.current_pending());
                 }
             });
         }
@@ -198,16 +198,20 @@ impl AppEventPublisher {
     }
 
     pub(super) fn subscribe_pending(&self) -> watch::Receiver<AppPendingRequests> {
-        self.pending_snapshot();
+        drop(self.current_pending());
         self.0.updates.subscribe()
     }
 
     pub(super) fn pending_snapshot(&self) -> AppPendingRequests {
+        self.current_pending().snapshot.clone()
+    }
+
+    fn current_pending(&self) -> MutexGuard<'_, Pending> {
         let mut pending = self.0.pending.lock().expect("pending projection lock");
         if self.sync_queue(&mut pending) {
             self.publish_pending(&mut pending);
         }
-        pending.snapshot.clone()
+        pending
     }
 
     pub(super) fn send(
