@@ -285,38 +285,56 @@ pub struct WorkflowModuleOutput {
 }
 
 pub trait WorkflowModuleHost: Send + Sync {
-    fn checkpoint_history_json(&self, checkpoint_json: String) -> ProcessModuleResult<String>;
+    fn checkpoint_history(
+        &self,
+        checkpoint: &crate::contracts::WorkflowHistoryCheckpoint,
+    ) -> ProcessModuleResult<crate::contracts::WorkflowCheckpointAck>;
     fn is_cancelled(&self) -> ProcessModuleResult<bool>;
     fn queued_user_messages(&self) -> ProcessModuleResult<u32>;
-    fn build_context_json(&self, task_json: String) -> ProcessModuleResult<String>;
-    fn start_model_stream_json(&self, request_json: String) -> ProcessModuleResult<String>;
-    fn next_model_stream_json(&self, cursor_json: String) -> ProcessModuleResult<String>;
+    fn build_context(&self, task: &AgentTask) -> ProcessModuleResult<crate::domain::ContextBundle>;
+    fn start_model_stream(
+        &self,
+        request: &crate::model_standard::CanonicalModelRequest,
+    ) -> ProcessModuleResult<crate::contracts::WorkflowModelStreamCursor>;
+    fn next_model_stream(
+        &self,
+        cursor: &crate::contracts::WorkflowModelStreamCursor,
+    ) -> ProcessModuleResult<crate::contracts::WorkflowModelStreamItem>;
 
-    fn complete_model_json(&self, request_json: String) -> ProcessModuleResult<String>;
-    fn prepare_context_json(&self, input_json: String) -> ProcessModuleResult<String>;
-    fn visible_tools_json(&self, cwd: String) -> ProcessModuleResult<String>;
-    fn select_tools_json(&self, request_json: String) -> ProcessModuleResult<String>;
-    fn execute_tool_json(
+    fn complete_model(
         &self,
-        task_json: String,
-        call_json: String,
-    ) -> ProcessModuleResult<String>;
-    fn emit_event_json(&self, event_json: String) -> ProcessModuleResult<()>;
-    fn execute_tools_json(
+        request: &crate::model_standard::CanonicalModelRequest,
+    ) -> ProcessModuleResult<crate::model_standard::CanonicalModelResponse>;
+    fn prepare_context(
         &self,
-        task_json: String,
-        calls_json: String,
-    ) -> ProcessModuleResult<String>;
+        input: &crate::contracts::ContextPreparationInput,
+    ) -> ProcessModuleResult<crate::contracts::ContextPreparationResult>;
+    fn visible_tools(&self, cwd: &std::path::Path) -> ProcessModuleResult<Vec<ToolSpec>>;
+    fn select_tools(
+        &self,
+        request: &crate::contracts::ToolSelectionRequest,
+    ) -> ProcessModuleResult<crate::contracts::ToolSelectionSnapshot>;
+    fn execute_tool(
+        &self,
+        task: &AgentTask,
+        call: &crate::domain::ToolCall,
+    ) -> ProcessModuleResult<crate::domain::ToolResult>;
+    fn emit_event(&self, event: &crate::domain::Event) -> ProcessModuleResult<()>;
+    fn execute_tools(
+        &self,
+        task: &AgentTask,
+        calls: &[crate::domain::ToolCall],
+    ) -> ProcessModuleResult<Vec<crate::domain::ToolResult>>;
 }
 
 pub type WorkflowModuleHostMut<'a> = dyn WorkflowModuleHost + 'a;
 
 pub trait WorkflowModule: Send + Sync + 'static {
-    fn run_json(
+    fn run(
         &self,
-        input_json: String,
+        input: WorkflowModuleInput,
         host: &mut dyn WorkflowModuleHost,
-    ) -> Result<String, crate::contracts::WorkflowFailure>;
+    ) -> Result<WorkflowModuleOutput, crate::contracts::WorkflowFailure>;
 }
 
 pub type WorkflowModuleObject = Box<dyn WorkflowModule>;

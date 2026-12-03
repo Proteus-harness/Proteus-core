@@ -45,6 +45,36 @@ canonical DTO и helpers. В этом alpha удобный typed adapter и са
 starter поставляются для tool. Новый registry, ABI или самостоятельные
 language-specific контракты не вводятся.
 
+### Внутренний Путь Workflow
+
+Rust implementations, связанные с worker, используют
+`process_module::WorkflowModule::run(WorkflowModuleInput, host)` и возвращают
+`WorkflowModuleOutput`. Между `ModuleExport` и реализацией больше нет строкового
+JSON представления всей истории и результата. Вход уже декодирован на process
+границе; его owned payload передаётся реализации напрямую.
+
+`WorkflowModuleHost` принимает ссылки на canonical task, model request,
+checkpoint, tool calls и event. `WorkflowHostBridge` строит `Value` для
+существующего host RPC без промежуточной сериализации и повторного разбора
+строки. Один и тот же request можно сохранять для validation/retry, не создавая
+его deep clone ради callback. `select_tools` возвращает
+`ToolSelectionSnapshot`: принятый hook output и компактные имена/safety исходных
+policy-visible candidates. Это данные одного отбора, а не кеш разрешений для
+будущего исполнения.
+
+Ответы host callbacks всё ещё проходят прежний JSON decoder внутри bridge:
+он сохраняет нормализацию чисел, предел вложенности и текст ошибок произвольной
+metadata. Этот этап сознательно не объявляется устранённым. Request wire
+проверяется на canonical fixtures, f64 extremes/subnormal, escaped text и
+вложенной metadata; текущий обязательный dependency graph включает
+`serde_json/float_roundtrip` через `proteus-contracts → jsonschema`.
+Предел вложенности входящих RPC остаётся на настоящем wire decoder.
+
+Typed helper API не меняет model failures, адресную cancellation, durable
+checkpoints, invocation identity и authority. Замена Rust helper сама по себе
+не требует нового wire; snapshot результата выбора tools относится к
+согласованному `workflow/v23` и требует обновления Core и worker вместе.
+
 ## Начать Со Starter
 
 Скопируйте [examples/modules/rust-tool](../../examples/modules/rust-tool/README.md)

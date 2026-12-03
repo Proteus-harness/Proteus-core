@@ -5,15 +5,18 @@ use std::sync::{
 
 use proteus_contracts::{
     contracts::{
-        CONTEXT_HOST_PROVIDER_METHOD, OPERATION_HOST_COMPLETE_MODEL_METHOD,
-        OPERATION_HOST_EXECUTE_TOOL_METHOD, ProcessContextProviderInput,
+        CONTEXT_HOST_PROVIDER_METHOD, ContextPreparationInput, ContextPreparationResult,
+        OPERATION_HOST_COMPLETE_MODEL_METHOD, OPERATION_HOST_EXECUTE_TOOL_METHOD,
+        ProcessContextProviderInput, ToolSelectionRequest, ToolSelectionSnapshot,
         WORKFLOW_HOST_BUILD_CONTEXT_METHOD, WORKFLOW_HOST_COMPLETE_MODEL_METHOD,
         WORKFLOW_HOST_EMIT_EVENT_METHOD, WORKFLOW_HOST_EXECUTE_TOOL_METHOD,
         WORKFLOW_HOST_EXECUTE_TOOLS_METHOD, WORKFLOW_HOST_PREPARE_CONTEXT_METHOD,
         WORKFLOW_HOST_RUNTIME_STATUS_METHOD, WORKFLOW_HOST_SELECT_TOOLS_METHOD,
-        WORKFLOW_HOST_VISIBLE_TOOLS_METHOD,
+        WORKFLOW_HOST_VISIBLE_TOOLS_METHOD, WorkflowCheckpointAck, WorkflowHistoryCheckpoint,
+        WorkflowModelStreamCursor, WorkflowModelStreamItem,
     },
-    domain::ContextChunk,
+    domain::{AgentTask, ContextBundle, ContextChunk, Event, ToolCall, ToolResult, ToolSpec},
+    model_standard::{CanonicalModelRequest, CanonicalModelResponse},
     process_module::{
         ContextBuilderModuleHost, HookModuleHost, ProcessModuleError, ToolModuleHost,
         WorkflowModuleHost,
@@ -254,18 +257,14 @@ fn model_callback_error(error: anyhow::Error) -> ProcessModuleError {
 pub struct WorkflowHostBridge(pub HostBridge);
 
 impl WorkflowModuleHost for WorkflowHostBridge {
-    fn checkpoint_history_json(
+    fn checkpoint_history(
         &self,
-        checkpoint_json: String,
-    ) -> Result<String, ProcessModuleError> {
-        let checkpoint = parse_value(checkpoint_json).map_err(ProcessModuleError::new)?;
-        match self.0.call(
+        checkpoint: &WorkflowHistoryCheckpoint,
+    ) -> Result<WorkflowCheckpointAck, ProcessModuleError> {
+        self.call(
             proteus_contracts::contracts::WORKFLOW_HOST_CHECKPOINT_HISTORY_METHOD,
-            checkpoint,
-        ) {
-            Ok(value) => workflow_json(value),
-            Err(error) => workflow_error(error),
-        }
+            workflow_value(checkpoint)?,
+        )
     }
     fn is_cancelled(&self) -> Result<bool, ProcessModuleError> {
         Ok(self.0.is_cancelled())
@@ -289,111 +288,137 @@ impl WorkflowModuleHost for WorkflowHostBridge {
         }
     }
 
-    fn build_context_json(&self, task_json: String) -> Result<String, ProcessModuleError> {
-        model_aware_call(
-            &self.0,
+    fn build_context(&self, task: &AgentTask) -> Result<ContextBundle, ProcessModuleError> {
+        self.call(
             WORKFLOW_HOST_BUILD_CONTEXT_METHOD,
-            "task",
-            task_json,
+            single_param("task", workflow_value(task)?),
         )
     }
 
-    fn start_model_stream_json(&self, request_json: String) -> Result<String, ProcessModuleError> {
-        model_aware_call(
-            &self.0,
+    fn start_model_stream(
+        &self,
+        request: &CanonicalModelRequest,
+    ) -> Result<WorkflowModelStreamCursor, ProcessModuleError> {
+        self.call(
             proteus_contracts::contracts::WORKFLOW_HOST_START_MODEL_STREAM_METHOD,
-            "request",
-            request_json,
+            single_param("request", workflow_value(request)?),
         )
     }
 
-    fn next_model_stream_json(&self, cursor_json: String) -> Result<String, ProcessModuleError> {
-        let cursor = parse_value(cursor_json).map_err(ProcessModuleError::new)?;
-        match self.0.call(
-            proteus_contracts::contracts::WORKFLOW_HOST_NEXT_MODEL_STREAM_METHOD,
-            cursor,
-        ) {
-            Ok(value) => workflow_json(value),
-            Err(error) => workflow_error(error),
-        }
-    }
-
-    fn complete_model_json(&self, request_json: String) -> Result<String, ProcessModuleError> {
-        model_aware_call(
-            &self.0,
-            WORKFLOW_HOST_COMPLETE_MODEL_METHOD,
-            "request",
-            request_json,
-        )
-    }
-
-    fn prepare_context_json(&self, input_json: String) -> Result<String, ProcessModuleError> {
-        model_aware_call(
-            &self.0,
-            WORKFLOW_HOST_PREPARE_CONTEXT_METHOD,
-            "input",
-            input_json,
-        )
-    }
-
-    fn visible_tools_json(&self, cwd: String) -> Result<String, ProcessModuleError> {
-        match self.0.call(
-            WORKFLOW_HOST_VISIBLE_TOOLS_METHOD,
-            json!({ "cwd": cwd.as_str() }),
-        ) {
-            Ok(value) => workflow_json(value),
-            Err(error) => workflow_error(error),
-        }
-    }
-
-    fn select_tools_json(&self, request_json: String) -> Result<String, ProcessModuleError> {
-        model_aware_call(
-            &self.0,
-            WORKFLOW_HOST_SELECT_TOOLS_METHOD,
-            "request",
-            request_json,
-        )
-    }
-
-    fn execute_tool_json(
+    fn next_model_stream(
         &self,
-        task_json: String,
-        call_json: String,
-    ) -> Result<String, ProcessModuleError> {
-        workflow_call_two(
-            &self.0,
-            WORKFLOW_HOST_EXECUTE_TOOL_METHOD,
-            ("task", task_json),
-            ("call", call_json),
-        )
-    }
-
-    fn emit_event_json(&self, event_json: String) -> Result<(), ProcessModuleError> {
-        let event = match parse_value(event_json) {
-            Ok(event) => event,
-            Err(error) => return Err(ProcessModuleError::new(error)),
-        };
-        match self
+        cursor: &WorkflowModelStreamCursor,
+    ) -> Result<WorkflowModelStreamItem, ProcessModuleError> {
+        let value = self
             .0
-            .call(WORKFLOW_HOST_EMIT_EVENT_METHOD, json!({ "event": event }))
-        {
-            Ok(_) => Ok(()),
-            Err(error) => workflow_error(error),
-        }
+            .call(
+                proteus_contracts::contracts::WORKFLOW_HOST_NEXT_MODEL_STREAM_METHOD,
+                workflow_value(cursor)?,
+            )
+            .map_err(model_callback_error)?;
+        workflow_response(value).map_err(|error| {
+            ProcessModuleError::new(format!("invalid model stream payload: {}", error.message))
+        })
     }
 
-    fn execute_tools_json(
+    fn complete_model(
         &self,
-        task_json: String,
-        calls_json: String,
-    ) -> Result<String, ProcessModuleError> {
-        workflow_call_two(
-            &self.0,
-            WORKFLOW_HOST_EXECUTE_TOOLS_METHOD,
-            ("task", task_json),
-            ("calls", calls_json),
+        request: &CanonicalModelRequest,
+    ) -> Result<CanonicalModelResponse, ProcessModuleError> {
+        self.call(
+            WORKFLOW_HOST_COMPLETE_MODEL_METHOD,
+            single_param("request", workflow_value(request)?),
         )
     }
+
+    fn prepare_context(
+        &self,
+        input: &ContextPreparationInput,
+    ) -> Result<ContextPreparationResult, ProcessModuleError> {
+        self.call(
+            WORKFLOW_HOST_PREPARE_CONTEXT_METHOD,
+            single_param("input", workflow_value(input)?),
+        )
+    }
+
+    fn visible_tools(&self, cwd: &std::path::Path) -> Result<Vec<ToolSpec>, ProcessModuleError> {
+        self.call(
+            WORKFLOW_HOST_VISIBLE_TOOLS_METHOD,
+            single_param("cwd", Value::String(cwd.display().to_string())),
+        )
+    }
+
+    fn select_tools(
+        &self,
+        request: &ToolSelectionRequest,
+    ) -> Result<ToolSelectionSnapshot, ProcessModuleError> {
+        self.call(
+            WORKFLOW_HOST_SELECT_TOOLS_METHOD,
+            single_param("request", workflow_value(request)?),
+        )
+    }
+
+    fn execute_tool(
+        &self,
+        task: &AgentTask,
+        call: &ToolCall,
+    ) -> Result<ToolResult, ProcessModuleError> {
+        self.call(
+            WORKFLOW_HOST_EXECUTE_TOOL_METHOD,
+            two_params(
+                ("task", workflow_value(task)?),
+                ("call", workflow_value(call)?),
+            ),
+        )
+    }
+
+    fn emit_event(&self, event: &Event) -> Result<(), ProcessModuleError> {
+        self.0
+            .call(
+                WORKFLOW_HOST_EMIT_EVENT_METHOD,
+                single_param("event", workflow_value(event)?),
+            )
+            .map(|_| ())
+            .map_err(model_callback_error)
+    }
+
+    fn execute_tools(
+        &self,
+        task: &AgentTask,
+        calls: &[ToolCall],
+    ) -> Result<Vec<ToolResult>, ProcessModuleError> {
+        self.call(
+            WORKFLOW_HOST_EXECUTE_TOOLS_METHOD,
+            two_params(
+                ("task", workflow_value(task)?),
+                ("calls", workflow_value(calls)?),
+            ),
+        )
+    }
+}
+
+impl WorkflowHostBridge {
+    fn call<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<T, ProcessModuleError> {
+        let value = self.0.call(method, params).map_err(model_callback_error)?;
+        workflow_response(value)
+    }
+}
+
+fn workflow_value(value: &(impl serde::Serialize + ?Sized)) -> Result<Value, ProcessModuleError> {
+    serde_json::to_value(value).map_err(|error| ProcessModuleError::new(error.to_string()))
+}
+
+fn workflow_response<T: serde::de::DeserializeOwned>(
+    value: Value,
+) -> Result<T, ProcessModuleError> {
+    // Responses carry arbitrary metadata. Keep the existing JSON decoder's
+    // number normalization, recursion limit and line/column error messages.
+    let json = json_string(value).map_err(ProcessModuleError::new)?;
+    serde_json::from_str(&json).map_err(|error| ProcessModuleError::new(error.to_string()))
 }
 
 /// JSON host callbacks with typed model failures shared by workflow, hook and tool slots.
@@ -410,32 +435,16 @@ fn model_aware_call(
     }
 }
 
-fn workflow_call_two(
-    bridge: &HostBridge,
-    method: &str,
-    left: (&str, String),
-    right: (&str, String),
-) -> Result<String, ProcessModuleError> {
-    let left_value = match parse_value(left.1) {
-        Ok(value) => value,
-        Err(error) => return Err(ProcessModuleError::new(error)),
-    };
-    let right_value = match parse_value(right.1) {
-        Ok(value) => value,
-        Err(error) => return Err(ProcessModuleError::new(error)),
-    };
-    let mut params = serde_json::Map::new();
-    params.insert(left.0.to_owned(), left_value);
-    params.insert(right.0.to_owned(), right_value);
-    match bridge.call(method, Value::Object(params)) {
-        Ok(value) => workflow_json(value),
-        Err(error) => workflow_error(error),
-    }
-}
-
 fn single_param(field: &str, value: Value) -> Value {
     let mut params = serde_json::Map::new();
     params.insert(field.to_owned(), value);
+    Value::Object(params)
+}
+
+fn two_params(left: (&str, Value), right: (&str, Value)) -> Value {
+    let mut params = serde_json::Map::new();
+    params.insert(left.0.to_owned(), left.1);
+    params.insert(right.0.to_owned(), right.1);
     Value::Object(params)
 }
 
@@ -449,10 +458,9 @@ fn json_string(value: Value) -> Result<String, String> {
         .map_err(|error| error.to_string())
 }
 
-fn workflow_json(value: Value) -> Result<String, ProcessModuleError> {
-    json_string(value).map_or_else(|error| Err(ProcessModuleError::new(error)), Ok)
-}
-
 fn workflow_error<T>(error: anyhow::Error) -> Result<T, ProcessModuleError> {
     Err(model_callback_error(error))
 }
+
+#[cfg(test)]
+mod workflow_tests;
