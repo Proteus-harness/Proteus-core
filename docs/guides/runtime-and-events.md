@@ -1683,8 +1683,10 @@ Blob payload после проверки размера и SHA-256 читает�
 Кандидат следующего append использует структурно разделяемые индексы и
 copy-on-write history/payloads. Изменения кандидата изолированы до успешного
 `sync_data`; ошибка validation или записи не изменяет committed state.
-Под OS writer lease каждый ход читает revision и interruptions из этой
-проверенной проекции. При завершении хода сверка history и числа уже
+Под OS writer lease каждый ход один раз читает revision и interruptions из
+этой проверенной проекции. Та же выборка задаёт базовую ревизию в
+`TurnOpened` и передаёт список interruptions в Workflow. При завершении
+хода сверка history и числа уже
 подтверждённых compaction checkpoints использует то же committed state,
 включая checkpoint с потерянным ACK. Полный журнал с прошлыми model requests
 и tool outputs повторно не разбирается в async-потоке; счётчик compactions

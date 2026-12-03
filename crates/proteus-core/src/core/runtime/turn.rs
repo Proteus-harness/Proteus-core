@@ -4,7 +4,9 @@ use anyhow::Result;
 use tokio::time::{Duration, timeout};
 
 use crate::{
-    contracts::{CancellationToken, ExecutionAttribution, ExecutionScope},
+    contracts::{
+        CancellationToken, ExecutionAttribution, ExecutionScope, WorkflowHistoryInterruption,
+    },
     core::SessionConfigSnapshot,
     domain::{AgentOutput, AgentTask, Event, EventContext},
     model_standard::CanonicalMessage,
@@ -199,8 +201,9 @@ impl AgentRuntime {
             return Err(TurnAbort::Canceled.into());
         }
         let config_snapshot = snapshot.config_snapshot.as_deref();
-        if let Some(session_store) = &self.session.session_store {
-            let (base_history_revision, _) = session_store.execution_state().await?;
+        let interrupted_turns = if let Some(session_store) = &self.session.session_store {
+            let (base_history_revision, interrupted_turns) =
+                session_store.execution_state().await?;
             session_store
                 .append_execution_journal_entry(
                     execution_attribution,
@@ -213,9 +216,18 @@ impl AgentRuntime {
                     }),
                 )
                 .await?;
-        }
+            interrupted_turns
+        } else {
+            self.session.interrupted_turns.lock().await.clone()
+        };
         let result = self
-            .run_opened_turn(reserved, execution_scope.clone(), &snapshot, task)
+            .run_opened_turn(
+                reserved,
+                execution_scope.clone(),
+                &snapshot,
+                task,
+                interrupted_turns,
+            )
             .await;
         let settlement = match &result {
             Ok(output) => crate::core::TurnSettled {
@@ -296,6 +308,7 @@ impl AgentRuntime {
         execution_scope: ExecutionScope,
         snapshot: &ExecutionAdmissionSnapshot,
         task: AgentTask,
+        interrupted_turns: Vec<WorkflowHistoryInterruption>,
     ) -> Result<AgentOutput> {
         let turn_id = reserved.turn_id;
         let cancellation = execution_scope.cancellation.clone();
@@ -354,10 +367,9 @@ impl AgentRuntime {
         workflow_context.queued_user_messages = self.session.steering.queued_count_handle();
         workflow_context.intent = reserved.intent;
         workflow_context.permission_mode = snapshot.permission_mode;
-        workflow_context.interrupted_turns = match &self.session.session_store {
-            Some(store) => store.execution_state().await?.1,
-            None => self.session.interrupted_turns.lock().await.clone(),
-        };
+        // Opening a turn and appending its user message keep the existing
+        // interruptions. TurnStarted hooks cannot run models or tools.
+        workflow_context.interrupted_turns = interrupted_turns;
         let steering_model = workflow_context.execution.model.as_ref().map(|model| {
             SteeringModel::new(
                 model.clone(),
