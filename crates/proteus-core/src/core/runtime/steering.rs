@@ -451,11 +451,14 @@ impl SteeringModel {
         }
 
         if self.ready_after_tool_response.swap(false, Ordering::AcqRel)
-            && let Some(queued) = self.queue.take_for_steering(self.turn_id).await?
+            && let Some(QueuedUserMessage { message, text }) =
+                self.queue.take_for_steering(self.turn_id).await?
         {
-            request.messages.push(queued.message.clone());
+            let message_id = message.id;
+            let images = message.image_refs().cloned().collect();
+            request.messages.push(message.clone());
             self.deliveries.lock().await.push(SteeringDeliveryRecord {
-                message: queued.message.clone(),
+                message,
                 before_message_id: None,
                 awaiting_anchor: true,
             });
@@ -463,9 +466,9 @@ impl SteeringModel {
                 .emit(
                     EventContext::new(self.session_id, self.thread_id, Some(self.turn_id)),
                     Event::SteeringDelivered {
-                        message_id: queued.message.id,
-                        text: queued.text,
-                        images: queued.message.image_refs().cloned().collect(),
+                        message_id,
+                        text,
+                        images,
                         kind: SteeringDeliveryKind::Steering,
                         queued_count: self.queue.queued_count.load(Ordering::Acquire),
                     },
