@@ -186,6 +186,21 @@ impl AppEventPublisher {
         sequenced.subscribe()
     }
 
+    /// Register at the same publication boundary as a raw subscriber, but
+    /// receive shared events without creating the raw broadcast ring.
+    pub(super) fn subscribe_ordered_events(&self) -> broadcast::Receiver<SequencedEvent> {
+        let EventOutput::Session {
+            raw_events,
+            sequenced,
+            ..
+        } = &self.0.output
+        else {
+            unreachable!("process peers forward to their stdio writer");
+        };
+        let _publication = raw_events.lock().expect("raw event channel lock");
+        sequenced.subscribe()
+    }
+
     pub(super) fn subscribe_session(&self) -> AppSubscription {
         AppSubscription {
             publisher: self.clone(),

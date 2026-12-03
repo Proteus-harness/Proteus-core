@@ -1,9 +1,11 @@
 //! Turn admission, ordered event delivery and the existing approval transport.
+use std::sync::Arc;
+
 use super::{
     AppServerHandle, input, internal,
     projection::{self, Projection},
 };
-use crate::app_server::{AppServerEvent, runs::SendDispatch};
+use crate::app_server::{AppServerEvent, events::SequencedEvent, runs::SendDispatch};
 use crate::{
     contracts::{ApprovalCacheScope, CancellationToken, UserInputResponse},
     domain::AgentOutput,
@@ -17,7 +19,7 @@ pub(super) struct Prompt {
     cancellation: CancellationToken,
     finished: CancellationToken,
     result: oneshot::Receiver<anyhow::Result<AgentOutput>>,
-    events: broadcast::Receiver<AppServerEvent>,
+    events: broadcast::Receiver<SequencedEvent>,
     projection: Projection,
     settled: bool,
 }
@@ -28,7 +30,9 @@ pub(super) async fn prepare(
     cancellation: CancellationToken,
 ) -> Result<Prompt> {
     let text = input::prompt_text(request.prompt)?;
-    let events = server.subscribe();
+    // Subscribe before admission and keep the unfiltered cursor so lag is
+    // reported at the same boundary as on the raw AppServerHandle stream.
+    let events = server.events.subscribe_ordered_events();
     let SendDispatch::Started(result) = server
         .admit_user_message(None, text, Default::default(), cancellation.clone(), false)
         .await
@@ -66,7 +70,7 @@ impl Prompt {
             tokio::select! {
                 biased;
                 event = self.events.recv() => {
-                    self.event(event.map_err(internal)?, cx).await?;
+                    self.event(event.map_err(internal)?.event, cx).await?;
                 }
                 result = &mut self.result => {
                     self.settled = true;
@@ -78,7 +82,7 @@ impl Prompt {
         // Drain that same queue before sending the JSON-RPC prompt response.
         loop {
             match self.events.try_recv() {
-                Ok(event) => self.event(event, cx).await?,
+                Ok(event) => self.event(event.event, cx).await?,
                 Err(broadcast::error::TryRecvError::Empty) => break,
                 Err(error) => return Err(internal(error)),
             }
@@ -113,15 +117,17 @@ impl Prompt {
         cx.send_notification(SessionNotification::new(self.session.clone(), update))
     }
 
-    async fn event(&mut self, event: AppServerEvent, cx: &ConnectionTo<Client>) -> Result<()> {
-        match event {
-            AppServerEvent::Runtime { envelope } => {
+    async fn event(&mut self, event: Arc<AppServerEvent>, cx: &ConnectionTo<Client>) -> Result<()> {
+        match event.as_ref() {
+            AppServerEvent::Runtime { .. } => {
+                let AppServerEvent::Runtime { envelope } = Arc::unwrap_or_clone(event) else {
+                    unreachable!("matched runtime event");
+                };
                 for update in self.projection.event(*envelope)? {
                     self.send(cx, update)?;
                 }
             }
             AppServerEvent::ApprovalRequested { request } => {
-                let request = *request;
                 let mut content = vec![ToolCallContent::Content(Content::new(ContentBlock::Text(
                     TextContent::new(request.reason.clone()),
                 )))];
@@ -153,6 +159,7 @@ impl Prompt {
                         ),
                     ],
                 );
+                let approval_id = request.approval_id.clone();
                 let connection = cx.clone();
                 let server = self.server.clone();
                 let cancellation = self.cancellation.clone();
@@ -167,7 +174,7 @@ impl Prompt {
                     let approved = matches!(response.map(|r| r.outcome), Some(RequestPermissionOutcome::Selected(selected))
                         if selected.option_id.0.as_ref() == "allow_once");
                     // Expired/cancelled prompts may already have removed this responder.
-                    let _ = server.respond_approval(&request.approval_id, approved,
+                    let _ = server.respond_approval(&approval_id, approved,
                         (!approved).then(|| "Permission rejected or cancelled by ACP client".to_owned()),
                         ApprovalCacheScope::None).await;
                     Ok(())
