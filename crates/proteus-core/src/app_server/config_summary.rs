@@ -133,7 +133,12 @@ impl super::AppServerHandle {
         let registered_tools = registered_tool_summaries(snapshot.registry.tools.entries());
         let session_settings =
             super::session_settings::compose(self, mode, &model_ref, &reasoning, &selection).await;
-        selection.models.extend(inactive_options);
+        let model_options = if selection.models.is_empty() {
+            inactive_options
+        } else {
+            selection.models.extend(inactive_options);
+            selection.models
+        };
         let config_files = config_files(self.config_path.as_deref())
             .iter()
             .map(|path| path.display().to_string())
@@ -153,12 +158,12 @@ impl super::AppServerHandle {
             cwd: self.cwd.display().to_string(),
             session_dir: self.runtime.session_dir().map(|p| p.display().to_string()),
             profile: config.profile.name.clone(),
-            model: model_ref.as_ref().map(|model| ConfigModel {
-                provider: model.provider.clone(),
-                name: model.model.clone(),
+            model: model_ref.map(|model| ConfigModel {
                 label: format!("{}/{}", model.provider, model.model),
+                provider: model.provider,
+                name: model.model,
             }),
-            model_options: selection.models,
+            model_options,
             session_settings,
             model_catalog_error: selection.error,
             reasoning: ConfigReasoning {
