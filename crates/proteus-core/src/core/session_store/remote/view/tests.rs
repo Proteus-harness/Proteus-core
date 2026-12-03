@@ -1,5 +1,5 @@
-mod support;
 mod publishing;
+mod support;
 
 use super::*;
 use support::{Backend, append, full};
@@ -307,14 +307,24 @@ fn full_cache_reads_keep_physical_order_and_pinned_history() {
 
     // Establish the reference traversal from the general section readers.
     backend.0.lock().unwrap().cache_reads.clear();
-    cache::read_section::<CanonicalMessage>(&store, &header.conversation, 0, header.conversation.rows)
-        .unwrap();
+    cache::read_section::<CanonicalMessage>(
+        &store,
+        &header.conversation,
+        0,
+        header.conversation.rows,
+    )
+    .unwrap();
     cache::read_section::<ModelContextObservation>(&store, &header.context, 0, header.context.rows)
         .unwrap();
     let mut current_reads = vec!["display-view-v1-head".to_owned()];
     current_reads.append(&mut backend.0.lock().unwrap().cache_reads);
-    cache::read_section::<AppTranscriptMessage>(&store, &header.transcript, 0, header.transcript.rows)
-        .unwrap();
+    cache::read_section::<AppTranscriptMessage>(
+        &store,
+        &header.transcript,
+        0,
+        header.transcript.rows,
+    )
+    .unwrap();
     let body_reads = std::mem::take(&mut backend.0.lock().unwrap().cache_reads);
     current_reads.extend(body_reads.iter().cloned());
 
@@ -425,7 +435,10 @@ fn full_cache_reads_reject_bad_unused_manifest_and_bad_typed_body() {
         state.cache.insert(key.clone(), bad_body);
     }
     assert!(store.fresh_read_transcript().is_none());
-    assert_eq!(backend.0.lock().unwrap().cache_reads, [HEAD.to_owned(), key]);
+    assert_eq!(
+        backend.0.lock().unwrap().cache_reads,
+        [HEAD.to_owned(), key]
+    );
 }
 
 mod latest_page;

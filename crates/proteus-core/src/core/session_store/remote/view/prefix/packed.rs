@@ -72,10 +72,7 @@ impl<C: Serialize> Packed<C, GeneratedBase64> {
     }
 }
 
-fn pack<const N: usize>(
-    records: impl Iterator<Item = [u8; N]>,
-    n: usize,
-) -> GeneratedBase64 {
+fn pack<const N: usize>(records: impl Iterator<Item = [u8; N]>, n: usize) -> GeneratedBase64 {
     const BATCH_RECORDS: usize = 48;
     if n <= BATCH_RECORDS {
         let mut bytes = Vec::with_capacity(n * N);

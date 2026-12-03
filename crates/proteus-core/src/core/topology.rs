@@ -243,10 +243,7 @@ mod tests {
         let active = BTreeMap::from([("custom-a".to_owned(), "fixture-2".to_owned())]);
         let slots = build_slots(&entries, &active);
         let builtins = build_slots(&[], &BTreeMap::new());
-        let mut expected = builtins
-            .into_iter()
-            .map(|slot| slot.id)
-            .collect::<Vec<_>>();
+        let mut expected = builtins.into_iter().map(|slot| slot.id).collect::<Vec<_>>();
         expected.extend(["custom-a".to_owned(), "custom-z".to_owned()]);
         assert!(slots.iter().map(|slot| &slot.id).eq(&expected));
         let custom = slots.iter().find(|slot| slot.id == "custom-a").unwrap();
@@ -254,5 +251,4 @@ mod tests {
         assert_eq!(custom.category, "custom");
         assert!(!custom.required);
     }
-
 }

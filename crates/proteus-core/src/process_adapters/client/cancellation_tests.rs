@@ -287,7 +287,10 @@ async fn owned_workflow_input_drops_during_gated_broker_admission() {
     client.broker.reset().unwrap();
     let input = ProcessWorkflowInput {
         task: AgentTask::new("inert workflow echo", workspace.path().to_owned()),
-        history: vec![CanonicalMessage::text(MessageRole::User, "é🦀".repeat(1024))],
+        history: vec![CanonicalMessage::text(
+            MessageRole::User,
+            "é🦀".repeat(1024),
+        )],
         runtime: ProcessWorkflowRuntimeInfo {
             execution_id: new_execution_id(),
             conversation: None,

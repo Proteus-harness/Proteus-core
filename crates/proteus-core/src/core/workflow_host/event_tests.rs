@@ -83,7 +83,9 @@ async fn worker_event_keeps_attribution_sink_error_and_cancellation() {
         }
         let result = timeout(limit, pending).await.unwrap().unwrap();
         match (sink_fails, cancel_while_pending) {
-            (true, false) => assert_eq!(result.unwrap_err().to_string(), "fixture event sink failed"),
+            (true, false) => {
+                assert_eq!(result.unwrap_err().to_string(), "fixture event sink failed")
+            }
             (false, true) => assert_eq!(result.unwrap_err().to_string(), "turn canceled by client"),
             _ => result.unwrap(),
         }

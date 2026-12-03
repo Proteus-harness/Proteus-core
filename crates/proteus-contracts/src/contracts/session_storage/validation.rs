@@ -459,7 +459,9 @@ pub(super) fn metadata_value_fits(value: &serde_json::Value) -> serde_json::Resu
     struct Budget(Option<usize>);
     impl std::io::Write for Budget {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.and_then(|remaining| remaining.checked_sub(bytes.len()));
+            self.0 = self
+                .0
+                .and_then(|remaining| remaining.checked_sub(bytes.len()));
             Ok(bytes.len())
         }
 
