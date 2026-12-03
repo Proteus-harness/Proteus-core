@@ -61,6 +61,29 @@ impl TranscriptRows {
         self.rows.push(row);
     }
 
+    /// Complete a durable view; live progress is projected separately.
+    pub(super) fn into_finalized_rows(
+        self,
+        mut decorate: impl FnMut(&mut AppTranscriptTool),
+    ) -> Vec<AppTranscriptMessage> {
+        let mut rows = {
+            let transcript = self;
+            if transcript.latest_tools.is_empty() {
+                return transcript.rows;
+            }
+            transcript.rows
+        };
+        // IDs can repeat: the lookup index certifies emptiness, but only
+        // walking the rows finalizes every card, not just the last per ID.
+        for tool in rows.iter_mut().filter_map(|row| row.tool.as_mut()) {
+            if tool.status == "running" {
+                tool.status = "interrupted".to_owned();
+            }
+            decorate(tool);
+        }
+        rows
+    }
+
     pub(super) fn clear(&mut self) {
         self.rows.clear();
         self.latest_tools.clear();

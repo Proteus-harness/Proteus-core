@@ -29,7 +29,6 @@ use crate::{
 use super::{
     AppTranscriptMessage, TranscriptRows, append_owned_transcript_tool_result,
     append_transcript_parts, append_transcript_tool_call, append_transcript_tool_result,
-    finalize_interrupted_tools,
 };
 
 /// Строит завершённый web transcript из canonical journal. Active streaming
@@ -247,20 +246,18 @@ impl TranscriptReplay {
         }
     }
 
-    fn finish(mut self) -> Vec<AppTranscriptMessage> {
-        let mut rows = std::mem::take(&mut self.state.transcript.rows);
-        let subagent_bindings = {
-            // Row finalization no longer needs the replay indexes.
-            let replay = self;
-            replay.subagent_bindings
+    fn finish(self) -> Vec<AppTranscriptMessage> {
+        let (transcript, subagent_bindings) = {
+            // Drop journal visibility, timestamps and dedup state before finalizing.
+            let mut replay = self;
+            (
+                std::mem::take(&mut replay.state.transcript),
+                replay.subagent_bindings,
+            )
         };
-
-        for row in &mut rows {
-            let Some(tool) = &mut row.tool else {
-                continue;
-            };
+        transcript.into_finalized_rows(|tool| {
             let Some(binding) = subagent_bindings.get(&tool.call_id) else {
-                continue;
+                return;
             };
             if !tool.metadata.is_object() {
                 tool.metadata = serde_json::json!({});
@@ -270,10 +267,7 @@ impl TranscriptReplay {
             tool.metadata["subagent_session"] = serde_json::json!({
                 "session_id": binding.session_id, "session_dir": binding.session_dir,
             });
-        }
-        drop(subagent_bindings);
-        finalize_interrupted_tools(&mut rows);
-        rows
+        })
     }
 }
 

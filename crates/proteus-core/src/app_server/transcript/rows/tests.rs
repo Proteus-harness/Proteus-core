@@ -108,6 +108,16 @@ fn duplicate_hosted_ids_target_the_last_card_and_metadata_still_controls_citatio
         1
     );
     assert_eq!(rows.rows[2].tool.as_ref().unwrap().metadata, Value::Null);
+
+    let mut same_cards = 0;
+    let rows = rows.into_finalized_rows(|tool| {
+        if tool.call_id == "same" {
+            same_cards += 1;
+        }
+    });
+    assert_eq!(same_cards, 2);
+    assert_eq!(rows[1].tool.as_ref().unwrap().status, "interrupted");
+    assert_eq!(rows[2].tool.as_ref().unwrap().status, "done");
 }
 
 #[test]

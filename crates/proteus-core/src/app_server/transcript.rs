@@ -25,8 +25,7 @@ pub(super) fn transcript_messages(messages: &[CanonicalMessage]) -> Vec<AppTrans
     for message in messages {
         append_transcript_message(&mut transcript, message);
     }
-    finalize_interrupted_tools(&mut transcript.rows);
-    transcript.rows
+    transcript.into_finalized_rows(|_| {})
 }
 
 fn append_transcript_message(transcript: &mut TranscriptRows, message: &CanonicalMessage) {
@@ -115,20 +114,6 @@ fn append_transcript_tool_call(transcript: &mut TranscriptRows, call: &ToolCall)
         subagent: None,
         streaming: false,
     });
-}
-
-fn finalize_interrupted_tools(transcript: &mut [AppTranscriptMessage]) {
-    // Durable history/journal no longer has a live producer. A call without a
-    // terminal result is interrupted, not an eternally running UI activity.
-    for message in transcript {
-        if let Some(tool) = message
-            .tool
-            .as_mut()
-            .filter(|tool| tool.status == "running")
-        {
-            tool.status = "interrupted".to_owned();
-        }
-    }
 }
 
 fn append_hosted_tool_activity(transcript: &mut TranscriptRows, activity: &HostedToolActivity) {
