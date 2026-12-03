@@ -83,13 +83,14 @@ pub(super) fn list(root: &Path, relative: String) -> Result<WorkspaceListing> {
         };
         let path = Path::new(&relative)
             .join(&name)
-            .to_string_lossy()
-            .into_owned();
+            .into_os_string()
+            .into_string()
+            .unwrap_or_else(|path| path.to_string_lossy().into_owned());
         entries.push(WorkspaceEntry { name, path, kind });
     }
     entries.sort_by_cached_key(|entry| (entry.kind != "directory", entry.name.to_lowercase()));
     let workspace_path = if relative.is_empty() {
-        path.to_str().map(str::to_owned)
+        path.into_os_string().into_string().ok()
     } else {
         None
     };
