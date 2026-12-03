@@ -5,40 +5,39 @@ use std::{
 
 use crate::core::{ToolTopology, TopologyEdge, TopologySnapshot};
 
-use super::helpers::{active_module_source, ordered_slots, plain_text};
+use super::helpers::{
+    active_module_source, finish_plain_text, ordered_slots, plain_text, write_ordered_hooks,
+};
 
 pub fn render_topology_map(snapshot: &TopologySnapshot) -> String {
     let mut out = String::new();
     out.push_str("Proteus topology map\n");
-    out.push_str(&format!(
-        "profile: {} | mode: {} | epoch: {}\n",
+    writeln!(
+        out,
+        "profile: {} | mode: {} | epoch: {}",
         plain_text(&snapshot.profile),
         plain_text(&snapshot.permission_mode),
         snapshot.module_epoch
-    ));
-    out.push_str(&format!("cwd: {}\n", plain_text(&snapshot.cwd)));
+    )
+    .expect("writing to String cannot fail");
+    writeln!(out, "cwd: {}", plain_text(&snapshot.cwd)).expect("writing to String cannot fail");
     if let Some(config_path) = &snapshot.config_path {
-        out.push_str(&format!("config: {}\n", plain_text(config_path)));
+        writeln!(out, "config: {}", plain_text(config_path))
+            .expect("writing to String cannot fail");
     }
 
-    out.push_str(&format!(
-        "hooks (ordered): {}\n",
-        snapshot
-            .hooks
-            .iter()
-            .map(|id| plain_text(id))
-            .collect::<Vec<_>>()
-            .join(" -> ")
-    ));
+    write_ordered_hooks(&mut out, &snapshot.hooks);
     out.push_str("\nRuntime path\n");
     let slots = ordered_slots(snapshot);
     for slot in slots.iter().filter(|slot| slot.active_module.is_some()) {
         let active = slot.active_module.as_deref().unwrap_or("-");
         let source = active_module_source(snapshot, &slot.id, active);
-        out.push_str(&format!(
-            "  config -> slot:{:<14} -> module:{:<24} [{}]\n",
+        writeln!(
+            out,
+            "  config -> slot:{:<14} -> module:{:<24} [{}]",
             slot.id, active, source
-        ));
+        )
+        .expect("writing to String cannot fail");
     }
 
     out.push_str("\nSlot/module map\n");
@@ -54,10 +53,12 @@ pub fn render_topology_map(snapshot: &TopologySnapshot) -> String {
         } else {
             "optional"
         };
-        out.push_str(&format!(
+        write!(
+            out,
             "  slot:{:<14} active={:<24} source={:<20} {}",
             slot.id, active, source, requirement
-        ));
+        )
+        .expect("writing to String cannot fail");
         write_module_alternatives(&mut out, snapshot, &slot.id, active);
         out.push('\n');
     }
@@ -68,19 +69,21 @@ pub fn render_topology_map(snapshot: &TopologySnapshot) -> String {
     } else {
         for tool in &snapshot.tools {
             let state = tool_state(tool);
-            out.push_str(&format!(
-                "  - tool:{:<22} {:<24} safety={:<12} source={}\n",
+            writeln!(
+                out,
+                "  - tool:{:<22} {:<24} safety={:<12} source={}",
                 tool.name,
                 state,
                 tool.safety,
                 plain_text(&tool.source)
-            ));
+            )
+            .expect("writing to String cannot fail");
         }
     }
 
     out.push_str("\nEdge summary\n");
     for (kind, count) in edge_counts(&snapshot.edges) {
-        out.push_str(&format!("  - {:<20} {}\n", kind, count));
+        writeln!(out, "  - {:<20} {}", kind, count).expect("writing to String cannot fail");
     }
     if snapshot.edges.is_empty() {
         out.push_str("  (no edges)\n");
@@ -93,10 +96,11 @@ pub fn render_topology_map(snapshot: &TopologySnapshot) -> String {
     } else {
         let (visible, omitted) = dangling.split_at(dangling.len().min(24));
         for node in visible {
-            out.push_str(&format!("  - {node}\n"));
+            writeln!(out, "  - {node}").expect("writing to String cannot fail");
         }
         if !omitted.is_empty() {
-            out.push_str(&format!("  ... and {} more\n", omitted.len()));
+            writeln!(out, "  ... and {} more", omitted.len())
+                .expect("writing to String cannot fail");
         }
     }
 
@@ -105,15 +109,17 @@ pub fn render_topology_map(snapshot: &TopologySnapshot) -> String {
         out.push_str("  (none)\n");
     } else {
         for warning in &snapshot.warnings {
-            out.push_str(&format!(
-                "  - {}: {}\n",
+            writeln!(
+                out,
+                "  - {}: {}",
                 plain_text(&warning.severity),
                 plain_text(&warning.message)
-            ));
+            )
+            .expect("writing to String cannot fail");
         }
     }
 
-    out.trim_end().to_owned()
+    finish_plain_text(out)
 }
 
 fn write_module_alternatives(

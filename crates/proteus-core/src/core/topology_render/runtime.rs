@@ -1,61 +1,64 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt::Write as _};
 
 use crate::core::TopologySnapshot;
 
-use super::helpers::{active_module_source, mermaid_label, plain_text};
+use super::helpers::{
+    active_module_source, finish_plain_text, mermaid_label, plain_text, write_ordered_hooks,
+};
 
 pub fn render_topology_runtime_path(snapshot: &TopologySnapshot) -> String {
     let mut out = String::new();
     out.push_str("Proteus runtime path\n");
-    out.push_str(&format!(
-        "profile: {} | mode: {} | epoch: {}\n",
+    writeln!(
+        out,
+        "profile: {} | mode: {} | epoch: {}",
         plain_text(&snapshot.profile),
         plain_text(&snapshot.permission_mode),
         snapshot.module_epoch
-    ));
+    )
+    .expect("writing to String cannot fail");
     if let Some(model) = &snapshot.model {
-        out.push_str(&format!(
-            "model: {}/{}\n",
+        writeln!(
+            out,
+            "model: {}/{}",
             plain_text(&model.provider),
             plain_text(&model.name)
-        ));
+        )
+        .expect("writing to String cannot fail");
     }
     if let Some(config_path) = &snapshot.config_path {
-        out.push_str(&format!("config: {}\n", plain_text(config_path)));
+        writeln!(out, "config: {}", plain_text(config_path))
+            .expect("writing to String cannot fail");
     }
 
-    out.push_str(&format!(
-        "hooks (ordered): {}\n",
-        snapshot
-            .hooks
-            .iter()
-            .map(|id| plain_text(id))
-            .collect::<Vec<_>>()
-            .join(" -> ")
-    ));
+    write_ordered_hooks(&mut out, &snapshot.hooks);
     out.push_str("\nActive product path\n");
     render_runtime_slot(snapshot, "workflow", "turn loop", &mut out);
     render_runtime_slot(snapshot, "context", "context build", &mut out);
     render_runtime_slot(snapshot, "model", "model call", &mut out);
     render_runtime_slot(snapshot, "policy", "approval gate", &mut out);
-    out.push_str(&format!(
-        "  tools           -> ToolRegistry             [{} registered, {} enabled]\n",
+    writeln!(
+        out,
+        "  tools           -> ToolRegistry             [{} registered, {} enabled]",
         snapshot.tools.iter().filter(|tool| tool.registered).count(),
         snapshot.tools.iter().filter(|tool| tool.enabled).count()
-    ));
+    )
+    .expect("writing to String cannot fail");
 
     if !snapshot.warnings.is_empty() {
         out.push_str("\nWarnings\n");
         for warning in &snapshot.warnings {
-            out.push_str(&format!(
-                "  - {}: {}\n",
+            writeln!(
+                out,
+                "  - {}: {}",
                 plain_text(&warning.severity),
                 plain_text(&warning.message)
-            ));
+            )
+            .expect("writing to String cannot fail");
         }
     }
 
-    out.trim_end().to_owned()
+    finish_plain_text(out)
 }
 
 pub fn render_topology_runtime_mermaid(snapshot: &TopologySnapshot) -> String {
@@ -152,10 +155,12 @@ fn render_runtime_slot(snapshot: &TopologySnapshot, slot_id: &str, label: &str, 
     } else {
         active_module_source(snapshot, slot_id, active)
     };
-    out.push_str(&format!(
-        "  {:<15} -> {:<24} [{:<20}] {}\n",
+    writeln!(
+        out,
+        "  {:<15} -> {:<24} [{:<20}] {}",
         slot_id, active, source, label
-    ));
+    )
+    .expect("writing to String cannot fail");
 }
 
 fn runtime_mermaid_slot_label(snapshot: &TopologySnapshot, slot_id: &str) -> String {

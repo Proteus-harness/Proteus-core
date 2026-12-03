@@ -1,3 +1,5 @@
+use std::fmt::{self, Display, Write as _};
+
 use crate::core::{SlotTopology, TopologySnapshot};
 
 pub(super) fn ordered_slots(snapshot: &TopologySnapshot) -> Vec<&SlotTopology> {
@@ -27,6 +29,39 @@ pub(super) fn mermaid_label(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-pub(super) fn plain_text(value: &str) -> String {
-    value.split_whitespace().collect::<Vec<_>>().join(" ")
+pub(super) fn plain_text(value: &str) -> impl Display + '_ {
+    struct PlainText<'a>(&'a str);
+
+    impl Display for PlainText<'_> {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let mut words = self.0.split_whitespace();
+            if let Some(first) = words.next() {
+                formatter.write_str(first)?;
+                for word in words {
+                    formatter.write_str(" ")?;
+                    formatter.write_str(word)?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    PlainText(value)
+}
+
+pub(super) fn write_ordered_hooks(out: &mut String, hooks: &[String]) {
+    out.push_str("hooks (ordered): ");
+    for (index, hook) in hooks.iter().enumerate() {
+        if index != 0 {
+            out.push_str(" -> ");
+        }
+        write!(out, "{}", plain_text(hook)).expect("writing to String cannot fail");
+    }
+    out.push('\n');
+}
+
+pub(super) fn finish_plain_text(mut text: String) -> String {
+    text.truncate(text.trim_end().len());
+    text.shrink_to_fit();
+    text
 }
