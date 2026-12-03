@@ -372,6 +372,22 @@ pub(super) fn load_named_transcript(
         .read_full(store)
 }
 
+pub(super) fn load_named_transcript_summary(
+    store: &RemoteSessionStore,
+    revision: &str,
+) -> Option<(usize, TextPreview)> {
+    let checked = checked_header_at_revision(store, revision)?;
+    let mut preview = TextPreview::default();
+    // Visit every typed row to preserve the full-read integrity checks.
+    checked
+        .transcript()
+        .visit_full(store, |row: AppTranscriptMessage| {
+            preview.observe(row.role == "user", &row.text);
+            Some(())
+        })?;
+    Some((checked.0.transcript.rows, preview))
+}
+
 pub(super) fn load_published_view(
     store: &RemoteSessionStore,
     expected: &RemoteCacheSource,

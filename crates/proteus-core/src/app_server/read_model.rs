@@ -35,6 +35,26 @@ pub(super) fn transcript_at_revision(
     Ok(rebuild_transcript(store, Some(revision))?.1)
 }
 
+#[cfg(unix)]
+pub(super) fn transcript_summary_at_revision(
+    store: &SessionStore,
+    revision: &str,
+) -> anyhow::Result<(
+    usize,
+    proteus_session_semantics::session_preview::TextPreview,
+)> {
+    if let Some(summary) = store.saved_transcript_summary(revision) {
+        return Ok(summary);
+    }
+    let (_, rows) = rebuild_transcript(store, Some(revision))?;
+    let count = rows.len();
+    let mut preview = proteus_session_semantics::session_preview::TextPreview::default();
+    for row in rows {
+        preview.observe(row.role == "user", &row.text);
+    }
+    Ok((count, preview))
+}
+
 /// Read a bounded page, repairing a missing/corrupt index at most once.
 #[cfg(unix)]
 pub(super) fn transcript_page(

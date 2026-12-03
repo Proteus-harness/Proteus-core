@@ -483,3 +483,27 @@ fn full_reprojection_compares_changed_archived_leaf_and_preserves_pinned_history
 }
 
 mod startup_save;
+
+#[test]
+fn named_summary_does_not_stop_validation_after_it_finds_a_preview() {
+    let (backend, store) = Backend::store();
+    backend.append(121);
+    let model = store.project_read_model(full).unwrap();
+    let header = cache::header(&store).unwrap();
+    let revision = header.source.revision().unwrap();
+    let (count, preview) = store.saved_transcript_summary(&revision).unwrap();
+    assert_eq!(count, model.transcript.len());
+    assert_eq!(
+        preview.finish(),
+        proteus_session_semantics::session_preview::from_text_rows(
+            &model.transcript,
+            |row| row.role == "user",
+            |row| &row.text,
+        )
+    );
+    let last = header.transcript.pages.last().unwrap();
+    let key = format!("display-data-{}", last.hash);
+    assert!(backend.0.lock().unwrap().cache.remove(&key).is_some());
+    assert!(store.saved_transcript(&revision).is_none());
+    assert!(store.saved_transcript_summary(&revision).is_none());
+}

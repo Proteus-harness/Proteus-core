@@ -101,6 +101,16 @@ async fn immediate_scroll_and_pinned_history_survive_publication_or_concurrent_a
             wire(&reader.saved_transcript(&cursor.revision).unwrap()),
             wire(&rows)
         );
+        let (count, preview) = reader.saved_transcript_summary(&cursor.revision).unwrap();
+        assert_eq!(count, rows.len());
+        assert_eq!(
+            preview.finish(),
+            proteus_session_semantics::session_preview::from_text_rows(
+                &rows,
+                |row| row.role == "user",
+                |row| &row.text,
+            )
+        );
         let mut before = cursor.before;
         while before != 0 {
             let page = reader

@@ -372,20 +372,33 @@ impl AppServerHandle {
         Ok(parts.into_rows())
     }
 
+    #[cfg(unix)]
+    fn archived_source(
+        &self,
+        parts: &events::TranscriptParts,
+    ) -> Result<Option<(crate::core::SessionStore, String)>> {
+        let Some(cursor) = parts
+            .history
+            .cursor
+            .as_ref()
+            .filter(|cursor| cursor.before > 0)
+        else {
+            return Ok(None);
+        };
+        let store = self
+            .runtime
+            .session_store()
+            .cloned()
+            .ok_or_else(|| anyhow!("paged history has no session store"))?;
+        Ok(Some((store, cursor.revision.clone())))
+    }
+
     async fn archived_transcript(
         &self,
         parts: &events::TranscriptParts,
     ) -> Result<Option<Vec<AppTranscriptMessage>>> {
         #[cfg(unix)]
-        if let Some(cursor) = &parts.history.cursor
-            && cursor.before > 0
-        {
-            let store = self
-                .runtime
-                .session_store()
-                .cloned()
-                .ok_or_else(|| anyhow!("paged history has no session store"))?;
-            let revision = cursor.revision.clone();
+        if let Some((store, revision)) = self.archived_source(parts)? {
             return tokio::task::spawn_blocking(move || {
                 read_model::transcript_at_revision(&store, &revision).map(Some)
             })
@@ -400,17 +413,24 @@ impl AppServerHandle {
         &self,
     ) -> Result<(usize, Option<String>)> {
         let parts = self.events.transcript_parts()?;
-        let archive = self.archived_transcript(&parts).await?;
-        // The full archive already contains the completed page.
-        let skip = if archive.is_some() { 50 } else { 0 };
-        let count = archive.as_ref().map_or(0, Vec::len) + parts.len().saturating_sub(skip);
-        let rows = archive.iter().flatten().chain(parts.iter().skip(skip));
+        #[cfg(unix)]
+        if let Some((store, revision)) = self.archived_source(&parts)? {
+            let (count, mut preview) = tokio::task::spawn_blocking(move || {
+                read_model::transcript_summary_at_revision(&store, &revision)
+            })
+            .await??;
+            // The named archive already contains the completed tail page.
+            for row in parts.iter().skip(50) {
+                preview.observe(row.role == "user", &row.text);
+            }
+            return Ok((count + parts.len().saturating_sub(50), preview.finish()));
+        }
         let preview = proteus_session_semantics::session_preview::from_text_row_iter(
-            rows,
+            parts.iter(),
             |message| message.role == "user",
             |message| &message.text,
         );
-        Ok((count, preview))
+        Ok((parts.len(), preview))
     }
 
     pub async fn context_map_snapshot(

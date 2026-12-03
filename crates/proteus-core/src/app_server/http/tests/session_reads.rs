@@ -131,7 +131,7 @@ async fn paged_snapshot_full_history_and_revision_checked_pages_agree() {
     // disposable-index failure. Exercise each path independently: the first
     // recovery must not mask the second by repairing its cache beforehand.
     for damage in ["missing", "malformed", "checksum", "unwritable"] {
-        for full_read in [true, false] {
+        for read in ["full", "page", "summary"] {
             faults.set("none");
             store
                 .project_read_model(|source| {
@@ -139,11 +139,17 @@ async fn paged_snapshot_full_history_and_revision_checked_pages_agree() {
                 })
                 .unwrap();
             faults.set(damage);
-            if full_read {
+            if read == "full" {
                 assert_eq!(
                     serde_json::to_value(server.transcript().await.unwrap()).unwrap(),
                     serde_json::to_value(&full).unwrap(),
                     "{damage}: active full history"
+                );
+            } else if read == "summary" {
+                assert_eq!(
+                    server.transcript_summary().await.unwrap(),
+                    (121, Some("row 0".into())),
+                    "{damage}: active history summary"
                 );
             } else {
                 let recovered = super::super::sessions::history_page_json(&state, Some(&query))

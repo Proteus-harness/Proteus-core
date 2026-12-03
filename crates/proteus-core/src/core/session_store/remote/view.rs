@@ -21,6 +21,7 @@ mod incremental;
 pub(crate) use committed::CommittedDisplay;
 mod prefix;
 mod publishing;
+use proteus_session_semantics::session_preview::TextPreview;
 pub(super) use publishing::PublishingTranscript;
 mod startup_history;
 mod text_rows;
@@ -300,6 +301,13 @@ impl RemoteSessionStore {
             return Some(pending.rows.copy_range(0..pending.rows.len()));
         }
         cache::load_named_transcript(self, revision)
+    }
+
+    pub(crate) fn saved_transcript_summary(&self, revision: &str) -> Option<(usize, TextPreview)> {
+        if let Some(pending) = self.publishing_transcript(Some(revision)) {
+            return Some((pending.rows.len(), pending.rows.preview()));
+        }
+        cache::load_named_transcript_summary(self, revision)
     }
 
     pub(crate) fn saved_tool_state(&self, name: &str) -> Option<AppLatestToolState> {

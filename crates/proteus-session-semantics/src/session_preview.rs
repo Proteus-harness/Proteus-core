@@ -40,6 +40,30 @@ pub fn from_text_row_iter<'a, T: 'a>(
     preferred_session_preview(rows, is_user, |row| session_preview_text(text(row)))
 }
 
+/// Bounded excerpt state for display rows that arrive one page at a time.
+#[derive(Default)]
+pub struct TextPreview {
+    user: Option<String>,
+    fallback: Option<String>,
+}
+
+impl TextPreview {
+    pub fn observe(&mut self, is_user: bool, text: &str) {
+        if self.user.is_some() {
+            return;
+        }
+        if is_user {
+            self.user = session_preview_text(text);
+        } else if self.fallback.is_none() {
+            self.fallback = session_preview_text(text);
+        }
+    }
+
+    pub fn finish(self) -> Option<String> {
+        self.user.or(self.fallback)
+    }
+}
+
 fn preview_tool_result(result: &ToolResult) -> Option<String> {
     // text_or_status chooses nonempty fields before formatting compound content.
     // Borrow the direct value until trimming and truncation.
@@ -86,6 +110,33 @@ fn session_preview_text(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_preview_matches_borrowed_rows_across_page_boundaries() {
+        let unicode = "界".repeat(161);
+        let rows = [
+            (false, " old fallback "),
+            (true, "  "),
+            (false, "new fallback"),
+            (true, &unicode),
+            (true, "later user"),
+        ];
+        for end in 0..=rows.len() {
+            for split in 0..=end {
+                let mut preview = TextPreview::default();
+                for &(user, text) in &rows[..split] {
+                    preview.observe(user, text);
+                }
+                for &(user, text) in &rows[split..end] {
+                    preview.observe(user, text);
+                }
+                assert_eq!(
+                    preview.finish(),
+                    from_text_rows(&rows[..end], |row| row.0, |row| row.1)
+                );
+            }
+        }
+    }
 
     #[test]
     fn preview_trims_before_testing_the_unicode_limit() {

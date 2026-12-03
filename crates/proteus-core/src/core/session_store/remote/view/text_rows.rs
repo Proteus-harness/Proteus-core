@@ -24,6 +24,23 @@ impl DisplayRows {
         }
     }
 
+    pub(super) fn preview(&self) -> super::TextPreview {
+        let mut preview = super::TextPreview::default();
+        match self {
+            Self::Full(rows) => {
+                for row in rows {
+                    preview.observe(row.role == "user", &row.text);
+                }
+            }
+            Self::Text { rows, .. } => {
+                for row in rows {
+                    preview.observe(row.role == MessageRole::User, &row.text);
+                }
+            }
+        }
+        preview
+    }
+
     pub(super) fn copy_range(&self, range: std::ops::Range<usize>) -> Vec<AppTranscriptMessage> {
         match self {
             Self::Full(rows) => rows[range].to_vec(),
