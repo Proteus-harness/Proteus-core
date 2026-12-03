@@ -99,7 +99,7 @@ async fn read(state: &HttpAppState, path: &str, query: Option<&str>) -> Result<H
                 "/events" => sse_response(state.clone(), server).await,
                 "/config" | "/config/local" => json_response(
                     StatusCode::OK,
-                    &config_summary_with_activity(state, &server, path == "/config").await?,
+                    &config_summary_with_activity(state, &server, path == "/config").await,
                 ),
                 "/config/builder" => {
                     json_response(StatusCode::OK, &server.config_builder_snapshot().await)

@@ -103,17 +103,22 @@ fn registered_tool_summaries(tools: &ToolRegistry) -> Vec<ConfigTool> {
 
 impl super::AppServerHandle {
     pub async fn config_summary(&self) -> Value {
-        let summary = self.config_summary_with_catalog(true).await;
+        let summary = serde_json::to_value(self.config_summary_with_catalog(true).await)
+            .expect("config summary JSON");
         self.rearm_idle_worker_retirement().await;
         summary
     }
 
     /// Selected configuration is local data; remote discovery must not delay it.
     pub async fn local_config_summary(&self) -> Value {
-        self.config_summary_with_catalog(false).await
+        serde_json::to_value(self.config_summary_with_catalog(false).await)
+            .expect("config summary JSON")
     }
 
-    async fn config_summary_with_catalog(&self, discover: bool) -> Value {
+    pub(super) async fn config_summary_with_catalog(
+        &self,
+        discover: bool,
+    ) -> proteus_contracts::app_protocol::config::ConfigSummary {
         use proteus_contracts::app_protocol::config::*;
         let (snapshot, model_ref, reasoning, mode) = self.runtime.configuration_view().await;
         let module_epoch = snapshot.epoch;
@@ -210,7 +215,7 @@ impl super::AppServerHandle {
                 .collect(),
             activity: None,
         };
-        serde_json::to_value(summary).expect("config summary JSON")
+        summary
     }
 }
 

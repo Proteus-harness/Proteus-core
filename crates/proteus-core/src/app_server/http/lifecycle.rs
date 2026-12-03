@@ -4,7 +4,9 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow};
-use proteus_contracts::app_protocol::{AppBootstrap, AppTranscriptPage, http::SessionOpened};
+use proteus_contracts::app_protocol::{
+    AppBootstrap, AppTranscriptPage, config::ConfigSummary, http::SessionOpened,
+};
 use serde_json::{Value, json};
 
 use super::state::HttpAppState;
@@ -297,19 +299,13 @@ pub(super) async fn config_summary_with_activity(
     state: &HttpAppState,
     server: &AppServerHandle,
     discover: bool,
-) -> Result<Value> {
-    let mut summary = if discover {
-        server.config_summary().await
-    } else {
-        server.local_config_summary().await
-    };
-    if let Value::Object(fields) = &mut summary {
-        fields.insert(
-            "activity".to_owned(),
-            serde_json::to_value(state.activity_for_server(server).await)?,
-        );
+) -> ConfigSummary {
+    let mut summary = server.config_summary_with_catalog(discover).await;
+    if discover {
+        server.rearm_idle_worker_retirement().await;
     }
-    Ok(summary)
+    summary.activity = Some(state.activity_for_server(server).await);
+    summary
 }
 
 fn ensure_storage_binding(state: &HttpAppState, config: &crate::core::AppConfig) -> Result<()> {
