@@ -408,18 +408,19 @@ impl AgentRuntime {
     }
 
     pub async fn history_len(&self) -> usize {
-        let history = self.session.history.lock().await;
-        if self
-            .session
-            .history_resident
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            history.len()
-        } else {
-            self.session
-                .history_count
-                .load(std::sync::atomic::Ordering::SeqCst)
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let resident = || self.session.history_resident.load(SeqCst);
+        if resident() {
+            let history = self.session.history.lock().await;
+            // History may have been released while we waited for the lock.
+            if resident() {
+                return history.len();
+            }
         }
+        // The cold count is already available; do not wait for a concurrent
+        // complete snapshot to finish reading storage.
+        self.session.history_count.load(SeqCst)
     }
 
     pub async fn history(&self) -> Result<Vec<CanonicalMessage>> {

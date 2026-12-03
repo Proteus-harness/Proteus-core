@@ -187,3 +187,104 @@ async fn corrupt_source_blocks_cached_continuation_before_workflow_or_canonical_
     assert!(*runtime.session.deferred_resume_validation.lock().await);
     assert_eq!(std::fs::read(store.journal_path()).unwrap(), before);
 }
+
+type HistoryReadPause = (
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
+struct PausedHistoryRead {
+    inner: crate::core::StorageService,
+    pause: std::sync::Mutex<Option<HistoryReadPause>>,
+}
+
+#[async_trait]
+impl crate::contracts::SessionStorage for PausedHistoryRead {
+    async fn execute(
+        &self,
+        request: crate::contracts::SessionStorageRequest,
+    ) -> Result<crate::contracts::SessionStorageResponse> {
+        self.inner.execute(request).await
+    }
+
+    fn execute_blocking(
+        &self,
+        request: crate::contracts::SessionStorageRequest,
+    ) -> Result<crate::contracts::SessionStorageResponse> {
+        if matches!(
+            request,
+            crate::contracts::SessionStorageRequest::ReadConversation { .. }
+        ) {
+            let pause = self.pause.lock().unwrap().take();
+            if let Some((entered, resume)) = pause {
+                entered.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(5))?;
+            }
+        }
+        self.inner.execute_blocking(request)
+    }
+}
+
+#[tokio::test]
+async fn cold_history_count_is_available_while_snapshot_is_pending() {
+    use futures_util::FutureExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut store = cold_store(root.path(), workspace.path()).await;
+    let original = store.conversation_snapshot().unwrap();
+    let journal = std::fs::read(store.journal_path()).unwrap();
+    let storage = Arc::new(PausedHistoryRead {
+        inner: store.service.clone(),
+        pause: Default::default(),
+    });
+    store.service = storage.clone();
+    let runtime = Arc::new(
+        AgentRuntime::builder(AppConfig::default(), workspace.path().to_owned())
+            .with_config_path(Some(&root.path().join("config.toml")))
+            .with_module_catalog(test_catalog())
+            .resume_from_session_view(
+                store.clone(),
+                original.revision,
+                original.messages.len(),
+                new_thread_id(),
+            )
+            .build()
+            .unwrap(),
+    );
+
+    for include_model_context in [false, true] {
+        let (entered, wait) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        *storage.pause.lock().unwrap() = Some((entered, resume));
+        let read = tokio::spawn({
+            let runtime = runtime.clone();
+            async move {
+                if include_model_context {
+                    runtime.conversation_snapshot().await
+                } else {
+                    Ok(ConversationSnapshot {
+                        messages: runtime.history().await?,
+                        revision: 0,
+                        model_context: vec![],
+                    })
+                }
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .expect("read reaches storage")
+            .unwrap();
+        let available_count = runtime.history_len().now_or_never();
+        release.send(()).unwrap();
+        let result = read.await.unwrap().unwrap();
+
+        assert_eq!(available_count, Some(original.messages.len()));
+        assert_eq!(result.messages, original.messages);
+        if include_model_context {
+            assert_eq!(result, original);
+        }
+        assert!(!runtime.session.history_resident.load(Ordering::SeqCst));
+        assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
+    }
+}
