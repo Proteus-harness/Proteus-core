@@ -45,12 +45,9 @@ impl AppServerHandle {
                 source: format!("tool:{tool}"),
             });
         }
-        for (name, command) in &self.config.read().await.commands {
-            crate::contracts::validate_command_name(name)?;
-            ensure!(
-                !command.prompt.trim().is_empty(),
-                "empty prompt command: /{name}"
-            );
+        let config = self.config.read().await;
+        config.validate_commands()?;
+        for (name, command) in &config.commands {
             commands.push(UserCommand {
                 name: name.clone(),
                 description: command.description.clone(),
@@ -59,6 +56,7 @@ impl AppServerHandle {
                 source: "profile".into(),
             });
         }
+        drop(config);
         commands.sort_by(|a, b| a.name.cmp(&b.name));
         for command in &commands {
             ensure!(
