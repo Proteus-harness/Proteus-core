@@ -72,11 +72,9 @@ pub(super) async fn sse_response(
                 }
                 event = activity_events.recv() => {
                     match event {
-                        Ok(update) => {
-                            let bytes = encode_sse_event(&AppServerEvent::SessionActivityUpdated {
-                                session_dir: update.session_dir,
-                                activity: update.activity,
-                            });
+                        Ok(event) => {
+                            let bytes = encode_sse_event(&event);
+                            drop(event);
                             yield Ok(Frame::data(bytes));
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {

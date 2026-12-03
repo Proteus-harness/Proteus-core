@@ -30,16 +30,10 @@ pub(super) struct HttpAppState {
     // Owners/waiters keep gates alive; the registry keeps only weak references.
     session_lifecycle: Arc<StdMutex<PathGates>>,
     pub(super) session_servers: Arc<Mutex<HashMap<PathBuf, AppServerHandle>>>,
-    activity_events: broadcast::Sender<SessionActivityUpdate>,
+    activity_events: broadcast::Sender<Arc<AppServerEvent>>,
     watched_sessions: Arc<StdMutex<HashSet<PathBuf>>>,
     pub(super) shutdown: broadcast::Sender<()>,
     pub(super) security: HttpSecurity,
-}
-
-#[derive(Clone)]
-pub(super) struct SessionActivityUpdate {
-    pub(super) session_dir: PathBuf,
-    pub(super) activity: AppSessionActivity,
 }
 
 impl HttpAppState {
@@ -97,7 +91,7 @@ impl HttpAppState {
         state
     }
 
-    pub(super) fn subscribe_activity(&self) -> broadcast::Receiver<SessionActivityUpdate> {
+    pub(super) fn subscribe_activity(&self) -> broadcast::Receiver<Arc<AppServerEvent>> {
         self.activity_events.subscribe()
     }
 
@@ -295,17 +289,17 @@ impl HttpAppState {
 }
 
 async fn publish_activity(
-    activity_events: &broadcast::Sender<SessionActivityUpdate>,
+    activity_events: &broadcast::Sender<Arc<AppServerEvent>>,
     server: &AppServerHandle,
     session_dir: PathBuf,
 ) {
     let activity = server
         .session_activity(server.running_run_ids().await)
         .await;
-    let _ = activity_events.send(SessionActivityUpdate {
+    let _ = activity_events.send(Arc::new(AppServerEvent::SessionActivityUpdated {
         session_dir,
         activity,
-    });
+    }));
 }
 
 fn app_event_affects_session_activity(event: &AppServerEvent) -> bool {

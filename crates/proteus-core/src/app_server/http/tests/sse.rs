@@ -26,6 +26,28 @@ fn sse_output_wraps_protocol_output_as_json_data() {
     );
 }
 
+#[tokio::test]
+async fn activity_subscribers_share_the_same_event_bytes() {
+    let (state, server, _root) = test_state().await;
+    let mut first = state.subscribe_activity();
+    let mut second = state.subscribe_activity();
+    state.emit_session_activity_for_server(&server).await;
+    let first = first.try_recv().unwrap();
+    let second = second.try_recv().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+    assert!(
+        matches!(&*first, AppServerEvent::SessionActivityUpdated { session_dir, .. }
+        if Some(session_dir) == server.session_dir_path().as_ref())
+    );
+    assert_eq!(
+        super::super::sse::encode_sse_event(&first),
+        encode_sse_output(&StdioOutput::Event {
+            event: Box::new((*second).clone()),
+        }),
+    );
+    server.shutdown().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn stored_summary_updates_notify_the_http_stream() {
