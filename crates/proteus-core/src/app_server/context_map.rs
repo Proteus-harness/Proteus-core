@@ -58,33 +58,45 @@ pub(super) fn stored_snapshot(
 }
 
 pub(super) fn build_context_map_snapshot(input: ContextMapInput) -> Result<AppContextMapSnapshot> {
-    let mut diagnostics = input.diagnostics;
     // Drop canonical messages before decoding potentially large telemetry events.
     let history = match input.history {
         HistorySource::Summary(summary) => summary,
         HistorySource::Messages(messages) => summarize_context_history(&messages),
     };
-    let telemetry = telemetry::read(
+    // Cache hits keep their immutable snapshot. Uncached reads can transfer
+    // their freshly built buffers directly into the response.
+    let telemetry::Telemetry {
+        tools,
+        latest_context,
+        latest_usage,
+        latest_compaction,
+        diagnostics: log_diagnostics,
+    } = std::sync::Arc::unwrap_or_clone(telemetry::read(
         &input.event_log_path,
         input.session_id,
         input.session_dir.as_deref(),
-    )?;
-    diagnostics.extend(telemetry.diagnostics.iter().cloned());
-    let mut snapshot = AppContextMapSnapshot::new(
-        input.session_dir,
-        input.session_id,
-        input.workspace_path,
-        history,
-        telemetry.tools.clone(),
-    );
-    snapshot.activity = input.activity;
-    snapshot.latest_context = telemetry.latest_context.clone();
-    snapshot.latest_usage = telemetry.latest_usage.clone();
-    snapshot.latest_compaction = telemetry.latest_compaction.clone();
-    if snapshot.latest_usage.is_none() {
+    )?);
+    let mut diagnostics = if input.diagnostics.is_empty() {
+        log_diagnostics
+    } else {
+        let mut diagnostics = input.diagnostics;
+        diagnostics.extend(log_diagnostics);
+        diagnostics
+    };
+    if latest_usage.is_none() {
         diagnostics
             .push("token usage telemetry unavailable; showing history-only fallback".to_owned());
     }
-    snapshot.diagnostics = diagnostics;
-    Ok(snapshot)
+    Ok(AppContextMapSnapshot {
+        session_dir: input.session_dir,
+        session_id: input.session_id,
+        workspace_path: input.workspace_path,
+        activity: input.activity,
+        history,
+        tools,
+        latest_context,
+        latest_usage,
+        latest_compaction,
+        diagnostics,
+    })
 }

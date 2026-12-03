@@ -21,7 +21,7 @@ use crate::{
 mod cache;
 
 /// Only log-derived state is reusable: callers supply current history and activity.
-#[derive(Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub(super) struct Telemetry {
     pub tools: AppContextToolSummary,
     pub latest_usage: Option<AppContextUsageSnapshot>,
