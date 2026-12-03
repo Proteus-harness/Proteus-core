@@ -25,15 +25,15 @@ pub(crate) enum StagedRenderRecord {
 
 const MAX_STAGING_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_RETAINED_FINAL_SCAN_BYTES: usize = 4 * 1024 * 1024;
-// Only seed typical large projected/strict pages. Higher outliers retain
-// incremental growth and the existing staging limit.
-const MAX_SINGLE_RECORD_RESERVE: u64 = 64 * 1024 * 1024;
+// Bound speculative reserves and prefix witnesses to typical large stages.
+// Higher outliers retain incremental growth and the existing staging limit.
+const MAX_LARGE_STAGE_HINT_BYTES: u64 = 64 * 1024 * 1024;
 const PREFIX_WITNESS_CHUNK_BYTES: usize = 8 * 1024;
 
 fn single_record_reserve(count: usize, written: u64) -> usize {
     if count == 1
         && written > MAX_RETAINED_FINAL_SCAN_BYTES as u64
-        && written <= MAX_SINGLE_RECORD_RESERVE
+        && written <= MAX_LARGE_STAGE_HINT_BYTES
     {
         written as usize
     } else {
@@ -150,6 +150,7 @@ pub(in crate::core::session_store::remote) struct DisplayRecordWriter {
     count: usize,
     causal_stage: Option<CausalStage>,
     compact_text: bool,
+    saw_large_line: bool,
 }
 
 impl DisplayRecordWriter {
@@ -160,6 +161,7 @@ impl DisplayRecordWriter {
             count: 0,
             causal_stage: None,
             compact_text: false,
+            saw_large_line: false,
         })
     }
 
@@ -173,6 +175,7 @@ impl DisplayRecordWriter {
         if self.writer.is_none() {
             return;
         }
+        let before = self.remaining;
         let result = serde_json::to_writer(&mut *self, record)
             .map_err(io::Error::other)
             .and_then(|()| self.write_all(b"\n"));
@@ -181,6 +184,7 @@ impl DisplayRecordWriter {
             self.causal_stage = None;
         } else {
             self.count += 1;
+            self.saw_large_line |= before - self.remaining > MAX_RETAINED_FINAL_SCAN_BYTES as u64;
             if let Some(stage) = &mut self.causal_stage {
                 // Never inspect compact-only properties for ordinary small
                 // or multi-record stages. This flag only permits trying the
@@ -200,16 +204,24 @@ impl DisplayRecordWriter {
     }
 
     pub(in crate::core::session_store::remote) fn finish(self) -> Option<DisplayRecords> {
+        let written = MAX_STAGING_BYTES - self.remaining;
+        let causal_roots = self.causal_stage.and_then(CausalStage::finish);
         Some(DisplayRecords {
             file: self.writer?.into_inner().ok()?,
             count: self.count,
+            multi_prefix_bytes: if self.count > 1
+                && causal_roots.is_some()
+                && self.saw_large_line
+                && written <= MAX_LARGE_STAGE_HINT_BYTES
+            {
+                written as usize
+            } else {
+                0
+            },
             // The bounded writer counts actual accepted bytes, including LF.
             // A failed write or flush does not produce a stage.
-            single_record_reserve: single_record_reserve(
-                self.count,
-                MAX_STAGING_BYTES - self.remaining,
-            ),
-            causal_roots: self.causal_stage.and_then(CausalStage::finish),
+            single_record_reserve: single_record_reserve(self.count, written),
+            causal_roots,
             prefix_witness: None,
             compact_text: self.compact_text,
         })
@@ -234,6 +246,7 @@ impl Write for DisplayRecordWriter {
 pub(crate) struct DisplayRecords {
     file: File,
     count: usize,
+    multi_prefix_bytes: usize,
     single_record_reserve: usize,
     causal_roots: Option<RootBindings>,
     prefix_witness: Option<PrefixWitness>,
@@ -287,6 +300,24 @@ impl DisplayRecords {
         mut consume: impl FnMut(StagedRenderRecord) -> Result<()>,
     ) -> Result<()> {
         self.prefix_witness = None;
+        if self.multi_prefix_bytes != 0 {
+            let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+            let mut prefix = PrefixIdentities::default();
+            self.scan_lines(|line, last, _| {
+                let record = serde_json::from_slice(line)?;
+                digest.update(line);
+                release_scan_line(line, last);
+                // Capture the typed identities before the renderer moves or
+                // filters payloads. Presentation is not an identity index.
+                prefix.visit(&record, false);
+                consume(StagedRenderRecord::Journal(record))
+            })?;
+            self.prefix_witness = Some(PrefixWitness {
+                sha256: digest.finish(),
+                prefix,
+            });
+            return Ok(());
+        }
         let expected_bytes = self.single_record_reserve;
         if self.count != 1 || expected_bytes == 0 {
             return self.scan(|record| consume(StagedRenderRecord::Journal(record)));
@@ -327,29 +358,34 @@ impl DisplayRecords {
     }
 
     pub(super) fn scan_prefix(&mut self) -> Result<PrefixIdentities> {
-        let mut prefix = PrefixIdentities::default();
         let Some(witness) = self.prefix_witness.take() else {
-            self.scan(|record| {
-                prefix.visit_owned_prefix(record);
-                Ok(())
-            })?;
-            return Ok(prefix);
+            return self.scan_owned_prefix();
         };
-        let expected_bytes = self.single_record_reserve;
-        if self.count == 1
-            && expected_bytes != 0
+        let single = self.is_single_record();
+        let expected_bytes = if single {
+            self.single_record_reserve
+        } else {
+            self.multi_prefix_bytes
+        };
+        if expected_bytes != 0
             && self
                 .file
                 .rewind()
                 .and_then(|()| {
-                    matches_prefix_line(&mut self.file, expected_bytes, &witness.sha256)
+                    matches_prefix_bytes(&mut self.file, expected_bytes, &witness.sha256, single)
                 })
                 .unwrap_or(false)
         {
             return Ok(witness.prefix);
         }
+        if !single {
+            // Do not retain a rejected witness while re-materializing records.
+            drop(witness);
+            return self.scan_owned_prefix();
+        }
         // A declined probe is not an error or a new read authority. Rewind
         // through the original scan with the witness and its decode order.
+        let mut prefix = PrefixIdentities::default();
         let mut first = Some(witness);
         self.scan_lines(|line, last, _| {
             if let Some(witness) = first.take()
@@ -365,6 +401,15 @@ impl DisplayRecords {
             // typed decode. Never turn a serde error into an EOF/count error.
             let record = serde_json::from_slice(line)?;
             release_scan_line(line, last);
+            prefix.visit_owned_prefix(record);
+            Ok(())
+        })?;
+        Ok(prefix)
+    }
+
+    fn scan_owned_prefix(&mut self) -> Result<PrefixIdentities> {
+        let mut prefix = PrefixIdentities::default();
+        self.scan(|record| {
             prefix.visit_owned_prefix(record);
             Ok(())
         })?;
@@ -400,10 +445,11 @@ impl DisplayRecords {
     }
 }
 
-fn matches_prefix_line(
+fn matches_prefix_bytes(
     input: &mut impl Read,
     mut remaining: usize,
     expected_digest: &ring::digest::Digest,
+    single_line: bool,
 ) -> io::Result<bool> {
     let mut scratch = [0; PREFIX_WITNESS_CHUNK_BYTES];
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
@@ -420,7 +466,7 @@ fn matches_prefix_line(
         } else {
             &*chunk
         };
-        if body.contains(&b'\n') {
+        if single_line && body.contains(&b'\n') {
             return Ok(false);
         }
         digest.update(chunk);
@@ -431,7 +477,7 @@ fn matches_prefix_line(
     if digest.finish().as_ref() != expected_digest.as_ref() {
         return Ok(false);
     }
-    // A matching first line isn't enough: there must be physical EOF.
+    // A matching digest isn't enough: there must be physical EOF.
     loop {
         match input.read(&mut scratch[..1]) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -481,10 +527,10 @@ mod tests {
         for count in [0, 2, usize::MAX] {
             assert_eq!(single_record_reserve(count, floor + 1), 0);
         }
-        for bytes in [0, floor, MAX_SINGLE_RECORD_RESERVE + 1, MAX_STAGING_BYTES] {
+        for bytes in [0, floor, MAX_LARGE_STAGE_HINT_BYTES + 1, MAX_STAGING_BYTES] {
             assert_eq!(single_record_reserve(1, bytes), 0);
         }
-        for bytes in [floor + 1, MAX_SINGLE_RECORD_RESERVE] {
+        for bytes in [floor + 1, MAX_LARGE_STAGE_HINT_BYTES] {
             assert_eq!(single_record_reserve(1, bytes), bytes as usize);
         }
     }
@@ -506,26 +552,26 @@ mod tests {
                 self.input.read(&mut bytes[..count])
             }
         }
-        for size in [
-            PREFIX_WITNESS_CHUNK_BYTES,
-            PREFIX_WITNESS_CHUNK_BYTES + 1,
-        ] {
+        for size in [PREFIX_WITNESS_CHUNK_BYTES, PREFIX_WITNESS_CHUNK_BYTES + 1] {
             let mut line = vec![b'X'; size];
             line[size - 1] = b'\n';
             let sha = ring::digest::digest(&ring::digest::SHA256, &line);
-            let mut reader = ShortReads { input: &line, interrupt: false };
-            assert!(matches_prefix_line(&mut reader, size, &sha).unwrap());
+            let mut reader = ShortReads {
+                input: &line,
+                interrupt: false,
+            };
+            assert!(matches_prefix_bytes(&mut reader, size, &sha, true).unwrap());
             // Even a digest of the exact bytes cannot witness a second line.
             line[PREFIX_WITNESS_CHUNK_BYTES - 2] = b'\n';
             let sha = ring::digest::digest(&ring::digest::SHA256, &line);
-            assert!(!matches_prefix_line(&mut line.as_slice(), size, &sha).unwrap());
+            assert!(!matches_prefix_bytes(&mut line.as_slice(), size, &sha, true).unwrap());
+            assert!(matches_prefix_bytes(&mut line.as_slice(), size, &sha, false).unwrap());
         }
     }
 
-    #[test]
-    fn witnessed_large_stage_keeps_prefix_identities_and_fallback_errors() {
+    fn large_text_append() -> JournalRecord {
         let text = format!("{}é🦀\\\n", "x".repeat(980));
-        let mut record = JournalRecord {
+        JournalRecord {
             schema_version: JOURNAL_SCHEMA_VERSION,
             record_id: new_record_id(),
             session_seq: 1,
@@ -544,7 +590,12 @@ mod tests {
                 compaction: None,
                 tool_results: vec![],
             }),
-        };
+        }
+    }
+
+    #[test]
+    fn witnessed_large_stage_keeps_prefix_identities_and_fallback_errors() {
+        let mut record = large_text_append();
         let first = PartId::from_u128(1);
         let replacement = PartId::from_u128(2);
         let JournalEntry::HistoryMutated(mutation) = &mut record.entry else {
@@ -583,7 +634,9 @@ mod tests {
 
         // The stock decoder diagnoses the extra line before checking count.
         let bad = b"{not json}\n";
-        let serde_error = serde_json::from_slice::<JournalRecord>(bad).unwrap_err().to_string();
+        let serde_error = serde_json::from_slice::<JournalRecord>(bad)
+            .unwrap_err()
+            .to_string();
         let JournalEntry::HistoryMutated(mutation) = &mut record.entry else {
             unreachable!();
         };
@@ -597,7 +650,11 @@ mod tests {
                 false,
                 "transcript staging record count changed",
             ),
-            (b"{}".as_slice(), false, "incomplete transcript staging record"),
+            (
+                b"{}".as_slice(),
+                false,
+                "incomplete transcript staging record",
+            ),
             (b"".as_slice(), true, "incomplete transcript staging record"),
         ] {
             staged.file.set_len(size as u64).unwrap();
@@ -614,5 +671,102 @@ mod tests {
             assert_eq!(staged.scan_prefix().unwrap_err().to_string(), error);
             assert!(staged.prefix_witness.is_none());
         }
+    }
+
+    #[test]
+    fn witnessed_compacted_multi_append_stage_checks_all_lines_and_physical_eof() {
+        let mut record = large_text_append();
+        let first = PartId::from_u128(1);
+        let tail = PartId::from_u128(2);
+        let changed = PartId::from_u128(3);
+        let second = PartId::from_u128(4);
+        let JournalEntry::HistoryMutated(mutation) = &mut record.entry else {
+            unreachable!();
+        };
+        mutation.messages[0].parts[0].part_id = first;
+        let mut writer = DisplayRecordWriter::new_for_replay().unwrap();
+        writer.push(&record);
+
+        record.session_seq = 2;
+        record.record_id = new_record_id();
+        let JournalEntry::HistoryMutated(mutation) = &mut record.entry else {
+            unreachable!();
+        };
+        mutation.messages = vec![CanonicalMessage::text(
+            MessageRole::Assistant,
+            "second chunk",
+        )];
+        mutation.messages[0].parts[0].part_id = second;
+        mutation.previous_revision = 1;
+        mutation.new_revision = 2;
+        writer.push(&record);
+        let tail_offset = MAX_STAGING_BYTES - writer.remaining;
+
+        record.session_seq = 3;
+        record.record_id = new_record_id();
+        let JournalEntry::HistoryMutated(mutation) = &mut record.entry else {
+            unreachable!();
+        };
+        mutation.messages = vec![CanonicalMessage::text(MessageRole::Assistant, "compacted")];
+        mutation.messages[0].parts[0].part_id = tail;
+        mutation.previous_revision = 2;
+        mutation.new_revision = 3;
+        mutation.mutation = HistoryMutationKind::Replace;
+        let mut compaction = crate::domain::HistoryCompactionReport::unchanged(MIN_ROWS + 1, None);
+        compaction.changed = true;
+        compaction.output_messages = 1;
+        mutation.compaction = Some(compaction);
+        writer.push(&record);
+        let mut staged = writer.finish().unwrap();
+        assert_eq!(staged.count, 3);
+        assert!(staged.take_causal_roots().is_some());
+
+        let mut seqs = Vec::new();
+        staged
+            .scan_capturing_prefix(|input| {
+                let StagedRenderRecord::Journal(record) = input else {
+                    unreachable!("multi-record stages must use the typed renderer");
+                };
+                seqs.push(record.session_seq);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(seqs, [1, 2, 3]);
+        let witness = staged.prefix_witness.as_ref().unwrap();
+        assert!(witness.prefix.has_explicit_part(&first));
+        assert!(witness.prefix.has_explicit_part(&second));
+        assert!(witness.prefix.has_explicit_part(&tail));
+        let verified = staged.scan_prefix().unwrap();
+        assert!(verified.has_explicit_part(&first));
+        assert!(verified.has_explicit_part(&second));
+        assert!(verified.has_explicit_part(&tail));
+
+        staged.scan_capturing_prefix(|_| Ok(())).unwrap();
+        let JournalEntry::HistoryMutated(mutation) = &mut record.entry else {
+            unreachable!();
+        };
+        mutation.messages[0].parts[0].part_id = changed;
+        let mut changed_tail = serde_json::to_vec(&record).unwrap();
+        changed_tail.push(b'\n');
+        assert_eq!(
+            tail_offset as usize + changed_tail.len(),
+            staged.multi_prefix_bytes
+        );
+        staged.file.seek(io::SeekFrom::Start(tail_offset)).unwrap();
+        staged.file.write_all(&changed_tail).unwrap();
+        let prefix = staged.scan_prefix().unwrap();
+        assert!(prefix.has_explicit_part(&first));
+        assert!(prefix.has_explicit_part(&second));
+        assert!(!prefix.has_explicit_part(&tail));
+        assert!(prefix.has_explicit_part(&changed));
+
+        staged.scan_capturing_prefix(|_| Ok(())).unwrap();
+        staged.file.seek(io::SeekFrom::End(0)).unwrap();
+        let bad = b"{not json}\n";
+        staged.file.write_all(bad).unwrap();
+        let expected = serde_json::from_slice::<JournalRecord>(bad)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(staged.scan_prefix().unwrap_err().to_string(), expected);
     }
 }

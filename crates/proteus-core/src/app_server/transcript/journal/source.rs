@@ -46,7 +46,7 @@ fn render_source(
     if let Some((root_threads, single_record)) = source.take_staged_causal_roots() {
         return render_causal(
             &mut |visit| {
-                if allow_compact && single_record && live_turn_id.is_none() {
+                if allow_compact && live_turn_id.is_none() {
                     source.scan_display_capturing_prefix(visit)
                 } else {
                     source.scan_display(|record| visit(StagedRenderRecord::Journal(record)))
