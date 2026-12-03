@@ -14,6 +14,8 @@ use super::{queued_messages::queued_response, runs::SendDispatch};
 
 mod session;
 
+const STDIO_RETAINED_LINE_LIMIT: usize = 4 * 1024;
+
 pub async fn run_stdio_app_server(
     config: AppConfig,
     cwd: PathBuf,
@@ -56,29 +58,44 @@ pub async fn run_stdio_app_server(
 
     let writer = tokio::spawn(async move {
         let mut stdout = tokio::io::BufWriter::new(tokio::io::stdout());
+        let mut line = Vec::new();
         while let Some(output) = output_rx.recv().await {
-            let line = serde_json::to_string(&output)?;
-            stdout.write_all(line.as_bytes()).await?;
+            line.reserve(128);
+            serde_json::to_writer(&mut line, &output)?;
+            // Do not retain the original snapshot while stdout is blocked.
+            drop(output);
+            stdout.write_all(&line).await?;
             stdout.write_all(b"\n").await?;
             stdout.flush().await?;
+            if line.capacity() > STDIO_RETAINED_LINE_LIMIT {
+                line = Vec::new();
+            } else {
+                line.clear();
+            }
         }
         Ok::<(), anyhow::Error>(())
     });
 
-    let stdin = tokio::io::BufReader::new(tokio::io::stdin());
-    let mut lines = stdin.lines();
+    let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+    let mut line = String::new();
     let mut shutdown_requested = false;
     // Command/tool preparation happens before RunRegistry admission. Count the
     // entire request so rotation cannot retire its runtime midway.
     let mut commands = tokio::task::JoinSet::new();
 
-    while let Some(line) = lines.next_line().await? {
+    while stdin.read_line(&mut line).await? != 0 {
         while commands.try_join_next().is_some() {}
-        if line.trim().is_empty() {
-            continue;
+        let request = parse_stdio_line(&line);
+        if line.capacity() > STDIO_RETAINED_LINE_LIMIT {
+            line = String::new();
+        } else {
+            line.clear();
         }
+        let Some(request) = request else {
+            continue;
+        };
 
-        let request = match serde_json::from_str::<StdioRequest>(&line) {
+        let request = match request {
             Ok(request) => request,
             Err(error) => {
                 send_stdio_response(
@@ -410,6 +427,16 @@ pub async fn run_stdio_app_server(
     drop(output_tx);
     writer.await??;
     Ok(())
+}
+
+fn parse_stdio_line(line: &str) -> Option<serde_json::Result<StdioRequest>> {
+    // Match Tokio Lines: strip CR only immediately before a terminal LF.
+    let line = if let Some(line) = line.strip_suffix('\n') {
+        line.strip_suffix('\r').unwrap_or(line)
+    } else {
+        line
+    };
+    (!line.trim().is_empty()).then(|| serde_json::from_str(line))
 }
 
 async fn send_stdio_response(
