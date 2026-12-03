@@ -1,7 +1,6 @@
 use std::{
     collections::{BTreeSet, VecDeque},
     fs::Metadata,
-    io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
@@ -106,21 +105,20 @@ pub(super) fn get(key: &Key, source: &SourceStamp) -> Option<Arc<Telemetry>> {
 
 pub(super) fn insert(key: Key, source: SourceStamp, telemetry: Arc<Telemetry>) {
     // Counting writer bounds work without allocating another serialized copy of the DTO.
-    let mut count = Budget(0);
-    if serde_json::to_writer(&mut count, telemetry.as_ref()).is_err() {
+    let Some(bytes) = crate::json_size::encoded_len(telemetry.as_ref(), MAX_ENTRY_BYTES) else {
         return;
-    }
+    };
     let mut cache = cache().lock().unwrap_or_else(|poison| poison.into_inner());
     if let Some(index) = cache.entries.iter().position(|entry| entry.key == key) {
         let old = cache.entries.remove(index).unwrap();
         cache.bytes -= old.bytes;
     }
-    cache.bytes += count.0;
+    cache.bytes += bytes;
     cache.entries.push_back(Entry {
         key,
         source,
         telemetry,
-        bytes: count.0,
+        bytes,
     });
     while cache.entries.len() > MAX_ENTRIES || cache.bytes > MAX_BYTES {
         let old = cache.entries.pop_front().unwrap();
@@ -142,19 +140,5 @@ pub(super) fn insert(key: Key, source: SourceStamp, telemetry: Arc<Telemetry>) {
     for _ in 0..discard {
         let old = cache.entries.pop_front().unwrap();
         cache.bytes -= old.bytes;
-    }
-}
-
-struct Budget(usize);
-impl Write for Budget {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > MAX_ENTRY_BYTES.saturating_sub(self.0) {
-            return Err(io::Error::other("telemetry cache entry exceeds budget"));
-        }
-        self.0 += bytes.len();
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }

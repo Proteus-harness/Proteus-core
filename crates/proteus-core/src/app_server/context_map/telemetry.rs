@@ -161,29 +161,40 @@ impl Telemetry {
                 });
             }
             Event::HistoryCompactionStarted { .. } => {
-                self.compaction("started", envelope.turn_id, envelope.timestamp_ms);
+                self.latest_compaction = Some(Self::compaction_snapshot(
+                    "started",
+                    envelope.turn_id,
+                    envelope.timestamp_ms,
+                ));
             }
             Event::HistoryCompactionCompleted { mut report } => {
-                let summary_present = report.summary.is_some();
-                report.summary = None;
+                let mut snapshot =
+                    Self::compaction_snapshot("completed", envelope.turn_id, envelope.timestamp_ms);
+                snapshot.summary_present = report.summary.take().is_some();
                 report.metadata = Value::Null;
-                self.compaction("completed", envelope.turn_id, envelope.timestamp_ms);
-                let snapshot = self.latest_compaction.as_mut().unwrap();
                 snapshot.report = Some(report);
-                snapshot.summary_present = summary_present;
+                self.latest_compaction = Some(snapshot);
             }
             Event::HistoryCompactionFailed { .. } => {
-                self.compaction("failed", envelope.turn_id, envelope.timestamp_ms);
+                self.latest_compaction = Some(Self::compaction_snapshot(
+                    "failed",
+                    envelope.turn_id,
+                    envelope.timestamp_ms,
+                ));
             }
             _ => {}
         }
     }
 
-    fn compaction(&mut self, status: &str, turn_id: Option<crate::domain::TurnId>, timestamp: i64) {
+    fn compaction_snapshot(
+        status: &str,
+        turn_id: Option<TurnId>,
+        timestamp: i64,
+    ) -> AppContextCompactionSnapshot {
         let mut snapshot = AppContextCompactionSnapshot::new(status);
         snapshot.turn_id = turn_id;
         snapshot.timestamp_ms = Some(timestamp);
-        self.latest_compaction = Some(snapshot);
+        snapshot
     }
 }
 
