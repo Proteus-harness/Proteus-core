@@ -82,13 +82,28 @@ fn rank<'a>(
     files: impl Iterator<Item = &'a str>,
     truncated: bool,
 ) -> (Vec<WorkspaceEntry>, bool) {
-    // Git lists files, not directories. Collect the unique borrowed parent
-    // prefixes while ranking files; only response paths need owned strings.
+    // Git lists files, not directories. Score each unique borrowed
+    // parent at discovery, reusing the separators needed to find it.
     let mut directories = BTreeSet::new();
     let mut scored = Vec::new();
     for path in files {
-        directories.extend(path.match_indices('/').map(|(index, _)| &path[..index]));
-        if let Some(score) = score(terms, path) {
+        let mut name_start = 0;
+        let mut depth = 0;
+        for (index, _) in path.match_indices('/') {
+            let prefix = &path[..index];
+            if directories.insert(prefix)
+                && let Some(score) = score(terms, prefix, name_start, depth)
+            {
+                scored.push(Ranked {
+                    score,
+                    path: prefix,
+                    directory: true,
+                });
+            }
+            depth += 1;
+            name_start = index + 1;
+        }
+        if let Some(score) = score(terms, path, name_start, depth) {
             scored.push(Ranked {
                 score,
                 path,
@@ -96,17 +111,6 @@ fn rank<'a>(
             });
         }
     }
-    scored.extend(
-        directories
-            .into_iter()
-            .filter_map(|path| {
-                Some(Ranked {
-                    score: score(terms, path)?,
-                    path,
-                    directory: true,
-                })
-            }),
-    );
     // Heapify the borrowed candidates and rank only the matches we need.
     let mut scored = BinaryHeap::from(scored);
     let mut entries = Vec::new();
@@ -156,8 +160,8 @@ fn walk(root: &Path) -> (Vec<String>, bool) {
                 if name != ".git" {
                     pending.push(relative);
                 }
-            } else if let Some(path) = relative.to_str() {
-                files.push(path.to_owned());
+            } else if let Ok(path) = relative.into_os_string().into_string() {
+                files.push(path);
             }
         }
     }
@@ -167,7 +171,7 @@ fn walk(root: &Path) -> (Vec<String>, bool) {
 /// Every term must match the path; `None` otherwise. Higher is better:
 /// a match in the file name beats one spread over directories, a
 /// contiguous match beats a scattered subsequence.
-fn score(terms: &[String], path: &str) -> Option<i64> {
+fn score(terms: &[String], path: &str, mut name_start: usize, depth: i64) -> Option<i64> {
     let folded;
     let lower = if path
         .bytes()
@@ -176,9 +180,10 @@ fn score(terms: &[String], path: &str) -> Option<i64> {
         path
     } else {
         folded = path.to_lowercase();
+        // Unicode lowercasing can change the byte offset of the name.
+        name_start = folded.rfind('/').map_or(0, |index| index + 1);
         folded.as_str()
     };
-    let name_start = lower.rfind('/').map_or(0, |index| index + 1);
     let name = &lower[name_start..];
     let mut total = 0;
     for term in terms {
@@ -194,7 +199,7 @@ fn score(terms: &[String], path: &str) -> Option<i64> {
             subsequence(term, lower, name_start)?
         };
     }
-    Some(total - path.matches('/').count() as i64)
+    Some(total - depth)
 }
 
 /// Scattered match: points for characters that start a segment or fall in
@@ -233,6 +238,15 @@ fn subsequence(term: &str, path: &str, name_start: usize) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn score(terms: &[String], path: &str) -> Option<i64> {
+        super::score(
+            terms,
+            path,
+            path.rfind('/').map_or(0, |index| index + 1),
+            path.matches('/').count() as i64,
+        )
+    }
 
     #[test]
     fn git_workspace_search_keeps_ties_ignores_and_result_cap() {
