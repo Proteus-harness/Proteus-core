@@ -84,7 +84,15 @@ pub(crate) fn commit_details(root: &Path, hash: &str) -> Result<CommitDetails> {
         parents,
         files,
         files_truncated,
-        patch: String::from_utf8_lossy(&bytes).into_owned(),
+        patch: match String::from_utf8(bytes) {
+            Ok(mut text) => {
+                // Move valid output, but don't retain the reader's spare
+                // capacity after truncating at the last complete line.
+                text.shrink_to_fit();
+                text
+            }
+            Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+        },
         truncated: patch.truncated,
     })
 }
