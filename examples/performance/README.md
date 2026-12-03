@@ -20,6 +20,7 @@
 | [session-db](session-db/README.md) | Изолированный прототип чтения JSONL/SQLite/Turso, не текущий runtime Proteus |
 | [common](common/README.md) | Общий Linux `/proc` sampler для RSS/PSS/SwapPss, CPU, IO, faults и этапов запуска |
 | [build-iteration](build-iteration/README.md) | No-op и повторяемая пересборка после изменения исходника, с восстановлением файла и сохранением Cargo cache |
+| [tool-validation](tool-validation/README.md) | Прогретая проверка аргументов в `ToolRegistry`: идентичность схемы, числовые узлы и allocation cost |
 | [summarize.py](summarize.py) | Сравнение существующих JSON-отчётов до/после в новом Markdown-файле |
 
 Ссылка на native-history предполагает соседние checkout Proteus-core и

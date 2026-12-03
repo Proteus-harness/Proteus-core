@@ -72,9 +72,13 @@ fn same_schema(left: &Value, right: &Value) -> bool {
                     .zip(right.iter())
                     .all(|(l, r)| same_schema(l, r))
         }
-        // Equal floats can have different diagnostic spellings (e.g. -0.0).
-        // Compare only these small scalar renderings, not whole encoded schemas.
-        (Value::Number(left), Value::Number(right)) => left.to_string() == right.to_string(),
+        // Number equality keeps integer/float representation (and exact lexical
+        // form with arbitrary_precision). The bit check also distinguishes
+        // -0.0 from +0.0, whose diagnostics differ despite float equality.
+        // Avoid allocating two diagnostic strings on every warm cache lookup.
+        (Value::Number(left), Value::Number(right)) => {
+            left == right && left.as_f64().map(f64::to_bits) == right.as_f64().map(f64::to_bits)
+        }
         _ => left == right,
     }
 }

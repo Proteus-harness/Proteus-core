@@ -150,3 +150,88 @@ fn schema_identity_preserves_numeric_spelling_and_nested_array_maps() {
         left.to_string() == right.to_string()
     );
 }
+
+#[test]
+fn numeric_identity_matches_serialized_spelling_in_each_number_feature_mode() {
+    // With arbitrary_precision, decimal/exponent spelling survives parsing;
+    // without it, serde_json normalizes to integer or finite-float storage.
+    // The cache must agree with the old serialized identity in either mode.
+    let mut values: Vec<Value> = [
+        "0",
+        "-0",
+        "0.0",
+        "-0.0",
+        "0e0",
+        "-0e0",
+        "0E+0",
+        "0.00",
+        "1",
+        "1.0",
+        "1.00",
+        "1e0",
+        "1E+0",
+        "1e+0",
+        "-1",
+        "-1.0",
+        "9007199254740992",
+        "9007199254740993",
+        "9007199254740992.0",
+        "9223372036854775807",
+        "-9223372036854775808",
+        "18446744073709551615",
+        "1e-300",
+        "-1e-300",
+        "5e-324",
+        "-5e-324",
+        "1.7976931348623157e308",
+        "0.123456789012345678901234567890",
+        "123456789012345678901234567890",
+    ]
+    .into_iter()
+    .map(|literal| serde_json::from_str(literal).unwrap())
+    .collect();
+    // Values outside f64's range exist only with arbitrary_precision; under
+    // that feature these also exercise the as_f64() == None case.
+    for literal in ["1e400", "-1e400", "1e-400", "-1e-400"] {
+        if let Ok(value) = serde_json::from_str(literal) {
+            values.push(value);
+        }
+    }
+    values.extend([
+        json!(0u64),
+        json!(0i64),
+        json!(0.0f64),
+        json!(-0.0f64),
+        json!(u64::MAX),
+        json!(i64::MIN),
+        json!(f64::MIN_POSITIVE),
+        json!(f64::from_bits(1)),
+        json!(f64::MAX),
+    ]);
+    for left in &values {
+        for right in &values {
+            assert_eq!(
+                same_schema(left, right),
+                left.to_string() == right.to_string(),
+                "numeric spelling changed: {left} versus {right}",
+            );
+        }
+    }
+}
+
+#[test]
+fn changed_zero_sign_recompiles_and_preserves_current_error_diagnostics() {
+    let cache = ToolSchemaCache::default();
+    let negative = spec(json!({"const": -0.0}));
+    let positive = spec(json!({"const": 0.0}));
+    let first = cache.validator(&negative).unwrap();
+    let second = cache.validator(&positive).unwrap();
+    assert!(!Arc::ptr_eq(&first, &second));
+    let invalid = ToolCall::new("invalid", "probe", json!(1));
+    for current in [&negative, &positive, &negative] {
+        assert_eq!(
+            cache.validate_call_args(&invalid, current),
+            super::super::validate_tool_call_args(&invalid, current),
+        );
+    }
+}
