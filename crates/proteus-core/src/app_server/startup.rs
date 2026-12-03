@@ -47,6 +47,8 @@ pub(super) async fn launch_http_selected(
     let storage = super::selected_storage(config.clone(), &cwd)
         .await?
         .ok_or_else(|| anyhow::anyhow!("no session storage module is selected"))?;
+    #[cfg(feature = "memory-diagnostics")]
+    crate::memory_diagnostics::point("startup.http.preferred.storage_ready", &[]);
     let attempt = async {
         let selected = storage.clone();
         let prepared = tokio::task::spawn_blocking(move || {
@@ -59,6 +61,8 @@ pub(super) async fn launch_http_selected(
             Ok::<_, anyhow::Error>(prepared)
         })
         .await??;
+        #[cfg(feature = "memory-diagnostics")]
+        crate::memory_diagnostics::point("startup.http.preferred.session_prepared", &[]);
         AgentAppServer::launch_prepared_with_storage(
             config.clone(),
             cwd.clone(),

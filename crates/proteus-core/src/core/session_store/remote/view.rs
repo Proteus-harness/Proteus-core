@@ -118,6 +118,8 @@ impl RemoteSessionStore {
         initial_open: bool,
         render: impl FnOnce(&mut RemoteJournalSnapshot) -> Result<DisplayRows>,
     ) -> Result<SessionReadView> {
+        #[cfg(feature = "memory-diagnostics")]
+        let trace = crate::memory_diagnostics::Scope::new("startup.display.cold");
         let source = RemoteCacheSource::from_cursor(&read.cursor());
         let (history, transcript, prefix, summary, revision, context, usage) = {
             let (mut snapshot, state) = read.into_parts();
@@ -125,9 +127,15 @@ impl RemoteSessionStore {
                 state.history,
                 initial_open && paged && snapshot.has_compact_text_stage(),
             );
+            #[cfg(feature = "memory-diagnostics")]
+            trace.sample("startup.display.history_prepared", &[]);
             let transcript = render(&mut snapshot)?;
+            #[cfg(feature = "memory-diagnostics")]
+            trace.sample("startup.display.transcript_rendered", &[]);
             let mut prefix = snapshot.scan_display_prefix()?;
             prefix.history = history.fingerprints()?;
+            #[cfg(feature = "memory-diagnostics")]
+            trace.sample("startup.display.prefix_ready", &[]);
             let summary = cache::summary_with(self, history.len(), || history.preview())?;
             let context = state.model_context;
             (
@@ -184,7 +192,11 @@ impl RemoteSessionStore {
                 }),
             });
         }
+        #[cfg(feature = "memory-diagnostics")]
+        trace.sample("startup.display.cache_publish.begin", &[]);
         let _ = projection.save(self, &source, &usage, &transcript);
+        #[cfg(feature = "memory-diagnostics")]
+        trace.sample("startup.display.cache_publish.finished", &[]);
         // A concurrent projection may have advanced HEAD. Only this immutable
         // revision can provide a page for the model's summary, revision and usage.
         let page = if paged {

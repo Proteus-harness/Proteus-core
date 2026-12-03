@@ -769,13 +769,18 @@ impl AgentAppServer {
         }
         let mut cached_display_source = None;
         let initial_transcript = if let Some(prepared) = resumed_session {
-            let (session_store, mut model, cached_source) = tokio::task::spawn_blocking(move || {
-                let result = prepared.into_startup_view(journal_transcript_for_startup);
-                crate::release_unused_allocator_pages();
-                result
-            })
-            .await
-            .map_err(|error| anyhow!("session transcript task failed: {error}"))??;
+            #[cfg(feature = "memory-diagnostics")]
+            crate::memory_diagnostics::point("startup.session.display.begin", &[]);
+            let (session_store, mut model, cached_source) =
+                tokio::task::spawn_blocking(move || {
+                    let result = prepared.into_startup_view(journal_transcript_for_startup);
+                    crate::release_unused_allocator_pages();
+                    result
+                })
+                .await
+                .map_err(|error| anyhow!("session transcript task failed: {error}"))??;
+            #[cfg(feature = "memory-diagnostics")]
+            crate::memory_diagnostics::point("startup.session.display.ready", &[]);
             if let Some(preview) = preview
                 && let Some(cursor) = &model.cursor
                 && !model.transcript.is_empty()
@@ -807,6 +812,8 @@ impl AgentAppServer {
             builder = builder.with_module_catalog(module_catalog);
         }
         let runtime = Arc::new(builder.build_async().await?);
+        #[cfg(feature = "memory-diagnostics")]
+        crate::memory_diagnostics::point("startup.runtime.built", &[]);
         session_selection::restore(&runtime, &config, config_path, selection_is_new).await?;
         let events = match peer_output {
             Some(output) => AppEventPublisher::for_process_peer(runtime.session_id(), output),
@@ -863,6 +870,8 @@ impl AgentAppServer {
         session_model::restore(&handle, selection_is_new).await?;
         Box::pin(session_behavior::restore(&handle, selection_is_new)).await?;
         handle.command_catalog().await?;
+        #[cfg(feature = "memory-diagnostics")]
+        crate::memory_diagnostics::point("startup.runtime.settings_ready", &[]);
         profile_watch::start(&handle).await;
         if let Some(source) = cached_display_source {
             read_model::refresh_in_background(&handle, source);

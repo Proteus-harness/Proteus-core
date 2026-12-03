@@ -94,6 +94,8 @@ pub async fn run_http_app_server(
     } else {
         None
     };
+    #[cfg(feature = "memory-diagnostics")]
+    crate::memory_diagnostics::point("startup.http.launch.begin", &[]);
     let (server, default_workspace) = super::startup::launch_http_selected(
         config,
         cwd,
@@ -110,6 +112,8 @@ pub async fn run_http_app_server(
     let state =
         HttpAppState::new_for_workspace(server, default_workspace, shutdown, security).await;
     let listener = TcpListener::bind(http_config.bind).await?;
+    #[cfg(feature = "memory-diagnostics")]
+    crate::memory_diagnostics::point("startup.http.launch.ready", &[]);
     if http_config.ready_stdout {
         use std::io::Write;
         println!(
