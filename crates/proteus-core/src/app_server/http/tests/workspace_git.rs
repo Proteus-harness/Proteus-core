@@ -239,11 +239,18 @@ fn workspace_git_path_poll_keeps_worktree_scope_and_empty_nonworktrees() {
     fs::write(subdir.join("tracked"), "before\n").unwrap();
     git(&root, &["add", "."]);
     git(&root, &["commit", "-qm", "base"]);
+    git(&root, &["checkout", "-qb", "fixture-upstream"]);
+    git(&root, &["commit", "-qm", "upstream only", "--allow-empty"]);
+    git(&root, &["checkout", "-qb", "fixture-work", "HEAD^"]);
+    git(&root, &["commit", "-qm", "local only", "--allow-empty"]);
+    git(&root, &["branch", "--set-upstream-to=fixture-upstream"]);
     fs::remove_file(subdir.join("tracked")).unwrap();
     fs::write(subdir.join("new"), "").unwrap();
     fs::write(root.join("outside"), "").unwrap();
     for cwd in [&root, &subdir] {
         let detailed = changes(cwd);
+        assert_eq!(detailed["ahead"], 1);
+        assert_eq!(detailed["behind"], 1);
         let projection: Vec<_> = detailed["entries"]
             .as_array()
             .unwrap()

@@ -75,7 +75,7 @@ pub(crate) struct ChangesSummary {
 /// The badge needs the branch, sync state and bounded number of changed paths.
 /// Let Git apply the session directory pathspec; no filenames leave this call.
 pub(crate) fn changes_summary(root: &Path) -> Result<ChangesSummary> {
-    let output = match read_status(root, &[".".to_owned()]) {
+    let output = match read_status(root, &[".".to_owned()], true) {
         Ok(output) if output.success || output.truncated => output,
         // The read-only Git preflight can reject the directory before status runs.
         _ if !repository(root)? => return Ok(ChangesSummary::default()),
@@ -118,7 +118,10 @@ pub(crate) fn changes_paths(root: &Path) -> Result<ChangesPaths> {
     let Some(prefix) = worktree_prefix(root)? else {
         return Ok(ChangesPaths::default());
     };
-    let (scan, _) = parse_status(read_status(root, &[".".to_owned()])?, &prefix, |row| {
+    // Files only needs entry decoration. Do not make Git walk the upstream
+    // branch to calculate ahead/behind counts that this response never sends.
+    let output = read_status(root, &[".".to_owned()], false)?;
+    let (scan, _) = parse_status(output, &prefix, |row| {
         Some(PathChange {
             path: row.path.to_owned(),
             status: combined(row.staged, row.unstaged),
@@ -170,7 +173,7 @@ pub(super) fn scan(root: &Path, pathspecs: &[String]) -> Result<Scan> {
 }
 
 fn scan_with_prefix(root: &Path, pathspecs: &[String], prefix: &str) -> Result<Scan> {
-    parse_status(read_status(root, pathspecs)?, prefix, |row| {
+    parse_status(read_status(root, pathspecs, true)?, prefix, |row| {
         Some(Change {
             path: row.path.to_owned(),
             original: row.original.map(str::to_owned),
@@ -186,16 +189,17 @@ fn scan_with_prefix(root: &Path, pathspecs: &[String], prefix: &str) -> Result<S
     .map(|(scan, _)| scan)
 }
 
-fn read_status(root: &Path, pathspecs: &[String]) -> Result<Output> {
-    let mut args = os(&[
-        "status",
-        "--porcelain=v2",
-        "--branch",
+fn read_status(root: &Path, pathspecs: &[String], with_branch: bool) -> Result<Output> {
+    let mut args = os(&["status", "--porcelain=v2"]);
+    if with_branch {
+        args.push(std::ffi::OsStr::new("--branch"));
+    }
+    args.extend(os(&[
         "-z",
         "--untracked-files=all",
         "--ignore-submodules=all",
         "--",
-    ]);
+    ]));
     args.extend(pathspecs.iter().map(std::ffi::OsStr::new));
     read(root, &args, MAX_BYTES)
 }
