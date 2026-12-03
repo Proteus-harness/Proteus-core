@@ -80,6 +80,8 @@ pub use proteus_contracts::app_protocol::{
     AppSessionActivity, AppSessionSummary, AppUserInputRequestId, StdioOutput, StdioRequest,
 };
 
+use proteus_contracts::app_protocol::AppTranscriptPage;
+
 fn command_response(id: Option<String>, result: Result<Option<serde_json::Value>>) -> StdioOutput {
     match result {
         Ok(output) => StdioOutput::Response {
@@ -505,8 +507,7 @@ async fn selected_storage(config: Arc<AppConfig>, cwd: &Path) -> Result<Option<S
 }
 
 pub struct AgentAppServer;
-type ResumePreview =
-    tokio::sync::oneshot::Sender<proteus_contracts::app_protocol::http::ResumeUpdate>;
+type ResumePreview = Box<dyn FnOnce(&Path, AppTranscriptPage) -> AppTranscriptPage + Send>;
 
 impl AgentAppServer {
     pub async fn launch(
@@ -768,7 +769,7 @@ impl AgentAppServer {
         }
         let mut cached_display_source = None;
         let initial_transcript = if let Some(prepared) = resumed_session {
-            let (session_store, model, cached_source) = tokio::task::spawn_blocking(move || {
+            let (session_store, mut model, cached_source) = tokio::task::spawn_blocking(move || {
                 let result = prepared.into_startup_view(journal_transcript_for_startup);
                 crate::release_unused_allocator_pages();
                 result
@@ -776,21 +777,17 @@ impl AgentAppServer {
             .await
             .map_err(|error| anyhow!("session transcript task failed: {error}"))??;
             if let Some(preview) = preview
-                && !preview.is_closed()
                 && let Some(cursor) = &model.cursor
                 && !model.transcript.is_empty()
             {
-                use proteus_contracts::app_protocol::{AppTranscriptPage, http::ResumeUpdate};
-                let _ = preview.send(ResumeUpdate::History {
-                    session_dir: session_store.session_dir().to_path_buf(),
-                    page: AppTranscriptPage {
-                        revision: cursor.revision.clone(),
-                        start: cursor.before,
-                        total: cursor.before + model.transcript.len(),
-                        messages: model.transcript.clone(),
-                        base: cursor.base.clone(),
-                    },
-                });
+                let page = AppTranscriptPage {
+                    revision: cursor.revision.clone(),
+                    start: cursor.before,
+                    total: cursor.before + model.transcript.len(),
+                    messages: model.transcript,
+                    base: cursor.base.clone(),
+                };
+                model.transcript = preview(session_store.session_dir(), page).messages;
             }
             cached_display_source = cached_source;
             builder = builder.resume_from_session_view(

@@ -56,7 +56,17 @@ async fn streamed_resume_sends_cold_history_before_admitting_the_session() {
         } if id == "streamed-open")
     );
     assert!(body.frame().await.is_none());
-    assert!(state.server_for_session_dir(&session_dir).await.is_some());
+    let live = state.server_for_session_dir(&session_dir).await.unwrap();
+    let mut events = live.subscribe_session();
+    let snapshot = loop {
+        if let AppServerEvent::SessionSnapshot { snapshot } = events.recv().await.unwrap() {
+            break snapshot;
+        }
+    };
+    assert_eq!(
+        serde_json::to_vec(&snapshot.transcript).unwrap(),
+        serde_json::to_vec(&page.messages).unwrap(),
+    );
     assert_eq!(std::fs::read(store.journal_path()).unwrap(), before);
     shutdown_test_servers(&state).await;
 }

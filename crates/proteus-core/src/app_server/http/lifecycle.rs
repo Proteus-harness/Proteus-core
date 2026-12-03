@@ -1,7 +1,10 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::{Context as _, Result, anyhow};
-use proteus_contracts::app_protocol::{AppBootstrap, http::SessionOpened};
+use proteus_contracts::app_protocol::{AppBootstrap, AppTranscriptPage, http::SessionOpened};
 use serde_json::{Value, json};
 
 use super::state::HttpAppState;
@@ -39,24 +42,22 @@ pub(super) fn stream_resume(
 
     let body = StreamBody::new(async_stream::stream! {
         let (preview, mut page) = tokio::sync::oneshot::channel();
-        let resume = resume_session(&state, command.session_dir, Some(preview));
+        let deliver: ResumePreview =
+            Box::new(move |dir, page| send_resume_history(preview, dir, page));
+        let resume = resume_session(&state, command.session_dir, Some(deliver));
         tokio::pin!(resume);
         // The same preparation supplies the preview and the live session.
         // If both are ready, keep the preview before the acknowledgement.
         let result = tokio::select! {
             biased;
             page = &mut page => {
-                if let Ok(page) = page
-                    && let Ok(line) = resume_line(&page)
-                {
+                if let Ok(line) = page {
                     yield Ok(Frame::data(line));
                 }
                 resume.await
             }
             result = &mut resume => {
-                if let Ok(page) = page.try_recv()
-                    && let Ok(line) = resume_line(&page)
-                {
+                if let Ok(line) = page.try_recv() {
                     yield Ok(Frame::data(line));
                 }
                 result
@@ -76,6 +77,31 @@ pub(super) fn stream_resume(
         .header(hyper::header::CACHE_CONTROL, "no-store")
         .body(body)
         .expect("valid streamed resume headers")
+}
+
+fn send_resume_history(
+    sender: tokio::sync::oneshot::Sender<bytes::Bytes>,
+    dir: &Path,
+    page: AppTranscriptPage,
+) -> AppTranscriptPage {
+    use proteus_contracts::app_protocol::http::ResumeUpdate;
+
+    if sender.is_closed() {
+        return page;
+    }
+    // The HTTP frame owns encoded bytes only. The live transcript keeps
+    // the same message allocations after the temporary wire envelope.
+    let update = ResumeUpdate::History {
+        session_dir: dir.to_owned(),
+        page,
+    };
+    if let Ok(line) = resume_line(&update) {
+        let _ = sender.send(line);
+    }
+    let ResumeUpdate::History { page, .. } = update else {
+        unreachable!("only a history envelope was built");
+    };
+    page
 }
 
 fn resume_line(
