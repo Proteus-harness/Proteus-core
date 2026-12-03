@@ -210,12 +210,25 @@ impl super::CheckedSection<'_> {
         collect_section(store, self.0, 0, self.0.rows, true)
     }
 
-    pub(super) fn visit_full<T: DeserializeOwned>(
+    /// Check every complete typed page and tally its decoded rows without
+    /// consuming them one by one when the caller needs no projection.
+    pub(super) fn validate_full<T: DeserializeOwned>(
         self,
         store: &RemoteSessionStore,
-        visit: impl FnMut(T) -> Option<()>,
-    ) -> Option<()> {
-        visit_section_impl(store, self.0, 0, self.0.rows, true, visit)
+    ) -> Option<usize> {
+        let mut total = 0usize;
+        visit_section_pages(
+            store,
+            self.0,
+            0,
+            self.0.rows,
+            true,
+            |_: Vec<T>, selected| {
+                total = total.checked_add(selected.len())?;
+                Some(())
+            },
+        )?;
+        Some(total)
     }
 }
 

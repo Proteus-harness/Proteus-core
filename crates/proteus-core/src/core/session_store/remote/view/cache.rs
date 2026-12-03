@@ -349,7 +349,7 @@ pub(super) fn load_conversation(store: &RemoteSessionStore) -> Option<Conversati
         // retaining a second complete projection beside the conversation.
         checked
             .transcript()
-            .visit_full::<AppTranscriptMessage>(store, |_| Some(()))?;
+            .validate_full::<AppTranscriptMessage>(store)?;
         Some((conversation, message_count))
     })
     .map(|(_, conversation)| conversation)
@@ -358,16 +358,12 @@ pub(super) fn load_conversation(store: &RemoteSessionStore) -> Option<Conversati
 pub(super) fn load_transcript(store: &RemoteSessionStore) -> Option<Vec<AppTranscriptMessage>> {
     load_cached(store, |checked| {
         // Verify the same typed rows and pages, but keep neither unused output vector.
-        let mut message_count = 0usize;
-        checked
+        let message_count = checked
             .conversation()
-            .visit_full::<CanonicalMessage>(store, |_| {
-                message_count = message_count.checked_add(1)?;
-                Some(())
-            })?;
+            .validate_full::<CanonicalMessage>(store)?;
         checked
             .context()
-            .visit_full::<ModelContextObservation>(store, |_| Some(()))?;
+            .validate_full::<ModelContextObservation>(store)?;
         Some((checked.transcript().read_full(store)?, message_count))
     })
     .map(|(_, transcript)| transcript)
