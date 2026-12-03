@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::{AgentTask, ToolSafety, ToolSpec};
 
+#[cfg(test)]
+#[path = "tool_selection_lookup_tests.rs"]
+mod lookup_tests;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -92,6 +96,45 @@ impl ToolSelectionOutput {
 
     /// Selection can reorder or omit candidates, but cannot redefine tools.
     pub fn validate_against(&self, candidates: &[ToolSpec]) -> Result<()> {
+        // Index repeated lookups without copying specs. Tiny selections keep
+        // their direct scan: building the whole catalog index costs more there.
+        if self.tools.len() < 64 || candidates.len() < 64 {
+            return self.validate_against_linear(candidates);
+        }
+        let mut candidates_by_name = std::collections::HashMap::with_capacity(candidates.len());
+        for candidate in candidates {
+            // None marks an ambiguous name. The public contract accepts any
+            // equal candidate, so neither first-wins nor last-wins is valid.
+            candidates_by_name
+                .entry(candidate.name.as_str())
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(candidate));
+        }
+        let mut names = std::collections::HashSet::new();
+        for tool in &self.tools {
+            ensure!(
+                names.insert(&tool.name),
+                "duplicate selected tool: {}",
+                tool.name
+            );
+            let matches = match candidates_by_name.get(tool.name.as_str()) {
+                Some(Some(candidate)) => *candidate == tool,
+                Some(None) => candidates.iter().any(|candidate| candidate == tool),
+                None => false,
+            };
+            ensure!(
+                matches,
+                "tool selection changed or invented registered tool '{}'",
+                tool.name
+            );
+        }
+        Ok(())
+    }
+
+    // Keep the established scan separate from the larger indexed path. The
+    // release probe covers small selections in both small and large catalogs.
+    #[inline(never)]
+    fn validate_against_linear(&self, candidates: &[ToolSpec]) -> Result<()> {
         let mut names = std::collections::HashSet::new();
         for tool in &self.tools {
             ensure!(
