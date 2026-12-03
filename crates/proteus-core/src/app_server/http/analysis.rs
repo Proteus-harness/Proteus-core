@@ -157,7 +157,7 @@ fn turn_details(mut records: Vec<JournalRecord>, turn_id: TurnId) -> Result<AppT
                         if let crate::contracts::HookStepOutcome::Accepted { response } =
                             &mut contribution.outcome
                         {
-                            event = crate::contracts::apply_hook_response(&event, response)?;
+                            event = crate::contracts::apply_hook_response_owned(event, response)?;
                             if matches!(
                                 response,
                                 crate::contracts::HookResponse::ContextPreparationDiagnostics { .. }

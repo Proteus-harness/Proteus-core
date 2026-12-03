@@ -200,7 +200,15 @@ pub struct ProcessHookResponse {
 }
 
 pub fn apply_hook_response(event: &HookEvent, response: &HookResponse) -> Result<HookEvent> {
-    let mut event = event.clone();
+    apply_hook_response_owned(event.clone(), response)
+}
+
+/// Apply and validate a response when the input event is already owned.
+/// A rejected response consumes the scratch event, never a caller's live state.
+pub fn apply_hook_response_owned(
+    mut event: HookEvent,
+    response: &HookResponse,
+) -> Result<HookEvent> {
     match (&mut event, response) {
         (_, HookResponse::Continue) => {}
         (
