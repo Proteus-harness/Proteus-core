@@ -384,7 +384,7 @@ impl RemoteValidatedRead {
             interrupted_turns: validation.interrupted_turns(),
             conversation: StorageConversation {
                 revision: source.snapshot.revision,
-                model_context: context.snapshot(),
+                model_context: context.into_snapshot(),
                 messages: validation.into_history(),
             },
             usage: usage.into_snapshot(store.session_id()),

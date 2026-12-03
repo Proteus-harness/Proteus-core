@@ -31,6 +31,13 @@ impl ModelContextProjection {
         self.context.snapshot()
     }
 
+    /// Finish an owned fold without duplicating the observation buffer.
+    pub fn into_snapshot(mut self) -> Vec<ModelContextObservation> {
+        let observations = std::mem::take(&mut self.context.observations);
+        drop(self);
+        observations.into_boxed_slice().into_vec()
+    }
+
     pub fn before_turn(&self, turn: TurnId) -> Option<Vec<ModelContextObservation>> {
         self.before_latest_turn
             .as_ref()
@@ -124,6 +131,37 @@ mod tests {
                 module_epoch: 0,
                 config_snapshot: serde_json::json!({}),
             }),
+        }
+    }
+
+    #[test]
+    fn finished_projection_transfers_compaction_facts_and_drops_spare_capacity() {
+        for capacity in [8, 128] {
+            let mut projection = ModelContextProjection::current_only();
+            projection.context.observations.reserve_exact(capacity);
+            for count in 1..=4 {
+                projection.context.compacted();
+                projection
+                    .context
+                    .observations
+                    .push(ModelContextObservation::Usage {
+                        total_tokens: count,
+                        last_tokens: count as u32,
+                    });
+            }
+            let expected = projection.snapshot();
+            let original = projection.context.observations.as_ptr();
+            let len = expected.len();
+            let finished = projection.into_snapshot();
+            assert_eq!(finished, expected);
+            assert_eq!(finished.capacity(), len);
+            if capacity == len {
+                assert_eq!(finished.as_ptr(), original);
+            }
+            assert_eq!(
+                serde_json::to_vec(&finished).unwrap(),
+                serde_json::to_vec(&expected).unwrap()
+            );
         }
     }
 
