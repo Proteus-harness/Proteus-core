@@ -37,7 +37,7 @@ fn render_config_summary(
         module_epoch.as_u64()
     )
     .unwrap();
-    if let Ok(model) = config.active_model_config() {
+    if let Ok(Some(model)) = config.selected_provider_profile() {
         write!(text, "\nmodel: {}/{}", model.provider, model.model).unwrap();
     }
     write!(text, "\npermission mode: {mode:?}\nmodules:").unwrap();

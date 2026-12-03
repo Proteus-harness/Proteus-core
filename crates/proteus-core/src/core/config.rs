@@ -239,6 +239,13 @@ impl AppConfig {
     }
 
     pub fn selected_model_config(&self) -> Result<Option<ModelConfig>> {
+        self.selected_provider_profile()?
+            .map(ProviderProfileConfig::to_model_config)
+            .transpose()
+    }
+
+    /// Resolve the configured alias without cloning its execution settings.
+    pub(crate) fn selected_provider_profile(&self) -> Result<Option<&ProviderProfileConfig>> {
         let Some(active_provider) = &self.active_provider else {
             return Ok(None);
         };
@@ -252,8 +259,7 @@ impl AppConfig {
                     "active_provider '{}' is not defined in providers",
                     active_provider
                 )
-            })?
-            .to_model_config()
+            })
             .map(Some)
     }
 

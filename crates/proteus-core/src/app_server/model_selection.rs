@@ -179,8 +179,8 @@ pub(super) fn selection_summary(
 
 fn configured_model_options(config: &AppConfig) -> Vec<ModelRef> {
     let mut options = Vec::new();
-    if let Ok(model) = config.active_model_config() {
-        options.push(ModelRef::new(model.provider, model.model));
+    if let Ok(Some(model)) = config.selected_provider_profile() {
+        options.push(ModelRef::new(&model.provider, &model.model));
     }
     for profile in config.providers.values() {
         if !options
@@ -251,5 +251,38 @@ fn configured_selection(
             .collect(),
         efforts,
         error: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configured_picker_prioritizes_selected_alias_without_duplicating_model() {
+        let mut config: AppConfig = serde_json::from_value(serde_json::json!({
+            "active_provider": "z",
+            "providers": {
+                "a": { "provider": "fake", "model": "first" },
+                "b": { "provider": "fake", "model": "chosen" },
+                "z": { "provider": "fake", "model": "chosen", "stream": false }
+            }
+        }))
+        .unwrap();
+        let first = ModelRef::new("fake", "first");
+        let selected = ModelRef::new("fake", "chosen");
+        assert_eq!(
+            configured_model_options(&config),
+            [selected.clone(), first.clone()]
+        );
+        assert!(!config.active_model_config().unwrap().stream);
+
+        for alias in [None, Some(" "), Some("missing")] {
+            config.active_provider = alias.map(str::to_owned);
+            assert_eq!(
+                configured_model_options(&config),
+                [first.clone(), selected.clone()]
+            );
+        }
     }
 }
