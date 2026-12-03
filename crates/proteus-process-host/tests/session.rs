@@ -561,11 +561,20 @@ fn terminate_wakes_reader_and_exit_waiters() -> Result<()> {
 
 #[cfg(unix)]
 fn terminate_kills_descendants_holding_stdio() -> Result<()> {
-    let spec = ProcessSpec::new("sh").args(["-c", "sleep 5 & wait"]);
+    let spec = ProcessSpec::new("sh").args([
+        "-c",
+        r#"sh -c 'printf "{\"descendant\":%s}\n" "$$"; exec sleep 5' & wait"#,
+    ]);
     let mut transport = ProcessTransport::spawn(&spec, NewlineJsonFraming::default())?;
-    // Let the shell create the background child that inherits the transport
-    // pipes. Without process-group termination, join_workers waits for it.
-    thread::sleep(Duration::from_millis(50));
+    // The descendant itself writes on the inherited pipe. The parent shell
+    // may not even have started it when a fixed delay expires.
+    let ready = transport.recv_frame(Duration::from_secs(2))?;
+    let descendant = ready["descendant"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .filter(|&pid| pid != 0)
+        .ok_or_else(|| anyhow!("invalid descendant readiness frame: {ready}"))?;
+    assert_ne!(transport.pid(), descendant, "expected a distinct child");
     let started = Instant::now();
 
     transport.terminate()?;
@@ -575,6 +584,8 @@ fn terminate_kills_descendants_holding_stdio() -> Result<()> {
         "process-group termination waited for descendant-held stdio: {:?}",
         started.elapsed()
     );
+    #[cfg(target_os = "linux")]
+    assert_process_not_running(descendant)?;
     Ok(())
 }
 
