@@ -421,6 +421,12 @@ where
                 Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
             }
         }
+        (Method::POST, "/resume/stream") => {
+            match read_json::<ResumeSessionRequest, _>(request).await {
+                Ok(command) => lifecycle::stream_resume(state, command),
+                Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
+            }
+        }
         (Method::POST, "/resume") => match read_json::<ResumeSessionRequest, _>(request).await {
             Ok(command) => {
                 let output = execute_resume(&state, command.id, command.session_dir).await;

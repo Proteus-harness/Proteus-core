@@ -169,6 +169,19 @@ pub struct ResumeSessionRequest {
     pub session_dir: PathBuf,
 }
 
+/// A streamed resume can send one provisional history page before its acknowledgement.
+#[derive(Debug, serde::Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ResumeUpdate {
+    History {
+        session_dir: PathBuf,
+        page: super::AppTranscriptPage,
+    },
+    Finished {
+        response: super::StdioOutput,
+    },
+}
+
 #[derive(Debug, serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewSessionRequest {

@@ -2,6 +2,67 @@ use super::*;
 
 #[cfg(unix)]
 #[tokio::test]
+async fn streamed_resume_sends_cold_history_before_admitting_the_session() {
+    use proteus_contracts::app_protocol::http::ResumeUpdate;
+
+    let (state, server, root) = test_state().await;
+    let store = crate::core::SessionStore::new(
+        server.storage.clone().unwrap(),
+        root.path(),
+        root.path(),
+        crate::domain::new_session_id(),
+    )
+    .unwrap();
+    store
+        .append_history(
+            crate::domain::new_thread_id(),
+            None,
+            &[crate::model_standard::CanonicalMessage::text(
+                crate::model_standard::MessageRole::User,
+                "cold streamed history",
+            )],
+        )
+        .await
+        .unwrap();
+    assert!(store.saved_display_page().is_none());
+    let before = std::fs::read(store.journal_path()).unwrap();
+    let request = Request::post("/resume/stream")
+        .header(AUTHORIZATION, "Bearer session-secret")
+        .body(Full::new(Bytes::from(
+            serde_json::to_vec(&json!({
+                "id": "streamed-open", "session_dir": store.session_dir()
+            }))
+            .unwrap(),
+        )))
+        .unwrap();
+    let mut body = route_request(state.clone(), request)
+        .await
+        .unwrap()
+        .into_body();
+    let history = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    let ResumeUpdate::History { session_dir, page } = serde_json::from_slice(&history).unwrap()
+    else {
+        panic!("expected an initial history page");
+    };
+    assert_eq!(session_dir, store.session_dir());
+    assert_eq!((page.start, page.total), (0, 1));
+    assert_eq!(page.messages[0].text, "cold streamed history");
+    assert!(state.server_for_session_dir(&session_dir).await.is_none());
+    let done = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert!(
+        matches!(serde_json::from_slice::<ResumeUpdate>(&done).unwrap(),
+        ResumeUpdate::Finished {
+            response: StdioOutput::Response { ok: true, id: Some(id), .. }
+        } if id == "streamed-open")
+    );
+    assert!(body.frame().await.is_none());
+    assert!(state.server_for_session_dir(&session_dir).await.is_some());
+    assert_eq!(std::fs::read(store.journal_path()).unwrap(), before);
+    shutdown_test_servers(&state).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn paged_snapshot_full_history_and_revision_checked_pages_agree() {
     let root = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();

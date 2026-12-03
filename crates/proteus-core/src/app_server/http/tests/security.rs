@@ -20,6 +20,7 @@ fn protected_endpoints_require_session_token_except_health_and_preflight() {
         (Method::GET, "/history"),
         (Method::GET, "/history/page"),
         (Method::GET, "/history/cached-tail"),
+        (Method::POST, "/resume/stream"),
         (Method::GET, "/conversation"),
         (Method::GET, "/image"),
         (Method::GET, "/analysis"),

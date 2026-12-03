@@ -485,6 +485,8 @@ async fn selected_storage(config: Arc<AppConfig>, cwd: &Path) -> Result<Option<S
 }
 
 pub struct AgentAppServer;
+type ResumePreview =
+    tokio::sync::oneshot::Sender<proteus_contracts::app_protocol::http::ResumeUpdate>;
 
 impl AgentAppServer {
     pub async fn launch(
@@ -504,6 +506,7 @@ impl AgentAppServer {
             config,
             cwd,
             config_path,
+            None,
             None,
             None,
             None,
@@ -529,6 +532,7 @@ impl AgentAppServer {
             Some(parent_session_id),
             None,
             peer_output,
+            None,
         ))
         .await
     }
@@ -576,6 +580,7 @@ impl AgentAppServer {
             None,
             storage,
             None,
+            None,
         ))
         .await
     }
@@ -616,6 +621,7 @@ impl AgentAppServer {
             None,
             storage,
             None,
+            None,
         ))
         .await
     }
@@ -627,13 +633,26 @@ impl AgentAppServer {
         session_dir: PathBuf,
         storage: StorageService,
     ) -> Result<AppServerHandle> {
+        Self::launch_resumed_with_preview(config, cwd, config_path, session_dir, storage, None)
+            .await
+    }
+
+    async fn launch_resumed_with_preview(
+        config: Arc<AppConfig>,
+        cwd: PathBuf,
+        config_path: Option<&Path>,
+        session_dir: PathBuf,
+        storage: StorageService,
+        preview: Option<ResumePreview>,
+    ) -> Result<AppServerHandle> {
         let selected = storage.clone();
         let resumed = tokio::task::spawn_blocking(move || {
             crate::core::PreparedSession::from_dir(selected, session_dir)
         })
         .await
         .map_err(|error| anyhow!("session restore task failed: {error}"))??;
-        Self::launch_prepared_with_storage(config, cwd, config_path, resumed, storage).await
+        Self::launch_prepared_with_storage(config, cwd, config_path, resumed, storage, preview)
+            .await
     }
 
     async fn launch_prepared_with_storage(
@@ -642,6 +661,7 @@ impl AgentAppServer {
         config_path: Option<&Path>,
         resumed: crate::core::PreparedSession,
         storage: StorageService,
+        preview: Option<ResumePreview>,
     ) -> Result<AppServerHandle> {
         Box::pin(Self::launch_inner(
             config,
@@ -652,6 +672,7 @@ impl AgentAppServer {
             None,
             Some(storage),
             None,
+            preview,
         ))
         .await
     }
@@ -672,6 +693,7 @@ impl AgentAppServer {
             None,
             None,
             None,
+            None,
         ))
         .await
     }
@@ -685,6 +707,7 @@ impl AgentAppServer {
         parent_session_id: Option<crate::domain::SessionId>,
         storage: Option<StorageService>,
         peer_output: Option<&tokio::sync::mpsc::Sender<StdioOutput>>,
+        preview: Option<ResumePreview>,
     ) -> Result<AppServerHandle> {
         if let Some(session_store) = resumed_session.as_ref() {
             cwd = session_store.workspace_path()?;
@@ -732,6 +755,23 @@ impl AgentAppServer {
             })
             .await
             .map_err(|error| anyhow!("session transcript task failed: {error}"))??;
+            if let Some(preview) = preview
+                && !preview.is_closed()
+                && let Some(cursor) = &model.cursor
+                && !model.transcript.is_empty()
+            {
+                use proteus_contracts::app_protocol::{AppTranscriptPage, http::ResumeUpdate};
+                let _ = preview.send(ResumeUpdate::History {
+                    session_dir: session_store.session_dir().to_path_buf(),
+                    page: AppTranscriptPage {
+                        revision: cursor.revision.clone(),
+                        start: cursor.before,
+                        total: cursor.before + model.transcript.len(),
+                        messages: model.transcript.clone(),
+                        base: cursor.base.clone(),
+                    },
+                });
+            }
             cached_display_source = cached_source;
             builder = builder.resume_from_session_view(
                 session_store,

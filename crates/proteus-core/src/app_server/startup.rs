@@ -65,6 +65,7 @@ pub(super) async fn launch_http_selected(
             config_path,
             prepared,
             storage.clone(),
+            None,
         )
         .await
     }

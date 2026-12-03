@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::state::HttpAppState;
 use crate::{
-    app_server::{AgentAppServer, AppServerHandle, StdioOutput, command_response},
+    app_server::{AgentAppServer, AppServerHandle, ResumePreview, StdioOutput, command_response},
     core::{canonicalize_session_dir_path, config_store_root, delete_workspace_session},
 };
 
@@ -26,7 +26,64 @@ pub(super) async fn execute_resume(
     id: Option<String>,
     session_dir: PathBuf,
 ) -> StdioOutput {
-    command_response(id, resume_session(state, session_dir).await.map(Some))
+    command_response(id, resume_session(state, session_dir, None).await.map(Some))
+}
+
+pub(super) fn stream_resume(
+    state: HttpAppState,
+    command: proteus_contracts::app_protocol::http::ResumeSessionRequest,
+) -> super::HttpResponse {
+    use http_body_util::{BodyExt, StreamBody};
+    use hyper::body::Frame;
+    use proteus_contracts::app_protocol::http::ResumeUpdate;
+
+    let body = StreamBody::new(async_stream::stream! {
+        let (preview, mut page) = tokio::sync::oneshot::channel();
+        let resume = resume_session(&state, command.session_dir, Some(preview));
+        tokio::pin!(resume);
+        // The same preparation supplies the preview and the live session.
+        // If both are ready, keep the preview before the acknowledgement.
+        let result = tokio::select! {
+            biased;
+            page = &mut page => {
+                if let Ok(page) = page
+                    && let Ok(line) = resume_line(&page)
+                {
+                    yield Ok(Frame::data(line));
+                }
+                resume.await
+            }
+            result = &mut resume => {
+                if let Ok(page) = page.try_recv()
+                    && let Ok(line) = resume_line(&page)
+                {
+                    yield Ok(Frame::data(line));
+                }
+                result
+            }
+        };
+        let line = resume_line(&ResumeUpdate::Finished {
+            response: command_response(command.id, result.map(Some)),
+        }).unwrap_or_else(|_| bytes::Bytes::from_static(
+            b"{\"type\":\"finished\",\"response\":{\"type\":\"response\",\"ok\":false,\"error\":\"failed to serialize resume response\"}}\n",
+        ));
+        yield Ok(Frame::data(line));
+    })
+    .boxed_unsync();
+
+    hyper::Response::builder()
+        .header(hyper::header::CONTENT_TYPE, "application/x-ndjson")
+        .header(hyper::header::CACHE_CONTROL, "no-store")
+        .body(body)
+        .expect("valid streamed resume headers")
+}
+
+fn resume_line(
+    update: &proteus_contracts::app_protocol::http::ResumeUpdate,
+) -> serde_json::Result<bytes::Bytes> {
+    let mut payload = serde_json::to_vec(update)?;
+    payload.push(b'\n');
+    Ok(payload.into())
 }
 
 pub(super) async fn execute_new_session(
@@ -171,7 +228,11 @@ pub(super) async fn execute_delete_session(
     command_response(id, result)
 }
 
-async fn resume_session(state: &HttpAppState, session_dir: PathBuf) -> Result<Value> {
+async fn resume_session(
+    state: &HttpAppState,
+    session_dir: PathBuf,
+    preview: Option<ResumePreview>,
+) -> Result<Value> {
     let session_dir = state
         .resolve_session_dir(canonicalize_session_dir_path(session_dir)?)
         .await?;
@@ -182,12 +243,13 @@ async fn resume_session(state: &HttpAppState, session_dir: PathBuf) -> Result<Va
     let launch = &state.launch;
     let config = current_launch_config(state).await?;
     ensure_storage_binding(state, &config)?;
-    let next = AgentAppServer::launch_resumed_with_storage(
+    let next = AgentAppServer::launch_resumed_with_preview(
         config,
         launch.cwd.clone(),
         launch.config_path.as_deref(),
         session_dir,
         state.storage_service()?,
+        preview,
     )
     .await?;
     state.remember_server(next.clone()).await;
