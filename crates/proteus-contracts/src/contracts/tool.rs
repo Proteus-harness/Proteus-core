@@ -273,13 +273,18 @@ pub struct ToolEntry {
     pub tool: Arc<dyn Tool>,
 }
 
+#[derive(Clone)]
+struct RegisteredTool {
+    entry: ToolEntry,
+    schema_cache: Arc<crate::domain::tool_validation::ToolSchemaCache>,
+}
+
 #[derive(Clone, Default)]
 pub struct ToolRegistry {
     // Execution bindings and nested tool hosts clone the registry per call.
-    // Share its immutable catalog until registration actually changes it;
-    // Tool::spec() and the per-tool validation caches remain live as before.
-    tools: Arc<HashMap<String, ToolEntry>>,
-    schema_caches: Arc<HashMap<String, Arc<crate::domain::tool_validation::ToolSchemaCache>>>,
+    // One shared catalog owns both the tool and its bounded schema cache.
+    // Tool::spec() stays live; registration detaches only the updated catalog.
+    tools: Arc<HashMap<String, RegisteredTool>>,
 }
 
 impl ToolRegistry {
@@ -312,14 +317,10 @@ impl ToolRegistry {
             .tools
             .get(name)
             .ok_or_else(|| anyhow!("unknown tool: {name}"))?;
-        let cache = registry
-            .schema_caches
-            .get(name)
-            .expect("registered tool schema cache");
         self.register_arc_with_cache(
-            entry.source.clone(),
-            Arc::clone(&entry.tool),
-            Arc::clone(cache),
+            entry.entry.source.clone(),
+            Arc::clone(&entry.entry.tool),
+            Arc::clone(&entry.schema_cache),
         )
     }
 
@@ -343,14 +344,15 @@ impl ToolRegistry {
                 "duplicate tool registration: {} from {} conflicts with {}",
                 spec.name,
                 source.label(),
-                existing.source.label()
+                existing.entry.source.label()
             ));
         }
         cache.validator(&spec).map_err(anyhow::Error::msg)?;
         if let Some(command) = tool.user_command() {
             super::validate_command_name(&command.name)?;
             anyhow::ensure!(
-                !self.tools.values().any(|entry| entry
+                !self.tools.values().any(|registered| registered
+                    .entry
                     .tool
                     .user_command()
                     .is_some_and(|other| other.name == command.name)),
@@ -368,29 +370,37 @@ impl ToolRegistry {
                 return Err(anyhow!("invalid command tool: {error}"));
             }
         }
-        Arc::make_mut(&mut self.schema_caches).insert(spec.name.clone(), cache);
-        Arc::make_mut(&mut self.tools).insert(spec.name, ToolEntry { source, tool });
+        Arc::make_mut(&mut self.tools).insert(
+            spec.name,
+            RegisteredTool {
+                entry: ToolEntry { source, tool },
+                schema_cache: cache,
+            },
+        );
         Ok(())
     }
 
     /// Validate fresh arguments against the caller's current captured spec.
     /// Cached schema compilation is not visibility or execution authority.
     pub fn validate_call_args(&self, call: &ToolCall, spec: &ToolSpec) -> Option<String> {
-        match self.schema_caches.get(&call.name) {
-            Some(cache) => cache.validate_call_args(call, spec),
+        match self.tools.get(&call.name) {
+            Some(registered) => registered.schema_cache.validate_call_args(call, spec),
             None => crate::domain::validate_tool_call_args(call, spec),
         }
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        self.tools.get(name).map(|entry| entry.tool.clone())
+        self.tools
+            .get(name)
+            .map(|registered| Arc::clone(&registered.entry.tool))
     }
 
     pub fn user_commands(&self) -> Vec<(super::ToolUserCommand, String)> {
         let mut commands = self
             .tools
             .values()
-            .filter_map(|entry| {
+            .filter_map(|registered| {
+                let entry = &registered.entry;
                 entry
                     .tool
                     .user_command()
@@ -402,14 +412,21 @@ impl ToolRegistry {
     }
 
     pub fn entry(&self, name: &str) -> Option<ToolEntry> {
-        self.tools.get(name).cloned()
+        self.tools
+            .get(name)
+            .map(|registered| registered.entry.clone())
     }
 
     pub fn specs(&self) -> Vec<ToolSpec> {
         let mut entries = self
             .tools
             .values()
-            .map(|entry| (entry.tool.spec(), entry.source.label()))
+            .map(|registered| {
+                (
+                    registered.entry.tool.spec(),
+                    registered.entry.source.label(),
+                )
+            })
             .collect::<Vec<_>>();
         entries.sort_by(|(left, left_source), (right, right_source)| {
             left.name
@@ -423,7 +440,12 @@ impl ToolRegistry {
         let mut entries = self
             .tools
             .values()
-            .map(|entry| (entry.source.clone(), entry.tool.spec()))
+            .map(|registered| {
+                (
+                    registered.entry.source.clone(),
+                    registered.entry.tool.spec(),
+                )
+            })
             .collect::<Vec<_>>();
         entries.sort_by(|(left_source, left), (right_source, right)| {
             left.name

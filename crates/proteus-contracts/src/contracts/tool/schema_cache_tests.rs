@@ -34,14 +34,14 @@ fn registry(schema: Value) -> (ToolRegistry, Arc<Mutex<ToolSpec>>) {
 fn reselection_shares_compilation_but_does_not_freeze_dynamic_specs() {
     let (source, state) = registry(json!({"type": "integer", "minimum": 1}));
     let original = source.spec("probe").unwrap();
-    let cache = &source.schema_caches["probe"];
+    let cache = &source.tools["probe"].schema_cache;
     let compiled = cache.validator(&original).unwrap();
     let cloned = source.clone();
-    assert!(Arc::ptr_eq(cache, &cloned.schema_caches["probe"]));
+    assert!(Arc::ptr_eq(cache, &cloned.tools["probe"].schema_cache));
 
     let mut selected = ToolRegistry::new();
     selected.register_from(&source, "probe").unwrap();
-    assert!(Arc::ptr_eq(cache, &selected.schema_caches["probe"]));
+    assert!(Arc::ptr_eq(cache, &selected.tools["probe"].schema_cache));
     assert!(Arc::ptr_eq(&compiled, &cache.validator(&original).unwrap()));
 
     {
@@ -73,8 +73,8 @@ fn independent_registrations_do_not_share_by_name_and_duplicates_still_fail() {
     let (source, _) = registry(json!({"type": "integer"}));
     let (other, _) = registry(json!({"type": "string"}));
     assert!(!Arc::ptr_eq(
-        &source.schema_caches["probe"],
-        &other.schema_caches["probe"]
+        &source.tools["probe"].schema_cache,
+        &other.tools["probe"].schema_cache
     ));
     let call = ToolCall::new("call", "probe", json!(2));
     assert!(
@@ -120,6 +120,7 @@ fn registration_after_clone_keeps_catalogs_independent_and_specs_live() {
     let (mut original, probe) = registry(json!({"type": "integer", "minimum": 1}));
     let mut selected = original.clone();
     let snapshot = selected.clone();
+    assert!(Arc::ptr_eq(&snapshot.tools, &selected.tools));
 
     let new_tool = |name: &str, schema: Value| {
         ChangingTool(Arc::new(Mutex::new(ToolSpec::new(
@@ -146,6 +147,7 @@ fn registration_after_clone_keeps_catalogs_independent_and_specs_live() {
     assert_eq!(names(&original), ["original_only", "probe"]);
     assert_eq!(names(&selected), ["probe", "selected_only"]);
     assert_eq!(names(&snapshot), ["probe"]);
+    assert!(!Arc::ptr_eq(&snapshot.tools, &selected.tools));
     assert!(snapshot.get("selected_only").is_none());
     assert!(selected.get("original_only").is_none());
 
@@ -185,8 +187,8 @@ fn registration_after_clone_keeps_catalogs_independent_and_specs_live() {
     assert_eq!(names(&original), ["original_only", "probe"]);
     assert_eq!(names(&snapshot), ["probe"]);
     assert!(Arc::ptr_eq(
-        &original.schema_caches["original_only"],
-        &selected.schema_caches["original_only"]
+        &original.tools["original_only"].schema_cache,
+        &selected.tools["original_only"].schema_cache
     ));
 
     // Failed registrations are still atomic with respect to every clone.
@@ -200,7 +202,6 @@ fn registration_after_clone_keeps_catalogs_independent_and_specs_live() {
             .is_err()
     );
     assert!(selected.get("invalid").is_none());
-    assert!(!selected.schema_caches.contains_key("invalid"));
     assert_eq!(
         names(&selected),
         ["original_only", "probe", "selected_only"]
