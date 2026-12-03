@@ -8,6 +8,42 @@ use std::{
     path::Path,
 };
 
+#[derive(serde::Serialize)]
+pub(crate) struct ChangesRefs {
+    refs_revision: Option<String>,
+}
+
+/// Graph invalidation uses HEAD and refs, never the index or file contents.
+pub(crate) fn changes_refs(root: &Path) -> anyhow::Result<ChangesRefs> {
+    if !super::repository(root)? {
+        return Ok(ChangesRefs {
+            refs_revision: None,
+        });
+    }
+    let head = super::log::head_hash(root)?;
+    let symbolic = super::command::run(root, &["symbolic-ref", "--quiet", "HEAD"])?;
+    let branch = if symbolic.different {
+        // Git exits 1 when HEAD is detached.
+        None
+    } else {
+        let symbolic = symbolic.checked("symbolic-ref")?;
+        anyhow::ensure!(
+            !symbolic.truncated,
+            "Git HEAD exceeds the revision byte budget"
+        );
+        let name = std::str::from_utf8(&symbolic.bytes)?.trim_end_matches('\n');
+        status_branch(name.strip_prefix("refs/heads/").unwrap_or("(null)")).map(str::to_owned)
+    };
+    Ok(ChangesRefs {
+        refs_revision: Some(refs(root, head.as_deref(), branch.as_deref())?),
+    })
+}
+
+/// The branch label used by Git's porcelain-v2 branch header.
+pub(super) fn status_branch(label: &str) -> Option<&str> {
+    (label != "(detached)").then_some(label)
+}
+
 /// All refs affect branch pickers and graph decorations, even when HEAD does
 /// not move. Reject an incomplete listing instead of caching a partial token.
 pub(super) fn refs(

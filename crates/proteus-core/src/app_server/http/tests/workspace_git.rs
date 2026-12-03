@@ -275,6 +275,7 @@ async fn workspace_git_http_requires_auth_and_explicit_live_session() {
     for endpoint in [
         "/workspace/changes",
         "/workspace/changes/paths",
+        "/workspace/changes/refs",
         "/workspace/diff",
     ] {
         let unauthorized = route_request(
@@ -302,7 +303,12 @@ async fn workspace_git_http_requires_auth_and_explicit_live_session() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body: Value = serde_json::from_slice(&response_bytes(response).await).unwrap();
-        if endpoint.ends_with("diff") {
+        if endpoint.ends_with("/refs") {
+            assert_eq!(
+                body,
+                json!({"refs_revision": changes(root.path())["refs_revision"]})
+            );
+        } else if endpoint.ends_with("diff") {
             assert_eq!(body["kind"], "text");
         } else if endpoint.ends_with("/paths") {
             assert_eq!(

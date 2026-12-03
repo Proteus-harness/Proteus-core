@@ -35,6 +35,45 @@ fn workspace_git_refs_revision_tracks_create_move_delete_with_unchanged_head() {
     }
 }
 
+#[test]
+fn graph_ref_revision_matches_status_without_reading_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let refs = |root: &Path| {
+        serde_json::to_value(super::super::super::workspace::git::changes_refs(root).unwrap())
+            .unwrap()["refs_revision"]
+            .clone()
+    };
+    assert_eq!(refs(root), Value::Null);
+    init(root);
+    assert_eq!(refs(root), changes(root)["refs_revision"]);
+    fs::create_dir(root.join("nested")).unwrap();
+    fs::write(root.join("nested/file"), "initial").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "base"]);
+    let nested = root.join("nested");
+    let initial = refs(root);
+    assert_eq!(refs(&nested), changes(&nested)["refs_revision"]);
+    fs::write(nested.join("file"), "modified").unwrap();
+    fs::write(nested.join("untracked"), "new").unwrap();
+    assert_eq!(refs(&nested), initial);
+
+    git(root, &["update-ref", "refs/remotes/origin/probe", "HEAD"]);
+    assert_ne!(refs(root), initial);
+    assert_eq!(refs(root), changes(root)["refs_revision"]);
+    git(root, &["tag", "main"]);
+    assert_eq!(refs(root), changes(root)["refs_revision"]);
+    git(root, &["pack-refs", "--all", "--prune"]);
+    let attached = refs(root);
+    git(root, &["checkout", "-q", "--detach", "HEAD"]);
+    assert_ne!(refs(root), attached);
+    assert_eq!(refs(root), changes(root)["refs_revision"]);
+    for target in ["refs/tags/main", "refs/heads/(detached)"] {
+        git(root, &["symbolic-ref", "HEAD", target]);
+        assert_eq!(refs(root), changes(root)["refs_revision"], "{target}");
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn workspace_git_http_refuses_matching_clean_and_process_filters() {

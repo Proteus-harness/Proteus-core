@@ -70,6 +70,10 @@ pub(crate) async fn get(
             query_param(query, None)?;
             in_session_root(server_for_query(state, query).await?, git::changes_paths).await?
         }
+        "/workspace/changes/refs" => {
+            query_param(query, None)?;
+            in_session_root(server_for_query(state, query).await?, git::changes_refs).await?
+        }
         "/workspace/branches" => {
             query_param(query, None)?;
             in_session_root(server_for_query(state, query).await?, git::branches).await?

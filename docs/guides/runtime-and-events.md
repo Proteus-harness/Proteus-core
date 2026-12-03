@@ -967,6 +967,7 @@ store; stdio остаётся привязанным к одной session пр�
     Git-бейджа с полями `repository, branch, detached_head, upstream, ahead,
     behind, count, truncated`. Число изменённых путей ограничено тем же
     пределом, что и список панели. Для detached HEAD возвращается короткий hash.
+  - `GET /workspace/changes/refs?session_dir=<path>` — `{refs_revision}`: та же версия ссылок, что в полном статусе, без обхода файлов; вне Git-репозитория `null`.
   - `GET /workspace/changes/paths?session_dir=<path>` — `{repository, entries, truncated}`.
     Записи содержат только `{path, status}` для подсветки дерева. Область и
     лимиты такие же, как у полной выдачи; статистика diff и ревизии не вычисляются.

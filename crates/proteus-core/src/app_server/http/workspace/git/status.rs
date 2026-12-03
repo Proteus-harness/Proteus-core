@@ -340,7 +340,11 @@ impl<T> Scan<T> {
         let (key, value) = header.split_once(' ').unwrap_or((header, ""));
         match key {
             "branch.oid" => self.head_oid = (value != "(initial)").then(|| value.to_owned()),
-            "branch.head" if value != "(detached)" => self.branch = Some(value.to_owned()),
+            "branch.head" => {
+                if let Some(branch) = revision::status_branch(value) {
+                    self.branch = Some(branch.to_owned());
+                }
+            }
             "branch.upstream" => self.upstream = Some(value.to_owned()),
             "branch.ab" => {
                 let (ahead, behind) = value.split_once(' ').context("invalid Git branch.ab")?;
