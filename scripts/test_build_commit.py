@@ -61,7 +61,7 @@ class BuildCommitIntegrationTests(unittest.TestCase):
         self.write_commit("--allow-empty", "-m", "advance fixture")
         return self.git("rev-parse", "--short=12", "HEAD")
 
-    def build(self, *, fresh, revision=None):
+    def build(self, *, fresh, revision):
         result = subprocess.run(
             ["cargo", "build", "--offline", "--locked", "--release",
              "--message-format=json-render-diagnostics"],
@@ -78,9 +78,15 @@ class BuildCommitIntegrationTests(unittest.TestCase):
         output = subprocess.check_output(
             [artifacts[0]["executable"]], cwd=self.checkout, env=self.env, text=True,
         ).strip()
-        expected = revision if revision is not None else self.git("rev-parse", "--short=12", "HEAD")
-        self.assertEqual(output, expected)
-        return output
+        self.assertEqual(output, revision)
+
+    def build_cycle(self, revision=None):
+        # No Git changes between the rebuild and the freshness check.
+        if revision is None:
+            revision = self.git("rev-parse", "--short=12", "HEAD")
+        self.build(fresh=False, revision=revision)
+        self.build(fresh=True, revision=revision)
+        return revision
 
     def loose_ref(self):
         name = self.git("symbolic-ref", "-q", "HEAD")
@@ -99,38 +105,31 @@ class BuildCommitIntegrationTests(unittest.TestCase):
             if parent.exists():
                 parent.rmdir()
             parent = parent.parent
-        self.build(fresh=False)
-        self.build(fresh=True)
+        self.build_cycle()
         revision = self.commit()
         self.assertTrue(loose.is_file())
-        self.build(fresh=False, revision=revision)
-        self.build(fresh=True, revision=revision)
+        self.build_cycle(revision)
 
     def test_loose_to_packed_and_packed_update_refresh_revision(self):
         self.initialize()
-        self.build(fresh=False)
-        self.build(fresh=True)
+        self.build_cycle()
         self.git("pack-refs", "--all", "--prune")
-        self.build(fresh=False)
-        self.build(fresh=True)
+        self.build_cycle()
         revision = self.commit()
         # The new loose ref disappears before Cargo can observe it.
         self.git("pack-refs", "--all", "--prune")
         self.assertFalse(self.loose_ref().exists())
-        self.build(fresh=False, revision=revision)
-        self.build(fresh=True, revision=revision)
+        self.build_cycle(revision)
 
     def test_detached_head_tracks_commit_not_tags_or_unrelated_dirty_files(self):
         self.initialize()
         self.git("checkout", "--detach", "HEAD")
-        revision = self.build(fresh=False)
-        self.build(fresh=True)
+        revision = self.build_cycle()
         self.git("-c", "tag.gpgsign=false", "tag", "version-only")
         (self.checkout / "README.md").write_text("unrelated dirty documentation\n")
         self.build(fresh=True, revision=revision)
         revision = self.commit()
-        self.build(fresh=False, revision=revision)
-        self.build(fresh=True, revision=revision)
+        self.build_cycle(revision)
 
     def test_packed_linked_worktree_tracks_common_ref_and_own_head(self):
         self.initialize(branch="main")
@@ -139,14 +138,11 @@ class BuildCommitIntegrationTests(unittest.TestCase):
         self.checkout = linked
         self.git("pack-refs", "--all", "--prune")
         self.assertFalse(self.loose_ref().exists())
-        self.build(fresh=False)
-        self.build(fresh=True)
+        self.build_cycle()
         revision = self.commit()
-        self.build(fresh=False, revision=revision)
-        self.build(fresh=True, revision=revision)
+        self.build_cycle(revision)
         self.git("checkout", "--detach", "HEAD~1")
-        self.build(fresh=False)
-        self.build(fresh=True)
+        self.build_cycle()
 
     def test_reftable_tracks_shared_refs_and_detached_worktree_head(self):
         help_text = subprocess.run(
@@ -155,23 +151,18 @@ class BuildCommitIntegrationTests(unittest.TestCase):
         if "--ref-format" not in help_text.stdout + help_text.stderr:
             self.skipTest("installed Git has no reftable support")
         self.initialize(branch="main", ref_format="reftable")
-        self.build(fresh=False)
-        self.build(fresh=True)
+        self.build_cycle()
         revision = self.commit()
-        self.build(fresh=False, revision=revision)
-        self.build(fresh=True, revision=revision)
+        self.build_cycle(revision)
         linked = self.root / "linked"
         self.git("worktree", "add", "--detach", str(linked), "HEAD")
         self.checkout = linked
-        self.build(fresh=False)
-        self.build(fresh=True)
+        self.build_cycle()
         revision = self.commit()
-        self.build(fresh=False, revision=revision)
-        self.build(fresh=True, revision=revision)
+        self.build_cycle(revision)
 
     def test_source_without_git_keeps_unknown_revision(self):
-        self.build(fresh=False, revision="unknown")
-        self.build(fresh=True, revision="unknown")
+        self.build_cycle("unknown")
 
 
 if __name__ == "__main__":
