@@ -73,7 +73,7 @@ fn project(
                 turns.push(AppAnalysisTurn {
                     turn_id,
                     number: turns.len() + 1,
-                    prompt_preview: opened.task.text.chars().take(180).collect(),
+                    prompt_preview: prompt_preview(&opened.task.text),
                     started_at_ms: record.timestamp_ms,
                     finished_at_ms: None,
                     status: AppAnalysisTurnStatus::Unsettled,
@@ -107,6 +107,20 @@ fn project(
         turns,
         selected,
     })
+}
+
+fn prompt_preview(text: &str) -> String {
+    const LIMIT: usize = 180;
+    // Keep the scalar limit, but copy the original UTF-8 instead of encoding
+    // each character into a growing string.
+    let end = if text.len() <= LIMIT {
+        text.len()
+    } else {
+        text.char_indices()
+            .nth(LIMIT)
+            .map_or(text.len(), |(end, _)| end)
+    };
+    text[..end].to_owned()
 }
 
 fn turn_details(mut records: Vec<JournalRecord>, turn_id: TurnId) -> Result<AppTurnAnalysis> {
