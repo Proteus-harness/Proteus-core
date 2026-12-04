@@ -5,7 +5,7 @@ use proteus_contracts::app_protocol::settings::{
     SessionSetting, SessionSettingChoice, SessionSettingControl, SessionSettingUpdate,
 };
 
-use super::model_selection::{ModelSelection, SelectionSummary};
+use super::model_selection::{ModelOption, ModelSelection, SelectionSummary};
 use crate::domain::{ModelRef, PermissionMode, ReasoningConfig};
 
 const DEFAULT_EFFORT: &str = "_default";
@@ -71,6 +71,32 @@ pub(super) fn render(
     reasoning: &ReasoningConfig,
     summary: &SelectionSummary,
 ) -> Vec<SessionSetting> {
+    render_selection(
+        mode,
+        active,
+        reasoning,
+        summary
+            .models
+            .iter()
+            .filter(|model| model_visible(model, active))
+            .map(|model| choice(&model.name, &model.label, model.description.clone())),
+        &summary.efforts,
+        summary.error.is_some(),
+    )
+}
+
+fn model_visible(model: &ModelOption, active: &Option<ModelRef>) -> bool {
+    !model.hidden || Some(model.name.as_str()) == active.as_ref().map(|model| model.model.as_str())
+}
+
+fn render_selection(
+    mode: PermissionMode,
+    active: &Option<ModelRef>,
+    reasoning: &ReasoningConfig,
+    models: impl Iterator<Item = SessionSettingChoice>,
+    effort_options: &[String],
+    catalog_failed: bool,
+) -> Vec<SessionSetting> {
     let mut settings = vec![select(
         "mode",
         "Permissions",
@@ -96,35 +122,30 @@ pub(super) fn render(
             Some("Разрешены инструменты чтения и записи; команды, сеть и опасные инструменты запрещены.".into()),
         ));
     }
-    if summary.error.is_some() {
+    if catalog_failed {
         return settings;
     }
-    let models: Vec<_> = summary
-        .models
-        .iter()
-        .filter(|model| {
-            !model.hidden || Some(model.name.as_str()) == active.as_ref().map(|m| m.model.as_str())
-        })
-        .map(|model| choice(&model.name, &model.label, model.description.clone()))
-        .collect();
-    if !models.is_empty() {
+    // Use a separate choice buffer instead of retaining the owned model
+    // catalog's allocation when most entries were hidden.
+    let mut choices = Vec::new();
+    choices.extend(models);
+    if !choices.is_empty() {
         settings.push(select(
             "model",
             "Model",
             "model",
             active.as_ref().map(|m| m.model.clone()).unwrap_or_default(),
-            models,
+            choices,
         ));
     }
-    if !summary.efforts.is_empty() {
+    if !effort_options.is_empty() {
         let mut efforts = vec![choice(
             DEFAULT_EFFORT,
             "Default",
             Some("Let the provider choose the reasoning effort".into()),
         )];
         efforts.extend(
-            summary
-                .efforts
+            effort_options
                 .iter()
                 .map(|effort| choice(format!("effort:{effort}"), effort, None)),
         );
@@ -152,7 +173,13 @@ pub(super) async fn compose(
     reasoning: &ReasoningConfig,
     summary: &SelectionSummary,
 ) -> Vec<SessionSetting> {
-    let mut settings = render(mode, active, reasoning, summary);
+    with_behavior(server, render(mode, active, reasoning, summary)).await
+}
+
+async fn with_behavior(
+    server: &super::AppServerHandle,
+    mut settings: Vec<SessionSetting>,
+) -> Vec<SessionSetting> {
     if let Some(behavior) = super::session_behavior::setting(server).await {
         settings.insert(0, behavior);
     }
@@ -166,14 +193,19 @@ impl super::AppServerHandle {
             reasoning,
             summary,
         } = self.model_selection().await;
-        compose(
-            self,
+        let settings = render_selection(
             self.permission_mode().await,
             &active,
             &reasoning,
-            &summary,
-        )
-        .await
+            summary
+                .models
+                .into_iter()
+                .filter(|model| model_visible(model, &active))
+                .map(|model| choice(model.name, model.label, model.description)),
+            &summary.efforts,
+            summary.error.is_some(),
+        );
+        with_behavior(self, settings).await
     }
 
     pub async fn set_session_setting(&self, update: SessionSettingUpdate) -> Result<()> {
