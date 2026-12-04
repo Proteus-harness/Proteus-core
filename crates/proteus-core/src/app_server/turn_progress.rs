@@ -432,13 +432,7 @@ impl TurnProgress {
             return;
         };
         let text = result.map(tool_result_text);
-        update_tool(
-            tool,
-            status,
-            text.as_deref(),
-            result.map(|r| &r.metadata),
-            compact,
-        );
+        update_tool(tool, status, text, result.map(|r| &r.metadata), compact);
     }
 
     fn background_agent_parent_is_running(&self, description: Option<&str>) -> bool {
@@ -558,14 +552,18 @@ fn tool_result_text(result: &ToolResult) -> Cow<'_, str> {
 fn update_tool(
     tool: &mut AppTranscriptTool,
     status: &str,
-    result: Option<&str>,
+    result: Option<Cow<'_, str>>,
     metadata: Option<&serde_json::Value>,
     compact: bool,
 ) {
     tool.status = status.to_owned();
     if let Some(result) = result {
-        // Copy the retained prefix, without keeping a full result's allocation.
-        tool.result = Some(truncate_utf8(result, MAX_SUBAGENT_TOOL_RESULT_BYTES).to_owned());
+        tool.result = Some(match result {
+            Cow::Borrowed(text) => truncate_utf8(text, MAX_SUBAGENT_TOOL_RESULT_BYTES).to_owned(),
+            // The structured formatter already bounded this text. Move the
+            // prefix into the card without retaining the writer's spare space.
+            Cow::Owned(text) => text.into_boxed_str().into_string(),
+        });
     }
     if let Some(metadata) = metadata {
         if let Some(value) = metadata.get("tool_terminal") {
