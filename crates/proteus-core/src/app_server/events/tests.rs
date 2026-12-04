@@ -13,9 +13,15 @@ async fn pending_queue_refresh_reaches_new_and_existing_subscribers() {
 
     // No yield yet: the late subscription must synchronize the queue itself.
     let mut late = publisher.subscribe_pending();
-    assert_eq!(first.borrow_and_update().seq, 1);
+    assert!(matches!(
+        &**first.borrow_and_update(),
+        AppServerEvent::PendingRequestsUpdated { snapshot } if snapshot.seq == 1
+    ));
     {
-        let snapshot = late.borrow_and_update();
+        let event = late.borrow_and_update();
+        let AppServerEvent::PendingRequestsUpdated { snapshot } = &**event else {
+            panic!("expected pending requests update");
+        };
         let row = &snapshot.queued_user_messages[0];
         assert_eq!(
             (row.message_id, row.text.as_str(), row.image_count),

@@ -23,7 +23,7 @@ struct Inner {
     output: EventOutput,
     view: Mutex<SessionView>,
     pending: Mutex<Pending>,
-    updates: watch::Sender<AppPendingRequests>,
+    updates: watch::Sender<Arc<AppServerEvent>>,
     queue: Option<watch::Receiver<QueuedMessagesSnapshot>>,
     binding_refresh: Mutex<binding_refresh::State>,
 }
@@ -42,13 +42,21 @@ struct Pending {
     queue_revision: u64,
 }
 
+impl Pending {
+    fn shared_event(&self) -> Arc<AppServerEvent> {
+        Arc::new(AppServerEvent::PendingRequestsUpdated {
+            snapshot: Box::new(self.snapshot.clone()),
+        })
+    }
+}
+
 /// Both transports receive initial pending and session snapshots. Session
 /// events already included in a snapshot are discarded; overflow triggers a
 /// fresh baseline. Pending updates use an independent watch projection.
 pub(crate) struct AppSubscription {
     publisher: AppEventPublisher,
     events: broadcast::Receiver<SequencedEvent>,
-    pending: watch::Receiver<AppPendingRequests>,
+    pending: watch::Receiver<Arc<AppServerEvent>>,
     initial: bool,
     resync: bool,
     seq: u64,
@@ -67,7 +75,7 @@ impl AppSubscription {
     pub(crate) async fn recv_shared(&mut self) -> anyhow::Result<Arc<AppServerEvent>> {
         if self.initial {
             self.initial = false;
-            return Ok(Arc::new(self.pending_event()));
+            return Ok(self.pending_event());
         }
         loop {
             if self.resync {
@@ -82,7 +90,7 @@ impl AppSubscription {
                 biased;
                 changed = self.pending.changed() => {
                     changed?;
-                    return Ok(Arc::new(self.pending_event()));
+                    return Ok(self.pending_event());
                 }
                 event = self.events.recv() => match event {
                     Ok(event) if event.seq > self.seq || matches!(&*event.event, AppServerEvent::Shutdown) => {
@@ -100,10 +108,8 @@ impl AppSubscription {
         }
     }
 
-    fn pending_event(&mut self) -> AppServerEvent {
-        AppServerEvent::PendingRequestsUpdated {
-            snapshot: Box::new(self.pending.borrow_and_update().clone()),
-        }
+    fn pending_event(&mut self) -> Arc<AppServerEvent> {
+        self.pending.borrow_and_update().clone()
     }
 }
 
@@ -140,15 +146,18 @@ impl AppEventPublisher {
         queue: Option<watch::Receiver<QueuedMessagesSnapshot>>,
         output: EventOutput,
     ) -> Self {
-        let snapshot = AppPendingRequests::new(session_id, Uuid::new_v4().to_string());
+        let pending = Pending {
+            snapshot: AppPendingRequests::new(session_id, Uuid::new_v4().to_string()),
+            queue_revision: 0,
+        };
         let publisher = Self(Arc::new(Inner {
             output,
-            view: Mutex::new(SessionView::new(session_id, snapshot.stream_id.clone())),
-            pending: Mutex::new(Pending {
-                snapshot: snapshot.clone(),
-                queue_revision: 0,
-            }),
-            updates: watch::channel(snapshot).0,
+            view: Mutex::new(SessionView::new(
+                session_id,
+                pending.snapshot.stream_id.clone(),
+            )),
+            updates: watch::channel(pending.shared_event()).0,
+            pending: Mutex::new(pending),
             queue: queue.clone(),
             binding_refresh: Mutex::new(binding_refresh::State::default()),
         }));
@@ -215,7 +224,7 @@ impl AppEventPublisher {
         }
     }
 
-    pub(super) fn subscribe_pending(&self) -> watch::Receiver<AppPendingRequests> {
+    fn subscribe_pending(&self) -> watch::Receiver<Arc<AppServerEvent>> {
         drop(self.current_pending());
         self.0.updates.subscribe()
     }
@@ -406,9 +415,9 @@ impl AppEventPublisher {
             .seq
             .checked_add(1)
             .expect("pending sequence");
-        // Complete snapshots need only one retained value, regardless of
-        // subscriber speed. Intermediate revisions can safely be coalesced.
-        self.0.updates.send_replace(pending.snapshot.clone());
+        // Coalesce intermediate revisions in the watch and share each
+        // immutable payload across subscribers instead of copying on receive.
+        self.0.updates.send_replace(pending.shared_event());
     }
 }
 
