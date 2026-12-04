@@ -38,6 +38,8 @@ impl EventSink for JsonlEventStore {
         }
 
         let mut line = serde_json::to_vec(&envelope)?;
+        // Only the encoded bytes are needed across the asynchronous file operations.
+        drop(envelope);
         line.push(b'\n');
 
         let mut file = OpenOptions::new()
