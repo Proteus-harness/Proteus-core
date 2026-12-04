@@ -91,19 +91,32 @@ pub(crate) fn summarize_context_history(messages: &[CanonicalMessage]) -> AppCon
     summary
 }
 
-pub(super) fn summarize_plain_history<'a>(
-    messages: impl ExactSizeIterator<Item = (&'a MessageRole, &'a str)>,
-) -> AppContextHistorySummary {
-    let mut summary = AppContextHistorySummary::default();
-    summary.messages = messages.len();
-    let fixed = NULL_JSON_BYTES + 4;
-    let mut bytes = 0usize;
-    for (role, text) in messages {
-        note_role(&mut summary, role);
-        bytes += fixed + text.len();
+/// Counts over authoritative one-text-part rows as their compact owners are built.
+pub(super) struct PlainHistoryContext {
+    summary: AppContextHistorySummary,
+    bytes: usize,
+}
+
+impl PlainHistoryContext {
+    pub(super) fn new(messages: usize) -> Self {
+        Self {
+            summary: AppContextHistorySummary {
+                messages,
+                ..Default::default()
+            },
+            bytes: 0,
+        }
     }
-    summary.estimated_tokens = estimate_tokens_from_bytes(bytes);
-    summary
+
+    pub(super) fn observe(&mut self, role: &MessageRole, text_bytes: usize) {
+        note_role(&mut self.summary, role);
+        self.bytes += NULL_JSON_BYTES + 4 + text_bytes;
+    }
+
+    pub(super) fn finish(mut self) -> AppContextHistorySummary {
+        self.summary.estimated_tokens = estimate_tokens_from_bytes(self.bytes);
+        self.summary
+    }
 }
 
 fn note_role(summary: &mut AppContextHistorySummary, role: &MessageRole) {

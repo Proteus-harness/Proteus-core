@@ -1,4 +1,5 @@
 //! Startup-only owner for the independently validated canonical conversation.
+use super::super::super::context_summary::PlainHistoryContext;
 use super::super::{RemoteSessionStore, plain_history::PlainHistoryMessage};
 use super::cache::{self, RemoteCacheSource, Section};
 use crate::model_standard::CanonicalMessage;
@@ -10,6 +11,7 @@ pub(super) enum StartupHistory {
     Plain {
         rows: Vec<PlainHistoryMessage>,
         scratch: CanonicalMessage,
+        context_summary: AppContextHistorySummary,
     },
 }
 
@@ -27,13 +29,24 @@ impl StartupHistory {
         if rows.try_reserve_exact(history.len()).is_err() {
             return Self::Full(history);
         }
+        let mut context = PlainHistoryContext::new(history.len());
+        let mut keep = |message: &mut CanonicalMessage| {
+            let row = PlainHistoryMessage::take_from(message);
+            let (role, text) = row.role_and_text();
+            context.observe(role, text.len());
+            rows.push(row);
+        };
         let mut donor = history.into_iter();
         let mut scratch = donor.next().expect("nonempty plain canonical history");
-        rows.push(PlainHistoryMessage::take_from(&mut scratch));
+        keep(&mut scratch);
         for mut message in donor {
-            rows.push(PlainHistoryMessage::take_from(&mut message));
+            keep(&mut message);
         }
-        Self::Plain { rows, scratch }
+        Self::Plain {
+            rows,
+            scratch,
+            context_summary: context.finish(),
+        }
     }
 
     pub(super) fn len(&self) -> usize {
@@ -47,7 +60,7 @@ impl StartupHistory {
         let hash = crate::core::history_message_sha256;
         match self {
             Self::Full(rows) => rows.iter().map(hash).collect(),
-            Self::Plain { rows, scratch } => rows
+            Self::Plain { rows, scratch, .. } => rows
                 .iter_mut()
                 .map(|row| row.with_typed_digest_row(scratch, hash))
                 .collect(),
@@ -64,11 +77,9 @@ impl StartupHistory {
     pub(super) fn context_summary(&self) -> AppContextHistorySummary {
         match self {
             Self::Full(rows) => crate::core::summarize_context_history(rows),
-            Self::Plain { rows, .. } => {
-                super::super::super::context_summary::summarize_plain_history(
-                    rows.iter().map(PlainHistoryMessage::role_and_text),
-                )
-            }
+            Self::Plain {
+                context_summary, ..
+            } => context_summary.clone(),
         }
     }
 
