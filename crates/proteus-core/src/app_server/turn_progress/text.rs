@@ -1,6 +1,17 @@
 //! Separate answer and readable reasoning rows retain the same canonical item id.
 use super::{AppTranscriptMessage, TurnProgress};
 
+// Completion replaces (rather than extends) the streamed value. Reuse its
+// existing allocation when possible, but don't retain slack from the stream.
+fn replace_final_text(current: &mut String, text: &str) {
+    if text.len() <= current.capacity() {
+        text.clone_into(current);
+        current.shrink_to_fit();
+    } else {
+        *current = text.to_owned();
+    }
+}
+
 impl TurnProgress {
     fn text_row_index(&self, id: crate::domain::MessageId, role: &str) -> Option<usize> {
         // Each item has at most one answer and one reasoning row. These
@@ -25,7 +36,7 @@ impl TurnProgress {
         if let Some(index) = self.text_row_index(message_id, "assistant") {
             let message = &mut self.messages[index];
             if completed {
-                message.text = text.to_owned();
+                replace_final_text(&mut message.text, text);
             } else {
                 message.text.push_str(text);
             }
@@ -77,7 +88,7 @@ impl TurnProgress {
                 };
                 message.text.push_str(&text[overlap..]);
             } else {
-                message.text = text.to_owned();
+                replace_final_text(&mut message.text, text);
             }
             message.streaming = offset.is_some();
             return;
