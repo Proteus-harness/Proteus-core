@@ -95,24 +95,23 @@ impl Projection {
                 )))
             }
             Event::ToolFinished { result } => {
-                self.tools.remove(&result.call_id.to_string());
+                self.tools.remove(result.call_id.as_str());
                 let plan = super::tool_updates::plan(&result);
-                let text = result
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| result.output.clone());
+                let id = result.call_id.to_string();
+                let status = if result.ok {
+                    ToolCallStatus::Completed
+                } else {
+                    ToolCallStatus::Failed
+                };
+                let (text, raw_output) = finished_tool_output(result)?;
                 let update = SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-                    result.call_id.to_string(),
+                    id,
                     ToolCallUpdateFields::new()
-                        .status(if result.ok {
-                            ToolCallStatus::Completed
-                        } else {
-                            ToolCallStatus::Failed
-                        })
+                        .status(status)
                         .content(vec![ToolCallContent::Content(Content::new(
                             ContentBlock::Text(TextContent::new(text)),
                         ))])
-                        .raw_output(serde_json::to_value(result).map_err(super::internal)?),
+                        .raw_output(raw_output),
                 ));
                 return Ok(std::iter::once(update).chain(plan).collect());
             }
@@ -191,6 +190,16 @@ impl Projection {
             })
             .collect()
     }
+}
+
+fn finished_tool_output(result: crate::domain::ToolResult) -> Result<(String, serde_json::Value)> {
+    let selected = result.error.as_ref().unwrap_or(&result.output);
+    // Keep the borrowed-copy path for oversized inputs. Instead of copying a
+    // tight string, move it after serializing the separate raw output.
+    let compact = (selected.len() != selected.capacity()).then(|| selected.clone());
+    let raw = serde_json::to_value(&result).map_err(super::internal)?;
+    let text = compact.unwrap_or_else(|| result.error.unwrap_or(result.output));
+    Ok((text, raw))
 }
 
 /// Append the verified new bytes and return just those bytes for the ACP update.
