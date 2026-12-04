@@ -103,9 +103,12 @@ impl RunRegistry {
     }
     fn publish(&self, server: &AppServerHandle) {
         self.publish_worker_idle();
-        let _ = server.events.send(AppServerEvent::ExecutionUpdated {
-            execution: self.snapshot(),
-        });
+        // Process peers never consume this display-only event.
+        if server.events.projects_transcript() {
+            let _ = server.events.send(AppServerEvent::ExecutionUpdated {
+                execution: self.snapshot(),
+            });
+        }
     }
 }
 
