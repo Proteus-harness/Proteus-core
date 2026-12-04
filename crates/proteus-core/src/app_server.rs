@@ -83,6 +83,13 @@ pub use proteus_contracts::app_protocol::{
 
 use proteus_contracts::app_protocol::AppTranscriptPage;
 
+// Borrow the existing event envelope in both client serializers.
+#[derive(serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WireEvent<'a> {
+    Event { event: &'a AppServerEvent },
+}
+
 fn command_response(id: Option<String>, result: Result<Option<serde_json::Value>>) -> StdioOutput {
     match result {
         Ok(output) => StdioOutput::Response {
@@ -535,7 +542,7 @@ impl AgentAppServer {
         cwd: PathBuf,
         config_path: Option<&Path>,
         parent_session_id: crate::domain::SessionId,
-        peer_output: Option<&tokio::sync::mpsc::Sender<StdioOutput>>,
+        peer_output: Option<&tokio::sync::mpsc::Sender<stdio::WriterOutput>>,
     ) -> Result<AppServerHandle> {
         Box::pin(Self::launch_inner(
             config,
@@ -720,7 +727,7 @@ impl AgentAppServer {
         resumed_session: Option<crate::core::PreparedSession>,
         parent_session_id: Option<crate::domain::SessionId>,
         storage: Option<StorageService>,
-        peer_output: Option<&tokio::sync::mpsc::Sender<StdioOutput>>,
+        peer_output: Option<&tokio::sync::mpsc::Sender<stdio::WriterOutput>>,
         preview: Option<ResumePreview>,
     ) -> Result<AppServerHandle> {
         if let Some(session_store) = resumed_session.as_ref() {

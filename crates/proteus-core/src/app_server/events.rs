@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
 
-use super::{AppPendingRequests, AppQueuedUserMessage, AppServerEvent, StdioOutput};
+use super::{
+    AppPendingRequests, AppQueuedUserMessage, AppServerEvent, StdioOutput, stdio::WriterOutput,
+};
 
 mod binding_refresh;
 mod session;
@@ -32,7 +34,7 @@ enum EventOutput {
         sequenced: broadcast::Sender<SequencedEvent>,
         capacity: usize,
     },
-    ProcessPeer(Mutex<Option<mpsc::WeakSender<StdioOutput>>>),
+    ProcessPeer(Mutex<Option<mpsc::WeakSender<WriterOutput>>>),
 }
 
 struct Pending {
@@ -57,6 +59,7 @@ impl AppSubscription {
         self.resync = true;
     }
 
+    #[cfg(test)]
     pub(crate) async fn recv(&mut self) -> anyhow::Result<AppServerEvent> {
         self.recv_shared().await.map(Arc::unwrap_or_clone)
     }
@@ -123,7 +126,7 @@ impl AppEventPublisher {
 
     pub(super) fn for_process_peer(
         session_id: SessionId,
-        output: &mpsc::Sender<StdioOutput>,
+        output: &mpsc::Sender<WriterOutput>,
     ) -> Self {
         Self::with_output(
             session_id,
@@ -276,9 +279,9 @@ impl AppEventPublisher {
                 let route = output.lock().expect("process peer output lock");
                 if route.is_some() {
                     // Retiring a session fences writers that were waiting for space.
-                    permit.send(StdioOutput::Event {
+                    permit.send(WriterOutput::Owned(StdioOutput::Event {
                         event: Box::new(event),
-                    });
+                    }));
                 }
                 Ok(())
             }

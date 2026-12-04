@@ -10,7 +10,7 @@ use hyper::{
 };
 
 use super::{HttpAppState, HttpResponse};
-use crate::app_server::{AppServerEvent, command_response};
+use crate::app_server::{AppServerEvent, WireEvent, command_response};
 
 const SSE_HEARTBEAT_SECS: u64 = 15;
 
@@ -107,13 +107,7 @@ fn catalog_update_frame() -> Frame<Bytes> {
 }
 
 pub(super) fn encode_sse_event(event: &AppServerEvent) -> Bytes {
-    // Mirror StdioOutput::Event while borrowing from the broadcast ring.
-    #[derive(serde::Serialize)]
-    #[serde(tag = "type", rename_all = "snake_case")]
-    enum Output<'a> {
-        Event { event: &'a AppServerEvent },
-    }
-    encode_sse_output(&Output::Event { event })
+    encode_sse_output(&WireEvent::Event { event })
 }
 
 pub(super) fn encode_sse_output(output: &impl serde::Serialize) -> Bytes {

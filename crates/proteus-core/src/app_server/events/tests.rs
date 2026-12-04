@@ -122,7 +122,7 @@ async fn process_peer_interactions_wait_for_the_writer_and_cannot_cross_rotation
     assert!(futures_util::poll!(&mut input).is_pending());
     assert!(matches!(
         stdout.recv().await,
-        Some(StdioOutput::Event { event })
+        Some(WriterOutput::Owned(StdioOutput::Event { event }))
             if matches!(event.as_ref(), AppServerEvent::Runtime { envelope }
                 if matches!(&envelope.event, Event::TurnStarted { .. }))
     ));
@@ -134,7 +134,7 @@ async fn process_peer_interactions_wait_for_the_writer_and_cannot_cross_rotation
     events.detach_process_peer();
     assert!(matches!(
         stdout.recv().await,
-        Some(StdioOutput::Event { event }) if matches!(*event, AppServerEvent::UserInputRequested { .. })
+        Some(WriterOutput::Owned(StdioOutput::Event { event })) if matches!(*event, AppServerEvent::UserInputRequested { .. })
     ));
     retired.await.unwrap();
     assert!(matches!(

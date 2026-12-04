@@ -1,17 +1,18 @@
 //! A stdio connection can rotate its idle durable runtime without replacing
 //! the OS process. The previous event bridge is joined before shutdown.
 
-use std::sync::Arc;
-
 use anyhow::{Context, Result};
 use proteus_contracts::app_protocol::AppSubagentSession;
 use tokio::{sync::mpsc, task::JoinHandle};
 
-use super::super::{AppServerEvent, AppServerHandle, StdioOutput};
+use super::{
+    super::{AppServerEvent, AppServerHandle},
+    WriterOutput,
+};
 
 pub(super) async fn start_bridge(
     server: &AppServerHandle,
-    output: &mpsc::Sender<StdioOutput>,
+    output: &mpsc::Sender<WriterOutput>,
 ) -> Result<(Option<JoinHandle<()>>, AppSubagentSession)> {
     if !server.events.projects_transcript() {
         server.start_session().await?;
@@ -34,9 +35,7 @@ pub(super) async fn start_bridge(
                 if matches!(envelope.event, crate::domain::Event::SessionStarted { .. })) =>
             {
                 output
-                    .send(StdioOutput::Event {
-                        event: Box::new(Arc::unwrap_or_clone(event.event)),
-                    })
+                    .send(WriterOutput::SharedEvent(event.event))
                     .await
                     .context("stdio output closed during session bootstrap")?;
                 break;
@@ -48,20 +47,14 @@ pub(super) async fn start_bridge(
     }
     let output = output.clone();
     let bridge = tokio::spawn(async move {
-        while let Ok(event) = events.recv().await {
-            if matches!(&event, AppServerEvent::Runtime { envelope }
+        while let Ok(event) = events.recv_shared().await {
+            if matches!(event.as_ref(), AppServerEvent::Runtime { envelope }
                 if matches!(envelope.event, crate::domain::Event::SessionStarted { .. }))
             {
                 continue;
             }
-            let stop = matches!(event, AppServerEvent::Shutdown);
-            if output
-                .send(StdioOutput::Event {
-                    event: Box::new(event),
-                })
-                .await
-                .is_err()
-            {
+            let stop = matches!(event.as_ref(), AppServerEvent::Shutdown);
+            if output.send(WriterOutput::SharedEvent(event)).await.is_err() {
                 break;
             }
             if stop {

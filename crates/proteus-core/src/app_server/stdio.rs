@@ -1,6 +1,7 @@
 use std::{path::PathBuf, sync::Arc};
 
 use anyhow::Result;
+use serde::{Serialize, Serializer};
 use serde_json::Value;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt},
@@ -9,12 +10,28 @@ use tokio::{
 
 use crate::{contracts::CancellationToken, core::AppConfig};
 
-use super::{StdioOutput, StdioRequest};
+use super::{AppServerEvent, StdioOutput, StdioRequest, WireEvent};
 use super::{queued_messages::queued_response, runs::SendDispatch};
 
 mod session;
 
 const STDIO_RETAINED_LINE_LIMIT: usize = 4 * 1024;
+
+// A session subscriber already owns immutable event data. Keep that owner
+// through the bounded queue instead of copying it into an owned wire envelope.
+pub(super) enum WriterOutput {
+    Owned(StdioOutput),
+    SharedEvent(Arc<AppServerEvent>),
+}
+
+impl Serialize for WriterOutput {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Owned(output) => output.serialize(serializer),
+            Self::SharedEvent(event) => WireEvent::Event { event }.serialize(serializer),
+        }
+    }
+}
 
 pub async fn run_stdio_app_server(
     config: AppConfig,
@@ -26,7 +43,7 @@ pub async fn run_stdio_app_server(
 ) -> Result<()> {
     let original_config = Arc::new(config);
     let original_cwd = cwd.clone();
-    let (output_tx, mut output_rx) = mpsc::channel::<StdioOutput>(256);
+    let (output_tx, mut output_rx) = mpsc::channel::<WriterOutput>(256);
     let peer_output = (parent_session_id.is_some()
         && std::env::var_os(crate::core::PROCESS_PEER_EVENTS_ENV).as_deref()
             == Some(std::ffi::OsStr::new("1")))
@@ -440,9 +457,11 @@ fn parse_stdio_line(line: &str) -> Option<serde_json::Result<StdioRequest>> {
 }
 
 async fn send_stdio_response(
-    output_tx: &mpsc::Sender<StdioOutput>,
+    output_tx: &mpsc::Sender<WriterOutput>,
     id: Option<String>,
     result: Result<Option<Value>>,
 ) {
-    let _ = output_tx.send(super::command_response(id, result)).await;
+    let _ = output_tx
+        .send(WriterOutput::Owned(super::command_response(id, result)))
+        .await;
 }
