@@ -433,9 +433,14 @@ pub(super) fn load_named_transcript_turns(
     store: &RemoteSessionStore,
     revision: &str,
 ) -> Option<AppTranscriptTurns> {
-    let (checked, verified_revision) = checked_header_at_revision(store, revision)?;
+    // Only this transcript and its source are needed after header checks.
+    let (section, source, verified_revision) = {
+        let (CheckedHeader(header), verified_revision) =
+            checked_header_at_revision(store, revision)?;
+        (header.transcript, header.source, verified_revision)
+    };
     let key = format!("display-turns-v1-{revision}");
-    let total = checked.0.transcript.rows;
+    let total = section.rows;
     if let Some(turns) = read_value(store, &key)
         .and_then(|value| serde_json::from_value::<AppTranscriptTurns>(value).ok())
         && turns.revision == revision
@@ -452,19 +457,17 @@ pub(super) fn load_named_transcript_turns(
         user_rows: Vec::new(),
     };
     let mut ix = 0;
-    checked
-        .transcript()
-        .visit_full(store, |row: AppTranscriptMessage| {
-            if row.role == "user" {
-                turns.user_rows.push(ix);
-            }
-            ix += 1;
-            Some(())
-        })?;
+    CheckedSection(&section).visit_full(store, |row: AppTranscriptMessage| {
+        if row.role == "user" {
+            turns.user_rows.push(ix);
+        }
+        ix += 1;
+        Some(())
+    })?;
     // A retained older revision can still be read if its pages survive.
     // Its source-bound cache write may be rejected after the journal advances.
     if let Some(value) = bounded_value(&turns) {
-        let _ = write_value(store, &checked.0.source, &key, value);
+        let _ = write_value(store, &source, &key, value);
     }
     Some(turns)
 }
