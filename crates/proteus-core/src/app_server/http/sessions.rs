@@ -15,7 +15,7 @@ use crate::core::{
 use super::{
     HttpAppState,
     query::{query_params, required_session_query},
-    state::session_key as canonical_session_key,
+    state::session_key_ref as canonical_session_key,
 };
 use crate::app_server::{
     AppContextMapSnapshot, AppServerHandle, AppSessionActivity, AppSessionSummary,
@@ -46,8 +46,8 @@ pub(super) async fn session_summaries(
 
     if !live.is_empty() {
         for summary in &mut summaries {
-            let session_key = canonical_session_key(summary.session_dir.clone());
-            if let Some((key, server)) = live.get_key_value(&session_key) {
+            let session_key = canonical_session_key(&summary.session_dir);
+            if let Some((key, server)) = live.get_key_value(session_key.as_ref()) {
                 matched_live.insert(key);
                 summary.activity = Some(state.activity_for_server(server).await);
             }

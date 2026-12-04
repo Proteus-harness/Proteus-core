@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex},
@@ -318,5 +319,13 @@ fn app_event_affects_session_activity(event: &AppServerEvent) -> bool {
 }
 
 pub(super) fn session_key(session_dir: PathBuf) -> PathBuf {
-    crate::core::canonicalize_session_dir_path(session_dir.clone()).unwrap_or(session_dir)
+    match session_key_ref(&session_dir) {
+        Cow::Owned(canonical) => canonical,
+        Cow::Borrowed(_) => session_dir,
+    }
+}
+
+pub(super) fn session_key_ref(session_dir: &Path) -> Cow<'_, Path> {
+    crate::core::canonicalize_session_dir_ref(session_dir)
+        .map_or(Cow::Borrowed(session_dir), Cow::Owned)
 }

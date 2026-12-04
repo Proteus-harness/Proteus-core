@@ -6,7 +6,7 @@ use std::{
 
 /// Resolve an existing ancestor without creating missing session directories.
 /// The resulting identity is stable when those directories are materialized.
-pub(super) fn canonicalize_unmaterialized_path(path: &Path) -> Result<PathBuf> {
+pub(crate) fn canonicalize_unmaterialized_path(path: &Path) -> Result<PathBuf> {
     let absolute = std::path::absolute(path)
         .with_context(|| format!("failed to resolve absolute path {}", path.display()))?;
     for ancestor in absolute.ancestors() {

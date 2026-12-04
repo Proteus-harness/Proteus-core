@@ -10,6 +10,7 @@ use std::{
 };
 mod context_summary;
 mod path_identity;
+pub(crate) use path_identity::canonicalize_unmaterialized_path as canonicalize_session_dir_ref;
 pub(crate) mod remote;
 mod workspace_dir;
 pub(crate) use context_summary::summarize_context_history;
@@ -84,7 +85,7 @@ pub async fn delete_workspace_session(
     remote::catalog::delete(service, root, cwd, path).await
 }
 pub fn canonicalize_session_dir_path(path: PathBuf) -> Result<PathBuf> {
-    path_identity::canonicalize_unmaterialized_path(&path)
+    canonicalize_session_dir_ref(&path)
 }
 pub(crate) fn subscribe_catalog_updates() -> tokio::sync::watch::Receiver<u64> {
     remote::catalog::subscribe_updates()
