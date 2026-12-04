@@ -85,9 +85,9 @@ pub fn read_eval_report(
         )
     })?;
     // Projection validation is the corruption/linkage gate shared with resume.
-    let projection = store.load_projection()?;
+    let records = store.load_projection()?.records;
     let mut accumulator = EvalAccumulator::default();
-    for record in &projection.records {
+    for record in &records {
         accumulator.record(record)?;
     }
     Ok(accumulator.finish(store.journal_path()))
