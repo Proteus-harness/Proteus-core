@@ -196,7 +196,10 @@ impl AgentRuntime {
             self.session.thread_id,
             turn_id,
         );
-        let task = AgentTask::new(reserved.text.clone(), self.services.cwd.clone());
+        let task = AgentTask::new(
+            std::mem::take(&mut reserved.text).into_boxed_str(),
+            self.services.cwd.clone(),
+        );
         if cancellation.is_cancelled() {
             return Err(TurnAbort::Canceled.into());
         }
@@ -412,7 +415,7 @@ impl AgentRuntime {
         let workflow_timeout_ms = snapshot.runtime.registry.runtime_config.workflow_timeout_ms;
         let workflow = crate::core::reviewed_workflow::run(
             snapshot.runtime.registry.workflow.as_ref(),
-            task.clone(),
+            task,
             &checkpoint_recorder.initial_history,
             workflow_context,
             Some(checkpoint_recorder.as_ref()),
