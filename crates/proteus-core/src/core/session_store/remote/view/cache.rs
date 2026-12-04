@@ -41,14 +41,21 @@ pub(crate) struct RemoteCacheSource {
 
 impl PartialEq for RemoteCacheSource {
     fn eq(&self, other: &Self) -> bool {
-        self.snapshot.session == other.snapshot.session
-            && self.snapshot.revision == other.snapshot.revision
-            && self.snapshot.content_sha256 == other.snapshot.content_sha256
+        self.matches_snapshot_source(&other.snapshot)
     }
 }
 impl Eq for RemoteCacheSource {}
 
 impl RemoteCacheSource {
+    pub(in crate::core::session_store::remote) fn matches_snapshot_source(
+        &self,
+        snapshot: &StorageSnapshot,
+    ) -> bool {
+        self.snapshot.session == snapshot.session
+            && self.snapshot.revision == snapshot.revision
+            && self.snapshot.content_sha256 == snapshot.content_sha256
+    }
+
     pub(crate) fn read(store: &RemoteSessionStore) -> Option<Self> {
         Self::try_read(store).ok()
     }

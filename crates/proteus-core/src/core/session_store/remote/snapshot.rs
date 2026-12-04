@@ -298,7 +298,7 @@ impl RemoteValidatedRead {
         cached_source: &super::view::RemoteCacheSource,
     ) -> Result<Option<Self>> {
         let source = store.snapshot()?;
-        if super::view::RemoteCacheSource::from_cursor(&source.cursor()) == *cached_source {
+        if cached_source.matches_snapshot_source(source.descriptor()) {
             return Ok(None);
         }
         if let Some(read) = Self::open_projected_display(&store)? {
