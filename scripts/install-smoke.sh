@@ -179,18 +179,14 @@ require_text "spawn_agent" "${output_dir}/collaboration-tools.txt"
 require_text "send_message" "${output_dir}/collaboration-tools.txt"
 require_text "followup_task" "${output_dir}/collaboration-tools.txt"
 
+collaboration_test=process_agents_route_bounded_messages_without_cross_delivery
+peer_surfaces_test=process_peers_derive_distinct_tool_surfaces_from_child_configs
 run_and_capture collaboration-process "${output_dir}/collaboration-process.txt" \
   env PROTEUS_TEST_BINARY="${runtime_home}/current/proteus" python3 "${project_dir}/scripts/test.py" \
   --manifest-path "${project_dir}/Cargo.toml" \
-  -p proteus-core --test process_agent_control \
-  process_agents_route_bounded_messages_without_cross_delivery -- --exact
-require_text "test result: ok" "${output_dir}/collaboration-process.txt"
-
-run_and_capture process-peer-surfaces "${output_dir}/process-peer-surfaces.txt" \
-  env PROTEUS_TEST_BINARY="${runtime_home}/current/proteus" python3 "${project_dir}/scripts/test.py" \
-  --manifest-path "${project_dir}/Cargo.toml" \
-  -p proteus-core --test process_agent_pool \
-  process_peers_derive_distinct_tool_surfaces_from_child_configs -- --exact
-require_text "test result: ok" "${output_dir}/process-peer-surfaces.txt"
+  -p proteus-core --test process_agent_control --test process_agent_pool \
+  -- --exact "${collaboration_test}" "${peer_surfaces_test}"
+require_text "test ${collaboration_test} ... ok" "${output_dir}/collaboration-process.txt"
+require_text "test ${peer_surfaces_test} ... ok" "${output_dir}/collaboration-process.txt"
 
 echo "install smoke passed: isolated install, init, doctor, assembly plan, restricted and safe fake profiles, topology, external Python component, process-agent messaging and peer-owned tool surfaces"
