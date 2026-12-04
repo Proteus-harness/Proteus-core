@@ -124,11 +124,9 @@ fn rebuild_transcript(
     };
     // The final source check needs the rendered transcript, not its validated
     // canonical history and prefix index. Release those owners before worker I/O.
-    let (source, transcript) = store
-        .project_sourced_read_model(named.as_ref(), |snapshot| {
-            journal_transcript_from_source(snapshot, None)
-        })
-        .map(|(source, model, _)| (source, model.transcript))?;
+    let (source, transcript) = store.project_sourced_transcript(named.as_ref(), |snapshot| {
+        journal_transcript_from_source(snapshot, None)
+    })?;
     anyhow::ensure!(
         SourceFingerprint::try_read(store)? == source,
         "history source changed during recovery; refresh the session snapshot"
@@ -174,8 +172,8 @@ pub(super) fn current_transcript(
     match store.fresh_read_transcript() {
         Some(transcript) => Ok(transcript),
         None => store
-            .project_read_model(|source| journal_transcript_from_source(source, None))
-            .map(|model| model.transcript),
+            .project_sourced_transcript(None, |source| journal_transcript_from_source(source, None))
+            .map(|(_, transcript)| transcript),
     }
 }
 

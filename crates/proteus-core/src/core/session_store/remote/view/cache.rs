@@ -608,6 +608,37 @@ pub(super) fn save_model(
     )
 }
 
+// The full-history caller returns only display rows. Preserve the same
+// publication sequence, but let the cache drop canonical rows at last use.
+pub(super) fn save_model_take_transcript(
+    store: &RemoteSessionStore,
+    source: &RemoteCacheSource,
+    model: SessionReadModel,
+) -> Vec<AppTranscriptMessage> {
+    let SessionReadModel {
+        summary,
+        conversation,
+        transcript,
+        usage,
+        prefix,
+    } = model;
+    let _ = save_model_sections(
+        store,
+        source,
+        ReadMetadata {
+            summary: &summary,
+            revision: conversation.revision,
+            usage: &usage,
+        },
+        None,
+        CacheConversation::Owned(StartupHistory::Full(conversation.messages), None),
+        Cow::Owned(conversation.model_context),
+        RowsRef::Full(&transcript),
+        prefix.as_ref().map(CachePrefix::Borrowed),
+    );
+    transcript
+}
+
 /// The cache owns the validated conversation and borrows the rendered rows
 /// from the same immutable projection used by the initial page.
 pub(super) struct StartupProjection {
@@ -636,7 +667,7 @@ impl StartupProjection {
                 usage,
             },
             None,
-            CacheConversation::Owned(self.history, self.context_summary),
+            CacheConversation::Owned(self.history, Some(self.context_summary)),
             Cow::Owned(self.context),
             transcript.rows_ref(),
             self.prefix.map(CachePrefix::Owned),
@@ -726,7 +757,7 @@ struct ReadMetadata<'a> {
 
 enum CacheConversation<'a> {
     Borrowed(&'a [CanonicalMessage]),
-    Owned(StartupHistory, AppContextHistorySummary),
+    Owned(StartupHistory, Option<AppContextHistorySummary>),
 }
 
 impl CacheConversation<'_> {
@@ -777,6 +808,7 @@ fn save_model_sections(
     let conversation = messages.write(store, source)?;
     let context_summary = match messages {
         CacheConversation::Owned(history, summary) => {
+            let summary = summary.unwrap_or_else(|| history.context_summary());
             // Only the counts survive the conversation write. A wildcard would
             // retain the partially moved history through the remaining writes.
             drop(history);

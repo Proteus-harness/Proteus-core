@@ -247,12 +247,25 @@ impl RemoteSessionStore {
         cache::load_transcript(self)
     }
 
+    #[cfg(test)]
     pub(crate) fn project_read_model(
         &self,
         render: impl FnOnce(&mut RemoteJournalSnapshot) -> Result<Vec<AppTranscriptMessage>>,
     ) -> Result<SessionReadModel> {
         self.project_sourced_read_model(None, render)
             .map(|(_, model, _)| model)
+    }
+
+    /// A transcript-only caller can let publication consume the unused
+    /// canonical buffers without changing how the source is validated.
+    pub(crate) fn project_sourced_transcript(
+        &self,
+        expected: Option<&RemoteCacheSource>,
+        render: impl FnOnce(&mut RemoteJournalSnapshot) -> Result<Vec<AppTranscriptMessage>>,
+    ) -> Result<(RemoteCacheSource, Vec<AppTranscriptMessage>)> {
+        let (source, model) = self.prepare_sourced_read_model(expected, render)?;
+        let transcript = cache::save_model_take_transcript(self, &source, model);
+        Ok((source, transcript))
     }
 
     /// Report the source actually validated and rendered. If the caller is
@@ -267,6 +280,16 @@ impl RemoteSessionStore {
         SessionReadModel,
         Option<AppContextHistorySummary>,
     )> {
+        let (source, model) = self.prepare_sourced_read_model(expected, render)?;
+        let published_context = cache::save_model(self, &source, &model, None);
+        Ok((source, model, published_context))
+    }
+
+    fn prepare_sourced_read_model(
+        &self,
+        expected: Option<&RemoteCacheSource>,
+        render: impl FnOnce(&mut RemoteJournalSnapshot) -> Result<Vec<AppTranscriptMessage>>,
+    ) -> Result<(RemoteCacheSource, SessionReadModel)> {
         let read = RemoteValidatedRead::open_for_display(self.clone())?;
         let source = RemoteCacheSource::from_cursor(&read.cursor());
         anyhow::ensure!(
@@ -274,8 +297,7 @@ impl RemoteSessionStore {
             "history source changed during recovery; refresh the session snapshot"
         );
         let model = SessionReadModel::from_validated(self, read, render)?;
-        let published_context = cache::save_model(self, &source, &model, None);
-        Ok((source, model, published_context))
+        Ok((source, model))
     }
 
     #[cfg(test)]
