@@ -208,11 +208,18 @@ fn numeric_identity_matches_serialized_spelling_in_each_number_feature_mode() {
         json!(f64::from_bits(1)),
         json!(f64::MAX),
     ]);
-    for left in &values {
-        for right in &values {
+    let values: Vec<_> = values
+        .into_iter()
+        .map(|value| {
+            let serialized = value.to_string();
+            (value, serialized)
+        })
+        .collect();
+    for (left, left_serialized) in &values {
+        for (right, right_serialized) in &values {
             assert_eq!(
                 same_schema(left, right),
-                left.to_string() == right.to_string(),
+                left_serialized == right_serialized,
                 "numeric spelling changed: {left} versus {right}",
             );
         }
