@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use anyhow::Result;
 
 use crate::{
@@ -28,15 +30,20 @@ impl AgentRuntime {
         }
         let progress = turn_error
             .downcast_ref::<WorkflowFailure>()
-            .and_then(|failure| failure.history.clone());
-        let Some(mut progress) = progress else {
+            .and_then(|failure| failure.history.as_ref());
+        let Some(progress) = progress else {
             return self
                 .fail_turn_preserving_steering(turn_id, turn_error, deliveries)
                 .await;
         };
 
         let persist = async {
-            let allowed = weave_deliveries_into_failed_history(&mut progress, deliveries)?;
+            let mut progress = Cow::Borrowed(progress);
+            let allowed = if deliveries.is_empty() {
+                Default::default()
+            } else {
+                weave_deliveries_into_failed_history(progress.to_mut(), deliveries)?
+            };
             let update = prepare_failed_history_update(
                 history,
                 current_user,
