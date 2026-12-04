@@ -57,11 +57,36 @@ pub(crate) fn commit_details(root: &Path, hash: &str) -> Result<CommitDetails> {
         ],
     )?
     .checked("log")?;
-    let text = String::from_utf8_lossy(&output.bytes);
-    let fields: Vec<&str> = text.splitn(6, '\0').collect();
-    let [short, author, email, time, summary, body] = fields[..] else {
+    let mut body = match String::from_utf8(output.bytes) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    };
+    let mut fields = body.splitn(6, '\0');
+    let [
+        Some(short),
+        Some(author),
+        Some(email),
+        Some(time),
+        Some(summary),
+        Some(message),
+    ] = std::array::from_fn(|_| fields.next())
+    else {
         bail!("invalid Git commit record");
     };
+    let message_start = body.len() - message.len();
+    let message_end = message_start + message.trim_end().len();
+    let (short, author, email, time, summary) = (
+        short.to_owned(),
+        author.to_owned(),
+        email.to_owned(),
+        time.parse::<i64>(),
+        summary.to_owned(),
+    );
+    // The response needs only the message. Move the captured buffer into it
+    // instead of retaining the Git record through the diff and copying it.
+    body.truncate(message_end);
+    drop(body.drain(..message_start));
+    body.shrink_to_fit();
     let base = base(root, &parents)?;
     let (files, files_truncated) = files(&top, &base, &hash)?;
     let mut args = DIFF_FLAGS.to_vec();
@@ -73,12 +98,13 @@ pub(crate) fn commit_details(root: &Path, hash: &str) -> Result<CommitDetails> {
         bytes.truncate(bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1));
     }
     Ok(CommitDetails {
-        short: short.to_owned(),
-        summary: summary.to_owned(),
-        body: body.trim_end().to_owned(),
-        author: author.to_owned(),
-        email: email.to_owned(),
-        time: time.parse().context("invalid Git commit time")?,
+        short,
+        summary,
+        body,
+        author,
+        email,
+        // Preserve diff/files error precedence over malformed timestamps.
+        time: time.context("invalid Git commit time")?,
         prefix: prefix(root)?,
         hash,
         parents,
