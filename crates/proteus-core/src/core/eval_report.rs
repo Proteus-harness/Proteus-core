@@ -66,7 +66,7 @@ struct EvalAccumulator<'a> {
     estimated_input_tokens: u64,
     provider_input_tokens: u64,
     provider_output_tokens: u64,
-    changed_files: BTreeSet<String>,
+    changed_files: BTreeSet<&'a str>,
     failure_reason: Option<String>,
     // The validated projection owns these facts for the whole report.
     calls: BTreeMap<&'a CallId, &'a ToolCall>,
@@ -221,17 +221,17 @@ impl<'a> EvalAccumulator<'a> {
             estimated_input_tokens: self.estimated_input_tokens,
             provider_input_tokens: self.provider_input_tokens,
             provider_output_tokens: self.provider_output_tokens,
-            changed_files: self.changed_files.into_iter().collect(),
+            changed_files: self.changed_files.into_iter().map(str::to_owned).collect(),
             duration_ms,
             failure_reason: self.failure_reason,
         }
     }
 }
 
-fn record_changed_files(
-    changed_files: &mut BTreeSet<String>,
-    call: &ToolCall,
-    metadata: &serde_json::Value,
+fn record_changed_files<'a>(
+    changed_files: &mut BTreeSet<&'a str>,
+    call: &'a ToolCall,
+    metadata: &'a serde_json::Value,
 ) {
     match call.name.as_str() {
         "write_file" => {
@@ -240,7 +240,7 @@ fn record_changed_files(
                 .and_then(serde_json::Value::as_str)
                 .or_else(|| call.args.get("path").and_then(serde_json::Value::as_str))
             {
-                changed_files.insert(path.to_owned());
+                changed_files.insert(path);
             }
         }
         "apply_patch" => {
@@ -257,7 +257,7 @@ fn record_changed_files(
     }
 }
 
-fn patch_paths(patch: &str) -> impl Iterator<Item = String> {
+fn patch_paths(patch: &str) -> impl Iterator<Item = &str> {
     patch
         .lines()
         .filter_map(|line| {
@@ -268,7 +268,6 @@ fn patch_paths(patch: &str) -> impl Iterator<Item = String> {
         })
         .map(str::trim)
         .filter(|path| !path.is_empty())
-        .map(str::to_owned)
 }
 
 #[cfg(test)]
