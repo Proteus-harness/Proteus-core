@@ -133,23 +133,62 @@ impl TranscriptRows {
         if index == self.rows.len() {
             self.push(row);
         } else {
-            for position in self
-                .latest_tools
-                .values_mut()
-                .chain(self.reasoning_rows.values_mut())
-                .chain(self.answer_rows.values_mut())
-            {
-                if *position >= index {
-                    *position += 1;
-                }
-            }
+            self.shift_inserted_suffix(index);
             self.reasoning_rows.insert(message_id, index);
             self.rows.insert(index, row);
+        }
+    }
+
+    fn shift_inserted_suffix(&mut self, start: usize) {
+        let moved = self.rows.len() - start;
+        let indexed = self.latest_tools.len() + self.reasoning_rows.len() + self.answer_rows.len();
+        if moved <= 16
+            && indexed >= (moved * 8).max(64)
+            && self.rows[start..]
+                .iter()
+                .filter_map(|row| row.tool.as_ref())
+                .all(|tool| tool.call_id.len() <= 128)
+        {
+            // A late reasoning row usually shifts just the current tail. Walk it
+            // backwards so a shifted pointer never looks like another old row.
+            for position in (start..self.rows.len()).rev() {
+                let row = &self.rows[position];
+                if let Some(tool) = &row.tool {
+                    shift_if_selected(self.latest_tools.get_mut(&tool.call_id), position);
+                }
+                if let Some(id) = &row.message_id {
+                    let slot = match row.role.as_str() {
+                        "assistant" => self.answer_rows.get_mut(id),
+                        "reasoning" => self.reasoning_rows.get_mut(id),
+                        _ => None,
+                    };
+                    shift_if_selected(slot, position);
+                }
+            }
+            return;
+        }
+        for position in self
+            .latest_tools
+            .values_mut()
+            .chain(self.reasoning_rows.values_mut())
+            .chain(self.answer_rows.values_mut())
+        {
+            if *position >= start {
+                *position += 1;
+            }
         }
     }
 
     pub(super) fn tool_mut(&mut self, call_id: &str) -> Option<&mut AppTranscriptTool> {
         let index = *self.latest_tools.get(call_id)?;
         self.rows[index].tool.as_mut()
+    }
+}
+
+fn shift_if_selected(slot: Option<&mut usize>, old: usize) {
+    if let Some(slot) = slot
+        && *slot == old
+    {
+        *slot += 1;
     }
 }
