@@ -50,7 +50,7 @@ impl RemoteSessionStore {
                 next.revision = state.history_revision;
                 next.context_summary = crate::core::summarize_context_history(&state.history);
                 next.conversation =
-                    cache::extend_known_section(self, &source, &next.conversation, &state.history)?;
+                    cache::extend_known_section(self, &source, next.conversation, &state.history)?;
                 next.transcript =
                     cache::append_section(self, &source, next.transcript, &suffix.transcript)?;
                 next.context = cache::write_section(self, &source, &state.model_context)?;

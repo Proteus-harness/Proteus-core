@@ -75,8 +75,7 @@ impl RemoteSessionStore {
         next.revision = state.conversation.revision.history_revision;
         next.usage = state.usage;
         next.context_summary = crate::core::summarize_context_history(history);
-        next.conversation =
-            cache::extend_known_section(self, &source, &next.conversation, history)?;
+        next.conversation = cache::extend_known_section(self, &source, next.conversation, history)?;
         // Only the saved sections are needed after these last uses. Do not
         // keep the decoded conversation or context alive during later cache I/O.
         drop(state.conversation.messages);

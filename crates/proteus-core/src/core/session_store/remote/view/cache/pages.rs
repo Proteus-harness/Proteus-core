@@ -160,16 +160,15 @@ pub(in crate::core::session_store::remote::view) fn append_section<
 pub(in crate::core::session_store::remote::view) fn extend_known_section<T: Serialize>(
     store: &RemoteSessionStore,
     source: &RemoteCacheSource,
-    previous: &Section,
+    mut section: Section,
     rows: &[T],
 ) -> Option<Section> {
-    if !valid_section(previous) || rows.len() < previous.rows {
+    if !valid_section(&section) || rows.len() < section.rows {
         return None;
     }
-    if rows.len() == previous.rows {
-        return Some(previous.clone());
+    if rows.len() == section.rows {
+        return Some(section);
     }
-    let mut section = previous.clone();
     if section
         .pages
         .last()
