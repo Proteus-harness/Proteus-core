@@ -150,6 +150,9 @@ impl super::AppServerHandle {
         let model_options = if selection.models.is_empty() {
             inactive_options
         } else {
+            // This is the final list; keep any existing capacity, but don't
+            // reserve extra rows for growth after merging the known suffix.
+            selection.models.reserve_exact(inactive_options.len());
             selection.models.extend(inactive_options);
             selection.models
         };
