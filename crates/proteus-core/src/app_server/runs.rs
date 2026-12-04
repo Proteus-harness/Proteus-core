@@ -297,7 +297,9 @@ impl AppServerHandle {
             if let Some(history) = history {
                 server.events.finish_run_progress(history, failed_queued);
             }
-            let result = server.publish_turn_completion(completion);
+            // The asynchronous HTTP send normally has no remaining reply
+            // receiver. Its terminal event can own the output directly.
+            let result = server.publish_turn_completion(completion, !tx.is_closed());
             let (status, error) = match &result {
                 Ok(_) => (AppRunStatus::Success, None),
                 Err(error) => {
@@ -323,7 +325,9 @@ impl AppServerHandle {
             let result = server.events.publish_snapshot().and(result);
             drop(runs);
             settled_tx.send_replace(true);
-            let _ = tx.send(result);
+            if let Some(reply) = result.transpose() {
+                let _ = tx.send(reply);
+            }
         });
         Ok(SendDispatch::Started(rx))
     }

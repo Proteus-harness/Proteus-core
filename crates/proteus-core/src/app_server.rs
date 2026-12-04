@@ -191,30 +191,33 @@ impl AppServerHandle {
     fn publish_turn_completion(
         &self,
         completion: Result<ReservedRunCompletion>,
-    ) -> Result<AgentOutput> {
-        if !self.events.projects_transcript() {
-            return completion.and_then(ReservedRunCompletion::into_result);
-        }
-        match completion {
-            Ok(completion) => {
-                if let Some(output) = completion.output() {
-                    let _ = self.events.send(AppServerEvent::TurnOutput {
-                        output: Box::new(output.clone()),
-                    });
-                } else if let Some(error) = completion.error() {
+        reply: bool,
+    ) -> Result<Option<AgentOutput>> {
+        let publish = |result: Result<AgentOutput>| match result {
+            Ok(output) if self.events.projects_transcript() => {
+                let (published, response) = if reply {
+                    (output.clone(), Some(output))
+                } else {
+                    (output, None)
+                };
+                let _ = self.events.send(AppServerEvent::TurnOutput {
+                    output: Box::new(published),
+                });
+                Ok(response)
+            }
+            Ok(output) => Ok(reply.then_some(output)),
+            Err(error) => {
+                if self.events.projects_transcript() {
                     let _ = self.events.send(AppServerEvent::Error {
                         message: format!("{error:#}"),
                     });
                 }
-                completion.into_result()
-            }
-            Err(error) => {
-                let message = format!("{error:#}");
-                let _ = self.events.send(AppServerEvent::Error {
-                    message: message.clone(),
-                });
                 Err(error)
             }
+        };
+        match completion {
+            Ok(completion) => completion.map_result(publish),
+            Err(error) => publish(Err(error)),
         }
     }
 

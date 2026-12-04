@@ -75,7 +75,7 @@ async fn finalization_defers_send_without_blocking_completion_or_cancel() {
         {
             let mut runs = bounded(server.runs.lock()).await;
             assert_eq!(runs.active.as_ref().unwrap().info.run_id, "previous");
-            let result = server.publish_turn_completion(Ok(completion));
+            let result = server.publish_turn_completion(Ok(completion), true);
             assert_eq!(result.is_ok(), successful);
             runs.active = None;
             runs.publish(&server);
@@ -154,7 +154,9 @@ async fn shutdown_closes_admission_while_send_waits_for_finalization() {
     bounded(cancellation.cancelled()).await;
     {
         let mut runs = bounded(server.runs.lock()).await;
-        server.publish_turn_completion(Ok(completion)).unwrap();
+        server
+            .publish_turn_completion(Ok(completion), true)
+            .unwrap();
         runs.active = None;
         runs.publish(&server);
     }

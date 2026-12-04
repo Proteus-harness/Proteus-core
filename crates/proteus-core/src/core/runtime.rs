@@ -70,6 +70,7 @@ impl ReservedRunCompletion {
         self._finalization.take_queued_messages()
     }
 
+    #[cfg(test)]
     pub(crate) fn output(&self) -> Option<&AgentOutput> {
         self.result.as_ref().ok()
     }
@@ -80,6 +81,11 @@ impl ReservedRunCompletion {
 
     pub(crate) fn into_result(self) -> Result<AgentOutput> {
         self.result
+    }
+
+    pub(crate) fn map_result<T>(self, publish: impl FnOnce(Result<AgentOutput>) -> T) -> T {
+        // A partial move keeps the finalization guard alive during publication.
+        publish(self.result)
     }
 }
 
