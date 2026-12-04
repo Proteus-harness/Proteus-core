@@ -11,8 +11,8 @@ STORAGE = str(Path("/fixture/session-storage").resolve())
 
 
 class ConformanceSelection(unittest.TestCase):
-    def invoke(self, arguments):
-        with (patch.object(runner, "test_env", return_value={}),
+    def invoke(self, arguments, env=None):
+        with (patch.object(runner, "test_env", return_value={} if env is None else dict(env)),
               patch.object(runner, "build_packages",
                            return_value={"session-storage": STORAGE}) as packages,
               patch.object(runner, "build", return_value="/fixture/reference") as reference,
@@ -61,6 +61,263 @@ class ConformanceSelection(unittest.TestCase):
                 _, packages, reference, env = self.invoke(arguments)
                 self.assertEqual((packages, reference), (1, 1))
                 self.assertIn("PROTEUS_TEST_MODULE_BINARIES", env)
+
+    def test_cli_dispatch_alone_runs_without_module_sources(self):
+        for arguments in (
+            ["-p", "proteus-core", "--test", "cli_dispatch"],
+            ["--test=cli_dispatch", "--package=proteus-core", "--offline",
+             "malformed_commands_fail_before_config_loading_or_inference", "--", "--exact"],
+            ["-pproteus-core", "--test=cli_dispatch"],
+        ):
+            with (self.subTest(arguments=arguments),
+                  patch.object(runner, "resolve",
+                               side_effect=AssertionError("unexpected module source resolution")),
+                  patch.object(runner.subprocess, "check_output",
+                               side_effect=AssertionError("unexpected fixture preparation"))):
+                command, packages, reference, env = self.invoke(arguments)
+                self.assertEqual(command, ["cargo", "test", "--locked", *arguments])
+                self.assertEqual((packages, reference), (0, 0))
+                self.assertFalse(any(key.startswith("PROTEUS_TEST_") for key in env))
+
+    def test_cli_dispatch_mixed_selection_keeps_fixture_preparation(self):
+        selection = ["-p", "proteus-core", "--test=cli_dispatch"]
+        for arguments in (
+            ["full", "--test=cli_dispatch"],
+            [*selection, "--workspace"],
+            [*selection, "--all-targets"],
+            [*selection, "--lib"],
+            [*selection, "--test=permission_modes"],
+            [*selection, "-p", "proteus-module-protocol"],
+            [*selection, "--manifest-path=Cargo.toml"],
+            [*selection, "--config", "build.jobs=1"],
+            ["-p", "proteus-core", "--test=module_swap"],
+            ["-p", "proteus-core", "--", "--test=cli_dispatch"],
+        ):
+            with self.subTest(arguments=arguments):
+                _, packages, reference, env = self.invoke(arguments)
+                self.assertEqual((packages, reference), (1, 1))
+                self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
+
+    def test_storage_only_targets_keep_storage_and_omit_reference(self):
+        for target in ("session_writer_lock", "session_ownership_slice"):
+            for flags in (["--test", target], [f"--test={target}"]):
+                with (self.subTest(target=target, flags=flags),
+                      patch.object(runner, "resolve", return_value=Path("/fixture/modules")) as resolve,
+                      patch.object(runner.subprocess, "check_output",
+                                   return_value=json.dumps({"session-storage": STORAGE})) as package):
+                    args = ["-p", "proteus-core", *flags]
+                    command, packages, reference, env = self.invoke(args)
+                    self.assertEqual(command, ["cargo", "test", "--locked", *args])
+                    self.assertEqual((packages, reference), (0, 0))
+                    self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
+                    self.assertNotIn("PROTEUS_TEST_REFERENCE_MODULE", env)
+                    resolve.assert_called_once_with("modules")
+                    package.assert_called_once()
+
+    def test_storage_targets_in_mixed_selections_keep_reference(self):
+        for rest in (["--lib"], ["--test=permission_modes"],
+                     ["--workspace"], ["--unknown"]):
+            with self.subTest(rest=rest):
+                _, _, reference, env = self.invoke(
+                    ["-p", "proteus-core", "--test=session_writer_lock", *rest])
+                self.assertEqual(reference, 1)
+                self.assertIn("PROTEUS_TEST_REFERENCE_MODULE", env)
+
+    def test_storage_only_target_still_validates_explicit_reference(self):
+        args = ["-p", "proteus-core", "--test", "session_writer_lock"]
+        supplied = {
+            "PROTEUS_TEST_SESSION_STORAGE_MODULE": STORAGE,
+            "PROTEUS_TEST_REFERENCE_MODULE": "/fixture/reference",
+        }
+        with patch.object(Path, "is_file", return_value=True):
+            _, packages, reference, env = self.invoke(args, supplied)
+            self.assertEqual((packages, reference), (0, 0))
+            self.assertEqual(env["PROTEUS_TEST_REFERENCE_MODULE"], "/fixture/reference")
+        with patch.object(Path, "is_file", return_value=False):
+            with self.assertRaisesRegex(SystemExit, "Missing process fixture: /fixture/reference"):
+                self.invoke(args, supplied)
+
+    def test_normal_exact_named_test_needs_identical_fixtures_for_both_spellings(self):
+        name = "permission_modes"
+        case = "experimental_profile_confirms_writes_and_commands_and_full_access_keeps_hard_denials"
+        normal = ["--offline", case, "--", "--exact"]
+        for flags in (["--test", name], [f"--test={name}"]):
+            with (self.subTest(flags=flags),
+                  patch.object(runner, "resolve", return_value=Path("/fixture/modules")) as resolve,
+                  patch.object(runner.subprocess, "check_output",
+                               return_value=json.dumps({"session-storage": STORAGE})) as storage):
+                options = ["-p", "proteus-core", *flags, *normal]
+                command, packages, reference, env = self.invoke(options)
+                self.assertEqual(command, ["cargo", "test", "--locked", *options])
+                self.assertEqual((packages, reference), (0, 1))
+                self.assertEqual(env["PROTEUS_TEST_REFERENCE_MODULE"], "/fixture/reference")
+                self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
+                self.assertNotIn("PROTEUS_TEST_MODULE_BINARIES", env)
+                resolve.assert_called_once_with("modules")
+                storage.assert_called_once()
+                self.assertEqual(storage.call_args.args[0][2:],
+                                 ["--profile", "dev", "--package", "session-storage",
+                                  "--print-artifacts"])
+
+    def test_config_profiles_single_compile_only_does_not_prepare_runtime_fixtures(self):
+        for args in (
+            ["-p", "proteus-core", "--test=config_profiles", "--no-run"],
+            ["--no-run", "--package=proteus-core", "--test", "config_profiles",
+             "--offline", "default_profile_enables_code_mode_through_the_tool_catalog",
+             "--", "--exact"],
+            ["--test=config_profiles", "-pproteus-core", "--no-run", "--", "--list"],
+        ):
+            with (self.subTest(args=args),
+                  patch.object(runner, "resolve",
+                               side_effect=AssertionError("unexpected module source resolution")),
+                  patch.object(runner.subprocess, "check_output",
+                               side_effect=AssertionError("unexpected fixture preparation"))):
+                command, packages, reference, env = self.invoke(args)
+                self.assertEqual(command, ["cargo", "test", "--locked", *args])
+                self.assertEqual((packages, reference), (0, 0))
+                self.assertFalse(any(key.startswith("PROTEUS_TEST_") for key in env))
+
+    def test_config_profiles_runtime_and_other_compile_scopes_keep_fixtures(self):
+        scope = ["-p", "proteus-core", "--test=config_profiles"]
+        for args in (
+            scope,
+            [*scope, "--", "--no-run"],
+            [*scope, "--no-run", "--no-run"],
+            [*scope, "--no-run", "--test=module_swap"],
+            [*scope, "--no-run", "--lib"],
+            [*scope, "--no-run", "--workspace"],
+            [*scope, "--no-run", "--config", "build.jobs=1"],
+            ["full", "--test=config_profiles", "--no-run"],
+            ["-p", "proteus-core", "--test=module_swap", "--no-run"],
+            ["-p", "proteus-core", "--test=conf*", "--no-run"],
+        ):
+            with self.subTest(args=args):
+                _, packages, reference, env = self.invoke(args)
+                self.assertEqual((packages, reference), (1, 1))
+                self.assertIn("PROTEUS_TEST_MODULE_BINARIES", env)
+                self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
+
+    def test_config_profiles_compile_only_preserves_explicit_fixture_overrides(self):
+        args = ["-p", "proteus-core", "--test=config_profiles", "--no-run"]
+        for supplied in (
+            {"PROTEUS_MODULES_SOURCE": "/fixture/modules"},
+            {"PROTEUS_TEST_MODULE_BINARIES": '{"session-storage":"/preexisting/must-be-overwritten"}'},
+            {"PROTEUS_TEST_SESSION_STORAGE_MODULE": STORAGE},
+            {"PROTEUS_TEST_REFERENCE_MODULE": "/fixture/reference"},
+        ):
+            with (self.subTest(supplied=supplied),
+                  patch.object(Path, "is_file", return_value=True)):
+                command, packages, reference, env = self.invoke(args, supplied)
+                self.assertEqual(command, ["cargo", "test", "--locked", *args])
+                self.assertEqual((packages, reference),
+                                 (1, int("PROTEUS_TEST_REFERENCE_MODULE" not in supplied)))
+                for key, value in supplied.items():
+                    if key == "PROTEUS_TEST_MODULE_BINARIES":
+                        self.assertEqual(json.loads(env[key]), {"session-storage": STORAGE})
+                    else:
+                        self.assertEqual(env[key], value)
+        with patch.object(Path, "is_file", return_value=False):
+            with self.assertRaisesRegex(SystemExit, "Missing process fixture: /fixture/reference"):
+                self.invoke(args, {"PROTEUS_TEST_REFERENCE_MODULE": "/fixture/reference"})
+
+    def test_model_process_runs_with_its_source_controlled_worker_only(self):
+        name = "arbitrary_model_exports_preserve_exact_canonical_request_stream_and_terminal"
+        for args in (
+            ["-p", "proteus-core", "--test", "model_process"],
+            ["--package=proteus-core", "--test=model_process", "--offline", name, "--", "--exact"],
+            ["-pproteus-core", "--test=model_process", "--", "--nocapture"],
+            ["-p", "proteus-core", "--test", "model_process", "config_profiles", "--", "--exact"],
+        ):
+            with (self.subTest(args=args),
+                  patch.object(runner, "resolve",
+                               side_effect=AssertionError("unexpected module source resolution")),
+                  patch.object(runner.subprocess, "check_output",
+                               side_effect=AssertionError("unexpected Storage fixture build"))):
+                command, packages, reference, env = self.invoke(args)
+                self.assertEqual(command, ["cargo", "test", "--locked", *args])
+                self.assertEqual((packages, reference), (0, 0))
+                self.assertFalse(any(key.startswith("PROTEUS_TEST_") for key in env))
+
+    def test_model_process_mixed_and_unknown_scopes_keep_fixture_preparation(self):
+        scope = ["-p", "proteus-core", "--test=model_process"]
+        for args in (
+            ["full", "--test=model_process"],
+            [*scope, "--test=permission_modes"],
+            [*scope, "--test=model_process"],
+            [*scope, "--lib"],
+            [*scope, "--workspace"],
+            [*scope, "--manifest-path=Cargo.toml"],
+            [*scope, "--features", "memory-diagnostics"],
+            ["-p", "proteus-core", "--test=model_*"],
+            ["-p", "proteus-core", "--", "--test=model_process"],
+        ):
+            with self.subTest(args=args):
+                command, packages, reference, env = self.invoke(args)
+                self.assertEqual(command[0:3], ["cargo", "test", "--locked"])
+                self.assertEqual((packages, reference), (1, 1))
+                self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
+
+    def test_model_process_preserves_explicit_fixtures_and_validation(self):
+        args = ["-p", "proteus-core", "--test=model_process"]
+        for overrides, needs_storage, needs_reference in (
+            ({"PROTEUS_MODULES_SOURCE": "/fixture/modules"}, 1, 1),
+            ({"PROTEUS_TEST_MODULE_BINARIES": json.dumps({"session-storage": STORAGE})}, 0, 1),
+            ({"PROTEUS_TEST_SESSION_STORAGE_MODULE": STORAGE}, 0, 1),
+            ({"PROTEUS_TEST_REFERENCE_MODULE": "/fixture/reference"}, 1, 0),
+        ):
+            with (self.subTest(overrides=overrides),
+                  patch.object(runner, "resolve", return_value=Path("/fixture/modules")) as resolve,
+                  patch.object(runner.subprocess, "check_output",
+                               return_value=json.dumps({"session-storage": STORAGE})) as package,
+                  patch.object(Path, "is_file", return_value=True)):
+                command, packages, reference, env = self.invoke(args, overrides)
+                self.assertEqual(command, ["cargo", "test", "--locked", *args])
+                self.assertEqual((packages, reference), (0, needs_reference))
+                self.assertEqual((resolve.call_count, package.call_count), (needs_storage, needs_storage))
+                self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
+                for key, value in overrides.items():
+                    self.assertEqual(env[key], value)
+
+        with patch.object(Path, "is_file", return_value=False):
+            supplied = {"PROTEUS_TEST_SESSION_STORAGE_MODULE": STORAGE,
+                        "PROTEUS_TEST_REFERENCE_MODULE": "/fixture/reference"}
+            with self.assertRaisesRegex(SystemExit, "Missing process fixture: /fixture/reference"):
+                self.invoke(args, supplied)
+
+    def test_inventory_is_kept_for_inventory_targets_and_ambiguous_selection(self):
+        for flags in (
+            *[spelling for name in ("config_profiles", "capability_environment", "module_swap")
+              for spelling in (["--test", name], [f"--test={name}"])],
+            ["--test=model_*"],
+            ["--test=*"],
+            ["--test="],
+            ["--test=model_process", "--test=config_profiles"],
+            ["--test=model_process", "--lib"],
+            ["--test=model_process", "filter-one", "filter-two"],
+            ["--test=model_process", "--unknown"],
+            ["--test=model_process", "--config", "build.jobs=1"],
+            ["--test=model_process", "--manifest-path=Cargo.toml"],
+            ["--test=model_process", "-p", "proteus-module-protocol"],
+        ):
+            with self.subTest(flags=flags):
+                options = ["-p", "proteus-core", *flags]
+                command, packages, reference, env = self.invoke(options)
+                self.assertEqual(command, ["cargo", "test", "--locked", *options])
+                self.assertEqual((packages, reference), (1, 1))
+                self.assertIn("PROTEUS_TEST_MODULE_BINARIES", env)
+                self.assertIn("PROTEUS_TEST_REFERENCE_MODULE", env)
+                self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
+
+    def test_named_inventory_does_not_consume_a_positional_filter(self):
+        options = ["-p", "proteus-core", "--test", "permission_modes",
+                   "config_profiles", "--", "--exact"]
+        with (patch.object(runner, "resolve", return_value=Path("/fixture/modules")),
+              patch.object(runner.subprocess, "check_output",
+                           return_value=json.dumps({"session-storage": STORAGE}))):
+            command, packages, reference, env = self.invoke(options)
+        self.assertEqual(command, ["cargo", "test", "--locked", *options])
+        self.assertEqual((packages, reference), (0, 1))
+        self.assertNotIn("PROTEUS_TEST_MODULE_BINARIES", env)
 
     def test_selected_protocol_stays_library_only_by_default(self):
         command, packages, reference, env = self.invoke(["-p", "proteus-module-protocol"])

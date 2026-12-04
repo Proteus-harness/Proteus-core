@@ -47,6 +47,47 @@ def core_lib_only(args):
     )
 
 
+def core_single_test(args):
+    """Return a sole named Core test without broadening Cargo selection."""
+    boundary = args.index("--") if "--" in args else len(args)
+    flags = {"--locked", "--offline", "--frozen", "--no-run", "--no-fail-fast",
+             "--release", "-r", "-q", "--quiet", "-v", "-vv", "--verbose"}
+    package = 0
+    target = None
+    filter_seen = False
+    cargo_args = iter(args[:boundary])
+    for arg in cargo_args:
+        if arg in ("-p", "--package"):
+            arg = "--package=" + next(cargo_args, "")
+        elif arg == "--test":
+            arg = "--test=" + next(cargo_args, "")
+        if arg in ("--package=proteus-core", "-pproteus-core"):
+            package += 1
+        elif arg.startswith("--test=") and target is None:
+            target = arg.partition("=")[2]
+        elif arg in flags:
+            continue
+        elif arg and not arg.startswith("-") and not filter_seen:
+            filter_seen = True
+        else:
+            # Foreign packages, broader target selectors and unknown options
+            # all keep the standard fixture path.
+            return None
+    return target if package == 1 else None
+
+
+def has_fixture_overrides(env):
+    overrides = ("PROTEUS_MODULES_SOURCE", "PROTEUS_TEST_MODULE_BINARIES",
+                 "PROTEUS_TEST_SESSION_STORAGE_MODULE", "PROTEUS_TEST_REFERENCE_MODULE")
+    return any(key in env for key in overrides)
+
+
+def config_profiles_compile_only(args, env):
+    """Recognize the Cargo flag, not an argument forwarded to libtest."""
+    boundary = args.index("--") if "--" in args else len(args)
+    return args[:boundary].count("--no-run") == 1 and not has_fixture_overrides(env)
+
+
 def main(args):
     if not args or args == ["--help"]:
         print("Usage: scripts/test.py full [Cargo options]\n"
@@ -63,11 +104,25 @@ def main(args):
     env = test_env()
     start = time.monotonic()
     core = full or "proteus-core" in selected_packages(args)
-    if core:
-        if full or (not core_lib_only(args) and (
-            "--test" not in args or any(target in args for target in
-                                        ("config_profiles", "capability_environment", "module_swap"))
-        )):
+    selected_test = core_single_test(args) if core and not full else None
+    prepare_fixtures = core and selected_test != "cli_dispatch"
+    if selected_test == "model_process" and not has_fixture_overrides(env):
+        # This integration target starts its source-controlled Python model.
+        # It does not bind the independent Storage or Reference fixtures.
+        prepare_fixtures = False
+    if selected_test == "config_profiles" and config_profiles_compile_only(args, env):
+        prepare_fixtures = False
+    if prepare_fixtures:
+        inventory_tests = {"config_profiles", "capability_environment", "module_swap"}
+        if selected_test and selected_test.isidentifier():
+            # A proven literal target owns the choice, not its flag spelling
+            # or a positional libtest filter. Globs keep the conservative path.
+            needs_inventory = selected_test in inventory_tests
+        else:
+            needs_inventory = full or (not core_lib_only(args) and (
+                "--test" not in args or any(target in args for target in inventory_tests)
+            ))
+        if needs_inventory:
             binaries = build_packages(env=env)
             env["PROTEUS_TEST_MODULE_BINARIES"] = json.dumps(binaries)
             directories = list(dict.fromkeys(str(Path(path).parent) for path in binaries.values()))
@@ -87,7 +142,7 @@ def main(args):
             if not path.is_file():
                 raise SystemExit(f"Missing process fixture: {path}")
             env["PROTEUS_TEST_REFERENCE_MODULE"] = str(path)
-        else:
+        elif selected_test not in ("session_ownership_slice", "session_writer_lock"):
             env["PROTEUS_TEST_REFERENCE_MODULE"] = build(env=env)
     prepared = time.monotonic()
     print(f"Preparation: {prepared-start:.2f}s", file=sys.stderr, flush=True)
