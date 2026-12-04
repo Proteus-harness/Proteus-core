@@ -245,16 +245,21 @@ impl RemoteSessionStore {
         render: impl FnOnce(&mut RemoteJournalSnapshot) -> Result<Vec<AppTranscriptMessage>>,
     ) -> Result<SessionReadModel> {
         self.project_sourced_read_model(None, render)
-            .map(|(_, model)| model)
+            .map(|(_, model, _)| model)
     }
 
     /// Report the source actually validated and rendered. If the caller is
     /// repairing a named revision, do not publish a different projection.
+    /// A completed cache write returns the exact context counts it published.
     pub(crate) fn project_sourced_read_model(
         &self,
         expected: Option<&RemoteCacheSource>,
         render: impl FnOnce(&mut RemoteJournalSnapshot) -> Result<Vec<AppTranscriptMessage>>,
-    ) -> Result<(RemoteCacheSource, SessionReadModel)> {
+    ) -> Result<(
+        RemoteCacheSource,
+        SessionReadModel,
+        Option<AppContextHistorySummary>,
+    )> {
         let read = RemoteValidatedRead::open_for_display(self.clone())?;
         let source = RemoteCacheSource::from_cursor(&read.cursor());
         anyhow::ensure!(
@@ -262,10 +267,11 @@ impl RemoteSessionStore {
             "history source changed during recovery; refresh the session snapshot"
         );
         let model = SessionReadModel::from_validated(self, read, render)?;
-        self.save_read_model(&source, &model);
-        Ok((source, model))
+        let published_context = cache::save_model(self, &source, &model, None);
+        Ok((source, model, published_context))
     }
 
+    #[cfg(test)]
     pub(crate) fn save_read_model(&self, source: &RemoteCacheSource, model: &SessionReadModel) {
         let _ = cache::save_model(self, source, model, None);
     }

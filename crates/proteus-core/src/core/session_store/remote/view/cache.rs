@@ -540,7 +540,7 @@ pub(super) fn save_model(
     source: &RemoteCacheSource,
     model: &SessionReadModel,
     cursor: Option<&RemoteJournalCursor>,
-) -> Option<()> {
+) -> Option<AppContextHistorySummary> {
     save_model_sections(
         store,
         source,
@@ -575,7 +575,7 @@ impl StartupProjection {
         source: &RemoteCacheSource,
         usage: &SessionUsageSnapshot,
         transcript: &impl CacheRows,
-    ) -> Option<()> {
+    ) -> Option<AppContextHistorySummary> {
         save_model_sections(
             store,
             source,
@@ -598,7 +598,7 @@ pub(super) fn save_startup_model<T: CacheRows>(
     store: &RemoteSessionStore,
     source: &RemoteCacheSource,
     model: &mut SessionReadModel<T>,
-) -> Option<()> {
+) -> Option<AppContextHistorySummary> {
     let history = StartupHistory::Full(std::mem::take(&mut model.conversation.messages));
     StartupProjection {
         summary: model.summary.clone(),
@@ -717,7 +717,7 @@ fn save_model_sections(
     observations: Cow<'_, [ModelContextObservation]>,
     rows: RowsRef<'_>,
     prefix: Option<CachePrefix<'_>>,
-) -> Option<()> {
+) -> Option<AppContextHistorySummary> {
     if !SessionReadModel::matches_parts(store, metadata.summary, metadata.usage, messages.len()) {
         return None;
     }
@@ -757,24 +757,23 @@ fn save_model_sections(
     if let RowsRef::Full(rows) = rows {
         update_tools(store, source, &mut tools, rows)?;
     }
-    publish(
-        store,
-        &Header {
-            format: FORMAT,
-            source: source.clone(),
-            summary: metadata.summary.clone(),
-            revision: metadata.revision,
-            usage: metadata.usage,
-            context_summary: context_summary.finish(),
-            conversation,
-            transcript,
-            context,
-            cursor: cursor.cloned(),
-            base,
-            tools,
-            prefix: prefix.and_then(|index| index.write(store, source)),
-        },
-    )
+    let header = Header {
+        format: FORMAT,
+        source: source.clone(),
+        summary: metadata.summary.clone(),
+        revision: metadata.revision,
+        usage: metadata.usage,
+        context_summary: context_summary.finish(),
+        conversation,
+        transcript,
+        context,
+        cursor: cursor.cloned(),
+        base,
+        tools,
+        prefix: prefix.and_then(|index| index.write(store, source)),
+    };
+    publish(store, &header)?;
+    Some(header.context_summary)
 }
 
 fn common_prefix<T: Serialize>(

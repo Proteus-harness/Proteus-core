@@ -3,9 +3,14 @@ use super::{
     AppServerEvent, AppServerHandle, journal_transcript_append_from_source,
     journal_transcript_from_source,
 };
-use crate::{contracts::ConversationSnapshot, core::SessionStore};
+use crate::{
+    contracts::ConversationSnapshot,
+    core::{SessionStore, summarize_context_history},
+};
 
-use proteus_contracts::app_protocol::{AppTranscriptCursor, AppTranscriptMessage};
+use proteus_contracts::app_protocol::{
+    AppContextHistorySummary, AppTranscriptCursor, AppTranscriptMessage,
+};
 
 #[derive(Default)]
 pub(super) struct CompletedTranscript {
@@ -123,7 +128,7 @@ fn rebuild_transcript(
         .project_sourced_read_model(named.as_ref(), |snapshot| {
             journal_transcript_from_source(snapshot, None)
         })
-        .map(|(source, model)| (source, model.transcript))?;
+        .map(|(source, model, _)| (source, model.transcript))?;
     anyhow::ensure!(
         SourceFingerprint::try_read(store)? == source,
         "history source changed during recovery; refresh the session snapshot"
@@ -138,12 +143,28 @@ fn rebuild_transcript(
 
 /// Read the current conversation without retaining the cached display transcript.
 pub(super) fn current_conversation(store: &SessionStore) -> anyhow::Result<ConversationSnapshot> {
-    match store.fresh_read_conversation() {
-        Some(conversation) => Ok(conversation),
-        None => store
-            .project_read_model(|source| journal_transcript_from_source(source, None))
-            .map(|model| model.conversation),
+    with_current_conversation(store, |conversation, _| conversation)
+}
+
+pub(super) fn current_context_summary(
+    store: &SessionStore,
+) -> anyhow::Result<AppContextHistorySummary> {
+    with_current_conversation(store, |conversation, published_context| {
+        // A complete projection already wrote the counts for these exact rows.
+        published_context.unwrap_or_else(|| summarize_context_history(&conversation.messages))
+    })
+}
+
+fn with_current_conversation<T>(
+    store: &SessionStore,
+    consume: impl FnOnce(ConversationSnapshot, Option<AppContextHistorySummary>) -> T,
+) -> anyhow::Result<T> {
+    if let Some(conversation) = store.fresh_read_conversation() {
+        return Ok(consume(conversation, None));
     }
+    let (_, model, published_context) = store
+        .project_sourced_read_model(None, |source| journal_transcript_from_source(source, None))?;
+    Ok(consume(model.conversation, published_context))
 }
 
 /// Read the current full transcript without retaining unrelated cached sections.

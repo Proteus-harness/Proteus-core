@@ -41,9 +41,9 @@ pub(super) fn stored_snapshot(
     let summary = store.fresh_context_summary();
     #[cfg(not(unix))]
     let summary = None;
-    let history = match summary {
-        Some(summary) => HistorySource::Summary(summary),
-        None => HistorySource::Messages(super::read_model::current_conversation(&store)?.messages),
+    let summary = match summary {
+        Some(summary) => summary,
+        None => super::read_model::current_context_summary(&store)?,
     };
     let log = event_log_path(event_log_config_path, config_path, &workspace_path);
     build_context_map_snapshot(ContextMapInput {
@@ -51,7 +51,7 @@ pub(super) fn stored_snapshot(
         session_id: Some(store.session_id()),
         workspace_path: Some(workspace_path),
         activity,
-        history,
+        history: HistorySource::Summary(summary),
         event_log_path: log,
         diagnostics: Vec::new(),
     })
