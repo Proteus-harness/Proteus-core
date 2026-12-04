@@ -482,21 +482,32 @@ fn read_saved_view(
     store: &RemoteSessionStore,
     checked: CheckedHeader,
 ) -> Option<(RemoteCacheSource, SessionReadView)> {
-    let end = checked.0.transcript.rows;
+    // The tail page needs only its validated section and the returned metadata.
+    // Release usage, other section inventories and tools before worker I/O.
+    let (source, summary, revision, section, base) = {
+        let CheckedHeader(header) = checked;
+        (
+            header.source,
+            header.summary,
+            header.revision,
+            header.transcript,
+            header.base,
+        )
+    };
+    let end = section.rows;
     let start = end.saturating_sub(PAGE_ROWS);
-    let transcript = read_checked_transcript(store, &checked, start, end)?;
-    let CheckedHeader(header) = checked;
+    let transcript = CheckedSection(&section).read_range(store, start, end)?;
     let view = SessionReadView {
-        summary: header.summary,
-        revision: header.revision,
+        summary,
+        revision,
         transcript,
         cursor: Some(AppTranscriptCursor {
-            revision: header.source.revision()?,
+            revision: source.revision()?,
             before: start,
-            base: header.base,
+            base,
         }),
     };
-    Some((header.source, view))
+    Some((source, view))
 }
 
 pub(super) fn transcript_page(

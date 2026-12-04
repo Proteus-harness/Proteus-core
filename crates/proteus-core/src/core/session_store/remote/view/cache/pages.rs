@@ -199,10 +199,19 @@ pub(super) fn read_checked_transcript<T: DeserializeOwned>(
     start: usize,
     end: usize,
 ) -> Option<Vec<T>> {
-    collect_section(store, &checked.0.transcript, start, end, true)
+    checked.transcript().read_range(store, start, end)
 }
 
 impl super::CheckedSection<'_> {
+    pub(super) fn read_range<T: DeserializeOwned>(
+        self,
+        store: &RemoteSessionStore,
+        start: usize,
+        end: usize,
+    ) -> Option<Vec<T>> {
+        collect_section(store, self.0, start, end, true)
+    }
+
     pub(super) fn read_full<T: DeserializeOwned>(
         self,
         store: &RemoteSessionStore,
