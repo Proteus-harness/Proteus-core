@@ -111,7 +111,7 @@ fn prepare_update(
         );
     }
 
-    match (
+    let (prefix, replace) = match (
         compactions.iter().any(|report| report.changed),
         history_replacement,
     ) {
@@ -128,33 +128,30 @@ fn prepare_update(
                 replacement.as_ref(),
                 compactions,
             )?;
-            let mut final_messages = Vec::with_capacity(replacement.len() + new_messages.len());
-            extend_history_messages(&mut final_messages, replacement);
-            extend_history_messages(&mut final_messages, new_messages);
-            Ok(PreparedHistoryUpdate {
-                final_messages,
-                replace: true,
-            })
+            (replacement, true)
         }
-        (false, None) => {
-            let mut final_messages = match current_history {
-                Cow::Borrowed(prefix) => {
-                    let mut messages = Vec::with_capacity(prefix.len() + new_messages.len());
-                    messages.extend_from_slice(prefix);
-                    messages
-                }
-                Cow::Owned(mut prefix) => {
-                    prefix.reserve_exact(new_messages.len());
-                    prefix
-                }
-            };
-            extend_history_messages(&mut final_messages, new_messages);
-            Ok(PreparedHistoryUpdate {
-                final_messages,
-                replace: false,
-            })
+        (false, None) => (current_history, false),
+    };
+    let mut final_messages = match prefix {
+        Cow::Borrowed(rows) => {
+            let mut messages = Vec::with_capacity(rows.len() + new_messages.len());
+            messages.extend_from_slice(rows);
+            messages
         }
-    }
+        Cow::Owned(mut rows) => {
+            if replace {
+                // A compacted prefix may still own room for the old, larger history.
+                rows.shrink_to(rows.len() + new_messages.len());
+            }
+            rows.reserve_exact(new_messages.len());
+            rows
+        }
+    };
+    extend_history_messages(&mut final_messages, new_messages);
+    Ok(PreparedHistoryUpdate {
+        final_messages,
+        replace,
+    })
 }
 
 impl super::AgentRuntime {
@@ -408,7 +405,12 @@ mod tests {
             let assistant = CanonicalMessage::text(MessageRole::Assistant, "answer");
             let answer_parts = assistant.parts.as_ptr();
             let summary_parts = summary.parts.as_ptr();
-            let replacement = compacted.then(|| vec![user.clone(), summary]);
+            let replacement = compacted.then(|| {
+                let mut rows = Vec::with_capacity(3);
+                rows.extend([user.clone(), summary]);
+                rows
+            });
+            let replacement_rows = replacement.as_ref().map(Vec::as_ptr);
             let reports = compacted.then(changed_report);
             let update = prepare_owned_history_update(
                 vec![user.clone()],
@@ -427,7 +429,8 @@ mod tests {
                 update.final_messages.last().unwrap().parts.as_ptr(),
                 answer_parts
             );
-            if compacted {
+            if let Some(rows) = replacement_rows {
+                assert_eq!(update.final_messages.as_ptr(), rows);
                 assert_eq!(update.final_messages[1].parts.as_ptr(), summary_parts);
             }
         }
