@@ -9,13 +9,13 @@ use anyhow::{Context as _, Result, anyhow};
 use tokio::sync::{Mutex, RwLock, broadcast};
 
 use crate::{
-    contracts::{CancellationToken, EventSink, FilteredEventSink, is_streaming_delta},
+    contracts::{CancellationToken, EventSink},
     core::{
         AgentRuntime, AgentRuntimeBuilder, AppConfig, AssemblyPlan, ChannelApprovalTransport,
-        ChannelUserInputTransport, FanoutEventSink, JsonlEventStore, ModuleCatalog,
-        PreparedAssembly, ReservedRunCompletion, StorageService, TopologySnapshot,
-        UserMessageReservation, config_store_root, delete_workspace_session,
-        list_session_summaries, list_workspace_session_summaries,
+        ChannelUserInputTransport, JsonlEventStore, ModuleCatalog, PreparedAssembly,
+        ReservedRunCompletion, StorageService, TopologySnapshot, UserMessageReservation,
+        config_store_root, delete_workspace_session, list_session_summaries,
+        list_workspace_session_summaries,
     },
     domain::{AgentOutput, PermissionMode, SessionId, new_thread_id},
 };
@@ -742,19 +742,10 @@ impl AgentAppServer {
         let cwd_snapshot = cwd.clone();
         let runtime_events = Arc::new(RuntimeEventSink::default());
         let event_log_path = crate::core::event_log_path(&config.event_log.path, config_path, &cwd);
-        let jsonl_raw: Arc<dyn EventSink> = Arc::new(JsonlEventStore::new(event_log_path));
-        // Дельты по умолчанию не пишем в durable log — они нужны UI (broadcast)
-        // но засоряют файл на длинных ответах. `persist_deltas = true` в конфиге
-        // включает полную запись.
-        let jsonl: Arc<dyn EventSink> = if config.event_log.persist_deltas {
-            jsonl_raw
-        } else {
-            Arc::new(FilteredEventSink::new(jsonl_raw, |event| {
-                !is_streaming_delta(event)
-            }))
-        };
-        let event_sink: Arc<dyn EventSink> =
-            Arc::new(FanoutEventSink::new(vec![jsonl, runtime_events.clone()]));
+        let event_sink: Arc<dyn EventSink> = Arc::new(
+            JsonlEventStore::new(event_log_path)
+                .with_live_events(config.event_log.persist_deltas, runtime_events.clone()),
+        );
 
         let approval_timeout = Duration::from_millis(config.app_server.approval_timeout_ms);
         let (approval_transport, approval_rx) = ChannelApprovalTransport::new(32);

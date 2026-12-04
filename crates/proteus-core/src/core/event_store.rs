@@ -1,4 +1,5 @@
 use std::{
+    borrow::Borrow,
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex, OnceLock},
 };
@@ -7,7 +8,7 @@ use anyhow::{Context, Result};
 use tokio::{fs::OpenOptions, io::AsyncWriteExt, sync::Mutex};
 
 use crate::{
-    contracts::EventSink,
+    contracts::{EventSink, is_streaming_delta},
     domain::{Event, EventEnvelope},
     path_gates::PathGates,
 };
@@ -25,11 +26,20 @@ impl JsonlEventStore {
             path,
         }
     }
-}
 
-#[async_trait::async_trait]
-impl EventSink for JsonlEventStore {
-    async fn append(&self, envelope: EventEnvelope) -> Result<()> {
+    pub(crate) fn with_live_events(
+        self,
+        persist_deltas: bool,
+        live: Arc<dyn EventSink>,
+    ) -> impl EventSink {
+        LoggedLiveEvents {
+            log: self,
+            persist_deltas,
+            live,
+        }
+    }
+
+    async fn append_record(&self, envelope: impl Borrow<EventEnvelope> + Send) -> Result<()> {
         let _guard = self.lock.lock().await;
         if let Some(parent) = self.path.parent() {
             tokio::fs::create_dir_all(parent)
@@ -37,7 +47,7 @@ impl EventSink for JsonlEventStore {
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
 
-        let mut line = serde_json::to_vec(&envelope)?;
+        let mut line = serde_json::to_vec(envelope.borrow())?;
         // Only the encoded bytes are needed across the asynchronous file operations.
         drop(envelope);
         line.push(b'\n');
@@ -51,6 +61,34 @@ impl EventSink for JsonlEventStore {
         file.write_all(&line).await?;
         file.flush().await?;
         Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl EventSink for JsonlEventStore {
+    async fn append(&self, envelope: EventEnvelope) -> Result<()> {
+        self.append_record(envelope).await
+    }
+}
+
+struct LoggedLiveEvents {
+    log: JsonlEventStore,
+    persist_deltas: bool,
+    live: Arc<dyn EventSink>,
+}
+
+#[async_trait::async_trait]
+impl EventSink for LoggedLiveEvents {
+    async fn append(&self, envelope: EventEnvelope) -> Result<()> {
+        // The durable writer only reads the event. Keep the original owner
+        // for the live sink, including when this delta is not persisted.
+        let logged = if self.persist_deltas || !is_streaming_delta(&envelope.event) {
+            self.log.append_record(&envelope).await
+        } else {
+            Ok(())
+        };
+        // Deliver live even after a durable failure, reporting the first error.
+        logged.and(self.live.append(envelope).await)
     }
 }
 
@@ -117,17 +155,20 @@ impl From<InMemoryEventStore> for Arc<dyn EventSink> {
 /// Fan-out sink: forwards every event to an ordered list of inner sinks.
 /// If any inner sink fails, the first error is returned — but all inner
 /// sinks still receive the event first (best-effort delivery).
+#[cfg(test)]
 #[derive(Clone)]
 pub struct FanoutEventSink {
     sinks: Vec<Arc<dyn EventSink>>,
 }
 
+#[cfg(test)]
 impl FanoutEventSink {
     pub fn new(sinks: Vec<Arc<dyn EventSink>>) -> Self {
         Self { sinks }
     }
 }
 
+#[cfg(test)]
 #[async_trait::async_trait]
 impl EventSink for FanoutEventSink {
     async fn append(&self, envelope: EventEnvelope) -> Result<()> {

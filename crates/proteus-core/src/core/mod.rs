@@ -111,7 +111,7 @@ pub use user_input::HeadlessUserInputTransport;
 pub(crate) use approval::{CachedApprovalTransport, ChannelApprovalTransport, PendingApproval};
 pub(crate) use assembly::catalog_module_source;
 pub(crate) use bound_tools::ToolExecutionObserver;
-pub(crate) use event_store::{FanoutEventSink, JsonlEventStore};
+pub(crate) use event_store::JsonlEventStore;
 pub(crate) use model_service::ModelService;
 pub(crate) use module_catalog::{ModuleBuildContext, PolicyBuildContext};
 pub(crate) use permission_mode::ModeAwarePolicy;
