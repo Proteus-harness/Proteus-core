@@ -32,7 +32,7 @@ impl RemoteSessionStore {
             state,
             mut records,
         } = committed;
-        let previous = cache::header(self)?;
+        let previous = cache::header_for_append(self)?;
         let baseline_source = RemoteCacheSource { snapshot: start };
         let source = RemoteCacheSource { snapshot: end };
         if previous.source != baseline_source
@@ -65,7 +65,7 @@ impl RemoteSessionStore {
         for message in &history[count..] {
             prefix.history.push(history_message_sha256(message).ok()?);
         }
-        let mut next = previous;
+        let mut next = previous.with_usage(state.usage);
         let base = AppTranscriptBase {
             revision: next.source.revision()?,
             common_prefix: next.transcript.rows,
@@ -73,7 +73,6 @@ impl RemoteSessionStore {
         next.source = source.clone();
         next.summary = cache::summary(self, history).ok()?;
         next.revision = state.conversation.revision.history_revision;
-        next.usage = state.usage;
         next.context_summary = crate::core::summarize_context_history(history);
         next.conversation = cache::extend_known_section(self, &source, next.conversation, history)?;
         // Only the saved sections are needed after these last uses. Do not

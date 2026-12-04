@@ -14,7 +14,7 @@ impl RemoteSessionStore {
             usize,
         ) -> Result<Option<SessionTranscriptAppend>>,
     ) -> Result<SessionReadView> {
-        let previous = cache::header(self).filter(|header| header.cursor.is_some());
+        let previous = cache::header_for_append(self).filter(|header| header.cursor.is_some());
         let (mut read, prefix_matches) = RemoteValidatedRead::open_with_cursor(
             self.clone(),
             previous.as_ref().and_then(|header| header.cursor.as_ref()),

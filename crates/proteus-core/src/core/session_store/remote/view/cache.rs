@@ -286,6 +286,26 @@ pub(super) fn header(store: &RemoteSessionStore) -> Option<Header> {
     CheckedHeader::read(store, HEAD).map(|checked| checked.0)
 }
 
+/// Append publishers replace the old report. Validate its rows without building
+/// a second ledger beside the current conversation and usage.
+pub(super) fn header_for_append(store: &RemoteSessionStore) -> Option<Header<()>> {
+    let mut value = read_value(store, HEAD)?;
+    if let Some(Value::Array(rows)) = value
+        .get_mut("usage")
+        .and_then(|usage| usage.get_mut("requests"))
+    {
+        // Leave the field present as an empty array. The existing header reader
+        // still validates the surrounding schema and usage identity. Non-object
+        // encodings fall through to the same full decoder.
+        for row in std::mem::take(rows) {
+            let _: proteus_contracts::domain::ModelRequestUsage =
+                serde_json::from_value(row).ok()?;
+        }
+    }
+    let header: Header = serde_json::from_value(value).ok()?;
+    matches(store, &header).then(|| header.with_usage(()))
+}
+
 #[cfg(test)]
 pub(super) fn header_at_revision(store: &RemoteSessionStore, revision: &str) -> Option<Header> {
     checked_header_at_revision(store, revision).map(|(checked, _)| checked.0)
