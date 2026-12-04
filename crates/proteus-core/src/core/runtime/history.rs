@@ -24,11 +24,11 @@ fn prepare_history_update(
     compactions: &[HistoryCompactionReport],
     runtime_user_messages: &HashSet<MessageId>,
 ) -> Result<PreparedHistoryUpdate> {
-    prepare_successful_update(
-        Cow::Borrowed(current_history),
+    prepare_owned_history_update(
+        current_history.to_vec(),
         persisted_user_message,
-        new_messages,
-        history_replacement,
+        new_messages.to_vec(),
+        history_replacement.map(<[_]>::to_vec),
         compactions,
         runtime_user_messages,
     )
@@ -37,26 +37,8 @@ fn prepare_history_update(
 pub(super) fn prepare_owned_history_update(
     current_history: Vec<CanonicalMessage>,
     persisted_user_message: &CanonicalMessage,
-    new_messages: &[CanonicalMessage],
-    history_replacement: Option<&[CanonicalMessage]>,
-    compactions: &[HistoryCompactionReport],
-    runtime_user_messages: &HashSet<MessageId>,
-) -> Result<PreparedHistoryUpdate> {
-    prepare_successful_update(
-        Cow::Owned(current_history),
-        persisted_user_message,
-        new_messages,
-        history_replacement,
-        compactions,
-        runtime_user_messages,
-    )
-}
-
-fn prepare_successful_update(
-    current_history: Cow<'_, [CanonicalMessage]>,
-    persisted_user_message: &CanonicalMessage,
-    new_messages: &[CanonicalMessage],
-    history_replacement: Option<&[CanonicalMessage]>,
+    new_messages: Vec<CanonicalMessage>,
+    history_replacement: Option<Vec<CanonicalMessage>>,
     compactions: &[HistoryCompactionReport],
     runtime_user_messages: &HashSet<MessageId>,
 ) -> Result<PreparedHistoryUpdate> {
@@ -65,10 +47,10 @@ fn prepare_successful_update(
         "workflow returned no new persistent turn messages"
     );
     prepare_update(
-        current_history,
+        Cow::Owned(current_history),
         persisted_user_message,
-        new_messages,
-        history_replacement,
+        Cow::Owned(new_messages),
+        history_replacement.map(Cow::Owned),
         compactions,
         runtime_user_messages,
     )
@@ -90,18 +72,28 @@ pub(crate) fn prepare_failed_history_update(
     prepare_update(
         Cow::Borrowed(current_history),
         persisted_user_message,
-        new_messages,
-        history_replacement,
+        Cow::Borrowed(new_messages),
+        history_replacement.map(Cow::Borrowed),
         compactions,
         runtime_user_messages,
     )
 }
 
+fn extend_history_messages(
+    history: &mut Vec<CanonicalMessage>,
+    messages: Cow<'_, [CanonicalMessage]>,
+) {
+    match messages {
+        Cow::Borrowed(rows) => history.extend_from_slice(rows),
+        Cow::Owned(rows) => history.extend(rows),
+    }
+}
+
 fn prepare_update(
     current_history: Cow<'_, [CanonicalMessage]>,
     persisted_user_message: &CanonicalMessage,
-    new_messages: &[CanonicalMessage],
-    history_replacement: Option<&[CanonicalMessage]>,
+    new_messages: Cow<'_, [CanonicalMessage]>,
+    history_replacement: Option<Cow<'_, [CanonicalMessage]>>,
     compactions: &[HistoryCompactionReport],
     runtime_user_messages: &HashSet<MessageId>,
 ) -> Result<PreparedHistoryUpdate> {
@@ -133,12 +125,12 @@ fn prepare_update(
             compacted_user::validate_current_user(
                 current_history.as_ref(),
                 persisted_user_message,
-                replacement,
+                replacement.as_ref(),
                 compactions,
             )?;
             let mut final_messages = Vec::with_capacity(replacement.len() + new_messages.len());
-            final_messages.extend_from_slice(replacement);
-            final_messages.extend_from_slice(new_messages);
+            extend_history_messages(&mut final_messages, replacement);
+            extend_history_messages(&mut final_messages, new_messages);
             Ok(PreparedHistoryUpdate {
                 final_messages,
                 replace: true,
@@ -156,7 +148,7 @@ fn prepare_update(
                     prefix
                 }
             };
-            final_messages.extend_from_slice(new_messages);
+            extend_history_messages(&mut final_messages, new_messages);
             Ok(PreparedHistoryUpdate {
                 final_messages,
                 replace: false,
@@ -406,6 +398,39 @@ mod tests {
 
         assert!(!update.replace);
         assert_eq!(update.final_messages, vec![user, assistant]);
+    }
+
+    #[test]
+    fn terminal_update_moves_its_workflow_messages() {
+        for compacted in [false, true] {
+            let user = CanonicalMessage::text(MessageRole::User, "question");
+            let summary = CanonicalMessage::text(MessageRole::Assistant, "summary");
+            let assistant = CanonicalMessage::text(MessageRole::Assistant, "answer");
+            let answer_parts = assistant.parts.as_ptr();
+            let summary_parts = summary.parts.as_ptr();
+            let replacement = compacted.then(|| vec![user.clone(), summary]);
+            let reports = compacted.then(changed_report);
+            let update = prepare_owned_history_update(
+                vec![user.clone()],
+                &user,
+                vec![assistant],
+                replacement,
+                reports.as_slice(),
+                &HashSet::new(),
+            )
+            .unwrap();
+
+            assert_eq!(update.replace, compacted);
+            assert_eq!(update.final_messages.len(), if compacted { 3 } else { 2 });
+            assert_eq!(update.final_messages[0], user);
+            assert_eq!(
+                update.final_messages.last().unwrap().parts.as_ptr(),
+                answer_parts
+            );
+            if compacted {
+                assert_eq!(update.final_messages[1].parts.as_ptr(), summary_parts);
+            }
+        }
     }
 
     #[test]

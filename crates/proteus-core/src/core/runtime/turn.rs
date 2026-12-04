@@ -496,11 +496,13 @@ impl AgentRuntime {
             Ok(recorder) => recorder.initial_history,
             Err(shared) => shared.initial_history.clone(),
         };
+        // Terminal rows have no checkpoint acknowledgement left to retain
+        // them. Move the validated payload into the commit's history.
         let history_update = match prepare_owned_history_update(
             history,
             &user_message,
-            &workflow_output.new_messages,
-            workflow_output.history_replacement.as_deref(),
+            workflow_output.new_messages,
+            workflow_output.history_replacement,
             &workflow_output.compactions,
             &runtime_user_messages,
         ) {
