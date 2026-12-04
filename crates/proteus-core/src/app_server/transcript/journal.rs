@@ -231,13 +231,22 @@ impl TranscriptReplay {
     }
 
     fn render_final_record(&mut self, record: &mut JournalRecord, live_turn_id: Option<TurnId>) {
-        if let JournalEntry::HistoryMutated(mutation) = &mut record.entry
-            && mutation.mutation == HistoryMutationKind::Append
-        {
-            // An append neither resets the display nor hides compactor parts.
-            if !(live_turn_id.is_some() && record.turn_id == live_turn_id) {
-                for message in &mut mutation.messages {
-                    self.state.append_owned_message(message);
+        if let JournalEntry::HistoryMutated(mutation) = &mut record.entry {
+            if live_turn_id.is_some() && record.turn_id == live_turn_id {
+                return;
+            }
+            if mutation.mutation == HistoryMutationKind::Replace && mutation.compaction.is_none() {
+                self.state.reset();
+            }
+            let hide_compactor_parts =
+                mutation.mutation != HistoryMutationKind::Append && mutation.compaction.is_some();
+            // These hydrated rows are consumed only by this display scan.
+            // Drop the remaining payload of each row before rendering the next.
+            for mut message in std::mem::take(&mut mutation.messages) {
+                if hide_compactor_parts {
+                    self.state.append_message(&message, true);
+                } else {
+                    self.state.append_owned_message(&mut message);
                 }
             }
             return;
