@@ -277,20 +277,16 @@ impl RemoteSessionStore {
     ) -> Result<Option<proteus_contracts::contracts::StorageMetadataDocument>> {
         let store = self.clone();
         let key = key.to_owned();
-        tokio::task::spawn_blocking(move || store.read_metadata(&key)).await?
-    }
-
-    pub(crate) fn read_metadata(
-        &self,
-        key: &str,
-    ) -> Result<Option<proteus_contracts::contracts::StorageMetadataDocument>> {
-        match self.request(Request::ReadMetadata {
-            session: self.descriptor.session.clone(),
-            key: key.to_owned(),
-        })? {
-            Response::Metadata { document } => Ok(document),
-            _ => Err(anyhow!("storage returned an unexpected metadata response")),
-        }
+        tokio::task::spawn_blocking(move || {
+            match store.request(Request::ReadMetadata {
+                session: store.descriptor.session.clone(),
+                key,
+            })? {
+                Response::Metadata { document } => Ok(document),
+                _ => Err(anyhow!("storage returned an unexpected metadata response")),
+            }
+        })
+        .await?
     }
 }
 

@@ -453,7 +453,8 @@ async fn runtime_writes_config_snapshot_when_session_is_persisted() {
     let value = runtime
         .session_store()
         .expect("session store")
-        .read_metadata(crate::core::CONFIG_SNAPSHOT_FILE)
+        .read_metadata_document(crate::core::CONFIG_SNAPSHOT_FILE)
+        .await
         .expect("read config snapshot")
         .expect("config snapshot persisted")
         .value;
