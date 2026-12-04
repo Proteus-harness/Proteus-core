@@ -142,13 +142,14 @@ impl WorkflowHistoryRecorder for TurnHistoryRecorder {
             progress.compactions.len() >= *recorded_compactions,
             "checkpoint discarded previously reported compactions"
         );
+        // The acknowledgement still owns the reports. Borrow the latest
+        // change until a validated storage checkpoint needs its own copy.
         let compaction = progress
             .compactions
             .iter()
             .skip(*recorded_compactions)
             .rev()
-            .find(|report| report.changed)
-            .cloned();
+            .find(|report| report.changed);
         let (next_capture, next_history) = capture.rebase(
             &history,
             &prepared.final_messages,
@@ -162,7 +163,7 @@ impl WorkflowHistoryRecorder for TurnHistoryRecorder {
                     agent.thread_id,
                     agent.turn_id,
                     prepared.final_messages,
-                    compaction.clone(),
+                    compaction.cloned(),
                     checkpoint.tool_results,
                 )
                 .await?;
