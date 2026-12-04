@@ -66,12 +66,16 @@ impl TranscriptParts {
         skip: usize,
     ) {
         let completed = &self.history.messages;
-        rows.extend_from_slice(&completed[skip.min(completed.len())..]);
-        rows.extend(
-            self.progress
-                .into_iter()
-                .skip(skip.saturating_sub(completed.len())),
-        );
+        let archived_tail = &completed[skip.min(completed.len())..];
+        let live_tail = self
+            .progress
+            .into_iter()
+            .skip(skip.saturating_sub(completed.len()));
+        // The response is complete after these two tails. A decoded archive
+        // should not double its row buffer just to append a pending message.
+        rows.reserve_exact(archived_tail.len() + live_tail.len());
+        rows.extend_from_slice(archived_tail);
+        rows.extend(live_tail);
     }
 }
 
