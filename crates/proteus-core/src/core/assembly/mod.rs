@@ -70,8 +70,7 @@ impl AssemblyPlan {
                 .map(|(kind, id)| (kind.as_str().to_owned(), id.to_owned())),
         );
 
-        let export_components = configured_export_components(&config);
-        let slots = CORE_SLOT_DESCRIPTORS
+        let mut slots = CORE_SLOT_DESCRIPTORS
             .iter()
             .map(|descriptor| {
                 let slot_id = descriptor.kind.as_str();
@@ -92,11 +91,6 @@ impl AssemblyPlan {
                         .map(catalog_module_source)
                         .unwrap_or(AssemblyModuleSource::Unknown)
                 });
-                let component_id = module_id.as_ref().and_then(|id| {
-                    export_components
-                        .get(&(slot_id, id.as_str()))
-                        .map(|&owner| owner.to_owned())
-                });
                 AssemblySlotPlan {
                     id: slot_id.to_owned(),
                     title: descriptor.title.to_owned(),
@@ -106,7 +100,7 @@ impl AssemblyPlan {
                     order: descriptor.order,
                     module_id,
                     source,
-                    component_id,
+                    component_id: None,
                 }
             })
             .collect::<Vec<_>>();
@@ -141,7 +135,13 @@ impl AssemblyPlan {
             ));
         }
 
-        let components = build_components(&config, &active_modules)?;
+        let components = {
+            let (components, owners) = build_components(&config, &active_modules)?;
+            for slot in &mut slots {
+                slot.component_id = owners.get(slot.id.as_str()).map(|&owner| owner.to_owned());
+            }
+            components
+        };
         let tools = AssemblyToolsPlan {
             requested: config.tools.enabled.clone(),
             mcp_servers: config
@@ -294,21 +294,12 @@ fn known_catalog_entry<'a>(
     ((entry.slot.as_str(), entry.id.as_str()) == key).then_some(entry)
 }
 
-fn configured_export_components(config: &AppConfig) -> BTreeMap<(&str, &str), &str> {
-    let mut components = BTreeMap::new();
-    for (component_id, component) in &config.components {
-        for (slot, module_id, _) in component.exports() {
-            components.insert((slot, module_id), component_id.as_str());
-        }
-    }
-    components
-}
-
-fn build_components(
-    config: &AppConfig,
+fn build_components<'a>(
+    config: &'a AppConfig,
     active_modules: &BTreeMap<String, String>,
-) -> Result<Vec<AssemblyComponentPlan>> {
-    config
+) -> Result<(Vec<AssemblyComponentPlan>, BTreeMap<&'a str, &'a str>)> {
+    let mut owners = BTreeMap::new();
+    let components = config
         .components
         .iter()
         .map(|(component_id, component)| {
@@ -324,6 +315,8 @@ fn build_components(
                         .get(slot)
                         .is_some_and(|selected| selected == module_id)
                     {
+                        // Match the slot owner view: the last configured export wins.
+                        owners.insert(slot, component_id.as_str());
                         AssemblyExportUse::Selected
                     } else if slot == "hook" {
                         if config.modules.hooks.iter().any(|id| id == module_id) {
@@ -361,7 +354,8 @@ fn build_components(
                 exports,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok((components, owners))
 }
 
 fn check_duplicate_requested_tools(config: &AppConfig, checks: &mut Vec<AssemblyCheck>) {
