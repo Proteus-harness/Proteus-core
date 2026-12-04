@@ -59,6 +59,26 @@ impl TextPreview {
         }
     }
 
+    /// Already validated rows need not be visited after finding user text.
+    /// Use `observe` with external readers that must still validate the suffix.
+    pub fn observe_rows<'a>(&mut self, rows: impl IntoIterator<Item = (bool, &'a str)>) {
+        if self.user.is_some() {
+            return;
+        }
+        for (is_user, text) in rows {
+            self.observe(is_user, text);
+            if self.user.is_some() {
+                break;
+            }
+        }
+    }
+
+    /// Merge an excerpt from a later consecutive segment in row order.
+    pub fn append(&mut self, later: Self) {
+        self.user = self.user.take().or(later.user);
+        self.fallback = self.fallback.take().or(later.fallback);
+    }
+
     pub fn finish(self) -> Option<String> {
         self.user.or(self.fallback)
     }
@@ -136,6 +156,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ready_rows_stop_before_the_suffix_but_keep_first_user_priority() {
+        let mut preview = TextPreview::default();
+        let visited = std::cell::Cell::new(0);
+        let rows = [
+            (false, " fallback "),
+            (true, "\u{2003}"),
+            (false, "later fallback"),
+            (true, " выбранный "),
+            (true, "ignore suffix"),
+        ];
+        let counted = || {
+            rows.iter()
+                .copied()
+                .inspect(|_| visited.set(visited.get() + 1))
+        };
+        preview.observe_rows(counted());
+        assert_eq!(visited.get(), 4);
+        preview.observe_rows(counted());
+        assert_eq!(visited.get(), 4);
+        assert_eq!(preview.finish().as_deref(), Some("выбранный"));
+
+        let mut no_user = TextPreview::default();
+        no_user.observe_rows(rows[..3].iter().copied());
+        assert_eq!(no_user.finish().as_deref(), Some("fallback"));
     }
 
     #[test]

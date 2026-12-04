@@ -100,6 +100,9 @@ fn command_response(id: Option<String>, result: Result<Option<serde_json::Value>
     }
 }
 
+// Completed transcript pages retain this many rows of the named archive.
+const ARCHIVED_TRANSCRIPT_TAIL: usize = 50;
+
 impl AppServerHandle {
     pub(crate) fn storage_service(&self) -> Result<StorageService> {
         self.storage
@@ -369,7 +372,7 @@ impl AppServerHandle {
         if let Some(mut history) = self.archived_transcript(&parts).await? {
             // The named revision supplies the completed page. Do not clone it
             // into a temporary session snapshot just to discard it here.
-            parts.append_after(&mut history, 50);
+            parts.append_after(&mut history, ARCHIVED_TRANSCRIPT_TAIL);
             return Ok(history);
         }
         Ok(parts.into_rows())
@@ -378,14 +381,9 @@ impl AppServerHandle {
     #[cfg(unix)]
     fn archived_source(
         &self,
-        parts: &events::TranscriptParts,
+        history: &read_model::CompletedTranscript,
     ) -> Result<Option<(crate::core::SessionStore, String)>> {
-        let Some(cursor) = parts
-            .history
-            .cursor
-            .as_ref()
-            .filter(|cursor| cursor.before > 0)
-        else {
+        let Some(revision) = history.archived_revision() else {
             return Ok(None);
         };
         let store = self
@@ -393,7 +391,7 @@ impl AppServerHandle {
             .session_store()
             .cloned()
             .ok_or_else(|| anyhow!("paged history has no session store"))?;
-        Ok(Some((store, cursor.revision.clone())))
+        Ok(Some((store, revision.to_owned())))
     }
 
     async fn archived_transcript(
@@ -401,7 +399,7 @@ impl AppServerHandle {
         parts: &events::TranscriptParts,
     ) -> Result<Option<Vec<AppTranscriptMessage>>> {
         #[cfg(unix)]
-        if let Some((store, revision)) = self.archived_source(parts)? {
+        if let Some((store, revision)) = self.archived_source(&parts.history)? {
             return tokio::task::spawn_blocking(move || {
                 read_model::transcript_at_revision(&store, &revision).map(Some)
             })
@@ -415,25 +413,16 @@ impl AppServerHandle {
     pub(in crate::app_server) async fn transcript_summary(
         &self,
     ) -> Result<(usize, Option<String>)> {
-        let parts = self.events.transcript_parts()?;
+        let parts = self.events.transcript_summary_parts()?;
         #[cfg(unix)]
-        if let Some((store, revision)) = self.archived_source(&parts)? {
-            let (count, mut preview) = tokio::task::spawn_blocking(move || {
+        if let Some((store, revision)) = self.archived_source(&parts.history)? {
+            let archive = tokio::task::spawn_blocking(move || {
                 read_model::transcript_summary_at_revision(&store, &revision)
             })
             .await??;
-            // The named archive already contains the completed tail page.
-            for row in parts.iter().skip(50) {
-                preview.observe(row.role == "user", &row.text);
-            }
-            return Ok((count + parts.len().saturating_sub(50), preview.finish()));
+            return Ok(parts.finish(archive));
         }
-        let preview = proteus_session_semantics::session_preview::from_text_row_iter(
-            parts.iter(),
-            |message| message.role == "user",
-            |message| &message.text,
-        );
-        Ok((parts.len(), preview))
+        Ok(parts.finish(Default::default()))
     }
 
     pub async fn context_map_snapshot(

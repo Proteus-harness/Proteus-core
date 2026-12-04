@@ -1,5 +1,7 @@
 use std::borrow::Cow;
 
+use proteus_session_semantics::session_preview::TextPreview;
+
 use crate::domain::{Event, EventEnvelope, ThreadId, ToolCall, ToolResult};
 
 use super::transcript::{AppTranscriptMessage, AppTranscriptSubagent, AppTranscriptTool};
@@ -297,14 +299,33 @@ impl TurnProgress {
         }
     }
 
+    fn snapshot_len(&self) -> usize {
+        self.messages.len()
+            + usize::from(self.submitted.is_some())
+            + self.failed_queued_inputs.len()
+            + self.background_subagents.len()
+    }
+
+    pub(super) fn summary_after(&self, skip: usize) -> (usize, TextPreview) {
+        // This is snapshot()'s row order; a submitted prompt is a virtual row.
+        fn row_text(row: &AppTranscriptMessage) -> (bool, &str) {
+            (row.role == "user", &row.text)
+        }
+        let rows = self
+            .messages
+            .iter()
+            .map(row_text)
+            .chain(self.submitted.as_deref().map(|text| (true, text)))
+            .chain(self.failed_queued_inputs.iter().map(row_text))
+            .chain(self.background_subagents.iter().map(row_text));
+        let mut preview = TextPreview::default();
+        preview.observe_rows(rows.skip(skip));
+        (self.snapshot_len().saturating_sub(skip), preview)
+    }
+
     /// Снимок прогресса для /history с теми же item ids и состоянием завершения.
     pub(super) fn snapshot(&self) -> Vec<AppTranscriptMessage> {
-        let mut messages = Vec::with_capacity(
-            self.messages.len()
-                + usize::from(self.submitted.is_some())
-                + self.failed_queued_inputs.len()
-                + self.background_subagents.len(),
-        );
+        let mut messages = Vec::with_capacity(self.snapshot_len());
         messages.extend_from_slice(&self.messages);
         if let Some(text) = &self.submitted {
             let mut message = Self::user_message(text.clone(), self.submitted_at);

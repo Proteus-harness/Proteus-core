@@ -10,6 +10,7 @@ use crate::{
 };
 use anyhow::{Result, anyhow};
 use proteus_contracts::app_protocol::{AppExecutionState, AppSessionSnapshot};
+use proteus_session_semantics::session_preview::TextPreview;
 use std::sync::{Arc, OnceLock, Weak};
 
 #[derive(Clone)]
@@ -45,13 +46,7 @@ pub(in crate::app_server) struct TranscriptParts {
 }
 
 impl TranscriptParts {
-    pub(in crate::app_server) fn iter(
-        &self,
-    ) -> impl Iterator<Item = &AppTranscriptMessage> + Clone {
-        self.history.messages.iter().chain(self.progress.iter())
-    }
-
-    pub(in crate::app_server) fn len(&self) -> usize {
+    fn len(&self) -> usize {
         self.history.messages.len() + self.progress.len()
     }
 
@@ -77,6 +72,48 @@ impl TranscriptParts {
                 .into_iter()
                 .skip(skip.saturating_sub(completed.len())),
         );
+    }
+}
+
+pub(in crate::app_server) struct TranscriptSummaryParts {
+    pub history: Arc<CompletedTranscript>,
+    skip: usize,
+    progress_count: usize,
+    progress_preview: TextPreview,
+}
+
+impl TranscriptSummaryParts {
+    fn capture(history: Arc<CompletedTranscript>, progress: &TurnProgress) -> Self {
+        let skip = if cfg!(unix) && history.archived_revision().is_some() {
+            super::super::ARCHIVED_TRANSCRIPT_TAIL
+        } else {
+            0
+        };
+        let (progress_count, progress_preview) =
+            progress.summary_after(skip.saturating_sub(history.messages.len()));
+        Self {
+            history,
+            skip,
+            progress_count,
+            progress_preview,
+        }
+    }
+
+    pub(in crate::app_server) fn finish(
+        self,
+        (archive_count, mut preview): (usize, TextPreview),
+    ) -> (usize, Option<String>) {
+        let completed = &self.history.messages[self.skip.min(self.history.messages.len())..];
+        preview.observe_rows(
+            completed
+                .iter()
+                .map(|row| (row.role == "user", row.text.as_str())),
+        );
+        preview.append(self.progress_preview);
+        (
+            archive_count + completed.len() + self.progress_count,
+            preview.finish(),
+        )
     }
 }
 
@@ -136,14 +173,16 @@ impl SessionView {
         }
     }
 
-    fn transcript_parts(&self) -> Result<TranscriptParts> {
-        let history = self
-            .history
+    fn transcript_history(&self) -> Result<Arc<CompletedTranscript>> {
+        self.history
             .as_ref()
-            .map_err(|error| anyhow!("{error}"))?
-            .clone();
+            .map(Arc::clone)
+            .map_err(|error| anyhow!("{error}"))
+    }
+
+    fn transcript_parts(&self) -> Result<TranscriptParts> {
         Ok(TranscriptParts {
-            history,
+            history: self.transcript_history()?,
             progress: self.progress.snapshot(),
         })
     }
@@ -227,6 +266,14 @@ impl AppEventPublisher {
             .lock()
             .expect("session view lock")
             .transcript_parts()
+    }
+
+    pub(in crate::app_server) fn transcript_summary_parts(&self) -> Result<TranscriptSummaryParts> {
+        let view = self.0.view.lock().expect("session view lock");
+        Ok(TranscriptSummaryParts::capture(
+            view.transcript_history()?,
+            &view.progress,
+        ))
     }
 
     pub(in crate::app_server) fn session_snapshot(&self) -> Result<AppSessionSnapshot> {

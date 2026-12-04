@@ -13,6 +13,15 @@ pub(super) struct CompletedTranscript {
     pub cursor: Option<AppTranscriptCursor>,
 }
 
+impl CompletedTranscript {
+    pub(super) fn archived_revision(&self) -> Option<&str> {
+        self.cursor
+            .as_ref()
+            .filter(|cursor| cursor.before > 0)
+            .map(|cursor| cursor.revision.as_str())
+    }
+}
+
 impl From<Vec<AppTranscriptMessage>> for CompletedTranscript {
     fn from(messages: Vec<AppTranscriptMessage>) -> Self {
         Self {
@@ -49,9 +58,10 @@ pub(super) fn transcript_summary_at_revision(
     let (_, rows) = rebuild_transcript(store, Some(revision))?;
     let count = rows.len();
     let mut preview = proteus_session_semantics::session_preview::TextPreview::default();
-    for row in rows {
-        preview.observe(row.role == "user", &row.text);
-    }
+    preview.observe_rows(
+        rows.iter()
+            .map(|row| (row.role == "user", row.text.as_str())),
+    );
     Ok((count, preview))
 }
 

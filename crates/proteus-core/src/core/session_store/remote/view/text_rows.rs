@@ -27,16 +27,14 @@ impl DisplayRows {
     pub(super) fn preview(&self) -> super::TextPreview {
         let mut preview = super::TextPreview::default();
         match self {
-            Self::Full(rows) => {
-                for row in rows {
-                    preview.observe(row.role == "user", &row.text);
-                }
-            }
-            Self::Text { rows, .. } => {
-                for row in rows {
-                    preview.observe(row.role == MessageRole::User, &row.text);
-                }
-            }
+            Self::Full(rows) => preview.observe_rows(
+                rows.iter()
+                    .map(|row| (row.role == "user", row.text.as_str())),
+            ),
+            Self::Text { rows, .. } => preview.observe_rows(
+                rows.iter()
+                    .map(|row| (row.role == MessageRole::User, row.text.as_str())),
+            ),
         }
         preview
     }
