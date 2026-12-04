@@ -52,7 +52,7 @@ impl RemoteSessionStore {
                 next.conversation =
                     cache::extend_known_section(self, &source, &next.conversation, &state.history)?;
                 next.transcript =
-                    cache::append_section(self, &source, &next.transcript, &suffix.transcript)?;
+                    cache::append_section(self, &source, next.transcript, &suffix.transcript)?;
                 next.context = cache::write_section(self, &source, &state.model_context)?;
                 next.cursor = Some(cursor.clone());
                 next.base = Some(AppTranscriptBase {

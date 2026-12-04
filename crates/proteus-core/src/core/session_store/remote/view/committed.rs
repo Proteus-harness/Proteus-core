@@ -77,8 +77,7 @@ impl RemoteSessionStore {
         next.context_summary = crate::core::summarize_context_history(history);
         next.conversation =
             cache::extend_known_section(self, &source, &next.conversation, history)?;
-        next.transcript =
-            cache::append_section(self, &source, &next.transcript, &added.transcript)?;
+        next.transcript = cache::append_section(self, &source, next.transcript, &added.transcript)?;
         next.context = cache::write_section(self, &source, &state.conversation.model_context)?;
         next.cursor = Some(super::super::snapshot::RemoteJournalCursor {
             snapshot: source.snapshot.clone(),

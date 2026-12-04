@@ -120,17 +120,16 @@ pub(in crate::core::session_store::remote::view) fn append_section<
 >(
     store: &RemoteSessionStore,
     source: &RemoteCacheSource,
-    previous: &Section,
+    mut section: Section,
     added: &[T],
 ) -> Option<Section> {
-    if !valid_section(previous) {
+    if !valid_section(&section) {
         return None;
     }
     if added.is_empty() {
-        return Some(previous.clone());
+        return Some(section);
     }
-    let rows = previous.rows.checked_add(added.len())?;
-    let mut section = previous.clone();
+    let rows = section.rows.checked_add(added.len())?;
     let partial: Vec<T> = if section
         .pages
         .last()

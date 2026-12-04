@@ -72,7 +72,8 @@ fn physical_packs_preserve_logical_leaves_and_skip_the_latest_window() {
         state.cache_reads.clear();
         state.writes.clear();
     }
-    let next = cache::append_section(&store, &source, &section, &[String::from("added")]).unwrap();
+    let next =
+        cache::append_section(&store, &source, section.clone(), &[String::from("added")]).unwrap();
     {
         let state = backend.0.lock().unwrap();
         assert!(
