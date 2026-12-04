@@ -6,6 +6,7 @@ use std::{
 };
 
 use anyhow::{Result, anyhow};
+use hyper::StatusCode;
 
 use crate::core::{
     SessionStore, canonicalize_session_dir_path, config_store_root, list_session_summaries,
@@ -13,13 +14,13 @@ use crate::core::{
 };
 
 use super::{
-    HttpAppState,
+    HttpAppState, HttpResponse,
     query::{query_params, required_session_query},
+    responses::json_response,
     state::session_key_ref as canonical_session_key,
 };
 use crate::app_server::{
-    AppContextMapSnapshot, AppServerHandle, AppSessionActivity, AppSessionSummary,
-    AppTranscriptMessage,
+    AppContextMapSnapshot, AppServerHandle, AppSessionActivity, AppSessionSummary, FullTranscript,
 };
 use proteus_contracts::app_protocol::{AppTranscriptPage, AppTranscriptTurns};
 
@@ -108,25 +109,43 @@ fn current_time_ms() -> u64 {
         .unwrap_or(0)
 }
 
-pub(super) async fn history_json(
+pub(super) async fn history_response(
     state: &HttpAppState,
     query: Option<&str>,
-) -> Result<Vec<AppTranscriptMessage>> {
+) -> Result<HttpResponse> {
     let session_dir = required_session_query(query)?;
     let session_dir = state
         .resolve_session_dir(canonicalize_session_dir_path(session_dir)?)
         .await?;
     if let Some(server) = state.server_for_session_dir(&session_dir).await {
-        return server.transcript().await;
+        return Ok(json_response(
+            StatusCode::OK,
+            &server.read_transcript().await?,
+        ));
     }
 
     let storage = state.storage_service()?;
-    tokio::task::spawn_blocking(move || {
+    let history = tokio::task::spawn_blocking(move || {
         let store = SessionStore::open(storage, session_dir)?;
         crate::app_server::read_model::current_transcript(&store)
     })
     .await
-    .map_err(|error| anyhow!("cold history task failed: {error}"))?
+    .map_err(|error| anyhow!("cold history task failed: {error}"))??;
+    Ok(json_response(StatusCode::OK, &history))
+}
+
+impl serde::Serialize for FullTranscript {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            // The view lock is already released. Encode captured rows directly.
+            Self::Resident(parts) => serializer.collect_seq(parts.rows()),
+            #[cfg(unix)]
+            Self::Archived(rows) => serde::Serialize::serialize(rows, serializer),
+        }
+    }
 }
 
 pub(super) async fn context_map_json(

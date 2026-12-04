@@ -60,6 +60,10 @@ impl TranscriptParts {
         }
     }
 
+    pub(in crate::app_server) fn rows(&self) -> impl Iterator<Item = &AppTranscriptMessage> {
+        self.history.messages.iter().chain(&self.progress)
+    }
+
     pub(in crate::app_server) fn append_after(
         self,
         rows: &mut Vec<AppTranscriptMessage>,

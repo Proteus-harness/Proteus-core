@@ -7,7 +7,7 @@ use super::{
     lifecycle::{bootstrap, config_summary_with_activity},
     responses::{error_response, json_response, text_response},
     sessions::{
-        context_map_json, conversation_json, history_json, latest_usage_json, server_for_query,
+        context_map_json, conversation_json, history_response, latest_usage_json, server_for_query,
         session_summaries, usage_json,
     },
     sse::sse_response,
@@ -56,7 +56,7 @@ async fn read(state: &HttpAppState, path: &str, query: Option<&str>) -> Result<H
         }
         "/bootstrap" => json_response(StatusCode::OK, &bootstrap(state).await),
         "/sessions" => json_response(StatusCode::OK, &session_summaries(state, None).await?),
-        "/history" => json_response(StatusCode::OK, &history_json(state, query).await?),
+        "/history" => history_response(state, query).await?,
         "/history/page" => json_response(
             StatusCode::OK,
             &super::sessions::history_page_json(state, query).await?,

@@ -112,6 +112,12 @@ fn command_response(id: Option<String>, result: Result<Option<serde_json::Value>
 // Completed transcript pages retain this many rows of the named archive.
 const ARCHIVED_TRANSCRIPT_TAIL: usize = 50;
 
+enum FullTranscript {
+    Resident(events::TranscriptParts),
+    #[cfg(unix)]
+    Archived(Vec<AppTranscriptMessage>),
+}
+
 impl AppServerHandle {
     pub(crate) fn storage_service(&self) -> Result<StorageService> {
         self.storage
@@ -378,14 +384,11 @@ impl AppServerHandle {
     }
 
     pub async fn transcript(&self) -> Result<Vec<AppTranscriptMessage>> {
-        let parts = self.events.transcript_parts()?;
-        if let Some(mut history) = self.archived_transcript(&parts).await? {
-            // The named revision supplies the completed page. Do not clone it
-            // into a temporary session snapshot just to discard it here.
-            parts.append_after(&mut history, ARCHIVED_TRANSCRIPT_TAIL);
-            return Ok(history);
-        }
-        Ok(parts.into_rows())
+        Ok(match self.read_transcript().await? {
+            FullTranscript::Resident(parts) => parts.into_rows(),
+            #[cfg(unix)]
+            FullTranscript::Archived(rows) => rows,
+        })
     }
 
     #[cfg(unix)]
@@ -404,20 +407,20 @@ impl AppServerHandle {
         Ok(Some((store, revision.to_owned())))
     }
 
-    async fn archived_transcript(
-        &self,
-        parts: &events::TranscriptParts,
-    ) -> Result<Option<Vec<AppTranscriptMessage>>> {
+    async fn read_transcript(&self) -> Result<FullTranscript> {
+        let parts = self.events.transcript_parts()?;
         #[cfg(unix)]
         if let Some((store, revision)) = self.archived_source(&parts.history)? {
-            return tokio::task::spawn_blocking(move || {
-                read_model::transcript_at_revision(&store, &revision).map(Some)
+            let mut rows = tokio::task::spawn_blocking(move || {
+                read_model::transcript_at_revision(&store, &revision)
             })
-            .await?;
+            .await??;
+            // The named revision supplies the completed page. Release the
+            // captured view before encoding, including the skipped page rows.
+            parts.append_after(&mut rows, ARCHIVED_TRANSCRIPT_TAIL);
+            return Ok(FullTranscript::Archived(rows));
         }
-        #[cfg(not(unix))]
-        let _ = parts;
-        Ok(None)
+        Ok(FullTranscript::Resident(parts))
     }
 
     pub(in crate::app_server) async fn transcript_summary(
