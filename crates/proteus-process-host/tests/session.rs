@@ -463,7 +463,9 @@ fn writer_exact_lengths_cover_escaping_and_error_precedence() -> Result<()> {
 }
 
 fn request(id: &str, method: &str, params: Value) -> Value {
-    json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params})
+    let mut frame = json!({"jsonrpc":"2.0", "id":id, "method":method, "params":null});
+    frame["params"] = params;
+    frame
 }
 
 fn wait_for_dispatch_start(dispatch: &proteus_process_host::FrameDispatch) -> Result<()> {
