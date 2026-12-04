@@ -2,6 +2,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
+use bytes::Bytes;
 use serde::Serialize;
 
 use super::{command::run, repository};
@@ -17,27 +18,27 @@ pub(crate) struct LogQuery {
 }
 
 #[derive(Serialize)]
-pub(crate) struct Log {
+struct Log<'a> {
     head: Option<String>,
-    entries: Vec<LogEntry>,
+    entries: Vec<LogEntry<'a>>,
     has_more: bool,
 }
 
 #[derive(Serialize)]
-struct LogEntry {
-    hash: String,
-    short: String,
-    parents: Vec<String>,
-    summary: String,
-    author: String,
-    email: String,
+struct LogEntry<'a> {
+    hash: &'a str,
+    short: &'a str,
+    parents: Vec<&'a str>,
+    summary: &'a str,
+    author: &'a str,
+    email: &'a str,
     time: i64,
-    refs: Vec<Ref>,
+    refs: Vec<Ref<'a>>,
 }
 
 #[derive(Serialize)]
-struct Ref {
-    name: String,
+struct Ref<'a> {
+    name: &'a str,
     kind: &'static str,
 }
 
@@ -50,7 +51,7 @@ pub(super) fn head_hash(root: &Path) -> Result<Option<String>> {
 
 /// Commits of HEAD (or every branch, remote branch and tag with `all`)
 /// newest first; one extra commit is read to report `has_more`.
-pub(crate) fn log(root: &Path, query: LogQuery) -> Result<Log> {
+pub(crate) fn log_json(root: &Path, query: LogQuery) -> Result<Bytes> {
     ensure!(
         (1..=MAX_LOG_ENTRIES).contains(&query.limit),
         "log limit must be between 1 and {MAX_LOG_ENTRIES}"
@@ -61,11 +62,11 @@ pub(crate) fn log(root: &Path, query: LogQuery) -> Result<Log> {
         has_more: false,
     };
     if !repository(root)? {
-        return Ok(result);
+        return encode(&result);
     }
     result.head = head_hash(root)?;
     if result.head.is_none() && !query.all {
-        return Ok(result);
+        return encode(&result);
     }
     let count = format!("--max-count={}", query.limit + 1);
     let skip = format!("--skip={}", query.skip);
@@ -88,24 +89,34 @@ pub(crate) fn log(root: &Path, query: LogQuery) -> Result<Log> {
     let output = run(root, &args)?.checked_or_truncated("log")?;
     // Stopped at the output cap: whatever was not read is still to come.
     result.has_more = output.truncated;
-    let text = String::from_utf8_lossy(&output.bytes);
+    let mut text = match String::from_utf8(output.bytes) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    };
+    // The borrowed fields keep this buffer alive through encoding, so release
+    // any spare capacity from Git's bounded read first.
+    text.shrink_to_fit();
     for [hash, short, parents, author, email, time, refs, summary] in log_records(&text) {
         if result.entries.len() == query.limit {
             result.has_more = true;
             break;
         }
         result.entries.push(LogEntry {
-            hash: hash.to_owned(),
-            short: short.to_owned(),
-            parents: parents.split_whitespace().map(str::to_owned).collect(),
-            summary: summary.to_owned(),
-            author: author.to_owned(),
-            email: email.to_owned(),
+            hash,
+            short,
+            parents: parents.split_whitespace().collect(),
+            summary,
+            author,
+            email,
             time: time.parse().context("invalid Git commit time")?,
             refs: decorations(refs),
         });
     }
-    Ok(result)
+    encode(&result)
+}
+
+fn encode(log: &Log<'_>) -> Result<Bytes> {
+    Ok(serde_json::to_vec(log)?.into())
 }
 
 fn log_records(text: &str) -> impl Iterator<Item = [&str; FIELDS]> {
@@ -126,7 +137,7 @@ fn log_records(text: &str) -> impl Iterator<Item = [&str; FIELDS]> {
 }
 
 /// `%D` with `--decorate=full`, e.g. `HEAD -> refs/heads/main, tag: refs/tags/v1`.
-fn decorations(text: &str) -> Vec<Ref> {
+fn decorations(text: &str) -> Vec<Ref<'_>> {
     let mut refs = Vec::new();
     for item in text.split(", ").filter(|item| !item.is_empty()) {
         let item = match item.strip_prefix("HEAD -> ") {
@@ -148,18 +159,15 @@ fn decorations(text: &str) -> Vec<Ref> {
         .into_iter()
         .find_map(|(prefix, kind)| item.strip_prefix(prefix).map(|name| (name, kind)));
         if let Some((name, kind)) = classified {
-            refs.push(Ref {
-                name: name.to_owned(),
-                kind,
-            });
+            refs.push(Ref { name, kind });
         }
     }
     refs
 }
 
-fn head() -> Ref {
+fn head() -> Ref<'static> {
     Ref {
-        name: "HEAD".to_owned(),
+        name: "HEAD",
         kind: "head",
     }
 }

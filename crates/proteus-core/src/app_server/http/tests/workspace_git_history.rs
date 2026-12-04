@@ -5,7 +5,8 @@ use std::fs;
 use super::super::workspace::git::{self as workspace_git, LogQuery};
 
 fn log(root: &std::path::Path, limit: usize, skip: usize, all: bool) -> Value {
-    json(workspace_git::log(root, LogQuery { limit, skip, all }).unwrap())
+    serde_json::from_slice(&workspace_git::log_json(root, LogQuery { limit, skip, all }).unwrap())
+        .unwrap()
 }
 
 #[test]

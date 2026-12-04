@@ -80,8 +80,8 @@ pub(crate) async fn get(
         }
         "/workspace/log" => {
             let log = log_query(query)?;
-            in_session_root(server_for_query(state, query).await?, move |root| {
-                git::log(root, log)
+            in_session_root_body(server_for_query(state, query).await?, move |root| {
+                git::log_json(root, log)
             })
             .await?
         }
@@ -249,8 +249,21 @@ where
     T: Serialize,
     F: FnOnce(&Path) -> Result<T> + Send + 'static,
 {
+    in_session_root_body(server, move |root| {
+        Ok(serde_json::to_vec(&work(root)?)?.into())
+    })
+    .await
+}
+
+// Both the typed projections and the borrowed log projection finish encoding
+// inside the same blocking task before transferring final bytes to HTTP.
+async fn in_session_root_body<F>(
+    server: crate::app_server::AppServerHandle,
+    body: F,
+) -> Result<Bytes>
+where
+    F: FnOnce(&Path) -> Result<Bytes> + Send + 'static,
+{
     let root = server.cwd_path().to_path_buf();
-    // Keep both filesystem work and encoding off the async runtime; move
-    // the final bytes directly into the response without a JSON value tree.
-    tokio::task::spawn_blocking(move || Ok(serde_json::to_vec(&work(&root)?)?.into())).await?
+    tokio::task::spawn_blocking(move || body(&root)).await?
 }

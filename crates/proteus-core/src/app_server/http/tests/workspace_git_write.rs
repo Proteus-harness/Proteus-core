@@ -279,7 +279,10 @@ fn workspace_git_commit_log_branches_and_checkout() {
     fs::write(root.join("file.txt"), "two\n").unwrap();
     commit_all(root, "second");
     git(root, &["branch", "-q", "-u", "main"]);
-    let log = json(workspace_git::log(root, log_query(20)).unwrap());
+    let read_log = |limit| -> Value {
+        serde_json::from_slice(&workspace_git::log_json(root, log_query(limit)).unwrap()).unwrap()
+    };
+    let log = read_log(20);
     let entries = log["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0]["summary"], "second");
@@ -287,15 +290,9 @@ fn workspace_git_commit_log_branches_and_checkout() {
     assert_eq!(entries[0]["hash"], git(root, &["rev-parse", "HEAD"]).trim());
     assert!(entries[0]["short"].as_str().unwrap().len() < 40);
     assert!(entries[0]["time"].as_i64().unwrap() > 0);
-    assert_eq!(
-        json(workspace_git::log(root, log_query(1)).unwrap())["entries"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(read_log(1)["entries"].as_array().unwrap().len(), 1);
     for limit in [0, 501] {
-        assert!(workspace_git::log(root, log_query(limit)).is_err());
+        assert!(workspace_git::log_json(root, log_query(limit)).is_err());
     }
 
     let branches = json(workspace_git::branches(root).unwrap());
