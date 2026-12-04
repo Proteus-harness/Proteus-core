@@ -31,8 +31,9 @@ if '-V' in sys.argv or '-Vv' in sys.argv:
     print('synthetic toolchain')
 else:
     edited = b'a diff file was started' in pathlib.Path(os.environ['FAKE_SOURCE']).read_bytes()
+    target = dict(name='fake', src_path='fixture'+chr(0x2028)+'file.rs')
     print(json.dumps(dict(reason='compiler-artifact', package_id='fake#0.1',
-                         target=dict(name='fake'), fresh=not edited)))
+                         target=target, fresh=not edited), ensure_ascii=False))
     sys.exit(7 if edited and os.environ.get('FAKE_FAIL_EDIT') else 0)
 '''
         for name in ('cargo', 'rustc'):
@@ -61,6 +62,8 @@ else:
         self.assertEqual(report['command'][4], 'dev')
         self.assertEqual([row['phase'] for row in report['phases']],
                          ['warmup', '1-noop', '1-edit', '1-restore', '2-noop', '2-edit', '2-restore'])
+        self.assertEqual(report['phases'][0]['artifacts'],
+                         [dict(package_id='fake#0.1', target='fake', fresh=True)])
         self.assertEqual(self.source.read_bytes(), original)
         self.assertEqual(report['summary']['edit']['wall_seconds']['median'],
                          sum(row['wall_seconds'] for row in report['phases']

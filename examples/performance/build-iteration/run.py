@@ -40,14 +40,15 @@ def build(command, project, output, name):
             raise
     elapsed = time.monotonic() - started
     artifacts = []
-    for line in (output / f'{name}.stdout.jsonl').read_text().splitlines():
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if event.get('reason') == 'compiler-artifact':
-            artifacts.append(dict(package_id=event['package_id'],
-                                  target=event['target']['name'], fresh=event['fresh']))
+    with (output / f'{name}.stdout.jsonl').open() as events:
+        for line in events:
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if event.get('reason') == 'compiler-artifact':
+                artifacts.append(dict(package_id=event['package_id'],
+                                      target=event['target']['name'], fresh=event['fresh']))
     result = dict(phase=name, exit_code=process.returncode,
                   wall_seconds=elapsed,
                   user_seconds=usage.ru_utime, system_seconds=usage.ru_stime,
