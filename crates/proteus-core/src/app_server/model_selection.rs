@@ -121,27 +121,35 @@ pub(super) async fn inactive_model_options(
             .filter(|(provider, _)| !active.is_some_and(|active| active.provider == *provider)),
     );
     let deadline = Instant::now() + INACTIVE_CATALOG_LIMIT;
-    let lookups: Vec<_> = groups
-        .into_iter()
-        .map(|(provider, configured)| async move {
-            if Instant::now() >= deadline {
-                return Vec::new();
+    let lookups = stream::iter(groups.into_iter().map(|(provider, configured)| async move {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let catalog = timeout_at(deadline, registry.inactive_model_catalog(provider))
+            .await
+            .ok()?
+            .ok()?;
+        Some((provider, configured, catalog))
+    }))
+    .buffered(INACTIVE_CATALOG_CONCURRENCY);
+    let mut lookups = std::pin::pin!(lookups);
+
+    // Keep lookup order, but write the models directly into the final list.
+    let mut options = Vec::new();
+    while let Some(result) = lookups.next().await {
+        match result {
+            Some((provider, _, Some(catalog))) => {
+                options.extend(discovered_options(provider, catalog));
             }
-            match timeout_at(deadline, registry.inactive_model_catalog(provider)).await {
-                Ok(Ok(Some(catalog))) => discovered_options(provider, catalog).collect(),
-                Ok(Ok(None)) => configured
+            Some((provider, configured, None)) => options.extend(
+                configured
                     .into_iter()
-                    .map(|model| configured_option(provider, model))
-                    .collect(),
-                _ => Vec::new(),
-            }
-        })
-        .collect();
-    stream::iter(lookups)
-        .buffered(INACTIVE_CATALOG_CONCURRENCY)
-        .flat_map(stream::iter)
-        .collect()
-        .await
+                    .map(|model| configured_option(provider, model)),
+            ),
+            None => {}
+        }
+    }
+    options
 }
 
 pub(super) fn selection_summary(
