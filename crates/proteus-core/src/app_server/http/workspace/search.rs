@@ -86,13 +86,14 @@ fn rank<'a>(
     // parent at discovery, reusing the separators needed to find it.
     let mut directories = BTreeSet::new();
     let mut scored = Vec::new();
+    let mut ascii_scratch = String::new();
     for path in files {
         let mut name_start = 0;
         let mut depth = 0;
         for (index, _) in path.match_indices('/') {
             let prefix = &path[..index];
             if directories.insert(prefix)
-                && let Some(score) = score(terms, prefix, name_start, depth)
+                && let Some(score) = score(terms, prefix, name_start, depth, &mut ascii_scratch)
             {
                 scored.push(Ranked {
                     score,
@@ -103,7 +104,7 @@ fn rank<'a>(
             depth += 1;
             name_start = index + 1;
         }
-        if let Some(score) = score(terms, path, name_start, depth) {
+        if let Some(score) = score(terms, path, name_start, depth, &mut ascii_scratch) {
             scored.push(Ranked {
                 score,
                 path,
@@ -111,6 +112,7 @@ fn rank<'a>(
             });
         }
     }
+    drop((directories, ascii_scratch));
     // Heapify the borrowed candidates and rank only the matches we need.
     let mut scored = BinaryHeap::from(scored);
     let mut entries = Vec::new();
@@ -171,13 +173,26 @@ fn walk(root: &Path) -> (Vec<String>, bool) {
 /// Every term must match the path; `None` otherwise. Higher is better:
 /// a match in the file name beats one spread over directories, a
 /// contiguous match beats a scattered subsequence.
-fn score(terms: &[String], path: &str, mut name_start: usize, depth: i64) -> Option<i64> {
+fn score(
+    terms: &[String],
+    path: &str,
+    mut name_start: usize,
+    depth: i64,
+    ascii_scratch: &mut String,
+) -> Option<i64> {
     let folded;
     let lower = if path
         .bytes()
         .all(|byte| byte.is_ascii() && !byte.is_ascii_uppercase())
     {
         path
+    } else if path.is_ascii() {
+        // ASCII case folding preserves byte offsets. Reuse storage across
+        // files and parent candidates without changing Unicode case mapping.
+        ascii_scratch.clear();
+        ascii_scratch.push_str(path);
+        ascii_scratch.make_ascii_lowercase();
+        ascii_scratch
     } else {
         folded = path.to_lowercase();
         // Unicode lowercasing can change the byte offset of the name.
@@ -245,6 +260,7 @@ mod tests {
             path,
             path.rfind('/').map_or(0, |index| index + 1),
             path.matches('/').count() as i64,
+            &mut String::new(),
         )
     }
 
