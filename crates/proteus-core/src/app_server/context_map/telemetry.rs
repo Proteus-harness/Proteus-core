@@ -36,9 +36,9 @@ pub(super) fn read(
     session_dir: Option<&Path>,
 ) -> Result<Arc<Telemetry>> {
     let before = cache::SourceStamp::read(path);
-    let key = cache::Key::new(path, session_id, session_dir);
+    let scope = (path, session_id, session_dir);
     if let Some(source) = before.as_ref()
-        && let Some(telemetry) = cache::get(&key, source)
+        && let Some(telemetry) = cache::get(scope, source)
     {
         return Ok(telemetry);
     }
@@ -67,7 +67,7 @@ pub(super) fn read(
         && opened.as_ref() == Some(&before)
         && cache::SourceStamp::read(path).as_ref() == Some(&before)
     {
-        cache::insert(key, before, telemetry.clone());
+        cache::insert(scope, before, telemetry.clone());
     }
     Ok(telemetry)
 }

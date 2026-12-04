@@ -14,24 +14,25 @@ const MAX_ENTRIES: usize = 128;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ENTRY_BYTES: usize = 1024 * 1024;
 
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct Key {
+type Scope<'a> = (&'a Path, Option<SessionId>, Option<&'a Path>);
+
+struct Key {
     path: PathBuf,
     session_id: Option<SessionId>,
     session_dir: Option<PathBuf>,
 }
 
 impl Key {
-    pub(super) fn new(
-        path: &Path,
-        session_id: Option<SessionId>,
-        session_dir: Option<&Path>,
-    ) -> Self {
+    fn new((path, session_id, session_dir): Scope<'_>) -> Self {
         Self {
             path: path.to_path_buf(),
             session_id,
             session_dir: session_dir.map(Path::to_path_buf),
         }
+    }
+
+    fn scope(&self) -> Scope<'_> {
+        (&self.path, self.session_id, self.session_dir.as_deref())
     }
 }
 
@@ -90,9 +91,12 @@ fn cache() -> &'static Mutex<Cache> {
     CACHE.get_or_init(Mutex::default)
 }
 
-pub(super) fn get(key: &Key, source: &SourceStamp) -> Option<Arc<Telemetry>> {
+pub(super) fn get(scope: Scope<'_>, source: &SourceStamp) -> Option<Arc<Telemetry>> {
     let mut cache = cache().lock().unwrap_or_else(|poison| poison.into_inner());
-    let index = cache.entries.iter().position(|entry| entry.key == *key)?;
+    let index = cache
+        .entries
+        .iter()
+        .position(|entry| entry.key.scope() == scope)?;
     let entry = cache.entries.remove(index).unwrap();
     if entry.source != *source {
         cache.bytes -= entry.bytes;
@@ -103,13 +107,18 @@ pub(super) fn get(key: &Key, source: &SourceStamp) -> Option<Arc<Telemetry>> {
     Some(telemetry)
 }
 
-pub(super) fn insert(key: Key, source: SourceStamp, telemetry: Arc<Telemetry>) {
+pub(super) fn insert(scope: Scope<'_>, source: SourceStamp, telemetry: Arc<Telemetry>) {
     // Counting writer bounds work without allocating another serialized copy of the DTO.
     let Some(bytes) = crate::json_size::encoded_len(telemetry.as_ref(), MAX_ENTRY_BYTES) else {
         return;
     };
+    let key = Key::new(scope);
     let mut cache = cache().lock().unwrap_or_else(|poison| poison.into_inner());
-    if let Some(index) = cache.entries.iter().position(|entry| entry.key == key) {
+    if let Some(index) = cache
+        .entries
+        .iter()
+        .position(|entry| entry.key.scope() == scope)
+    {
         let old = cache.entries.remove(index).unwrap();
         cache.bytes -= old.bytes;
     }
