@@ -72,7 +72,9 @@ chmod 755 "${module_tmp}"
 # Stage the host and independent modules before the atomic snapshot switch.
 mkdir -p "${release_tmp}"
 cp "${build_target}/release/proteus" "${release_tmp}/proteus"
-python3 "${project_dir}/scripts/build_module.py" --profile release --bundle "${release_tmp}" --node-runtimes
+# Keep Cargo's target directory shared when the module builder changes cwd.
+CARGO_TARGET_DIR="${build_target}" python3 "${project_dir}/scripts/build_module.py" \
+  --profile release --bundle "${release_tmp}" --node-runtimes
 chmod 755 "${release_tmp}/proteus"
 
 mkdir -p "${releases_dir}"

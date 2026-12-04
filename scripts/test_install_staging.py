@@ -39,11 +39,15 @@ class InstallStagingTests(unittest.TestCase):
         modules.mkdir()
         (modules / 'Cargo.toml').write_text('# synthetic Modules source marker\n')
         (modules / 'package.py').write_text('''import argparse
+import os
 from pathlib import Path
 p=argparse.ArgumentParser()
 p.add_argument('--profile')
 p.add_argument('--bundle',type=Path)
 a=p.parse_args()
+if os.environ.get('CHECK_MODULE_TARGET'):
+    target = Path(os.environ['CARGO_TARGET_DIR'])
+    assert target.is_absolute() and (target / 'release/proteus').is_file(), target
 b=a.bundle/'bin'
 b.mkdir(parents=True)
 f=b/'proteus-model-pack-module'
@@ -85,7 +89,7 @@ worker.write_text('// staged native worker fixture\\n')
 
     def install(self):
         return subprocess.run(['/bin/sh', str(INSTALL)], env=self.env,
-                              text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                              cwd=self.root, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def test_both_node_workers_are_ready_before_snapshot_publication(self):
         result = self.install()
@@ -99,6 +103,15 @@ worker.write_text('// staged native worker fixture\\n')
         self.assertEqual([row['name'] for row in trace], ['pi', 'opencode'])
         self.assertEqual(trace[0]['prefix'], trace[1]['prefix'])
         self.assertFalse(Path(trace[0]['prefix']).exists())
+
+    def test_reuses_the_callers_relative_cargo_target_from_modules(self):
+        self.env['CARGO_TARGET_DIR'] = 'linked target'
+        self.env['CHECK_MODULE_TARGET'] = '1'
+        (self.root / self.env['CARGO_TARGET_DIR']).symlink_to(self.target, target_is_directory=True)
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.runtime / 'current/proteus').read_bytes(),
+                         (self.target / 'release/proteus').read_bytes())
 
     def test_node_install_failure_preserves_previous_release_and_removes_stage(self):
         self.env['FAIL_RUNTIME'] = 'opencode'
