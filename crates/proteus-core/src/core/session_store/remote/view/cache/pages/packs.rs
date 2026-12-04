@@ -40,8 +40,12 @@ impl Encoding {
         match self {
             Self::Json => Some(body),
             Self::DeflateV1 => {
-                let data = STANDARD.decode(body.as_str()?).ok()?;
-                let raw = decompress_to_vec_with_limit(&data, bytes.min(MAX_BYTES)).ok()?;
+                // Neither compressed representation is needed by the JSON parser.
+                let raw = {
+                    let data = STANDARD.decode(body.as_str()?).ok()?;
+                    drop(body);
+                    decompress_to_vec_with_limit(&data, bytes.min(MAX_BYTES)).ok()?
+                };
                 if raw.len() != bytes {
                     return None;
                 }
