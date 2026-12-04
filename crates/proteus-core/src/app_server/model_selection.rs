@@ -1,6 +1,6 @@
 pub(super) use proteus_contracts::app_protocol::config::ModelOption;
 
-use futures_util::{StreamExt, stream};
+use futures_util::{StreamExt, stream::FuturesOrdered};
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
@@ -121,7 +121,7 @@ pub(super) async fn inactive_model_options(
             .filter(|(provider, _)| !active.is_some_and(|active| active.provider == *provider)),
     );
     let deadline = Instant::now() + INACTIVE_CATALOG_LIMIT;
-    let lookups = stream::iter(groups.into_iter().map(|(provider, configured)| async move {
+    let lookup = |(provider, configured)| async move {
         if Instant::now() >= deadline {
             return None;
         }
@@ -130,13 +130,19 @@ pub(super) async fn inactive_model_options(
             .ok()?
             .ok()?;
         Some((provider, configured, catalog))
-    }))
-    .buffered(INACTIVE_CATALOG_CONCURRENCY);
-    let mut lookups = std::pin::pin!(lookups);
+    };
+    let mut groups = groups.into_iter();
+    let mut lookups = FuturesOrdered::new();
+    for group in groups.by_ref().take(INACTIVE_CATALOG_CONCURRENCY) {
+        lookups.push_back(lookup(group));
+    }
 
     // Keep lookup order, but write the models directly into the final list.
     let mut options = Vec::new();
     while let Some(result) = lookups.next().await {
+        if let Some(group) = groups.next() {
+            lookups.push_back(lookup(group));
+        }
         match result {
             Some((provider, _, Some(catalog))) => {
                 options.extend(discovered_options(provider, catalog));
