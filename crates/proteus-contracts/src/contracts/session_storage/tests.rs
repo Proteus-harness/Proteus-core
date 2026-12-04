@@ -314,32 +314,34 @@ fn record_page_byte_budget_is_bounded_without_rejecting_one_large_record() {
         after_seq: 0,
         limit: 2,
     };
-    let page = StorageRecordPage {
-        snapshot: snapshot.clone(),
-        records: vec![ack.record.clone()],
-        next_after_seq: None,
+    let mut response = SessionStorageResponse::Records {
+        page: StorageRecordPage {
+            snapshot,
+            records: vec![ack.record],
+            next_after_seq: None,
+        },
     };
-    request
-        .validate_response(&SessionStorageResponse::Records { page })
-        .unwrap();
-    snapshot.revision.session_seq = 2;
+    request.validate_response(&response).unwrap();
+
+    let SessionStorageResponse::Records { page } = &mut response else {
+        unreachable!()
+    };
+    let mut second = page.records[0].clone();
+    second.record_id = new_record_id();
+    second.session_seq = 2;
+    page.snapshot.revision.session_seq = 2;
+    page.records.push(second);
     let request = SessionStorageRequest::ReadRecords {
-        snapshot: snapshot.clone(),
+        snapshot: page.snapshot.clone(),
         after_seq: 0,
         limit: 2,
     };
-    let mut second = ack.record.clone();
-    second.record_id = new_record_id();
-    second.session_seq = 2;
-    let page = StorageRecordPage {
-        snapshot,
-        records: vec![ack.record, second],
-        next_after_seq: None,
-    };
-    assert!(
+    assert_eq!(
         request
-            .validate_response(&SessionStorageResponse::Records { page })
-            .is_err()
+            .validate_response(&response)
+            .unwrap_err()
+            .to_string(),
+        "storage record page exceeds its byte budget",
     );
 }
 
