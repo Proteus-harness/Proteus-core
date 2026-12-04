@@ -49,14 +49,16 @@ class BuildCommitIntegrationTests(unittest.TestCase):
     def initialize(self, branch="feature/nested/branch", ref_format=None):
         options = [f"--ref-format={ref_format}"] if ref_format else []
         self.git("init", "--template=", "--initial-branch", branch, *options)
-        self.git("config", "user.name", "Build Fixture")
-        self.git("config", "user.email", "build-fixture@example.invalid")
-        self.git("config", "commit.gpgsign", "false")
         self.git("add", ".")
-        self.git("commit", "-m", "fixture")
+        self.write_commit("-m", "fixture")
+
+    def write_commit(self, *args):
+        self.git("-c", "user.name=Build Fixture",
+                 "-c", "user.email=build-fixture@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", *args)
 
     def commit(self):
-        self.git("commit", "--allow-empty", "-m", "advance fixture")
+        self.write_commit("--allow-empty", "-m", "advance fixture")
         return self.git("rev-parse", "--short=12", "HEAD")
 
     def build(self, *, fresh, revision=None):
