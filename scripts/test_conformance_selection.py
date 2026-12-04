@@ -363,6 +363,26 @@ class ConformanceSelection(unittest.TestCase):
         self.assertEqual((packages, reference), (0, 0))
         self.assertNotIn("PROTEUS_TEST_SESSION_STORAGE_MODULE", env)
 
+    def test_full_compile_only_skips_only_runtime_fixtures(self):
+        for flags in ([], ["--offline"], ["--frozen", "--offline"]):
+            with self.subTest(flags=flags):
+                command, packages, reference, env = self.invoke(["full", "--no-run", *flags])
+                self.assertEqual(command, [
+                    "cargo", "test", "--locked", "--workspace", "--no-fail-fast",
+                    "--features", "proteus-module-protocol/conformance-cli", "--no-run", *flags,
+                ])
+                self.assertEqual((packages, reference), (0, 0))
+                self.assertFalse(any(key.startswith("PROTEUS_TEST_") for key in env))
+        for arguments, env in (
+            (["full", "--", "--no-run"], {}),
+            (["full", "--no-run", "--no-run"], {}),
+            (["full", "--no-run", "--release"], {}),
+            (["full", "--no-run"], {"PROTEUS_MODULES_SOURCE": "/fixture/modules"}),
+        ):
+            with self.subTest(arguments=arguments, env=env):
+                _, packages, reference, _ = self.invoke(arguments, env)
+                self.assertEqual((packages, reference), (1, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

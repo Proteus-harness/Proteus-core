@@ -85,7 +85,7 @@ def has_fixture_overrides(env):
     return any(key in env for key in overrides)
 
 
-def config_profiles_compile_only(args, env):
+def compile_without_runtime_fixtures(args, env):
     """Recognize the Cargo flag, not an argument forwarded to libtest."""
     boundary = args.index("--") if "--" in args else len(args)
     return args[:boundary].count("--no-run") == 1 and not has_fixture_overrides(env)
@@ -99,6 +99,11 @@ def main(args):
               "Use PROTEUS_MODULES_SOURCE or PROTEUS_TEST_REFERENCE_MODULE to override fixtures.")
         return 0 if args else 2
     full = args[0] == "full"
+    full_compile_flags = set(args[1:]) if full else set()
+    full_compile_scope = (
+        full and len(full_compile_flags) == len(args) - 1
+        and full_compile_flags <= {"--no-run", "--offline", "--frozen", "--locked"}
+    )
     if full:
         args = ["--workspace", "--no-fail-fast",
                 "--features", "proteus-module-protocol/conformance-cli", *args[1:]]
@@ -119,7 +124,8 @@ def main(args):
         # This integration target starts its source-controlled Python model.
         # It does not bind the independent Storage or Reference fixtures.
         prepare_fixtures = False
-    if selected_test == "config_profiles" and config_profiles_compile_only(args, env):
+    if ((full_compile_scope or selected_test == "config_profiles")
+            and compile_without_runtime_fixtures(args, env)):
         prepare_fixtures = False
     if prepare_fixtures:
         inventory_tests = {"config_profiles", "capability_environment", "module_swap"}
