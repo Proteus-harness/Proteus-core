@@ -8,7 +8,7 @@ use proteus_contracts::{
         AppTranscriptMessage, AppTranscriptPage, AppTranscriptTurns,
     },
     contracts::ConversationSnapshot,
-    domain::SessionUsageSnapshot,
+    domain::{SessionId, SessionUsageSnapshot},
 };
 use serde::{Deserialize, Serialize};
 
@@ -92,13 +92,13 @@ impl SessionReadModel {
     fn matches_parts(
         store: &RemoteSessionStore,
         summary: &AppSessionSummary,
-        usage: &SessionUsageSnapshot,
+        usage_session_id: SessionId,
         message_count: usize,
     ) -> bool {
         summary.session_id == store.session_id()
             && summary.parent_session_id == store.parent_session_id()
             && summary.session_dir == store.session_dir()
-            && usage.session_id == store.session_id()
+            && usage_session_id == store.session_id()
             && summary.message_count == message_count
             && store
                 .workspace_path()

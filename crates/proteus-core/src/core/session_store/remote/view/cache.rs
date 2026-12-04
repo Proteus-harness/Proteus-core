@@ -257,7 +257,7 @@ fn matches<U: Borrow<SessionUsageSnapshot>>(
 
 // Paging may use a section without rescanning it, but only after the
 // complete source and section checks on this owned, immutable header.
-struct CheckedHeader(Header);
+struct CheckedHeader<U = SessionUsageSnapshot>(Header<U>);
 
 struct CheckedSection<'a>(&'a Section);
 
@@ -266,7 +266,9 @@ impl CheckedHeader {
         let header = serde_json::from_value(read_value(store, key)?).ok()?;
         matches(store, &header).then_some(Self(header))
     }
+}
 
+impl<U> CheckedHeader<U> {
     fn conversation(&self) -> CheckedSection<'_> {
         CheckedSection(&self.0.conversation)
     }
@@ -335,19 +337,30 @@ pub(super) fn publish<U: Borrow<SessionUsageSnapshot> + Serialize>(
 
 fn load_cached<T>(
     store: &RemoteSessionStore,
-    read: impl FnOnce(&CheckedHeader) -> Option<(T, usize)>,
-) -> Option<(Header, T)> {
-    let checked = fresh_checked_header(store)?;
+    read: impl FnOnce(&CheckedHeader<()>) -> Option<(T, usize)>,
+) -> Option<T> {
+    let CheckedHeader(header) = fresh_checked_header(store)?;
+    let usage_session_id = header.usage.session_id;
+    // Only the already checked usage identity participates in the final
+    // validation. Drop the report before reading conversation-sized pages.
+    let checked = CheckedHeader(header.with_usage(()));
     let (value, message_count) = read(&checked)?;
-    let CheckedHeader(header) = checked;
-    (SessionReadModel::matches_parts(store, &header.summary, &header.usage, message_count)
-        && RemoteCacheSource::read(store).as_ref() == Some(&header.source))
-    .then_some((header, value))
+    confirm_cached_read(store, &checked.0, usage_session_id, message_count).then_some(value)
 }
 
-fn read_conversation(
+fn confirm_cached_read<U>(
     store: &RemoteSessionStore,
-    checked: &CheckedHeader,
+    header: &Header<U>,
+    usage_session_id: proteus_contracts::domain::SessionId,
+    message_count: usize,
+) -> bool {
+    SessionReadModel::matches_parts(store, &header.summary, usage_session_id, message_count)
+        && RemoteCacheSource::read(store).as_ref() == Some(&header.source)
+}
+
+fn read_conversation<U>(
+    store: &RemoteSessionStore,
+    checked: &CheckedHeader<U>,
 ) -> Option<ConversationSnapshot> {
     Some(ConversationSnapshot {
         revision: checked.0.revision,
@@ -358,12 +371,17 @@ fn read_conversation(
 
 #[cfg(test)]
 pub(super) fn load_model(store: &RemoteSessionStore) -> Option<SessionReadModel> {
-    let (header, (conversation, transcript)) = load_cached(store, |checked| {
-        let conversation = read_conversation(store, checked)?;
-        let message_count = conversation.messages.len();
-        let transcript = checked.transcript().read_full(store)?;
-        Some(((conversation, transcript), message_count))
-    })?;
+    let checked = fresh_checked_header(store)?;
+    let conversation = read_conversation(store, &checked)?;
+    let transcript = checked.transcript().read_full(store)?;
+    let CheckedHeader(header) = checked;
+    confirm_cached_read(
+        store,
+        &header,
+        header.usage.session_id,
+        conversation.messages.len(),
+    )
+    .then_some(())?;
     Some(SessionReadModel {
         summary: header.summary,
         conversation,
@@ -384,7 +402,6 @@ pub(super) fn load_conversation(store: &RemoteSessionStore) -> Option<Conversati
             .validate_full::<AppTranscriptMessage>(store)?;
         Some((conversation, message_count))
     })
-    .map(|(_, conversation)| conversation)
 }
 
 pub(super) fn load_transcript(store: &RemoteSessionStore) -> Option<Vec<AppTranscriptMessage>> {
@@ -398,34 +415,33 @@ pub(super) fn load_transcript(store: &RemoteSessionStore) -> Option<Vec<AppTrans
             .validate_full::<ModelContextObservation>(store)?;
         Some((checked.transcript().read_full(store)?, message_count))
     })
-    .map(|(_, transcript)| transcript)
 }
 
 pub(super) fn load_named_transcript(
     store: &RemoteSessionStore,
     revision: &str,
 ) -> Option<Vec<AppTranscriptMessage>> {
-    let section = {
-        let (CheckedHeader(header), _) = checked_header_at_revision(store, revision)?;
-        header.transcript
-    };
+    let section = named_transcript_section(store, revision)?;
     CheckedSection(&section).read_full(store)
+}
+
+fn named_transcript_section(store: &RemoteSessionStore, revision: &str) -> Option<Section> {
+    let (CheckedHeader(header), _) = checked_header_at_revision(store, revision)?;
+    Some(header.transcript)
 }
 
 pub(super) fn load_named_transcript_summary(
     store: &RemoteSessionStore,
     revision: &str,
 ) -> Option<(usize, TextPreview)> {
-    let (checked, _) = checked_header_at_revision(store, revision)?;
+    let section = named_transcript_section(store, revision)?;
     let mut preview = TextPreview::default();
     // Visit every typed row to preserve the full-read integrity checks.
-    checked
-        .transcript()
-        .visit_full(store, |row: AppTranscriptMessage| {
-            preview.observe(row.role == "user", &row.text);
-            Some(())
-        })?;
-    Some((checked.0.transcript.rows, preview))
+    CheckedSection(&section).visit_full(store, |row: AppTranscriptMessage| {
+        preview.observe(row.role == "user", &row.text);
+        Some(())
+    })?;
+    Some((section.rows, preview))
 }
 
 /// Keep the navigation index separate so page reads and startup never decode it.
@@ -800,7 +816,12 @@ fn save_model_sections(
     rows: RowsRef<'_>,
     prefix: Option<CachePrefix<'_>>,
 ) -> Option<AppContextHistorySummary> {
-    if !SessionReadModel::matches_parts(store, metadata.summary, metadata.usage, messages.len()) {
+    if !SessionReadModel::matches_parts(
+        store,
+        metadata.summary,
+        metadata.usage.session_id,
+        messages.len(),
+    ) {
         return None;
     }
     // Only the prior source and transcript participate in prefix comparison.
