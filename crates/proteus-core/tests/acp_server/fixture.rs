@@ -170,20 +170,13 @@ impl Client {
     }
 
     pub fn store(&self, session: &str) -> SessionStore {
-        let summary = list_workspace_session_summaries(
-            session_storage_fixture::storage(std::path::Path::new(".")),
-            self.dir.path(),
-            &self.cwd,
-        )
-        .unwrap()
-        .into_iter()
-        .find(|s| s.session_id.to_string() == session)
-        .unwrap();
-        SessionStore::open(
-            session_storage_fixture::storage(std::path::Path::new(".")),
-            summary.session_dir,
-        )
-        .unwrap()
+        let service = session_storage_fixture::storage(std::path::Path::new("."));
+        let summary = list_workspace_session_summaries(service.clone(), self.dir.path(), &self.cwd)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.session_id.to_string() == session)
+            .unwrap();
+        SessionStore::open(service, summary.session_dir).unwrap()
     }
 }
 
