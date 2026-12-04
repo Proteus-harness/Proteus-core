@@ -57,14 +57,25 @@ async fn project_from_store(
 
 fn project(
     session_id: proteus_contracts::domain::SessionId,
-    records: Vec<JournalRecord>,
+    mut records: Vec<JournalRecord>,
     requested: Option<TurnId>,
 ) -> Result<AppSessionAnalysis> {
+    let revision = records.last().map_or(0, |record| record.session_seq);
+    let selected_id = requested.or_else(|| {
+        records.iter().rev().find_map(|record| {
+            if matches!(record.entry, JournalEntry::TurnOpened(_)) {
+                record.turn_id
+            } else {
+                None
+            }
+        })
+    });
     let mut turns: Vec<AppAnalysisTurn> = Vec::new();
     let mut indices = HashMap::new();
-    for record in &records {
+    // Build the catalogue while dropping payloads unrelated to the selected turn.
+    records.retain(|record| {
         let Some(turn_id) = record.turn_id else {
-            continue;
+            return false;
         };
         match &record.entry {
             JournalEntry::ContextRequestRecorded(_) | JournalEntry::ContextResponseRecorded(_) => {}
@@ -92,12 +103,12 @@ fn project(
             }
             _ => {}
         }
-    }
+        Some(turn_id) == selected_id
+    });
     if requested.is_some_and(|id| !indices.contains_key(&id)) {
         return Err(anyhow!("requested turn does not belong to this session"));
     }
-    let selected_id = requested.or_else(|| turns.last().map(|turn| turn.turn_id));
-    let revision = records.last().map_or(0, |record| record.session_seq);
+    drop(indices);
     let selected = selected_id
         .map(|id| turn_details(records, id))
         .transpose()?;
@@ -123,14 +134,11 @@ fn prompt_preview(text: &str) -> String {
     text[..end].to_owned()
 }
 
-fn turn_details(mut records: Vec<JournalRecord>, turn_id: TurnId) -> Result<AppTurnAnalysis> {
+fn turn_details(records: Vec<JournalRecord>, turn_id: TurnId) -> Result<AppTurnAnalysis> {
     let mut detail = None;
     let mut steps: Vec<AppAnalysisStep> = Vec::new();
     let mut models = HashMap::new();
     let mut tools = HashMap::new();
-    // Drop unrelated payloads in place, without moving every large journal
-    // entry through the selected turn's detail loop.
-    records.retain(|record| record.turn_id == Some(turn_id));
     for record in records {
         let new_step = |data| AppAnalysisStep {
             sequence: record.session_seq,
