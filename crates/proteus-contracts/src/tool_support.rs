@@ -6,7 +6,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value};
 
 use crate::process_module::{ProcessModuleError, ProcessModuleResult, ToolModuleInvocationContext};
 
@@ -42,43 +42,49 @@ pub fn ok_result(
     output: String,
     metadata: Value,
 ) -> ProcessModuleResult<String> {
-    let result = json!({
-        "call_id": call_id,
-        "ok": true,
-        "output": output,
-        "content": [],
-        "error": null,
-        "metadata": add_tool_name(metadata, tool_name),
-    });
-    Ok(result.to_string())
+    Ok(encode_result(call_id, tool_name, output, None, metadata))
 }
 
 /// Сериализует ошибку как `ToolResult` с `ok=false`.
 pub fn err_result(call_id: &str, tool_name: &str, error: String) -> ProcessModuleResult<String> {
-    let result = json!({
-        "call_id": call_id,
-        "ok": false,
-        "output": "",
-        "content": [],
-        "error": error,
-        "metadata": { "tool": tool_name },
-    });
-    Ok(result.to_string())
+    Ok(encode_result(
+        call_id,
+        tool_name,
+        String::new(),
+        Some(error),
+        Value::Null,
+    ))
+}
+
+fn encode_result(
+    call_id: &str,
+    tool_name: &str,
+    output: String,
+    error: Option<String>,
+    metadata: Value,
+) -> String {
+    let mut metadata = match metadata {
+        Value::Object(entries) => entries,
+        _ => Map::new(),
+    };
+    metadata.insert("tool".to_owned(), Value::from(tool_name));
+    // Preserve the previous field insertion order for serde_json builds
+    // using preserve_order, without cloning large strings or metadata.
+    Value::Object(Map::from_iter([
+        ("call_id".to_owned(), Value::from(call_id)),
+        ("ok".to_owned(), Value::Bool(error.is_none())),
+        ("output".to_owned(), Value::String(output)),
+        ("content".to_owned(), Value::Array(Vec::new())),
+        ("error".to_owned(), error.map_or(Value::Null, Value::String)),
+        ("metadata".to_owned(), Value::Object(metadata)),
+    ]))
+    .to_string()
 }
 
 /// Module-level error (не тот, что `ToolResult.error`). Используется когда
 /// tool не смог вообще выполниться - невалидный JSON call, crash и т.п.
 pub fn module_error(message: String) -> ProcessModuleResult<String> {
     Err(ProcessModuleError::new(message))
-}
-
-fn add_tool_name(mut metadata: Value, tool_name: &str) -> Value {
-    if let Some(obj) = metadata.as_object_mut() {
-        obj.insert("tool".to_owned(), json!(tool_name));
-        Value::Object(obj.clone())
-    } else {
-        json!({ "tool": tool_name })
-    }
 }
 
 pub fn required_string<'a>(args: &'a Value, key: &str, tool_name: &str) -> Result<&'a str, String> {
@@ -167,9 +173,48 @@ fn safe_relative_path(path: &Path) -> Result<PathBuf, String> {
 mod tests {
     use std::path::Path;
 
+    use serde_json::json;
+
     use crate::{contracts::ExecutionAttribution, domain::new_execution_id};
 
     use super::*;
+
+    #[test]
+    fn tool_result_wire_fields_and_tool_override_stay_stable() {
+        let metadata = json!({
+            "zebra": ["русский", 1, { "nested": 2 }],
+            "tool": "stale",
+            "alpha": false,
+        });
+        let expected = json!({
+            "call_id": "a",
+            "ok": true,
+            "output": "quote \"\n🙂",
+            "content": [],
+            "error": null,
+            "metadata": {
+                "zebra": ["русский", 1, { "nested": 2 }],
+                "tool": "fixture",
+                "alpha": false,
+            },
+        });
+        assert_eq!(
+            ok_result("a", "fixture", "quote \"\n🙂".to_owned(), metadata).unwrap(),
+            expected.to_string(),
+        );
+        let expected = json!({
+            "call_id": "b",
+            "ok": false,
+            "output": "",
+            "content": [],
+            "error": "fixture failure",
+            "metadata": { "tool": "fixture" },
+        });
+        assert_eq!(
+            err_result("b", "fixture", "fixture failure".to_owned()).unwrap(),
+            expected.to_string(),
+        );
+    }
 
     #[test]
     fn invocation_context_is_required_and_strict() {
