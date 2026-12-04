@@ -31,7 +31,7 @@ pub(in super::super) struct PublishingTranscript {
     pub(super) revision: String,
     pub(super) rows: DisplayRows,
     pub(super) context_summary: AppContextHistorySummary,
-    pub(super) usage: SessionUsageSnapshot,
+    pub(super) usage: Arc<SessionUsageSnapshot>,
     _permit: SemaphorePermit<'static>,
 }
 
@@ -47,7 +47,7 @@ impl PublishingTranscript {
             revision,
             rows,
             context_summary,
-            usage,
+            usage: Arc::new(usage),
             _permit: permit,
         }
     }

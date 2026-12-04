@@ -203,11 +203,14 @@ pub(super) async fn conversation_json(
     .map_err(|error| anyhow!("cold conversation task failed: {error}"))?
 }
 
-pub(super) async fn usage_json(
+pub(super) async fn usage_response(
     state: &HttpAppState,
     query: Option<&str>,
-) -> Result<Option<crate::domain::SessionUsageSnapshot>> {
-    project_usage_json(state, query, |usage| usage.map(Cow::into_owned)).await
+) -> Result<HttpResponse> {
+    project_usage_json(state, query, |usage| {
+        json_response(StatusCode::OK, &usage.as_deref())
+    })
+    .await
 }
 
 async fn project_usage_json<T: Send + 'static>(

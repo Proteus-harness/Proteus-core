@@ -55,7 +55,7 @@ pub(crate) struct SessionReadView {
 }
 
 enum FreshUsage {
-    Publishing(Arc<PublishingTranscript>),
+    Publishing(Arc<SessionUsageSnapshot>),
     Saved(SessionUsageSnapshot),
 }
 
@@ -314,9 +314,9 @@ impl RemoteSessionStore {
         project: impl FnOnce(Cow<'_, SessionUsageSnapshot>) -> T,
     ) -> Result<T> {
         match self.fresh_read_usage() {
-            Some(FreshUsage::Publishing(pending)) => {
-                // Keep this verified snapshot only for the synchronous projection.
-                return Ok(project(Cow::Borrowed(&pending.usage)));
+            Some(FreshUsage::Publishing(usage)) => {
+                // The projection retains the report, not the display rows or publication permit.
+                return Ok(project(Cow::Borrowed(&usage)));
             }
             Some(FreshUsage::Saved(usage)) => return Ok(project(Cow::Owned(usage))),
             None => {}
@@ -335,7 +335,7 @@ impl RemoteSessionStore {
 
     fn fresh_read_usage(&self) -> Option<FreshUsage> {
         if let Some(pending) = self.current_publishing_transcript() {
-            return Some(FreshUsage::Publishing(pending));
+            return Some(FreshUsage::Publishing(pending.usage.clone()));
         }
         Some(FreshUsage::Saved(cache::fresh_header(self)?.usage))
     }
