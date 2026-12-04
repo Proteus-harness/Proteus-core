@@ -140,44 +140,7 @@ fn turn_details(mut records: Vec<JournalRecord>, turn_id: TurnId) -> Result<AppT
                 });
             }
             JournalEntry::HookInvoked(mut trace) => {
-                if matches!(
-                    trace.input.event,
-                    crate::contracts::HookEvent::BeforeContext { .. }
-                ) && trace.steps.iter().any(|step| {
-                    matches!(
-                        step.outcome,
-                        crate::contracts::HookStepOutcome::Accepted {
-                            response:
-                                crate::contracts::HookResponse::ContextPreparationDiagnostics { .. }
-                        }
-                    )
-                }) {
-                    let mut event = trace.input.event.clone();
-                    for contribution in &mut trace.steps {
-                        if let crate::contracts::HookStepOutcome::Accepted { response } =
-                            &mut contribution.outcome
-                        {
-                            event = crate::contracts::apply_hook_response_owned(event, response)?;
-                            if matches!(
-                                response,
-                                crate::contracts::HookResponse::ContextPreparationDiagnostics { .. }
-                            ) {
-                                let crate::contracts::HookEvent::BeforeContext { output, .. } =
-                                    &event
-                                else {
-                                    unreachable!(
-                                        "validated diagnostics belong to context preparation"
-                                    );
-                                };
-                                // The report needs this output, and the next step
-                                // needs the accepted event. Do not reapply the hook.
-                                *response = crate::contracts::HookResponse::ContextPreparation {
-                                    output: output.clone(),
-                                };
-                            }
-                        }
-                    }
-                }
+                materialize_context_diagnostics(&mut trace)?;
                 let mut step = new_step(AppAnalysisStepData::Hook {
                     trace: Box::new(trace),
                 });
@@ -280,6 +243,56 @@ fn turn_details(mut records: Vec<JournalRecord>, turn_id: TurnId) -> Result<AppT
     let mut detail = detail.ok_or_else(|| anyhow!("turn has no recorded admission"))?;
     detail.steps = steps;
     Ok(detail)
+}
+
+fn materialize_context_diagnostics(trace: &mut crate::contracts::HookTrace) -> Result<()> {
+    use crate::contracts::{HookEvent, HookResponse, HookStepOutcome, apply_hook_response_owned};
+
+    if !matches!(trace.input.event, HookEvent::BeforeContext { .. })
+        || !trace.steps.iter().any(|step| {
+            matches!(
+                step.outcome,
+                HookStepOutcome::Accepted {
+                    response: HookResponse::ContextPreparationDiagnostics { .. }
+                }
+            )
+        })
+    {
+        return Ok(());
+    }
+
+    let mut accepted = trace
+        .steps
+        .iter_mut()
+        .filter_map(|step| match &mut step.outcome {
+            HookStepOutcome::Accepted { response } => Some(response),
+            _ => None,
+        });
+    let last = accepted
+        .next_back()
+        .expect("an accepted context diagnostic was found");
+    let mut event = trace.input.event.clone();
+    for response in accepted {
+        event = apply_hook_response_owned(event, response)?;
+        if matches!(response, HookResponse::ContextPreparationDiagnostics { .. }) {
+            let HookEvent::BeforeContext { output, .. } = &event else {
+                unreachable!("validated diagnostics belong to context preparation");
+            };
+            *response = HookResponse::ContextPreparation {
+                output: output.clone(),
+            };
+        }
+    }
+
+    let event = apply_hook_response_owned(event, last)?;
+    if matches!(last, HookResponse::ContextPreparationDiagnostics { .. }) {
+        // The final accepted contribution has no successor that needs this scratch.
+        let HookEvent::BeforeContext { output, .. } = event else {
+            unreachable!("validated diagnostics belong to context preparation");
+        };
+        *last = HookResponse::ContextPreparation { output };
+    }
+    Ok(())
 }
 
 #[cfg(test)]
