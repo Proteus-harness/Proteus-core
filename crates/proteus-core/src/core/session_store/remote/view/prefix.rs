@@ -44,18 +44,18 @@ impl PrefixIdentities {
                         independent &= self.message(message, suffix, false);
                     }
                     for call in &response.tool_calls {
-                        independent &= identity(&mut self.calls, call.id.clone(), suffix);
+                        independent &= self.visit_call(&call.id, suffix);
                     }
                 }
             }
             JournalEntry::SubagentSessionBoundRecorded(binding) => {
-                independent &= identity(&mut self.calls, binding.source_call_id.clone(), suffix);
+                independent &= self.visit_call(&binding.source_call_id, suffix);
             }
             JournalEntry::ToolCallRecorded(item) => {
-                independent &= identity(&mut self.calls, item.call.id.clone(), suffix);
+                independent &= self.visit_call(&item.call.id, suffix);
             }
             JournalEntry::ToolResultRecorded(item) | JournalEntry::ToolEffectRecorded(item) => {
-                independent &= identity(&mut self.calls, item.result.call_id.clone(), suffix);
+                independent &= self.visit_call(&item.result.call_id, suffix);
             }
             _ => {}
         }
@@ -92,6 +92,17 @@ impl PrefixIdentities {
         prefix
     }
 
+    // Only the prefix owns these variable-length IDs. Probing a suffix must
+    // neither insert a new identity nor allocate a disposable copy of it.
+    fn visit_call(&mut self, id: &str, suffix: bool) -> bool {
+        if suffix {
+            !self.calls.contains(id)
+        } else {
+            self.calls.insert(id.to_owned());
+            true
+        }
+    }
+
     fn visit_turn(&mut self, turn: Option<TurnId>, suffix: bool) -> bool {
         turn.is_none_or(|turn| identity(&mut self.turns, turn, suffix))
     }
@@ -119,13 +130,13 @@ impl PrefixIdentities {
             }
             match &part.payload {
                 ContentPart::ToolCall { call } => {
-                    independent &= identity(&mut self.calls, call.id.clone(), suffix);
+                    independent &= self.visit_call(&call.id, suffix);
                 }
                 ContentPart::ToolResult { result } => {
-                    independent &= identity(&mut self.calls, result.call_id.clone(), suffix);
+                    independent &= self.visit_call(&result.call_id, suffix);
                 }
                 ContentPart::HostedToolActivity { activity } => {
-                    independent &= identity(&mut self.calls, activity.id().to_owned(), suffix);
+                    independent &= self.visit_call(activity.id(), suffix);
                 }
                 // Citation rendering searches backwards by tool name, without
                 // an explicit identity; it could update an old hosted card.
