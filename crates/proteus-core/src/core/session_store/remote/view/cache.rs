@@ -913,10 +913,31 @@ fn same_canonical_json(left: &Value, right: &Value) -> bool {
                     .all(|((k, a), (l, b))| k == l && same_canonical_json(a, b))
         }
         (Value::Number(left), Value::Number(right)) => {
-            (left.is_i64() || left.is_u64()) && left == right
+            left == right
+                && (left.is_i64()
+                    || left.is_u64()
+                    || left
+                        .as_f64()
+                        .zip(right.as_f64())
+                        .is_some_and(|(a, b)| a.to_bits() == b.to_bits()))
         }
         _ => left == right,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn canonical_number_comparison_preserves_signed_zero_and_type() {
+    use serde_json::json;
+
+    let identical = json!({"metadata": [0.625, -0.0, 1]});
+    let different_sign = json!({"metadata": [0.625, 0.0, 1]});
+    let different_type = json!({"metadata": [0.625, -0.0, 1.0]});
+    assert!(same_canonical_json(&identical, &identical));
+    assert!(!same_canonical_json(&identical, &different_sign));
+    assert!(!same_canonical_json(&identical, &different_type));
+    assert_ne!(hash(&identical), hash(&different_sign));
+    assert_ne!(hash(&identical), hash(&different_type));
 }
 
 pub(super) fn update_tools(
