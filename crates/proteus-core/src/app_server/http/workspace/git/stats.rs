@@ -135,16 +135,13 @@ fn count_text_lines(mut input: impl Read) -> LineCounts {
             continue;
         }
         last = buffer[len - 1];
-        for &byte in &buffer[..len] {
-            match byte {
-                0 => {
-                    binary = true;
-                    break;
-                }
-                b'\n' => newlines += 1,
-                _ => {}
-            }
-        }
+        // A chunk is at most 8 KiB. Reduce both byte tests together,
+        // without branching once per byte of an ordinary text file.
+        let (contains_nul, count) = buffer[..len].iter().fold((false, 0u16), |acc, &byte| {
+            (acc.0 | (byte == 0), acc.1 + u16::from(byte == b'\n'))
+        });
+        binary = contains_nul;
+        newlines += u64::from(count);
     }
     (!binary).then_some((newlines + u64::from(last != b'\n'), 0))
 }
