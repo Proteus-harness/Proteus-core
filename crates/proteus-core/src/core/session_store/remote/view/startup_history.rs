@@ -60,10 +60,16 @@ impl StartupHistory {
         let hash = crate::core::history_message_sha256;
         match self {
             Self::Full(rows) => rows.iter().map(hash).collect(),
-            Self::Plain { rows, scratch, .. } => rows
-                .iter_mut()
-                .map(|row| row.with_typed_digest_row(scratch, hash))
-                .collect(),
+            Self::Plain { rows, scratch, .. } => {
+                // A fallible collect grows geometrically; this certified input
+                // has one digest per row. A refused reserve keeps normal growth.
+                let mut fingerprints = Vec::new();
+                let _ = fingerprints.try_reserve_exact(rows.len());
+                for row in rows {
+                    fingerprints.push(row.with_typed_digest_row(scratch, hash)?);
+                }
+                Ok(fingerprints)
+            }
         }
     }
 
