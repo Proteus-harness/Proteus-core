@@ -3,7 +3,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
-use serde::Serialize;
+use serde::{Serialize, Serializer, ser::SerializeSeq};
 
 use super::{command::run, repository};
 
@@ -28,12 +28,14 @@ struct Log<'a> {
 struct LogEntry<'a> {
     hash: &'a str,
     short: &'a str,
-    parents: Vec<&'a str>,
+    #[serde(serialize_with = "parent_list")]
+    parents: &'a str,
     summary: &'a str,
     author: &'a str,
     email: &'a str,
     time: i64,
-    refs: Vec<Ref<'a>>,
+    #[serde(serialize_with = "ref_list")]
+    refs: &'a str,
 }
 
 #[derive(Serialize)]
@@ -104,12 +106,12 @@ pub(crate) fn log_json(root: &Path, query: LogQuery) -> Result<Bytes> {
         result.entries.push(LogEntry {
             hash,
             short,
-            parents: parents.split_whitespace().collect(),
+            parents,
             summary,
             author,
             email,
             time: time.parse().context("invalid Git commit time")?,
-            refs: decorations(refs),
+            refs,
         });
     }
     encode(&result)
@@ -136,17 +138,21 @@ fn log_records(text: &str) -> impl Iterator<Item = [&str; FIELDS]> {
     })
 }
 
+fn parent_list<S: Serializer>(text: &&str, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(text.split_whitespace())
+}
+
 /// `%D` with `--decorate=full`, e.g. `HEAD -> refs/heads/main, tag: refs/tags/v1`.
-fn decorations(text: &str) -> Vec<Ref<'_>> {
-    let mut refs = Vec::new();
+fn ref_list<S: Serializer>(text: &&str, serializer: S) -> Result<S::Ok, S::Error> {
+    let mut refs = serializer.serialize_seq(None)?;
     for item in text.split(", ").filter(|item| !item.is_empty()) {
         let item = match item.strip_prefix("HEAD -> ") {
             Some(target) => {
-                refs.push(head());
+                refs.serialize_element(&head())?;
                 target
             }
             None if item == "HEAD" => {
-                refs.push(head());
+                refs.serialize_element(&head())?;
                 continue;
             }
             None => item,
@@ -159,10 +165,10 @@ fn decorations(text: &str) -> Vec<Ref<'_>> {
         .into_iter()
         .find_map(|(prefix, kind)| item.strip_prefix(prefix).map(|name| (name, kind)));
         if let Some((name, kind)) = classified {
-            refs.push(Ref { name, kind });
+            refs.serialize_element(&Ref { name, kind })?;
         }
     }
-    refs
+    refs.end()
 }
 
 fn head() -> Ref<'static> {
