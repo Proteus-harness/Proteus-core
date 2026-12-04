@@ -757,7 +757,12 @@ fn save_model_sections(
     let previous = header(store).map(|header| (header.source, header.transcript));
     let conversation = messages.write(store, source)?;
     let context_summary = match messages {
-        CacheConversation::Owned(_, summary) => SavedContextSummary::Computed(summary),
+        CacheConversation::Owned(history, summary) => {
+            // Only the counts survive the conversation write. A wildcard would
+            // retain the partially moved history through the remaining writes.
+            drop(history);
+            SavedContextSummary::Computed(summary)
+        }
         CacheConversation::Borrowed(messages) => SavedContextSummary::Borrowed(messages),
     };
     let transcript = match rows {
