@@ -187,17 +187,22 @@ impl ToolResult {
         if let Some(text) = self.direct_text() {
             return text.to_owned();
         }
-        let items: Vec<_> = self
+        let mut items: Vec<_> = self
             .display_items()
             .map(|item| match item {
                 ToolDisplayItem::Text(text) => Cow::Borrowed(text),
                 item => Cow::Owned(item.to_string()),
             })
             .collect();
-        if items.is_empty() {
-            self.empty_status().to_owned()
-        } else {
-            items.join("\n")
+        match items.as_mut_slice() {
+            [] => self.empty_status().to_owned(),
+            // Reuse the sole formatted piece, but shed spare capacity
+            // as the joined response would.
+            [only] => std::mem::take(only)
+                .into_owned()
+                .into_boxed_str()
+                .into_string(),
+            _ => items.join("\n"),
         }
     }
 
