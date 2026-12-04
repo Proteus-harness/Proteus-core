@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fmt::Write as _};
+use std::fmt::Write as _;
 
 use crate::core::TopologySnapshot;
 
@@ -62,87 +62,119 @@ pub fn render_topology_runtime_path(snapshot: &TopologySnapshot) -> String {
 }
 
 pub fn render_topology_runtime_mermaid(snapshot: &TopologySnapshot) -> String {
-    let mut labels = BTreeMap::<String, String>::new();
-    labels.insert("user".to_owned(), "User prompt".to_owned());
-    labels.insert(
-        "config".to_owned(),
-        format!(
-            "config<br/>{}",
-            if snapshot.profile.trim().is_empty() {
-                "default"
-            } else {
-                snapshot.profile.as_str()
-            }
-        ),
-    );
-    for slot_id in ["workflow", "context", "hook", "model", "policy"] {
-        labels.insert(
-            format!("slot:{slot_id}"),
-            runtime_mermaid_slot_label(snapshot, slot_id),
-        );
-    }
-    labels.insert(
-        "tools".to_owned(),
-        format!(
-            "ToolRegistry<br/>{} registered / {} enabled",
-            snapshot.tools.iter().filter(|tool| tool.registered).count(),
-            snapshot.tools.iter().filter(|tool| tool.enabled).count()
-        ),
-    );
-    labels.insert("output".to_owned(), "Final output".to_owned());
+    use RuntimeNode::*;
 
-    if !snapshot.warnings.is_empty() {
-        labels.insert(
-            "warnings".to_owned(),
-            format!("warnings<br/>{}", snapshot.warnings.len()),
-        );
-    }
-
-    let mut node_ids = BTreeMap::new();
-    for key in labels.keys() {
-        node_ids.insert(key.clone(), format!("n{}", node_ids.len() + 1));
-    }
-
-    let mut out = String::from("flowchart LR\n");
-    out.push_str("    classDef config fill:#1f2937,stroke:#5b8cff,color:#e6e7ea\n");
-    out.push_str("    classDef slot fill:#172033,stroke:#5b8cff,color:#e6e7ea\n");
-    out.push_str("    classDef tool fill:#241a1a,stroke:#e05252,color:#e6e7ea\n");
-    out.push_str("    classDef output fill:#14261f,stroke:#3fbf7f,color:#e6e7ea\n");
-    out.push_str("    classDef warning fill:#2a1f13,stroke:#d8a21e,color:#e6e7ea\n");
-    for (key, label) in &labels {
-        let id = node_ids.get(key).expect("node id exists");
-        out.push_str(&format!(
-            "    {}\n",
-            mermaid_node(id, key, &mermaid_label(label))
-        ));
-        out.push_str(&format!("    class {id} {}\n", runtime_mermaid_class(key)));
-    }
-
-    let mut add_edge = |from_key: &str, to_key: &str, label: &str| {
-        let Some(from) = node_ids.get(from_key) else {
-            return;
-        };
-        let Some(to) = node_ids.get(to_key) else {
-            return;
-        };
-        out.push_str(&format!("    {from} -->|{}| {to}\n", mermaid_label(label)));
+    let mut out = String::from(concat!(
+        "flowchart LR\n",
+        "    classDef config fill:#1f2937,stroke:#5b8cff,color:#e6e7ea\n",
+        "    classDef slot fill:#172033,stroke:#5b8cff,color:#e6e7ea\n",
+        "    classDef tool fill:#241a1a,stroke:#e05252,color:#e6e7ea\n",
+        "    classDef output fill:#14261f,stroke:#3fbf7f,color:#e6e7ea\n",
+        "    classDef warning fill:#2a1f13,stroke:#d8a21e,color:#e6e7ea\n",
+    ));
+    let profile = if snapshot.profile.trim().is_empty() {
+        "default"
+    } else {
+        snapshot.profile.as_str()
     };
+    Config.write(&mut out, &format!("config<br/>{profile}"));
+    Output.write(&mut out, "Final output");
+    for (node, slot) in [
+        (Context, "context"),
+        (Hook, "hook"),
+        (Model, "model"),
+        (Policy, "policy"),
+        (Workflow, "workflow"),
+    ] {
+        node.write(&mut out, &runtime_mermaid_slot_label(snapshot, slot));
+    }
+    let (registered, enabled) =
+        snapshot
+            .tools
+            .iter()
+            .fold((0, 0), |(registered, enabled), tool| {
+                (
+                    registered + usize::from(tool.registered),
+                    enabled + usize::from(tool.enabled),
+                )
+            });
+    Tools.write(
+        &mut out,
+        &format!("ToolRegistry<br/>{registered} registered / {enabled} enabled"),
+    );
+    User.write(&mut out, "User prompt");
+    let show_warnings = !snapshot.warnings.is_empty();
+    if show_warnings {
+        Warnings.write(
+            &mut out,
+            &format!("warnings<br/>{}", snapshot.warnings.len()),
+        );
+    }
 
-    add_edge("user", "slot:workflow", "request");
-    add_edge("config", "slot:workflow", "selects");
-    add_edge("config", "slot:model", "selects");
-    add_edge("slot:workflow", "slot:context", "builds context");
-    add_edge("slot:context", "slot:model", "context");
-    add_edge("slot:workflow", "slot:hook", "typed contributions");
-    add_edge("slot:hook", "tools", "tool selection");
-    add_edge("slot:model", "slot:workflow", "response/tool calls");
-    add_edge("slot:workflow", "slot:policy", "approval gate");
-    add_edge("slot:policy", "tools", "executes allowed calls");
-    add_edge("slot:workflow", "output", "final answer");
-    add_edge("parked", "slot:context", "optional context");
-    add_edge("warnings", "config", "review");
-
+    let edges = [
+        (User, Workflow, "request"),
+        (Config, Workflow, "selects"),
+        (Config, Model, "selects"),
+        (Workflow, Context, "builds context"),
+        (Context, Model, "context"),
+        (Workflow, Hook, "typed contributions"),
+        (Hook, Tools, "tool selection"),
+        (Model, Workflow, "response/tool calls"),
+        (Workflow, Policy, "approval gate"),
+        (Policy, Tools, "executes allowed calls"),
+        (Workflow, Output, "final answer"),
+    ];
+    for (from, to, label) in edges
+        .into_iter()
+        .chain(show_warnings.then_some((Warnings, Config, "review")))
+    {
+        writeln!(
+            out,
+            "    n{} -->|{}| n{}",
+            from as u8,
+            mermaid_label(label),
+            to as u8
+        )
+        .expect("writing to String cannot fail");
+    }
     out
+}
+
+// Stable IDs in the diagnostic's original lexicographic node order.
+#[derive(Clone, Copy)]
+enum RuntimeNode {
+    Config = 1,
+    Output,
+    Context,
+    Hook,
+    Model,
+    Policy,
+    Workflow,
+    Tools,
+    User,
+    Warnings,
+}
+
+impl RuntimeNode {
+    fn write(self, out: &mut String, label: &str) {
+        let (open, close, class) = match self {
+            Self::Config => ("([", "])", "config"),
+            Self::Output => ("[", "]", "output"),
+            Self::Context | Self::Hook | Self::Model | Self::Policy | Self::Workflow => {
+                ("{", "}", "slot")
+            }
+            Self::Tools => ("[", "]", "tool"),
+            Self::User => ("[", "]", "config"),
+            Self::Warnings => ("[", "]", "warning"),
+        };
+        let id = self as u8;
+        let label = mermaid_label(label);
+        write!(
+            out,
+            "    n{id}{open}\"{label}\"{close}\n    class n{id} {class}\n"
+        )
+        .expect("writing to String cannot fail");
+    }
 }
 
 fn render_runtime_slot(snapshot: &TopologySnapshot, slot_id: &str, label: &str, out: &mut String) {
@@ -184,28 +216,4 @@ fn runtime_mermaid_slot_label(snapshot: &TopologySnapshot, slot_id: &str) -> Str
         active_module_source(snapshot, slot_id, active)
     };
     format!("{slot_id}<br/>{active}<br/>{source}")
-}
-
-fn mermaid_node(id: &str, key: &str, label: &str) -> String {
-    if key == "config" {
-        format!("{id}([\"{label}\"])")
-    } else if key.starts_with("slot:") {
-        format!("{id}{{\"{label}\"}}")
-    } else {
-        format!("{id}[\"{label}\"]")
-    }
-}
-
-fn runtime_mermaid_class(key: &str) -> &'static str {
-    if key == "warnings" {
-        "warning"
-    } else if key == "tools" {
-        "tool"
-    } else if key == "output" {
-        "output"
-    } else if key == "parked" || key.starts_with("slot:") {
-        "slot"
-    } else {
-        "config"
-    }
 }
