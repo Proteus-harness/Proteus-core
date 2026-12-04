@@ -133,20 +133,17 @@ impl RemoteSessionStore {
     }
 
     pub async fn usage_snapshot(&self) -> Result<proteus_contracts::domain::SessionUsageSnapshot> {
+        self.project_usage(|usage| usage.into_owned()).await
+    }
+
+    pub(crate) async fn project_usage<T: Send + 'static>(
+        &self,
+        project: impl FnOnce(std::borrow::Cow<'_, proteus_contracts::domain::SessionUsageSnapshot>) -> T
+        + Send
+        + 'static,
+    ) -> Result<T> {
         let store = self.clone();
-        tokio::task::spawn_blocking(move || {
-            if let Some(usage) = store.fresh_read_usage() {
-                return Ok(usage);
-            }
-            let snapshot = store.snapshot()?;
-            match store.request(Request::ReadUsage {
-                snapshot: snapshot.descriptor().clone(),
-            })? {
-                Response::Usage { usage } => Ok(usage),
-                _ => bail!("storage returned an unexpected usage response"),
-            }
-        })
-        .await?
+        tokio::task::spawn_blocking(move || store.project_usage_blocking(project)).await?
     }
 
     pub(crate) fn read_blob_by_hash(&self, sha256: String, max_bytes: u64) -> Result<Vec<u8>> {

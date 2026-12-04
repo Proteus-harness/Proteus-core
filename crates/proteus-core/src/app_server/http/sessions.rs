@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::HashSet,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -187,18 +188,34 @@ pub(super) async fn usage_json(
     state: &HttpAppState,
     query: Option<&str>,
 ) -> Result<Option<crate::domain::SessionUsageSnapshot>> {
+    project_usage_json(state, query, |usage| usage.map(Cow::into_owned)).await
+}
+
+async fn project_usage_json<T: Send + 'static>(
+    state: &HttpAppState,
+    query: Option<&str>,
+    project: impl FnOnce(Option<Cow<'_, crate::domain::SessionUsageSnapshot>>) -> T + Send + 'static,
+) -> Result<T> {
     let session_dir = required_session_query(query)?;
     let session_dir = state
         .resolve_session_dir(canonicalize_session_dir_path(session_dir)?)
         .await?;
-    if let Some(server) = state.server_for_session_dir(&session_dir).await {
-        return server.usage_snapshot().await;
+    let live = state.server_for_session_dir(&session_dir).await;
+    let opened;
+    let store = match &live {
+        Some(server) => server.runtime.session_store(),
+        None => {
+            let storage = state.storage_service()?;
+            opened = tokio::task::spawn_blocking(move || SessionStore::open(storage, session_dir))
+                .await
+                .map_err(|error| anyhow!("cold usage task failed: {error}"))??;
+            Some(&opened)
+        }
+    };
+    match store {
+        Some(store) => store.project_usage(move |usage| project(Some(usage))).await,
+        None => Ok(project(None)),
     }
-    let storage = state.storage_service()?;
-    let store = tokio::task::spawn_blocking(move || SessionStore::open(storage, session_dir))
-        .await
-        .map_err(|error| anyhow!("cold usage task failed: {error}"))??;
-    store.usage_snapshot().await.map(Some)
 }
 
 pub(super) async fn latest_usage_json(
@@ -210,11 +227,10 @@ pub(super) async fn latest_usage_json(
         provider.is_some() == model.is_some(),
         "provider and model must be supplied together"
     );
-    let usage = usage_json(state, query).await?;
-    Ok(project_latest_usage(
-        usage.as_ref(),
-        provider.as_deref().zip(model.as_deref()),
-    ))
+    project_usage_json(state, query, move |usage| {
+        project_latest_usage(usage.as_deref(), provider.as_deref().zip(model.as_deref()))
+    })
+    .await
 }
 
 fn project_latest_usage(

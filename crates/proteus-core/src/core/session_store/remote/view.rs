@@ -1,4 +1,6 @@
 //! Disposable display projections over immutable backend snapshots.
+use std::{borrow::Cow, sync::Arc};
+
 use anyhow::Result;
 use proteus_contracts::{
     app_protocol::{
@@ -50,6 +52,11 @@ pub(crate) struct SessionReadView {
     pub revision: u64,
     pub transcript: Vec<AppTranscriptMessage>,
     pub cursor: Option<AppTranscriptCursor>,
+}
+
+enum FreshUsage {
+    Publishing(Arc<PublishingTranscript>),
+    Saved(SessionUsageSnapshot),
 }
 
 #[derive(Debug)]
@@ -280,11 +287,35 @@ impl RemoteSessionStore {
         cache::load_saved_view(self)
     }
 
-    pub(crate) fn fresh_read_usage(&self) -> Option<SessionUsageSnapshot> {
-        if let Some(pending) = self.current_publishing_transcript() {
-            return Some(pending.usage.clone());
+    pub(super) fn project_usage_blocking<T>(
+        &self,
+        project: impl FnOnce(Cow<'_, SessionUsageSnapshot>) -> T,
+    ) -> Result<T> {
+        match self.fresh_read_usage() {
+            Some(FreshUsage::Publishing(pending)) => {
+                // Keep this verified snapshot only for the synchronous projection.
+                return Ok(project(Cow::Borrowed(&pending.usage)));
+            }
+            Some(FreshUsage::Saved(usage)) => return Ok(project(Cow::Owned(usage))),
+            None => {}
         }
-        Some(cache::fresh_header(self)?.usage)
+        let response = {
+            let snapshot = self.snapshot()?;
+            self.request(super::Request::ReadUsage {
+                snapshot: snapshot.descriptor().clone(),
+            })?
+        };
+        match response {
+            super::Response::Usage { usage } => Ok(project(Cow::Owned(usage))),
+            _ => anyhow::bail!("storage returned an unexpected usage response"),
+        }
+    }
+
+    fn fresh_read_usage(&self) -> Option<FreshUsage> {
+        if let Some(pending) = self.current_publishing_transcript() {
+            return Some(FreshUsage::Publishing(pending));
+        }
+        Some(FreshUsage::Saved(cache::fresh_header(self)?.usage))
     }
 
     pub(crate) fn fresh_context_summary(&self) -> Option<AppContextHistorySummary> {
