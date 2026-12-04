@@ -17,16 +17,24 @@ pub(super) fn validate_current_user(
     reports: &[HistoryCompactionReport],
 ) -> Result<()> {
     let mut current_id = user.id;
-    let mut identities = initial
-        .iter()
-        .map(|message| message.id)
-        .collect::<HashSet<_>>();
+    let mut identities = None;
     for report in reports {
+        if report.user_message_replacements.is_empty() {
+            continue;
+        }
         ensure!(
-            report.changed || report.user_message_replacements.is_empty(),
+            report.changed,
             "unchanged compaction cannot replace user messages"
         );
+        // Only explicit identity replacements need a freshness index.
+        let identities = identities.get_or_insert_with(|| {
+            initial
+                .iter()
+                .map(|message| message.id)
+                .collect::<HashSet<_>>()
+        });
         let mut sources = HashSet::new();
+        let mut next_id = current_id;
         for item in &report.user_message_replacements {
             ensure!(
                 sources.insert(item.source_message_id),
@@ -36,14 +44,12 @@ pub(super) fn validate_current_user(
                 identities.insert(item.replacement_message_id),
                 "compaction replacement must have a fresh message identity"
             );
+            if item.source_message_id == current_id {
+                next_id = item.replacement_message_id;
+            }
         }
-        if let Some(item) = report
-            .user_message_replacements
-            .iter()
-            .find(|item| item.source_message_id == current_id)
-        {
-            current_id = item.replacement_message_id;
-        }
+        // One report maps sources simultaneously; chaining happens between reports.
+        current_id = next_id;
     }
     if current_id == user.id {
         ensure!(
@@ -94,6 +100,24 @@ mod tests {
                 replacement_message_id: target.id,
             });
         report
+    }
+
+    #[test]
+    fn replacements_in_one_report_use_its_original_source_ids() {
+        let original = CanonicalMessage::text(MessageRole::User, "accepted input");
+        let first = derived("first");
+        let second = derived("second");
+        let mut together = report(&original, &first);
+        together
+            .user_message_replacements
+            .extend(report(&first, &second).user_message_replacements);
+        validate_current_user(
+            std::slice::from_ref(&original),
+            &original,
+            std::slice::from_ref(&first),
+            &[together],
+        )
+        .unwrap();
     }
 
     #[test]
