@@ -67,7 +67,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--project', type=Path, required=True)
     parser.add_argument('--package', default='proteus-native')
-    parser.add_argument('--profile', choices=['fast', 'release'], default='fast')
+    parser.add_argument('--profile', choices=['dev', 'fast', 'release'], default='dev')
     parser.add_argument('--jobs', type=int, default=2)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--edit-file', type=Path, required=True)

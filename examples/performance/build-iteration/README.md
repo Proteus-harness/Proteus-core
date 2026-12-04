@@ -10,14 +10,16 @@
 ```sh
 python3 examples/performance/build-iteration/run.py \
   --project ../Proteus-desktop --package proteus-native \
-  --profile fast --jobs 2 --repeats 3 \
+  --profile dev --jobs 2 --repeats 3 \
   --output ../Proteus-desktop/build/verification/build-iteration-current \
   --edit-file crates/diff/src/parse.rs \
   --old 'a file was started' --new 'a diff file was started'
 ```
 
 Для Desktop до выделения diff-crate укажите `--edit-file src/diff/parse.rs`.
-Для измерения shipping-профиля используйте `--profile release`. Сравнивайте
+По умолчанию используется `dev`. Для измерения shipping-профиля используйте
+`--profile release`; `--profile fast` годится для проектов, где этот профиль
+объявлен явно. Сравнивайте
 одинаковые профили, toolchain, jobs, feature-набор и состояние внешних зависимостей.
 Переменная `CARGO_TARGET_DIR`, если задана, сохраняется: обе стороны сравнения
 должны использовать сопоставимые фиксированные каталоги. Опция `--timings`
