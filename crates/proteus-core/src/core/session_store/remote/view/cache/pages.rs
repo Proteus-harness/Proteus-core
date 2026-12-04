@@ -190,17 +190,6 @@ pub(in crate::core::session_store::remote::view) fn read_section<T: DeserializeO
     collect_section(store, section, start, end, false)
 }
 
-// Only for an immutable section of the already checked header. The
-// same decoder still validates bounds, object/leaf hashes and typed rows.
-pub(super) fn read_checked_transcript<T: DeserializeOwned>(
-    store: &RemoteSessionStore,
-    checked: &super::CheckedHeader,
-    start: usize,
-    end: usize,
-) -> Option<Vec<T>> {
-    checked.transcript().read_range(store, start, end)
-}
-
 impl super::CheckedSection<'_> {
     pub(super) fn read_range<T: DeserializeOwned>(
         self,

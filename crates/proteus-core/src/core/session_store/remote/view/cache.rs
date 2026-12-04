@@ -31,7 +31,7 @@ pub(super) use pages::{
     Section, append_section, extend_known_section, read_section, visit_section, write_section,
     write_transcript,
 };
-use pages::{read_checked_transcript, valid_section, write_transcript_iter};
+use pages::{valid_section, write_transcript_iter};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -398,8 +398,11 @@ pub(super) fn load_named_transcript(
     store: &RemoteSessionStore,
     revision: &str,
 ) -> Option<Vec<AppTranscriptMessage>> {
-    let (checked, _) = checked_header_at_revision(store, revision)?;
-    checked.transcript().read_full(store)
+    let section = {
+        let (CheckedHeader(header), _) = checked_header_at_revision(store, revision)?;
+        header.transcript
+    };
+    CheckedSection(&section).read_full(store)
 }
 
 pub(super) fn load_named_transcript_summary(
@@ -551,19 +554,25 @@ fn page_from_header(
     before: Option<usize>,
     verified_revision: Option<String>,
 ) -> Option<AppTranscriptPage> {
-    let end = before.unwrap_or(checked.0.transcript.rows);
-    if end > checked.0.transcript.rows {
+    // After checking the complete header, only the transcript index and the
+    // returned metadata are needed. Release unrelated sections and usage before I/O.
+    let (section, source, base) = {
+        let CheckedHeader(header) = checked;
+        (header.transcript, header.source, header.base)
+    };
+    let total = section.rows;
+    let end = before.unwrap_or(total);
+    if end > total {
         return None;
     }
     let start = end.saturating_sub(PAGE_ROWS);
-    let messages = read_checked_transcript(store, &checked, start, end)?;
-    let CheckedHeader(header) = checked;
+    let messages = CheckedSection(&section).read_range(store, start, end)?;
     Some(AppTranscriptPage {
-        revision: verified_revision.or_else(|| header.source.revision())?,
+        revision: verified_revision.or_else(|| source.revision())?,
         start,
-        total: header.transcript.rows,
+        total,
         messages,
-        base: header.base,
+        base,
     })
 }
 
