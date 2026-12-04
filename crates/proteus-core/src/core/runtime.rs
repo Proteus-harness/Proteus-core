@@ -11,7 +11,7 @@ use crate::{
     contracts::{ApprovalTransport, EventEmitter, EventSink, ToolSource, UserInputTransport},
     core::{
         AppConfig, AssemblyPlan, PreparedAssembly, RuntimeRegistry, SessionConfigSnapshot,
-        SessionStore, TopologyBuildInput, TopologySnapshot, build_topology_snapshot,
+        SessionStore, TopologySnapshot,
     },
     domain::{
         AgentOutput, Event, EventContext, ModelRef, PermissionMode, ReasoningConfig, SessionId,
@@ -309,14 +309,12 @@ impl AgentRuntime {
             let state = self.services.execution_state.read().await;
             (state.runtime.clone(), state.permission_mode)
         };
-        let tools = runtime.registry.tools.entries();
-        build_topology_snapshot(TopologyBuildInput {
-            plan: &runtime.assembly_plan,
-            tools: &tools,
-            module_epoch: runtime.epoch,
+        super::topology::build_owned_topology_snapshot(
+            &runtime.assembly_plan,
+            runtime.registry.tools.entries(),
+            runtime.epoch,
             permission_mode,
-            extra_warnings: Vec::new(),
-        })
+        )
     }
 
     pub(crate) async fn snapshot(&self) -> Arc<RuntimeSnapshot> {

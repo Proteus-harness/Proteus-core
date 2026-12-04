@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet};
 
 use crate::{
     contracts::ToolSource,
@@ -10,29 +10,50 @@ use super::{ToolTopology, TopologyWarning};
 
 pub(super) fn build_tools(
     config: &AppConfig,
-    registered_tools: &[(ToolSource, ToolSpec)],
+    registered_tools: Cow<'_, [(ToolSource, ToolSpec)]>,
     warnings: &mut Vec<TopologyWarning>,
 ) -> Vec<ToolTopology> {
-    let mut tools = registered_tools
-        .iter()
-        .map(|(source, spec)| ToolTopology {
-            name: spec.name.clone(),
-            description: spec.description.clone(),
-            safety: tool_safety_label(&spec.safety).to_owned(),
-            source: source.label(),
-            owner: source.process_owner().cloned(),
-            enabled: tool_enabled(config, source, &spec.name),
-            runtime_managed: runtime_managed_tool(source),
-            registered: true,
-            input_schema: spec.input_schema.clone(),
-        })
-        .collect::<Vec<_>>();
-
-    warnings
-        .extend(missing_enabled_tool_messages(config, registered_tools).map(TopologyWarning::warn));
-
+    warnings.extend(
+        missing_enabled_tool_messages(config, &registered_tools).map(TopologyWarning::warn),
+    );
+    let mut tools = Vec::with_capacity(registered_tools.len());
+    match registered_tools {
+        Cow::Borrowed(entries) => tools.extend(
+            entries
+                .iter()
+                .map(|(source, spec)| project_tool(config, source, Cow::Borrowed(spec))),
+        ),
+        Cow::Owned(entries) => tools.extend(
+            entries
+                .into_iter()
+                .map(|(source, spec)| project_tool(config, &source, Cow::Owned(spec))),
+        ),
+    }
     tools.sort_by(|left, right| left.name.cmp(&right.name));
     tools
+}
+
+fn project_tool(config: &AppConfig, source: &ToolSource, spec: Cow<'_, ToolSpec>) -> ToolTopology {
+    let safety = tool_safety_label(&spec.safety).to_owned();
+    let (name, description, input_schema) = match spec {
+        Cow::Owned(spec) => (spec.name, spec.description, spec.input_schema),
+        Cow::Borrowed(spec) => (
+            spec.name.clone(),
+            spec.description.clone(),
+            spec.input_schema.clone(),
+        ),
+    };
+    ToolTopology {
+        enabled: tool_enabled(config, source, &name),
+        name,
+        description,
+        safety,
+        source: source.label(),
+        owner: source.process_owner().cloned(),
+        runtime_managed: runtime_managed_tool(source),
+        registered: true,
+        input_schema,
+    }
 }
 
 pub(crate) fn missing_enabled_tool_messages<'a>(

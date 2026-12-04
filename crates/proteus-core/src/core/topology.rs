@@ -10,10 +10,47 @@ pub use types::*;
 use edges::build_edges;
 use modules::build_modules;
 use slots::build_slots;
+use std::borrow::Cow;
 use tools::build_tools;
 
+use crate::{
+    contracts::ToolSource,
+    core::{AssemblyPlan, ModuleEpoch},
+    domain::{PermissionMode, ToolSpec},
+};
+
 pub fn build_topology_snapshot(input: TopologyBuildInput<'_>) -> TopologySnapshot {
-    let plan = input.plan;
+    build_snapshot(
+        input.plan,
+        Cow::Borrowed(input.tools),
+        input.module_epoch,
+        input.permission_mode,
+        input.extra_warnings,
+    )
+}
+
+pub(super) fn build_owned_topology_snapshot(
+    plan: &AssemblyPlan,
+    tools: Vec<(ToolSource, ToolSpec)>,
+    module_epoch: ModuleEpoch,
+    permission_mode: PermissionMode,
+) -> TopologySnapshot {
+    build_snapshot(
+        plan,
+        Cow::Owned(tools),
+        module_epoch,
+        permission_mode,
+        Vec::new(),
+    )
+}
+
+fn build_snapshot(
+    plan: &AssemblyPlan,
+    tools: Cow<'_, [(ToolSource, ToolSpec)]>,
+    module_epoch: ModuleEpoch,
+    permission_mode: PermissionMode,
+    extra_warnings: Vec<TopologyWarning>,
+) -> TopologySnapshot {
     let config = plan.config();
     let model = plan.model.as_ref().map(|model| ModelTopology {
         provider: model.provider.clone(),
@@ -28,7 +65,7 @@ pub fn build_topology_snapshot(input: TopologyBuildInput<'_>) -> TopologySnapsho
             severity: check.severity.as_str().to_owned(),
             message: check.message.clone(),
         })
-        .chain(input.extra_warnings)
+        .chain(extra_warnings)
         .collect::<Vec<_>>();
 
     let slots = build_slots(plan.catalog_entries(), active_modules);
@@ -38,7 +75,7 @@ pub fn build_topology_snapshot(input: TopologyBuildInput<'_>) -> TopologySnapsho
             module.active = plan.hooks.contains(&module.id);
         }
     }
-    let tools = build_tools(config, input.tools, &mut warnings);
+    let tools = build_tools(config, tools, &mut warnings);
     let mut edges = build_edges(active_modules, &modules, &tools);
     for (index, id) in plan.hooks.iter().enumerate() {
         edges.push(TopologyEdge {
@@ -61,8 +98,8 @@ pub fn build_topology_snapshot(input: TopologyBuildInput<'_>) -> TopologySnapsho
             .iter()
             .map(|path| path.display().to_string())
             .collect(),
-        module_epoch: input.module_epoch.as_u64(),
-        permission_mode: format!("{:?}", input.permission_mode),
+        module_epoch: module_epoch.as_u64(),
+        permission_mode: format!("{permission_mode:?}"),
         model,
         slots,
         hooks: plan.hooks.clone(),
