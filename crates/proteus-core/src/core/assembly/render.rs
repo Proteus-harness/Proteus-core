@@ -1,109 +1,121 @@
+use std::fmt::Write as _;
+
 use super::{AssemblyCheckSeverity, AssemblyExportUse, AssemblyModuleSource, AssemblyPlan};
 
 /// Человекочитаемый план: только решения, которые полезны перед запуском.
 /// Полное описание разрешённых операций остаётся доступно в JSON.
 pub fn render_assembly_plan(plan: &AssemblyPlan) -> String {
-    let mut lines = Vec::new();
-    lines.push(format!("План сборки v{}", plan.schema_version));
-    lines.push(format!(
-        "состояние: {}",
-        if plan.is_valid() {
-            "готов к запуску"
-        } else {
-            "запуск заблокирован"
-        }
-    ));
-    lines.push(format!("профиль: {}", plan.profile));
-    lines.push(format!("рабочий каталог: {}", plan.cwd.display()));
-    lines.push(format!(
-        "конфигурация: {}",
-        plan.config_path
-            .as_deref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "(по умолчанию)".to_owned())
-    ));
-    if let Some(model) = &plan.model {
-        lines.push(format!(
-            "модель: {}/{} (профиль {})",
-            model.provider, model.name, model.profile_id
-        ));
+    let mut out = format!("План сборки v{}", plan.schema_version);
+    let state = if plan.is_valid() {
+        "готов к запуску"
     } else {
-        lines.push("модель: не выбрана".to_owned());
+        "запуск заблокирован"
+    };
+    write!(
+        out,
+        "\nсостояние: {state}\nпрофиль: {}\nрабочий каталог: {}\nконфигурация: ",
+        plan.profile,
+        plan.cwd.display()
+    )
+    .unwrap();
+    match &plan.config_path {
+        Some(path) => write!(out, "{}", path.display()).unwrap(),
+        None => out.push_str("(по умолчанию)"),
     }
-    lines.push(format!("режим разрешений: {:?}", plan.permission_mode));
+    if let Some(model) = &plan.model {
+        write!(
+            out,
+            "\nмодель: {}/{} (профиль {})",
+            model.provider, model.name, model.profile_id
+        )
+        .unwrap();
+    } else {
+        out.push_str("\nмодель: не выбрана");
+    }
+    write!(out, "\nрежим разрешений: {:?}", plan.permission_mode).unwrap();
 
-    lines.push("слоты:".to_owned());
+    out.push_str("\nслоты:");
     for slot in plan.slots.iter().filter(|slot| slot.id != "hook") {
-        let selection = match (&slot.module_id, &slot.source, &slot.component_id) {
+        write!(out, "\n  {}: ", slot.id).unwrap();
+        match (&slot.module_id, &slot.source, &slot.component_id) {
             (Some(module_id), Some(source), Some(component_id)) => {
-                format!(
+                write!(
+                    out,
                     "{module_id} [{}; процесс {component_id}]",
                     source_label(source)
                 )
+                .unwrap();
             }
             (Some(module_id), Some(source), None) => {
-                format!("{module_id} [источник: {}]", source_label(source))
+                write!(out, "{module_id} [источник: {}]", source_label(source)).unwrap();
             }
-            (Some(module_id), None, _) => module_id.clone(),
-            (None, _, _) => "(модуль не выбран)".to_owned(),
-        };
-        lines.push(format!("  {}: {selection}", slot.id));
+            (Some(module_id), None, _) => out.push_str(module_id),
+            (None, _, _) => out.push_str("(модуль не выбран)"),
+        }
     }
 
-    lines.push(format!(
-        "обработчики hook (порядок вызова): {}",
-        plan.hooks.join(" -> ")
-    ));
-    lines.push("запуск модулей:".to_owned());
+    out.push_str("\nобработчики hook (порядок вызова): ");
+    push_joined(&mut out, &plan.hooks, " -> ");
+    out.push_str("\nзапуск модулей:");
     if plan.components.is_empty() {
-        lines.push("  (нет)".to_owned());
+        out.push_str("\n  (нет)");
     } else {
         for component in &plan.components {
-            lines.push(format!("  {}: {}", component.id, component.command));
+            write!(out, "\n  {}: {}", component.id, component.command).unwrap();
             for export in &component.exports {
                 let use_state = match export.use_state {
                     AssemblyExportUse::Selected => "выбрана",
                     AssemblyExportUse::Included => "подключена",
                     AssemblyExportUse::Available => "доступна",
                 };
-                let host_access = if export.host_methods.is_empty() {
-                    "методы Core: нет".to_owned()
+                write!(
+                    out,
+                    "\n    {}/{} [{}; контракт {}; методы Core: ",
+                    export.slot, export.module_id, use_state, export.contract_version
+                )
+                .unwrap();
+                if export.host_methods.is_empty() {
+                    out.push_str("нет");
                 } else {
-                    format!("методы Core: {}", export.host_methods.join(", "))
-                };
-                lines.push(format!(
-                    "    {}/{} [{}; контракт {}; {}]",
-                    export.slot, export.module_id, use_state, export.contract_version, host_access
-                ));
+                    push_joined(&mut out, &export.host_methods, ", ");
+                }
+                out.push(']');
             }
         }
     }
 
-    lines.push("запрошенные инструменты:".to_owned());
+    out.push_str("\nзапрошенные инструменты:");
     if plan.tools.requested.is_empty() {
-        lines.push("  (нет)".to_owned());
+        out.push_str("\n  (нет)");
     } else {
-        lines.extend(
-            plan.tools
-                .requested
-                .iter()
-                .map(|name| format!("  - {name}")),
-        );
+        for name in &plan.tools.requested {
+            write!(out, "\n  - {name}").unwrap();
+        }
     }
 
-    lines.push("проверки:".to_owned());
+    out.push_str("\nпроверки:");
     if plan.checks.is_empty() {
-        lines.push("  ошибок нет".to_owned());
+        out.push_str("\n  ошибок нет");
     } else {
         for check in &plan.checks {
             let level = match check.severity {
                 AssemblyCheckSeverity::Warning => "предупреждение",
                 AssemblyCheckSeverity::Error => "ошибка",
             };
-            lines.push(format!("  {level} [{}]: {}", check.code, check.message));
+            write!(out, "\n  {level} [{}]: {}", check.code, check.message).unwrap();
         }
     }
-    lines.join("\n")
+    out
+}
+
+fn push_joined(out: &mut String, items: &[String], separator: &str) {
+    if let Some((first, rest)) = items.split_first() {
+        out.push_str(first);
+        for item in rest {
+            out.push_str(separator);
+            out.push_str(item);
+        }
+    }
 }
 
 fn source_label(source: &AssemblyModuleSource) -> &'static str {
