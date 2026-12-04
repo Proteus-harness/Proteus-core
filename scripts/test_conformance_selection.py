@@ -33,6 +33,15 @@ class ConformanceSelection(unittest.TestCase):
         self.assertEqual(json.loads(env["PROTEUS_TEST_MODULE_BINARIES"]),
                          {"session-storage": STORAGE})
 
+    def test_explicit_cargo_lock_keeps_fixed_dependencies_without_duplication(self):
+        command, packages, reference, _ = self.invoke(["full", "--locked", "--", "--locked"])
+        self.assertEqual(command, [
+            "cargo", "test", "--workspace", "--no-fail-fast",
+            "--features", "proteus-module-protocol/conformance-cli",
+            "--locked", "--", "--locked",
+        ])
+        self.assertEqual((packages, reference), (1, 1))
+
     def test_core_lib_does_not_build_the_independent_package_inventory(self):
         arguments = ["-p", "proteus-core", "--lib", "process_adapters", "--", "--nocapture"]
         with (patch.object(runner, "resolve", return_value=Path("/fixture/modules")) as resolve,

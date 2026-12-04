@@ -157,7 +157,11 @@ def main(args):
             env["PROTEUS_TEST_REFERENCE_MODULE"] = build(env=env)
     prepared = time.monotonic()
     print(f"Preparation: {prepared-start:.2f}s", file=sys.stderr, flush=True)
-    status = subprocess.call(["cargo", "test", "--locked", *args], cwd=ROOT, env=env)
+    cargo_args = args[:args.index("--")] if "--" in args else args
+    command = ["cargo", "test"]
+    if "--locked" not in cargo_args:
+        command.append("--locked")
+    status = subprocess.call([*command, *args], cwd=ROOT, env=env)
     print(f"Test phase: {time.monotonic()-prepared:.2f}s; total: {time.monotonic()-start:.2f}s", file=sys.stderr)
     return status
 
