@@ -180,9 +180,7 @@ pub(super) fn selection_summary(
             config,
             active,
             reasoning,
-            configured_models(config)
-                .filter(|(provider, _)| active.provider == *provider)
-                .map(|(_, model)| model),
+            configured_provider_models(config, &active.provider),
         ),
         Err(error) => SelectionSummary {
             models: Vec::new(),
@@ -192,15 +190,30 @@ pub(super) fn selection_summary(
     }
 }
 
-fn configured_models(config: &AppConfig) -> impl Iterator<Item = (&str, &str)> {
+fn configured_model_candidates(config: &AppConfig) -> impl Iterator<Item = (&str, &str)> {
     // Match active_model_config's selected alias order without building an
     // owned model configuration (including its unused reasoning settings).
     let selected = config.selected_provider_profile().ok().flatten();
-    let mut seen = BTreeSet::new();
     selected
         .into_iter()
         .chain(config.providers.values())
         .map(|profile| (profile.provider.as_str(), profile.model.as_str()))
+}
+
+fn configured_models(config: &AppConfig) -> impl Iterator<Item = (&str, &str)> {
+    let mut seen = BTreeSet::new();
+    configured_model_candidates(config).filter(move |&model| seen.insert(model))
+}
+
+fn configured_provider_models<'a>(
+    config: &'a AppConfig,
+    selected_provider: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    // The provider is fixed, so only its distinct model names need an index.
+    let mut seen = BTreeSet::new();
+    configured_model_candidates(config)
+        .filter(move |(provider, _)| *provider == selected_provider)
+        .map(|(_, model)| model)
         .filter(move |&model| seen.insert(model))
 }
 
