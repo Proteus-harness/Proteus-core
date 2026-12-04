@@ -135,14 +135,10 @@ impl TranscriptTimestamps {
                 }
             }
             JournalEntry::ToolCallRecorded(item) => {
-                self.calls
-                    .entry(item.call.id.clone())
-                    .or_insert(at.timestamp_ms);
+                self.record_call(&item.call.id, at.timestamp_ms);
             }
             JournalEntry::ToolResultRecorded(item) | JournalEntry::ToolEffectRecorded(item) => {
-                self.calls
-                    .entry(item.result.call_id.clone())
-                    .or_insert(at.timestamp_ms);
+                self.record_call(&item.result.call_id, at.timestamp_ms);
             }
             _ => {}
         }
@@ -160,7 +156,7 @@ impl TranscriptTimestamps {
             if let Some(id) = call_id {
                 // Hosted cards can reuse an old call ID. Keep call dates global
                 // instead of adding an unbounded set of absent hosted-call IDs.
-                self.calls.entry(id.clone()).or_insert(at.timestamp_ms);
+                self.record_call(id, at.timestamp_ms);
             }
         }
     }
@@ -196,6 +192,14 @@ impl TranscriptTimestamps {
             // not move an existing message's creation time to a later record.
             .min_by_key(|at| at.sequence)
             .map(|at| at.timestamp_ms)
+    }
+
+    fn record_call(&mut self, id: &str, timestamp_ms: i64) {
+        // Lifecycle and canonical facts commonly repeat a call ID. Keep its
+        // first journal date without allocating another key for a hit.
+        if !self.calls.contains_key(id) {
+            self.calls.insert(id.to_owned(), timestamp_ms);
+        }
     }
 
     pub(super) fn call(&self, id: &str) -> Option<i64> {
