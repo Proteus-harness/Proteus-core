@@ -95,6 +95,27 @@ pub(super) struct Header<U = SessionUsageSnapshot> {
     pub(super) prefix: Option<String>,
 }
 
+impl<U> Header<U> {
+    /// Retain the validated header sections while replacing their usage owner.
+    pub(super) fn with_usage<V>(self, usage: V) -> Header<V> {
+        Header {
+            format: self.format,
+            source: self.source,
+            summary: self.summary,
+            revision: self.revision,
+            usage,
+            context_summary: self.context_summary,
+            conversation: self.conversation,
+            transcript: self.transcript,
+            context: self.context,
+            cursor: self.cursor,
+            base: self.base,
+            tools: self.tools,
+            prefix: self.prefix,
+        }
+    }
+}
+
 fn hash(value: &Value) -> Option<String> {
     proteus_contracts::contracts::storage_value_etag(value).ok()
 }

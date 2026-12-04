@@ -38,7 +38,9 @@ impl RemoteSessionStore {
             let publish = || {
                 // This decoded header is local to publication; fallback reloads
                 // the current HEAD instead of reusing the previous value.
-                let mut next = previous;
+                // The full fallback still owns this report if publication
+                // or read-back fails. The header only reads it.
+                let mut next = previous.with_usage(&state.usage);
                 let previous_source = std::mem::replace(&mut next.source, source.clone());
                 let common_prefix = next.transcript.rows;
                 next.summary = cache::summary(self, &state.history).ok()?;
@@ -46,7 +48,6 @@ impl RemoteSessionStore {
                     .ok()
                     .and_then(|index| cache::write_prefix(self, &source, &index));
                 next.revision = state.history_revision;
-                next.usage = state.usage.clone();
                 next.context_summary = crate::core::summarize_context_history(&state.history);
                 next.conversation =
                     cache::extend_known_section(self, &source, &next.conversation, &state.history)?;
