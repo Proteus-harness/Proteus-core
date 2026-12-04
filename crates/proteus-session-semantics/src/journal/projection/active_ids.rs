@@ -14,18 +14,17 @@ pub(super) struct ActiveIds {
 
 impl JournalValidationState {
     pub(super) fn check_captured_active_ids(&mut self, index: usize) -> Result<()> {
-        // A collision needs the original ordered scan to report its exact row.
         // An aliased index must not be mutated or copied for this fast path.
         if let Some(message) = self.history.get(index)
             && let [part] = message.parts.as_slice()
             && let Some(ids) = self.active_ids.as_mut().and_then(Arc::get_mut)
-            && !ids.messages.contains(&message.id)
-            && !ids.parts.contains(&part.part_id)
+            && ids.messages.insert(message.id)
+            && ids.parts.insert(part.part_id)
         {
-            ids.messages.insert(message.id);
-            ids.parts.insert(part.part_id);
             return Ok(());
         }
+        // Rebuild without using the old index, including a partial insertion
+        // above. This reports the first collision in history order.
         self.check_active_ids(None)
     }
 

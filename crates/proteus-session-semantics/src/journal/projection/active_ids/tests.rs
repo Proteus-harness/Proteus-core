@@ -36,6 +36,50 @@ fn apply(
 }
 
 #[test]
+fn captured_id_collision_discards_partial_index_and_preserves_order() {
+    let first = row("first");
+    let second = row("second");
+    let mut initial = JournalValidationState::default();
+    apply(
+        &mut initial,
+        HistoryMutationKind::Append,
+        vec![first.clone(), second.clone()],
+    )
+    .unwrap();
+    let mut same_part = row("reused part");
+    same_part.parts[0].part_id = second.parts[0].part_id;
+    let mut both = same_part.clone();
+    both.id = first.id;
+    for candidate in [row("fresh"), same_part, both] {
+        for aliased in [false, true] {
+            let mut state = initial.clone();
+            // Force the private-index path unless testing the aliased fallback.
+            if !aliased {
+                Arc::make_mut(state.active_ids.as_mut().unwrap());
+            }
+            Arc::make_mut(&mut state.history).insert(1, candidate.clone());
+            let expected = full_check(state.history()).map_err(|err| err.to_string());
+            let observed = state
+                .check_captured_active_ids(1)
+                .map_err(|err| err.to_string());
+            assert_eq!(observed, expected);
+            assert_eq!(state.active_ids.is_some(), expected.is_ok());
+            if expected.is_err() {
+                // A rejected index may not be reused on the next operation.
+                let again = state
+                    .check_captured_active_ids(1)
+                    .map_err(|err| err.to_string());
+                assert_eq!(again, expected);
+            }
+        }
+    }
+    let original = initial.active_ids.as_ref().unwrap();
+    assert_eq!(original.messages.len(), 2);
+    assert_eq!(original.parts.len(), 2);
+    assert!(initial.check_active_ids(None).is_ok());
+}
+
+#[test]
 fn one_row_append_matches_full_active_identity_check() {
     let mut state = JournalValidationState::default();
     let first = row("first");
