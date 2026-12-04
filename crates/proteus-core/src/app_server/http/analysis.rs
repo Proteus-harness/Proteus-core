@@ -198,9 +198,11 @@ fn turn_details(mut records: Vec<JournalRecord>, turn_id: TurnId) -> Result<AppT
                     }
                 }
             }
-            JournalEntry::ToolCallRecorded(tool) => {
-                let key = (record.execution_id, tool.call.id.clone());
-                let index = *tools.entry(key).or_insert_with(|| {
+            JournalEntry::ToolCallRecorded(mut tool) => {
+                let key = (record.execution_id, std::mem::take(&mut tool.call.id));
+                let index = *tools.entry(key).or_insert_with_key(|(_, call_id)| {
+                    // Only the initial step needs another owner for this ID.
+                    tool.call.id = call_id.clone();
                     steps.push(new_step(AppAnalysisStepData::Tool {
                         call: tool.call,
                         approval_reason: None,
@@ -227,11 +229,16 @@ fn turn_details(mut records: Vec<JournalRecord>, turn_id: TurnId) -> Result<AppT
                 }
             }
             JournalEntry::ToolEffectRecorded(tool) | JournalEntry::ToolResultRecorded(tool) => {
-                if let Some(&index) = tools.get(&(record.execution_id, tool.result.call_id.clone()))
-                {
+                let mut recorded_result = tool.result;
+                let key = (
+                    record.execution_id,
+                    std::mem::take(&mut recorded_result.call_id),
+                );
+                if let Some(&index) = tools.get(&key) {
                     steps[index].finished_at_ms = Some(record.timestamp_ms);
                     if let AppAnalysisStepData::Tool { result, .. } = &mut steps[index].data {
-                        *result = Some(tool.result);
+                        recorded_result.call_id = key.1;
+                        *result = Some(recorded_result);
                     }
                 }
             }
