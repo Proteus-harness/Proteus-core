@@ -221,15 +221,56 @@ async fn instruction_file_edits_reload_without_touching_the_profile() {
     let server = AgentAppServer::launch(
         AppConfig::load(Some(&path)).await.unwrap(),
         root.path().to_path_buf(),
-        Some(&path),
+        None,
     )
     .await
     .unwrap();
     let mut events = server.subscribe();
-    // Let both debounce reads settle before editing only the external input.
-    tokio::time::sleep(Duration::from_millis(750)).await;
+    let (polling, ticks) = Polling::controlled();
+    start_with_polling(&server, path, polling).await;
+    let now = Instant::now();
+    let tick = || async {
+        let (done, report) = tokio::sync::oneshot::channel();
+        assert!(
+            ticks
+                .send(polling::Poll::controlled(now, false, done))
+                .is_ok()
+        );
+        tokio::time::timeout(Duration::from_secs(5), report)
+            .await
+            .expect("profile poll must complete")
+            .expect("watcher must report the poll")
+    };
+
+    // Two observations establish the debounced baseline. The unchanged
+    // profile must then take the cheap metadata path.
+    for _ in 0..2 {
+        let unchanged = tick().await;
+        assert!(unchanged.scanned && !unchanged.refresh_attempted);
+    }
+    assert!(!tick().await.scanned);
     let epoch = server.runtime.module_epoch().await;
+    // Keep the same length but give the edit an explicit metadata signal,
+    // independent of the filesystem's timestamp granularity.
+    let before = std::fs::metadata(&rules).unwrap().modified().unwrap();
     std::fs::write(&rules, "other rules").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&rules)
+        .unwrap()
+        .set_modified(before.checked_add(Duration::from_secs(2)).unwrap())
+        .unwrap();
+    let changed = tick().await;
+    assert!(
+        changed.scanned,
+        "editing only the instructions must invalidate metadata"
+    );
+    assert!(
+        !changed.refresh_attempted,
+        "one observation is not stable yet"
+    );
+    let debounced = tick().await;
+    assert!(debounced.scanned && debounced.refresh_attempted);
     next_reload(&mut events).await;
     assert!(server.runtime.module_epoch().await > epoch);
     assert_eq!(

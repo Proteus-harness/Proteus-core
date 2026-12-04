@@ -83,11 +83,12 @@ impl Poll {
     #[cfg(test)]
     pub(super) fn controlled(
         now: Instant,
+        force_current: bool,
         completed: tokio::sync::oneshot::Sender<PollReport>,
     ) -> Self {
         Self {
             now,
-            force_current: true,
+            force_current,
             report: PollReport::default(),
             completed: Some(completed),
         }
