@@ -827,7 +827,8 @@ fn common_prefix<T: Serialize>(
             let Some(new_row) = row(common) else {
                 return Some(common);
             };
-            if hash(old_row)? != hash(&serde_json::to_value(new_row).ok()?)? {
+            let new_row = serde_json::to_value(new_row).ok()?;
+            if !same_canonical_json(old_row, &new_row) && hash(old_row)? != hash(&new_row)? {
                 return Some(common);
             }
             common += 1;
@@ -835,6 +836,31 @@ fn common_prefix<T: Serialize>(
         return Some(common.min(old.rows).min(len));
     }
     Some(common.min(old.rows).min(len))
+}
+
+// Prove equality only for values with the same canonical JSON encoding.
+// In particular, Number equality alone does not distinguish signed float zero.
+fn same_canonical_json(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(a, b)| same_canonical_json(a, b))
+        }
+        (Value::Object(left), Value::Object(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|((k, a), (l, b))| k == l && same_canonical_json(a, b))
+        }
+        (Value::Number(left), Value::Number(right)) => {
+            (left.is_i64() || left.is_u64()) && left == right
+        }
+        _ => left == right,
+    }
 }
 
 pub(super) fn update_tools(
