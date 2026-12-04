@@ -20,6 +20,7 @@ async fn synthetic_pre_echo_boundaries() {
         )
         .unwrap();
         let thread = new_thread_id();
+        let suffix = "x".repeat(8_192);
         for start in (0..count).step_by(32) {
             let messages = (start..count.min(start + 32))
                 .map(|index| {
@@ -29,12 +30,13 @@ async fn synthetic_pre_echo_boundaries() {
                         } else {
                             MessageRole::Assistant
                         },
-                        format!("synthetic {index}: {}", "x".repeat(8_192)),
+                        format!("synthetic {index}: {suffix}"),
                     )
                 })
                 .collect::<Vec<_>>();
             store.append_history(thread, None, &messages).await.unwrap();
         }
+        drop(suffix);
         let journal_bytes = std::fs::metadata(store.journal_path()).unwrap().len();
         store.hibernate_writer().await;
         let runtime = AgentRuntime::builder(AppConfig::default(), workspace.path().to_owned())
