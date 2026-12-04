@@ -77,37 +77,31 @@ fn workspace_git_combines_staged_and_unstaged_changes_against_head() {
             "{body}"
         );
     }
-    for path in [
+    let [edited, deleted, removed_index, _, untracked] = [
         "edited.txt",
         "deleted.txt",
         "removed-index.txt",
         "renamed.txt",
         "new name\nline.txt",
-    ] {
-        let revision = body["entries"]
+    ]
+    .map(|path| {
+        let revision = &body["entries"]
             .as_array()
             .unwrap()
             .iter()
             .find(|entry| entry["path"] == path)
-            .unwrap()["revision"]
-            .clone();
+            .unwrap()["revision"];
         assert!(revision.is_string(), "{path}");
-        assert_eq!(diff(root.path(), path)["revision"], revision, "{path}");
-    }
-    let patch = diff(root.path(), "edited.txt")["patch"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+        let actual = diff(root.path(), path);
+        assert_eq!(&actual["revision"], revision, "{path}");
+        actual
+    });
+    let patch = edited["patch"].as_str().unwrap();
     assert!(
         patch.contains("-base\n") && patch.contains("+working\n") && !patch.contains("+staged\n")
     );
-    for path in ["deleted.txt", "removed-index.txt"] {
-        assert!(
-            diff(root.path(), path)["patch"]
-                .as_str()
-                .unwrap()
-                .contains("-base\n")
-        );
+    for deleted_diff in [deleted, removed_index] {
+        assert!(deleted_diff["patch"].as_str().unwrap().contains("-base\n"));
     }
     assert!(
         diff(root.path(), ":(glob)*.txt")["patch"]
@@ -115,12 +109,7 @@ fn workspace_git_combines_staged_and_unstaged_changes_against_head() {
             .unwrap()
             .contains("+literal\n")
     );
-    assert!(
-        diff(root.path(), "new name\nline.txt")["patch"]
-            .as_str()
-            .unwrap()
-            .contains("+new\n")
-    );
+    assert!(untracked["patch"].as_str().unwrap().contains("+new\n"));
 }
 
 #[test]
