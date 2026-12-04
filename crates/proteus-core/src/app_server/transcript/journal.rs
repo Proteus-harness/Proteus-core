@@ -414,7 +414,7 @@ impl TranscriptProjectionState {
     }
 
     fn append_message(&mut self, message: &CanonicalMessage, hide_compactor_parts: bool) {
-        let timestamp_ms = self.timestamps.message(message);
+        let timestamp_ms = None;
         self.append_message_at(message, hide_compactor_parts, timestamp_ms);
     }
 
@@ -470,7 +470,7 @@ impl TranscriptProjectionState {
         &mut self,
         message: &CanonicalMessage,
         hide_compactor_parts: bool,
-        timestamp_ms: Option<i64>,
+        known_timestamp_ms: Option<i64>,
     ) {
         // Keep canonical payloads borrowed: duplicate checkpoints and hidden
         // parts must not be copied merely to discard them before rendering.
@@ -494,6 +494,8 @@ impl TranscriptProjectionState {
             })
             .peekable();
         if parts.peek().is_some() {
+            // Hidden and already displayed parts need no date projection.
+            let timestamp_ms = known_timestamp_ms.or_else(|| self.timestamps.message(message));
             let start = self.transcript.rows.len();
             append_transcript_parts(&mut self.transcript, message, parts);
             for row in &mut self.transcript.rows[start..] {
