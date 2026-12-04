@@ -1,5 +1,6 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, btree_map::Entry};
+use std::fmt::Write as _;
 
 use crate::core::TopologySnapshot;
 
@@ -130,25 +131,29 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
         out.push_str(&format!("    class {id} {class}\n"));
     }
 
-    let mut edges = BTreeSet::<String>::new();
+    let mut edges = BTreeMap::<String, ()>::new();
     let add_edge = |ids: &MermaidIds,
                     out: &mut String,
-                    edges: &mut BTreeSet<String>,
+                    edges: &mut BTreeMap<String, ()>,
                     from_key: &str,
                     to_key: &str,
-                    label: &str,
-                    dashed: bool| {
+                    label: &str| {
         let (Some(from), Some(to)) = (ids.lookup(from_key), ids.lookup(to_key)) else {
             return;
         };
-        let arrow = if dashed { "-.->" } else { "-->" };
-        let line = if label.is_empty() {
-            format!("    {from} {arrow} {to}\n")
-        } else {
-            format!("    {from} {arrow}|{}| {to}\n", mermaid_label(label))
-        };
-        if edges.insert(line.clone()) {
-            out.push_str(&line);
+        let label = (!label.is_empty()).then(|| mermaid_label(label));
+        let label_bytes = label.as_ref().map_or(0, |label| label.len() + "||".len());
+        let mut line = String::with_capacity(
+            from.len() + to.len() + "    ".len() + " --> ".len() + "\n".len() + label_bytes,
+        );
+        write!(line, "    {from} -->").expect("writing to String cannot fail");
+        if let Some(label) = label {
+            write!(line, "|{label}|").expect("writing to String cannot fail");
+        }
+        writeln!(line, " {to}").expect("writing to String cannot fail");
+        if let Entry::Vacant(entry) = edges.entry(line) {
+            out.push_str(entry.key());
+            entry.insert(());
         }
     };
 
@@ -159,7 +164,6 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
         "config",
         "slot:workflow",
         "selects modules",
-        false,
     );
     for edge in &snapshot.edges {
         match edge.kind.as_str() {
@@ -171,12 +175,9 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
                     &edge.from,
                     &edge.to,
                     edge.label.as_deref().unwrap_or(""),
-                    false,
                 );
             }
-            "uses" => add_edge(
-                &ids, &mut out, &mut edges, &edge.from, &edge.to, "uses", false,
-            ),
+            "uses" => add_edge(&ids, &mut out, &mut edges, &edge.from, &edge.to, "uses"),
             _ => {}
         }
     }
@@ -222,8 +223,8 @@ impl MermaidIds {
         self.ids.insert(key.to_owned(), id.to_owned());
     }
 
-    fn lookup(&self, key: &str) -> Option<String> {
-        self.ids.get(key).cloned()
+    fn lookup(&self, key: &str) -> Option<&str> {
+        self.ids.get(key).map(String::as_str)
     }
 }
 
