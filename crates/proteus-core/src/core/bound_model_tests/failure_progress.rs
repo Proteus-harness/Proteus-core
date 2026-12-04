@@ -404,3 +404,68 @@ fn completed_tool_calls_validate_surfaces_and_identity_before_acceptance() {
 
 #[path = "terminal_suffix.rs"]
 mod terminal_suffix;
+
+#[tokio::test]
+async fn recorded_prefix_keeps_late_reasoning_and_terminal_only_text() {
+    let answer = CanonicalMessage::new(
+        MessageRole::Assistant,
+        vec![
+            ContentPart::Reasoning {
+                text: "noted".into(),
+                signature: Some("unused".into()),
+            },
+            ContentPart::Text { text: "one".into() },
+            ContentPart::Text { text: "  ".into() },
+            ContentPart::Text { text: "two".into() },
+        ],
+    )
+    .with_phase(MessagePhase::Commentary);
+    let late = completed("terminal only", MessagePhase::FinalAnswer);
+    let mut response = CanonicalModelResponse::new(answer.clone(), vec![], FinishReason::Stop);
+    response.messages[0].parts[0].part_id = new_part_id();
+    response.messages.push(late.clone());
+    let adapter = ProgressAdapter::new(vec![
+        ModelStreamEvent::ReasoningSummaryDelta {
+            text: "unattributed".into(),
+        },
+        ModelStreamEvent::MessageCompleted {
+            message: answer.clone(),
+        },
+        ModelStreamEvent::ReasoningDelta {
+            message_id: answer.id,
+            text: "noted".into(),
+        },
+        ModelStreamEvent::Response { response },
+    ]);
+    let sink = Arc::new(CollectingSink::default());
+    let model = BoundModel::new(
+        Arc::new(ModelService::new(Arc::new(adapter))),
+        ModelExecutionBinding::for_turn(
+            ExecutionScope::fresh(CancellationToken::new()),
+            Arc::new(EventEmitter::new(sink.clone())),
+            new_session_id(),
+            new_thread_id(),
+            new_turn_id(),
+            Arc::new(NoopExecutionRecorder),
+        ),
+        0,
+    );
+    let response = model
+        .complete(request("failure-progress", "visible completion"))
+        .await
+        .unwrap();
+    assert_eq!(response.messages, [answer.clone(), late.clone()]);
+    let events = sink.events.lock().await;
+    assert!(matches!(
+        &events.iter().map(|envelope| &envelope.event).collect::<Vec<_>>()[..],
+        [
+            Event::AssistantReasoningDelta { text: first },
+            Event::AssistantMessageCompleted { message_id: first_id, phase: Some(MessagePhase::Commentary), text: first_text },
+            Event::AssistantReasoningTextDelta { message_id: reasoning_id, offset: 0, text: delta },
+            Event::AssistantReasoningMessageCompleted { message_id, text: reasoning },
+            Event::AssistantMessageCompleted { message_id: last_id, phase: Some(MessagePhase::FinalAnswer), text: last_text },
+        ] if first == "unattributed" && *first_id == answer.id && first_text == "one\ntwo" &&
+             *reasoning_id == answer.id && delta == "noted" && *message_id == answer.id &&
+             reasoning == "noted" && *last_id == late.id && last_text == "terminal only"
+    ));
+}

@@ -1,13 +1,16 @@
-use super::{Event, ModelEventStream, ModelExecutionBinding, ModelStreamEvent};
+use super::{
+    Event, ModelEventStream, ModelExecutionBinding, ModelStreamEvent, RecordedModelStream,
+};
 use futures_util::StreamExt;
 
 pub(super) fn present_stream(
-    mut stream: ModelEventStream,
+    stream: RecordedModelStream,
     binding: ModelExecutionBinding,
     suppress_stream_deltas: bool,
     deadline: Option<tokio::time::Instant>,
     cancellation: crate::contracts::CancellationToken,
 ) -> ModelEventStream {
+    let mut stream = stream.into_inner();
     Box::pin(async_stream::try_stream! {
         let mut text_offsets = std::collections::HashMap::new();
         let mut reasoning_offsets = std::collections::HashMap::new();
@@ -106,8 +109,8 @@ pub(super) fn present_stream(
 
 #[derive(Default)]
 struct CompletedMessage {
-    text: Option<(Option<crate::model_standard::MessagePhase>, String)>,
-    reasoning: Option<String>,
+    text_projected: bool,
+    reasoning_attempted: bool,
     reasoning_streamed: bool,
 }
 
@@ -124,12 +127,11 @@ impl ModelExecutionBinding {
         // Anonymous summaries have already been published as progress, but cannot
         // be associated honestly with any canonical item. Identified reasoning
         // still owns its completion; terminal-only reasoning has no prior progress.
-        if !anonymous_summary_published || state.reasoning_streamed {
+        if !state.reasoning_attempted && (!anonymous_summary_published || state.reasoning_streamed)
+        {
             let reasoning = message.reasoning_text();
-            if (!reasoning.is_empty() || state.reasoning_streamed || state.reasoning.is_some())
-                && state.reasoning.as_ref() != Some(&reasoning)
-            {
-                state.reasoning = Some(reasoning.clone());
+            if !reasoning.is_empty() || state.reasoning_streamed {
+                state.reasoning_attempted = true;
                 if !self
                     .emit_delta_before_deadline(
                         Event::AssistantReasoningMessageCompleted {
@@ -145,21 +147,24 @@ impl ModelExecutionBinding {
                 }
             }
         }
-        let text = message.display_text();
-        let identity = (message.phase, text);
-        if !identity.1.is_empty() && state.text.as_ref() != Some(&identity) {
-            state.text = Some(identity.clone());
-            return self
-                .emit_delta_before_deadline(
-                    Event::AssistantMessageCompleted {
-                        message_id: message.id,
-                        phase: identity.0,
-                        text: identity.1,
-                    },
-                    deadline,
-                    cancellation,
-                )
-                .await;
+        // A recorded completion and the corresponding terminal item have
+        // identical text and phase, so no flattened copy is needed for dedup.
+        if !state.text_projected {
+            state.text_projected = true;
+            let text = message.display_text();
+            if !text.is_empty() {
+                return self
+                    .emit_delta_before_deadline(
+                        Event::AssistantMessageCompleted {
+                            message_id: message.id,
+                            phase: message.phase,
+                            text,
+                        },
+                        deadline,
+                        cancellation,
+                    )
+                    .await;
+            }
         }
         true
     }
