@@ -114,6 +114,26 @@ class ConformanceSelection(unittest.TestCase):
                     resolve.assert_called_once_with("modules")
                     package.assert_called_once()
 
+    def test_storage_only_pair_builds_only_storage_once(self):
+        for flags in (
+            ["--test", "session_writer_lock", "--test", "session_ownership_slice"],
+            ["--test=session_ownership_slice", "--test=session_writer_lock"],
+            ["--test=session_writer_lock", "--test", "session_ownership_slice",
+             "--offline", "--", "--nocapture"],
+        ):
+            with (self.subTest(flags=flags),
+                  patch.object(runner, "resolve", return_value=Path("/fixture/modules")) as resolve,
+                  patch.object(runner.subprocess, "check_output",
+                               return_value=json.dumps({"session-storage": STORAGE})) as package):
+                args = ["-p", "proteus-core", *flags]
+                command, packages, reference, env = self.invoke(args)
+                self.assertEqual(command, ["cargo", "test", "--locked", *args])
+                self.assertEqual((packages, reference), (0, 0))
+                self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
+                self.assertNotIn("PROTEUS_TEST_REFERENCE_MODULE", env)
+                resolve.assert_called_once_with("modules")
+                package.assert_called_once()
+
     def test_storage_targets_in_mixed_selections_keep_reference(self):
         for rest in (["--lib"], ["--test=permission_modes"],
                      ["--workspace"], ["--unknown"]):

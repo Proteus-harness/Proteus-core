@@ -47,13 +47,13 @@ def core_lib_only(args):
     )
 
 
-def core_single_test(args):
-    """Return a sole named Core test without broadening Cargo selection."""
+def core_test_targets(args):
+    """Return distinct named Core tests without broadening Cargo selection."""
     boundary = args.index("--") if "--" in args else len(args)
     flags = {"--locked", "--offline", "--frozen", "--no-run", "--no-fail-fast",
              "--release", "-r", "-q", "--quiet", "-v", "-vv", "--verbose"}
     package = 0
-    target = None
+    targets = []
     filter_seen = False
     cargo_args = iter(args[:boundary])
     for arg in cargo_args:
@@ -63,8 +63,11 @@ def core_single_test(args):
             arg = "--test=" + next(cargo_args, "")
         if arg in ("--package=proteus-core", "-pproteus-core"):
             package += 1
-        elif arg.startswith("--test=") and target is None:
+        elif arg.startswith("--test="):
             target = arg.partition("=")[2]
+            if not target or target in targets:
+                return ()
+            targets.append(target)
         elif arg in flags:
             continue
         elif arg and not arg.startswith("-") and not filter_seen:
@@ -72,8 +75,8 @@ def core_single_test(args):
         else:
             # Foreign packages, broader target selectors and unknown options
             # all keep the standard fixture path.
-            return None
-    return target if package == 1 else None
+            return ()
+    return tuple(targets) if package == 1 else ()
 
 
 def has_fixture_overrides(env):
@@ -104,7 +107,13 @@ def main(args):
     env = test_env()
     start = time.monotonic()
     core = full or "proteus-core" in selected_packages(args)
-    selected_test = core_single_test(args) if core and not full else None
+    selected_tests = core_test_targets(args) if core and not full else ()
+    selected_test = selected_tests[0] if len(selected_tests) == 1 else None
+    storage_tests = {"session_ownership_slice", "session_writer_lock"}
+    storage_pair = (
+        len(selected_tests) == 2 and storage_tests.issuperset(selected_tests)
+        and "PROTEUS_TEST_MODULE_BINARIES" not in env
+    )
     prepare_fixtures = core and selected_test != "cli_dispatch"
     if selected_test == "model_process" and not has_fixture_overrides(env):
         # This integration target starts its source-controlled Python model.
@@ -114,7 +123,9 @@ def main(args):
         prepare_fixtures = False
     if prepare_fixtures:
         inventory_tests = {"config_profiles", "capability_environment", "module_swap"}
-        if selected_test and selected_test.isidentifier():
+        if storage_pair:
+            needs_inventory = False
+        elif selected_test and selected_test.isidentifier():
             # A proven literal target owns the choice, not its flag spelling
             # or a positional libtest filter. Globs keep the conservative path.
             needs_inventory = selected_test in inventory_tests
@@ -142,7 +153,7 @@ def main(args):
             if not path.is_file():
                 raise SystemExit(f"Missing process fixture: {path}")
             env["PROTEUS_TEST_REFERENCE_MODULE"] = str(path)
-        elif selected_test not in ("session_ownership_slice", "session_writer_lock"):
+        elif not storage_pair and selected_test not in storage_tests:
             env["PROTEUS_TEST_REFERENCE_MODULE"] = build(env=env)
     prepared = time.monotonic()
     print(f"Preparation: {prepared-start:.2f}s", file=sys.stderr, flush=True)
