@@ -30,7 +30,7 @@ use crate::{
         core_slots::{CoreSlotSelection, core_slot_descriptor_by_id},
         missing_enabled_tool_messages,
     },
-    domain::PermissionMode,
+    domain::{ModuleConfigSchema, PermissionMode},
 };
 
 use super::{AppServerHandle, prepare_assembly};
@@ -59,28 +59,7 @@ impl AppServerHandle {
             });
         }
         let descriptions = runtime.registry.config_schemas().await;
-        for module in snapshot
-            .slots
-            .iter_mut()
-            .flat_map(|slot| &mut slot.modules)
-            .chain(snapshot.hook_modules.iter_mut())
-            .chain(snapshot.model_modules.iter_mut())
-        {
-            module.config_schema = descriptions
-                .schemas
-                .get(&(module.slot.clone(), module.id.clone()))
-                .cloned();
-        }
-        for export in snapshot
-            .plugins
-            .iter_mut()
-            .flat_map(|plugin| &mut plugin.exports)
-        {
-            export.config_schema = descriptions
-                .schemas
-                .get(&(export.slot.clone(), export.id.clone()))
-                .cloned();
-        }
+        attach_config_schemas(&mut snapshot, descriptions.schemas);
         snapshot
             .warnings
             .extend(
@@ -267,6 +246,47 @@ impl AppServerHandle {
         .await?;
 
         Ok(self.config_builder_snapshot().await)
+    }
+}
+
+fn attach_config_schemas(
+    snapshot: &mut ConfigBuilderSnapshot,
+    schemas: BTreeMap<(String, String), ModuleConfigSchema>,
+) {
+    let module_schemas = snapshot
+        .slots
+        .iter_mut()
+        .flat_map(|slot| &mut slot.modules)
+        .chain(&mut snapshot.hook_modules)
+        .chain(&mut snapshot.model_modules)
+        .map(|module| (&*module.slot, &*module.id, &mut module.config_schema));
+    let plugin_schemas = snapshot
+        .plugins
+        .iter_mut()
+        .flat_map(|plugin| &mut plugin.exports)
+        .map(|export| (&*export.slot, &*export.id, &mut export.config_schema));
+    // Preserve the discovery map's key ordering. Response rows can repeat a
+    // key, so only its last reader takes ownership of the schema.
+    let mut sources = schemas
+        .into_iter()
+        .map(|(key, schema)| (key, schema, None))
+        .collect::<Vec<_>>();
+    for (slot, id, target) in module_schemas.chain(plugin_schemas) {
+        let Ok(index) = sources.binary_search_by(|((source_slot, source_id), _, _)| {
+            (source_slot.as_str(), source_id.as_str()).cmp(&(slot, id))
+        }) else {
+            *target = None;
+            continue;
+        };
+        let (_, schema, last) = &mut sources[index];
+        if let Some(previous) = last.replace(target) {
+            *previous = Some(schema.clone());
+        }
+    }
+    for (_, schema, target) in sources {
+        if let Some(target) = target {
+            *target = Some(schema);
+        }
     }
 }
 
