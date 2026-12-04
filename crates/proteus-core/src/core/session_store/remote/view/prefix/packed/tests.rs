@@ -49,10 +49,19 @@ fn tagged_certificate_preserves_all_exact_sets_and_hash_order() {
 #[test]
 fn invalid_tag_encoding_membership_or_duplicate_is_a_cache_miss() {
     let empty = value(&PrefixIdentities::default());
+    // The combined length looks like one hash, but its earlier quantum
+    // must not have padding when there is still another quantum to decode.
+    let early_padding = STANDARD.encode([0; 28]) + &STANDARD.encode([0; 2]);
+    let mut trailing_bits = STANDARD.encode([0; 32]);
+    let tail = trailing_bits.len() - 2;
+    trailing_bits.replace_range(tail..tail + 1, "B");
     for (field, bad) in [
         ("format", json!(2)),
         ("format", json!("1")),
         ("history", json!(STANDARD.encode([4; 31]))),
+        ("history", json!(STANDARD.encode([4; 33]))),
+        ("history", json!(early_padding)),
+        ("history", json!(trailing_bits)),
         ("turns", json!("%%%%")),
         ("messages", json!(STANDARD.encode([9; 17]))),
         ("turns", json!(STANDARD.encode([1; 32]))),

@@ -132,6 +132,40 @@ fn unpack<const N: usize>(s: String, mut visit: impl FnMut([u8; N]) -> Option<()
     Some(())
 }
 
+// The final Base64 quantum gives the exact padded length. Separating it
+// avoids reserving a second full buffer or an extra partial hash, without
+// relying on decode_slice accepting an undersized output estimate.
+fn unpack_history(encoded: String) -> Option<Vec<[u8; 32]>> {
+    let input = encoded.as_bytes();
+    if input.is_empty() {
+        return Some(Vec::new());
+    }
+    let split = input.len().checked_sub(4)?;
+    if !split.is_multiple_of(4) {
+        return None;
+    }
+    let (prefix, suffix) = input.split_at(split);
+    let mut tail = [0; 3];
+    let tail_len = STANDARD.decode_slice(suffix, &mut tail).ok()?;
+    let prefix_len = prefix.len() / 4 * 3;
+    let decoded = prefix_len + tail_len;
+    if !decoded.is_multiple_of(32) {
+        return None;
+    }
+    let mut history = vec![[0; 32]; decoded / 32];
+    let bytes = history.as_flattened_mut();
+    // Padding is valid only in the final quantum of the complete field.
+    if STANDARD
+        .decode_slice(prefix, &mut bytes[..prefix_len])
+        .ok()?
+        != prefix_len
+    {
+        return None;
+    }
+    bytes[prefix_len..].copy_from_slice(&tail[..tail_len]);
+    Some(history)
+}
+
 // A startup projection does not retain the certificate after cache publication.
 // Lend the same exact input on ordinary/committed saves, or release the
 // startup owners progressively as each fixed-format field is encoded.
@@ -248,10 +282,7 @@ impl PrefixIdentities {
             left = left.checked_sub(call.len().checked_add(2)?)?;
             result.calls.insert(call).then_some(())?;
         }
-        unpack(data.history, |hash| {
-            result.history.push(hash);
-            Some(())
-        })?;
+        result.history = unpack_history(data.history)?;
         for (encoded, set) in [
             (data.turns, &mut result.turns),
             (data.exchanges, &mut result.exchanges),
