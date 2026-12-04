@@ -21,6 +21,8 @@ const MAX_BACKGROUND_TOOL_JSON_BYTES: usize = 8_000;
 #[derive(Default)]
 pub(super) struct TurnProgress {
     messages: Vec<AppTranscriptMessage>,
+    // A lower bound: late deltas can reactivate any old text row.
+    first_possible_stream: Option<usize>,
     turn_id: Option<crate::domain::TurnId>,
     submitted: Option<String>,
     submitted_at: Option<i64>,
@@ -46,7 +48,7 @@ impl TurnProgress {
         let event = &envelope.event;
         match event {
             Event::TurnStarted { turn_id, .. } => {
-                self.messages.clear();
+                self.clear_turn_rows();
                 self.turn_id = Some(*turn_id);
                 if let Some(text) = self.submitted.take() {
                     self.messages.push(Self::user_message(
@@ -219,7 +221,7 @@ impl TurnProgress {
     }
 
     pub(super) fn finish_parent_turn(&mut self) {
-        self.messages.clear();
+        self.clear_turn_rows();
         self.turn_id = None;
         self.submitted = None;
         self.submitted_at = None;
@@ -337,6 +339,24 @@ impl TurnProgress {
         messages
     }
 
+    fn clear_turn_rows(&mut self) {
+        self.messages.clear();
+        self.first_possible_stream = None;
+    }
+
+    fn note_streaming(&mut self, index: usize) {
+        let first = self.first_possible_stream.get_or_insert(index);
+        *first = (*first).min(index);
+    }
+
+    fn clear_streaming(&mut self) {
+        if let Some(start) = self.first_possible_stream.take() {
+            for message in &mut self.messages[start..] {
+                message.streaming = false;
+            }
+        }
+    }
+
     fn append_tool_call(&mut self, thread_id: ThreadId, call: &ToolCall, timestamp_ms: i64) {
         if self.turn_thread_id != Some(thread_id) {
             let child = thread_id.to_string();
@@ -348,9 +368,7 @@ impl TurnProgress {
             }
         }
 
-        for message in &mut self.messages {
-            message.streaming = false;
-        }
+        self.clear_streaming();
         self.messages.push(AppTranscriptMessage {
             timestamp_ms: Some(timestamp_ms),
             images: Vec::new(),

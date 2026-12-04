@@ -150,3 +150,53 @@ fn late_text_and_reasoning_keep_their_original_rows_behind_the_live_tail() {
         ]
     );
 }
+
+#[test]
+fn removing_earlier_reasoning_and_appending_a_tool_closes_every_live_row() {
+    let mut progress = TurnProgress::default();
+    let reasoning = uuid::Uuid::from_u128(1);
+    apply(
+        &mut progress,
+        Event::AssistantReasoningTextDelta {
+            message_id: reasoning,
+            offset: 0,
+            text: "thought".into(),
+        },
+    );
+    apply(&mut progress, delta_for(2, "first"));
+    apply(&mut progress, delta_for(3, "second"));
+    apply(&mut progress, delta_for(2, " late"));
+    assert_eq!(
+        progress.snapshot().iter().filter(|row| row.streaming).count(),
+        2
+    );
+    apply(
+        &mut progress,
+        Event::AssistantReasoningMessageCompleted {
+            message_id: reasoning,
+            text: " ".into(),
+        },
+    );
+    apply(
+        &mut progress,
+        Event::ToolCallRequested {
+            call: ToolCall::new("one", "synthetic_probe", json!({})),
+        },
+    );
+    let rows = progress.snapshot();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].text, "first late");
+    assert_eq!(rows[1].text, "second");
+    assert!(rows.iter().all(|row| !row.streaming));
+    apply(&mut progress, delta_for(4, "still running"));
+    assert!(progress.snapshot().last().unwrap().streaming);
+    progress.finish_parent_turn();
+    apply(
+        &mut progress,
+        Event::ToolCallRequested {
+            call: ToolCall::new("two", "synthetic_probe", json!({})),
+        },
+    );
+    assert_eq!(progress.snapshot().len(), 1);
+    assert!(!progress.snapshot()[0].streaming);
+}

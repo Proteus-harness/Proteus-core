@@ -46,13 +46,17 @@ impl TurnProgress {
                 phase.or(message.phase)
             };
             message.streaming = !completed;
+            if !completed {
+                self.note_streaming(index);
+            }
             return;
         }
         if text.is_empty() {
             return;
         }
-        for message in &mut self.messages {
-            message.streaming = false;
+        self.clear_streaming();
+        if !completed {
+            self.note_streaming(self.messages.len());
         }
         self.messages.push(AppTranscriptMessage {
             timestamp_ms: Some(timestamp_ms),
@@ -77,6 +81,11 @@ impl TurnProgress {
         if let Some(index) = self.text_row_index(message_id, "reasoning") {
             if offset.is_none() && text.trim().is_empty() {
                 self.messages.remove(index);
+                if let Some(start) = &mut self.first_possible_stream
+                    && index < *start
+                {
+                    *start -= 1;
+                }
                 return;
             }
             let message = &mut self.messages[index];
@@ -91,6 +100,9 @@ impl TurnProgress {
                 replace_final_text(&mut message.text, text);
             }
             message.streaming = offset.is_some();
+            if offset.is_some() {
+                self.note_streaming(index);
+            }
             return;
         }
         if text.is_empty()
@@ -99,12 +111,13 @@ impl TurnProgress {
         {
             return;
         }
-        for message in &mut self.messages {
-            message.streaming = false;
-        }
+        self.clear_streaming();
         let index = self
             .text_row_index(message_id, "assistant")
             .unwrap_or(self.messages.len());
+        if offset.is_some() {
+            self.note_streaming(index);
+        }
         self.messages.insert(
             index,
             AppTranscriptMessage {
