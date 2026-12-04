@@ -1,5 +1,7 @@
 //! Compact context statistics shared by live reads and the SQLite display index.
-use std::{fmt, path::Path};
+#[cfg(not(unix))]
+use std::fmt;
+use std::path::Path;
 
 use crate::model_standard::{CanonicalMessage, ContentPart, MessageRole};
 use proteus_contracts::app_protocol::AppContextHistorySummary;
@@ -20,6 +22,24 @@ fn metadata_bytes(value: &Value) -> usize {
     }
 }
 
+// Unix displays path bytes as lossy UTF-8, without normalizing separators.
+// Count the same valid chunks and per-chunk replacement directly.
+#[cfg(unix)]
+fn path_display_bytes(path: &Path) -> usize {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_ascii() {
+        return bytes.len();
+    }
+    bytes
+        .utf8_chunks()
+        .map(|chunk| {
+            chunk.valid().len() + usize::from(!chunk.invalid().is_empty()) * '�'.len_utf8()
+        })
+        .sum()
+}
+
+#[cfg(not(unix))]
 fn path_display_bytes(path: &Path) -> usize {
     struct ByteCount(usize);
 
