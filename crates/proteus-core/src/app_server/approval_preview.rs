@@ -92,18 +92,23 @@ fn approval_preview_for_write_file(call: &ToolCall, cwd: &Path) -> Option<AppApp
     };
     let (body, language) = match existing {
         ExistingPreview::Text(existing) => (simple_line_diff(path, &existing, content), "diff"),
-        ExistingPreview::Skipped("outside_workspace") => (content.to_owned(), "text"),
-        ExistingPreview::Skipped(reason) => (
-            format!("Existing content was not read: {reason}.\n\nProposed content:\n{content}"),
-            "text",
-        ),
-        ExistingPreview::Missing => (content.to_owned(), "text"),
+        ExistingPreview::Skipped("outside_workspace") | ExistingPreview::Missing => {
+            (truncate_preview_body(content), "text")
+        }
+        ExistingPreview::Skipped(reason) => {
+            let mut preview = PreviewBody::default();
+            preview.push("Existing content was not read: ");
+            preview.push(reason);
+            preview.push(".\n\nProposed content:\n");
+            preview.push(content);
+            (preview.finish(), "text")
+        }
     };
 
     Some(
         AppApprovalPreview::new("write_file", "File write preview", summary)
             .with_affected_files(vec![path.to_owned()])
-            .with_body(truncate_preview_body(&body), language)
+            .with_body(body, language)
             .with_metadata(json!({
                 "operation": operation,
                 "path": path,
@@ -179,58 +184,72 @@ fn affected_files_from_internal_patch(patch: &str) -> Vec<String> {
 }
 
 fn simple_line_diff(path: &str, old: &str, new: &str) -> String {
+    let mut diff = PreviewBody::default();
     if old == new {
-        return format!("No content change for {path}");
+        diff.push("No content change for ");
+        diff.push(path);
+        return diff.finish();
     }
 
-    let old_lines = old.lines().collect::<Vec<_>>();
-    let new_lines = new.lines().collect::<Vec<_>>();
-    let mut diff = format!("--- {path}\n+++ {path}\n@@\n");
-    for index in 0..old_lines.len().max(new_lines.len()) {
-        match (old_lines.get(index), new_lines.get(index)) {
-            (Some(old), Some(new)) if old == new => {
-                diff.push(' ');
-                diff.push_str(old);
-                diff.push('\n');
-            }
+    for part in ["--- ", path, "\n+++ ", path, "\n@@\n"] {
+        diff.push(part);
+    }
+    let (mut old, mut new) = (old.lines(), new.lines());
+    while !diff.truncated {
+        match (old.next(), new.next()) {
+            (Some(old), Some(new)) if old == new => diff.line(" ", old),
             (Some(old), Some(new)) => {
-                diff.push('-');
-                diff.push_str(old);
-                diff.push('\n');
-                diff.push('+');
-                diff.push_str(new);
-                diff.push('\n');
+                diff.line("-", old);
+                diff.line("+", new);
             }
-            (Some(old), None) => {
-                diff.push('-');
-                diff.push_str(old);
-                diff.push('\n');
-            }
-            (None, Some(new)) => {
-                diff.push('+');
-                diff.push_str(new);
-                diff.push('\n');
-            }
-            (None, None) => {}
+            (Some(old), None) => diff.line("-", old),
+            (None, Some(new)) => diff.line("+", new),
+            (None, None) => break,
         }
     }
-    diff
+    diff.finish()
+}
+
+#[derive(Default)]
+struct PreviewBody {
+    prefix: String,
+    truncated: bool,
+}
+
+impl PreviewBody {
+    fn push(&mut self, text: &str) {
+        // Each fragment is valid UTF-8. Once the first scalar does not fit,
+        // later fragments cannot contribute to the visible prefix.
+        if !self.truncated {
+            let remaining = APPROVAL_PREVIEW_BODY_LIMIT - self.prefix.len();
+            self.truncated = text.len() > remaining;
+            self.prefix
+                .push_str(&text[..text.floor_char_boundary(remaining)]);
+        }
+    }
+
+    fn line(&mut self, prefix: &str, line: &str) {
+        self.push(prefix);
+        self.push(line);
+        self.push("\n");
+    }
+
+    fn finish(self) -> String {
+        if self.truncated {
+            mark_truncated(&self.prefix)
+        } else {
+            self.prefix
+        }
+    }
 }
 
 fn truncate_preview_body(body: &str) -> String {
     if body.len() <= APPROVAL_PREVIEW_BODY_LIMIT {
         return body.to_owned();
     }
+    mark_truncated(&body[..body.floor_char_boundary(APPROVAL_PREVIEW_BODY_LIMIT)])
+}
 
-    let end = body
-        .char_indices()
-        .map(|(index, _)| index)
-        .take_while(|index| *index <= APPROVAL_PREVIEW_BODY_LIMIT)
-        .last()
-        .unwrap_or(0);
-    format!(
-        "{}\n\n[approval preview truncated to {} bytes]",
-        &body[..end],
-        APPROVAL_PREVIEW_BODY_LIMIT
-    )
+fn mark_truncated(prefix: &str) -> String {
+    format!("{prefix}\n\n[approval preview truncated to {APPROVAL_PREVIEW_BODY_LIMIT} bytes]")
 }
