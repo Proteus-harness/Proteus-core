@@ -68,7 +68,7 @@ impl TurnHistoryRecorder {
     ) -> Result<std::collections::HashSet<crate::domain::MessageId>> {
         let deliveries = match &self.steering {
             Some(model) => model.delivery_records().await,
-            None => Vec::new(),
+            None => Default::default(),
         };
         weave_deliveries_into_failed_history(history, &deliveries)
     }
@@ -100,7 +100,7 @@ impl crate::core::reviewed_workflow::CandidateHistoryNormalizer for TurnHistoryR
     async fn normalize(&self, output: &mut crate::contracts::WorkflowOutput) -> Result<()> {
         let deliveries = match &self.steering {
             Some(model) => model.delivery_records().await,
-            None => Vec::new(),
+            None => Default::default(),
         };
         self.validate_accepted_preparations(&output.compactions)?;
         weave_deliveries_into_output(output, &deliveries)?;

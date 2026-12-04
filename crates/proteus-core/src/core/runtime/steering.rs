@@ -402,6 +402,24 @@ pub(crate) struct SteeringDeliveryRecord {
     awaiting_anchor: bool,
 }
 
+/// Point-in-time views keep the accepted rows alive without holding the lock.
+#[derive(Clone, Default)]
+pub(crate) struct SteeringDeliveries(Option<Arc<Vec<SteeringDeliveryRecord>>>);
+
+impl SteeringDeliveries {
+    fn make_mut(&mut self) -> &mut Vec<SteeringDeliveryRecord> {
+        Arc::make_mut(self.0.get_or_insert_with(Arc::default))
+    }
+}
+
+impl std::ops::Deref for SteeringDeliveries {
+    type Target = [SteeringDeliveryRecord];
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+}
+
 /// Per-turn model decorator. It keeps runtime-injected user messages visible
 /// in later requests even though the workflow's private history predates them.
 #[derive(Clone)]
@@ -413,7 +431,7 @@ pub(crate) struct SteeringModel {
     thread_id: ThreadId,
     turn_id: TurnId,
     ready_after_tool_response: Arc<AtomicBool>,
-    deliveries: Arc<Mutex<Vec<SteeringDeliveryRecord>>>,
+    deliveries: Arc<Mutex<SteeringDeliveries>>,
 }
 
 impl SteeringModel {
@@ -433,11 +451,11 @@ impl SteeringModel {
             thread_id,
             turn_id,
             ready_after_tool_response: Arc::new(AtomicBool::new(false)),
-            deliveries: Arc::new(Mutex::new(Vec::new())),
+            deliveries: Arc::new(Mutex::new(SteeringDeliveries::default())),
         }
     }
 
-    pub(crate) async fn delivery_records(&self) -> Vec<SteeringDeliveryRecord> {
+    pub(crate) async fn delivery_records(&self) -> SteeringDeliveries {
         self.deliveries.lock().await.clone()
     }
 
@@ -457,11 +475,15 @@ impl SteeringModel {
             let message_id = message.id;
             let images = message.image_refs().cloned().collect();
             request.messages.push(message.clone());
-            self.deliveries.lock().await.push(SteeringDeliveryRecord {
-                message,
-                before_message_id: None,
-                awaiting_anchor: true,
-            });
+            self.deliveries
+                .lock()
+                .await
+                .make_mut()
+                .push(SteeringDeliveryRecord {
+                    message,
+                    before_message_id: None,
+                    awaiting_anchor: true,
+                });
             self.events
                 .emit(
                     EventContext::new(self.session_id, self.thread_id, Some(self.turn_id)),
@@ -480,8 +502,10 @@ impl SteeringModel {
 
     async fn observe_response(&self, response: &CanonicalModelResponse) {
         let mut deliveries = self.deliveries.lock().await;
-        if let Some(first_message) = response.messages.first() {
-            for delivery in deliveries
+        if let Some(first_message) = response.messages.first()
+            && let Some(first_pending) = deliveries.iter().position(|item| item.awaiting_anchor)
+        {
+            for delivery in deliveries.make_mut()[first_pending..]
                 .iter_mut()
                 .filter(|delivery| delivery.awaiting_anchor)
             {

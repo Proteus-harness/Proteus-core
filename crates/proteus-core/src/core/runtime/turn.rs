@@ -437,7 +437,7 @@ impl AgentRuntime {
         checkpoint_recorder.settle_in_memory_effects().await?;
         let delivery_records = match &steering_model {
             Some(model) => model.delivery_records().await,
-            None => Vec::new(),
+            None => Default::default(),
         };
         let mut workflow_output = match workflow_result {
             Ok(output) => output,

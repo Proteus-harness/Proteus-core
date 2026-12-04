@@ -8,13 +8,14 @@ use crate::{
     model_standard::CanonicalMessage,
 };
 
-use super::SteeringDeliveryRecord;
+use super::{SteeringDeliveries, SteeringDeliveryRecord};
 
 pub(super) fn weave_deliveries_into_request(
     messages: &mut Vec<CanonicalMessage>,
-    deliveries: &mut [SteeringDeliveryRecord],
+    deliveries: &mut SteeringDeliveries,
 ) {
-    for delivery in deliveries {
+    for index in 0..deliveries.len() {
+        let delivery = &deliveries[index];
         if messages
             .iter()
             .any(|message| message.id == delivery.message.id)
@@ -30,7 +31,9 @@ pub(super) fn weave_deliveries_into_request(
             // Compaction may remove the old anchor without seeing the injected
             // instruction. Preserve it and await the next response anchor.
             messages.push(delivery.message.clone());
-            delivery.awaiting_anchor = true;
+            if !delivery.awaiting_anchor {
+                deliveries.make_mut()[index].awaiting_anchor = true;
+            }
         }
     }
 }
