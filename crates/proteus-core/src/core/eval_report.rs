@@ -51,7 +51,7 @@ struct TurnStats {
 }
 
 #[derive(Debug, Default)]
-struct EvalAccumulator {
+struct EvalAccumulator<'a> {
     records: usize,
     turns: BTreeMap<TurnId, TurnStats>,
     first_timestamp_ms: Option<i64>,
@@ -68,8 +68,9 @@ struct EvalAccumulator {
     provider_output_tokens: u64,
     changed_files: BTreeSet<String>,
     failure_reason: Option<String>,
-    calls: BTreeMap<CallId, ToolCall>,
-    settled_tools: BTreeSet<CallId>,
+    // The validated projection owns these facts for the whole report.
+    calls: BTreeMap<&'a CallId, &'a ToolCall>,
+    settled_tools: BTreeSet<&'a CallId>,
 }
 
 pub fn read_eval_report(
@@ -92,8 +93,8 @@ pub fn read_eval_report(
     Ok(accumulator.finish(store.journal_path()))
 }
 
-impl EvalAccumulator {
-    fn record(&mut self, record: &JournalRecord) -> Result<()> {
+impl<'a> EvalAccumulator<'a> {
+    fn record(&mut self, record: &'a JournalRecord) -> Result<()> {
         self.records += 1;
         self.first_timestamp_ms = Some(
             self.first_timestamp_ms
@@ -133,14 +134,14 @@ impl EvalAccumulator {
             JournalEntry::ToolCallRecorded(tool) => match &tool.phase {
                 ToolCallRecordPhase::Requested { .. } => {
                     self.tool_calls += 1;
-                    self.calls.insert(tool.call.id.clone(), tool.call.clone());
+                    self.calls.insert(&tool.call.id, &tool.call);
                 }
                 ToolCallRecordPhase::ApprovalRequested { .. } => {
                     self.approvals_requested += 1;
                 }
                 ToolCallRecordPhase::Resolved { resolution } => {
                     if resolution.permits_side_effect() {
-                        self.calls.insert(tool.call.id.clone(), tool.call.clone());
+                        self.calls.insert(&tool.call.id, &tool.call);
                     }
                     if resolution.requested_approval() {
                         self.approvals_resolved += 1;
@@ -153,7 +154,7 @@ impl EvalAccumulator {
                 }
             },
             JournalEntry::ToolEffectRecorded(tool) | JournalEntry::ToolResultRecorded(tool) => {
-                if self.settled_tools.insert(tool.result.call_id.clone()) && !tool.result.ok {
+                if self.settled_tools.insert(&tool.result.call_id) && !tool.result.ok {
                     self.tool_failures += 1;
                 }
                 if tool.result.ok
