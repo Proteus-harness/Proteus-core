@@ -230,7 +230,24 @@ impl AppEventPublisher {
     }
 
     pub(super) fn pending_snapshot(&self) -> AppPendingRequests {
-        self.current_pending().snapshot.clone()
+        self.with_pending_snapshot(Clone::clone)
+    }
+
+    pub(super) fn with_pending_snapshot<T>(
+        &self,
+        read: impl FnOnce(&AppPendingRequests) -> T,
+    ) -> T {
+        let event = {
+            // Queue catch-up and watch publication share the pending lock.
+            let _pending = self.current_pending();
+            Arc::clone(&self.0.updates.borrow())
+        };
+        let AppServerEvent::PendingRequestsUpdated { snapshot } = event.as_ref() else {
+            unreachable!("the pending watch only publishes pending snapshots");
+        };
+        // The captured revision is immutable; do not hold either lock
+        // while cloning for an owned caller or encoding for HTTP.
+        read(snapshot)
     }
 
     fn current_pending(&self) -> MutexGuard<'_, Pending> {
