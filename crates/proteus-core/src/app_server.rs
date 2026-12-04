@@ -63,11 +63,13 @@ use context_map::{ContextMapInput, HistorySource};
 use path_utils::paths_equal;
 #[cfg(test)]
 pub(crate) use transcript::journal_transcript_append_committed;
+#[cfg(test)]
+use transcript::transcript_messages;
 pub use transcript::{AppTranscriptMessage, AppTranscriptSubagent, AppTranscriptTool};
 pub(crate) use transcript::{
     journal_transcript_append_from_source, journal_transcript_from_source,
 };
-use transcript::{journal_transcript_for_startup, transcript_messages};
+use transcript::{journal_transcript_for_startup, transcript_messages_owned};
 use turn_progress::TurnProgress;
 mod startup;
 
@@ -894,7 +896,7 @@ async fn completed_transcript_from_commit(
     committed: Option<crate::core::CommittedDisplay>,
 ) -> Result<read_model::CompletedTranscript> {
     if runtime.session_dir().is_none() {
-        return Ok(transcript_messages(&runtime.history().await?).into());
+        return Ok(transcript_messages_owned(runtime.history().await?).into());
     }
     tokio::task::spawn_blocking(move || {
         let store = runtime

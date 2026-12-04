@@ -20,10 +20,37 @@ pub use proteus_contracts::app_protocol::{
     AppTranscriptMessage, AppTranscriptSubagent, AppTranscriptTool,
 };
 
+#[cfg(test)]
 pub(super) fn transcript_messages(messages: &[CanonicalMessage]) -> Vec<AppTranscriptMessage> {
     let mut transcript = TranscriptRows::default();
     for message in messages {
         append_transcript_message(&mut transcript, message);
+    }
+    transcript.into_finalized_rows(|_| {})
+}
+
+pub(super) fn transcript_messages_owned(
+    messages: Vec<CanonicalMessage>,
+) -> Vec<AppTranscriptMessage> {
+    let mut transcript = TranscriptRows::default();
+    for mut message in messages {
+        if let [part] = message.parts.as_mut_slice()
+            && let ContentPart::Text { text } = &mut part.payload
+            && text.len() == text.capacity()
+        {
+            if !text.trim().is_empty() {
+                let text = std::mem::take(text);
+                push_transcript_text(
+                    &mut transcript,
+                    transcript_role(&message.role),
+                    &message,
+                    text,
+                    None,
+                );
+            }
+            continue;
+        }
+        append_transcript_message(&mut transcript, &message);
     }
     transcript.into_finalized_rows(|_| {})
 }
