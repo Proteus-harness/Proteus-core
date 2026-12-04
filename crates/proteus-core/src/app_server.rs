@@ -301,26 +301,24 @@ impl AppServerHandle {
     }
 
     pub fn session_summaries(&self) -> Result<Vec<AppSessionSummary>> {
-        let Some(config_path) = self.config_path.as_deref() else {
-            return Ok(Vec::new());
-        };
-        match self.storage.clone() {
-            Some(storage) => list_session_summaries(storage, &config_store_root(config_path)),
-            None => Ok(Vec::new()),
-        }
+        self.stored_session_summaries(None)
     }
 
     pub fn workspace_session_summaries(&self) -> Result<Vec<AppSessionSummary>> {
-        let Some(config_path) = self.config_path.as_deref() else {
+        self.stored_session_summaries(Some(&self.cwd))
+    }
+
+    fn stored_session_summaries(&self, workspace: Option<&Path>) -> Result<Vec<AppSessionSummary>> {
+        let (Some(config_path), Some(storage)) =
+            (self.config_path.as_deref(), self.storage.as_ref())
+        else {
             return Ok(Vec::new());
         };
-        match self.storage.clone() {
-            Some(storage) => list_workspace_session_summaries(
-                storage,
-                &config_store_root(config_path),
-                &self.cwd,
-            ),
-            None => Ok(Vec::new()),
+        let storage = storage.clone();
+        let root = config_store_root(config_path);
+        match workspace {
+            Some(cwd) => list_workspace_session_summaries(storage, &root, cwd),
+            None => list_session_summaries(storage, &root),
         }
     }
 
