@@ -1,7 +1,7 @@
 //! Shared catalogue preview policy for Core and storage implementations.
 
 use proteus_contracts::{
-    domain::ToolResult,
+    domain::{ToolContent, ToolResult},
     model_standard::{CanonicalMessage, ContentPart, MessageRole},
 };
 
@@ -92,6 +92,13 @@ fn preview_tool_result(result: &ToolResult) -> Option<String> {
     }
     if !result.output.is_empty() {
         return session_preview_text(&result.output);
+    }
+    // One nonempty structured text part formats verbatim. Empty text
+    // still needs the formatter's no-output status.
+    if let [ToolContent::Text { text }] = result.content.as_slice()
+        && !text.is_empty()
+    {
+        return session_preview_text(text);
     }
     session_preview_text(&result.text_or_status())
 }
