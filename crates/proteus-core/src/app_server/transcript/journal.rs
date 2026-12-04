@@ -231,6 +231,17 @@ impl TranscriptReplay {
     }
 
     fn render_final_record(&mut self, record: &mut JournalRecord, live_turn_id: Option<TurnId>) {
+        if let JournalEntry::HistoryMutated(mutation) = &mut record.entry
+            && mutation.mutation == HistoryMutationKind::Append
+        {
+            // An append neither resets the display nor hides compactor parts.
+            if !(live_turn_id.is_some() && record.turn_id == live_turn_id) {
+                for message in &mut mutation.messages {
+                    self.state.append_owned_message(message);
+                }
+            }
+            return;
+        }
         let JournalEntry::ToolResultRecorded(tool) = &mut record.entry else {
             self.render_record(record, live_turn_id);
             return;
@@ -407,9 +418,9 @@ impl TranscriptProjectionState {
         self.append_message_at(message, hide_compactor_parts, timestamp_ms);
     }
 
-    // Staged records have their own decoded payload, separate from canonical
-    // state. Only a lone plain text part can become the row without joining.
-    fn append_staged_message(&mut self, message: &mut CanonicalMessage) {
+    // An owned append payload is separate from canonical state. Only a lone
+    // plain text part can become the row without joining.
+    fn append_owned_message(&mut self, message: &mut CanonicalMessage) {
         let timestamp_ms = self.timestamps.message(message);
         if let [part] = message.parts.as_mut_slice()
             && matches!(part.payload, ContentPart::Text { .. })

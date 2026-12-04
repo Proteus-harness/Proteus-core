@@ -152,9 +152,9 @@ pub(super) fn transcript_from_scan(
             final_results,
             subagent_bindings,
         };
-        scan(&mut |record| {
+        scan(&mut |mut record| {
             replay.state.timestamps.collect_record::<false>(&record);
-            replay.render_record(&record, live_turn_id);
+            replay.render_final_record(&mut record, live_turn_id);
             Ok(())
         })?;
         return Ok(replay.finish());
@@ -353,7 +353,7 @@ fn render_causal(
                     // Only the staged record owns these decoded rows. Release each
                     // row's unused parts and metadata as its display output grows.
                     for mut message in std::mem::take(&mut mutation.messages) {
-                        replay.state.append_staged_message(&mut message);
+                        replay.state.append_owned_message(&mut message);
                     }
                 }
             }
