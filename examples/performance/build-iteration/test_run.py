@@ -46,11 +46,11 @@ else:
         subprocess.run(['git', '-C', str(self.project), *args], check=True,
                        capture_output=True)
 
-    def run_benchmark(self, *extra):
+    def run_benchmark(self, *extra, repeats=2):
         return subprocess.run(['python3', str(RUNNER), '--project', str(self.project),
                                '--output', str(self.root / 'output'), '--edit-file', 'source.rs',
                                '--old', 'a file was started', '--new', 'a diff file was started',
-                               '--repeats', '2', *extra], env=self.environment, capture_output=True)
+                               '--repeats', str(repeats), *extra], env=self.environment, capture_output=True)
 
     def test_phases_restore_bytes_and_existing_output_is_preserved(self):
         original = self.source.read_bytes()
@@ -70,7 +70,7 @@ else:
         self.assertEqual(path.read_bytes(), saved)
 
     def test_explicit_fast_profile_is_still_forwarded(self):
-        result = self.run_benchmark('--profile', 'fast')
+        result = self.run_benchmark('--profile', 'fast', repeats=1)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         report = json.loads((self.root / 'output/report.json').read_text())
         self.assertEqual(report['command'][4], 'fast')
