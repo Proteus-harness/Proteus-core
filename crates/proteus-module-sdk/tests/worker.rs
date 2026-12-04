@@ -237,7 +237,9 @@ fn list_reuses_the_validated_catalog_and_matches_the_owned_wire_response() {
             }),
         });
     }
-    let expected = serde_json::to_value(ProcessToolListResponse::new(definitions.clone())).unwrap();
+    let expected = serde_json::to_value(ProcessToolListResponse::new(definitions.clone()))
+        .unwrap()
+        .to_string();
     let calls = Arc::new(AtomicUsize::new(0));
     let worker_calls = calls.clone();
     let mut worker = Worker::with_factory(move |binding| {
@@ -263,7 +265,7 @@ fn list_reuses_the_validated_catalog_and_matches_the_owned_wire_response() {
         let response = worker.read();
         assert_eq!(response["id"], id);
         if args.is_null() {
-            assert_eq!(response["result"].to_string(), expected.to_string());
+            assert_eq!(response["result"].to_string(), expected);
         } else {
             assert_eq!(
                 response["error"]["message"],
