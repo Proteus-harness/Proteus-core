@@ -25,15 +25,20 @@ class BenchmarkProtocol(unittest.TestCase):
         self.git('add', '.')
         self.git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
                  'commit', '-qm', 'fixture')
-        fake = '''#!/usr/bin/env python3
-import json, os, pathlib, sys
+        # The fixture has just two possible Cargo messages. Keep real child
+        # processes for phase/exit-code coverage, not a JSON encoder per build.
+        target = dict(name='fake', src_path='fixture'+chr(0x2028)+'file.rs')
+        records = {edited: json.dumps(dict(reason='compiler-artifact', package_id='fake#0.1',
+                                           target=target, fresh=not edited), ensure_ascii=False)
+                   for edited in (False, True)}
+        fake = f'''#!/usr/bin/env python3
+import os, sys
 if '-V' in sys.argv or '-Vv' in sys.argv:
     print('synthetic toolchain')
 else:
-    edited = b'a diff file was started' in pathlib.Path(os.environ['FAKE_SOURCE']).read_bytes()
-    target = dict(name='fake', src_path='fixture'+chr(0x2028)+'file.rs')
-    print(json.dumps(dict(reason='compiler-artifact', package_id='fake#0.1',
-                         target=target, fresh=not edited), ensure_ascii=False))
+    with open(os.environ['FAKE_SOURCE'], 'rb') as source:
+        edited = b'a diff file was started' in source.read()
+    print({records!r}[edited])
     sys.exit(7 if edited and os.environ.get('FAKE_FAIL_EDIT') else 0)
 '''
         for name in ('cargo', 'rustc'):
