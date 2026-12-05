@@ -57,17 +57,19 @@ pub(super) fn small_block(title: &str, lines: &[String]) -> String {
         .unwrap_or_default()
         .max(72);
     let inner_width = text_width + 2;
-    let title = format!(" {title} ");
-    let right = inner_width.saturating_sub(title.chars().count());
-    let mut rendered = format!("╭{}{}╮\n", title, "─".repeat(right));
+    let border = "─".repeat(inner_width);
+    let padding = " ".repeat(text_width);
+    let right = inner_width.saturating_sub(title.chars().count() + 2);
+    let mut rendered = format!("╭ {title} {}╮\n", &border[..right * '─'.len_utf8()]);
     for line in lines {
-        rendered.push_str(&format!(
-            "│ {}{} │\n",
-            line,
-            " ".repeat(text_width.saturating_sub(line.chars().count()))
-        ));
+        rendered.push_str("│ ");
+        rendered.push_str(line);
+        rendered.push_str(&padding[..text_width - line.chars().count()]);
+        rendered.push_str(" │\n");
     }
-    rendered.push_str(&format!("╰{}╯", "─".repeat(inner_width)));
+    rendered.push('╰');
+    rendered.push_str(&border);
+    rendered.push('╯');
     rendered
 }
 
