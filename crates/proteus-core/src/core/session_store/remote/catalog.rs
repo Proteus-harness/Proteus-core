@@ -17,22 +17,47 @@ pub(crate) fn list(
     };
     sessions
         .into_iter()
-        .map(|entry| {
-            let descriptor = entry.descriptor;
-            Ok(AppSessionSummary {
-                session_id: descriptor.session.session_id,
-                parent_session_id: descriptor.parent_session_id,
-                session_dir: descriptor
-                    .local_path
-                    .ok_or_else(|| anyhow!("storage catalog has no display locator"))?,
-                workspace_path: descriptor.workspace_path,
-                message_count: entry.message_count,
-                preview: entry.preview,
-                updated_at_ms: u64::try_from(descriptor.updated_at_ms).ok(),
-                activity: None,
-            })
+        .map(|entry| session_summary(entry.descriptor, entry.message_count, entry.preview))
+        .collect()
+}
+
+/// Interactive catalogs can list sessions even when their display cache is
+/// absent or older than the journal. Opening a session validates the history.
+pub(crate) fn list_display(
+    service: StorageService,
+    config_root: &Path,
+    workspace_path: Option<&Path>,
+) -> Result<Vec<AppSessionSummary>> {
+    if !service.supports_display_tail() {
+        return list(service, config_root, workspace_path, false);
+    }
+    candidates(service.clone(), config_root, workspace_path)?
+        .into_iter()
+        .map(|descriptor| {
+            let (message_count, preview) =
+                RemoteSessionStore::catalog_hint(&service, &descriptor).unwrap_or_default();
+            session_summary(descriptor, message_count, preview)
         })
         .collect()
+}
+
+fn session_summary(
+    descriptor: StorageSessionDescriptor,
+    message_count: usize,
+    preview: Option<String>,
+) -> Result<AppSessionSummary> {
+    Ok(AppSessionSummary {
+        session_id: descriptor.session.session_id,
+        parent_session_id: descriptor.parent_session_id,
+        session_dir: descriptor
+            .local_path
+            .ok_or_else(|| anyhow!("storage catalog has no display locator"))?,
+        workspace_path: descriptor.workspace_path,
+        message_count,
+        preview,
+        updated_at_ms: u64::try_from(descriptor.updated_at_ms).ok(),
+        activity: None,
+    })
 }
 
 /// Provisional display discovery. Canonical validation happens after selection.

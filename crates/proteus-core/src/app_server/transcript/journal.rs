@@ -7,7 +7,9 @@ use std::borrow::Borrow;
 use crate::core::JournalProjection;
 
 mod source;
-pub(crate) use source::{journal_transcript_for_startup, journal_transcript_from_source};
+pub(crate) use source::{
+    journal_transcript_for_startup, journal_transcript_from_source, journal_transcript_preview,
+};
 
 mod append;
 pub(crate) use append::{

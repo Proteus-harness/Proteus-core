@@ -370,7 +370,17 @@ fn render_causal(
     })
 }
 
-#[cfg(test)]
+/// Display only. The bounded storage tail does not establish a history cursor.
+pub(crate) fn journal_transcript_preview(
+    records: &[JournalRecord],
+) -> Result<Vec<AppTranscriptMessage>> {
+    let rows = from_records(records, None)?;
+    let mut tail = Vec::with_capacity(rows.len().min(50));
+    let skip = rows.len().saturating_sub(50);
+    tail.extend(rows.into_iter().skip(skip));
+    Ok(tail)
+}
+
 pub(super) fn from_records(
     records: &[JournalRecord],
     live_turn_id: Option<TurnId>,

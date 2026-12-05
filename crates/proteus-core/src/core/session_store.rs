@@ -16,8 +16,9 @@ mod workspace_dir;
 pub(crate) use context_summary::summarize_context_history;
 pub use remote::RemoteSessionStore as SessionStore;
 pub use remote::StorageService;
+pub(crate) use remote::catalog::list_display as list_display_session_summaries;
 pub(crate) use remote::{
-    prepared::{PreparedSession, prepare_latest_workspace_session},
+    prepared::{DisplayRestore, PreparedSession, prepare_latest_workspace_session},
     snapshot::{DisplayRecords, StagedRenderRecord, StagedTextRow},
     view::{
         CommittedDisplay, CompactTextRow, DisplayRows, PrefixIdentities, SessionTranscriptAppend,

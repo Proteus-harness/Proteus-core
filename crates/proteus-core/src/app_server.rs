@@ -68,6 +68,7 @@ use transcript::transcript_messages;
 pub use transcript::{AppTranscriptMessage, AppTranscriptSubagent, AppTranscriptTool};
 pub(crate) use transcript::{
     journal_transcript_append_from_source, journal_transcript_from_source,
+    journal_transcript_preview,
 };
 use transcript::{journal_transcript_for_startup, transcript_messages_owned};
 use turn_progress::TurnProgress;
@@ -114,6 +115,7 @@ const ARCHIVED_TRANSCRIPT_TAIL: usize = 50;
 
 enum FullTranscript {
     Resident(events::TranscriptParts),
+    Owned(Vec<AppTranscriptMessage>),
     #[cfg(unix)]
     Archived {
         rows: Vec<AppTranscriptMessage>,
@@ -389,6 +391,7 @@ impl AppServerHandle {
     pub async fn transcript(&self) -> Result<Vec<AppTranscriptMessage>> {
         Ok(match self.read_transcript().await? {
             FullTranscript::Resident(parts) => parts.into_rows(),
+            FullTranscript::Owned(rows) => rows,
             #[cfg(unix)]
             FullTranscript::Archived { mut rows, tail } => {
                 rows.reserve_exact(tail.len());
@@ -415,7 +418,18 @@ impl AppServerHandle {
     }
 
     async fn read_transcript(&self) -> Result<FullTranscript> {
+        self.wait_for_display_refresh().await?;
         let parts = self.events.transcript_parts()?;
+        if parts.history.provisional {
+            let store = self
+                .runtime
+                .session_store()
+                .cloned()
+                .context("missing preview source")?;
+            let rows = tokio::task::spawn_blocking(move || read_model::current_transcript(&store))
+                .await??;
+            return Ok(FullTranscript::Owned(rows));
+        }
         #[cfg(unix)]
         if let Some((store, revision)) = self.archived_source(&parts.history)? {
             let rows = tokio::task::spawn_blocking(move || {
@@ -428,6 +442,21 @@ impl AppServerHandle {
             return Ok(FullTranscript::Archived { rows, tail });
         }
         Ok(FullTranscript::Resident(parts))
+    }
+
+    async fn wait_for_display_refresh(&self) -> Result<()> {
+        if let Some(mut refresh) = self.display_refresh.clone()
+            && self
+                .events
+                .completed_history()
+                .is_some_and(|history| history.provisional)
+        {
+            let status = refresh.wait_for(Option::is_some).await?;
+            if let Some(Err(error)) = status.as_ref() {
+                anyhow::bail!("{error}");
+            }
+        }
+        Ok(())
     }
 
     pub(in crate::app_server) async fn transcript_summary(
@@ -451,6 +480,23 @@ impl AppServerHandle {
     ) -> Result<AppContextMapSnapshot> {
         let session_dir = self.session_dir_path();
         let session_id = Some(self.runtime.session_id());
+        // Desktop refreshes context on each session snapshot. The preview
+        // already has its rows, but its context is available on the next snapshot.
+        if self
+            .events
+            .completed_history()
+            .is_some_and(|history| history.provisional)
+        {
+            let mut snapshot = AppContextMapSnapshot::new(
+                session_dir,
+                session_id,
+                Some(self.cwd.clone()),
+                Default::default(),
+                Default::default(),
+            );
+            snapshot.activity = activity;
+            return Ok(snapshot);
+        }
         #[cfg(unix)]
         let summary = match self.runtime.session_store().cloned() {
             Some(store) => {
@@ -582,7 +628,7 @@ impl AgentAppServer {
         config_path: Option<&Path>,
     ) -> Result<AppServerHandle> {
         let storage = selected_storage(config.clone(), &cwd).await?;
-        Self::launch_or_resume_latest_with_storage(config, cwd, config_path, storage).await
+        Self::launch_or_resume_latest_with_storage(config, cwd, config_path, storage, false).await
     }
 
     pub(crate) async fn launch_or_resume_latest_with_storage(
@@ -590,12 +636,13 @@ impl AgentAppServer {
         cwd: PathBuf,
         config_path: Option<&Path>,
         storage: Option<StorageService>,
+        preview: bool,
     ) -> Result<AppServerHandle> {
         let resumed = if let (Some(config_path), Some(storage)) = (config_path, storage.clone()) {
             let root = config_store_root(config_path);
             let workspace = cwd.clone();
             tokio::task::spawn_blocking(move || {
-                crate::core::prepare_latest_workspace_session(storage, &root, &workspace)
+                crate::core::prepare_latest_workspace_session(storage, &root, &workspace, preview)
             })
             .await
             .map_err(|error| anyhow!("session lookup task failed: {error}"))??
@@ -664,8 +711,16 @@ impl AgentAppServer {
         session_dir: PathBuf,
         storage: StorageService,
     ) -> Result<AppServerHandle> {
-        Self::launch_resumed_with_preview(config, cwd, config_path, session_dir, storage, None)
-            .await
+        Self::launch_resumed_with_preview(
+            config,
+            cwd,
+            config_path,
+            session_dir,
+            storage,
+            None,
+            false,
+        )
+        .await
     }
 
     async fn launch_resumed_with_preview(
@@ -675,10 +730,15 @@ impl AgentAppServer {
         session_dir: PathBuf,
         storage: StorageService,
         preview: Option<ResumePreview>,
+        provisional_tail: bool,
     ) -> Result<AppServerHandle> {
         let selected = storage.clone();
         let resumed = tokio::task::spawn_blocking(move || {
-            crate::core::PreparedSession::from_dir(selected, session_dir)
+            if provisional_tail {
+                crate::core::PreparedSession::from_dir_for_http(selected, session_dir)
+            } else {
+                crate::core::PreparedSession::from_dir(selected, session_dir)
+            }
         })
         .await
         .map_err(|error| anyhow!("session restore task failed: {error}"))??;
@@ -768,13 +828,16 @@ impl AgentAppServer {
         if let Some(parent_session_id) = parent_session_id {
             builder = builder.with_parent_session_id(parent_session_id);
         }
-        let mut cached_display_source = None;
+        let mut display_restore = None;
         let initial_transcript = if let Some(prepared) = resumed_session {
             #[cfg(feature = "memory-diagnostics")]
             crate::memory_diagnostics::point("startup.session.display.begin", &[]);
             let (session_store, mut model, cached_source) =
                 tokio::task::spawn_blocking(move || {
-                    let result = prepared.into_startup_view(journal_transcript_for_startup);
+                    let result = prepared.into_startup_view(
+                        journal_transcript_for_startup,
+                        journal_transcript_preview,
+                    );
                     crate::release_unused_allocator_pages();
                     result
                 })
@@ -795,7 +858,7 @@ impl AgentAppServer {
                 };
                 model.transcript = preview(session_store.session_dir(), page).messages;
             }
-            cached_display_source = cached_source;
+            display_restore = cached_source;
             builder = builder.resume_from_session_view(
                 session_store,
                 model.revision,
@@ -805,6 +868,7 @@ impl AgentAppServer {
             Some(read_model::CompletedTranscript {
                 messages: model.transcript,
                 cursor: model.cursor,
+                provisional: matches!(display_restore, Some(crate::core::DisplayRestore::Preview)),
             })
         } else {
             None
@@ -848,6 +912,13 @@ impl AgentAppServer {
             approval_timeout,
         );
 
+        let (refresh_ready, display_refresh) =
+            if matches!(display_restore, Some(crate::core::DisplayRestore::Preview)) {
+                let (ready, refresh) = tokio::sync::watch::channel(None);
+                (Some(ready), Some(refresh))
+            } else {
+                (None, None)
+            };
         let storage = runtime.session_storage();
         let handle = AppServerHandle {
             inner: Arc::new(AppServerState {
@@ -858,6 +929,7 @@ impl AgentAppServer {
                 config_path: config_path_snapshot,
                 cwd: cwd_snapshot,
                 events,
+                display_refresh,
                 pending_approvals,
                 pending_user_inputs,
                 runs: Mutex::new(runs::RunRegistry::default()),
@@ -874,8 +946,12 @@ impl AgentAppServer {
         #[cfg(feature = "memory-diagnostics")]
         crate::memory_diagnostics::point("startup.runtime.settings_ready", &[]);
         profile_watch::start(&handle).await;
-        if let Some(source) = cached_display_source {
-            read_model::refresh_in_background(&handle, source);
+        if let Some(restore) = display_restore {
+            let source = match restore {
+                crate::core::DisplayRestore::Cached(source) => Some(source),
+                crate::core::DisplayRestore::Preview => None,
+            };
+            read_model::refresh_in_background(&handle, source, refresh_ready);
         }
         Ok(handle)
     }

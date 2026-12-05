@@ -38,7 +38,7 @@ impl AgentRuntime {
 
     pub(crate) async fn refresh_cached_resume(
         &self,
-        cached_source: SourceFingerprint,
+        cached_source: Option<SourceFingerprint>,
     ) -> anyhow::Result<Option<ValidatedJournalRead>> {
         let deferred = self.session.deferred_resume_validation.lock().await;
         if !*deferred {
@@ -47,8 +47,9 @@ impl AgentRuntime {
         let Some(store) = self.session.session_store.clone() else {
             return Ok(None);
         };
-        let Some(read) = tokio::task::spawn_blocking(move || {
-            ValidatedJournalRead::open_for_display_if_changed(store, &cached_source)
+        let Some(read) = tokio::task::spawn_blocking(move || match cached_source {
+            Some(source) => ValidatedJournalRead::open_for_display_if_changed(store, &source),
+            None => ValidatedJournalRead::open_for_display(store).map(Some),
         })
         .await??
         else {
@@ -79,12 +80,10 @@ impl AgentRuntime {
     async fn apply_resumed_state(&self, state: StorageResumeState) {
         let mut history = self.session.history.lock().await;
         let mut model_context = self.session.model_context.lock().await;
-        self.session
-            .history_count
-            .store(
-                state.conversation.messages.len(),
-                std::sync::atomic::Ordering::SeqCst,
-            );
+        self.session.history_count.store(
+            state.conversation.messages.len(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
         // The writer owns validation history; this is the sole additional owned
         // history for execution. No raw projection or third copy is created.
         *history = state.conversation.messages;
@@ -92,12 +91,10 @@ impl AgentRuntime {
         self.session
             .history_resident
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        self.session
-            .history_revision
-            .store(
-                state.conversation.revision.history_revision,
-                std::sync::atomic::Ordering::SeqCst,
-            );
+        self.session.history_revision.store(
+            state.conversation.revision.history_revision,
+            std::sync::atomic::Ordering::SeqCst,
+        );
         *self.session.history_turn.lock().await = state.last_history_turn;
         *self.session.interrupted_turns.lock().await = state.interrupted_turns;
         #[cfg(feature = "memory-diagnostics")]

@@ -23,6 +23,7 @@ pub struct AppServerState {
     pub(super) config_path: Option<PathBuf>,
     pub(super) cwd: PathBuf,
     pub(super) events: AppEventPublisher,
+    pub(super) display_refresh: Option<super::read_model::DisplayRefresh>,
     pub(super) pending_approvals: PendingApprovalResponders,
     pub(super) pending_user_inputs: PendingUserInputResponders,
     pub(super) runs: Mutex<RunRegistry>,

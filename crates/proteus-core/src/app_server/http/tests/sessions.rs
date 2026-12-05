@@ -129,6 +129,11 @@ async fn session_summaries_join_durable_activity_and_scope_drafts() {
         )
         .await
         .unwrap();
+    store
+        .project_read_model(|source| {
+            crate::app_server::journal_transcript_from_source(source, None)
+        })
+        .unwrap();
     let run = CancellationToken::new();
     stored_live.register_test_run("live-run", run.clone()).await;
 
@@ -142,6 +147,10 @@ async fn session_summaries_join_durable_activity_and_scope_drafts() {
         &[CanonicalMessage::text(MessageRole::User, input.clone())],
     )
     .await
+    .unwrap();
+    cold.project_read_model(|source| {
+        crate::app_server::journal_transcript_from_source(source, None)
+    })
     .unwrap();
 
     let draft = AgentAppServer::launch(
@@ -202,6 +211,86 @@ async fn session_summaries_join_durable_activity_and_scope_drafts() {
     assert!(all.iter().any(|row| row.session_id == foreign.session_id()));
     run.cancel();
     shutdown_test_servers(&state).await;
+}
+
+#[tokio::test]
+async fn sessions_route_lists_uncached_and_stale_candidates_without_replay() {
+    use crate::{
+        core::{SessionStore, StorageService},
+        domain::{new_session_id, new_thread_id},
+        model_standard::{CanonicalMessage, MessageRole},
+    };
+    use proteus_contracts::contracts::{
+        SessionStorage, SessionStorageRequest as Request, SessionStorageResponse as Response,
+    };
+
+    struct CatalogStorage(StorageService);
+
+    #[async_trait::async_trait]
+    impl SessionStorage for CatalogStorage {
+        fn supports_display_tail(&self) -> bool {
+            true
+        }
+
+        async fn execute(&self, request: Request) -> anyhow::Result<Response> {
+            self.execute_blocking(request)
+        }
+
+        fn execute_blocking(&self, request: Request) -> anyhow::Result<Response> {
+            assert!(matches!(
+                request,
+                Request::ListCandidates { .. } | Request::ReadCache { source: None, .. }
+            ));
+            self.0.execute_blocking(request)
+        }
+    }
+
+    let (mut state, server, root) = test_state().await;
+    let storage = state.storage_service().unwrap();
+    let new_store =
+        || SessionStore::new(storage.clone(), root.path(), root.path(), new_session_id()).unwrap();
+    let cached = new_store();
+    let missing = new_store();
+    let thread_id = new_thread_id();
+    let message = |text| CanonicalMessage::text(MessageRole::User, text);
+    cached
+        .append_history(thread_id, None, &[message("cached title")])
+        .await
+        .unwrap();
+    cached
+        .project_read_model(|source| {
+            crate::app_server::journal_transcript_from_source(source, None)
+        })
+        .unwrap();
+    cached
+        .append_history(thread_id, None, &[message("newest append")])
+        .await
+        .unwrap();
+    missing
+        .append_history(thread_id, None, &[message("uncached")])
+        .await
+        .unwrap();
+    state.storage = Some(Arc::new(CatalogStorage(storage)));
+
+    let response = route_request(state, authed_get_request("/sessions"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let rows: Vec<crate::app_server::AppSessionSummary> =
+        serde_json::from_slice(&response_bytes(response).await).unwrap();
+    let cached = rows
+        .iter()
+        .find(|row| row.session_id == cached.session_id())
+        .unwrap();
+    assert_eq!(cached.preview.as_deref(), Some("cached title"));
+    assert_eq!(cached.message_count, 1);
+    let missing = rows
+        .iter()
+        .find(|row| row.session_id == missing.session_id())
+        .unwrap();
+    assert!(missing.preview.is_none());
+    assert_eq!(missing.message_count, 0);
+    server.shutdown().await;
 }
 
 #[tokio::test]

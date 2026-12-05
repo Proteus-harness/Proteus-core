@@ -9,13 +9,14 @@ use proteus_contracts::{
     app_protocol::{AppLatestToolState, AppToolState, AppTranscriptBase},
     contracts::{
         ModelContextObservation, SessionStorageRequest as Request,
-        SessionStorageResponse as Response, StorageSnapshot,
+        SessionStorageResponse as Response, StorageSessionDescriptor, StorageSnapshot,
     },
     model_standard::CanonicalMessage,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
+use super::super::StorageService;
 use super::super::plain_history::PlainHistoryMessage;
 use super::*;
 use crate::core::session_store::remote::snapshot::RemoteJournalCursor;
@@ -140,6 +141,47 @@ fn read_value(store: &RemoteSessionStore, key: &str) -> Option<Value> {
             document: Some(document),
         } => Some(document.value),
         _ => None,
+    }
+}
+
+impl RemoteSessionStore {
+    /// A sidebar hint may lag behind an append. Only the candidate descriptor
+    /// supplies identity, location and ordering for this metadata-only view.
+    pub(in crate::core::session_store::remote) fn catalog_hint(
+        service: &StorageService,
+        descriptor: &StorageSessionDescriptor,
+    ) -> Option<(usize, Option<String>)> {
+        #[derive(Deserialize)]
+        struct CatalogHeader {
+            format: u32,
+            source: RemoteCacheSource,
+            summary: AppSessionSummary,
+        }
+
+        let Response::Metadata {
+            document: Some(document),
+        } = service
+            .execute_blocking(Request::ReadCache {
+                session: descriptor.session.clone(),
+                key: HEAD.to_owned(),
+                source: None,
+            })
+            .ok()?
+        else {
+            return None;
+        };
+        let CatalogHeader {
+            format,
+            source,
+            summary,
+        } = serde_json::from_value(document.value).ok()?;
+        (format == FORMAT
+            && source.snapshot.session == descriptor.session
+            && summary.session_id == descriptor.session.session_id
+            && summary.parent_session_id == descriptor.parent_session_id
+            && descriptor.local_path.as_deref() == Some(summary.session_dir.as_path())
+            && summary.workspace_path == descriptor.workspace_path)
+            .then_some((summary.message_count, summary.preview))
     }
 }
 
@@ -352,7 +394,11 @@ pub(super) fn publish<U: Borrow<SessionUsageSnapshot> + Serialize>(
         &header.source,
         HEAD,
         serde_json::to_value(header).ok()?,
-    )
+    )?;
+    if store.service.supports_display_tail() {
+        super::super::catalog::notify_update();
+    }
+    Some(())
 }
 
 fn load_cached<T>(
@@ -524,10 +570,16 @@ pub(super) fn load_published_view(
 pub(super) fn load_startup_view(
     store: &RemoteSessionStore,
 ) -> Option<(RemoteCacheSource, SessionReadView)> {
-    let (source, view) = read_saved_view(store, CheckedHeader::read(store, HEAD)?)?;
+    let (source, view) = read_saved_startup_view(store)?;
     // Check after reading the tail: the journal can advance while the cache
     // pages are loading. Resume must never start at a known-older revision.
     (RemoteCacheSource::read(store).as_ref() == Some(&source)).then_some((source, view))
+}
+
+pub(super) fn read_saved_startup_view(
+    store: &RemoteSessionStore,
+) -> Option<(RemoteCacheSource, SessionReadView)> {
+    read_saved_view(store, CheckedHeader::read(store, HEAD)?)
 }
 
 fn read_saved_view(

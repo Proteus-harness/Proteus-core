@@ -280,6 +280,7 @@ async fn resume_session(
         session_dir,
         state.storage_service()?,
         preview,
+        true,
     )
     .await?;
     state.remember_server(next.clone()).await;

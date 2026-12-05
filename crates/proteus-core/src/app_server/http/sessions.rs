@@ -9,8 +9,7 @@ use anyhow::{Result, anyhow};
 use hyper::StatusCode;
 
 use crate::core::{
-    SessionStore, canonicalize_session_dir_path, config_store_root, list_session_summaries,
-    list_workspace_session_summaries,
+    SessionStore, canonicalize_session_dir_path, config_store_root, list_display_session_summaries,
 };
 
 use super::{
@@ -35,11 +34,13 @@ pub(super) async fn session_summaries(
     let config_root = state.launch.config_path.as_deref().map(config_store_root);
     let stored_workspace = workspace.clone();
     let storage = state.storage.clone();
+    let display_only = storage
+        .as_ref()
+        .is_some_and(|service| service.supports_display_tail());
     let stored_summaries = tokio::task::spawn_blocking(move || match (config_root, storage) {
-        (Some(root), Some(storage)) => match stored_workspace.as_deref() {
-            Some(cwd) => list_workspace_session_summaries(storage, &root, cwd),
-            None => list_session_summaries(storage, &root),
-        },
+        (Some(root), Some(storage)) => {
+            list_display_session_summaries(storage, &root, stored_workspace.as_deref())
+        }
         _ => Ok(Vec::new()),
     })
     .await??;
@@ -55,6 +56,11 @@ pub(super) async fn session_summaries(
             if let Some((key, server)) = live.get_key_value(session_key.as_ref()) {
                 matched_live.insert(key);
                 summary.activity = Some(state.activity_for_server(server).await);
+                if display_only && summary.message_count == 0 {
+                    let (count, preview) = resident_session_summary(server);
+                    summary.message_count = count;
+                    summary.preview = preview;
+                }
             }
         }
     }
@@ -73,7 +79,7 @@ pub(super) async fn session_summaries(
             continue;
         };
         let activity = state.activity_for_server(server).await;
-        summaries.push(known_session_summary(server, &session_dir, activity).await?);
+        summaries.push(known_session_summary(server, &session_dir, activity, display_only).await?);
     }
     summaries.sort_by(|left, right| {
         right
@@ -84,12 +90,29 @@ pub(super) async fn session_summaries(
     Ok(summaries)
 }
 
+fn resident_session_summary(server: &AppServerHandle) -> (usize, Option<String>) {
+    server
+        .events
+        .transcript_summary_parts()
+        .map(|parts| {
+            let provisional = parts.history.provisional;
+            let (count, preview) = parts.finish(Default::default());
+            (count, preview.filter(|_| !provisional))
+        })
+        .unwrap_or_default()
+}
+
 async fn known_session_summary(
     server: &AppServerHandle,
     session_dir: &Path,
     activity: AppSessionActivity,
+    display_only: bool,
 ) -> Result<AppSessionSummary> {
-    let (message_count, preview) = server.transcript_summary().await?;
+    let (message_count, preview) = if display_only {
+        resident_session_summary(server)
+    } else {
+        server.transcript_summary().await?
+    };
     let mut summary = AppSessionSummary::new(
         session_dir.to_path_buf(),
         server.session_id(),
@@ -146,6 +169,7 @@ impl serde::Serialize for FullTranscript {
         match self {
             // The view lock is already released. Encode captured rows directly.
             Self::Resident(parts) => serializer.collect_seq(parts.rows()),
+            Self::Owned(rows) => serializer.collect_seq(rows),
             #[cfg(unix)]
             Self::Archived { rows, tail } => serializer.collect_seq(rows.iter().chain(tail)),
         }

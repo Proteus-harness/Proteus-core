@@ -126,8 +126,7 @@ async fn first_session_snapshot_contains_the_latest_saved_turn_without_a_send() 
     let mut stream = reopened.subscribe_session();
     let snapshot = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let AppServerEvent::SessionSnapshot { snapshot } = stream.recv().await.unwrap()
-            {
+            if let AppServerEvent::SessionSnapshot { snapshot } = stream.recv().await.unwrap() {
                 break snapshot;
             }
         }
@@ -172,7 +171,8 @@ async fn clear_persists_empty_view_but_external_append_makes_it_a_resume_candida
         crate::core::prepare_latest_workspace_session(
             crate::test_support::storage(std::path::Path::new(".")),
             root.path(),
-            workspace.path()
+            workspace.path(),
+            false,
         )
         .unwrap()
         .is_none()
@@ -193,6 +193,7 @@ async fn clear_persists_empty_view_but_external_append_makes_it_a_resume_candida
         crate::test_support::storage(std::path::Path::new(".")),
         root.path(),
         workspace.path(),
+        false,
     )
     .unwrap()
     .unwrap();
@@ -206,6 +207,7 @@ async fn clear_persists_empty_view_but_external_append_makes_it_a_resume_candida
         workspace.path().into(),
         Some(&config),
         Some(store.storage_service()),
+        false,
     )
     .await
     .unwrap();
@@ -312,6 +314,7 @@ async fn launch_or_resume_latest_uses_last_non_empty_workspace_session() {
         cwd.path().to_path_buf(),
         Some(&config_path),
         Some(saved_store.storage_service()),
+        false,
     )
     .await
     .expect("app server");
@@ -326,6 +329,105 @@ async fn launch_or_resume_latest_uses_last_non_empty_workspace_session() {
         "restore saved chat".to_owned()
     );
     assert_eq!(saved_bytes(incompatible.session_dir()), preserved);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_resume_exposes_preview_while_strict_history_is_blocked() {
+    use crate::contracts::{
+        SessionStorage, SessionStorageRequest as Request, SessionStorageResponse as Response,
+    };
+    use crate::core::HistoryMutated;
+    use std::sync::{Mutex, mpsc};
+
+    struct BlockingProjection {
+        storage: crate::core::StorageService,
+        gate: Mutex<mpsc::Receiver<()>>,
+    }
+    #[async_trait::async_trait]
+    impl SessionStorage for BlockingProjection {
+        fn supports_display_projection(&self) -> bool {
+            true
+        }
+        fn supports_display_tail(&self) -> bool {
+            true
+        }
+
+        async fn execute(&self, request: Request) -> Result<Response> {
+            self.storage.execute(request).await
+        }
+
+        fn execute_blocking(&self, request: Request) -> Result<Response> {
+            match request {
+                Request::ReadDisplayTail { session, .. } => Ok(Response::DisplayTail {
+                    source_matches: false,
+                    records: vec![crate::core::JournalRecord {
+                        schema_version: crate::core::JOURNAL_SCHEMA_VERSION,
+                        record_id: crate::domain::new_record_id(),
+                        session_seq: 1,
+                        timestamp_ms: 1,
+                        session_id: session.session_id,
+                        execution_id: None,
+                        thread_id: Some(new_thread_id()),
+                        turn_id: None,
+                        entry: crate::core::JournalEntry::HistoryMutated(HistoryMutated {
+                            previous_revision: 0,
+                            new_revision: 1,
+                            mutation: crate::core::HistoryMutationKind::Append,
+                            messages: vec![CanonicalMessage::text(MessageRole::User, "preview")],
+                            compaction: None,
+                            tool_results: vec![],
+                        }),
+                    }],
+                }),
+                Request::OpenDisplaySnapshot { .. } => {
+                    self.gate
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10))?;
+                    self.storage.execute_blocking(request)
+                }
+                _ => self.storage.execute_blocking(request),
+            }
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let config = root.path().join("config.toml");
+    let store = saved_startup_store(root.path(), workspace.path(), "verified").await;
+    let (release, gate) = mpsc::channel();
+    let service = Arc::new(BlockingProjection {
+        storage: store.storage_service(),
+        gate: Mutex::new(gate),
+    });
+    let handle = tokio::time::timeout(
+        Duration::from_secs(5),
+        AgentAppServer::launch_resumed_with_preview(
+            crate::test_model::config().into(),
+            workspace.path().into(),
+            Some(&config),
+            store.session_dir().into(),
+            service,
+            None,
+            true,
+        ),
+    )
+    .await
+    .expect("opening the chat must not wait for strict history")
+    .unwrap();
+    let history = handle.events.completed_history().unwrap();
+    assert!(history.provisional);
+    assert!(history.cursor.is_none());
+    assert_eq!(history.messages[0].text, "preview");
+    let context = tokio::time::timeout(Duration::from_secs(1), handle.context_map_snapshot(None))
+        .await
+        .expect("the context widget must not wait for strict history")
+        .unwrap();
+    assert_eq!(context.history, Default::default());
+    release.send(()).unwrap();
+    assert_eq!(handle.transcript().await.unwrap()[0].text, "verified");
+    assert!(!handle.events.completed_history().unwrap().provisional);
     handle.shutdown().await;
 }
 

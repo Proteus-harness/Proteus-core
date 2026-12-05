@@ -85,12 +85,13 @@ pub use session_journal::{
 };
 pub(crate) use session_journal::{JournalReadCursor, JournalReadSnapshot, history_message_sha256};
 pub(crate) use session_store::canonicalize_session_dir_ref;
+pub(crate) use session_store::list_display_session_summaries;
 pub(crate) use session_store::read_cache as session_read_cache;
 #[cfg(unix)]
 pub(crate) use session_store::subscribe_catalog_updates;
 pub(crate) use session_store::{
-    CommittedDisplay, CompactTextRow, DisplayRecords, DisplayRows, PrefixIdentities,
-    PreparedSession, SessionTranscriptAppend, StagedRenderRecord, StagedTextRow,
+    CommittedDisplay, CompactTextRow, DisplayRecords, DisplayRestore, DisplayRows,
+    PrefixIdentities, PreparedSession, SessionTranscriptAppend, StagedRenderRecord, StagedTextRow,
     prepare_latest_workspace_session, session_storage_binding, transcript_role,
 };
 pub use session_store::{

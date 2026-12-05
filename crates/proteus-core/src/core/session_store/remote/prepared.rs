@@ -1,9 +1,12 @@
 //! Startup uses source-checked display pages without opening a writer.
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
-#[cfg(test)]
-use proteus_contracts::app_protocol::AppTranscriptMessage;
+use anyhow::{Result, bail};
+use proteus_contracts::{
+    app_protocol::AppTranscriptMessage,
+    contracts::{SessionStorageRequest, SessionStorageResponse},
+    storage::journal::{HistoryMutationKind, JournalEntry, JournalRecord},
+};
 
 use super::{
     RemoteSessionStore, StorageService, catalog,
@@ -19,11 +22,46 @@ pub(crate) struct PreparedSession {
 enum PreparedHistory {
     Validated(RemoteValidatedRead),
     Cached(RemoteCacheSource, SessionReadView),
+    Preview(Vec<JournalRecord>),
+}
+
+pub(crate) enum DisplayRestore {
+    Cached(RemoteCacheSource),
+    Preview,
 }
 
 impl PreparedSession {
     pub(crate) fn from_dir(service: StorageService, session_dir: PathBuf) -> Result<Self> {
+        Self::open(service, session_dir, false)
+    }
+
+    pub(crate) fn from_dir_for_http(service: StorageService, session_dir: PathBuf) -> Result<Self> {
+        Self::open(service, session_dir, true)
+    }
+
+    fn open(service: StorageService, session_dir: PathBuf, preview: bool) -> Result<Self> {
         let store = RemoteSessionStore::open(service, session_dir)?;
+        if preview && store.service.supports_display_tail() {
+            let cached = store.saved_startup_candidate();
+            let request = SessionStorageRequest::ReadDisplayTail {
+                session: store.descriptor.session.clone(),
+                source: cached.as_ref().map(|(source, _)| source.snapshot.clone()),
+            };
+            let response = store.request(request.clone())?;
+            request.validate_response(&response)?;
+            let SessionStorageResponse::DisplayTail {
+                records,
+                source_matches,
+            } = response
+            else {
+                bail!("storage returned an unexpected display tail response");
+            };
+            let history = match cached.filter(|_| source_matches) {
+                Some((source, view)) => PreparedHistory::Cached(source, view),
+                None => PreparedHistory::Preview(records),
+            };
+            return Ok(Self { store, history });
+        }
         if let Some((source, view)) = store.cached_startup_view() {
             return Ok(Self {
                 store,
@@ -52,6 +90,7 @@ impl PreparedSession {
         match &self.history {
             PreparedHistory::Validated(read) => read.history().len(),
             PreparedHistory::Cached(_, view) => view.summary.message_count,
+            PreparedHistory::Preview(records) => preview_history_hint(records).0,
         }
     }
 
@@ -59,31 +98,48 @@ impl PreparedSession {
     pub(crate) fn into_display_view(
         self,
         render: impl FnOnce(&mut RemoteJournalSnapshot) -> Result<Vec<AppTranscriptMessage>>,
-    ) -> Result<(
-        RemoteSessionStore,
-        SessionReadView,
-        Option<RemoteCacheSource>,
-    )> {
-        self.into_startup_view(|snapshot| render(snapshot).map(DisplayRows::Full))
+    ) -> Result<(RemoteSessionStore, SessionReadView, Option<DisplayRestore>)> {
+        self.into_startup_view(
+            |snapshot| render(snapshot).map(DisplayRows::Full),
+            |_| unreachable!("strict preparation uses no preview"),
+        )
     }
 
     pub(crate) fn into_startup_view(
         self,
         render: impl FnOnce(&mut RemoteJournalSnapshot) -> Result<DisplayRows>,
-    ) -> Result<(
-        RemoteSessionStore,
-        SessionReadView,
-        Option<RemoteCacheSource>,
-    )> {
+        render_preview: impl FnOnce(&[JournalRecord]) -> Result<Vec<AppTranscriptMessage>>,
+    ) -> Result<(RemoteSessionStore, SessionReadView, Option<DisplayRestore>)> {
         let (view, cached_source) = match self.history {
             PreparedHistory::Validated(read) => (
                 self.store.project_startup_view(read, true, true, render)?,
                 None,
             ),
-            PreparedHistory::Cached(source, view) => (view, Some(source)),
+            PreparedHistory::Cached(source, view) => (view, Some(DisplayRestore::Cached(source))),
+            PreparedHistory::Preview(records) => {
+                let (count, revision) = preview_history_hint(&records);
+                let transcript = render_preview(&records)?;
+                let view = self.store.preview_view(count, revision, transcript)?;
+                (view, Some(DisplayRestore::Preview))
+            }
         };
         Ok((self.store, view, cached_source))
     }
+}
+
+fn preview_history_hint(records: &[JournalRecord]) -> (usize, u64) {
+    let mut count = 0;
+    let mut revision = 0;
+    for record in records {
+        if let JournalEntry::HistoryMutated(mutation) = &record.entry {
+            if mutation.mutation != HistoryMutationKind::Append {
+                count = 0;
+            }
+            count += mutation.messages.len();
+            revision = mutation.new_revision;
+        }
+    }
+    (count, revision)
 }
 
 struct StartupCandidate {
@@ -115,6 +171,7 @@ pub(crate) fn prepare_latest_workspace_session(
     service: StorageService,
     config_root: &Path,
     workspace_path: &Path,
+    preview: bool,
 ) -> Result<Option<PreparedSession>> {
     let mut candidates: Vec<_> =
         catalog::candidates(service.clone(), config_root, Some(workspace_path))?
@@ -131,7 +188,7 @@ pub(crate) fn prepare_latest_workspace_session(
     candidates.shrink_to_fit();
     order_startup_candidates(&mut candidates);
     for StartupCandidate { path, .. } in candidates {
-        match PreparedSession::from_dir(service.clone(), path.clone()) {
+        match PreparedSession::open(service.clone(), path.clone(), preview) {
             Ok(prepared) if prepared.message_count() > 0 => return Ok(Some(prepared)),
             Ok(_) => {}
             Err(error) => eprintln!(

@@ -107,6 +107,27 @@ impl SessionReadModel {
 }
 
 impl RemoteSessionStore {
+    pub(super) fn preview_view(
+        &self,
+        count: usize,
+        revision: u64,
+        transcript: Vec<AppTranscriptMessage>,
+    ) -> Result<SessionReadView> {
+        let summary = cache::summary_with(self, count, || {
+            proteus_session_semantics::session_preview::from_text_rows(
+                &transcript,
+                |row| row.role == "user",
+                |row| row.text.as_str(),
+            )
+        })?;
+        Ok(SessionReadView {
+            summary,
+            revision,
+            transcript,
+            cursor: None,
+        })
+    }
+
     pub(crate) fn project_validated_view(
         &self,
         read: RemoteValidatedRead,
@@ -307,6 +328,10 @@ impl RemoteSessionStore {
 
     pub(super) fn cached_startup_view(&self) -> Option<(RemoteCacheSource, SessionReadView)> {
         cache::load_startup_view(self)
+    }
+
+    pub(super) fn saved_startup_candidate(&self) -> Option<(RemoteCacheSource, SessionReadView)> {
+        cache::read_saved_startup_view(self)
     }
 
     pub(super) fn project_usage_blocking<T>(
