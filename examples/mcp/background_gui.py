@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Expose an operator-selected background-gui session over stdio MCP."""
+"""Expose private background-gui sessions over stdio MCP."""
 
 import argparse
 import base64
@@ -13,6 +13,7 @@ from pathlib import Path
 
 
 MAX_PNG_BYTES = 1024 * 1024
+SESSION_PATTERN = r"[a-z0-9][a-z0-9-]{5,60}"
 COORDINATE = {"type": "integer", "minimum": 0, "maximum": 8191}
 POINT = {"x": COORDINATE, "y": COORDINATE}
 WINDOW = {"window": {"type": "integer", "minimum": 1, "maximum": 2**64 - 1}}
@@ -49,8 +50,23 @@ TOOLS = {
 }
 
 
-def arguments(name, params):
-    schema = TOOLS[name]["inputSchema"]
+def tools_for_state_home(state_home):
+    if state_home is None:
+        return TOOLS
+    tools = {}
+    for name, spec in TOOLS.items():
+        schema = spec["inputSchema"]
+        tools[name] = tool(spec["description"], {
+            "session": {
+                "type": "string", "minLength": 6, "maxLength": 61,
+                "description": "ID returned by the Proteus background-gui helper when starting this task's private session.",
+            },
+            **schema["properties"],
+        }, ("session", *schema["required"]))
+    return tools
+
+
+def arguments(name, schema, params):
     props = schema["properties"]
     if not isinstance(params, dict) or params.keys() - props.keys() or not set(schema["required"]) <= params.keys():
         raise ValueError("Missing or unexpected tool arguments")
@@ -78,10 +94,11 @@ def arguments(name, params):
     return name, []
 
 
-def helper_call(helper, session, command, args):
+def helper_call(helper, session, command, args, state_home):
+    env = None if state_home is None else {**os.environ, "XDG_STATE_HOME": str(state_home)}
     process = subprocess.run(
         [sys.executable, "-B", str(helper), command, session, *args],
-        capture_output=True, text=True, timeout=12, check=False,
+        capture_output=True, text=True, timeout=12, check=False, env=env,
     )
     if process.returncode:
         detail = (process.stdout.strip() or process.stderr.strip())[:512]
@@ -93,14 +110,17 @@ def text(value):
     return {"type": "text", "text": value}
 
 
-def call_tool(helper, session, name, params):
-    command, args = arguments(name, params)
+def call_tool(helper, fixed_session, state_home, name, schema, params):
+    command, args = arguments(name, schema, params)
+    session = fixed_session if state_home is None else params["session"]
+    if not re.fullmatch(SESSION_PATTERN, session):
+        raise ValueError("Invalid private background-gui session ID")
     if command != "screenshot":
-        return [text(json.dumps(helper_call(helper, session, command, args), ensure_ascii=False))]
+        return [text(json.dumps(helper_call(helper, session, command, args, state_home), ensure_ascii=False))]
 
     with tempfile.TemporaryDirectory(prefix="proteus-bgui-") as directory:
         path = Path(directory) / "capture.png"
-        result = helper_call(helper, session, command, [*args, "--path", str(path)])
+        result = helper_call(helper, session, command, [*args, "--path", str(path)], state_home)
         with path.open("rb") as file:
             png = file.read(MAX_PNG_BYTES + 1)
         if len(png) > MAX_PNG_BYTES:
@@ -114,7 +134,7 @@ def call_tool(helper, session, name, params):
         }]
 
 
-def dispatch(request, helper, session):
+def dispatch(request, helper, fixed_session, state_home, tools):
     if not isinstance(request, dict) or "id" not in request:
         return None
     method, params = request.get("method"), request.get("params", {})
@@ -127,14 +147,15 @@ def dispatch(request, helper, session):
     elif method == "ping":
         response["result"] = {}
     elif method == "tools/list":
-        response["result"] = {"tools": [{"name": name, **spec} for name, spec in TOOLS.items()]}
+        response["result"] = {"tools": [{"name": name, **spec} for name, spec in tools.items()]}
     elif method == "tools/call":
         name = params.get("name") if isinstance(params, dict) else None
-        if not isinstance(name, str) or name not in TOOLS:
+        if not isinstance(name, str) or name not in tools:
             response["error"] = {"code": -32602, "message": "Unknown tool"}
         else:
             try:
-                content = call_tool(helper, session, name, params.get("arguments", {}))
+                content = call_tool(helper, fixed_session, state_home, name, tools[name]["inputSchema"],
+                                    params.get("arguments", {}))
                 response["result"] = {"content": content}
             except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
                 response["result"] = {"content": [text(str(error))], "isError": True}
@@ -146,15 +167,23 @@ def dispatch(request, helper, session):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--helper", required=True, type=Path, help="Absolute path to background-gui's bgui.py")
+    cli.add_argument("--state-home", type=Path,
+                     help="Absolute dedicated XDG_STATE_HOME; require a private session ID on each call")
     args = cli.parse_args()
     if not args.helper.is_absolute() or not args.helper.is_file():
         cli.error("--helper must name an existing absolute path")
-    session = os.environ.get("PROTEUS_BACKGROUND_GUI_SESSION", "")
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{5,60}", session):
-        cli.error("Set PROTEUS_BACKGROUND_GUI_SESSION to the private ID returned by bgui.py start")
+    session = None
+    if args.state_home is not None:
+        if not args.state_home.is_absolute():
+            cli.error("--state-home must be absolute")
+    else:
+        session = os.environ.get("PROTEUS_BACKGROUND_GUI_SESSION", "")
+        if not re.fullmatch(SESSION_PATTERN, session):
+            cli.error("Set PROTEUS_BACKGROUND_GUI_SESSION to the private ID returned by bgui.py start")
+    tools = tools_for_state_home(args.state_home)
     for line in sys.stdin:
         try:
-            response = dispatch(json.loads(line), args.helper, session)
+            response = dispatch(json.loads(line), args.helper, session, args.state_home, tools)
         except json.JSONDecodeError:
             response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
         if response is not None:
