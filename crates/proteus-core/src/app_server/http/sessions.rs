@@ -147,7 +147,7 @@ impl serde::Serialize for FullTranscript {
             // The view lock is already released. Encode captured rows directly.
             Self::Resident(parts) => serializer.collect_seq(parts.rows()),
             #[cfg(unix)]
-            Self::Archived(rows) => serde::Serialize::serialize(rows, serializer),
+            Self::Archived { rows, tail } => serializer.collect_seq(rows.iter().chain(tail)),
         }
     }
 }

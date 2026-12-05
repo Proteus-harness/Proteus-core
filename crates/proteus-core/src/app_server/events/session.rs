@@ -46,40 +46,28 @@ pub(in crate::app_server) struct TranscriptParts {
 }
 
 impl TranscriptParts {
-    fn len(&self) -> usize {
-        self.history.messages.len() + self.progress.len()
-    }
-
     pub(in crate::app_server) fn into_rows(self) -> Vec<AppTranscriptMessage> {
-        if self.history.messages.is_empty() && self.progress.len() == self.progress.capacity() {
-            self.progress
-        } else {
-            let mut rows = Vec::with_capacity(self.len());
-            self.append_after(&mut rows, 0);
-            rows
-        }
+        self.into_rows_after(0)
     }
 
     pub(in crate::app_server) fn rows(&self) -> impl Iterator<Item = &AppTranscriptMessage> {
         self.history.messages.iter().chain(&self.progress)
     }
 
-    pub(in crate::app_server) fn append_after(
-        self,
-        rows: &mut Vec<AppTranscriptMessage>,
-        skip: usize,
-    ) {
+    pub(in crate::app_server) fn into_rows_after(self, skip: usize) -> Vec<AppTranscriptMessage> {
         let completed = &self.history.messages;
+        if skip == completed.len() && self.progress.len() == self.progress.capacity() {
+            return self.progress;
+        }
         let archived_tail = &completed[skip.min(completed.len())..];
         let live_tail = self
             .progress
             .into_iter()
             .skip(skip.saturating_sub(completed.len()));
-        // The response is complete after these two tails. A decoded archive
-        // should not double its row buffer just to append a pending message.
-        rows.reserve_exact(archived_tail.len() + live_tail.len());
+        let mut rows = Vec::with_capacity(archived_tail.len() + live_tail.len());
         rows.extend_from_slice(archived_tail);
         rows.extend(live_tail);
+        rows
     }
 }
 

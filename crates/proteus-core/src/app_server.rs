@@ -115,7 +115,10 @@ const ARCHIVED_TRANSCRIPT_TAIL: usize = 50;
 enum FullTranscript {
     Resident(events::TranscriptParts),
     #[cfg(unix)]
-    Archived(Vec<AppTranscriptMessage>),
+    Archived {
+        rows: Vec<AppTranscriptMessage>,
+        tail: Vec<AppTranscriptMessage>,
+    },
 }
 
 impl AppServerHandle {
@@ -387,7 +390,11 @@ impl AppServerHandle {
         Ok(match self.read_transcript().await? {
             FullTranscript::Resident(parts) => parts.into_rows(),
             #[cfg(unix)]
-            FullTranscript::Archived(rows) => rows,
+            FullTranscript::Archived { mut rows, tail } => {
+                rows.reserve_exact(tail.len());
+                rows.extend(tail);
+                rows
+            }
         })
     }
 
@@ -411,14 +418,14 @@ impl AppServerHandle {
         let parts = self.events.transcript_parts()?;
         #[cfg(unix)]
         if let Some((store, revision)) = self.archived_source(&parts.history)? {
-            let mut rows = tokio::task::spawn_blocking(move || {
+            let rows = tokio::task::spawn_blocking(move || {
                 read_model::transcript_at_revision(&store, &revision)
             })
             .await??;
-            // The named revision supplies the completed page. Release the
-            // captured view before encoding, including the skipped page rows.
-            parts.append_after(&mut rows, ARCHIVED_TRANSCRIPT_TAIL);
-            return Ok(FullTranscript::Archived(rows));
+            // Release the captured view before encoding. Keep the short live
+            // tail separate so /history never grows the entire archived array.
+            let tail = parts.into_rows_after(ARCHIVED_TRANSCRIPT_TAIL);
+            return Ok(FullTranscript::Archived { rows, tail });
         }
         Ok(FullTranscript::Resident(parts))
     }
