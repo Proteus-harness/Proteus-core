@@ -6,29 +6,22 @@ use crate::{
 };
 
 pub(super) fn task_tool_spec(roles: &[AgentProfile], timeout_ms: u64) -> ToolSpec {
-    let role_description = roles
-        .iter()
-        .map(|role| {
-            let mut markers = Vec::new();
-            if role.parallel_safe {
-                markers.push("parallel-safe");
-            }
-            if role.isolation == AgentIsolation::Worktree {
-                markers.push("worktree-isolated");
-            }
-            if markers.is_empty() {
-                format!("- {}: {}", role.name, role.description)
-            } else {
-                format!(
-                    "- {} ({}): {}",
-                    role.name,
-                    markers.join(", "),
-                    role.description
-                )
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let mut role_description = String::from("Subagent role to use. Available roles:\n");
+    for (index, role) in roles.iter().enumerate() {
+        if index != 0 {
+            role_description.push('\n');
+        }
+        role_description.push_str("- ");
+        role_description.push_str(&role.name);
+        let worktree = role.isolation == AgentIsolation::Worktree;
+        role_description.push_str(match (role.parallel_safe, worktree) {
+            (false, false) => ": ",
+            (true, false) => " (parallel-safe): ",
+            (false, true) => " (worktree-isolated): ",
+            (true, true) => " (parallel-safe, worktree-isolated): ",
+        });
+        role_description.push_str(&role.description);
+    }
     let concurrency_line = if roles.iter().any(is_parallel_eligible) {
         "Several task calls issued in one reply run concurrently when every requested role is parallel-safe or worktree-isolated (marked in the role list); use that for independent research or independent isolated changes. Any other combination runs sequentially."
     } else {
@@ -68,7 +61,7 @@ Do the work yourself when it needs your accumulated context, close supervision, 
                 },
                 "agent_type": {
                     "type": "string",
-                    "description": format!("Subagent role to use. Available roles:\n{role_description}")
+                    "description": role_description
                 },
                 "task_id": {
                     "type": "string",
