@@ -22,6 +22,20 @@ def test_env():
     return env
 
 
+def build_fixture_package(name, env):
+    source = resolve("modules")
+    return json.loads(subprocess.check_output(
+        [sys.executable, str(source / "package.py"), "--profile", "dev", "--package", name, "--print-artifacts"],
+        cwd=source, env=env, text=True,
+    ))
+
+
+def add_inventory(env, binaries):
+    env["PROTEUS_TEST_MODULE_BINARIES"] = json.dumps(binaries)
+    directories = list(dict.fromkeys(str(Path(path).parent) for path in binaries.values()))
+    env["PATH"] = os.pathsep.join([*directories, env.get("PATH", "")])
+
+
 def selected_packages(args):
     packages = []
     for index, arg in enumerate(args):
@@ -152,7 +166,10 @@ def main(args):
     if ((full_compile_scope or selected_test == "config_profiles")
             and compile_without_runtime_fixtures(args, env)):
         prepare_fixtures = False
-    if prepare_fixtures:
+    if selected_test == "capability_environment" and not has_fixture_overrides(env):
+        # Its isolated HOME scenarios launch only the skill-pack process.
+        add_inventory(env, build_fixture_package("skill-pack", env))
+    elif prepare_fixtures:
         inventory_tests = {"config_profiles", "capability_environment", "module_swap"}
         if storage_pair:
             needs_inventory = False
@@ -169,19 +186,12 @@ def main(args):
                 "--test" not in args or any(target in args for target in inventory_tests)
             ))
         if needs_inventory:
-            binaries = build_packages(env=env)
-            env["PROTEUS_TEST_MODULE_BINARIES"] = json.dumps(binaries)
-            directories = list(dict.fromkeys(str(Path(path).parent) for path in binaries.values()))
-            env["PATH"] = os.pathsep.join([*directories, env.get("PATH", "")])
+            add_inventory(env, build_packages(env=env))
         if not env.get("PROTEUS_TEST_SESSION_STORAGE_MODULE"):
             if "PROTEUS_TEST_MODULE_BINARIES" in env:
                 storage = json.loads(env["PROTEUS_TEST_MODULE_BINARIES"])["session-storage"]
             else:
-                source = resolve("modules")
-                storage = json.loads(subprocess.check_output(
-                    [sys.executable, str(source / "package.py"), "--profile", "dev", "--package", "session-storage", "--print-artifacts"],
-                    cwd=source, env=env, text=True,
-                ))["session-storage"]
+                storage = build_fixture_package("session-storage", env)["session-storage"]
             env["PROTEUS_TEST_SESSION_STORAGE_MODULE"] = str(Path(storage).resolve())
         if env.get("PROTEUS_TEST_REFERENCE_MODULE"):
             path = Path(env["PROTEUS_TEST_REFERENCE_MODULE"]).resolve()

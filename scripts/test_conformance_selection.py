@@ -1,5 +1,7 @@
 """Runner-selection regression source; no Cargo or fixture process is started."""
 import json
+import sys
+import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -380,7 +382,7 @@ class ConformanceSelection(unittest.TestCase):
 
     def test_inventory_is_kept_for_inventory_targets_and_ambiguous_selection(self):
         for flags in (
-            *[spelling for name in ("config_profiles", "capability_environment", "module_swap")
+            *[spelling for name in ("config_profiles", "module_swap")
               for spelling in (["--test", name], [f"--test={name}"])],
             ["--test=model_*"],
             ["--test=*"],
@@ -401,6 +403,43 @@ class ConformanceSelection(unittest.TestCase):
                 self.assertIn("PROTEUS_TEST_MODULE_BINARIES", env)
                 self.assertIn("PROTEUS_TEST_REFERENCE_MODULE", env)
                 self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
+
+    def test_capability_environment_uses_only_the_skill_pack(self):
+        source = Path("/fixture/modules")
+        fixture = {"skill-pack": "/fixture/bin/skill-pack"}
+        for options in (["-p", "proteus-core", "--test", "capability_environment"],
+                        ["--package=proteus-core", "--test=capability_environment",
+                         "--offline", "--", "--nocapture"]):
+            with (self.subTest(options=options), patch.object(runner, "resolve", return_value=source),
+                  patch.object(runner.subprocess, "check_output", return_value=json.dumps(fixture)) as package):
+                command, packages, reference, env = self.invoke(options, {"PATH": "/original/bin"})
+                self.assertEqual(command, ["cargo", "test", "--locked", *options])
+                self.assertEqual((packages, reference), (0, 0))
+                self.assertEqual(json.loads(env["PROTEUS_TEST_MODULE_BINARIES"]), fixture)
+                self.assertEqual(env["PATH"], os.pathsep.join(["/fixture/bin", "/original/bin"]))
+                self.assertNotIn("PROTEUS_TEST_SESSION_STORAGE_MODULE", env)
+                self.assertNotIn("PROTEUS_TEST_REFERENCE_MODULE", env)
+                package.assert_called_once_with(
+                    [sys.executable, str(source / "package.py"), "--profile", "dev",
+                     "--package", "skill-pack", "--print-artifacts"], cwd=source, env=env, text=True)
+
+    def test_capability_environment_mixed_and_override_scopes_keep_the_inventory(self):
+        exact = ["-p", "proteus-core", "--test=capability_environment"]
+        for args, supplied in (
+            ([*exact, "--test=module_swap"], {}), ([*exact, "--lib"], {}),
+            ([*exact, "--unknown"], {}), (["full", "--test=capability_environment"], {}),
+            (["-p", "proteus-core", "--test=capability_*"], {}),
+            *((exact, {key: value}) for key, value in (
+                ("PROTEUS_MODULES_SOURCE", "/fixture/modules"),
+                ("PROTEUS_TEST_MODULE_BINARIES", "{}"),
+                ("PROTEUS_TEST_SESSION_STORAGE_MODULE", STORAGE),
+                ("PROTEUS_TEST_REFERENCE_MODULE", "/fixture/reference"))),
+        ):
+            with self.subTest(args=args, supplied=supplied), patch.object(Path, "is_file", return_value=True):
+                _, packages, reference, env = self.invoke(args, supplied)
+                self.assertEqual((packages, reference), (1, int("PROTEUS_TEST_REFERENCE_MODULE" not in supplied)))
+                self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
+                self.assertEqual(env["PROTEUS_TEST_REFERENCE_MODULE"], "/fixture/reference")
 
     def test_named_inventory_does_not_consume_a_positional_filter(self):
         options = ["-p", "proteus-core", "--test", "permission_modes",
