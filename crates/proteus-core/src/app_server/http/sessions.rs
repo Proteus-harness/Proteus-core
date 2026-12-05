@@ -22,7 +22,11 @@ use super::{
 use crate::app_server::{
     AppContextMapSnapshot, AppServerHandle, AppSessionActivity, AppSessionSummary, FullTranscript,
 };
-use proteus_contracts::app_protocol::{AppTranscriptPage, AppTranscriptTurns};
+use proteus_contracts::{
+    app_protocol::{AppTranscriptPage, AppTranscriptTurns},
+    contracts::ModelCallOrigin,
+    domain::{ModelRef, ModelUsageStatus, SessionUsageSnapshot},
+};
 
 pub(super) async fn session_summaries(
     state: &HttpAppState,
@@ -243,7 +247,7 @@ async fn project_usage_json<T: Send + 'static>(
 pub(super) async fn latest_usage_json(
     state: &HttpAppState,
     query: Option<&str>,
-) -> Result<serde_json::Value> {
+) -> Result<Option<LatestUsage>> {
     let [provider, model] = query_params(query, ["provider", "model"])?;
     anyhow::ensure!(
         provider.is_some() == model.is_some(),
@@ -255,16 +259,33 @@ pub(super) async fn latest_usage_json(
     .await
 }
 
-fn project_latest_usage(
-    snapshot: Option<&crate::domain::SessionUsageSnapshot>,
-    model: Option<(&str, &str)>,
-) -> serde_json::Value {
-    use crate::{contracts::ModelCallOrigin, domain::ModelUsageStatus};
-    use serde_json::json;
+#[derive(serde::Serialize)]
+pub(super) struct LatestUsage {
+    requests: Vec<LatestUsageRow>,
+}
 
-    let Some(snapshot) = snapshot else {
-        return serde_json::Value::Null;
-    };
+// Match the original insertion order (serde_json/preserve_order is enabled
+// by the pinned ACP dependency). Only the public subset is exposed.
+#[derive(serde::Serialize)]
+struct LatestUsageRow {
+    model: ModelRef,
+    origin: ModelCallOrigin,
+    status: ModelUsageStatus,
+    started_at_ms: i64,
+    finished_at_ms: i64,
+    usage: Option<LatestOutputUsage>,
+}
+
+#[derive(serde::Serialize)]
+struct LatestOutputUsage {
+    output_tokens: u32,
+}
+
+fn project_latest_usage(
+    snapshot: Option<&SessionUsageSnapshot>,
+    model: Option<(&str, &str)>,
+) -> Option<LatestUsage> {
+    let snapshot = snapshot?;
     let latest = snapshot
         .requests
         .iter()
@@ -279,14 +300,21 @@ fn project_latest_usage(
         // Same latest-finish and last-row tie rules as legacy clients.
         .max_by_key(|&(_, finish)| finish);
 
-    match latest {
-        Some((row, finish)) => json!({"requests":[{
-            "model": &row.model, "origin": row.origin, "status": row.status,
-            "started_at_ms": row.started_at_ms, "finished_at_ms": finish,
-            "usage": row.usage.as_ref().map(|usage| json!({"output_tokens": usage.output_tokens})),
-        }]}),
-        None => json!({"requests":[]}),
-    }
+    Some(LatestUsage {
+        requests: latest
+            .map(|(row, finish)| LatestUsageRow {
+                model: row.model.clone(),
+                origin: row.origin,
+                status: row.status,
+                started_at_ms: row.started_at_ms,
+                finished_at_ms: finish,
+                usage: row.usage.as_ref().map(|usage| LatestOutputUsage {
+                    output_tokens: usage.output_tokens,
+                }),
+            })
+            .into_iter()
+            .collect(),
+    })
 }
 
 pub(super) async fn history_page_json(
@@ -442,6 +470,13 @@ mod latest_usage_tests {
         }
     }
 
+    fn project_json(
+        snapshot: Option<&SessionUsageSnapshot>,
+        model: Option<(&str, &str)>,
+    ) -> serde_json::Value {
+        serde_json::to_value(project_latest_usage(snapshot, model)).unwrap()
+    }
+
     #[test]
     fn usage_projection_keeps_last_tie_and_unknown_usage_without_resending_history() {
         let previous = row("fixture", "model", 4, Some(500));
@@ -469,7 +504,7 @@ mod latest_usage_tests {
                 no_finish,
             ],
         };
-        let sample = project_latest_usage(Some(&snapshot), Some(("fixture", "model")));
+        let sample = project_json(Some(&snapshot), Some(("fixture", "model")));
         assert_eq!(
             sample,
             serde_json::json!({"requests":[{
@@ -477,14 +512,23 @@ mod latest_usage_tests {
                 "started_at_ms":4,"finished_at_ms":4,"usage":null
             }]})
         );
-        let selected = project_latest_usage(Some(&snapshot), Some(("fixture", "other")));
+        let body = serde_json::to_string(&project_latest_usage(
+            Some(&snapshot),
+            Some(("fixture", "model")),
+        ))
+        .unwrap();
+        assert_eq!(
+            body,
+            r#"{"requests":[{"model":{"provider":"fixture","model":"model"},"origin":"direct","status":"completed","started_at_ms":4,"finished_at_ms":4,"usage":null}]}"#
+        );
+        let selected = project_json(Some(&snapshot), Some(("fixture", "other")));
         assert_eq!(selected["requests"][0]["usage"]["output_tokens"], 0);
-        let all = project_latest_usage(Some(&snapshot), None);
+        let all = project_json(Some(&snapshot), None);
         assert_eq!(all["requests"][0]["model"]["provider"], "different");
         assert_eq!(
-            project_latest_usage(Some(&snapshot), Some(("absent", "model"))),
+            project_json(Some(&snapshot), Some(("absent", "model"))),
             serde_json::json!({"requests":[]})
         );
-        assert!(project_latest_usage(None, None).is_null());
+        assert!(project_json(None, None).is_null());
     }
 }
