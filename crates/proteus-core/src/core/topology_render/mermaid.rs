@@ -22,12 +22,13 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
         "classDef context fill:#161d2b,stroke:#808eaa,color:#e6e7ea",
         "classDef zone fill:transparent,stroke:#3a4358,color:#aab3c5",
     ] {
-        out.push_str(&format!("    {def}\n"));
+        writeln!(out, "    {def}").expect("writing to String cannot fail");
     }
 
     let config_id = ids.get("config");
-    out.push_str(&format!(
-        "    {config_id}([\"{}\"])\n",
+    writeln!(
+        out,
+        "    {config_id}([\"{}\"])",
         quoted_node_label(&format!(
             "config<br/>{}",
             if snapshot.profile.trim().is_empty() {
@@ -36,7 +37,8 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
                 snapshot.profile.as_str()
             }
         ))
-    ));
+    )
+    .expect("writing to String cannot fail");
     classes.push((config_id, "config"));
 
     let mut pipeline_slots = Vec::new();
@@ -54,10 +56,12 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
     for slot in &pipeline_slots {
         let id = ids.get(&format!("slot:{}", slot.id));
         let active = slot.active_module.as_deref().unwrap_or("missing");
-        out.push_str(&format!(
-            "        {id}[\"{}\"]\n",
+        writeln!(
+            out,
+            "        {id}[\"{}\"]",
             quoted_node_label(&format!("{}<br/>{active}", slot.id))
-        ));
+        )
+        .expect("writing to String cannot fail");
         classes.push((
             id,
             if slot.active_module.is_some() {
@@ -70,42 +74,32 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
     out.push_str("    end\n");
     classes.push(("sg_pipeline".to_owned(), "zone"));
 
-    let registered_tools = snapshot
-        .tools
-        .iter()
-        .filter(|tool| tool.registered)
-        .collect::<Vec<_>>();
+    let (registered_tools, unregistered_tools): (Vec<_>, Vec<_>) =
+        snapshot.tools.iter().partition(|tool| tool.registered);
     if !registered_tools.is_empty() {
         ids.alias("tools", "sg_registry");
-        out.push_str(&format!(
-            "    subgraph sg_registry[\"ToolRegistry · {} registered\"]\n",
+        writeln!(
+            out,
+            "    subgraph sg_registry[\"ToolRegistry · {} registered\"]",
             registered_tools.len()
-        ));
+        )
+        .expect("writing to String cannot fail");
         for tool in &registered_tools {
             let id = ids.get(&format!("tool:{}", tool.name));
-            out.push_str(&format!(
-                "        {id}[\"{}\"]\n",
-                quoted_node_label(&tool.name)
-            ));
+            writeln!(out, "        {id}[\"{}\"]", quoted_node_label(&tool.name))
+                .expect("writing to String cannot fail");
             classes.push((id, if tool.enabled { "tool" } else { "tooldisabled" }));
         }
         out.push_str("    end\n");
         classes.push(("sg_registry".to_owned(), "zone"));
     }
 
-    let unregistered_tools = snapshot
-        .tools
-        .iter()
-        .filter(|tool| !tool.registered)
-        .collect::<Vec<_>>();
     if !unregistered_tools.is_empty() {
         out.push_str("    subgraph sg_disabled[\"Provided · не в registry\"]\n");
         for tool in &unregistered_tools {
             let id = ids.get(&format!("tool:{}", tool.name));
-            out.push_str(&format!(
-                "        {id}[\"{}\"]\n",
-                quoted_node_label(&tool.name)
-            ));
+            writeln!(out, "        {id}[\"{}\"]", quoted_node_label(&tool.name))
+                .expect("writing to String cannot fail");
             classes.push((id, "tooldisabled"));
         }
         out.push_str("    end\n");
@@ -117,10 +111,12 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
         for slot in &backend_slots {
             let id = ids.get(&format!("slot:{}", slot.id));
             let active = slot.active_module.as_deref().unwrap_or("missing");
-            out.push_str(&format!(
-                "        {id}[\"{}\"]\n",
+            writeln!(
+                out,
+                "        {id}[\"{}\"]",
                 quoted_node_label(&format!("{}<br/>{active}", slot.id))
-            ));
+            )
+            .expect("writing to String cannot fail");
             classes.push((id, "backend"));
         }
         out.push_str("    end\n");
@@ -128,7 +124,7 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
     }
 
     for (id, class) in classes {
-        out.push_str(&format!("    class {id} {class}\n"));
+        writeln!(out, "    class {id} {class}").expect("writing to String cannot fail");
     }
 
     let mut edges = BTreeMap::<String, ()>::new();

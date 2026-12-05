@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::{self, Display, Write as _};
 
 use crate::core::{SlotTopology, TopologySnapshot};
@@ -25,8 +26,21 @@ pub(super) fn yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }
 
-pub(super) fn mermaid_label(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
+pub(super) fn mermaid_label(value: &str) -> Cow<'_, str> {
+    let mut escapes = value.match_indices(['\\', '"']);
+    let Some(first) = escapes.next() else {
+        return Cow::Borrowed(value);
+    };
+    let mut escaped = String::with_capacity(value.len() + 1);
+    let mut start = 0;
+    for (index, matched) in std::iter::once(first).chain(escapes) {
+        escaped.push_str(&value[start..index]);
+        escaped.push('\\');
+        escaped.push_str(matched);
+        start = index + matched.len();
+    }
+    escaped.push_str(&value[start..]);
+    Cow::Owned(escaped)
 }
 
 pub(super) fn plain_text(value: &str) -> impl Display + '_ {
