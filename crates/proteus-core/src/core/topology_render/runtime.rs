@@ -8,6 +8,11 @@ use super::helpers::{
 
 pub fn render_topology_runtime_path(snapshot: &TopologySnapshot) -> String {
     let mut out = String::new();
+    write_topology_runtime_path(snapshot, &mut out);
+    finish_plain_text(out)
+}
+
+pub(super) fn write_topology_runtime_path(snapshot: &TopologySnapshot, out: &mut String) {
     out.push_str("Proteus runtime path\n");
     writeln!(
         out,
@@ -31,12 +36,12 @@ pub fn render_topology_runtime_path(snapshot: &TopologySnapshot) -> String {
             .expect("writing to String cannot fail");
     }
 
-    write_ordered_hooks(&mut out, &snapshot.hooks);
+    write_ordered_hooks(out, &snapshot.hooks);
     out.push_str("\nActive product path\n");
-    render_runtime_slot(snapshot, "workflow", "turn loop", &mut out);
-    render_runtime_slot(snapshot, "context", "context build", &mut out);
-    render_runtime_slot(snapshot, "model", "model call", &mut out);
-    render_runtime_slot(snapshot, "policy", "approval gate", &mut out);
+    render_runtime_slot(snapshot, "workflow", "turn loop", out);
+    render_runtime_slot(snapshot, "context", "context build", out);
+    render_runtime_slot(snapshot, "model", "model call", out);
+    render_runtime_slot(snapshot, "policy", "approval gate", out);
     writeln!(
         out,
         "  tools           -> ToolRegistry             [{} registered, {} enabled]",
@@ -57,8 +62,6 @@ pub fn render_topology_runtime_path(snapshot: &TopologySnapshot) -> String {
             .expect("writing to String cannot fail");
         }
     }
-
-    finish_plain_text(out)
 }
 
 pub fn render_topology_runtime_mermaid(snapshot: &TopologySnapshot) -> String {

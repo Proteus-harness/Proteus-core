@@ -1,9 +1,11 @@
+use std::fmt::{self, Display, Write as _};
+
 use crate::core::TopologySnapshot;
 
 use super::{
     helpers::{ordered_slots, yes_no},
-    map::render_topology_map,
-    runtime::render_topology_runtime_path,
+    map::write_topology_map,
+    runtime::write_topology_runtime_path,
 };
 
 pub fn render_topology_markdown(snapshot: &TopologySnapshot) -> String {
@@ -31,14 +33,10 @@ pub fn render_topology_markdown(snapshot: &TopologySnapshot) -> String {
         md_code_span(&snapshot.hooks.join(" -> "))
     ));
     out.push_str("\n## Runtime Path\n\n");
-    out.push_str("```text\n");
-    out.push_str(&render_topology_runtime_path(snapshot));
-    out.push_str("\n```\n");
+    write_plain_block(&mut out, |out| write_topology_runtime_path(snapshot, out));
 
     out.push_str("\n## Diagnostic Map\n\n");
-    out.push_str("```text\n");
-    out.push_str(&render_topology_map(snapshot));
-    out.push_str("\n```\n");
+    write_plain_block(&mut out, |out| write_topology_map(snapshot, out));
 
     out.push_str("\n## Active Slots\n\n");
     out.push_str("| Slot | Active Module | Source | Responsibility |\n");
@@ -56,28 +54,32 @@ pub fn render_topology_markdown(snapshot: &TopologySnapshot) -> String {
             })
             .map(|module| module.source.kind())
             .unwrap_or("-");
-        out.push_str(&format!(
-            "| {} | {} | {} | {} |\n",
+        writeln!(
+            out,
+            "| {} | {} | {} | {} |",
             md_cell(&slot.id),
             md_cell(active),
             md_cell(source),
             md_cell(&slot.responsibility)
-        ));
+        )
+        .expect("writing to a String cannot fail");
     }
 
     out.push_str("\n## Tools\n\n");
     out.push_str("| Tool | Safety | Source | Enabled | Registered | Description |\n");
     out.push_str("|---|---|---|---|---|---|\n");
     for tool in &snapshot.tools {
-        out.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} |\n",
+        writeln!(
+            out,
+            "| {} | {} | {} | {} | {} | {} |",
             md_cell(&tool.name),
             md_cell(&tool.safety),
             md_cell(&tool.source),
             yes_no(tool.enabled),
             yes_no(tool.registered),
             md_cell(&tool.description)
-        ));
+        )
+        .expect("writing to a String cannot fail");
     }
 
     out.push_str("\n## Warnings\n\n");
@@ -85,33 +87,56 @@ pub fn render_topology_markdown(snapshot: &TopologySnapshot) -> String {
         out.push_str("(none)\n");
     } else {
         for warning in &snapshot.warnings {
-            out.push_str(&format!(
-                "- {} {}\n",
+            writeln!(
+                out,
+                "- {} {}",
                 md_code_span(&warning.severity),
                 md_cell(&warning.message)
-            ));
+            )
+            .expect("writing to a String cannot fail");
         }
     }
 
+    out.shrink_to_fit();
     out
 }
 
-fn md_cell(value: &str) -> String {
-    let value = value.trim();
-    let mut escaped = String::with_capacity(value.len());
-    let mut chars = value.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\r' => {
-                chars.next_if_eq(&'\n');
-                escaped.push(' ');
+fn write_plain_block(out: &mut String, append: impl FnOnce(&mut String)) {
+    out.push_str("```text\n");
+    let start = out.len();
+    append(out);
+    // Match the standalone plain-text renderer without trimming previous Markdown.
+    out.truncate(start + out[start..].trim_end().len());
+    out.push_str("\n```\n");
+}
+
+fn md_cell(value: &str) -> impl Display + '_ {
+    struct MarkdownCell<'a>(&'a str);
+
+    impl Display for MarkdownCell<'_> {
+        fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let text = self.0.trim();
+            let mut start = 0;
+            for (i, byte) in text.bytes().enumerate() {
+                let suffix = match byte {
+                    b'|' => "\\|",
+                    b'\n' if i > 0 && text.as_bytes()[i - 1] == b'\r' => {
+                        start = i + 1;
+                        continue;
+                    }
+                    b'\r' | b'\n' => " ",
+                    _ => continue,
+                };
+                // Every separator is ASCII, so these offsets preserve UTF-8.
+                out.write_str(&text[start..i])?;
+                out.write_str(suffix)?;
+                start = i + 1;
             }
-            '\n' => escaped.push(' '),
-            '|' => escaped.push_str("\\|"),
-            ch => escaped.push(ch),
+            out.write_str(&text[start..])
         }
     }
-    escaped
+
+    MarkdownCell(value)
 }
 
 fn md_code_span(value: &str) -> String {
@@ -152,7 +177,7 @@ mod markdown_cell_tests {
     fn one_cell_flattens_each_logical_line_break_once() {
         for br in ["\n", "\r\n", "\r"] {
             assert_eq!(
-                md_cell(&format!(" first|part{br}{br}last ")),
+                md_cell(&format!(" first|part{br}{br}last ")).to_string(),
                 "first\\|part  last"
             );
         }

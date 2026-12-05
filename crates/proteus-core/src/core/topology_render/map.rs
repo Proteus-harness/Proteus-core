@@ -11,6 +11,11 @@ use super::helpers::{
 
 pub fn render_topology_map(snapshot: &TopologySnapshot) -> String {
     let mut out = String::new();
+    write_topology_map(snapshot, &mut out);
+    finish_plain_text(out)
+}
+
+pub(super) fn write_topology_map(snapshot: &TopologySnapshot, out: &mut String) {
     out.push_str("Proteus topology map\n");
     writeln!(
         out,
@@ -26,7 +31,7 @@ pub fn render_topology_map(snapshot: &TopologySnapshot) -> String {
             .expect("writing to String cannot fail");
     }
 
-    write_ordered_hooks(&mut out, &snapshot.hooks);
+    write_ordered_hooks(out, &snapshot.hooks);
     out.push_str("\nRuntime path\n");
     let slots = ordered_slots(snapshot);
     for slot in slots.iter().filter(|slot| slot.active_module.is_some()) {
@@ -59,7 +64,7 @@ pub fn render_topology_map(snapshot: &TopologySnapshot) -> String {
             slot.id, active, source, requirement
         )
         .expect("writing to String cannot fail");
-        write_module_alternatives(&mut out, snapshot, &slot.id, active);
+        write_module_alternatives(out, snapshot, &slot.id, active);
         out.push('\n');
     }
 
@@ -118,8 +123,6 @@ pub fn render_topology_map(snapshot: &TopologySnapshot) -> String {
             .expect("writing to String cannot fail");
         }
     }
-
-    finish_plain_text(out)
 }
 
 fn write_module_alternatives(
