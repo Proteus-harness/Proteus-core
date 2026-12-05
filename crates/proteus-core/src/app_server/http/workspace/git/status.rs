@@ -145,7 +145,7 @@ pub(crate) fn changes(root: &Path) -> Result<Changes> {
     let head = scan.head_oid.as_deref();
     let snapshot_head = head
         .filter(|oid| matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()));
-    stats::annotate(root, &mut scan.entries, snapshot_head)?;
+    stats::annotate(root, &mut scan.entries, snapshot_head, scan.truncated)?;
     for entry in &mut scan.entries {
         entry.revision = revision::token(root, &entry.path, scan.head_oid.as_deref(), &entry.index);
     }
@@ -412,7 +412,7 @@ mod tests {
             .context("status must record HEAD")?;
         run(root, &["commit", "-qm", "second"])?.checked("commit")?;
 
-        stats::annotate(root, &mut scan.entries, Some(captured))?;
+        stats::annotate(root, &mut scan.entries, Some(captured), scan.truncated)?;
         assert_eq!(scan.entries.len(), 1);
         assert_eq!(scan.entries[0].added, Some(1));
         assert_eq!(scan.entries[0].deleted, Some(0));
@@ -422,7 +422,7 @@ mod tests {
             serde_json::to_value(head_commit(root)?)?["summary"],
             "second"
         );
-        stats::annotate(root, &mut scan.entries, None)?;
+        stats::annotate(root, &mut scan.entries, None, scan.truncated)?;
         assert_eq!(scan.entries[0].added, None);
         Ok(())
     }

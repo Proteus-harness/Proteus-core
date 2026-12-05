@@ -2,7 +2,7 @@
 //! reads of untracked files.
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::{ErrorKind, Read},
     path::Path,
@@ -25,7 +25,12 @@ const MAX_UNTRACKED_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
 pub(super) type LineCounts = Option<(u64, u64)>;
 
 /// Fills `added`/`deleted` of entries from the work tree against HEAD.
-pub(super) fn annotate(root: &Path, entries: &mut [Change], head: Option<&str>) -> Result<()> {
+pub(super) fn annotate(
+    root: &Path,
+    entries: &mut [Change],
+    head: Option<&str>,
+    truncated: bool,
+) -> Result<()> {
     // An empty view or one with only untracked files cannot use numstat.
     let output = if entries.iter().all(Change::untracked) {
         None
@@ -35,7 +40,22 @@ pub(super) fn annotate(root: &Path, entries: &mut [Change], head: Option<&str>) 
     let counts = output
         .as_ref()
         .filter(|output| output.success || output.truncated)
-        .map(|output| parse_numstat(&output.bytes))
+        .map(|output| {
+            if truncated {
+                // Numstat can describe far more paths than the bounded status reply.
+                // Keep Git's full diff for rename detection; retain only visible rows.
+                let mut paths = HashSet::with_capacity(entries.len());
+                paths.extend(
+                    entries
+                        .iter()
+                        .filter(|entry| !entry.untracked())
+                        .map(|entry| entry.path.as_str()),
+                );
+                parse_matching_numstat(&output.bytes, |path| paths.contains(path))
+            } else {
+                parse_numstat(&output.bytes)
+            }
+        })
         .unwrap_or_default();
     let mut budget = MAX_UNTRACKED_TOTAL_BYTES;
     for entry in entries {
@@ -80,6 +100,13 @@ fn tracked_numstat(root: &Path, head: Option<&str>) -> Result<Output> {
 
 /// `-z` numstat keyed by the new path; a record cut at the output cap is dropped.
 pub(super) fn parse_numstat(bytes: &[u8]) -> HashMap<Cow<'_, str>, LineCounts> {
+    parse_matching_numstat(bytes, |_| true)
+}
+
+fn parse_matching_numstat(
+    bytes: &[u8],
+    mut include: impl FnMut(&str) -> bool,
+) -> HashMap<Cow<'_, str>, LineCounts> {
     let mut counts = HashMap::new();
     let mut records = complete_records(bytes);
     while let Some(record) = records.next() {
@@ -101,6 +128,9 @@ pub(super) fn parse_numstat(bytes: &[u8]) -> HashMap<Cow<'_, str>, LineCounts> {
         } else {
             Cow::Borrowed(path)
         };
+        if !include(path.as_ref()) {
+            continue;
+        }
         let lines = added.parse().ok().zip(deleted.parse().ok());
         counts.insert(path, lines);
     }
@@ -149,6 +179,16 @@ fn count_text_lines(mut input: impl Read) -> LineCounts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limited_numstat_keeps_last_counts_and_complete_rename_destinations() {
+        let bytes = b"2\t1\tvisible\x003\t4\texcluded\x00-\t-\tvisible\x005\t6\t\x00old\x00new\x007\t8\tcut";
+        let limited =
+            parse_matching_numstat(bytes, |path| matches!(path, "visible" | "new" | "cut"));
+        assert_eq!(limited.len(), 2);
+        assert_eq!(limited.get("visible"), Some(&None));
+        assert_eq!(limited.get("new"), Some(&Some((5, 6))));
+    }
 
     #[test]
     fn numstat_borrows_valid_paths_and_keeps_lossy_rename_and_truncation_rules() {
