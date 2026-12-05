@@ -1,9 +1,11 @@
 //! Cached display state is reconciled before its first execution, under the
 //! existing OS writer lease. A read-only background refresh never takes it.
-use crate::core::{
-    model_context::ModelContextState,
-    session_journal::{JournalResumeState, ValidatedJournalRead},
-    session_read_cache::SourceFingerprint,
+use crate::{
+    contracts::StorageResumeState,
+    core::{
+        model_context::ModelContextState, session_journal::ValidatedJournalRead,
+        session_read_cache::SourceFingerprint,
+    },
 };
 
 use super::AgentRuntime;
@@ -74,22 +76,28 @@ impl AgentRuntime {
         Ok(Some(read))
     }
 
-    async fn apply_resumed_state(&self, state: JournalResumeState) {
+    async fn apply_resumed_state(&self, state: StorageResumeState) {
         let mut history = self.session.history.lock().await;
         let mut model_context = self.session.model_context.lock().await;
         self.session
             .history_count
-            .store(state.history.len(), std::sync::atomic::Ordering::SeqCst);
+            .store(
+                state.conversation.messages.len(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
         // The writer owns validation history; this is the sole additional owned
         // history for execution. No raw projection or third copy is created.
-        *history = state.history;
-        *model_context = ModelContextState::from_snapshot(state.model_context);
+        *history = state.conversation.messages;
+        *model_context = ModelContextState::from_snapshot(state.conversation.model_context);
         self.session
             .history_resident
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.session
             .history_revision
-            .store(state.history_revision, std::sync::atomic::Ordering::SeqCst);
+            .store(
+                state.conversation.revision.history_revision,
+                std::sync::atomic::Ordering::SeqCst,
+            );
         *self.session.history_turn.lock().await = state.last_history_turn;
         *self.session.interrupted_turns.lock().await = state.interrupted_turns;
         #[cfg(feature = "memory-diagnostics")]

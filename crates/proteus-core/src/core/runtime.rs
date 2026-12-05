@@ -391,9 +391,14 @@ impl AgentRuntime {
                         })?.map_err(|recovery| {
                             anyhow::anyhow!("{error:#}; additionally failed to recover history after clear: {recovery:#}")
                         })?;
-                        history::refresh_committed_history(&mut *session.history.lock().await, state.history)?;
+                        history::refresh_committed_history(
+                            &mut *session.history.lock().await,
+                            state.conversation.messages,
+                        )?;
                         *session.model_context.lock().await =
-                            super::model_context::ModelContextState::from_snapshot(state.model_context);
+                            super::model_context::ModelContextState::from_snapshot(
+                                state.conversation.model_context,
+                            );
                         *session.history_turn.lock().await = state.last_history_turn;
                         *session.interrupted_turns.lock().await = state.interrupted_turns;
                         return Err(error);

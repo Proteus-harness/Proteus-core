@@ -30,9 +30,13 @@ impl RemoteSessionStore {
                 &mut snapshot,
                 previous.cursor.as_ref().expect("filtered cursor"),
                 baseline,
-                state.history.len(),
+                state.conversation.messages.len(),
             )?
-            && state.history.len().checked_sub(previous.conversation.rows)
+            && state
+                .conversation
+                .messages
+                .len()
+                .checked_sub(previous.conversation.rows)
                 == Some(suffix.conversation_appended)
         {
             let publish = || {
@@ -43,17 +47,23 @@ impl RemoteSessionStore {
                 let mut next = previous.with_usage(&state.usage);
                 let previous_source = std::mem::replace(&mut next.source, source.clone());
                 let common_prefix = next.transcript.rows;
-                next.summary = cache::summary(self, &state.history).ok()?;
-                next.prefix = display_prefix(&mut snapshot, &state.history)
+                next.summary = cache::summary(self, &state.conversation.messages).ok()?;
+                next.prefix = display_prefix(&mut snapshot, &state.conversation.messages)
                     .ok()
                     .and_then(|index| cache::write_prefix(self, &source, &index));
-                next.revision = state.history_revision;
-                next.context_summary = crate::core::summarize_context_history(&state.history);
-                next.conversation =
-                    cache::extend_known_section(self, &source, next.conversation, &state.history)?;
+                next.revision = state.conversation.revision.history_revision;
+                next.context_summary =
+                    crate::core::summarize_context_history(&state.conversation.messages);
+                next.conversation = cache::extend_known_section(
+                    self,
+                    &source,
+                    next.conversation,
+                    &state.conversation.messages,
+                )?;
                 next.transcript =
                     cache::append_section(self, &source, next.transcript, &suffix.transcript)?;
-                next.context = cache::write_section(self, &source, &state.model_context)?;
+                next.context =
+                    cache::write_section(self, &source, &state.conversation.model_context)?;
                 next.cursor = Some(cursor.clone());
                 next.base = Some(AppTranscriptBase {
                     revision: previous_source.revision()?,
@@ -79,13 +89,13 @@ impl RemoteSessionStore {
         #[cfg(feature = "memory-diagnostics")]
         crate::memory_diagnostics::point("read_view.incremental.full_fallback", &[]);
         let transcript = full_renderer(&mut snapshot)?;
-        let prefix = display_prefix(&mut snapshot, &state.history)?;
+        let prefix = display_prefix(&mut snapshot, &state.conversation.messages)?;
         let model = SessionReadModel {
-            summary: cache::summary(self, &state.history)?,
+            summary: cache::summary(self, &state.conversation.messages)?,
             conversation: ConversationSnapshot {
-                revision: state.history_revision,
-                messages: state.history,
-                model_context: state.model_context,
+                revision: state.conversation.revision.history_revision,
+                messages: state.conversation.messages,
+                model_context: state.conversation.model_context,
             },
             transcript,
             usage: state.usage,

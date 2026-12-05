@@ -10,8 +10,8 @@ pub(crate) mod history_capture {
     pub(crate) use proteus_session_semantics::HistoryCapture;
 }
 pub(crate) use crate::core::session_store::remote::snapshot::{
-    RemoteJournalCursor as JournalReadCursor, RemoteJournalResumeState as JournalResumeState,
-    RemoteJournalSnapshot as JournalReadSnapshot, RemoteValidatedRead as ValidatedJournalRead,
+    RemoteJournalCursor as JournalReadCursor, RemoteJournalSnapshot as JournalReadSnapshot,
+    RemoteValidatedRead as ValidatedJournalRead,
 };
 // The default backend's existing archive constants remain descriptive, never a reader.
 pub const JOURNAL_FILE: &str = "journal.jsonl";

@@ -1,7 +1,7 @@
 //! Fixed-prefix typed cursors over the selected service, never filesystem paths.
 use super::*;
 use proteus_contracts::{
-    contracts::{StorageConversation, StorageHistoryPoint, StorageSnapshot},
+    contracts::{StorageConversation, StorageHistoryPoint, StorageResumeState, StorageSnapshot},
     storage::journal::{JournalKind, JournalRecord},
 };
 use serde::{Deserialize, Serialize};
@@ -221,31 +221,9 @@ impl Drop for RemoteJournalSnapshot {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct RemoteJournalResumeState {
-    pub history: Vec<CanonicalMessage>,
-    pub history_revision: u64,
-    pub interrupted_turns: Vec<proteus_contracts::contracts::WorkflowHistoryInterruption>,
-    pub model_context: Vec<proteus_contracts::contracts::ModelContextObservation>,
-    pub usage: proteus_contracts::domain::SessionUsageSnapshot,
-    pub last_history_turn: Option<TurnId>,
-}
-impl From<proteus_contracts::contracts::StorageResumeState> for RemoteJournalResumeState {
-    fn from(state: proteus_contracts::contracts::StorageResumeState) -> Self {
-        Self {
-            history: state.conversation.messages,
-            history_revision: state.conversation.revision.history_revision,
-            interrupted_turns: state.interrupted_turns,
-            model_context: state.conversation.model_context,
-            usage: state.usage,
-            last_history_turn: state.last_history_turn,
-        }
-    }
-}
-
 pub(crate) struct RemoteValidatedRead {
     source: RemoteJournalSnapshot,
-    resume: proteus_contracts::contracts::StorageResumeState,
+    resume: StorageResumeState,
     prefix_history_fingerprints: Option<Vec<[u8; 32]>>,
 }
 impl RemoteValidatedRead {
@@ -379,7 +357,7 @@ impl RemoteValidatedRead {
             validation.history_revision() == source.snapshot.revision.history_revision,
             "storage snapshot history revision mismatch"
         );
-        let resume = proteus_contracts::contracts::StorageResumeState {
+        let resume = StorageResumeState {
             last_history_turn: validation.last_history_turn(),
             interrupted_turns: validation.interrupted_turns(),
             conversation: StorageConversation {
@@ -426,10 +404,10 @@ impl RemoteValidatedRead {
     pub(crate) fn take_prefix_history_fingerprints(&mut self) -> Option<Vec<[u8; 32]>> {
         self.prefix_history_fingerprints.take()
     }
-    pub(crate) fn into_parts(self) -> (RemoteJournalSnapshot, RemoteJournalResumeState) {
-        (self.source, self.resume.into())
+    pub(crate) fn into_parts(self) -> (RemoteJournalSnapshot, StorageResumeState) {
+        (self.source, self.resume)
     }
-    pub(crate) fn into_resume_state(self) -> RemoteJournalResumeState {
-        self.resume.into()
+    pub(crate) fn into_resume_state(self) -> StorageResumeState {
+        self.resume
     }
 }

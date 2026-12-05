@@ -73,13 +73,13 @@ impl<T> SessionReadModel<T> {
     ) -> Result<Self> {
         let (mut snapshot, state) = read.into_parts();
         let transcript = render(&mut snapshot)?;
-        let prefix = display_prefix(&mut snapshot, &state.history)?;
+        let prefix = display_prefix(&mut snapshot, &state.conversation.messages)?;
         Ok(Self {
-            summary: cache::summary(store, &state.history)?,
+            summary: cache::summary(store, &state.conversation.messages)?,
             conversation: ConversationSnapshot {
-                revision: state.history_revision,
-                messages: state.history,
-                model_context: state.model_context,
+                revision: state.conversation.revision.history_revision,
+                messages: state.conversation.messages,
+                model_context: state.conversation.model_context,
             },
             transcript,
             usage: state.usage,
@@ -131,7 +131,7 @@ impl RemoteSessionStore {
         let (history, transcript, prefix, summary, revision, context, usage) = {
             let (mut snapshot, state) = read.into_parts();
             let mut history = StartupHistory::prepare(
-                state.history,
+                state.conversation.messages,
                 initial_open && paged && snapshot.has_compact_text_stage(),
             );
             #[cfg(feature = "memory-diagnostics")]
@@ -144,13 +144,13 @@ impl RemoteSessionStore {
             #[cfg(feature = "memory-diagnostics")]
             trace.sample("startup.display.prefix_ready", &[]);
             let summary = cache::summary_with(self, history.len(), || history.preview())?;
-            let context = state.model_context;
+            let context = state.conversation.model_context;
             (
                 history,
                 transcript,
                 prefix,
                 summary,
-                state.history_revision,
+                state.conversation.revision.history_revision,
                 context,
                 state.usage,
             )

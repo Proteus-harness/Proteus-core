@@ -2,7 +2,7 @@ use super::*;
 use proteus_contracts::{
     contracts::{
         ExecutionAttribution, SessionStorageFailure, StorageCommit, StorageRecordAttribution,
-        StorageRevision, StorageSnapshot, StorageWriterLease,
+        StorageResumeState, StorageRevision, StorageSnapshot, StorageWriterLease,
     },
     domain::new_record_id,
     storage::journal::{HistoryMutated, HistoryMutationKind, JournalEntry, JournalRecord},
@@ -422,15 +422,13 @@ impl RemoteSessionStore {
         drop(writer);
         Ok(self.snapshot()?.descriptor().revision.history_revision)
     }
-    pub(crate) async fn prepare_resume_state(
-        &self,
-    ) -> Result<super::snapshot::RemoteJournalResumeState> {
+    pub(crate) async fn prepare_resume_state(&self) -> Result<StorageResumeState> {
         self.transaction(|writer| {
             Box::pin(async move {
                 match writer.read_state(|lease| Request::Resume { lease }).await? {
                     Response::Resumed { state } => {
                         writer.revision = state.conversation.revision;
-                        Ok(state.into())
+                        Ok(state)
                     }
                     _ => bail!("storage returned an unexpected resume response"),
                 }
