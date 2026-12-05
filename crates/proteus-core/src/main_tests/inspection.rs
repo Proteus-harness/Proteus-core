@@ -183,7 +183,8 @@ fn cli_table_keeps_unicode_padding_and_empty_cells() {
             "ß   x   "
         )
     );
-    assert_eq!(render_table([""], &[]), "\n");
+    let empty_rows: [[String; 1]; 0] = [];
+    assert_eq!(render_table([""], &empty_rows), "\n");
 }
 
 #[test]

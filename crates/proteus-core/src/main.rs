@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     io::{self, IsTerminal, Write},
     path::PathBuf,
     time::Duration,
@@ -255,11 +256,16 @@ fn render_module_list(manifests: &[ModuleManifest]) -> String {
     let rows = manifests
         .iter()
         .map(|manifest| {
+            let capabilities = match manifest.capabilities.as_slice() {
+                [] => Cow::Borrowed(""),
+                [capability] => Cow::Borrowed(capability.as_str()),
+                many => Cow::Owned(many.join(",")),
+            };
             [
-                manifest.kind.as_str().to_owned(),
-                manifest.id.clone(),
-                manifest.capabilities.join(","),
-                manifest.description.clone().unwrap_or_default(),
+                Cow::Borrowed(manifest.kind.as_str()),
+                Cow::Borrowed(manifest.id.as_str()),
+                capabilities,
+                Cow::Borrowed(manifest.description.as_deref().unwrap_or_default()),
             ]
         })
         .collect::<Vec<_>>();
@@ -469,7 +475,7 @@ fn render_eval_report(report: &proteus_core::core::EvalReport) -> String {
     lines.join("\n")
 }
 
-fn render_table<const N: usize>(headers: [&str; N], rows: &[[String; N]]) -> String {
+fn render_table<const N: usize>(headers: [&str; N], rows: &[[impl AsRef<str>; N]]) -> String {
     let mut utf8_extra = Some(0usize);
     let mut measure_cell = |cell: &str| {
         let width = cell.chars().count();
@@ -479,7 +485,7 @@ fn render_table<const N: usize>(headers: [&str; N], rows: &[[String; N]]) -> Str
     let mut widths = headers.map(&mut measure_cell);
     for row in rows {
         for (width, cell) in widths.iter_mut().zip(row) {
-            *width = (*width).max(measure_cell(cell));
+            *width = (*width).max(measure_cell(cell.as_ref()));
         }
     }
 
