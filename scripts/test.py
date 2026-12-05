@@ -120,9 +120,10 @@ def main(args):
         and "PROTEUS_TEST_MODULE_BINARIES" not in env
     )
     prepare_fixtures = core and selected_test != "cli_dispatch"
-    if selected_test == "model_process" and not has_fixture_overrides(env):
-        # This integration target starts its source-controlled Python model.
-        # It does not bind the independent Storage or Reference fixtures.
+    if (selected_tests and set(selected_tests) <= {"cli_dispatch", "model_process"}
+            and not has_fixture_overrides(env)):
+        # These targets use Cargo's own CLI or their source-controlled Python
+        # model, alone or together. Neither needs the separate Modules checkout.
         prepare_fixtures = False
     if ((full_compile_scope or selected_test == "config_profiles")
             and compile_without_runtime_fixtures(args, env)):

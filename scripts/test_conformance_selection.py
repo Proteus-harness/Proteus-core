@@ -267,6 +267,25 @@ class ConformanceSelection(unittest.TestCase):
                 self.assertEqual((packages, reference), (0, 0))
                 self.assertFalse(any(key.startswith("PROTEUS_TEST_") for key in env))
 
+    def test_fixture_independent_targets_can_share_one_invocation(self):
+        pair = ["-p", "proteus-core", "--test=cli_dispatch", "--test=model_process"]
+        for args in (pair, ["--test", "model_process", "--test", "cli_dispatch",
+                          "--package=proteus-core", "--offline", "--", "--nocapture"]):
+            with (self.subTest(args=args),
+                  patch.object(runner, "resolve", side_effect=AssertionError("Modules checkout")),
+                  patch.object(runner.subprocess, "check_output", side_effect=AssertionError("Storage"))):
+                command, packages, reference, env = self.invoke(args)
+                self.assertEqual(command, ["cargo", "test", "--locked", *args])
+                self.assertEqual((packages, reference), (0, 0))
+                self.assertFalse(any(key.startswith("PROTEUS_TEST_") for key in env))
+        for args, overrides in ((pair, {"PROTEUS_MODULES_SOURCE": "explicit"}),
+                                ([*pair, "--test=module_swap"], {}),
+                                ([*pair, "--lib"], {})):
+            with self.subTest(args=args, overrides=overrides):
+                _, packages, reference, env = self.invoke(args, overrides)
+                self.assertEqual((packages, reference), (1, 1))
+                self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
+
     def test_model_process_mixed_and_unknown_scopes_keep_fixture_preparation(self):
         scope = ["-p", "proteus-core", "--test=model_process"]
         for args in (
