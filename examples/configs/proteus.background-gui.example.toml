@@ -1,0 +1,11 @@
+# Opt-in overlay. Set absolute paths before including it in a vision profile.
+[[tools.mcp_servers]]
+name = "background_gui"
+command = "python3"
+args = ["-B", "/absolute/path/to/Proteus-core/examples/mcp/background_gui.py", "--helper", "/absolute/path/to/background-gui/scripts/bgui.py"]
+env_allowlist = ["HOME", "PATH", "XDG_STATE_HOME", "XDG_CACHE_HOME", "PROTEUS_BACKGROUND_GUI_SESSION"]
+safety = "RunsCommands"
+supports_parallel_tool_calls = false
+timeout_ms = 20000
+# 1 MiB PNG + Base64 and MCP framing.
+max_response_bytes = 2097152

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::{
     contracts::{Tool, ToolContext, ToolRegistry, ToolSource},
     core::ConfiguredMcpServerConfig,
-    domain::{ToolCall, ToolResult, ToolSpec},
+    domain::{ToolCall, ToolContent, ToolResult, ToolSpec},
     process_adapters::mcp_server_process_spec,
 };
 
@@ -64,16 +64,8 @@ impl Tool for McpTool {
             .call_tool(remote_tool, args, timeout, ctx.cancellation)
             .await?;
         let is_error = result.is_error.unwrap_or(false);
-        let content_text = match result
-            .structured_content
-            .as_ref()
-            .filter(|content| !content.is_null())
-        {
-            // Pinned Codex serializes non-null structured content for the model,
-            // even when the server also supplies textual content.
-            Some(content) => serde_json::to_string(content)?,
-            None => render_mcp_content(&result.content)?,
-        };
+        let (content_text, images) =
+            project_mcp_content(result.structured_content.as_ref(), result.content)?;
         let error = is_error.then(|| content_text.clone());
         let metadata = json!({
             "tool": call.name,
@@ -85,7 +77,7 @@ impl Tool for McpTool {
             call.id.clone(),
             !is_error,
             content_text,
-            Vec::new(),
+            images,
             error,
             metadata,
         ))
@@ -159,15 +151,41 @@ fn mcp_server_host(server: &ConfiguredMcpServerConfig, cwd: &Path) -> Result<Arc
     )?))
 }
 
-fn render_mcp_content(items: &[ContentBlock]) -> Result<String> {
-    items
-        .iter()
-        .map(|item| match item.as_text() {
-            Some(text) => Ok(text.text.clone()),
-            None => serde_json::to_string(item).map_err(Into::into),
-        })
-        .collect::<Result<Vec<_>>>()
-        .map(|items| items.join("\n"))
+fn project_mcp_content(
+    structured: Option<&Value>,
+    items: Vec<ContentBlock>,
+) -> Result<(String, Vec<ToolContent>)> {
+    // Structured content replaces the text projection, not the image payloads.
+    let structured = structured.filter(|content| !content.is_null());
+    let mut output = structured
+        .map(serde_json::to_string)
+        .transpose()?
+        .unwrap_or_default();
+    let mut images = Vec::new();
+    let mut first = true;
+    for item in items {
+        match item {
+            ContentBlock::Image(image) => images.push(ToolContent::Image {
+                mime_type: image.mime_type,
+                data: image.data,
+            }),
+            item if structured.is_none() => {
+                let text = match item {
+                    ContentBlock::Text(text) => text.text,
+                    other => serde_json::to_string(&other)?,
+                };
+                if first {
+                    output = text;
+                    first = false;
+                } else {
+                    output.push('\n');
+                    output.push_str(&text);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((output, images))
 }
 
 #[cfg(test)]

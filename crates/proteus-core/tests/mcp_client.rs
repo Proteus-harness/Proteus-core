@@ -7,13 +7,17 @@ use std::{
 
 use proteus_contracts::{
     contracts::{CancellationToken, ExecutionAttribution, Tool, ToolContext},
-    domain::{ToolCall, ToolResult, ToolSafety, ToolSurface, new_call_id, new_execution_id},
+    domain::{
+        ToolCall, ToolContent, ToolResult, ToolSafety, ToolSurface, new_call_id, new_execution_id,
+    },
 };
 use proteus_core::core::{
     AppConfig, ConfiguredMcpServerConfig, ModuleCatalog, ProcessEnvironmentConfig,
 };
 use serde_json::{Value, json};
 
+#[path = "mcp_client/background_gui.rs"]
+mod background_gui;
 #[path = "mcp_client/discovery.rs"]
 mod discovery;
 #[cfg(target_os = "linux")]
@@ -146,6 +150,35 @@ async fn wait_for_delayed_write(fixture: &Fixture) -> String {
     })
     .await
     .expect("first MCP generation did not start the delayed write")
+}
+
+#[tokio::test]
+async fn image_results_keep_pixels_out_of_text_even_with_structured_content() {
+    let fixture = Fixture::new(2_000, None);
+    let registry = fixture.registry().expect("discover MCP tools");
+    let tool = fixture.tool(&registry, "echo");
+    for mode in ["image_only", "image_text", "image_structured"] {
+        let result = tool
+            .invoke(
+                &call("echo", json!({"label":mode,"mode":mode})),
+                context(CancellationToken::new(), fixture.dir.path()),
+            )
+            .await
+            .expect("MCP image result");
+        assert!(result.ok);
+        assert_eq!(
+            result.content,
+            [ToolContent::Image {
+                mime_type: "image/png".into(),
+                data: "aW1hZ2U=".into(),
+            }]
+        );
+        match mode {
+            "image_only" => assert!(result.output.is_empty()),
+            "image_text" => assert_eq!(result.output, "echo:image_text:generation:1"),
+            _ => assert_echo_output(&result, mode, 1),
+        }
+    }
 }
 
 #[tokio::test]

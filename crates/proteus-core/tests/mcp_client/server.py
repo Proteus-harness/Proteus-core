@@ -102,6 +102,14 @@ def call_tool(request_id, params):
             del payload["structuredContent"]
         elif mode == "empty_structured":
             payload["structuredContent"] = {}
+        elif mode in ("image_only", "image_text", "image_structured"):
+            if mode == "image_only":
+                payload["content"] = []
+            payload["content"].append({
+                "type": "image", "mimeType": "image/png", "data": "aW1hZ2U=",
+            })
+            if mode != "image_structured":
+                del payload["structuredContent"]
         result(request_id, payload)
     elif name == "fail":
         result(request_id, {

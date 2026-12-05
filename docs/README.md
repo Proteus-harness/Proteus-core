@@ -12,6 +12,7 @@
 | Написать или обновить расширение приложения | [Пакеты](https://github.com/Proteus-harness/Proteus-desktop-extensions/blob/main/README.md), [протокол расширений](https://github.com/Proteus-harness/Proteus-desktop-extensions/blob/main/PROTOCOL.md) |
 | Настроить профиль, модель и инструменты | [Конфигурация](guides/configuration.md) |
 | Отправить изображение и понять его хранение | [Вход с изображениями](guides/images.md) |
+| Смотреть и управлять отдельными тестовыми окнами на Linux | [Background GUI](guides/background-gui.md) |
 | Разобраться в устройстве и ответственности частей системы | [Архитектура](architecture/architecture.md) |
 | Разобрать возможности и ограничения исполнения вне чата | [Исполнение вне чата](architecture/execution-runtime.md) |
 | Понять, как собирается и обновляется агент | [План сборки](architecture/assembly-plan.md), [обновление во время работы](architecture/hot-swap.md) |
