@@ -367,7 +367,7 @@ pub(super) async fn history_turns_json(
     .map_err(|error| anyhow!("history turns task failed: {error}"))?
 }
 
-/// Read the same provisional tail as resume, without opening the journal.
+/// Read a provisional tail without checking the current journal source.
 pub(super) async fn cached_history_tail_json(
     state: &HttpAppState,
     query: Option<&str>,

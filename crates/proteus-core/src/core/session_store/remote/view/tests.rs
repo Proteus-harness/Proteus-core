@@ -170,14 +170,15 @@ fn published_view_rejects_displaced_head_and_rechecks_source_after_page_read() {
     backend.0.lock().unwrap().append_on_cache_read =
         Some(format!("display-data-{}", last_page.hash));
     assert!(cache::load_published_view(&store, &latest_header.source).is_none());
-    // A prepared display can intentionally use the saved view without claiming
-    // that it is still the current journal revision.
-    let (source, _) = cache::load_saved_view(&store).unwrap();
-    assert_eq!(source, latest_header.source);
+    assert!(cache::load_startup_view(&store).is_none());
+    assert_eq!(
+        store.saved_display_page().unwrap().revision,
+        latest_header.source.revision().unwrap()
+    );
 }
 
 #[test]
-fn stale_remote_view_is_display_only_and_old_revision_remains_coherent() {
+fn resume_projects_the_current_source_and_keeps_the_old_named_revision_coherent() {
     let (backend, store) = Backend::store();
     backend.append(75);
     let old = store.project_read_view(full, append).unwrap();
@@ -186,19 +187,15 @@ fn stale_remote_view_is_display_only_and_old_revision_remains_coherent() {
     assert!(store.fresh_read_model().is_none());
     assert!(store.saved_transcript_page(None, None).is_none());
     assert_eq!(store.saved_display_page().unwrap().total, 75);
-    let handles = backend.0.lock().unwrap().handles;
     let prepared = super::super::prepared::PreparedSession::from_dir(
         backend.clone(),
         store.session_dir().to_owned(),
     )
     .unwrap();
-    let (_, provisional, cached_source) = prepared
-        .into_display_view(|_| panic!("startup should use a bounded saved display page"))
-        .unwrap();
-    assert!(cached_source.is_some());
-    assert_eq!(provisional.transcript.len(), 50);
-    assert_eq!(backend.0.lock().unwrap().handles, handles);
-    store.project_read_view(full, append).unwrap();
+    let (_, current, cached_source) = prepared.into_display_view(full).unwrap();
+    assert!(cached_source.is_none());
+    assert_eq!(current.summary.message_count, 76);
+    assert_eq!(current.transcript.last().unwrap().text, "message-1-0");
     assert_eq!(store.saved_transcript(&revision).unwrap().len(), 75);
 }
 

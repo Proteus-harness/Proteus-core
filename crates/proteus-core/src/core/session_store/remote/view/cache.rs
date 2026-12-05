@@ -521,10 +521,13 @@ pub(super) fn load_published_view(
     (RemoteCacheSource::read(store).as_ref() == Some(expected)).then_some(view)
 }
 
-pub(super) fn load_saved_view(
+pub(super) fn load_startup_view(
     store: &RemoteSessionStore,
 ) -> Option<(RemoteCacheSource, SessionReadView)> {
-    read_saved_view(store, CheckedHeader::read(store, HEAD)?)
+    let (source, view) = read_saved_view(store, CheckedHeader::read(store, HEAD)?)?;
+    // Check after reading the tail: the journal can advance while the cache
+    // pages are loading. Resume must never start at a known-older revision.
+    (RemoteCacheSource::read(store).as_ref() == Some(&source)).then_some((source, view))
 }
 
 fn read_saved_view(

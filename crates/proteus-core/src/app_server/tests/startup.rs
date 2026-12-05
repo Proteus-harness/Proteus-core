@@ -90,7 +90,7 @@ async fn saved_startup_store(root: &Path, workspace: &Path, text: &str) -> Sessi
 
 #[cfg(unix)]
 #[tokio::test]
-async fn stale_saved_transcript_refreshes_through_the_session_stream_without_a_turn() {
+async fn first_session_snapshot_contains_the_latest_saved_turn_without_a_send() {
     let root = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let config = root.path().join("config.toml");
@@ -124,32 +124,22 @@ async fn stale_saved_transcript_refreshes_through_the_session_stream_without_a_t
     .await
     .unwrap();
     let mut stream = reopened.subscribe_session();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    let snapshot = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let AppServerEvent::SessionSnapshot { snapshot } = stream.recv().await.unwrap()
-                && snapshot
-                    .transcript
-                    .iter()
-                    .any(|message| message.text == "external update")
             {
-                break;
+                break snapshot;
             }
         }
     })
     .await
-    .expect("background refresh publishes a replacement snapshot");
+    .expect("startup publishes a snapshot");
+    assert_eq!(snapshot.transcript.last().unwrap().text, "external update");
     assert_eq!(
         reopened.runtime.history().await.unwrap(),
         store.load_messages().unwrap()
     );
     assert_eq!(std::fs::read(store.journal_path()).unwrap(), before);
-    let (_, _, cached_source) =
-        crate::core::PreparedSession::from_dir(store.storage_service(), store.session_dir().into())
-            .unwrap()
-            .into_display_view(|_| panic!("background refresh should persist the current view"))
-            .unwrap();
-    assert!(cached_source.is_some());
-    assert!(store.saved_transcript_page(None, None).is_some());
     reopened.shutdown().await;
 }
 
@@ -234,7 +224,7 @@ async fn clear_persists_empty_view_but_external_append_makes_it_a_resume_candida
         }
     })
     .await
-    .expect("externally populated session refreshes without a turn");
+    .expect("externally populated session opens without a turn");
     reopened.shutdown().await;
 }
 

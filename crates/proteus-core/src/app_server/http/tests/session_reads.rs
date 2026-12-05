@@ -3,6 +3,17 @@ use super::*;
 #[cfg(unix)]
 #[tokio::test]
 async fn streamed_resume_sends_cold_history_before_admitting_the_session() {
+    assert_streamed_resume_history(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn streamed_resume_replaces_stale_cache_before_showing_history() {
+    assert_streamed_resume_history(true).await;
+}
+
+#[cfg(unix)]
+async fn assert_streamed_resume_history(stale_cache: bool) {
     use proteus_contracts::app_protocol::http::ResumeUpdate;
 
     let (state, server, root) = test_state().await;
@@ -13,6 +24,30 @@ async fn streamed_resume_sends_cold_history_before_admitting_the_session() {
         crate::domain::new_session_id(),
     )
     .unwrap();
+    if stale_cache {
+        store
+            .append_history(
+                crate::domain::new_thread_id(),
+                None,
+                &[crate::model_standard::CanonicalMessage::text(
+                    crate::model_standard::MessageRole::User,
+                    "old cached history",
+                )],
+            )
+            .await
+            .unwrap();
+        let response = route_request(
+            state.clone(),
+            authed_get_request(&format!(
+                "/history/page?session_dir={}",
+                store.session_dir().display()
+            )),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(store.saved_display_page().unwrap().total, 1);
+    }
     store
         .append_history(
             crate::domain::new_thread_id(),
@@ -24,7 +59,7 @@ async fn streamed_resume_sends_cold_history_before_admitting_the_session() {
         )
         .await
         .unwrap();
-    assert!(store.saved_display_page().is_none());
+    assert_eq!(store.saved_display_page().is_some(), stale_cache);
     let before = std::fs::read(store.journal_path()).unwrap();
     let request = Request::post("/resume/stream")
         .header(AUTHORIZATION, "Bearer session-secret")
@@ -45,8 +80,8 @@ async fn streamed_resume_sends_cold_history_before_admitting_the_session() {
         panic!("expected an initial history page");
     };
     assert_eq!(session_dir, store.session_dir());
-    assert_eq!((page.start, page.total), (0, 1));
-    assert_eq!(page.messages[0].text, "cold streamed history");
+    assert_eq!(page.messages.last().unwrap().text, "cold streamed history");
+    assert_eq!((page.start, page.total), (0, 1 + usize::from(stale_cache)));
     assert!(state.server_for_session_dir(&session_dir).await.is_none());
     let done = body.frame().await.unwrap().unwrap().into_data().unwrap();
     assert!(

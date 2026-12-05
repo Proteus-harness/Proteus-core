@@ -1,4 +1,4 @@
-//! Startup uses disposable display pages provisionally until strict continuation.
+//! Startup uses source-checked display pages without opening a writer.
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -24,7 +24,7 @@ enum PreparedHistory {
 impl PreparedSession {
     pub(crate) fn from_dir(service: StorageService, session_dir: PathBuf) -> Result<Self> {
         let store = RemoteSessionStore::open(service, session_dir)?;
-        if let Some((source, view)) = store.saved_read_view() {
+        if let Some((source, view)) = store.cached_startup_view() {
             return Ok(Self {
                 store,
                 history: PreparedHistory::Cached(source, view),
@@ -131,16 +131,7 @@ pub(crate) fn prepare_latest_workspace_session(
     candidates.shrink_to_fit();
     order_startup_candidates(&mut candidates);
     for StartupCandidate { path, .. } in candidates {
-        let prepared = PreparedSession::from_dir(service.clone(), path.clone()).and_then(|prepared| {
-            // An empty saved page can predate an external append. Check the
-            // current journal before deciding to skip this candidate.
-            if matches!(&prepared.history, PreparedHistory::Cached(_, view) if view.summary.message_count == 0) {
-                PreparedSession::validate_display(prepared.store)
-            } else {
-                Ok(prepared)
-            }
-        });
-        match prepared {
+        match PreparedSession::from_dir(service.clone(), path.clone()) {
             Ok(prepared) if prepared.message_count() > 0 => return Ok(Some(prepared)),
             Ok(_) => {}
             Err(error) => eprintln!(
