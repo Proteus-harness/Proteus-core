@@ -1,10 +1,11 @@
 use super::{ProcessExportClient, ProcessExportConfig};
 use crate::contracts::{
-    HookHandler, HookHost, HookInput, HookResponse, PROCESS_HOOK_CONTRACT_VERSION,
-    PROCESS_HOOK_INVOKE_METHOD, ProcessHookResponse,
+    HOOK_SHARED_CONTEXT_MESSAGES_FEATURE, HookEvent, HookHandler, HookHost, HookInput,
+    HookResponse, PROCESS_HOOK_CONTRACT_VERSION, PROCESS_HOOK_INVOKE_METHOD, ProcessHookResponse,
 };
 use anyhow::Result;
 use async_trait::async_trait;
+use serde::Serialize;
 
 use std::{path::Path, sync::Arc};
 
@@ -35,12 +36,30 @@ impl ProcessHookAdapter {
 }
 #[async_trait]
 impl HookHandler for ProcessHookAdapter {
-    async fn invoke(&self, input: HookInput, host: Arc<dyn HookHost>) -> Result<HookResponse> {
+    async fn invoke(&self, mut input: HookInput, host: Arc<dyn HookHost>) -> Result<HookResponse> {
+        let reuse_input_messages = match &mut input.event {
+            HookEvent::BeforeContext { input, output, .. }
+                if !host.is_cancelled()
+                    && !output.changed
+                    && !output.messages.is_empty()
+                    && output.messages == input.messages
+                    && self
+                        .client
+                        .supports_feature(HOOK_SHARED_CONTEXT_MESSAGES_FEATURE) =>
+            {
+                output.messages = Vec::new();
+                Some(true)
+            }
+            _ => None,
+        };
         let response: ProcessHookResponse = self
             .client
             .invoke_with_dispatcher_and_cancel_check(
                 PROCESS_HOOK_INVOKE_METHOD,
-                &input,
+                &HookInvocation {
+                    input: &input,
+                    reuse_input_messages,
+                },
                 Arc::new(super::operation_host::OperationHost::Hook(host.clone())),
                 move || host.is_cancelled(),
             )
@@ -48,6 +67,14 @@ impl HookHandler for ProcessHookAdapter {
             .map_err(decode_hook_failure)?;
         Ok(response.result)
     }
+}
+
+#[derive(Serialize)]
+struct HookInvocation<'a> {
+    #[serde(flatten)]
+    input: &'a HookInput,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reuse_input_messages: Option<bool>,
 }
 
 fn decode_hook_failure(error: anyhow::Error) -> anyhow::Error {
@@ -71,5 +98,102 @@ fn decode_hook_failure(error: anyhow::Error) -> anyhow::Error {
     match serde_json::from_value::<crate::model_standard::ModelFailure>(data) {
         Ok(failure) => failure.into(),
         Err(invalid) => anyhow::anyhow!("invalid hook model failure: {invalid}"),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::{
+        contracts::{
+            ContextPreparationInput, ContextPreparationOutput, ConversationSnapshot,
+            ExecutionAttribution,
+        },
+        domain::{ToolCall, ToolResult, new_execution_id},
+        model_standard::{
+            CanonicalMessage, CanonicalModelRequest, CanonicalModelResponse, MessageRole,
+        },
+        process_adapters::{ProcessComponentConfig, ProcessComponentLauncher},
+    };
+    use proteus_module_protocol::ProcessExportBinding;
+    use serde_json::json;
+
+    struct NoCallbacks;
+
+    #[async_trait]
+    impl HookHost for NoCallbacks {
+        async fn complete_model(&self, _: CanonicalModelRequest) -> Result<CanonicalModelResponse> {
+            panic!("fixture does not request models");
+        }
+
+        async fn execute_tool(&self, _: ToolCall) -> Result<ToolResult> {
+            panic!("fixture does not request tools");
+        }
+    }
+
+    #[tokio::test]
+    async fn unchanged_context_crosses_the_default_frame_budget_without_a_duplicate() {
+        let workspace = tempfile::tempdir().unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/process_hook.py");
+        for (mode, bytes, changed, frame_bytes) in [
+            ("shared_context", 3 * 1024 * 1024, false, 8 * 1024 * 1024),
+            ("shared_context", 9 * 1024 * 1024, false, 32 * 1024 * 1024),
+            ("shared_context", 64, true, 8 * 1024 * 1024),
+            ("legacy_context", 64, false, 8 * 1024 * 1024),
+        ] {
+            let config: ProcessComponentConfig = serde_json::from_value(json!({
+                "command": "python3",
+                "args": [fixture, mode, "fixture", "hook-fixture"],
+                "transport": {"max_frame_bytes": frame_bytes},
+                "exports": {"hook": {"fixture": {}}}
+            }))
+            .unwrap();
+            let binding = ProcessExportBinding::new(
+                "hook",
+                "fixture",
+                PROCESS_HOOK_CONTRACT_VERSION,
+                json!({}),
+            )
+            .unwrap();
+            let launcher =
+                ProcessComponentLauncher::new("hook-fixture", config, vec![binding]).unwrap();
+            let adapter = ProcessHookAdapter::new(
+                launcher.export("hook", "fixture").unwrap(),
+                workspace.path(),
+                5_000,
+            )
+            .unwrap();
+            let messages = vec![CanonicalMessage::text(MessageRole::User, "x".repeat(bytes))];
+            let output = if changed {
+                ContextPreparationOutput::changed(
+                    vec![CanonicalMessage::text(
+                        MessageRole::Assistant,
+                        "transformed",
+                    )],
+                    None,
+                )
+            } else {
+                ContextPreparationOutput::unchanged(messages.clone())
+            };
+            let input = HookInput {
+                event: HookEvent::BeforeContext {
+                    input: ContextPreparationInput::new(messages.clone(), None),
+                    output,
+                    model_capabilities: None,
+                    target: None,
+                },
+                attribution: ExecutionAttribution::detached(new_execution_id()),
+                cwd: workspace.path().into(),
+                conversation: Some(ConversationSnapshot {
+                    revision: 1,
+                    messages,
+                    model_context: vec![],
+                }),
+            };
+            assert!(matches!(
+                adapter.invoke(input, Arc::new(NoCallbacks)).await.unwrap(),
+                HookResponse::Continue
+            ));
+        }
     }
 }

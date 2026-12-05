@@ -46,6 +46,7 @@ network = false
 
 [components.reference-compact]
 command = "proteus-codex-context-preparation-module"
+transport.max_frame_bytes = 33554432
 release_when_idle = true
 cwd = "/usr"
 

@@ -14,6 +14,7 @@ use std::{path::PathBuf, sync::Arc};
 pub const PROCESS_HOOK_CONTRACT_VERSION: &str = "v8";
 pub const HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE: &str =
     "hook.context_preparation_diagnostics.v1";
+pub const HOOK_SHARED_CONTEXT_MESSAGES_FEATURE: &str = "hook_shared_context_messages_v1";
 pub const PROCESS_HOOK_INVOKE_METHOD: &str = "hook.invoke";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

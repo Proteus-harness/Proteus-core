@@ -70,6 +70,10 @@ impl ComponentTransportConfig {
         options.max_outbound_frame_bytes = self.max_frame_bytes;
         options.max_inbound_frame_bytes = self.max_frame_bytes;
         options.data_writer_byte_capacity = options.data_writer_byte_capacity.max(aggregate);
+        if self.max_frame_bytes > DEFAULT_COMPONENT_MAX_FRAME_BYTES {
+            options.control_writer_byte_capacity =
+                options.control_writer_byte_capacity.max(aggregate);
+        }
         options.receive_limits = ReceiveLimits::new(
             options.receive_limits.max_buffered_frames(),
             options.receive_limits.max_buffered_bytes().max(aggregate),
@@ -97,6 +101,7 @@ mod tests {
         .apply(defaults)
         .unwrap();
         assert_eq!(raised.max_outbound_frame_bytes, 128 * 1024 * 1024);
+        assert_eq!(raised.control_writer_byte_capacity, 256 * 1024 * 1024);
         assert_eq!(
             raised.receive_limits.max_buffered_bytes(),
             256 * 1024 * 1024

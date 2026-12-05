@@ -128,6 +128,7 @@ env_allowlist = ["HOME", "PROTEUS_HOME"]
 
 [components.codex-context-preparation]
 command = "proteus-codex-context-preparation-module"
+transport.max_frame_bytes = 33554432
 release_when_idle = true
 env_allowlist = ["HOME", "PROTEUS_HOME"]
 
@@ -287,6 +288,7 @@ env_allowlist = ["HOME", "PROTEUS_HOME"]
 
 [agent_control.roles.config.components.codex-context-preparation]
 command = "proteus-codex-context-preparation-module"
+transport.max_frame_bytes = 33554432
 release_when_idle = true
 env_allowlist = ["HOME", "PROTEUS_HOME"]
 
@@ -449,6 +451,7 @@ env_allowlist = ["HOME", "PROTEUS_HOME"]
 
 [agent_control.roles.config.components.codex-context-preparation]
 command = "proteus-codex-context-preparation-module"
+transport.max_frame_bytes = 33554432
 release_when_idle = true
 env_allowlist = ["HOME", "PROTEUS_HOME"]
 

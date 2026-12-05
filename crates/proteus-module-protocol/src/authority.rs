@@ -142,6 +142,7 @@ pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
         host_methods: HOOK_HOST_METHODS,
         host_features: &[
             proteus_contracts::contracts::HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE,
+            proteus_contracts::contracts::HOOK_SHARED_CONTEXT_MESSAGES_FEATURE,
         ],
         required_features: NO_PROTOCOL_FEATURES,
     },
@@ -318,7 +319,10 @@ mod tests {
         assert_eq!(authority.host_methods, HOOK_HOST_METHODS);
         assert_eq!(
             authority.host_features,
-            [proteus_contracts::contracts::HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE]
+            [
+                proteus_contracts::contracts::HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE,
+                proteus_contracts::contracts::HOOK_SHARED_CONTEXT_MESSAGES_FEATURE,
+            ]
         );
         assert!(authority.required_features.is_empty());
         assert!(process_contract_authority("hook", "v5").is_none());

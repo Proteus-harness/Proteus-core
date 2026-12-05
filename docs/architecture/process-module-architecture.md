@@ -1178,6 +1178,14 @@ observations; before-context получает bound snapshot/revision,
 before-tool-selection получает optional bound snapshot; остальные
 события/standalone передают `null`. Handler меняет только
 event, не snapshot; история и доступ к модели не требуются общим операциям.
+Если worker подтвердил `hook_shared_context_messages_v1`, хост передаёт
+совпадающие сообщения `input` и неизменённого `output` одной копией.
+Признак `reuse_input_messages` требует пустого массива `output.messages`.
+Worker восстанавливает массив до вызова реализации и проверки ответа.
+Снимок разговора, изменённый результат и полная запись в журнале сохраняются.
+Поставляемые профили допускают кадры до 32 МиБ для компонента подготовки
+контекста Codex. Лимит применяется к одному сообщению, а запас очередей
+выделяется по мере поступления данных, включая ответы на callbacks.
 Общие model/tool callbacks разрешены по actionable phase; lifecycle
 notifications не запускают дочернюю работу. События: turn-start/end (best-effort notifications),
 before-tool-selection (typed narrowing/reordering), before-context (typed preparation),
