@@ -307,6 +307,24 @@ impl Drop for RemoteWriter {
 }
 
 impl RemoteSessionStore {
+    pub(super) fn read_current_usage_blocking(
+        &self,
+    ) -> Result<crate::domain::SessionUsageSnapshot> {
+        // Keep the current snapshot at the writer's revision through the
+        // read. An append between the two requests would force a historical
+        // journal replay for a statistic that only asks for the current tip.
+        let writer = self.handles.writer.blocking_lock();
+        let snapshot = self.snapshot()?;
+        let response = self.request(Request::ReadUsage {
+            snapshot: snapshot.descriptor().clone(),
+        });
+        drop(writer);
+        match response? {
+            Response::Usage { usage } => Ok(usage),
+            _ => bail!("storage returned an unexpected usage response"),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) async fn pause_writes_for_test(&self) -> impl Send + 'static {
         self.handles.writer.clone().lock_owned().await

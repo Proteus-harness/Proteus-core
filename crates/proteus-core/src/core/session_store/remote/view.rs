@@ -321,16 +321,8 @@ impl RemoteSessionStore {
             Some(FreshUsage::Saved(usage)) => return Ok(project(Cow::Owned(usage))),
             None => {}
         }
-        let response = {
-            let snapshot = self.snapshot()?;
-            self.request(super::Request::ReadUsage {
-                snapshot: snapshot.descriptor().clone(),
-            })?
-        };
-        match response {
-            super::Response::Usage { usage } => Ok(project(Cow::Owned(usage))),
-            _ => anyhow::bail!("storage returned an unexpected usage response"),
-        }
+        let usage = self.read_current_usage_blocking()?;
+        Ok(project(Cow::Owned(usage)))
     }
 
     fn fresh_read_usage(&self) -> Option<FreshUsage> {
