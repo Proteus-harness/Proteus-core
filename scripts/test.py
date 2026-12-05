@@ -47,8 +47,8 @@ def core_lib_only(args):
     )
 
 
-def core_test_targets(args):
-    """Return distinct named Core tests without broadening Cargo selection."""
+def core_test_targets(args, *, selector="--test"):
+    """Return distinct test executables for one exact Core target selector."""
     boundary = args.index("--") if "--" in args else len(args)
     flags = {"--locked", "--offline", "--frozen", "--no-run", "--no-fail-fast",
              "--release", "-r", "-q", "--quiet", "-v", "-vv", "--verbose"}
@@ -59,11 +59,11 @@ def core_test_targets(args):
     for arg in cargo_args:
         if arg in ("-p", "--package"):
             arg = "--package=" + next(cargo_args, "")
-        elif arg == "--test":
-            arg = "--test=" + next(cargo_args, "")
+        elif arg == selector:
+            arg = selector + "=" + next(cargo_args, "")
         if arg in ("--package=proteus-core", "-pproteus-core"):
             package += 1
-        elif arg.startswith("--test="):
+        elif arg.startswith(selector + "="):
             target = arg.partition("=")[2]
             if not target or target in targets:
                 return ()
@@ -160,6 +160,10 @@ def main(args):
             # A proven literal target owns the choice, not its flag spelling
             # or a positional libtest filter. Globs keep the conservative path.
             needs_inventory = selected_test in inventory_tests
+        elif (not full and core_test_targets(args, selector="--bin") == ("proteus",)
+              and not has_fixture_overrides(env)):
+            # CLI unit tests use Storage and Reference, not the shipped inventory.
+            needs_inventory = False
         else:
             needs_inventory = full or (not core_lib_only(args) and (
                 "--test" not in args or any(target in args for target in inventory_tests)

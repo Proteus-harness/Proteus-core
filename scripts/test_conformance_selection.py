@@ -413,6 +413,50 @@ class ConformanceSelection(unittest.TestCase):
         self.assertEqual((packages, reference), (0, 1))
         self.assertNotIn("PROTEUS_TEST_MODULE_BINARIES", env)
 
+    def test_explicit_cli_binary_prepares_storage_and_reference_only(self):
+        for args in (
+            ["-p", "proteus-core", "--bin", "proteus"],
+            ["--bin=proteus", "--package=proteus-core", "--offline"],
+            ["-pproteus-core", "--bin=proteus", "doctor", "--", "--nocapture"],
+        ):
+            with (self.subTest(args=args),
+                  patch.object(runner, "resolve", return_value=Path("/fixture/modules")) as resolve,
+                  patch.object(runner.subprocess, "check_output",
+                               return_value=json.dumps({"session-storage": STORAGE})) as storage):
+                command, packages, reference, env = self.invoke(args, {"PATH": "/original/bin"})
+                self.assertEqual(command, ["cargo", "test", "--locked", *args])
+                self.assertEqual((packages, reference), (0, 1))
+                self.assertEqual(env["PATH"], "/original/bin")
+                self.assertNotIn("PROTEUS_TEST_MODULE_BINARIES", env)
+                self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
+                self.assertEqual(env["PROTEUS_TEST_REFERENCE_MODULE"], "/fixture/reference")
+                resolve.assert_called_once_with("modules")
+                storage.assert_called_once()
+                self.assertEqual(storage.call_args.args[0][2:],
+                                 ["--profile", "dev", "--package", "session-storage",
+                                  "--print-artifacts"])
+
+    def test_cli_binary_mixed_and_explicit_overrides_keep_inventory(self):
+        scope = ["-p", "proteus-core", "--bin=proteus"]
+        for args, fixture_env in (
+            (["full", "--bin=proteus"], {}),
+            (["-p", "proteus-core", "--bin=prot*"], {}),
+            (["-p", "proteus-core", "--", "--bin=proteus"], {}),
+            *(([*scope, *more], {}) for more in (
+                ["--test=config_profiles"], ["--test=model_process"], ["--bin", "proteus"],
+                ["--workspace"], ["--bins"], ["--lib"], ["--all-targets"],
+                ["--target-dir=alternate"], ["-p", "proteus-contracts"])),
+            *((scope, {key: ""}) for key in (
+                "PROTEUS_MODULES_SOURCE", "PROTEUS_TEST_MODULE_BINARIES",
+                "PROTEUS_TEST_SESSION_STORAGE_MODULE", "PROTEUS_TEST_REFERENCE_MODULE")),
+        ):
+            with self.subTest(args=args, fixture_env=fixture_env):
+                _, packages, reference, env = self.invoke(args, {"PATH": "/original/bin", **fixture_env})
+                self.assertEqual((packages, reference), (1, 1))
+                self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
+                self.assertEqual(env["PROTEUS_TEST_REFERENCE_MODULE"], "/fixture/reference")
+                self.assertEqual(env["PATH"].split(runner.os.pathsep)[-1], "/original/bin")
+
     def test_selected_protocol_stays_library_only_by_default(self):
         command, packages, reference, env = self.invoke(["-p", "proteus-module-protocol"])
         self.assertEqual(command, [
