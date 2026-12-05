@@ -667,7 +667,7 @@ pub(super) fn save_model_take_transcript(
             usage: &usage,
         },
         None,
-        CacheConversation::Owned(StartupHistory::Full(conversation.messages), None),
+        CacheConversation::Owned(conversation.messages),
         Cow::Owned(conversation.model_context),
         RowsRef::Full(&transcript),
         prefix.as_ref().map(CachePrefix::Borrowed),
@@ -703,7 +703,7 @@ impl StartupProjection {
                 usage,
             },
             None,
-            CacheConversation::Owned(self.history, Some(self.context_summary)),
+            CacheConversation::Startup(self.history, self.context_summary),
             Cow::Owned(self.context),
             transcript.rows_ref(),
             self.prefix.map(CachePrefix::Owned),
@@ -727,14 +727,6 @@ pub(super) fn save_startup_model<T: CacheRows>(
         prefix: model.prefix.take(),
     }
     .save(store, source, &model.usage, &model.transcript)
-}
-
-pub(super) fn write_plain_conversation(
-    store: &RemoteSessionStore,
-    source: &RemoteCacheSource,
-    rows: &[PlainHistoryMessage],
-) -> Option<Section> {
-    write_transcript_iter(store, source, rows.iter())
 }
 
 #[derive(Clone, Copy)]
@@ -793,22 +785,49 @@ struct ReadMetadata<'a> {
 
 enum CacheConversation<'a> {
     Borrowed(&'a [CanonicalMessage]),
-    Owned(StartupHistory, Option<AppContextHistorySummary>),
+    Owned(Vec<CanonicalMessage>),
+    Startup(StartupHistory, AppContextHistorySummary),
 }
 
-impl CacheConversation<'_> {
+impl<'a> CacheConversation<'a> {
     fn len(&self) -> usize {
         match self {
             Self::Borrowed(rows) => rows.len(),
-            Self::Owned(history, _) => history.len(),
+            Self::Owned(rows) => rows.len(),
+            Self::Startup(history, _) => history.len(),
         }
     }
 
-    fn write(&self, store: &RemoteSessionStore, source: &RemoteCacheSource) -> Option<Section> {
-        match self {
-            Self::Borrowed(rows) => write_transcript(store, source, rows),
-            Self::Owned(history, _) => history.write(store, source),
-        }
+    fn write(
+        self,
+        store: &RemoteSessionStore,
+        source: &RemoteCacheSource,
+    ) -> Option<(Section, SavedContextSummary<'a>)> {
+        let (section, summary) = match self {
+            Self::Borrowed(rows) => (
+                write_transcript(store, source, rows)?,
+                SavedContextSummary::Borrowed(rows),
+            ),
+            Self::Owned(rows) => {
+                let section = write_transcript(store, source, &rows)?;
+                let summary = crate::core::summarize_context_history(&rows);
+                (section, SavedContextSummary::Computed(summary))
+            }
+            Self::Startup(history, summary) => {
+                // Startup already counted these rows. Give the writer their
+                // owners so written pages can release the original messages.
+                let section = match history {
+                    StartupHistory::Full(rows) => {
+                        write_transcript_iter(store, source, rows.into_iter())
+                    }
+                    StartupHistory::Plain { rows, .. } => {
+                        write_transcript_iter(store, source, rows.into_iter())
+                    }
+                }?;
+                (section, SavedContextSummary::Computed(summary))
+            }
+        };
+        Some((section, summary))
     }
 }
 
@@ -846,17 +865,7 @@ fn save_model_sections(
     }
     // Only the prior source and transcript participate in prefix comparison.
     let previous = header(store).map(|header| (header.source, header.transcript));
-    let conversation = messages.write(store, source)?;
-    let context_summary = match messages {
-        CacheConversation::Owned(history, summary) => {
-            let summary = summary.unwrap_or_else(|| history.context_summary());
-            // Only the counts survive the conversation write. A wildcard would
-            // retain the partially moved history through the remaining writes.
-            drop(history);
-            SavedContextSummary::Computed(summary)
-        }
-        CacheConversation::Borrowed(messages) => SavedContextSummary::Borrowed(messages),
-    };
+    let (conversation, context_summary) = messages.write(store, source)?;
     let transcript = match rows {
         RowsRef::Full(rows) => write_transcript(store, source, rows)?,
         RowsRef::Text { timestamp_ms, rows } => {

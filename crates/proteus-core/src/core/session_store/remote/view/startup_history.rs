@@ -1,7 +1,7 @@
 //! Startup-only owner for the independently validated canonical conversation.
 use super::super::super::context_summary::PlainHistoryContext;
-use super::super::{RemoteSessionStore, plain_history::PlainHistoryMessage};
-use super::cache::{self, RemoteCacheSource, Section};
+use super::super::plain_history::PlainHistoryMessage;
+use super::cache;
 use crate::model_standard::CanonicalMessage;
 use anyhow::Result;
 use proteus_contracts::app_protocol::AppContextHistorySummary;
@@ -86,17 +86,6 @@ impl StartupHistory {
             Self::Plain {
                 context_summary, ..
             } => context_summary.clone(),
-        }
-    }
-
-    pub(super) fn write(
-        &self,
-        store: &RemoteSessionStore,
-        source: &RemoteCacheSource,
-    ) -> Option<Section> {
-        match self {
-            Self::Full(rows) => cache::write_transcript(store, source, rows),
-            Self::Plain { rows, .. } => cache::write_plain_conversation(store, source, rows),
         }
     }
 }
