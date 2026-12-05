@@ -1,6 +1,6 @@
 use super::AgentRuntime;
 use crate::{
-    contracts::{CancellationToken, ToolUserCommand},
+    contracts::{CancellationToken, ToolRegistry, ToolUserCommand},
     core::bound_tools::NoopToolExecutionObserver,
     domain::{ToolCall, ToolResult, new_call_id},
 };
@@ -22,14 +22,7 @@ impl AgentRuntime {
         let result = async {
             self.validate_cached_resume().await?;
             let admission = self.admit_execution(cancellation).await;
-            let (_, tool) = admission
-                .snapshot
-                .runtime
-                .registry
-                .tools
-                .user_commands()
-                .into_iter()
-                .find(|(command, _)| command.name == name)
+            let tool = command_tool(&admission.snapshot.runtime.registry.tools, name)
                 .ok_or_else(|| anyhow!("unknown module command: /{name}"))?;
             let conversation = Arc::new(self.session.conversation_reader());
             self.bind_detached_tools(&admission)?
@@ -52,4 +45,19 @@ impl AgentRuntime {
         self.release_history_if_idle().await;
         result
     }
+}
+
+fn command_tool(tools: &ToolRegistry, name: &str) -> Option<String> {
+    let mut selected = None;
+    for entry in tools.iter() {
+        if let Some(command) = entry.tool.user_command() {
+            // Keep the same live spec calls, including those after the match.
+            // The old stable sort kept the first matching registry entry.
+            let tool = entry.tool.spec().name;
+            if selected.is_none() && command.name == name {
+                selected = Some(tool);
+            }
+        }
+    }
+    selected
 }

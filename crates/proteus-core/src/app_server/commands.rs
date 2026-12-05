@@ -78,11 +78,15 @@ impl AppServerHandle {
     pub async fn execute_command(&self, id: Option<String>, text: &str) -> Result<CommandOutput> {
         let (name, args) = parse_command(text)?;
         let catalog = self.command_catalog().await?;
-        let command = catalog
+        let kind = catalog
             .iter()
             .find(|command| command.name == name)
+            .map(|command| command.kind)
             .ok_or_else(|| anyhow!("unknown command: /{name}"))?;
-        match command.kind {
+        // Only /help renders the validated catalogue. Other actions may
+        // await a module or provider with no further use for its descriptions.
+        let help_catalog = (name == "help").then_some(catalog);
+        match kind {
             CommandKind::Prompt => {
                 let config = self.config.read().await;
                 let prompt = &config
@@ -116,7 +120,9 @@ impl AppServerHandle {
             ensure!(args.is_empty(), "/{name} does not accept arguments");
         }
         let text = match name {
-            "help" => render_command_help(&catalog),
+            "help" => {
+                render_command_help(help_catalog.as_deref().expect("help catalogue retained"))
+            }
             "status" => serde_json::to_string_pretty(&self.config_summary().await)?,
             "history" => format!("messages: {}", self.history_summary().await.messages),
             "clear" => {
