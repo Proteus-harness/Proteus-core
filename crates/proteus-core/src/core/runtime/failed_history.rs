@@ -22,10 +22,17 @@ impl AgentRuntime {
         current_user: &CanonicalMessage,
         deliveries: &[SteeringDeliveryRecord],
     ) -> Result<AgentOutput> {
-        if let Some(store) = &self.session.session_store {
+        // Only delivered steering needs an early refresh for deduplication.
+        // The history update and settlement already reconcile committed progress.
+        if !deliveries.is_empty()
+            && let Some(store) = &self.session.session_store
+        {
+            let (committed, _) = store
+                .committed_history(self.session.thread_id, turn_id)
+                .await?;
             super::history::refresh_committed_history(
                 &mut *self.session.history.lock().await,
-                store.load_messages()?,
+                committed,
             )?;
         }
         let progress = turn_error
@@ -91,6 +98,9 @@ impl AgentRuntime {
         turn_id: TurnId,
         deliveries: &[SteeringDeliveryRecord],
     ) -> Result<()> {
+        if deliveries.is_empty() {
+            return Ok(());
+        }
         let mut history = self.session.history.lock().await;
         let messages = deliveries
             .iter()

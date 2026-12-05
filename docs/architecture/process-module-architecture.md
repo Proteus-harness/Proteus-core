@@ -583,12 +583,17 @@ Core назначает `operation_id`, timestamp и ожидаемую revision
 `Commit`. Модуль атомарно сохраняет тот же id как journal `record_id` и
 возвращает durable ACK с фактическим canonical record. `session_seq` считает
 все факты, `history_revision` — изменения conversation history. При утрате ACK
-`CommitStatus` позволяет установить результат той же операции.
+`CommitStatus` позволяет установить результат той же операции. Если сверить
+результат не удалось, Core сообщает вид записи и результат запроса статуса.
 
 Writer lease содержит token и generation. Read-only snapshot фиксирует session,
 revision и hash committed prefix, поэтому пагинация и replay читают одну версию.
 Expired handle требует нового открытия. Незавершённый append восстанавливает
 writer. Read-only чтение сохраняет исходный журнал.
+
+При отмене Core сохраняет итог хода и сверяет историю по writer lease.
+Промежуточная сверка до записи итога нужна, когда в текущий ход уже доставлены
+сообщения из очереди. Так Core сохраняет их без дублей.
 
 Опциональная возможность `display_projection` позволяет восстановить экран
 чата одним строгим проходом по этому префиксу. `OpenDisplaySnapshot` возвращает

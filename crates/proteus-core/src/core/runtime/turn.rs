@@ -299,9 +299,12 @@ impl AgentRuntime {
         {
             // Settlement folds known effects whose after-hook was interrupted.
             // The next live turn must see the same progress as a cold resume.
+            let (committed, _) = store
+                .committed_history(self.session.thread_id, turn_id)
+                .await?;
             super::history::refresh_committed_history(
                 &mut *self.session.history.lock().await,
-                store.load_messages()?,
+                committed,
             )?;
         }
         result

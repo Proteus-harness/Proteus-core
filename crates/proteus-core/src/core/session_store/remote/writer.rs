@@ -191,8 +191,17 @@ impl RemoteWriter {
                 }
                 match status {
                     Ok(Response::CommitStatus { ack: Some(ack) }) => ack,
-                    _ => {
-                        return Err(original.context("storage commit outcome was not acknowledged"));
+                    status => {
+                        let detail = match status {
+                            Ok(Response::CommitStatus { ack: None }) => {
+                                "operation not found".into()
+                            }
+                            Ok(_) => "unexpected status response".into(),
+                            Err(error) => format!("{error:#}"),
+                        };
+                        return Err(original.context(format!(
+                            "storage commit outcome was not acknowledged ({kind:?}, status: {detail})"
+                        )));
                     }
                 }
             }
