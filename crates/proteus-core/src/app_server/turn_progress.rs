@@ -178,7 +178,8 @@ impl TurnProgress {
                 session_id,
                 session_dir,
             } => {
-                let child_thread_id = child_thread_id.to_string();
+                let mut key = ThreadId::encode_buffer();
+                let child_thread_id: &str = child_thread_id.hyphenated().encode_lower(&mut key);
                 for message in self
                     .messages
                     .iter_mut()
@@ -201,16 +202,17 @@ impl TurnProgress {
                 iterations,
                 child_thread_id,
             } => {
-                let child_thread_id = child_thread_id.to_string();
+                let mut key = ThreadId::encode_buffer();
+                let child_thread_id: &str = child_thread_id.hyphenated().encode_lower(&mut key);
                 if !set_subagent_status_in(
                     &mut self.messages,
-                    &child_thread_id,
+                    child_thread_id,
                     status,
                     Some(*iterations),
                 ) {
                     set_subagent_status_in(
                         &mut self.background_subagents,
-                        &child_thread_id,
+                        child_thread_id,
                         status,
                         Some(*iterations),
                     );
@@ -399,7 +401,8 @@ impl TurnProgress {
         call_id: &str,
     ) -> Option<(&mut AppTranscriptTool, bool)> {
         if self.turn_thread_id != Some(thread_id) {
-            let child = thread_id.to_string();
+            let mut key = ThreadId::encode_buffer();
+            let child: &str = thread_id.hyphenated().encode_lower(&mut key);
             let mut child_has_card = false;
             let mut find_tool = |messages: &[AppTranscriptMessage]| {
                 messages.iter().enumerate().rev().find_map(|(index, row)| {
@@ -469,7 +472,8 @@ impl TurnProgress {
                                 .get("target")
                                 .and_then(serde_json::Value::as_str)
                                 .is_some_and(|target| {
-                                    target == task_name || target == format!("/root/{task_name}")
+                                    target == task_name
+                                        || target.strip_prefix("/root/") == Some(task_name)
                                 })
                         }),
                         _ => false,
