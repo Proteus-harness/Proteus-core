@@ -163,7 +163,7 @@ fn safe_preview_relative_path(path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn affected_files_from_internal_patch(patch: &str) -> Vec<String> {
+fn affected_files_from_internal_patch(patch: &str) -> BTreeSet<&str> {
     let mut files = BTreeSet::new();
     for line in patch.lines() {
         for prefix in [
@@ -175,12 +175,12 @@ fn affected_files_from_internal_patch(patch: &str) -> Vec<String> {
             if let Some(path) = line.strip_prefix(prefix) {
                 let path = path.trim();
                 if !path.is_empty() {
-                    files.insert(path.to_owned());
+                    files.insert(path);
                 }
             }
         }
     }
-    files.into_iter().collect()
+    files
 }
 
 fn simple_line_diff(path: &str, old: &str, new: &str) -> String {
