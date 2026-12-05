@@ -4,7 +4,6 @@ use hyper::{
     Request, Response, StatusCode,
     header::{CONTENT_TYPE, HeaderValue},
 };
-use serde_json::json;
 
 use super::HttpResponse;
 
@@ -33,18 +32,29 @@ pub(super) fn json_response<T: serde::Serialize>(status: StatusCode, body: &T) -
     }
 }
 
-pub(super) fn error_response(status: StatusCode, message: &str) -> HttpResponse {
+pub(super) fn health_response() -> HttpResponse {
     response_with_body(
-        status,
+        StatusCode::OK,
         "application/json",
-        Bytes::from(
-            serde_json::to_vec(&json!({
-                "ok": false,
-                "error": message,
-            }))
-            .expect("error response serializes"),
-        ),
+        Bytes::from_static(br#"{"ok":true}"#),
     )
+}
+
+pub(super) fn error_response(status: StatusCode, message: &str) -> HttpResponse {
+    // Keep the previous JSON insertion order; the message is borrowed until
+    // the serializer writes its escaped representation into the body.
+    #[derive(serde::Serialize)]
+    struct ErrorBody<'a> {
+        ok: bool,
+        error: &'a str,
+    }
+
+    let body = serde_json::to_vec(&ErrorBody {
+        ok: false,
+        error: message,
+    })
+    .expect("error response serializes");
+    response_with_body(status, "application/json", Bytes::from(body))
 }
 
 fn empty_response(status: StatusCode) -> HttpResponse {

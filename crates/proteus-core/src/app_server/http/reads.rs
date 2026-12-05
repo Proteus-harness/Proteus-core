@@ -1,6 +1,5 @@
 use anyhow::Result;
 use hyper::StatusCode;
-use serde_json::json;
 
 use super::{
     HttpResponse,
@@ -41,7 +40,7 @@ async fn read(state: &HttpAppState, path: &str, query: Option<&str>) -> Result<H
         "/terminals/read" => {
             json_response(StatusCode::OK, &super::terminals::read(state, query).await?)
         }
-        "/health" => json_response(StatusCode::OK, &json!({ "ok": true })),
+        "/health" => super::responses::health_response(),
         "/addons" => {
             let server = server_for_query(state, query).await?;
             json_response(StatusCode::OK, &server.addons_snapshot().await)
