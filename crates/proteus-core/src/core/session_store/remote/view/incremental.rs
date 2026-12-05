@@ -20,7 +20,7 @@ impl RemoteSessionStore {
             previous.as_ref().and_then(|header| header.cursor.as_ref()),
         )?;
         let cursor = read.cursor();
-        let source = RemoteCacheSource::from_cursor(&cursor);
+        let source = RemoteCacheSource::from_cursor(cursor.clone());
         let baseline = read.take_prefix_history_fingerprints();
         let (mut snapshot, state) = read.into_parts();
         if let (true, Some(previous), Some(baseline)) =

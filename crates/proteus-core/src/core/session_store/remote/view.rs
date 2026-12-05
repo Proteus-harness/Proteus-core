@@ -127,7 +127,7 @@ impl RemoteSessionStore {
     ) -> Result<SessionReadView> {
         #[cfg(feature = "memory-diagnostics")]
         let trace = crate::memory_diagnostics::Scope::new("startup.display.cold");
-        let source = RemoteCacheSource::from_cursor(&read.cursor());
+        let source = RemoteCacheSource::from_cursor(read.cursor());
         let (history, transcript, prefix, summary, revision, context, usage) = {
             let (mut snapshot, state) = read.into_parts();
             let mut history = StartupHistory::prepare(
@@ -291,7 +291,7 @@ impl RemoteSessionStore {
         render: impl FnOnce(&mut RemoteJournalSnapshot) -> Result<Vec<AppTranscriptMessage>>,
     ) -> Result<(RemoteCacheSource, SessionReadModel)> {
         let read = RemoteValidatedRead::open_for_display(self.clone())?;
-        let source = RemoteCacheSource::from_cursor(&read.cursor());
+        let source = RemoteCacheSource::from_cursor(read.cursor());
         anyhow::ensure!(
             expected.is_none_or(|expected| expected == &source),
             "history source changed during recovery; refresh the session snapshot"

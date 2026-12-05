@@ -64,9 +64,9 @@ impl RemoteCacheSource {
             snapshot: store.journal_snapshot()?,
         })
     }
-    pub(crate) fn from_cursor(cursor: &RemoteJournalCursor) -> Self {
+    pub(crate) fn from_cursor(cursor: RemoteJournalCursor) -> Self {
         Self {
-            snapshot: cursor.snapshot.clone(),
+            snapshot: cursor.snapshot,
         }
     }
     pub(crate) fn revision(&self) -> Option<String> {

@@ -25,7 +25,7 @@ fn startup_save_preserves_borrowed_cache_bytes_and_operations() {
         store.project_read_model(full).unwrap();
         backend.append(50);
         let read = RemoteValidatedRead::open(store.clone()).unwrap();
-        let source = RemoteCacheSource::from_cursor(&read.cursor());
+        let source = RemoteCacheSource::from_cursor(read.cursor());
         let mut model = SessionReadModel::from_validated(&store, read, full).unwrap();
         model.conversation.model_context = vec![ModelContextObservation::Usage {
             total_tokens: 42,
@@ -67,7 +67,7 @@ fn failed_head_publication_keeps_the_completed_named_startup_tail() {
     let (backend, store) = Backend::store();
     backend.append(80);
     let read = RemoteValidatedRead::open(store.clone()).unwrap();
-    let revision = RemoteCacheSource::from_cursor(&read.cursor())
+    let revision = RemoteCacheSource::from_cursor(read.cursor())
         .revision()
         .unwrap();
     backend.0.lock().unwrap().fail_head = true;
