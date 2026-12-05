@@ -1,5 +1,5 @@
-//! Per-chat behavior selection. Only an ID and explicit permission override are durable;
-//! the current profile remains the authority for every overlay definition.
+//! Per-chat behavior selection. The current profile remains the authority for
+//! every overlay definition.
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -20,6 +20,8 @@ pub(super) const DEFAULT: &str = "_default";
 pub(super) struct Selection {
     pub(super) selected: Option<String>,
     pub(super) permission_override: Option<PermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile_permission_default: Option<PermissionMode>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -40,13 +42,16 @@ fn binding(server: &AppServerHandle) -> Result<String> {
     ))?)
 }
 
-pub(super) fn resolved(mut selection: Selection, config: &AppConfig) -> Selection {
+pub(super) fn resolved(selection: Selection, config: &AppConfig) -> Selection {
     if selection
         .selected
         .as_ref()
         .is_some_and(|id| !config.modes.contains_key(id))
+        || selection
+            .profile_permission_default
+            .is_some_and(|mode| mode != config.permissions.mode)
     {
-        selection = Selection::default();
+        return Selection::default();
     }
     selection
 }
@@ -245,7 +250,7 @@ impl AppServerHandle {
                 &server,
                 Selection {
                     selected: (id != DEFAULT).then_some(id),
-                    permission_override: None,
+                    ..Selection::default()
                 },
                 true,
             )
@@ -260,23 +265,27 @@ impl AppServerHandle {
         tokio::spawn(async move {
             let _transition = server.settings_transition.lock().await;
             let baseline = server.config.read().await.clone();
-            let mut selected = resolved(server.behavior.read().await.clone(), &baseline);
-            let durable = !baseline.modes.is_empty() || selected != Selection::default();
-            if durable {
+            let previous = server.behavior.read().await.clone();
+            let mut selected = resolved(previous.clone(), &baseline);
+            if baseline.modes.is_empty() {
+                let overrides_profile = mode != baseline.permissions.mode;
+                selected.permission_override = overrides_profile.then_some(mode);
+                selected.profile_permission_default =
+                    overrides_profile.then_some(baseline.permissions.mode);
+            } else {
                 selected.permission_override = Some(mode);
+                selected.profile_permission_default = None;
             }
             server
                 .runtime
                 .set_permission_mode_with_commit(mode, || async {
-                    if durable {
+                    if selected != previous {
                         persist(&server, &selected).await?;
                     }
                     Ok(())
                 })
                 .await?;
-            if durable {
-                *server.behavior.write().await = selected;
-            }
+            *server.behavior.write().await = selected;
             Ok(())
         })
         .await
@@ -295,19 +304,20 @@ pub(super) async fn restore(server: &AppServerHandle, fresh: bool) -> Result<()>
     if let Some(stored) = stored {
         let baseline = server.config.read().await.clone();
         if stored.binding == binding(server)? {
-            let invalidated = stored
-                .selection
-                .selected
-                .as_ref()
-                .is_some_and(|id| !baseline.modes.contains_key(id));
-            let selected = resolved(stored.selection, &baseline);
-            if invalidated {
-                // The source may have lost this ID while this process was closed.
-                // Make cold invalidation durable before a later undo can recreate it.
+            let selected = resolved(stored.selection.clone(), &baseline);
+            if selected != stored.selection {
+                // Invalidate the old selection on disk before a later config
+                // change can bring it back.
                 persist(server, &selected).await?;
             }
-            if selected != Selection::default() {
+            if selected.selected.is_some() {
                 apply(server, selected, false).await?;
+            } else if let Some(mode) = selected.permission_override {
+                server
+                    .runtime
+                    .set_permission_mode_with_commit(mode, || async { Ok(()) })
+                    .await?;
+                *server.behavior.write().await = selected;
             }
         }
     }

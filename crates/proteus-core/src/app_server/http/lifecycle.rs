@@ -162,7 +162,9 @@ pub(super) async fn execute_new_session(
         .await?;
         // Inherit the source session override without changing the published
         // profile that config saves and unrelated reloads use as their baseline.
-        if let Some(mode) = permission_mode {
+        if let Some(mode) = permission_mode
+            && mode != next.permission_mode().await
+        {
             next.set_permission_mode(mode).await?;
         }
         next.start_session().await?;

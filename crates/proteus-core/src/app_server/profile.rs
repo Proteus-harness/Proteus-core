@@ -21,7 +21,13 @@ impl AppServerHandle {
         let config = assembly.plan().shared_config();
         let previous = self.config.read().await.clone();
         let prior_behavior = self.behavior.read().await.clone();
-        let behavior = super::session_behavior::resolved(prior_behavior.clone(), &config);
+        let behavior = if previous.modes.is_empty()
+            && (explicit_mode.is_some() || previous.permissions.mode != config.permissions.mode)
+        {
+            Default::default()
+        } else {
+            super::session_behavior::resolved(prior_behavior.clone(), &config)
+        };
         let behavior_active = behavior != Default::default();
         let assembly = if behavior_active {
             Box::pin(prepare_assembly(
@@ -105,7 +111,7 @@ impl AppServerHandle {
                 || {
                     super::session_behavior::commit_profile(
                         self,
-                        prior_behavior.selected.is_some() && behavior.selected.is_none(),
+                        prior_behavior != behavior,
                         commit,
                     )
                 },

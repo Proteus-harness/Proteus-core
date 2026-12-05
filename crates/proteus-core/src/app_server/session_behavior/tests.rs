@@ -145,6 +145,87 @@ async fn behavior_is_per_chat_and_empty_tools_removes_callable_and_nested_surfac
 }
 
 #[tokio::test]
+async fn ordinary_profile_permission_survives_resume_until_default_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("agent.json");
+    let mut config = crate::test_model::config();
+    config.permissions.mode = PermissionMode::Normal;
+    crate::test_model::add_direct_patch_tool(&mut config);
+    crate::test_model::add_allow_all_policy(&mut config);
+    config.tools.enabled = vec!["apply_patch".into()];
+    let source = serde_json::to_vec(&config).unwrap();
+    std::fs::write(&path, &source).unwrap();
+    let server = launch(&path, root.path()).await;
+    let session = server.session_dir_path().unwrap();
+    server
+        .set_permission_mode(PermissionMode::Normal)
+        .await
+        .unwrap();
+    assert!(
+        !session.exists(),
+        "choosing the baseline leaves a silent draft"
+    );
+    server
+        .set_session_setting(SessionSettingUpdate {
+            id: "mode".into(),
+            value: json!("plan"),
+        })
+        .await
+        .unwrap();
+    assert_eq!(server.permission_mode().await, PermissionMode::Plan);
+    assert_eq!(std::fs::read(&path).unwrap(), source);
+    let fresh = launch(&path, root.path()).await;
+    assert_eq!(fresh.permission_mode().await, PermissionMode::Normal);
+    fresh.shutdown().await;
+    server.shutdown().await;
+    drop(server);
+
+    let resume = || async {
+        AgentAppServer::launch_resumed(
+            AppConfig::load(Some(&path)).await.unwrap(),
+            root.path().into(),
+            Some(&path),
+            session.clone(),
+        )
+        .await
+        .unwrap()
+    };
+    let resumed = resume().await;
+    assert_eq!(resumed.permission_mode().await, PermissionMode::Plan);
+    let call = ToolCall::new(
+        "write-probe",
+        "apply_patch",
+        json!({"patch": "*** Begin Patch\n*** Add File: permission-probe.txt\n+probe\n*** End Patch"}),
+    );
+    let write_probe = resumed.run_tool_call(None, call).await.unwrap();
+    assert!(!write_probe.ok);
+    assert!(
+        write_probe
+            .text_or_status()
+            .contains("plan allows only read-only"),
+        "{write_probe:?}"
+    );
+    resumed.shutdown().await;
+    drop(resumed);
+
+    config.permissions.mode = PermissionMode::Auto;
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let resumed = resume().await;
+    assert_eq!(resumed.permission_mode().await, PermissionMode::Auto);
+    resumed.shutdown().await;
+    drop(resumed);
+
+    std::fs::write(&path, source).unwrap();
+    let resumed = resume().await;
+    assert_eq!(
+        resumed.permission_mode().await,
+        PermissionMode::Normal,
+        "restoring the old profile default does not revive the invalidated selection"
+    );
+    resumed.shutdown().await;
+}
+
+#[tokio::test]
 async fn model_and_behavior_overrides_compose_in_both_orders_and_survive_resume() {
     let root = tempfile::tempdir().unwrap();
     let (path, server) = setup(root.path(), "json").await;
@@ -534,6 +615,7 @@ fn metadata_value_matches_old_encoding_at_the_byte_limit() {
         Selection {
             selected: Some("режим 🦀 \n\t\0\\\"".into()),
             permission_override: Some(PermissionMode::Plan),
+            ..Selection::default()
         },
     ] {
         let binding = "путь/\"🦀\n";
