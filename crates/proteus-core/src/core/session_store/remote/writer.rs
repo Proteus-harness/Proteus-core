@@ -31,9 +31,13 @@ fn process_failure(error: &anyhow::Error) -> Option<&ProcessInvocationFailure> {
         .map(ProcessInvocationError::failure)
 }
 
-fn lease_lost(error: &anyhow::Error) -> bool {
+fn invalid_writer_lease(error: &anyhow::Error) -> bool {
     error.downcast_ref::<SessionStorageFailure>()
         == Some(&SessionStorageFailure::InvalidWriterLease)
+}
+
+fn lease_lost(error: &anyhow::Error) -> bool {
+    invalid_writer_lease(error)
         || matches!(
             process_failure(error),
             Some(ProcessInvocationFailure::ComponentLost(_))
@@ -178,53 +182,57 @@ impl RemoteWriter {
             if lease_lost(&original) {
                 self.lease = None;
             }
-            // Transport loss does not establish rollback. Reconcile this
-            // operation before considering another submission of its record.
-            let status = self
-                .service
-                .execute(Request::CommitStatus {
-                    session: self.session.clone(),
-                    operation_id,
-                })
-                .await;
-            let detail = match status {
-                Ok(Response::CommitStatus { ack: Some(ack) }) => return Ok(ack),
-                Ok(Response::CommitStatus { ack: None })
-                    if can_retry
-                        && matches!(
-                            process_failure(&original),
-                            Some(ProcessInvocationFailure::ComponentLost(
-                                ComponentFailure::CancelGrace
-                            ))
-                        ) =>
-                {
-                    // CancelGrace ends the broker generation. The lease's
-                    // durable generation can survive a restart, so require a
-                    // different token and keep the original commit intact.
-                    let Request::Commit { commit } = &mut request else {
-                        unreachable!("request is always a commit");
-                    };
-                    match self.acquire().await {
-                        Ok(lease)
-                            if self.revision == expected && lease.token != commit.lease.token =>
-                        {
-                            commit.lease = lease;
-                            can_retry = false;
-                            continue;
-                        }
-                        Ok(_) if self.revision != expected => format!(
-                            "operation not found; writer revision changed from {expected:?} to {:?}",
-                            self.revision
-                        ),
-                        Ok(_) => "operation not found; writer did not renew its token".into(),
-                        Err(error) => {
-                            format!("operation not found; could not renew writer: {error:#}")
-                        }
-                    }
+            let (detail, retry) = if can_retry && invalid_writer_lease(&original) {
+                // The storage writer rejects a stale token before appending.
+                // The newly acquired writer must still confirm the expected revision.
+                ("writer lease rejected".into(), true)
+            } else {
+                // Transport loss does not establish rollback. Reconcile this
+                // operation before considering another submission of its record.
+                let status = self
+                    .service
+                    .execute(Request::CommitStatus {
+                        session: self.session.clone(),
+                        operation_id,
+                    })
+                    .await;
+                match status {
+                    Ok(Response::CommitStatus { ack: Some(ack) }) => return Ok(ack),
+                    Ok(Response::CommitStatus { ack: None }) => (
+                        "operation not found".into(),
+                        can_retry
+                            && matches!(
+                                process_failure(&original),
+                                Some(ProcessInvocationFailure::ComponentLost(
+                                    ComponentFailure::CancelGrace
+                                ))
+                            ),
+                    ),
+                    Ok(_) => ("unexpected status response".into(), false),
+                    Err(error) => (format!("{error:#}"), false),
                 }
-                Ok(Response::CommitStatus { ack: None }) => "operation not found".into(),
-                Ok(_) => "unexpected status response".into(),
-                Err(error) => format!("{error:#}"),
+            };
+            let detail = if retry {
+                // The durable lease generation can survive a worker restart.
+                // Require a fresh token and keep the original commit intact.
+                let Request::Commit { commit } = &mut request else {
+                    unreachable!("request is always a commit");
+                };
+                match self.acquire().await {
+                    Ok(lease) if self.revision == expected && lease.token != commit.lease.token => {
+                        commit.lease = lease;
+                        can_retry = false;
+                        continue;
+                    }
+                    Ok(_) if self.revision != expected => format!(
+                        "{detail}; writer revision changed from {expected:?} to {:?}",
+                        self.revision
+                    ),
+                    Ok(_) => format!("{detail}; writer did not renew its token"),
+                    Err(error) => format!("{detail}; could not renew writer: {error:#}"),
+                }
+            } else {
+                detail
             };
             return Err(original.context(format!(
                 "storage commit outcome was not acknowledged ({kind:?}, status: {detail})"

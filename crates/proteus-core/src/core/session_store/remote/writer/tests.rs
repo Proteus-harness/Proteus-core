@@ -17,6 +17,7 @@ const START: StorageRevision = StorageRevision {
 enum Step {
     Acquire(u128, StorageRevision),
     LoseCommit(ProcessInvocationFailure),
+    RejectLease,
     Commit,
     Missing,
     Found,
@@ -91,6 +92,10 @@ impl SessionStorage for Fixture {
             (Step::LoseCommit(failure), Request::Commit { commit }) => {
                 script.remember_commit(commit);
                 Err(ProcessInvocationError::new("jsonl", "execute", failure).into())
+            }
+            (Step::RejectLease, Request::Commit { commit }) => {
+                script.remember_commit(commit);
+                Err(SessionStorageFailure::InvalidWriterLease.into())
             }
             (Step::Commit, Request::Commit { commit }) => {
                 script.remember_commit(commit);
@@ -175,6 +180,51 @@ async fn absent_commit_after_collateral_loss_reuses_the_original_operation_with_
         Step::Acquire(2, START),
         Step::Commit,
         Step::Release,
+    ])
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stale_lease_replays_the_original_commit_without_a_status_scan() {
+    run_commit([
+        Step::RejectLease,
+        Step::Acquire(2, START),
+        Step::Commit,
+        Step::Release,
+    ])
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stale_lease_recovery_requires_an_unchanged_revision_and_a_new_token() {
+    let newer = StorageRevision {
+        session_seq: START.session_seq + 1,
+        ..START
+    };
+    for (token, revision, reason) in [
+        (2, newer, "writer revision changed"),
+        (1, START, "writer did not renew its token"),
+    ] {
+        let error = run_commit([
+            Step::RejectLease,
+            Step::Acquire(token, revision),
+            Step::Release,
+        ])
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains(reason));
+    }
+}
+
+#[tokio::test]
+async fn lost_ack_during_stale_lease_recovery_still_checks_the_original_operation() {
+    run_commit([
+        Step::RejectLease,
+        Step::Acquire(2, START),
+        collateral_loss(),
+        Step::Found,
     ])
     .await
     .unwrap();
