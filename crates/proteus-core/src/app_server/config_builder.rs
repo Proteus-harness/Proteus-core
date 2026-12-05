@@ -323,7 +323,8 @@ fn config_builder_snapshot_from_plan(
             .cmp(&right.order)
             .then_with(|| left.id.cmp(&right.id))
     });
-    let (tools, tool_warnings) = plugins::builder_tools(inventory, process_tool_specs, config);
+    let (tools, tool_warnings) =
+        plugins::builder_tools(inventory, process_tool_specs, &config.tools.enabled);
     let plugins = plugins::builder_plugins(config, &tools);
     ConfigBuilderSnapshot {
         addon_settings: proteus_contracts::app_protocol::addons::AppAddonsUpdate {

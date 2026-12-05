@@ -1,6 +1,6 @@
 //! Process component inventory and tool provenance for the settings builder.
 //! Discovery stays separate from the executable ToolRegistry.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use proteus_contracts::app_protocol::config_builder::{
     ConfigBuilderPlugin, ConfigBuilderPluginExport, ConfigBuilderToolPack,
@@ -17,13 +17,31 @@ use super::{ConfigBuilderTool, ConfigBuilderWarning};
 pub(super) fn builder_tools(
     inventory: &[(ToolSource, ToolSpec)],
     process_tool_specs: &[(ToolSource, ToolSpec)],
-    baseline: &AppConfig,
+    enabled_tools: &[String],
 ) -> (Vec<ConfigBuilderTool>, Vec<ConfigBuilderWarning>) {
+    // Most profiles are cheaper to scan. For large inventories, also give
+    // managed tools and occasional membership checks a no-allocation path.
+    let use_index = inventory.len() >= 128 && enabled_tools.len() >= 128;
+    let mut linear_probes = 8usize;
+    let mut enabled_index = None;
     let mut tools = inventory
         .iter()
         .map(|(source, spec)| {
             let runtime_managed = runtime_managed_tool(source);
-            let enabled = runtime_managed || baseline.tools.enabled.contains(&spec.name);
+            let enabled = runtime_managed
+                || if use_index && linear_probes == 0 {
+                    enabled_index
+                        .get_or_insert_with(|| {
+                            enabled_tools
+                                .iter()
+                                .map(String::as_str)
+                                .collect::<HashSet<_>>()
+                        })
+                        .contains(spec.name.as_str())
+                } else {
+                    linear_probes = linear_probes.saturating_sub(1);
+                    enabled_tools.contains(&spec.name)
+                };
             (
                 spec.name.as_str(),
                 ConfigBuilderTool {
