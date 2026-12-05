@@ -1,31 +1,42 @@
 use super::*;
 use proteus_contracts::{
     contracts::{
-        ExecutionAttribution, SessionStorageFailure, StorageCommit, StorageRecordAttribution,
-        StorageResumeState, StorageRevision, StorageSnapshot, StorageWriterLease,
+        ExecutionAttribution, SessionStorageFailure, StorageCommit, StorageCommitAck,
+        StorageRecordAttribution, StorageResumeState, StorageRevision, StorageSnapshot,
+        StorageWriterLease,
     },
     domain::new_record_id,
     storage::journal::{HistoryMutated, HistoryMutationKind, JournalEntry, JournalRecord},
 };
+use proteus_module_protocol::v3::ComponentFailure;
+
+use crate::process_adapters::{ProcessInvocationError, ProcessInvocationFailure};
 
 use super::{
     snapshot::{DisplayRecordWriter, is_display_kind},
     view::CommittedDisplay,
 };
 
+#[cfg(test)]
+mod tests;
+
 struct DisplayCapture {
     start: StorageSnapshot,
     records: DisplayRecordWriter,
+}
+
+fn process_failure(error: &anyhow::Error) -> Option<&ProcessInvocationFailure> {
+    error
+        .downcast_ref::<ProcessInvocationError>()
+        .map(ProcessInvocationError::failure)
 }
 
 fn lease_lost(error: &anyhow::Error) -> bool {
     error.downcast_ref::<SessionStorageFailure>()
         == Some(&SessionStorageFailure::InvalidWriterLease)
         || matches!(
-            error
-                .downcast_ref::<crate::process_adapters::ProcessInvocationError>()
-                .map(crate::process_adapters::ProcessInvocationError::failure),
-            Some(crate::process_adapters::ProcessInvocationFailure::ComponentLost(_))
+            process_failure(error),
+            Some(ProcessInvocationFailure::ComponentLost(_))
         )
 }
 
@@ -151,6 +162,76 @@ impl RemoteWriter {
         (snapshot.session == self.session && snapshot.revision == self.revision).then_some(snapshot)
     }
 
+    async fn commit_with_recovery(&mut self, commit: StorageCommit) -> Result<StorageCommitAck> {
+        let expected = commit.expected;
+        let operation_id = commit.operation_id;
+        let kind = commit.entry.kind();
+        let mut request = Request::Commit { commit };
+        let mut can_retry = true;
+        loop {
+            let original = match self.service.execute_borrowed(&request).await {
+                Ok(Response::Committed { ack }) => return Ok(ack),
+                Ok(_) => bail!("storage returned an unexpected commit response"),
+                Err(error) => error,
+            };
+            self.display_capture = None;
+            if lease_lost(&original) {
+                self.lease = None;
+            }
+            // Transport loss does not establish rollback. Reconcile this
+            // operation before considering another submission of its record.
+            let status = self
+                .service
+                .execute(Request::CommitStatus {
+                    session: self.session.clone(),
+                    operation_id,
+                })
+                .await;
+            let detail = match status {
+                Ok(Response::CommitStatus { ack: Some(ack) }) => return Ok(ack),
+                Ok(Response::CommitStatus { ack: None })
+                    if can_retry
+                        && matches!(
+                            process_failure(&original),
+                            Some(ProcessInvocationFailure::ComponentLost(
+                                ComponentFailure::CancelGrace
+                            ))
+                        ) =>
+                {
+                    // CancelGrace ends the broker generation. The lease's
+                    // durable generation can survive a restart, so require a
+                    // different token and keep the original commit intact.
+                    let Request::Commit { commit } = &mut request else {
+                        unreachable!("request is always a commit");
+                    };
+                    match self.acquire().await {
+                        Ok(lease)
+                            if self.revision == expected && lease.token != commit.lease.token =>
+                        {
+                            commit.lease = lease;
+                            can_retry = false;
+                            continue;
+                        }
+                        Ok(_) if self.revision != expected => format!(
+                            "operation not found; writer revision changed from {expected:?} to {:?}",
+                            self.revision
+                        ),
+                        Ok(_) => "operation not found; writer did not renew its token".into(),
+                        Err(error) => {
+                            format!("operation not found; could not renew writer: {error:#}")
+                        }
+                    }
+                }
+                Ok(Response::CommitStatus { ack: None }) => "operation not found".into(),
+                Ok(_) => "unexpected status response".into(),
+                Err(error) => format!("{error:#}"),
+            };
+            return Err(original.context(format!(
+                "storage commit outcome was not acknowledged ({kind:?}, status: {detail})"
+            )));
+        }
+    }
+
     async fn commit(
         &mut self,
         attribution: StorageRecordAttribution,
@@ -162,65 +243,32 @@ impl RemoteWriter {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis()
             .try_into()?;
+        let expected = self.revision;
         let commit = StorageCommit {
             lease,
             operation_id,
-            expected: self.revision,
+            expected,
             timestamp_ms,
             attribution,
             entry,
         };
         let kind = commit.entry.kind();
-        let result = self.service.execute(Request::Commit { commit }).await;
-        let ack = match result {
-            Ok(Response::Committed { ack }) => ack,
-            Ok(_) => bail!("storage returned an unexpected commit response"),
-            Err(original) => {
-                self.display_capture = None;
-                // Transport loss does not establish rollback. Reconcile the same
-                // operation; never turn uncertain persistence into repeated tools.
-                let status = self
-                    .service
-                    .execute(Request::CommitStatus {
-                        session: self.session.clone(),
-                        operation_id,
-                    })
-                    .await;
-                if lease_lost(&original) {
-                    self.lease = None;
-                }
-                match status {
-                    Ok(Response::CommitStatus { ack: Some(ack) }) => ack,
-                    status => {
-                        let detail = match status {
-                            Ok(Response::CommitStatus { ack: None }) => {
-                                "operation not found".into()
-                            }
-                            Ok(_) => "unexpected status response".into(),
-                            Err(error) => format!("{error:#}"),
-                        };
-                        return Err(original.context(format!(
-                            "storage commit outcome was not acknowledged ({kind:?}, status: {detail})"
-                        )));
-                    }
-                }
-            }
-        };
+        let ack = self.commit_with_recovery(commit).await?;
         ensure!(
             ack.operation_id == operation_id
                 && ack.record.record_id == operation_id
-                && ack.record.session_id == self.session.session_id,
+                && ack.record.session_id == self.session.session_id
+                && ack.record.timestamp_ms == timestamp_ms,
             "storage commit acknowledgement identity mismatch"
         );
         ensure!(
             ack.record.session_seq
-                == self
-                    .revision
+                == expected
                     .session_seq
                     .checked_add(1)
                     .ok_or_else(|| anyhow!("storage sequence overflow"))?
                 && ack.revision.session_seq == ack.record.session_seq
-                && ack.revision.history_revision >= self.revision.history_revision,
+                && ack.revision.history_revision >= expected.history_revision,
             "storage commit acknowledgement revision mismatch"
         );
         ensure!(

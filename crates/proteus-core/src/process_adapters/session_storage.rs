@@ -47,6 +47,20 @@ impl ProcessSessionStorage {
             _ => &self.client,
         }
     }
+
+    async fn execute_request(
+        &self,
+        request: &SessionStorageRequest,
+    ) -> Result<SessionStorageResponse> {
+        request.validate()?;
+        let response = self
+            .client_for(request)
+            .invoke(PROCESS_SESSION_STORAGE_EXECUTE_METHOD, request)
+            .await
+            .map_err(storage_failure)?;
+        request.validate_response(&response)?;
+        Ok(response)
+    }
 }
 
 #[async_trait]
@@ -57,14 +71,14 @@ impl SessionStorage for ProcessSessionStorage {
     }
 
     async fn execute(&self, request: SessionStorageRequest) -> Result<SessionStorageResponse> {
-        request.validate()?;
-        let response = self
-            .client_for(&request)
-            .invoke(PROCESS_SESSION_STORAGE_EXECUTE_METHOD, &request)
-            .await
-            .map_err(storage_failure)?;
-        request.validate_response(&response)?;
-        Ok(response)
+        self.execute_request(&request).await
+    }
+
+    async fn execute_borrowed(
+        &self,
+        request: &SessionStorageRequest,
+    ) -> Result<SessionStorageResponse> {
+        self.execute_request(request).await
     }
 
     fn execute_blocking(&self, request: SessionStorageRequest) -> Result<SessionStorageResponse> {

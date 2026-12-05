@@ -485,5 +485,14 @@ pub trait SessionStorage: Send + Sync {
     }
 
     async fn execute(&self, request: SessionStorageRequest) -> Result<SessionStorageResponse>;
+
+    /// Execute a request the caller must retain to reconcile or retry its outcome.
+    async fn execute_borrowed(
+        &self,
+        request: &SessionStorageRequest,
+    ) -> Result<SessionStorageResponse> {
+        self.execute(request.clone()).await
+    }
+
     fn execute_blocking(&self, request: SessionStorageRequest) -> Result<SessionStorageResponse>;
 }

@@ -583,8 +583,12 @@ Core назначает `operation_id`, timestamp и ожидаемую revision
 `Commit`. Модуль атомарно сохраняет тот же id как journal `record_id` и
 возвращает durable ACK с фактическим canonical record. `session_seq` считает
 все факты, `history_revision` — изменения conversation history. При утрате ACK
-`CommitStatus` позволяет установить результат той же операции. Если сверить
-результат не удалось, Core сообщает вид записи и результат запроса статуса.
+`CommitStatus` позволяет установить результат той же операции. При потере
+поколения с `CancelGrace` и подтверждённом отсутствии записи Core получает
+новый token writer lease. Если revision совпадает, Core отправляет тот же
+`Commit` с исходными id, timestamp и содержимым один раз. Хук или инструмент
+повторно не вызывается. При невыясненном исходе Core сообщает вид записи и
+результат запроса статуса.
 
 Writer lease содержит token и generation. Read-only snapshot фиксирует session,
 revision и hash committed prefix, поэтому пагинация и replay читают одну версию.
