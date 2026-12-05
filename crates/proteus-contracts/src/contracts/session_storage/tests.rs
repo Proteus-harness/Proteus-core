@@ -1,8 +1,11 @@
 use super::*;
 use crate::{
-    domain::{new_record_id, new_session_id, new_thread_id},
+    domain::{ToolResult, new_record_id, new_session_id, new_thread_id},
     model_standard::MessageRole,
-    storage::journal::{HistoryMutated, HistoryMutationKind, JOURNAL_SCHEMA_VERSION},
+    storage::journal::{
+        HistoryMutated, HistoryMutationKind, JOURNAL_SCHEMA_VERSION, ToolResultRecorded,
+        TurnSettled, TurnSettlementStatus,
+    },
 };
 
 fn session() -> SessionLocator {
@@ -100,6 +103,48 @@ fn durable_ack_is_bound_to_the_requested_record_and_both_revisions() {
             .validate_response(&SessionStorageResponse::Done)
             .is_err()
     );
+}
+
+#[test]
+fn commit_ack_allows_only_history_changes_caused_by_the_record_kind() {
+    let (mut commit, mut ack) = commit_fixture();
+    commit.expected = StorageRevision {
+        session_seq: 16,
+        history_revision: 7,
+    };
+    ack.record.session_seq = 17;
+    ack.revision.session_seq = 17;
+    let result = ToolResultRecorded {
+        result: ToolResult::ok("call".into(), "captured output"),
+    };
+    for (entry, valid) in [
+        (JournalEntry::ToolEffectRecorded(result.clone()), 7..=7),
+        (JournalEntry::ToolResultRecorded(result), 7..=8),
+        (
+            JournalEntry::TurnSettled(TurnSettled {
+                status: TurnSettlementStatus::Canceled,
+                output: None,
+                error: None,
+            }),
+            7..=17,
+        ),
+    ] {
+        commit.entry = entry.clone();
+        ack.record.entry = entry;
+        let request = SessionStorageRequest::Commit {
+            commit: commit.clone(),
+        };
+        for history_revision in [6, 7, 8, 9, 17, 18] {
+            ack.revision.history_revision = history_revision;
+            let accepted =
+                request.validate_response(&SessionStorageResponse::Committed { ack: ack.clone() });
+            assert_eq!(accepted.is_ok(), valid.contains(&history_revision));
+            assert_eq!(
+                commit.validate_acknowledgement(&ack).is_ok(),
+                accepted.is_ok()
+            );
+        }
+    }
 }
 
 #[test]

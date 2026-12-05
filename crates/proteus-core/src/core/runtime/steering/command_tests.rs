@@ -82,7 +82,6 @@ async fn queue_edit_validates_size_without_changing_order_or_budget_on_failure()
     assert_eq!(queue.queued_count.load(Ordering::Acquire), 2);
     let delivered = queue
         .take_for_steering(first.active_turn_id)
-        .await
         .unwrap()
         .unwrap();
     assert_eq!(delivered.message.id, first.message_id);
@@ -101,7 +100,7 @@ async fn queue_edit_validates_size_without_changing_order_or_budget_on_failure()
 }
 
 #[tokio::test]
-async fn queue_watch_tracks_followup_and_drop_cleanup_without_runtime_events() {
+async fn canceled_promotion_and_tail_become_drafts_without_runtime_events() {
     let queue = Arc::new(SessionSteering::default());
     let initial = match queue.reserve("initial".into()).await.unwrap() {
         UserMessageReservation::Start(initial) => initial,
@@ -127,4 +126,78 @@ async fn queue_watch_tracks_followup_and_drop_cleanup_without_runtime_events() {
     drop(queue.run_guard());
     assert!(snapshots.borrow().messages.is_empty());
     assert!(snapshots.borrow().revision > revision);
+    assert_eq!(
+        snapshots
+            .borrow()
+            .retained
+            .iter()
+            .map(|(_, text, _)| text.as_str())
+            .collect::<Vec<_>>(),
+        ["follow-up", "canceled"],
+    );
+}
+
+#[tokio::test]
+async fn retained_attachment_requires_explicit_resend_and_survives_an_interrupted_admission() {
+    let queue = Arc::new(SessionSteering::default());
+    queue.reserve("initial".into()).await.unwrap();
+    let image = crate::domain::ImageRef {
+        id: "queued-image".into(),
+        name: "queued.png".into(),
+        mime_type: "image/png".into(),
+        path: "images/queued.png".into(),
+    };
+    let message = CanonicalMessage::new(
+        MessageRole::User,
+        vec![crate::model_standard::ContentPart::Image {
+            image: image.clone(),
+        }],
+    );
+    let id = message.id;
+    queue
+        .reserve_message_with_options(message, Default::default())
+        .await
+        .unwrap();
+    let snapshots = queue.subscribe_queue();
+    drop(queue.run_guard());
+    assert_eq!(snapshots.borrow().retained[0].0, id);
+    assert_eq!(snapshots.borrow().retained[0].2, 1);
+    assert_eq!(queue.queued_count.load(Ordering::Acquire), 0);
+
+    let UserMessageReservation::Start(unrelated) = queue.reserve("new input".into()).await.unwrap()
+    else {
+        panic!("an unrelated input must start normally");
+    };
+    assert!(
+        queue
+            .take_for_steering(unrelated.turn_id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        queue
+            .try_reserve_message_with_options(PreparedUserMessage::Retained(id), Default::default())
+            .is_err()
+    );
+    drop(queue.run_guard());
+    assert_eq!(snapshots.borrow().retained[0].0, id);
+
+    let resend = || {
+        let UserMessageReservationAttempt::Ready(UserMessageReservation::Start(resend)) = queue
+            .try_reserve_message_with_options(PreparedUserMessage::Retained(id), Default::default())
+            .unwrap()
+        else {
+            panic!("explicit resend must start a turn");
+        };
+        assert_eq!(resend.message.id, id);
+        assert_eq!(resend.message.image_refs().collect::<Vec<_>>(), [&image]);
+        assert!(snapshots.borrow().retained.is_empty());
+    };
+    resend();
+    drop(queue.run_guard());
+    assert_eq!(snapshots.borrow().retained[0].0, id);
+    resend();
+    queue.confirm_admitted(id);
+    drop(queue.run_guard());
+    assert!(snapshots.borrow().retained.is_empty());
 }

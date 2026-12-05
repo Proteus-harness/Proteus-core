@@ -1,5 +1,6 @@
 """Small model-free workflow with explicit terminal success/error paths."""
 import sys
+import time
 import uuid
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "examples/modules"))
@@ -27,6 +28,10 @@ def invoke(_context, method, params):
         raise ProtocolError("expected run")
     if params["task"]["text"] == "fail":
         return {"status": "error", "failure": {"message": "synthetic workflow failure", "history": None, "model_failure": None}}
+    if params["task"]["text"] == "wait until canceled":
+        while not _context.is_cancelled():
+            time.sleep(0.01)
+        _context.ensure_active()
     return {"status": "success", "result": {"output": {"text": "completed", "metadata": None},
             "new_messages": [assistant("completed")], "history_replacement": None, "compactions": []}}
 

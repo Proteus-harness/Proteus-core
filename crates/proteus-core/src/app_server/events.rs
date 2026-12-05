@@ -417,10 +417,13 @@ impl AppEventPublisher {
         pending.snapshot.queued_user_messages = queue
             .messages
             .iter()
-            .map(|(id, text, image_count)| AppQueuedUserMessage {
+            .map(|row| (row, false))
+            .chain(queue.retained.iter().map(|row| (row, true)))
+            .map(|((id, text, image_count), retained)| AppQueuedUserMessage {
                 message_id: *id,
                 text: text.clone(),
                 image_count: *image_count,
+                retained,
             })
             .collect();
         true

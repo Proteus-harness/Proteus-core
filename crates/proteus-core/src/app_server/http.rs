@@ -9,9 +9,10 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use proteus_contracts::app_protocol::http::{
     ApprovalRequest, CancelRequest, DeleteQueuedMessageRequest, DeleteSessionRequest,
-    EditQueuedMessageRequest, NewSessionRequest, ResumeSessionRequest, SendRequest,
-    SetConfigBuilderRequest, SetModelRequest, SetPermissionModeRequest, SetReasoningEffortRequest,
-    SetReasoningEnabledRequest, SetSessionSettingRequest, UserInputRequest,
+    EditQueuedMessageRequest, NewSessionRequest, ResendRetainedMessageRequest,
+    ResumeSessionRequest, SendRequest, SetConfigBuilderRequest, SetModelRequest,
+    SetPermissionModeRequest, SetReasoningEffortRequest, SetReasoningEnabledRequest,
+    SetSessionSettingRequest, UserInputRequest,
 };
 use serde::de::DeserializeOwned;
 #[cfg(test)]
@@ -269,6 +270,15 @@ where
                 Ok(command) => json_response(
                     StatusCode::OK,
                     &queued_messages::delete(&state, command).await,
+                ),
+                Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
+            }
+        }
+        (Method::POST, "/queue/resend") => {
+            match read_json::<ResendRetainedMessageRequest, _>(request).await {
+                Ok(command) => json_response(
+                    StatusCode::OK,
+                    &queued_messages::resend(&state, command).await,
                 ),
                 Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
             }

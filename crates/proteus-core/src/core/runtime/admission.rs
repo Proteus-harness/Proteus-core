@@ -1,7 +1,8 @@
 //! Prepare user input once and reserve the steering state without making an
 //! app-server admission mutex wait for terminal publication.
 use super::{
-    AgentRuntime, ExecutionAdmissionSnapshot, UserMessageReservation, UserMessageReservationAttempt,
+    AgentRuntime, ExecutionAdmissionSnapshot, PreparedUserMessage, UserMessageReservation,
+    UserMessageReservationAttempt,
 };
 use crate::{
     domain::Event,
@@ -76,7 +77,7 @@ impl AgentRuntime {
 
     pub(crate) async fn try_reserve_prepared_user_message(
         &self,
-        message: CanonicalMessage,
+        message: impl Into<PreparedUserMessage>,
         options: crate::domain::RunOptions,
     ) -> Result<UserMessageReservationAttempt> {
         let snapshot = self
@@ -85,7 +86,7 @@ impl AgentRuntime {
         match self
             .session
             .steering
-            .try_reserve_message_with_options(message, options)?
+            .try_reserve_message_with_options(message.into(), options)?
         {
             UserMessageReservationAttempt::Ready(reservation) => {
                 let reservation = self

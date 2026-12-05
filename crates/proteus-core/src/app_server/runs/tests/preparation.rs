@@ -54,6 +54,97 @@ async fn start(
 }
 
 #[tokio::test]
+async fn canceled_run_is_terminal_before_display_cleanup_and_defers_the_next_send() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let server = resumed_server(root.path(), cwd.path()).await;
+    let (resume, pause) = oneshot::channel();
+    server.runs.lock().await.pause_cancel_cleanup = Some(pause);
+    let mut events = server.subscribe();
+    let result = start(&server, "stop-me", "wait until canceled").await;
+    bounded(async {
+        loop {
+            if matches!(
+                events.recv().await.unwrap(),
+                AppServerEvent::Runtime { envelope }
+                    if matches!(envelope.event, Event::TurnStarted { .. })
+            ) {
+                break;
+            }
+        }
+    })
+    .await;
+    bounded(server.cancel_run("stop-me")).await.unwrap();
+    bounded(async {
+        loop {
+            if matches!(
+                events.recv().await.unwrap(),
+                AppServerEvent::ExecutionUpdated { execution }
+                    if execution.active.is_none()
+                        && execution.last.as_ref().is_some_and(|run|
+                            run.run_id == "stop-me" && run.status == AppRunStatus::Canceled)
+            ) {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(server.running_run_ids().await.is_empty());
+    let journal = server.runtime.session_store().unwrap().journal_path();
+    assert!(
+        std::fs::read_to_string(journal)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .any(|row| row["kind"] == "turn_settled"
+                && row["payload"]["value"]["status"] == "canceled")
+    );
+    bounded(server.cancel_run("stop-me")).await.unwrap();
+    assert!(
+        server
+            .events
+            .session_snapshot()
+            .unwrap()
+            .execution
+            .active
+            .is_none()
+    );
+
+    let next_server = server.clone();
+    let next = tokio::spawn(async move { start(&next_server, "next", "after cancellation").await });
+    bounded(server.runtime.wait_deferred_admission_for_test()).await;
+    assert!(
+        !next.is_finished(),
+        "new input must wait for the preceding projection"
+    );
+    resume.send(()).unwrap();
+
+    assert!(bounded(result).await.unwrap().is_err());
+    let next_result = bounded(next).await.unwrap();
+    assert!(bounded(next_result).await.unwrap().is_ok());
+    let snapshot = server.events.session_snapshot().unwrap();
+    assert!(
+        snapshot
+            .transcript
+            .iter()
+            .any(|row| row.text.contains("AppServer canceled"))
+    );
+    assert!(
+        snapshot
+            .transcript
+            .iter()
+            .any(|row| row.text == "after cancellation")
+    );
+    assert!(
+        snapshot
+            .transcript
+            .iter()
+            .any(|row| row.text == "completed")
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn cancellation_reaches_the_active_run_while_an_attachment_waits_for_storage() {
     use std::{future::Future, task::Poll};
 
@@ -185,34 +276,21 @@ async fn failed_cold_preparation_is_accepted_then_errors_without_writes_and_rele
                 .iter()
                 .map(|m| m.text.as_str())
                 .collect::<Vec<_>>(),
-            [
-                "saved history",
-                "accepted before preparation",
-                "edited queued input",
-                "last queued input"
-            ],
-            "all remaining accepted inputs must remain visible exactly once in queue order"
+            ["saved history", "accepted before preparation"],
         );
-        assert_eq!(snapshot.transcript[2].message_id, Some(queued.message_id));
-        assert_eq!(snapshot.transcript[3].message_id, Some(tail.message_id));
         assert!(server.runtime.queued_user_messages().await.is_empty());
-        assert!(
-            server
-                .events
-                .pending_snapshot()
-                .queued_user_messages
-                .is_empty()
-        );
-        assert!(
-            bounded(server.edit_queued_user_message(queued.message_id, "late edit".into()))
-                .await
-                .is_err()
-        );
-        assert!(
-            bounded(server.delete_queued_user_message(tail.message_id))
-                .await
-                .is_err()
-        );
+        let pending = server.events.pending_snapshot().queued_user_messages;
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].message_id, queued.message_id);
+        assert_eq!(pending[0].text, "edited queued input");
+        assert_eq!(pending[1].message_id, tail.message_id);
+        assert!(pending.iter().all(|row| row.retained));
+        bounded(server.edit_queued_user_message(queued.message_id, "edited draft".into()))
+            .await
+            .unwrap();
+        bounded(server.delete_queued_user_message(tail.message_id))
+            .await
+            .unwrap();
         let mut saw_echo = false;
         let mut saw_error = false;
         while let Ok(event) = events.try_recv() {
@@ -246,6 +324,38 @@ async fn failed_cold_preparation_is_accepted_then_errors_without_writes_and_rele
                 .map(|m| m.text.as_str())
                 .collect::<Vec<_>>(),
             ["saved history", "works after repair", "completed"]
+        );
+        assert_eq!(
+            server.events.pending_snapshot().queued_user_messages.len(),
+            1
+        );
+        let SendDispatch::Started(resent) =
+            bounded(server.admit_retained_user_message("resend".into(), queued.message_id))
+                .await
+                .unwrap()
+        else {
+            panic!("draft resubmission must start an idle turn");
+        };
+        bounded(resent).await.unwrap().unwrap();
+        assert!(
+            server
+                .events
+                .pending_snapshot()
+                .queued_user_messages
+                .is_empty()
+        );
+        assert_eq!(
+            server
+                .events
+                .session_snapshot()
+                .unwrap()
+                .transcript
+                .iter()
+                .filter(
+                    |row| row.text == "edited draft" && row.message_id == Some(queued.message_id)
+                )
+                .count(),
+            1
         );
         server.shutdown().await;
     }
@@ -303,15 +413,19 @@ async fn cancel_remains_responsive_during_blocked_cold_preparation() {
             .iter()
             .map(|m| m.text.as_str())
             .collect::<Vec<_>>(),
-        [
-            "saved history",
-            "cancel before execution",
-            "queued before cancel"
-        ]
+        ["saved history", "cancel before execution"]
     );
+    let pending = server.events.pending_snapshot().queued_user_messages;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].text, "queued before cancel");
+    assert!(pending[0].retained);
     bounded(start(&server, "after-cancel", "works after cancel").await)
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(
+        server.events.pending_snapshot().queued_user_messages,
+        pending
+    );
     server.shutdown().await;
 }

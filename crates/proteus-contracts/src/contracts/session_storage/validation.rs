@@ -77,6 +77,50 @@ pub(super) fn validate_additional_request(request: &SessionStorageRequest) -> Re
     Ok(())
 }
 
+impl StorageCommit {
+    /// Bind a direct ACK or a recovered CommitStatus to the original write.
+    pub fn validate_acknowledgement(&self, ack: &StorageCommitAck) -> Result<()> {
+        validate_ack(&self.lease.session, self.operation_id, ack)?;
+        ensure!(
+            ack.record.session_seq
+                == self
+                    .expected
+                    .session_seq
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("storage sequence overflow"))?,
+            "storage commit acknowledged the wrong sequence"
+        );
+        ensure!(
+            ack.record.execution_id == self.attribution.execution_id
+                && ack.record.thread_id == self.attribution.thread_id
+                && ack.record.turn_id == self.attribution.turn_id,
+            "storage commit changed attribution"
+        );
+        ensure!(
+            ack.record.timestamp_ms == self.timestamp_ms
+                && ack.record.entry.kind() == self.entry.kind(),
+            "storage commit changed record identity"
+        );
+        let before = self.expected.history_revision;
+        let after = ack.revision.history_revision;
+        let valid_revision = match &self.entry {
+            JournalEntry::HistoryMutated(mutation) => after == mutation.new_revision,
+            // A checkpoint may already bind the tool call to a history slot.
+            JournalEntry::ToolResultRecorded(_) => {
+                (before..=before.saturating_add(1)).contains(&after)
+            }
+            // Settlement can add several previously recorded tool effects.
+            JournalEntry::TurnSettled(_) => (before..=ack.record.session_seq).contains(&after),
+            _ => after == before,
+        };
+        ensure!(
+            valid_revision,
+            "storage commit acknowledged the wrong history revision"
+        );
+        Ok(())
+    }
+}
+
 impl SessionStorageRequest {
     /// Validate the discriminant and binding of an untrusted process result.
     /// Canonical journal lifecycle validation remains a separate semantic fold.
@@ -154,35 +198,7 @@ impl SessionStorageRequest {
                 );
             }
             (Self::Commit { commit }, SessionStorageResponse::Committed { ack }) => {
-                validate_ack(&commit.lease.session, commit.operation_id, ack)?;
-                ensure!(
-                    ack.record.session_seq
-                        == commit
-                            .expected
-                            .session_seq
-                            .checked_add(1)
-                            .ok_or_else(|| anyhow::anyhow!("storage sequence overflow"))?,
-                    "storage commit acknowledged the wrong sequence"
-                );
-                ensure!(
-                    ack.record.execution_id == commit.attribution.execution_id
-                        && ack.record.thread_id == commit.attribution.thread_id
-                        && ack.record.turn_id == commit.attribution.turn_id,
-                    "storage commit changed attribution"
-                );
-                ensure!(
-                    ack.record.timestamp_ms == commit.timestamp_ms
-                        && ack.record.entry.kind() == commit.entry.kind(),
-                    "storage commit changed record identity"
-                );
-                let expected_history = match &commit.entry {
-                    JournalEntry::HistoryMutated(mutation) => mutation.new_revision,
-                    _ => commit.expected.history_revision,
-                };
-                ensure!(
-                    ack.revision.history_revision == expected_history,
-                    "storage commit acknowledged the wrong history revision"
-                );
+                commit.validate_acknowledgement(ack)?;
             }
             (
                 Self::CommitStatus {

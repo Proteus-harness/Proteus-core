@@ -166,14 +166,16 @@ impl RemoteWriter {
         (snapshot.session == self.session && snapshot.revision == self.revision).then_some(snapshot)
     }
 
-    async fn commit_with_recovery(&mut self, commit: StorageCommit) -> Result<StorageCommitAck> {
+    async fn commit_with_recovery(&mut self, request: &mut Request) -> Result<StorageCommitAck> {
+        let Request::Commit { commit } = &*request else {
+            unreachable!("request is always a commit");
+        };
         let expected = commit.expected;
         let operation_id = commit.operation_id;
         let kind = commit.entry.kind();
-        let mut request = Request::Commit { commit };
         let mut can_retry = true;
         loop {
-            let original = match self.service.execute_borrowed(&request).await {
+            let original = match self.service.execute_borrowed(request).await {
                 Ok(Response::Committed { ack }) => return Ok(ack),
                 Ok(_) => bail!("storage returned an unexpected commit response"),
                 Err(error) => error,
@@ -215,7 +217,7 @@ impl RemoteWriter {
             let detail = if retry {
                 // The durable lease generation can survive a worker restart.
                 // Require a fresh token and keep the original commit intact.
-                let Request::Commit { commit } = &mut request else {
+                let Request::Commit { commit } = request else {
                     unreachable!("request is always a commit");
                 };
                 match self.acquire().await {
@@ -251,41 +253,22 @@ impl RemoteWriter {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis()
             .try_into()?;
-        let expected = self.revision;
-        let commit = StorageCommit {
-            lease,
-            operation_id,
-            expected,
-            timestamp_ms,
-            attribution,
-            entry,
+        let mut request = Request::Commit {
+            commit: StorageCommit {
+                lease,
+                operation_id,
+                expected: self.revision,
+                timestamp_ms,
+                attribution,
+                entry,
+            },
         };
-        let kind = commit.entry.kind();
-        let ack = self.commit_with_recovery(commit).await?;
-        ensure!(
-            ack.operation_id == operation_id
-                && ack.record.record_id == operation_id
-                && ack.record.session_id == self.session.session_id
-                && ack.record.timestamp_ms == timestamp_ms,
-            "storage commit acknowledgement identity mismatch"
-        );
-        ensure!(
-            ack.record.session_seq
-                == expected
-                    .session_seq
-                    .checked_add(1)
-                    .ok_or_else(|| anyhow!("storage sequence overflow"))?
-                && ack.revision.session_seq == ack.record.session_seq
-                && ack.revision.history_revision >= expected.history_revision,
-            "storage commit acknowledgement revision mismatch"
-        );
-        ensure!(
-            ack.record.execution_id == attribution.execution_id
-                && ack.record.thread_id == attribution.thread_id
-                && ack.record.turn_id == attribution.turn_id
-                && ack.record.entry.kind() == kind,
-            "storage commit acknowledgement attribution mismatch"
-        );
+        let ack = self.commit_with_recovery(&mut request).await?;
+        let Request::Commit { commit } = request else {
+            unreachable!("request is always a commit");
+        };
+        commit.validate_acknowledgement(&ack)?;
+        let kind = ack.record.entry.kind();
         self.revision = ack.revision;
         if let Some(capture) = &mut self.display_capture
             && is_display_kind(kind)

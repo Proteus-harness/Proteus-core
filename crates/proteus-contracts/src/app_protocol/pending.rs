@@ -47,6 +47,9 @@ pub struct AppQueuedUserMessage {
     pub message_id: MessageId,
     pub text: String,
     pub image_count: usize,
+    /// An interrupted turn left this as a draft. Only explicit submission sends it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retained: bool,
 }
 
 impl AppQueuedUserMessage {
@@ -55,6 +58,7 @@ impl AppQueuedUserMessage {
             message_id,
             text: text.into(),
             image_count: 0,
+            retained: false,
         }
     }
 }

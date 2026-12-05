@@ -17,22 +17,30 @@ impl SessionSteering {
             validate_message(text)?;
         }
         let mut state = self.state.lock().expect("steering state lock");
-        let index = state
-            .queued
-            .iter()
-            .position(|item| item.message.id == message_id)
+        let SteeringQueueState {
+            queued,
+            retained,
+            queued_bytes,
+            ..
+        } = &mut *state;
+        let (items, index) = [queued, retained]
+            .into_iter()
+            .find_map(|items| {
+                let index = items
+                    .iter()
+                    .position(|item| item.message.id == message_id)?;
+                Some((items, index))
+            })
             .ok_or_else(|| anyhow::anyhow!("queued message is no longer pending"))?;
-        let active_turn_id = state
-            .active_turn_id
-            .ok_or_else(|| anyhow::anyhow!("queued message has no active turn"))?;
-        let old_len = state.queued[index].text.len();
+        let active_turn_id = items[index].origin;
+        let old_len = items[index].text.len();
         let result_text = if let Some(text) = text {
-            let next_bytes = state.queued_bytes - old_len + text.len();
+            let next_bytes = *queued_bytes - old_len + text.len();
             ensure!(
                 next_bytes <= MAX_QUEUED_BYTES,
                 "root steering queue byte budget exceeded (max {MAX_QUEUED_BYTES} bytes)"
             );
-            let queued = &mut state.queued[index];
+            let queued = &mut items[index];
             queued
                 .message
                 .parts
@@ -46,11 +54,11 @@ impl SessionSteering {
                     crate::model_standard::ContentPart::Text { text: text.clone() },
                 ));
             queued.text = text.clone();
-            state.queued_bytes = next_bytes;
+            *queued_bytes = next_bytes;
             text
         } else {
-            let queued = state.queued.remove(index).expect("pending index");
-            state.queued_bytes -= old_len;
+            let queued = items.remove(index).expect("pending index");
+            *queued_bytes -= old_len;
             self.queued_count
                 .store(state.queued.len(), Ordering::Release);
             queued.text

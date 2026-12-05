@@ -73,7 +73,7 @@ impl AppEventPublisher {
         self.drain_child_bindings();
     }
 
-    pub(super) fn drain_child_bindings(&self) {
+    pub(in crate::app_server) fn drain_child_bindings(&self) {
         {
             let view = self.0.view.lock().expect("session view lock");
             // The settlement projection can precede a late append. Retain the

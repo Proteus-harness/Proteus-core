@@ -25,6 +25,7 @@ use super::{
 pub(super) enum TurnAbort {
     Canceled,
     WorkflowTimeout { timeout_ms: u64 },
+    SettlementNotPersisted,
 }
 
 impl fmt::Display for TurnAbort {
@@ -33,6 +34,9 @@ impl fmt::Display for TurnAbort {
             Self::Canceled => formatter.write_str("turn canceled by client"),
             Self::WorkflowTimeout { timeout_ms } => {
                 write!(formatter, "workflow timed out after {timeout_ms}ms")
+            }
+            Self::SettlementNotPersisted => {
+                formatter.write_str("failed to persist turn settlement")
             }
         }
     }
@@ -77,7 +81,9 @@ impl AgentRuntime {
                 anyhow::bail!("session acquired the run lock with an active root reservation")
             }
         };
-        Ok(self.run_reserved_chain(reserved, cancellation, false).await)
+        Ok(self
+            .run_reserved_chain(reserved, cancellation, false, |_| async {})
+            .await)
     }
 
     #[cfg(test)]
@@ -91,28 +97,48 @@ impl AgentRuntime {
             .into_result()
     }
 
+    #[cfg(test)]
     pub(crate) async fn run_reserved_completion(
         &self,
         reserved: ReservedUserMessage,
         cancellation: CancellationToken,
         capture_display: bool,
     ) -> Result<ReservedRunCompletion> {
+        self.run_reserved_completion_notifying(reserved, cancellation, capture_display, |_| async {
+        })
+        .await
+    }
+
+    pub(crate) async fn run_reserved_completion_notifying<F>(
+        &self,
+        reserved: ReservedUserMessage,
+        cancellation: CancellationToken,
+        capture_display: bool,
+        on_canceled: impl FnOnce(&anyhow::Error) -> F,
+    ) -> Result<ReservedRunCompletion>
+    where
+        F: std::future::Future<Output = ()>,
+    {
         let _run_guard = self.session.run_lock.lock().await;
         self.session
             .steering
             .validate_reservation(reserved.turn_id)
             .await?;
         Ok(self
-            .run_reserved_chain(reserved, cancellation, capture_display)
+            .run_reserved_chain(reserved, cancellation, capture_display, on_canceled)
             .await)
     }
 
-    async fn run_reserved_chain(
+    async fn run_reserved_chain<F>(
         &self,
         mut reserved: ReservedUserMessage,
         cancellation: CancellationToken,
         capture_display: bool,
-    ) -> ReservedRunCompletion {
+        on_canceled: impl FnOnce(&anyhow::Error) -> F,
+    ) -> ReservedRunCompletion
+    where
+        F: std::future::Future<Output = ()>,
+    {
         let mut reservation_guard = self.session.steering.run_guard();
         let store = self
             .session
@@ -162,6 +188,15 @@ impl AgentRuntime {
             }
         };
         reservation_guard.disarm();
+        if let Err(error) = &result
+            && turn_settlement_status(error, cancellation.is_cancelled())
+                == crate::core::TurnSettlementStatus::Canceled
+        {
+            finalization.retain_undelivered();
+            // Durable settlement is complete. Display capture and cache
+            // cleanup can still take time on a long journal.
+            on_canceled(error).await;
+        }
         let display = match store {
             Some(store) => store.finish_display_capture().await,
             None => None,
@@ -286,13 +321,12 @@ impl AgentRuntime {
                 )
                 .await
         {
-            return match result {
-                Ok(_) => Err(settlement_error
-                    .context("turn completed but its canonical settlement could not be persisted")),
-                Err(turn_error) => Err(anyhow::anyhow!(
-                    "{turn_error:#}; additionally failed to persist turn settlement: {settlement_error:#}"
-                )),
+            let error = match result {
+                Ok(_) => settlement_error,
+                Err(turn_error) => settlement_error
+                    .context(format!("turn outcome before settlement: {turn_error:#}")),
             };
+            return Err(error.context(TurnAbort::SettlementNotPersisted));
         }
         if result.is_err()
             && let Some(store) = &self.session.session_store
@@ -344,6 +378,7 @@ impl AgentRuntime {
                 snapshot.config_snapshot.as_deref(),
             )
             .await?;
+        self.session.steering.confirm_admitted(user_message.id);
         if let Some(kind) = reserved.delivery {
             self.services
                 .events
@@ -552,6 +587,11 @@ pub(crate) fn turn_settlement_status(
     error: &anyhow::Error,
     cancellation_is_set: bool,
 ) -> crate::core::TurnSettlementStatus {
+    // An anyhow context is downcastable through anyhow's vtable, but need
+    // not be an entry in the standard error source chain below.
+    if error.downcast_ref::<TurnAbort>() == Some(&TurnAbort::SettlementNotPersisted) {
+        return crate::core::TurnSettlementStatus::Error;
+    }
     for cause in error.chain() {
         match cause.downcast_ref::<TurnAbort>() {
             Some(TurnAbort::WorkflowTimeout { .. }) => {
@@ -559,6 +599,9 @@ pub(crate) fn turn_settlement_status(
             }
             Some(TurnAbort::Canceled) => {
                 return crate::core::TurnSettlementStatus::Canceled;
+            }
+            Some(TurnAbort::SettlementNotPersisted) => {
+                return crate::core::TurnSettlementStatus::Error;
             }
             None => {}
         }

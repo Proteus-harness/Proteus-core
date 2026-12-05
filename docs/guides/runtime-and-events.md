@@ -1184,9 +1184,13 @@ store; stdio остаётся привязанным к одной session пр�
   — `request_id` и domain `active_turn_id`, а progress, `TurnOutput` или
   `Error` приходят через `GET /events`;
 - `POST /queue/edit` - меняет `text` сообщения с указанным `message_id`, пока
-  оно находится в очереди; `POST /queue/delete` удаляет его. Оба принимают
-  optional `id` и обязательный `session_dir` в JSON body. Через stdio или
-  `POST /request` доступны `edit_queued_message` и `delete_queued_message`;
+  оно находится в очереди или среди черновиков; `POST /queue/delete`
+  удаляет его. После отмены или ошибки недоставленные сообщения остаются
+  в `queued_user_messages` с `retained: true` до явного действия в живой
+  сессии. `POST /queue/resend` запускает новый ход с выбранным черновиком
+  и его вложениями в свободной сессии. Все три принимают `message_id`,
+  необязательный `id` и обязательный `session_dir` в JSON body. Через stdio
+  или `POST /request` доступны `edit_queued_message` и `delete_queued_message`;
 - `POST /send`, `/send-async`, `/mode`, `/model`, `/reasoning`, `/effort`
   требуют `session_dir` в JSON body;
 - `POST /cancel`, `/approval`, `/user-input`, `/clear`, `/reload-tools`,
@@ -1348,9 +1352,11 @@ persisted session. Проекция выполняется вне lock сесс�
 или `cancel_requested`; `execution.last` хранит последний завершённый запуск со
 статусом `success`, `error`, `canceled` или `timeout` и причиной ошибки.
 Запрос отмены только сигналит token и публикует `cancel_requested`. Он не
-удаляет run и не формирует фиктивный ответ на исходный `send`. Завершение
-публикуется после возвращения runtime под общим admission lock, поэтому
-следующая команда не может опередить финальное состояние предыдущей цепочки.
+удаляет run и не формирует фиктивный ответ на исходный `send`. После
+подтверждённого завершения отмены runtime сервер публикует `canceled` сразу.
+История ещё может обновляться из журнала, а следующий `send` ждёт освобождения
+reservation. Shutdown тоже дожидается обновления. Ошибка записи самого
+settlement отображается как `error`.
 Новый ввод во время `cancel_requested` получает явный отказ до добавления
 в очередь. Клиент может сохранить черновик и отправить его после завершения
 отмены.

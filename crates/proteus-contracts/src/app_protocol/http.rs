@@ -227,6 +227,14 @@ pub struct DeleteQueuedMessageRequest {
     pub message_id: MessageId,
 }
 
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResendRetainedMessageRequest {
+    pub id: Option<String>,
+    pub session_dir: PathBuf,
+    pub message_id: MessageId,
+}
+
 fn deserialize_model_choice<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
 where
     D: serde::Deserializer<'de>,

@@ -72,6 +72,13 @@ fn settlement_status_uses_typed_runtime_causes_not_error_text() {
         crate::core::TurnSettlementStatus::Timeout
     );
 
+    let settlement_failed = anyhow::anyhow!("storage acknowledgement was lost")
+        .context(TurnAbort::SettlementNotPersisted);
+    assert_eq!(
+        turn_settlement_status(&settlement_failed, true),
+        crate::core::TurnSettlementStatus::Error
+    );
+
     assert_eq!(
         turn_settlement_status(&misleading, true),
         crate::core::TurnSettlementStatus::Canceled

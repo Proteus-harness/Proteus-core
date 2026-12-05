@@ -136,7 +136,9 @@ impl SessionView {
     }
 
     pub(super) fn run_is_active(&self) -> bool {
-        self.execution.active.is_some()
+        // A durably canceled run has already sent its terminal status. The
+        // owner must still replace its live rows together with the prefix.
+        self.execution.active.is_some() || self.progress.turn_identity().is_some()
     }
 
     pub(super) fn session_dir(&self) -> Option<std::path::PathBuf> {
@@ -232,7 +234,7 @@ impl AppEventPublisher {
     ) -> Result<bool> {
         {
             let mut view = self.0.view.lock().expect("session view lock");
-            if (idle_only && view.execution.active.is_some())
+            if (idle_only && view.run_is_active())
                 || !view
                     .history
                     .as_ref()
@@ -320,6 +322,7 @@ impl AppEventPublisher {
             .map_err(|error| Arc::new(format!("{error:#}")));
     }
 
+    #[cfg(test)]
     pub(in crate::app_server) fn has_unstarted_input(&self) -> bool {
         self.0
             .view
@@ -329,11 +332,7 @@ impl AppEventPublisher {
             .has_unstarted_input()
     }
 
-    pub(in crate::app_server) fn finish_run_progress(
-        &self,
-        history: Result<CompletedTranscript>,
-        queued: Vec<crate::model_standard::CanonicalMessage>,
-    ) {
+    pub(in crate::app_server) fn finish_run_progress(&self, history: Result<CompletedTranscript>) {
         let mut view = self.0.view.lock().expect("session view lock");
         view.seq = view.seq.checked_add(1).expect("session sequence");
         if view.progress.has_unstarted_input() {
@@ -342,7 +341,6 @@ impl AppEventPublisher {
             // prefix; a corrupt/locked resume must still publish its terminal
             // execution error and a usable snapshot. The next submission replaces
             // this input, while explicit clear_history uses finish_progress.
-            view.progress.retain_failed_queued_inputs(queued);
             return;
         }
         view.progress.finish_parent_turn();

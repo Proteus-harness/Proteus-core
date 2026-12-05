@@ -5,7 +5,7 @@ use super::{
 use crate::{
     contracts::CancellationToken,
     core::{
-        SteeringQueueReceipt, TurnSettlementStatus, UserMessageReservation,
+        PreparedUserMessage, SteeringQueueReceipt, TurnSettlementStatus, UserMessageReservation,
         UserMessageReservationAttempt,
     },
     domain::AgentOutput,
@@ -24,11 +24,15 @@ mod tests;
 
 #[derive(Default)]
 pub(super) struct RunRegistry {
+    // Ownership outlives the visible run while a canceled turn's display
+    // projection is refreshed. Shutdown still waits for its cleanup.
     active: Option<RunningRun>,
     last: Option<AppRun>,
     closed: bool,
     operations: std::collections::HashMap<String, StandaloneOperation>,
     worker_idle_since: Option<watch::Sender<Option<Instant>>>,
+    #[cfg(test)]
+    pause_cancel_cleanup: Option<oneshot::Receiver<()>>,
 }
 
 pub(super) struct RunningRun {
@@ -43,12 +47,23 @@ pub(super) enum SendDispatch {
     Queued(SteeringQueueReceipt),
 }
 
+enum UserMessageSource {
+    Fresh(crate::domain::UserMessageInput),
+    Retained(crate::domain::MessageId),
+}
+
 struct StandaloneOperation {
     cancellation: CancellationToken,
     settled: watch::Receiver<bool>,
 }
 
 impl RunRegistry {
+    fn executing(&self) -> Option<&RunningRun> {
+        self.active
+            .as_ref()
+            .filter(|run| run.info.status != AppRunStatus::Canceled)
+    }
+
     fn is_idle(&self) -> bool {
         !self.closed && self.active.is_none() && self.operations.is_empty()
     }
@@ -76,7 +91,7 @@ impl RunRegistry {
 
     fn check_admission(&self, run_id: &str, allow_queue: bool) -> Result<()> {
         anyhow::ensure!(!self.closed, "session is shutting down");
-        if let Some(run) = &self.active {
+        if let Some(run) = self.executing() {
             anyhow::ensure!(!run.is_command, "session has an active command");
             anyhow::ensure!(
                 run.info.status != AppRunStatus::CancelRequested,
@@ -96,6 +111,14 @@ impl RunRegistry {
     }
 
     fn snapshot(&self) -> AppExecutionState {
+        if let Some(run) = &self.active
+            && run.info.status == AppRunStatus::Canceled
+        {
+            return AppExecutionState {
+                active: None,
+                last: Some(run.info.clone()),
+            };
+        }
         AppExecutionState {
             active: self.active.as_ref().map(|run| run.info.clone()),
             last: self.last.clone(),
@@ -211,6 +234,39 @@ impl AppServerHandle {
         cancellation: CancellationToken,
         allow_queue: bool,
     ) -> Result<SendDispatch> {
+        self.admit_user_message_source(
+            run_id,
+            UserMessageSource::Fresh(input.into()),
+            options,
+            cancellation,
+            allow_queue,
+        )
+        .await
+    }
+
+    pub(super) async fn admit_retained_user_message(
+        &self,
+        run_id: String,
+        message_id: crate::domain::MessageId,
+    ) -> Result<SendDispatch> {
+        self.admit_user_message_source(
+            Some(run_id),
+            UserMessageSource::Retained(message_id),
+            Default::default(),
+            CancellationToken::new(),
+            false,
+        )
+        .await
+    }
+
+    async fn admit_user_message_source(
+        &self,
+        run_id: Option<String>,
+        source: UserMessageSource,
+        options: crate::domain::RunOptions,
+        cancellation: CancellationToken,
+        allow_queue: bool,
+    ) -> Result<SendDispatch> {
         let run_id = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         // Serialize user sends while attachment preparation waits for storage,
         // leaving the run registry available to cancellation and settlement.
@@ -219,7 +275,15 @@ impl AppServerHandle {
             .lock()
             .await
             .check_admission(&run_id, allow_queue)?;
-        let mut message = self.runtime.prepare_user_message(input, &options).await?;
+        let publish_fresh = matches!(source, UserMessageSource::Fresh(_));
+        let mut message = match source {
+            UserMessageSource::Fresh(input) => self
+                .runtime
+                .prepare_user_message(input, &options)
+                .await?
+                .into(),
+            UserMessageSource::Retained(id) => PreparedUserMessage::Retained(id),
+        };
         let mut runs = self.runs.lock().await;
         let reservation = loop {
             runs.check_admission(&run_id, allow_queue)?;
@@ -244,7 +308,9 @@ impl AppServerHandle {
                 }
             }
         };
-        self.publish_user_message_reservation(&reservation);
+        if publish_fresh {
+            self.publish_user_message_reservation(&reservation);
+        }
         let reserved = match reservation {
             UserMessageReservation::Queued(receipt) => return Ok(SendDispatch::Queued(receipt)),
             UserMessageReservation::Start(reserved) => reserved,
@@ -269,12 +335,22 @@ impl AppServerHandle {
             let capture_display = server.events.projects_transcript();
             // Keep the runtime reservation until its terminal state has been
             // published under the admission lock. A new send cannot overtake it.
+            let unsettled = &server;
             let mut completion = server
                 .runtime
-                .run_reserved_completion(reserved, cancellation.clone(), capture_display)
+                .run_reserved_completion_notifying(
+                    reserved,
+                    cancellation.clone(),
+                    capture_display,
+                    |error| {
+                        let error = format!("{error:#}");
+                        async move { unsettled.publish_canceled_run(error).await }
+                    },
+                )
                 .await;
-            // The reservation remains held until the registry publishes the
-            // terminal state, so no next turn can overtake this projection.
+            // Keep the finalization guard through the projection. The next
+            // send can wait safely even after the canceled run becomes idle
+            // in the UI, and the displayed rows keep their current owner.
             let history = if capture_display {
                 let display = completion
                     .as_mut()
@@ -285,20 +361,23 @@ impl AppServerHandle {
                 None
             };
             let mut runs = server.runs.lock().await;
-            let failed_queued = if server.events.has_unstarted_input() {
-                match completion.as_mut() {
-                    Ok(completion) if completion.error().is_some() => {
-                        completion.take_unstarted_queued_messages()
-                    }
-                    // A rejected stale reservation owns no finalization guard
-                    // and must never drain another run's queue.
-                    _ => Vec::new(),
-                }
-            } else {
-                Vec::new()
-            };
+            let canceled_was_published = runs
+                .active
+                .as_ref()
+                .is_some_and(|run| run.info.status == AppRunStatus::Canceled);
             if let Some(history) = history {
-                server.events.finish_run_progress(history, failed_queued);
+                match history {
+                    Err(error) if canceled_was_published => {
+                        // Keep the validated prefix and stopped live rows
+                        // readable until a later refresh can replace both.
+                        let _ = server.events.send(AppServerEvent::Error {
+                            message: format!(
+                                "Не удалось обновить историю после остановки. {error:#}"
+                            ),
+                        });
+                    }
+                    history => server.events.finish_run_progress(history),
+                }
             }
             // The asynchronous HTTP send normally has no remaining reply
             // receiver. Its terminal event can own the output directly.
@@ -324,8 +403,21 @@ impl AppServerHandle {
                 status,
                 error,
             });
-            runs.publish(&server);
-            let result = server.events.publish_snapshot().and(result);
+            if canceled_was_published {
+                runs.publish_worker_idle();
+                server.events.drain_child_bindings();
+            } else {
+                runs.publish(&server);
+            }
+            let snapshot = server.events.publish_snapshot();
+            let result = if canceled_was_published {
+                if let Err(error) = snapshot {
+                    eprintln!("warning: stopped turn snapshot could not be published: {error:#}");
+                }
+                result
+            } else {
+                snapshot.and(result)
+            };
             drop(runs);
             settled_tx.send_replace(true);
             if let Some(reply) = result.transpose() {
@@ -335,9 +427,31 @@ impl AppServerHandle {
         Ok(SendDispatch::Started(rx))
     }
 
+    async fn publish_canceled_run(&self, error: String) {
+        let mut runs = self.runs.lock().await;
+        let run = runs
+            .active
+            .as_mut()
+            .expect("settling run owns the registry");
+        run.info.status = AppRunStatus::Canceled;
+        run.info.error = Some(error);
+        runs.publish(self);
+        #[cfg(test)]
+        {
+            let pause = runs.pause_cancel_cleanup.take();
+            drop(runs);
+            if let Some(pause) = pause {
+                let _ = pause.await;
+            }
+        }
+    }
+
     pub(super) async fn cancel_run(&self, target_id: &str) -> Result<()> {
         let mut runs = self.runs.lock().await;
         if let Some(run) = runs.active.as_mut().filter(|r| r.info.run_id == target_id) {
+            if run.info.status == AppRunStatus::Canceled {
+                return Ok(());
+            }
             run.info.status = AppRunStatus::CancelRequested;
             run.cancellation.cancel();
         } else if let Some(operation) = runs.operations.get(target_id) {
@@ -422,8 +536,10 @@ impl AppServerHandle {
                 })
                 .collect();
             if let Some(run) = runs.active.as_mut() {
-                run.info.status = AppRunStatus::CancelRequested;
-                run.cancellation.cancel();
+                if run.info.status != AppRunStatus::Canceled {
+                    run.info.status = AppRunStatus::CancelRequested;
+                    run.cancellation.cancel();
+                }
                 settled.push(run.settled.clone());
             }
             runs.publish(self);
@@ -441,8 +557,8 @@ impl AppServerHandle {
 
     pub(super) async fn running_run_ids(&self) -> Vec<String> {
         let runs = self.runs.lock().await;
-        runs.active
-            .iter()
+        runs.executing()
+            .into_iter()
             .map(|run| run.info.run_id.clone())
             .chain(runs.operations.keys().cloned())
             .collect()

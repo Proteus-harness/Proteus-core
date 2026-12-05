@@ -84,19 +84,34 @@ pub(crate) enum UserMessageReservationAttempt {
     Ready(UserMessageReservation),
     /// Preserve already admitted attachments while the transport publishes the
     /// previous terminal state. Its admission mutex must be released to wait.
-    Finalizing(CanonicalMessage),
+    Finalizing(PreparedUserMessage),
+}
+
+pub(crate) enum PreparedUserMessage {
+    New(CanonicalMessage),
+    Retained(MessageId),
+}
+
+impl From<CanonicalMessage> for PreparedUserMessage {
+    fn from(message: CanonicalMessage) -> Self {
+        Self::New(message)
+    }
 }
 
 #[derive(Debug, Clone)]
 struct QueuedUserMessage {
     message: CanonicalMessage,
     text: String,
+    origin: TurnId,
 }
 
 #[derive(Default)]
 struct SteeringQueueState {
     active_turn_id: Option<TurnId>,
     queued: VecDeque<QueuedUserMessage>,
+    retained: VecDeque<QueuedUserMessage>,
+    /// A supplement selected as the next root input before durable admission.
+    opening: Option<QueuedUserMessage>,
     queued_bytes: usize,
 }
 
@@ -152,16 +167,19 @@ impl SessionSteering {
 
     pub(crate) fn try_reserve_message_with_options(
         &self,
-        message: CanonicalMessage,
+        input: PreparedUserMessage,
         options: crate::domain::RunOptions,
     ) -> Result<UserMessageReservationAttempt> {
         let Ok(_finalization_guard) = self.finalization_gate.try_lock() else {
             #[cfg(test)]
             self.deferred_admission.notify_one();
-            return Ok(UserMessageReservationAttempt::Finalizing(message));
+            return Ok(UserMessageReservationAttempt::Finalizing(input));
         };
-        self.reserve_message_now(message, options)
-            .map(UserMessageReservationAttempt::Ready)
+        let reservation = match input {
+            PreparedUserMessage::New(message) => self.reserve_message_now(message, options)?,
+            PreparedUserMessage::Retained(id) => self.reserve_retained_now(id, options)?,
+        };
+        Ok(UserMessageReservationAttempt::Ready(reservation))
     }
 
     pub(crate) async fn wait_finalization(&self) {
@@ -181,16 +199,9 @@ impl SessionSteering {
         let text = message.display_text();
         let mut state = self.state.lock().expect("steering state lock");
         let Some(active_turn_id) = state.active_turn_id else {
-            let turn_id = new_turn_id();
-            state.active_turn_id = Some(turn_id);
-            return Ok(UserMessageReservation::Start(ReservedUserMessage {
-                turn_id,
-                message,
-                text,
-                delivery: None,
-                intent: options.intent,
-                snapshot: None,
-            }));
+            return Ok(UserMessageReservation::Start(reserve_root(
+                &mut state, message, text, options,
+            )));
         };
 
         ensure!(
@@ -198,7 +209,8 @@ impl SessionSteering {
             "execution options require an idle session; they cannot be queued as steering"
         );
         ensure!(
-            state.queued.len() < MAX_QUEUED_MESSAGES,
+            state.queued.len() + state.retained.len() + usize::from(state.opening.is_some())
+                < MAX_QUEUED_MESSAGES,
             "root steering queue is full (max {MAX_QUEUED_MESSAGES} messages)"
         );
         ensure!(
@@ -210,6 +222,7 @@ impl SessionSteering {
         state.queued.push_back(QueuedUserMessage {
             message,
             text: text.clone(),
+            origin: active_turn_id,
         });
         let queued_count = state.queued.len();
         self.queued_count.store(queued_count, Ordering::Release);
@@ -222,6 +235,34 @@ impl SessionSteering {
         }))
     }
 
+    fn reserve_retained_now(
+        &self,
+        message_id: MessageId,
+        options: crate::domain::RunOptions,
+    ) -> Result<UserMessageReservation> {
+        let mut state = self.state.lock().expect("steering state lock");
+        ensure!(
+            state.active_turn_id.is_none(),
+            "resending a draft requires an idle session"
+        );
+        let index = state
+            .retained
+            .iter()
+            .position(|item| item.message.id == message_id)
+            .ok_or_else(|| anyhow::anyhow!("retained message is no longer pending"))?;
+        let queued = state.retained.remove(index).expect("retained index");
+        let mut reserved = reserve_root(
+            &mut state,
+            queued.message.clone(),
+            queued.text.clone(),
+            options,
+        );
+        reserved.delivery = Some(SteeringDeliveryKind::FollowUp);
+        state.opening = Some(queued);
+        self.publish_queue_snapshot(&state);
+        Ok(UserMessageReservation::Start(reserved))
+    }
+
     pub(crate) async fn validate_reservation(&self, turn_id: TurnId) -> Result<()> {
         let state = self.state.lock().expect("steering state lock");
         ensure!(
@@ -231,7 +272,7 @@ impl SessionSteering {
         Ok(())
     }
 
-    async fn take_for_steering(&self, turn_id: TurnId) -> Result<Option<QueuedUserMessage>> {
+    fn take_for_steering(&self, turn_id: TurnId) -> Result<Option<QueuedUserMessage>> {
         let mut state = self.state.lock().expect("steering state lock");
         ensure!(
             state.active_turn_id == Some(turn_id),
@@ -252,38 +293,62 @@ impl SessionSteering {
             state.active_turn_id == Some(turn_id),
             "root turn settlement targeted a stale reservation"
         );
-        let Some(queued) = pop_front(&mut state, &self.queued_count) else {
+        let Some(queued) = state.queued.pop_front() else {
             drop(state);
             return Ok(RootTurnSettlement::Complete(SteeringFinalizationGuard {
                 queue: self.clone(),
                 _gate: finalization_guard,
             }));
         };
+        self.queued_count
+            .store(state.queued.len(), Ordering::Release);
+        let mut followup = reserve_root(
+            &mut state,
+            queued.message.clone(),
+            queued.text.clone(),
+            Default::default(),
+        );
+        followup.delivery = Some(SteeringDeliveryKind::FollowUp);
+        state.opening = Some(queued);
         self.publish_queue_snapshot(&state);
-        let next_turn_id = new_turn_id();
-        state.active_turn_id = Some(next_turn_id);
         drop(state);
         drop(finalization_guard);
-        Ok(RootTurnSettlement::FollowUp(ReservedUserMessage {
-            turn_id: next_turn_id,
-            message: queued.message,
-            text: queued.text,
-            delivery: Some(SteeringDeliveryKind::FollowUp),
-            intent: None,
-            snapshot: None,
-        }))
+        Ok(RootTurnSettlement::FollowUp(followup))
+    }
+
+    pub(super) fn confirm_admitted(&self, message_id: MessageId) {
+        let mut state = self.state.lock().expect("steering state lock");
+        if state
+            .opening
+            .as_ref()
+            .is_some_and(|queued| queued.message.id == message_id)
+        {
+            let admitted = state.opening.take().expect("opening message");
+            state.queued_bytes -= admitted.text.len();
+        }
     }
 
     pub(crate) async fn abort(&self) {
         let _finalization_guard = self.finalization_gate.lock().await;
-        self.abort_now();
+        let mut state = self.state.lock().expect("steering state lock");
+        *state = SteeringQueueState::default();
+        self.queued_count.store(0, Ordering::Release);
+        self.publish_queue_snapshot(&state);
     }
 
-    fn abort_now(&self) {
+    fn retain_undelivered(&self) {
         let mut state = self.state.lock().expect("steering state lock");
         state.active_turn_id = None;
-        state.queued.clear();
-        state.queued_bytes = 0;
+        let SteeringQueueState {
+            queued,
+            retained,
+            opening,
+            ..
+        } = &mut *state;
+        if let Some(opening) = opening.take() {
+            retained.push_back(opening);
+        }
+        retained.append(queued);
         self.queued_count.store(0, Ordering::Release);
         self.publish_queue_snapshot(&state);
     }
@@ -332,25 +397,14 @@ pub(crate) struct SteeringFinalizationGuard {
 }
 
 impl SteeringFinalizationGuard {
-    pub(super) fn take_queued_messages(&mut self) -> Vec<CanonicalMessage> {
-        // Queue edits/removals share this mutex: acknowledged earlier changes
-        // are moved exactly once, and later changes reject the absent item.
-        let mut state = self.queue.state.lock().expect("steering state lock");
-        let messages = state
-            .queued
-            .drain(..)
-            .map(|queued| queued.message)
-            .collect();
-        state.queued_bytes = 0;
-        self.queue.queued_count.store(0, Ordering::Release);
-        self.queue.publish_queue_snapshot(&state);
-        messages
+    pub(super) fn retain_undelivered(&self) {
+        self.queue.retain_undelivered();
     }
 }
 
 impl Drop for SteeringFinalizationGuard {
     fn drop(&mut self) {
-        self.queue.abort_now();
+        self.retain_undelivered();
     }
 }
 
@@ -371,8 +425,26 @@ impl SteeringRunGuard {
 impl Drop for SteeringRunGuard {
     fn drop(&mut self) {
         if self.armed {
-            self.queue.abort_now();
+            self.queue.retain_undelivered();
         }
+    }
+}
+
+fn reserve_root(
+    state: &mut SteeringQueueState,
+    message: CanonicalMessage,
+    text: String,
+    options: crate::domain::RunOptions,
+) -> ReservedUserMessage {
+    let turn_id = new_turn_id();
+    state.active_turn_id = Some(turn_id);
+    ReservedUserMessage {
+        turn_id,
+        message,
+        text,
+        delivery: None,
+        intent: options.intent,
+        snapshot: None,
     }
 }
 
@@ -463,27 +535,23 @@ impl SteeringModel {
         &self,
         mut request: CanonicalModelRequest,
     ) -> Result<CanonicalModelRequest> {
-        {
-            let mut deliveries = self.deliveries.lock().await;
-            weave_deliveries_into_request(&mut request.messages, &mut deliveries);
-        }
-
-        if self.ready_after_tool_response.swap(false, Ordering::AcqRel)
-            && let Some(QueuedUserMessage { message, text }) =
-                self.queue.take_for_steering(self.turn_id).await?
-        {
+        let mut deliveries = self.deliveries.lock().await;
+        weave_deliveries_into_request(&mut request.messages, &mut deliveries);
+        let queued = if self.ready_after_tool_response.swap(false, Ordering::AcqRel) {
+            self.queue.take_for_steering(self.turn_id)?
+        } else {
+            None
+        };
+        if let Some(QueuedUserMessage { message, text, .. }) = queued {
             let message_id = message.id;
             let images = message.image_refs().cloned().collect();
             request.messages.push(message.clone());
-            self.deliveries
-                .lock()
-                .await
-                .make_mut()
-                .push(SteeringDeliveryRecord {
-                    message,
-                    before_message_id: None,
-                    awaiting_anchor: true,
-                });
+            deliveries.make_mut().push(SteeringDeliveryRecord {
+                message,
+                before_message_id: None,
+                awaiting_anchor: true,
+            });
+            drop(deliveries);
             self.events
                 .emit(
                     EventContext::new(self.session_id, self.thread_id, Some(self.turn_id)),

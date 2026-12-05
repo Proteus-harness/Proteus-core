@@ -9,6 +9,7 @@ async fn pending_queue_refresh_reaches_new_and_existing_subscribers() {
     queue.send_replace(QueuedMessagesSnapshot {
         revision: 1,
         messages: vec![(id, "queued".into(), 2)],
+        retained: vec![],
     });
 
     // No yield yet: the late subscription must synchronize the queue itself.
@@ -32,6 +33,7 @@ async fn pending_queue_refresh_reaches_new_and_existing_subscribers() {
     queue.send_replace(QueuedMessagesSnapshot {
         revision: 2,
         messages: Vec::new(),
+        retained: vec![(id, "queued".into(), 2)],
     });
     // No snapshot read: the background task must still publish the new state.
     tokio::time::timeout(std::time::Duration::from_secs(1), first.changed())
@@ -40,7 +42,9 @@ async fn pending_queue_refresh_reaches_new_and_existing_subscribers() {
         .unwrap();
     let snapshot = publisher.pending_snapshot();
     assert_eq!(snapshot.seq, 2);
-    assert!(snapshot.queued_user_messages.is_empty());
+    assert_eq!(snapshot.queued_user_messages.len(), 1);
+    assert_eq!(snapshot.queued_user_messages[0].message_id, id);
+    assert!(snapshot.queued_user_messages[0].retained);
 }
 
 #[tokio::test]
@@ -151,7 +155,6 @@ async fn process_peer_interactions_wait_for_the_writer_and_cannot_cross_rotation
 
 #[tokio::test]
 async fn failed_prestart_keeps_validated_prefix_and_ephemeral_input_until_retry_or_clear() {
-    use crate::model_standard::{CanonicalMessage, ContentPart, MessageRole};
     use proteus_contracts::app_protocol::{AppExecutionState, AppRun, AppRunStatus};
 
     for projection_failed in [true, false] {
@@ -174,37 +177,13 @@ async fn failed_prestart_keeps_validated_prefix_and_ephemeral_input_until_retry_
             }],
         });
         let before = events.session_snapshot().unwrap();
-        let queued_one = CanonicalMessage::text(MessageRole::User, "queued first");
-        let queued_two = CanonicalMessage::new(
-            MessageRole::User,
-            vec![
-                ContentPart::Text {
-                    text: "queued second".into(),
-                },
-                ContentPart::Image {
-                    image: crate::domain::ImageRef {
-                        id: "queued-image".into(),
-                        name: "queued.png".into(),
-                        mime_type: "image/png".into(),
-                        path: "images/queued.png".into(),
-                    },
-                },
-                ContentPart::Text {
-                    text: "second text part".into(),
-                },
-            ],
-        );
-        let queued_ids = [queued_one.id, queued_two.id];
         assert!(events.has_unstarted_input());
-        events.finish_run_progress(
-            if projection_failed {
-                Err(anyhow::anyhow!("synthetic corrupt journal"))
-            } else {
-                // A canceled or locked execution may still allow a valid read.
-                Ok(Vec::new().into())
-            },
-            vec![queued_one, queued_two],
-        );
+        events.finish_run_progress(if projection_failed {
+            Err(anyhow::anyhow!("synthetic corrupt journal"))
+        } else {
+            // A canceled or locked execution may still allow a valid read.
+            Ok(Vec::new().into())
+        });
         let _ = events.send(AppServerEvent::ExecutionUpdated {
             execution: AppExecutionState {
                 active: None,
@@ -230,18 +209,10 @@ async fn failed_prestart_keeps_validated_prefix_and_ephemeral_input_until_retry_
             serde_json::to_value(&before.transcript).unwrap()
         );
         assert!(Arc::ptr_eq(&events.completed_history().unwrap(), &prefix));
-        assert_eq!(snapshot.transcript.len(), 4);
+        assert_eq!(snapshot.transcript.len(), 2);
         assert_eq!(snapshot.transcript[1].text, "accepted before preparation");
         assert_eq!(snapshot.transcript[1].message_id, None);
         assert_eq!(snapshot.transcript[1].images[0].id, "accepted-image");
-        assert_eq!(snapshot.transcript[2].text, "queued first");
-        assert_eq!(snapshot.transcript[2].message_id, Some(queued_ids[0]));
-        assert_eq!(
-            snapshot.transcript[3].text,
-            "queued second\nsecond text part"
-        );
-        assert_eq!(snapshot.transcript[3].message_id, Some(queued_ids[1]));
-        assert_eq!(snapshot.transcript[3].images[0].id, "queued-image");
         assert!(snapshot.transcript.iter().all(|row| !row.streaming));
         assert_eq!(
             serde_json::to_value(&events.session_snapshot().unwrap().transcript).unwrap(),
@@ -258,11 +229,8 @@ async fn failed_prestart_keeps_validated_prefix_and_ephemeral_input_until_retry_
         assert_eq!(retried.transcript[0].text, "saved history");
         assert_eq!(retried.transcript[1].text, "retry");
         assert!(retried.transcript[1].images.is_empty());
-        events.finish_run_progress(
-            Err(anyhow::anyhow!("retry preparation failed")),
-            vec![CanonicalMessage::text(MessageRole::User, "retry queued")],
-        );
-        assert_eq!(events.session_snapshot().unwrap().transcript.len(), 3);
+        events.finish_run_progress(Err(anyhow::anyhow!("retry preparation failed")));
+        assert_eq!(events.session_snapshot().unwrap().transcript.len(), 2);
         events.finish_progress(Ok(Vec::new().into()));
         assert!(!events.has_unstarted_input());
         assert!(events.session_snapshot().unwrap().transcript.is_empty());

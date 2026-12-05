@@ -116,8 +116,8 @@ pub(crate) use model_service::ModelService;
 pub(crate) use module_catalog::{ModuleBuildContext, PolicyBuildContext};
 pub(crate) use permission_mode::ModeAwarePolicy;
 pub(crate) use runtime::{
-    QueuedMessagesSnapshot, ReservedRunCompletion, SteeringQueueReceipt, UserMessageReservation,
-    UserMessageReservationAttempt,
+    PreparedUserMessage, QueuedMessagesSnapshot, ReservedRunCompletion, SteeringQueueReceipt,
+    UserMessageReservation, UserMessageReservationAttempt,
 };
 pub(crate) use tool_orchestrator::ToolOrchestrator;
 pub(crate) use user_input::{

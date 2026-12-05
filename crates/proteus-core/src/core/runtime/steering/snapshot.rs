@@ -3,7 +3,7 @@
 
 use tokio::sync::watch;
 
-use super::{SessionSteering, SteeringQueueState};
+use super::{QueuedUserMessage, SessionSteering, SteeringQueueState};
 use crate::domain::MessageId;
 use crate::model_standard::ContentPart;
 
@@ -11,6 +11,7 @@ use crate::model_standard::ContentPart;
 pub(crate) struct QueuedMessagesSnapshot {
     pub(crate) revision: u64,
     pub(crate) messages: Vec<(MessageId, String, usize)>,
+    pub(crate) retained: Vec<(MessageId, String, usize)>,
 }
 
 impl SessionSteering {
@@ -19,26 +20,26 @@ impl SessionSteering {
     }
 
     pub(super) fn publish_queue_snapshot(&self, state: &SteeringQueueState) {
-        let messages = state
-            .queued
-            .iter()
-            .map(|queued| {
-                let image_count = queued
-                    .message
-                    .parts
-                    .iter()
-                    .filter(|part| matches!(part.payload, ContentPart::Image { .. }))
-                    .count();
-                (queued.message.id, queued.text.clone(), image_count)
-            })
-            .collect::<Vec<_>>();
+        let messages: Vec<_> = state.queued.iter().map(snapshot_row).collect();
+        let retained: Vec<_> = state.retained.iter().map(snapshot_row).collect();
         self.snapshots.send_if_modified(|snapshot| {
-            if snapshot.messages == messages {
+            if snapshot.messages == messages && snapshot.retained == retained {
                 return false;
             }
             snapshot.revision = snapshot.revision.checked_add(1).expect("queue revision");
             snapshot.messages = messages;
+            snapshot.retained = retained;
             true
         });
     }
+}
+
+fn snapshot_row(queued: &QueuedUserMessage) -> (MessageId, String, usize) {
+    let image_count = queued
+        .message
+        .parts
+        .iter()
+        .filter(|part| matches!(part.payload, ContentPart::Image { .. }))
+        .count();
+    (queued.message.id, queued.text.clone(), image_count)
 }
