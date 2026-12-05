@@ -70,7 +70,7 @@ fn canonical_completion_does_not_repeat_streamed_unicode_or_peer_text() {
     let context = EventContext::new(session, thread, None);
     let event = |event| EventEnvelope::new(context.clone(), 0, event);
     projection
-        .event(event(Event::TurnStarted {
+        .collect_event(event(Event::TurnStarted {
             session_id: session,
             thread_id: thread,
             turn_id: crate::domain::new_turn_id(),
@@ -78,7 +78,7 @@ fn canonical_completion_does_not_repeat_streamed_unicode_or_peer_text() {
         .unwrap();
     let id = new_message_id();
     let first = projection
-        .event(event(Event::AssistantTextDelta {
+        .collect_event(event(Event::AssistantTextDelta {
             message_id: id,
             phase: None,
             offset: 0,
@@ -88,7 +88,7 @@ fn canonical_completion_does_not_repeat_streamed_unicode_or_peer_text() {
     assert_eq!(first.len(), 1);
     assert!(
         projection
-            .event(event(Event::AssistantTextDelta {
+            .collect_event(event(Event::AssistantTextDelta {
                 message_id: id,
                 phase: None,
                 offset: 0,
@@ -98,7 +98,7 @@ fn canonical_completion_does_not_repeat_streamed_unicode_or_peer_text() {
             .is_empty()
     );
     let tail = projection
-        .event(event(Event::AssistantMessageCompleted {
+        .collect_event(event(Event::AssistantMessageCompleted {
             message_id: id,
             phase: None,
             text: "Привет!".into(),
@@ -114,10 +114,10 @@ fn canonical_completion_does_not_repeat_streamed_unicode_or_peer_text() {
         text: "peer".into(),
     });
     peer.thread_id = new_thread_id();
-    assert!(projection.event(peer).unwrap().is_empty());
+    assert!(projection.collect_event(peer).unwrap().is_empty());
     assert!(projection.fallback_output("Привет!".into()).is_none());
     let next = projection
-        .event(event(Event::AssistantMessageCompleted {
+        .collect_event(event(Event::AssistantMessageCompleted {
             message_id: new_message_id(),
             phase: None,
             text: "Final".into(),
@@ -129,7 +129,7 @@ fn canonical_completion_does_not_repeat_streamed_unicode_or_peer_text() {
     );
     assert!(
         projection
-            .event(event(Event::AssistantTextDelta {
+            .collect_event(event(Event::AssistantTextDelta {
                 message_id: id,
                 phase: None,
                 offset: 1,
@@ -147,7 +147,7 @@ fn readable_reasoning_uses_thought_chunks_without_duplicate_completion_or_answer
     let context = EventContext::new(session, thread, None);
     let event = |event| EventEnvelope::new(context.clone(), 0, event);
     projection
-        .event(event(Event::TurnStarted {
+        .collect_event(event(Event::TurnStarted {
             session_id: session,
             thread_id: thread,
             turn_id: crate::domain::new_turn_id(),
@@ -159,15 +159,15 @@ fn readable_reasoning_uses_thought_chunks_without_duplicate_completion_or_answer
         offset: 0,
         text: "Мысль".into(),
     };
-    let first = projection.event(event(thought.clone())).unwrap();
+    let first = projection.collect_event(event(thought.clone())).unwrap();
     assert_eq!(
         serde_json::to_value(&first[0]).unwrap()["sessionUpdate"],
         "agent_thought_chunk"
     );
-    assert!(projection.event(event(thought)).unwrap().is_empty());
+    assert!(projection.collect_event(event(thought)).unwrap().is_empty());
     assert!(
         projection
-            .event(event(Event::AssistantReasoningMessageCompleted {
+            .collect_event(event(Event::AssistantReasoningMessageCompleted {
                 message_id: id,
                 text: "Мысль".into()
             }))
@@ -175,7 +175,7 @@ fn readable_reasoning_uses_thought_chunks_without_duplicate_completion_or_answer
             .is_empty()
     );
     let answer = projection
-        .event(event(Event::AssistantMessageCompleted {
+        .collect_event(event(Event::AssistantMessageCompleted {
             message_id: id,
             phase: None,
             text: "answer".into(),

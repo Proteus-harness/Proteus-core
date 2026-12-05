@@ -104,7 +104,7 @@ async fn anonymous_progress_is_not_republished_as_identified_completed_thoughts(
             .unwrap();
         let mut projection = projection::Projection::new(session);
         projection
-            .event(EventEnvelope::new(
+            .collect_event(EventEnvelope::new(
                 EventContext::new(session, thread, Some(turn)),
                 0,
                 Event::TurnStarted {
@@ -123,7 +123,7 @@ async fn anonymous_progress_is_not_republished_as_identified_completed_thoughts(
             ) {
                 completions += 1;
             }
-            for update in projection.event(envelope).unwrap() {
+            for update in projection.collect_event(envelope).unwrap() {
                 let value = serde_json::to_value(update).unwrap();
                 if value["sessionUpdate"] == "agent_thought_chunk" {
                     thoughts.push(value["content"]["text"].as_str().unwrap().to_owned());

@@ -25,15 +25,19 @@ impl Projection {
         }
     }
 
-    pub(super) fn event(&mut self, envelope: EventEnvelope) -> Result<Vec<SessionUpdate>> {
+    pub(super) fn event(
+        &mut self,
+        envelope: EventEnvelope,
+        mut emit: impl FnMut(SessionUpdate) -> Result<()>,
+    ) -> Result<()> {
         if envelope.session_id != self.session {
-            return Ok(vec![]);
+            return Ok(());
         }
         if matches!(envelope.event, Event::TurnStarted { .. }) && self.root.is_none() {
             self.root = Some(envelope.thread_id);
         }
         if self.root != Some(envelope.thread_id) {
-            return Ok(vec![]);
+            return Ok(());
         }
         let update = match envelope.event {
             Event::AssistantTextDelta {
@@ -113,11 +117,22 @@ impl Projection {
                         ))])
                         .raw_output(raw_output),
                 ));
-                return Ok(std::iter::once(update).chain(plan).collect());
+                emit(update)?;
+                return plan.into_iter().try_for_each(emit);
             }
             _ => None,
         };
-        Ok(update.into_iter().collect())
+        update.into_iter().try_for_each(emit)
+    }
+
+    #[cfg(test)]
+    pub(super) fn collect_event(&mut self, envelope: EventEnvelope) -> Result<Vec<SessionUpdate>> {
+        let mut updates = Vec::new();
+        self.event(envelope, |update| {
+            updates.push(update);
+            Ok(())
+        })?;
+        Ok(updates)
     }
 
     pub(super) fn fallback_output(&self, text: String) -> Option<SessionUpdate> {
@@ -173,22 +188,19 @@ impl Projection {
         })
     }
 
-    pub(super) fn settle_tools(&mut self) -> Vec<SessionUpdate> {
-        self.tools
-            .drain()
-            .map(|id| {
-                SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-                    id,
-                    ToolCallUpdateFields::new()
-                        .status(ToolCallStatus::Failed)
-                        .content(vec![ToolCallContent::Content(Content::new(
-                            ContentBlock::Text(TextContent::new(
-                                "Turn ended before this tool completed",
-                            )),
-                        ))]),
-                ))
-            })
-            .collect()
+    pub(super) fn settle_tools(&mut self) -> impl Iterator<Item = SessionUpdate> + '_ {
+        self.tools.drain().map(|id| {
+            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                id,
+                ToolCallUpdateFields::new()
+                    .status(ToolCallStatus::Failed)
+                    .content(vec![ToolCallContent::Content(Content::new(
+                        ContentBlock::Text(TextContent::new(
+                            "Turn ended before this tool completed",
+                        )),
+                    ))]),
+            ))
+        })
     }
 }
 

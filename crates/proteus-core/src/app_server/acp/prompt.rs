@@ -88,7 +88,7 @@ impl Prompt {
             }
         }
         for update in self.projection.settle_tools() {
-            self.send(cx, update)?;
+            Self::send(cx, &self.session, update)?;
         }
         // Runtime deadlines also cancel the token to stop child work. Preserve
         // the typed settlement cause instead of misreporting them as client cancel.
@@ -108,13 +108,13 @@ impl Prompt {
             Ok(output) => output,
         };
         if let Some(update) = self.projection.fallback_output(output.text) {
-            self.send(cx, update)?;
+            Self::send(cx, &self.session, update)?;
         }
         Ok(PromptResponse::new(StopReason::EndTurn))
     }
 
-    fn send(&self, cx: &ConnectionTo<Client>, update: SessionUpdate) -> Result<()> {
-        cx.send_notification(SessionNotification::new(self.session.clone(), update))
+    fn send(cx: &ConnectionTo<Client>, session: &SessionId, update: SessionUpdate) -> Result<()> {
+        cx.send_notification(SessionNotification::new(session.clone(), update))
     }
 
     async fn event(&mut self, event: Arc<AppServerEvent>, cx: &ConnectionTo<Client>) -> Result<()> {
@@ -123,9 +123,8 @@ impl Prompt {
                 let AppServerEvent::Runtime { envelope } = Arc::unwrap_or_clone(event) else {
                     unreachable!("matched runtime event");
                 };
-                for update in self.projection.event(*envelope)? {
-                    self.send(cx, update)?;
-                }
+                self.projection
+                    .event(*envelope, |update| Self::send(cx, &self.session, update))?;
             }
             AppServerEvent::ApprovalRequested { request } => {
                 let mut content = vec![ToolCallContent::Content(Content::new(ContentBlock::Text(
@@ -193,7 +192,7 @@ impl Prompt {
                         .join("\n")
                 );
                 if let Some(update) = projection::message(text) {
-                    self.send(cx, update)?;
+                    Self::send(cx, &self.session, update)?;
                 }
                 let _ = self
                     .server
