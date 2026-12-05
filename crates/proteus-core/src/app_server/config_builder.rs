@@ -396,27 +396,32 @@ fn config_builder_modules(
     slot: &str,
     active: impl Fn(&str) -> bool,
 ) -> Vec<ConfigBuilderModule> {
-    let mut modules = plan
-        .catalog_entries()
+    // The assembly plan retains the catalog in (slot, id) order.
+    let entries = plan.catalog_entries();
+    let start = entries.partition_point(|entry| entry.slot.as_str() < slot);
+    let slot_entries = &entries[start..];
+    let end = slot_entries.partition_point(|entry| entry.slot == slot);
+    let mut modules = slot_entries[..end]
         .iter()
-        .filter(|entry| entry.slot == slot)
         .map(|entry| config_builder_module(entry, active(&entry.id)))
         .collect::<Vec<_>>();
     if let Some(id) = plan.active_modules().get(slot)
-        && !modules.iter().any(|module| &module.id == id)
+        && let Err(index) = modules.binary_search_by(|module| module.id.cmp(id))
     {
-        modules.push(ConfigBuilderModule {
-            id: id.clone(),
-            slot: slot.into(),
-            active: active(id),
-            source: "unknown".into(),
-            version: String::new(),
-            api_version: String::new(),
-            capabilities: Vec::new(),
-            description: None,
-            config_schema: None,
-        });
-        modules.sort_by(|left, right| left.id.cmp(&right.id));
+        modules.insert(
+            index,
+            ConfigBuilderModule {
+                id: id.clone(),
+                slot: slot.into(),
+                active: active(id),
+                source: "unknown".into(),
+                version: String::new(),
+                api_version: String::new(),
+                capabilities: Vec::new(),
+                description: None,
+                config_schema: None,
+            },
+        );
     }
     modules
 }
