@@ -45,15 +45,9 @@ impl EvalReport {
 }
 
 #[derive(Debug, Default)]
-struct TurnStats {
-    finished: bool,
-    failed: bool,
-}
-
-#[derive(Debug, Default)]
 struct EvalAccumulator<'a> {
     records: usize,
-    turns: BTreeMap<TurnId, TurnStats>,
+    turns: BTreeMap<TurnId, Option<TurnSettlementStatus>>,
     first_timestamp_ms: Option<i64>,
     last_timestamp_ms: Option<i64>,
     model_calls: usize,
@@ -165,9 +159,7 @@ impl<'a> EvalAccumulator<'a> {
             }
             JournalEntry::TurnSettled(settled) => {
                 if let Some(turn_id) = record.turn_id {
-                    let turn = self.turns.entry(turn_id).or_default();
-                    turn.finished = true;
-                    turn.failed = settled.status != TurnSettlementStatus::Success;
+                    self.turns.insert(turn_id, Some(settled.status));
                 }
                 if settled.status != TurnSettlementStatus::Success && self.failure_reason.is_none()
                 {
@@ -187,10 +179,12 @@ impl<'a> EvalAccumulator<'a> {
 
     fn finish(mut self, journal_path: PathBuf) -> EvalReport {
         let mut unfinished = 0;
-        for turn in self.turns.values_mut() {
-            if !turn.finished {
-                turn.failed = true;
-                unfinished += 1;
+        let mut settled_failures = 0;
+        for status in self.turns.values() {
+            match status {
+                None => unfinished += 1,
+                Some(TurnSettlementStatus::Success) => {}
+                Some(_) => settled_failures += 1,
             }
         }
         if unfinished > 0 && self.failure_reason.is_none() {
@@ -198,8 +192,8 @@ impl<'a> EvalAccumulator<'a> {
         }
 
         let turns_started = self.turns.len();
-        let turns_finished = self.turns.values().filter(|turn| turn.finished).count();
-        let turns_failed = self.turns.values().filter(|turn| turn.failed).count();
+        let turns_finished = turns_started - unfinished;
+        let turns_failed = settled_failures + unfinished;
         let duration_ms = match (self.first_timestamp_ms, self.last_timestamp_ms) {
             (Some(first), Some(last)) if last >= first => Some((last - first) as u64),
             _ => None,
