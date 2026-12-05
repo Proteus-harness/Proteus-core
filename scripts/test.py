@@ -85,6 +85,27 @@ def has_fixture_overrides(env):
     return any(key in env for key in overrides)
 
 
+COMPILE_FLAGS = {"--no-run", "--offline", "--frozen", "--locked"}
+
+
+def core_lib_compile_scope(args):
+    """Admit only a literal Core library selection and plain compile flags."""
+    boundary = args.index("--") if "--" in args else len(args)
+    cargo_args = iter(args[:boundary])
+    selection = set()
+    required = {"--package=proteus-core", "--lib"}
+    allowed = required | COMPILE_FLAGS
+    for arg in cargo_args:
+        if arg in ("-p", "--package"):
+            arg = "--package=" + next(cargo_args, "")
+        elif arg == "-pproteus-core":
+            arg = "--package=proteus-core"
+        if arg not in allowed or arg in selection:
+            return False
+        selection.add(arg)
+    return required <= selection
+
+
 def compile_without_runtime_fixtures(args, env):
     """Recognize the Cargo flag, not an argument forwarded to libtest."""
     boundary = args.index("--") if "--" in args else len(args)
@@ -102,7 +123,7 @@ def main(args):
     full_compile_flags = set(args[1:]) if full else set()
     full_compile_scope = (
         full and len(full_compile_flags) == len(args) - 1
-        and full_compile_flags <= {"--no-run", "--offline", "--frozen", "--locked"}
+        and full_compile_flags <= COMPILE_FLAGS
     )
     if full:
         args = ["--workspace", "--no-fail-fast",
@@ -111,7 +132,10 @@ def main(args):
         raise SystemExit("Select -p PACKAGE, or full for the harness workspace gate")
     env = test_env()
     start = time.monotonic()
-    core = full or "proteus-core" in selected_packages(args)
+    core = full or (
+        "proteus-core" in selected_packages(args)
+        and not (core_lib_compile_scope(args) and compile_without_runtime_fixtures(args, env))
+    )
     selected_tests = core_test_targets(args) if core and not full else ()
     selected_test = selected_tests[0] if len(selected_tests) == 1 else None
     storage_tests = {"session_ownership_slice", "session_writer_lock"}

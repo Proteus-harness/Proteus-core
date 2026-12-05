@@ -188,6 +188,52 @@ class ConformanceSelection(unittest.TestCase):
                                  ["--profile", "dev", "--package", "session-storage",
                                   "--print-artifacts"])
 
+    def test_core_library_compile_only_skips_runtime_fixtures(self):
+        for args in (
+            ["-p", "proteus-core", "--lib", "--no-run"],
+            ["--lib", "--package=proteus-core", "--frozen", "--no-run", "--locked"],
+            ["--offline", "-pproteus-core", "--no-run", "--lib", "--", "--list"],
+            ["--no-run", "--lib", "--package", "proteus-core"],
+        ):
+            with (self.subTest(args=args), patch.object(runner, "resolve",
+                    side_effect=AssertionError("unexpected Modules checkout")),
+                  patch.object(runner.subprocess, "check_output",
+                    side_effect=AssertionError("unexpected Storage build"))):
+                command, packages, reference, env = self.invoke(args)
+                locked = [] if "--locked" in args else ["--locked"]
+                self.assertEqual(command, ["cargo", "test", *locked, *args])
+                self.assertEqual((packages, reference), (0, 0))
+                self.assertFalse(any(key.startswith("PROTEUS_TEST_") for key in env))
+
+    def test_core_library_compile_only_keeps_ambiguous_and_explicit_scopes(self):
+        scope = ["-p", "proteus-core", "--lib"]
+        for args in (scope, [*scope, "--", "--no-run"],
+                     [*scope, "--no-run", "--no-run"],
+                     [*scope, "--no-run", "--release"],
+                     [*scope, "--no-run", "--test=other"],
+                     [*scope, "--no-run", "--workspace"],
+                     [*scope, "--no-run", "--lib"],
+                     ["-p", "--offline", "proteus-core", "--lib", "--no-run"]):
+            with self.subTest(args=args):
+                self.assertFalse(runner.core_lib_compile_scope(args)
+                                 and runner.compile_without_runtime_fixtures(args, {}))
+        overrides = {
+            "PROTEUS_MODULES_SOURCE": "/fixture/modules",
+            "PROTEUS_TEST_MODULE_BINARIES": json.dumps({"session-storage": STORAGE}),
+            "PROTEUS_TEST_SESSION_STORAGE_MODULE": STORAGE,
+            "PROTEUS_TEST_REFERENCE_MODULE": "/fixture/reference",
+        }
+        for key, value in overrides.items():
+            with (self.subTest(key=key),
+                  patch.object(runner, "resolve", return_value=Path("/fixture/modules")),
+                  patch.object(runner.subprocess, "check_output",
+                               return_value=json.dumps({"session-storage": STORAGE})),
+                  patch.object(Path, "is_file", return_value=True)):
+                _, packages, reference, env = self.invoke([*scope, "--no-run"], {key: value})
+                self.assertEqual((packages, reference), (0, int(key != "PROTEUS_TEST_REFERENCE_MODULE")))
+                self.assertEqual(env[key], value)
+                self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
+
     def test_config_profiles_single_compile_only_does_not_prepare_runtime_fixtures(self):
         for args in (
             ["-p", "proteus-core", "--test=config_profiles", "--no-run"],
