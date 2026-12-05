@@ -396,13 +396,13 @@ fn render_inspect_topology(
 }
 
 fn render_tool_list(registry: &ToolRegistry) -> String {
-    let rows = registry
-        .entries()
-        .into_iter()
-        .map(|(source, spec)| {
+    let mut rows = registry
+        .iter()
+        .map(|entry| {
+            let spec = entry.tool.spec();
             [
                 spec.name,
-                source.label(),
+                entry.source.label(),
                 tool_safety_label(&spec.safety).to_owned(),
                 spec.timeout_ms
                     .map(|timeout| timeout.to_string())
@@ -411,6 +411,9 @@ fn render_tool_list(registry: &ToolRegistry) -> String {
             ]
         })
         .collect::<Vec<_>>();
+    // A live spec can change its name. Match registry entry order without
+    // retaining schemas or metadata while sorting the projected rows.
+    rows.sort_by(|left, right| left[0].cmp(&right[0]).then_with(|| left[1].cmp(&right[1])));
 
     render_table(
         ["name", "source", "safety", "timeout_ms", "description"],
