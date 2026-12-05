@@ -55,6 +55,43 @@ fn cold_display_reuses_the_validated_records_without_another_storage_traversal()
 }
 
 #[test]
+fn tool_index_writes_only_the_latest_accepted_call() {
+    use proteus_contracts::app_protocol::AppTranscriptTool;
+
+    let (backend, store) = Backend::store();
+    backend.append(4);
+    let model = store.project_read_model(full).unwrap();
+    let source = RemoteCacheSource::read(&store).unwrap();
+    let mut rows = model.transcript;
+    for (row, (name, call, status)) in rows.iter_mut().zip([
+        ("read", "old", "completed"),
+        ("find", "find", "completed"),
+        ("read", "new", "completed"),
+        ("read", "failed", "failed"),
+    ]) {
+        row.tool = Some(AppTranscriptTool {
+            terminal: None,
+            call_id: call.to_owned(),
+            name: name.to_owned(),
+            args: serde_json::Value::Null,
+            effective_args: None,
+            status: status.to_owned(),
+            result: None,
+            metadata: serde_json::Value::Null,
+        });
+    }
+
+    backend.0.lock().unwrap().writes.clear();
+    let mut tools = std::collections::BTreeMap::new();
+    cache::update_tools(&store, &source, &mut tools, &rows).unwrap();
+    assert_eq!(backend.0.lock().unwrap().writes.len(), 2);
+    assert_eq!(tools.len(), 2);
+    let key = &tools["read"];
+    let state = backend.0.lock().unwrap();
+    assert_eq!(state.cache[&format!("display-data-{key}")]["call_id"], "new");
+}
+
+#[test]
 fn acknowledged_turn_updates_saved_pages_without_reading_the_journal() {
     use crate::core::{JournalEntry, session_store::remote::snapshot::DisplayRecordWriter};
     use proteus_contracts::contracts::{StorageConversation, StorageResumeState};

@@ -999,25 +999,28 @@ pub(super) fn update_tools(
     tools: &mut BTreeMap<String, String>,
     rows: &[AppTranscriptMessage],
 ) -> Option<()> {
-    for row in rows {
-        if let Some(tool) = &row.tool
-            && accepted(&tool.status)
-        {
-            tools.insert(
-                tool.name.clone(),
-                write_content(
-                    store,
-                    source,
-                    &CompactTool {
-                        call_id: tool.call_id.as_str(),
-                        name: tool.name.as_str(),
-                        status: tool.status.as_str(),
-                        args: &tool.args,
-                        effective_args: tool.effective_args.as_ref(),
-                    },
-                )?,
-            );
+    // Only the last accepted call of each tool is reachable from the index.
+    let mut latest = BTreeMap::new();
+    for tool in rows.iter().filter_map(|row| row.tool.as_ref()) {
+        if accepted(&tool.status) {
+            latest.insert(tool.name.as_str(), tool);
         }
+    }
+    for (name, tool) in latest {
+        tools.insert(
+            name.to_owned(),
+            write_content(
+                store,
+                source,
+                &CompactTool {
+                    call_id: tool.call_id.as_str(),
+                    name,
+                    status: tool.status.as_str(),
+                    args: &tool.args,
+                    effective_args: tool.effective_args.as_ref(),
+                },
+            )?,
+        );
     }
     (tools.len() <= 16_384).then_some(())
 }

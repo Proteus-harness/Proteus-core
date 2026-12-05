@@ -16,6 +16,7 @@ struct ColdStorage {
     inner: StorageService,
     projected: AtomicBool,
     missing_after_projection: bool,
+    reject_canonical_records: bool,
 }
 
 #[async_trait::async_trait]
@@ -41,6 +42,9 @@ impl SessionStorage for ColdStorage {
             Request::OpenSnapshot { .. } if self.missing_after_projection => {
                 Err(SessionStorageFailure::MissingSession.into())
             }
+            Request::ReadRecords { .. } if self.reject_canonical_records => {
+                panic!("display refresh must not read canonical records")
+            }
             _ => self.inner.execute_blocking(request),
         }
     }
@@ -56,6 +60,7 @@ async fn cold_latest_page_uses_the_display_source_and_checks_it_again_before_ret
             inner: store.service.clone(),
             projected: false.into(),
             missing_after_projection,
+            reject_canonical_records: false,
         });
         let result = super::transcript_page(&cold, None, None);
         if missing_after_projection {
@@ -73,4 +78,23 @@ async fn cold_latest_page_uses_the_display_source_and_checks_it_again_before_ret
             );
         }
     }
+}
+
+#[tokio::test]
+async fn completed_transcript_refresh_uses_display_records() {
+    let (_root, _workspace, mut store, expected, _faults) = super::fixture(51).await;
+    let service = Arc::new(ColdStorage {
+        inner: store.service.clone(),
+        projected: false.into(),
+        missing_after_projection: false,
+        reject_canonical_records: true,
+    });
+    store.service = service.clone();
+
+    let completed = super::project_completed_transcript(&store).unwrap();
+    assert!(service.projected.load(Ordering::SeqCst));
+    assert_eq!(
+        serde_json::to_value(completed.messages).unwrap(),
+        serde_json::to_value(expected.messages).unwrap()
+    );
 }

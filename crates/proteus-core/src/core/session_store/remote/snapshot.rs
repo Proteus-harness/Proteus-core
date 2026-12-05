@@ -237,7 +237,7 @@ impl RemoteValidatedRead {
         Self::validate(store, None, DisplayRecordWriter::new_for_replay()).map(|(read, _)| read)
     }
 
-    fn open_projected_display(store: &RemoteSessionStore) -> Result<Option<Self>> {
+    pub(super) fn open_projected_display(store: &RemoteSessionStore) -> Result<Option<Self>> {
         if !store.service.supports_display_projection() {
             return Ok(None);
         }

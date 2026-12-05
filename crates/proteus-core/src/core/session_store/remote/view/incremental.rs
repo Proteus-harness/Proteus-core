@@ -1,4 +1,4 @@
-//! Canonical validation remains complete; only certified display suffixes append.
+//! Refresh display after a turn when committed rows could not update the cache.
 use super::*;
 use crate::core::session_store::remote::snapshot::RemoteJournalCursor;
 use proteus_contracts::app_protocol::AppTranscriptBase;
@@ -14,6 +14,12 @@ impl RemoteSessionStore {
             usize,
         ) -> Result<Option<SessionTranscriptAppend>>,
     ) -> Result<SessionReadView> {
+        if let Some(read) = RemoteValidatedRead::open_projected_display(self)? {
+            return self.project_validated_view(read, cfg!(unix), full_renderer);
+        }
+
+        // Older workers and oversized projections need the canonical reader.
+        // Reuse its certified suffix if it can extend the previous view.
         let previous = cache::header_for_append(self).filter(|header| header.cursor.is_some());
         let (mut read, prefix_matches) = RemoteValidatedRead::open_with_cursor(
             self.clone(),
