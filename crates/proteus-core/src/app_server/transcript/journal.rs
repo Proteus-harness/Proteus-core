@@ -231,6 +231,18 @@ impl TranscriptReplay {
     }
 
     fn render_final_record(&mut self, record: &mut JournalRecord, live_turn_id: Option<TurnId>) {
+        if let JournalEntry::ToolEffectRecorded(tool) = &mut record.entry {
+            // Only the fallback effect, never one superseded by a final result.
+            if !self.final_results.contains(&tool.result.call_id) {
+                self.render_owned_result(
+                    record.thread_id,
+                    record.turn_id,
+                    live_turn_id,
+                    &mut tool.result,
+                );
+            }
+            return;
+        }
         if let JournalEntry::HistoryMutated(mutation) = &mut record.entry {
             if live_turn_id.is_some() && record.turn_id == live_turn_id {
                 return;
@@ -271,14 +283,27 @@ impl TranscriptReplay {
             self.render_record(record, live_turn_id);
             return;
         };
-        if self.visibility.displays_final_result(
+        self.render_owned_result(
             record.thread_id,
             record.turn_id,
             live_turn_id,
-            &tool.result.call_id,
-        ) && self.state.seen_results.insert(tool.result.call_id.clone())
+            &mut tool.result,
+        );
+    }
+
+    fn render_owned_result(
+        &mut self,
+        thread_id: Option<ThreadId>,
+        turn_id: Option<TurnId>,
+        live_turn_id: Option<TurnId>,
+        result: &mut crate::domain::ToolResult,
+    ) {
+        if self
+            .visibility
+            .displays_final_result(thread_id, turn_id, live_turn_id, &result.call_id)
+            && self.state.seen_results.insert(result.call_id.clone())
         {
-            self.state.append_owned_tool_result(&mut tool.result);
+            self.state.append_owned_tool_result(result);
         }
     }
 
