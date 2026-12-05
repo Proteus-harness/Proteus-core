@@ -212,15 +212,17 @@ enum Index<'a> {
 
 impl Index<'_> {
     fn token(self) -> String {
+        let mut token = String::new();
         match self {
-            Self::Empty => String::new(),
-            Self::Normal(mode, oid) => revision::stage(mode, oid, 0),
-            Self::Unmerged(stages) => stages
-                .into_iter()
-                .enumerate()
-                .map(|(i, (mode, oid))| revision::stage(mode, oid, (i + 1) as u8))
-                .collect(),
+            Self::Empty => {}
+            Self::Normal(mode, oid) => revision::append_stage(&mut token, mode, oid, 0),
+            Self::Unmerged(stages) => {
+                for (i, (mode, oid)) in stages.into_iter().enumerate() {
+                    revision::append_stage(&mut token, mode, oid, (i + 1) as u8);
+                }
+            }
         }
+        token
     }
 }
 

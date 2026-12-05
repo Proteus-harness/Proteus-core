@@ -73,11 +73,15 @@ pub(super) fn refs(
 }
 
 /// The same canonical stage record for porcelain-v2 status and ls-files.
-pub(super) fn stage(mode: &str, oid: &str, number: u8) -> String {
+pub(super) fn append_stage(out: &mut String, mode: &str, oid: &str, number: u8) {
+    use std::fmt::Write;
+
     if mode == "000000" {
-        return String::new();
+        return;
     }
-    format!("{mode} {oid} {number}\0")
+    // Git stage numbers are one digit; reserve for both spaces and the terminator.
+    out.reserve(mode.len() + oid.len() + 4);
+    write!(out, "{mode} {oid} {number}\0").expect("write to String");
 }
 
 pub(super) fn stages(bytes: &[u8]) -> Option<String> {
@@ -90,7 +94,7 @@ pub(super) fn stages(bytes: &[u8]) -> Option<String> {
         if fields.next().is_some() {
             return None;
         }
-        result.push_str(&stage(mode, oid, number.parse().ok()?));
+        append_stage(&mut result, mode, oid, number.parse().ok()?);
     }
     Some(result)
 }
