@@ -170,14 +170,6 @@ async fn validate(
             "reasoning effort must not be empty"
         );
     }
-    let declared_efforts = baseline
-        .providers
-        .values()
-        .filter(|profile| {
-            profile.provider == selected.model.provider && profile.model == selected.model.model
-        })
-        .flat_map(|profile| profile.reasoning_efforts.iter())
-        .collect::<std::collections::BTreeSet<_>>();
     match registry.model_catalog().await? {
         Some(catalog) => {
             let entry = catalog
@@ -197,18 +189,28 @@ async fn validate(
             }
         }
         None => {
+            let mut profiles = baseline
+                .providers
+                .values()
+                .filter(|profile| {
+                    profile.provider == selected.model.provider
+                        && profile.model == selected.model.model
+                })
+                .peekable();
             if matches!(admission, Admission::Picker) {
                 ensure!(
-                    baseline.providers.values().any(|profile| {
-                        profile.provider == selected.model.provider
-                            && profile.model == selected.model.model
-                    }),
+                    profiles.peek().is_some(),
                     "selected model is absent from the configured provider models"
                 );
             }
             if let Some(effort) = &selected.reasoning.effort {
+                // Only the fallback uses local declarations. No declarations
+                // means the configuration doesn't restrict the effort.
+                let mut allowed = profiles.flat_map(|profile| &profile.reasoning_efforts);
                 ensure!(
-                    declared_efforts.is_empty() || declared_efforts.contains(effort),
+                    allowed
+                        .next()
+                        .is_none_or(|first| first == effort || allowed.any(|item| item == effort)),
                     "unsupported configured reasoning effort {effort:?}"
                 );
             }
