@@ -172,12 +172,12 @@ impl TranscriptReplay {
                 }
             }
             JournalEntry::ModelResponseRecorded(response)
-                if record.turn_id != live_turn_id
-                    && visibility.is_root_record(record.thread_id, record.turn_id)
-                    && (visibility.certified_text_responses
-                        || visibility
-                            .visible_model_responses
-                            .contains(&response.exchange_id)) =>
+                if visibility.displays_model_response(
+                    record.thread_id,
+                    record.turn_id,
+                    live_turn_id,
+                    response.exchange_id,
+                ) =>
             {
                 if let ModelResponseOutcome::Response { response } = &response.outcome {
                     for message in &response.messages {
@@ -246,6 +246,22 @@ impl TranscriptReplay {
                 if hide_compactor_parts {
                     self.state.append_message(&message, true);
                 } else {
+                    self.state.append_owned_message(&mut message);
+                }
+            }
+            return;
+        }
+        if let JournalEntry::ModelResponseRecorded(model) = &mut record.entry {
+            if self.visibility.displays_model_response(
+                record.thread_id,
+                record.turn_id,
+                live_turn_id,
+                model.exchange_id,
+            ) && let ModelResponseOutcome::Response { response } = &mut model.outcome
+            {
+                // Earlier scans already captured visibility and dates. Only
+                // this final display pass owns and consumes these messages.
+                for mut message in std::mem::take(&mut response.messages) {
                     self.state.append_owned_message(&mut message);
                 }
             }
@@ -385,6 +401,19 @@ impl TranscriptVisibility {
         turn_id != live_turn_id
             && self.is_root_record(thread_id, turn_id)
             && self.displays_tool(turn_id, call_id)
+    }
+
+    fn displays_model_response(
+        &self,
+        thread_id: Option<ThreadId>,
+        turn_id: Option<TurnId>,
+        live_turn_id: Option<TurnId>,
+        exchange_id: crate::domain::ExchangeId,
+    ) -> bool {
+        turn_id != live_turn_id
+            && self.is_root_record(thread_id, turn_id)
+            && (self.certified_text_responses
+                || self.visible_model_responses.contains(&exchange_id))
     }
 
     fn displays_tool(&self, turn_id: Option<TurnId>, call_id: &str) -> bool {
