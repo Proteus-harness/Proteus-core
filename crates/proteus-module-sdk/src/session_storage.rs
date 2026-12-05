@@ -3,7 +3,8 @@ use anyhow::{Result, bail};
 use proteus_contracts::contracts::{
     PROCESS_SESSION_STORAGE_CONTRACT_VERSION, PROCESS_SESSION_STORAGE_EXECUTE_METHOD,
     ProcessComponentExportInitialize, ProcessComponentExportManifest, ProcessModuleComposition,
-    SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE, SessionStorageRequest, SessionStorageResponse,
+    SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE, SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
+    SessionStorageRequest, SessionStorageResponse,
 };
 use serde_json::Value;
 
@@ -14,6 +15,10 @@ use crate::{Export, hosts::HostBridge};
 /// No execution/model/tool callbacks are exposed to this implementation.
 pub trait SessionStorageModule: Send + Sync {
     fn supports_display_projection(&self) -> bool {
+        false
+    }
+
+    fn supports_display_tail(&self) -> bool {
         false
     }
 
@@ -38,13 +43,20 @@ impl<T: SessionStorageModule> SessionStorageExport<T> {
         Ok(Self { binding, storage })
     }
 
-    fn display_projection_enabled(&self) -> bool {
-        self.storage.supports_display_projection()
+    fn negotiated(&self, feature: &str) -> bool {
+        let supported = match feature {
+            SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE => {
+                self.storage.supports_display_projection()
+            }
+            SESSION_STORAGE_DISPLAY_TAIL_FEATURE => self.storage.supports_display_tail(),
+            _ => false,
+        };
+        supported
             && self
                 .binding
                 .host_features
                 .iter()
-                .any(|feature| feature == SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE)
+                .any(|offered| offered == feature)
     }
 }
 
@@ -55,11 +67,14 @@ impl<T: SessionStorageModule> Export for SessionStorageExport<T> {
             module_id: self.binding.module_id.clone(),
             contract_version: self.binding.contract_version.clone(),
             composition: self.binding.composition,
-            module_features: if self.display_projection_enabled() {
-                vec![SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE.into()]
-            } else {
-                Vec::new()
-            },
+            module_features: [
+                SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE,
+                SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
+            ]
+            .into_iter()
+            .filter(|feature| self.negotiated(feature))
+            .map(str::to_owned)
+            .collect(),
             config_schema: None,
         }
     }
@@ -73,9 +88,14 @@ impl<T: SessionStorageModule> Export for SessionStorageExport<T> {
             request,
             SessionStorageRequest::OpenDisplaySnapshot { .. }
                 | SessionStorageRequest::ReadDisplayRecords { .. }
-        ) && !self.display_projection_enabled()
+        ) && !self.negotiated(SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE)
         {
             bail!("session storage display projection was not negotiated");
+        }
+        if matches!(request, SessionStorageRequest::ReadDisplayTail { .. })
+            && !self.negotiated(SESSION_STORAGE_DISPLAY_TAIL_FEATURE)
+        {
+            bail!("session storage display tail was not negotiated");
         }
         request.validate()?;
         let read_blob = matches!(

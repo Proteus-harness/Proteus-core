@@ -40,6 +40,10 @@ pub(super) fn validate_additional_request(request: &SessionStorageRequest) -> Re
             session,
             source: Some(source),
             ..
+        }
+        | SessionStorageRequest::ReadDisplayTail {
+            session,
+            source: Some(source),
         } => {
             validate_snapshot(source)?;
             ensure!(
@@ -126,6 +130,34 @@ impl SessionStorageRequest {
     /// Canonical journal lifecycle validation remains a separate semantic fold.
     pub fn validate_response(&self, response: &SessionStorageResponse) -> Result<()> {
         match (self, response) {
+            (
+                Self::ReadDisplayTail { session, source },
+                SessionStorageResponse::DisplayTail {
+                    records,
+                    source_matches,
+                },
+            ) => {
+                ensure!(
+                    !source_matches || (source.is_some() && records.is_empty()),
+                    "storage display tail claimed an unspecified source"
+                );
+                ensure!(
+                    records.len() <= SESSION_STORAGE_MAX_DISPLAY_TAIL_RECORDS,
+                    "storage display tail exceeds its record budget"
+                );
+                let mut sequence = 0;
+                for record in records {
+                    ensure!(
+                        record.session_id == session.session_id
+                            && record.schema_version == JOURNAL_SCHEMA_VERSION
+                            && record.session_seq > sequence
+                            && record.entry.kind().is_display_record(),
+                        "invalid provisional storage display record"
+                    );
+                    sequence = record.session_seq;
+                }
+                serde_json::to_writer(ByteCounter::new(SESSION_STORAGE_PAGE_BYTE_BUDGET), records)?;
+            }
             (
                 Self::Create {
                     workspace_path,

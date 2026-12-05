@@ -17,6 +17,8 @@ use crate::{
 pub const PROCESS_SESSION_STORAGE_CONTRACT_VERSION: &str = "v2";
 pub const PROCESS_SESSION_STORAGE_EXECUTE_METHOD: &str = "execute";
 pub const SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE: &str = "display_projection";
+pub const SESSION_STORAGE_DISPLAY_TAIL_FEATURE: &str = "display_tail";
+pub const SESSION_STORAGE_MAX_DISPLAY_TAIL_RECORDS: usize = 128;
 pub const SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES: usize = 32 * 1024 * 1024;
 pub const SESSION_STORAGE_MAX_PAGE_RECORDS: u32 = 1024;
 pub const SESSION_STORAGE_PAGE_BYTE_BUDGET: usize = 4 * 1024 * 1024;
@@ -259,6 +261,12 @@ pub enum SessionStorageRequest {
     OpenDisplaySnapshot {
         session: SessionLocator,
     },
+    /// A bounded provisional display read without a verified history cursor.
+    ReadDisplayTail {
+        session: SessionLocator,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<StorageSnapshot>,
+    },
     ReleaseSnapshot {
         snapshot: StorageSnapshot,
     },
@@ -354,6 +362,10 @@ pub enum SessionStorageRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionStorageResponse {
+    DisplayTail {
+        records: Vec<JournalRecord>,
+        source_matches: bool,
+    },
     Session {
         descriptor: StorageSessionDescriptor,
     },
@@ -481,6 +493,10 @@ impl SessionStorageRequest {
 #[async_trait]
 pub trait SessionStorage: Send + Sync {
     fn supports_display_projection(&self) -> bool {
+        false
+    }
+
+    fn supports_display_tail(&self) -> bool {
         false
     }
 

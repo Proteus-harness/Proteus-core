@@ -97,7 +97,10 @@ pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
         module_methods: &[proteus_contracts::contracts::PROCESS_SESSION_STORAGE_EXECUTE_METHOD],
         module_method_features: &[],
         host_methods: NO_HOST_METHODS,
-        host_features: &[proteus_contracts::contracts::SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE],
+        host_features: &[
+            proteus_contracts::contracts::SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE,
+            proteus_contracts::contracts::SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
+        ],
         required_features: NO_PROTOCOL_FEATURES,
     },
     ProcessContractAuthority {
@@ -279,7 +282,10 @@ mod tests {
         assert!(authority.host_methods.is_empty());
         assert_eq!(
             authority.host_features,
-            [proteus_contracts::contracts::SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE]
+            [
+                proteus_contracts::contracts::SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE,
+                proteus_contracts::contracts::SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
+            ]
         );
         assert!(authority.required_features.is_empty());
         for method in [
