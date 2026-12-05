@@ -56,14 +56,17 @@ pub(super) fn transcript_messages_owned(
 }
 
 fn append_transcript_message(transcript: &mut TranscriptRows, message: &CanonicalMessage) {
-    append_transcript_parts(transcript, message, &message.parts);
+    append_transcript_parts(transcript, message, &message.parts, None, |_| None);
 }
 
 fn append_transcript_parts<'a>(
     transcript: &mut TranscriptRows,
     message: &CanonicalMessage,
     parts: impl IntoIterator<Item = &'a CanonicalPart>,
+    timestamp_ms: Option<i64>,
+    call_timestamp_ms: impl Fn(&str) -> Option<i64>,
 ) {
+    let tool_date = |id: &str| call_timestamp_ms(id).or(timestamp_ms);
     let role = transcript_role(&message.role);
     let mut text_parts = PendingText::default();
     let mut images = Vec::new();
@@ -72,23 +75,23 @@ fn append_transcript_parts<'a>(
             ContentPart::Reasoning { text, .. } | ContentPart::ReasoningSummary { text }
                 if message.role == MessageRole::Assistant =>
             {
-                transcript.append_reasoning(message.id, text);
+                transcript.append_reasoning(message.id, text, timestamp_ms);
             }
             ContentPart::Image { image } => images.push(image.clone()),
             ContentPart::Text { text } if !text.trim().is_empty() => {
                 text_parts.push(text.as_str());
             }
             ContentPart::ToolCall { call } => {
-                flush_transcript_text(transcript, role, message, &mut text_parts);
-                append_transcript_tool_call(transcript, call);
+                flush_transcript_text(transcript, role, message, &mut text_parts, timestamp_ms);
+                append_transcript_tool_call(transcript, call, tool_date(&call.id));
             }
             ContentPart::ToolResult { result } => {
-                flush_transcript_text(transcript, role, message, &mut text_parts);
-                append_transcript_tool_result(transcript, result);
+                flush_transcript_text(transcript, role, message, &mut text_parts, timestamp_ms);
+                append_transcript_tool_result(transcript, result, tool_date(&result.call_id));
             }
             ContentPart::HostedToolActivity { activity } => {
-                flush_transcript_text(transcript, role, message, &mut text_parts);
-                append_hosted_tool_activity(transcript, activity);
+                flush_transcript_text(transcript, role, message, &mut text_parts, timestamp_ms);
+                append_hosted_tool_activity(transcript, activity, tool_date(activity.id()));
             }
             ContentPart::Citation { citation } => {
                 append_citation_metadata(&mut transcript.rows, citation);
@@ -96,7 +99,7 @@ fn append_transcript_parts<'a>(
             _ => {}
         }
     }
-    flush_transcript_text(transcript, role, message, &mut text_parts);
+    flush_transcript_text(transcript, role, message, &mut text_parts, timestamp_ms);
     if !images.is_empty() {
         if let Some(item) = transcript
             .rows
@@ -106,7 +109,7 @@ fn append_transcript_parts<'a>(
             item.images = images;
         } else {
             transcript.push(AppTranscriptMessage {
-                timestamp_ms: None,
+                timestamp_ms,
                 message_id: Some(message.id),
                 phase: message.phase,
                 role: role.to_owned(),
@@ -120,9 +123,13 @@ fn append_transcript_parts<'a>(
     }
 }
 
-fn append_transcript_tool_call(transcript: &mut TranscriptRows, call: &ToolCall) {
+fn append_transcript_tool_call(
+    transcript: &mut TranscriptRows,
+    call: &ToolCall,
+    timestamp_ms: Option<i64>,
+) {
     transcript.push(AppTranscriptMessage {
-        timestamp_ms: None,
+        timestamp_ms,
         images: Vec::new(),
         message_id: None,
         phase: None,
@@ -143,7 +150,11 @@ fn append_transcript_tool_call(transcript: &mut TranscriptRows, call: &ToolCall)
     });
 }
 
-fn append_hosted_tool_activity(transcript: &mut TranscriptRows, activity: &HostedToolActivity) {
+fn append_hosted_tool_activity(
+    transcript: &mut TranscriptRows,
+    activity: &HostedToolActivity,
+    timestamp_ms: Option<i64>,
+) {
     let status = match activity.status() {
         HostedToolStatus::Completed => "done",
         HostedToolStatus::Failed => "failed",
@@ -193,7 +204,7 @@ fn append_hosted_tool_activity(transcript: &mut TranscriptRows, activity: &Hoste
         _ => None,
     };
     transcript.push(AppTranscriptMessage {
-        timestamp_ms: None,
+        timestamp_ms,
         images: Vec::new(),
         message_id: None,
         phase: None,
@@ -281,11 +292,12 @@ fn flush_transcript_text(
     role: &str,
     message: &CanonicalMessage,
     text_parts: &mut PendingText<'_>,
+    timestamp_ms: Option<i64>,
 ) {
     let Some(text) = text_parts.take_joined() else {
         return;
     };
-    push_transcript_text(transcript, role, message, text, None);
+    push_transcript_text(transcript, role, message, text, timestamp_ms);
 }
 
 fn push_transcript_text(
@@ -308,17 +320,26 @@ fn push_transcript_text(
     });
 }
 
-fn append_transcript_tool_result(transcript: &mut TranscriptRows, result: &ToolResult) {
+fn append_transcript_tool_result(
+    transcript: &mut TranscriptRows,
+    result: &ToolResult,
+    timestamp_ms: Option<i64>,
+) {
     apply_transcript_tool_result(
         transcript,
         &result.call_id,
         result.ok,
         result.text_or_status(),
         result.metadata.clone(),
+        timestamp_ms,
     );
 }
 
-fn append_owned_transcript_tool_result(transcript: &mut TranscriptRows, result: &mut ToolResult) {
+fn append_owned_transcript_tool_result(
+    transcript: &mut TranscriptRows,
+    result: &mut ToolResult,
+    timestamp_ms: Option<i64>,
+) {
     let selected = match &mut result.error {
         Some(error) if !error.is_empty() => Some(error),
         _ if !result.output.is_empty() => Some(&mut result.output),
@@ -337,6 +358,7 @@ fn append_owned_transcript_tool_result(transcript: &mut TranscriptRows, result: 
         result.ok,
         result_text,
         metadata,
+        timestamp_ms,
     );
 }
 
@@ -360,6 +382,7 @@ fn apply_transcript_tool_result(
     ok: bool,
     result_text: String,
     metadata: Value,
+    timestamp_ms: Option<i64>,
 ) {
     let status = if ok { "done" } else { "failed" }.to_owned();
     let terminal = metadata
@@ -374,7 +397,7 @@ fn apply_transcript_tool_result(
     }
 
     transcript.push(AppTranscriptMessage {
-        timestamp_ms: None,
+        timestamp_ms,
         images: Vec::new(),
         message_id: None,
         phase: None,
@@ -575,7 +598,7 @@ mod tests {
                     .and_then(|value| serde_json::from_value(value.clone()).ok());
                 let mut rows = TranscriptRows::default();
                 if preexisting {
-                    append_transcript_tool_call(&mut rows, &call);
+                    append_transcript_tool_call(&mut rows, &call, None);
                     // Invalid or absent metadata still clears an existing terminal.
                     rows.rows[0].tool.as_mut().unwrap().terminal = Some(terminal.clone());
                 }
@@ -585,7 +608,7 @@ mod tests {
                 }
                 let result =
                     ToolResult::ok(call.id.clone(), "synthetic").with_metadata(metadata.clone());
-                append_transcript_tool_result(&mut rows, &result);
+                append_transcript_tool_result(&mut rows, &result, None);
                 assert_eq!(rows.rows.len(), 1);
                 let tool = rows.rows[0].tool.as_ref().unwrap();
                 assert_eq!(tool.terminal, expected);
@@ -607,8 +630,8 @@ mod tests {
             let mut borrowed = TranscriptRows::default();
             if has_call {
                 let call = ToolCall::new("call-1", "tool_fixture", Value::Null);
-                append_transcript_tool_call(&mut owned, &call);
-                append_transcript_tool_call(&mut borrowed, &call);
+                append_transcript_tool_call(&mut owned, &call, None);
+                append_transcript_tool_call(&mut borrowed, &call, None);
             }
             // Recreate a generously reserved input independently each time.
             let mut donor = result.clone();
@@ -620,8 +643,8 @@ mod tests {
                 unreachable!("fixture payload");
             };
             text.reserve(4096);
-            append_transcript_tool_result(&mut borrowed, &result);
-            append_owned_transcript_tool_result(&mut owned, &mut donor);
+            append_transcript_tool_result(&mut borrowed, &result, None);
+            append_owned_transcript_tool_result(&mut owned, &mut donor, None);
             assert_eq!(donor.call_id, result.call_id);
             assert!(donor.metadata.is_null());
             assert_eq!(

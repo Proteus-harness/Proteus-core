@@ -94,7 +94,12 @@ impl TranscriptRows {
 
     /// Journal part de-duplication happens before this method. Multiple readable
     /// parts of one canonical item share one separate display row.
-    pub(super) fn append_reasoning(&mut self, message_id: crate::domain::MessageId, text: &str) {
+    pub(super) fn append_reasoning(
+        &mut self,
+        message_id: crate::domain::MessageId,
+        text: &str,
+        timestamp_ms: Option<i64>,
+    ) {
         if text.trim().is_empty() {
             return;
         }
@@ -118,7 +123,12 @@ impl TranscriptRows {
             .get(&message_id)
             .copied()
             .unwrap_or(self.rows.len());
-        let timestamp_ms = self.rows.get(index).and_then(|row| row.timestamp_ms);
+        // Inserted reasoning inherits its existing answer's date, even if
+        // unknown. Reasoning produced before any answer uses the message date.
+        let timestamp_ms = self
+            .rows
+            .get(index)
+            .map_or(timestamp_ms, |answer| answer.timestamp_ms);
         let row = AppTranscriptMessage {
             message_id: Some(message_id),
             timestamp_ms,

@@ -31,6 +31,7 @@ fn delayed_results_update_their_cards_across_interleaved_text() {
         append_transcript_tool_call(
             &mut rows,
             &ToolCall::new(format!("call-{index}"), "probe", json!({"index": index})),
+            None,
         );
         rows.rows.last_mut().unwrap().timestamp_ms = Some(index);
         append_transcript_message(
@@ -42,6 +43,7 @@ fn delayed_results_update_their_cards_across_interleaved_text() {
         append_transcript_tool_result(
             &mut rows,
             &ToolResult::ok(format!("call-{index}"), format!("result {index}")),
+            None,
         );
     }
     assert_eq!(rows.rows.len(), 256);
@@ -59,13 +61,14 @@ fn delayed_results_update_their_cards_across_interleaved_text() {
 #[test]
 fn duplicate_hosted_ids_target_the_last_card_and_metadata_still_controls_citations() {
     let mut rows = TranscriptRows::default();
-    append_hosted_tool_activity(&mut rows, &hosted("old"));
-    append_transcript_tool_call(&mut rows, &ToolCall::new("same", "probe", json!({})));
-    append_hosted_tool_activity(&mut rows, &hosted("same"));
+    append_hosted_tool_activity(&mut rows, &hosted("old"), None);
+    append_transcript_tool_call(&mut rows, &ToolCall::new("same", "probe", json!({})), None);
+    append_hosted_tool_activity(&mut rows, &hosted("same"), None);
     append_transcript_tool_result(
         &mut rows,
         &ToolResult::ok("same".into(), "latest")
             .with_metadata(json!({"provider_hosted": true, "citations": []})),
+        None,
     );
     cite(&mut rows);
     assert_eq!(rows.rows[1].tool.as_ref().unwrap().status, "running");
@@ -87,6 +90,7 @@ fn duplicate_hosted_ids_target_the_last_card_and_metadata_still_controls_citatio
         &mut rows,
         &ToolResult::ok("same".into(), "no array")
             .with_metadata(json!({"provider_hosted": true, "citations": null})),
+        None,
     );
     cite(&mut rows);
     assert_eq!(
@@ -98,7 +102,11 @@ fn duplicate_hosted_ids_target_the_last_card_and_metadata_still_controls_citatio
         Value::Null
     );
 
-    append_transcript_tool_result(&mut rows, &ToolResult::ok("same".into(), "not hosted"));
+    append_transcript_tool_result(
+        &mut rows,
+        &ToolResult::ok("same".into(), "not hosted"),
+        None,
+    );
     cite(&mut rows);
     assert_eq!(
         rows.rows[0].tool.as_ref().unwrap().metadata["citations"]
@@ -123,14 +131,18 @@ fn duplicate_hosted_ids_target_the_last_card_and_metadata_still_controls_citatio
 #[test]
 fn reset_discards_lookup_and_standalone_results_become_indexed() {
     let mut rows = TranscriptRows::default();
-    append_transcript_tool_call(&mut rows, &ToolCall::new("erased", "probe", json!({})));
+    append_transcript_tool_call(
+        &mut rows,
+        &ToolCall::new("erased", "probe", json!({})),
+        None,
+    );
     rows.clear();
     append_transcript_message(
         &mut rows,
         &CanonicalMessage::text(MessageRole::User, "retained"),
     );
-    append_transcript_tool_result(&mut rows, &ToolResult::ok("erased".into(), "first"));
-    append_transcript_tool_result(&mut rows, &ToolResult::ok("erased".into(), "second"));
+    append_transcript_tool_result(&mut rows, &ToolResult::ok("erased".into(), "first"), None);
+    append_transcript_tool_result(&mut rows, &ToolResult::ok("erased".into(), "second"), None);
     assert_eq!(rows.rows.len(), 2);
     assert_eq!(rows.rows[0].text, "retained");
     let tool = rows.rows[1].tool.as_ref().unwrap();
@@ -149,15 +161,17 @@ fn late_reasoning_precedes_answer_and_keeps_shifted_tool_and_reasoning_indexes_v
         append_transcript_tool_call(
             &mut rows,
             &ToolCall::new(format!("call-{index}"), "probe", json!({})),
+            None,
         );
     }
-    rows.append_reasoning(second.id, "second thought");
-    rows.append_reasoning(first.id, "first thought");
-    rows.append_reasoning(second.id, "second tail");
+    rows.append_reasoning(second.id, "second thought", None);
+    rows.append_reasoning(first.id, "first thought", None);
+    rows.append_reasoning(second.id, "second tail", None);
     for index in 0..2 {
         append_transcript_tool_result(
             &mut rows,
             &ToolResult::ok(format!("call-{index}"), format!("result {index}")),
+            None,
         );
     }
     assert_eq!(rows.rows.len(), 6);
@@ -176,4 +190,21 @@ fn late_reasoning_precedes_answer_and_keeps_shifted_tool_and_reasoning_indexes_v
             Some(format!("result {}", base / 3).as_str())
         );
     }
+}
+
+#[test]
+fn late_reasoning_inherits_unknown_answer_date_without_redating_either_row() {
+    let mut rows = TranscriptRows::default();
+    let first = CanonicalMessage::text(MessageRole::Assistant, "undated");
+    append_transcript_message(&mut rows, &first);
+    let second = CanonicalMessage::text(MessageRole::Assistant, "dated");
+    push_transcript_text(&mut rows, "assistant", &second, "dated".into(), Some(200));
+    rows.append_reasoning(first.id, "late", Some(300));
+    assert_eq!(
+        rows.rows
+            .iter()
+            .map(|row| row.timestamp_ms)
+            .collect::<Vec<_>>(),
+        [None, None, Some(200)]
+    );
 }

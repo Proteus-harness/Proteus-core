@@ -11,6 +11,13 @@ use crate::{
 fn projection(
     entries: Vec<(HistoryMutationKind, Vec<CanonicalMessage>, i64)>,
 ) -> JournalProjection {
+    projection_with_compaction(entries, None)
+}
+
+fn projection_with_compaction(
+    entries: Vec<(HistoryMutationKind, Vec<CanonicalMessage>, i64)>,
+    compacted_index: Option<usize>,
+) -> JournalProjection {
     let session = new_session_id();
     let thread = new_thread_id();
     let records = entries
@@ -31,7 +38,11 @@ fn projection(
                     new_revision: index as u64 + 1,
                     mutation,
                     messages,
-                    compaction: None,
+                    compaction: (compacted_index == Some(index)).then(|| {
+                        let mut report = crate::domain::HistoryCompactionReport::unchanged(0, None);
+                        report.changed = true;
+                        report
+                    }),
                     tool_results: vec![],
                 }),
             },
@@ -154,5 +165,42 @@ fn call_dates_stay_global_without_preseeding_absent_hosted_ids() {
     assert_eq!(
         serde_json::to_value(&rows).unwrap(),
         serde_json::to_value(super::super::replay_transcript(&projection, None, 0)).unwrap(),
+    );
+}
+
+#[test]
+fn late_reasoning_does_not_redate_shifted_history() {
+    let answer = CanonicalMessage::text(MessageRole::Assistant, "first answer");
+    let later = CanonicalMessage::text(MessageRole::Assistant, "second answer");
+    let mut revised = answer.clone();
+    revised.parts.extend(
+        CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![ContentPart::ReasoningSummary {
+                text: "late reasoning".into(),
+            }],
+        )
+        .parts,
+    );
+    // Preserve the active identities through a valid compaction, rather than
+    // appending an already-active message ID.
+    let projection = projection_with_compaction(
+        vec![
+            (HistoryMutationKind::Append, vec![answer], 90),
+            (HistoryMutationKind::Append, vec![later.clone()], 405),
+            (HistoryMutationKind::Replace, vec![revised, later], 801),
+        ],
+        Some(2),
+    );
+    let rows = super::super::journal_transcript_messages(projection.records, None);
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row.role.as_str(), row.text.as_str(), row.timestamp_ms))
+            .collect::<Vec<_>>(),
+        vec![
+            ("reasoning", "late reasoning", Some(90)),
+            ("assistant", "first answer", Some(90)),
+            ("assistant", "second answer", Some(405)),
+        ]
     );
 }

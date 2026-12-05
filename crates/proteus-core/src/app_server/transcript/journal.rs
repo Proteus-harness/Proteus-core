@@ -534,45 +534,34 @@ impl TranscriptProjectionState {
         if parts.peek().is_some() {
             // Hidden and already displayed parts need no date projection.
             let timestamp_ms = known_timestamp_ms.or_else(|| self.timestamps.message(message));
-            let start = self.transcript.rows.len();
-            append_transcript_parts(&mut self.transcript, message, parts);
-            for row in &mut self.transcript.rows[start..] {
-                row.timestamp_ms = row
-                    .tool
-                    .as_ref()
-                    .and_then(|tool| self.timestamps.call(&tool.call_id))
-                    .or(timestamp_ms);
-            }
+            // Late reasoning can insert before existing rows. Assign dates
+            // when rows are created, never by index after the insertion.
+            append_transcript_parts(&mut self.transcript, message, parts, timestamp_ms, |id| {
+                self.timestamps.call(id)
+            });
         }
     }
 
     fn append_tool_call(&mut self, call: &crate::domain::ToolCall) {
         if self.seen_calls.insert(call.id.clone()) {
-            append_transcript_tool_call(&mut self.transcript, call);
-            self.transcript
-                .rows
-                .last_mut()
-                .expect("appended call")
-                .timestamp_ms = self.timestamps.call(&call.id);
+            append_transcript_tool_call(&mut self.transcript, call, self.timestamps.call(&call.id));
         }
     }
 
     fn append_tool_result(&mut self, result: &crate::domain::ToolResult) {
-        let start = self.transcript.rows.len();
-        append_transcript_tool_result(&mut self.transcript, result);
-        self.timestamp_appended_tool_result(start, &result.call_id);
+        append_transcript_tool_result(
+            &mut self.transcript,
+            result,
+            self.timestamps.call(&result.call_id),
+        );
     }
 
     fn append_owned_tool_result(&mut self, result: &mut crate::domain::ToolResult) {
-        let start = self.transcript.rows.len();
-        append_owned_transcript_tool_result(&mut self.transcript, result);
-        self.timestamp_appended_tool_result(start, &result.call_id);
-    }
-
-    fn timestamp_appended_tool_result(&mut self, start: usize, call_id: &str) {
-        if self.transcript.rows.len() > start {
-            self.transcript.rows[start].timestamp_ms = self.timestamps.call(call_id);
-        }
+        append_owned_transcript_tool_result(
+            &mut self.transcript,
+            result,
+            self.timestamps.call(&result.call_id),
+        );
     }
 
     fn apply_resolution(
