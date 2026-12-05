@@ -287,7 +287,7 @@ impl BoundModel {
             )
             .await?;
 
-        let mut progress = CompletedMessageProgress::new(&request);
+        let progress = CompletedMessageProgress::new(&request);
         let cancellation =
             crate::core::model_call_scope::operation_cancellation(&self.binding.scope.cancellation);
         let recorder = self.binding.recorder();

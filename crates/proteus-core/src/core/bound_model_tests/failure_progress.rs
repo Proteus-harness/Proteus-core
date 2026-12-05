@@ -265,7 +265,10 @@ async fn invalid_embedded_progress_records_protocol_failure_with_prior_progress(
             crate::model_standard::ModelFailureKind::StreamDisconnected,
             "provider stopped",
         )
-        .with_completed_messages(vec![invalid]);
+        .with_completed_messages(vec![
+            completed("valid but uncommitted suffix", MessagePhase::FinalAnswer),
+            invalid,
+        ]);
         let (model, recorder) = recording_model(vec![
             ModelStreamEvent::MessageCompleted {
                 message: first.clone(),

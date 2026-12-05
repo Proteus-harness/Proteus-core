@@ -26,7 +26,6 @@ pub(super) fn bound_recording_stream(
     model_timeout_ms: u64,
 ) -> RecordedModelStream {
     RecordedModelStream(Box::pin(async_stream::try_stream! {
-        let mut terminal_recorded = false;
         loop {
             enum Next {
                 Item(Option<Result<ModelStreamEvent>>),
@@ -61,7 +60,7 @@ pub(super) fn bound_recording_stream(
             let Some(item) = item else {
                 break;
             };
-            let mut event = match item {
+            let event = match item {
                 Ok(event) => event,
                 Err(error) => {
                     let failure = progress.attach_to_failure(
@@ -72,11 +71,11 @@ pub(super) fn bound_recording_stream(
                     unreachable!();
                 }
             };
-            match &mut event {
-                ModelStreamEvent::Response { response } => {
+            match event {
+                ModelStreamEvent::Response { mut response } => {
                     if let Err(error) =
-                        progress.reconcile_response(response).and_then(|_| {
-                            progress.validate_response(response)
+                        progress.reconcile_response(&mut response).and_then(|_| {
+                            progress.validate_response(&response)
                         })
                     {
                         let error = anyhow!("model protocol error: {error}");
@@ -85,47 +84,47 @@ pub(super) fn bound_recording_stream(
                         );
                         let failure = record_failure(&recorder, exchange_id, failure).await?;
                         Err(anyhow::Error::new(failure))?;
+                        unreachable!();
                     }
                     recorder
-                        .model_response_recorded(exchange_id, response)
+                        .model_response_recorded(exchange_id, &response)
                         .await?;
-                    terminal_recorded = true;
-                    yield event;
-                    break;
+                    yield ModelStreamEvent::Response { response };
+                    return;
                 }
                 ModelStreamEvent::Error { failure } => {
-                    let failure = progress.attach_to_failure(failure.clone());
+                    let failure = progress.attach_to_failure(failure);
                     let failure = record_failure(&recorder, exchange_id, failure).await?;
-                    terminal_recorded = true;
                     yield ModelStreamEvent::Error { failure };
-                    break;
+                    return;
                 }
                 ModelStreamEvent::MessageCompleted { message } => {
-                    let accepted = progress.accept(message.clone());
-                    if let Err(error) = &accepted {
-                        let failure = progress.attach_to_failure(
-                            crate::model_standard::ModelFailure::other(format!(
-                                "model protocol error: {error}"
-                            )),
-                        );
-                        let failure = record_failure(&recorder, exchange_id, failure).await?;
-                        Err(anyhow::Error::new(failure))?;
-                    }
-                    if accepted? {
-                        recorder.model_stream_event_recorded(exchange_id, &event).await?;
-                        yield event;
+                    match progress.accept(message.clone()) {
+                        Ok(true) => {
+                            let event = ModelStreamEvent::MessageCompleted { message };
+                            recorder.model_stream_event_recorded(exchange_id, &event).await?;
+                            yield event;
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            let failure = progress.attach_to_failure(
+                                crate::model_standard::ModelFailure::other(format!(
+                                    "model protocol error: {error}"
+                                )),
+                            );
+                            let failure = record_failure(&recorder, exchange_id, failure).await?;
+                            Err(anyhow::Error::new(failure))?;
+                            unreachable!();
+                        }
                     }
                 }
-                _ => yield event,
+                event => yield event,
             }
         }
-        if !terminal_recorded {
-            let message = "model stream ended without Response event".to_owned();
-            let failure = progress.attach_to_failure(
-                crate::model_standard::ModelFailure::other(message),
-            );
-            let failure = record_failure(&recorder, exchange_id, failure).await?;
-            Err(anyhow::Error::new(failure))?;
-        }
+        let failure = progress.attach_to_failure(
+            crate::model_standard::ModelFailure::other("model stream ended without Response event"),
+        );
+        let failure = record_failure(&recorder, exchange_id, failure).await?;
+        Err(anyhow::Error::new(failure))?;
     }))
 }

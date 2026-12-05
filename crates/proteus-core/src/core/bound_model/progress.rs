@@ -11,7 +11,6 @@ use crate::{
 };
 
 /// Completed assistant items accepted before a terminal model failure.
-#[derive(Clone)]
 pub(super) struct CompletedMessageProgress {
     request_ids: HashSet<MessageId>,
     part_ids: HashSet<PartId>,
@@ -192,16 +191,19 @@ impl CompletedMessageProgress {
             .map_err(anyhow::Error::msg)
     }
 
-    pub(super) fn attach_to_failure(&mut self, mut failure: ModelFailure) -> ModelFailure {
-        let mut candidate = self.clone();
+    pub(super) fn attach_to_failure(mut self, mut failure: ModelFailure) -> ModelFailure {
+        let accepted = self.messages.len();
+        let accepted_capacity = self.messages.capacity();
         for message in std::mem::take(&mut failure.completed_messages) {
-            if let Err(error) = candidate.accept(message) {
+            if let Err(error) = self.accept(message) {
+                // Only the previously streamed prefix survives an invalid terminal suffix.
+                self.messages.truncate(accepted);
+                self.messages.shrink_to(accepted_capacity);
                 return ModelFailure::other(format!("model protocol error: {error}"))
-                    .with_completed_messages(self.messages.clone());
+                    .with_completed_messages(self.messages);
             }
         }
-        *self = candidate;
-        failure.completed_messages = self.messages.clone();
+        failure.completed_messages = self.messages;
         failure
     }
 }
