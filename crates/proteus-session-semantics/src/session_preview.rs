@@ -1,9 +1,13 @@
 //! Shared catalogue preview policy for Core and storage implementations.
 
+use std::io;
+
 use proteus_contracts::{
     domain::{ToolContent, ToolResult},
     model_standard::{CanonicalMessage, ContentPart, MessageRole},
 };
+
+const PREVIEW_CHARS: usize = 160;
 
 /// A catalogue excerpt from canonical conversation messages.
 pub fn canonical(messages: &[CanonicalMessage]) -> Option<String> {
@@ -100,7 +104,86 @@ fn preview_tool_result(result: &ToolResult) -> Option<String> {
     {
         return session_preview_text(text);
     }
-    session_preview_text(&result.text_or_status())
+    let mut preview = PreviewPrefix::new();
+    if result.write_text_or_status(&mut preview).is_err() {
+        // The display writer sends UTF-8 fragments. Preserve the regular
+        // formatter if a future producer sends a byte-fragmented string.
+        return session_preview_text(&result.text_or_status());
+    }
+    preview.finish()
+}
+
+/// Keep just the first scalars, but only truncate once the trimmed result is
+/// known to be longer. Trailing whitespace alone must not add an ellipsis.
+struct PreviewPrefix {
+    bytes: [u8; PREVIEW_CHARS * 4],
+    len: usize,
+    chars: usize,
+    nonspace_end: usize,
+    truncated: bool,
+}
+
+impl PreviewPrefix {
+    fn new() -> Self {
+        Self {
+            bytes: [0; PREVIEW_CHARS * 4],
+            len: 0,
+            chars: 0,
+            nonspace_end: 0,
+            truncated: false,
+        }
+    }
+
+    fn finish(&self) -> Option<String> {
+        let (end, suffix) = if self.truncated {
+            (self.len, "...")
+        } else {
+            (self.nonspace_end, "")
+        };
+        if end == 0 {
+            return None;
+        }
+        let prefix = std::str::from_utf8(&self.bytes[..end]).expect("complete preview scalars");
+        let mut text = String::with_capacity(end + suffix.len());
+        text.push_str(prefix);
+        text.push_str(suffix);
+        Some(text)
+    }
+}
+
+impl io::Write for PreviewPrefix {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.truncated {
+            // Keep driving the formatter, so a later failure still propagates.
+            return Ok(bytes.len());
+        }
+        let text = std::str::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData)?;
+        let text = if self.chars == 0 {
+            text.trim_start()
+        } else {
+            text
+        };
+        let mut chars = text.char_indices();
+        let mut end = 0;
+        while self.chars < PREVIEW_CHARS {
+            let Some((i, ch)) = chars.next() else { break };
+            self.chars += 1;
+            end = i + ch.len_utf8();
+            if !ch.is_whitespace() {
+                self.nonspace_end = self.len + end;
+            }
+        }
+        self.bytes[self.len..self.len + end].copy_from_slice(&text.as_bytes()[..end]);
+        self.len += end;
+        if !chars.as_str().trim_start().is_empty() {
+            self.truncated = true;
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// User text takes precedence; otherwise use the first usable entry in order.
@@ -122,9 +205,8 @@ fn session_preview_text(text: &str) -> Option<String> {
         return None;
     }
     // The public preview limit counts Unicode scalar values, not bytes.
-    const LIMIT: usize = 160;
-    if text.len() > LIMIT
-        && let Some((end, _)) = text.char_indices().nth(LIMIT)
+    if text.len() > PREVIEW_CHARS
+        && let Some((end, _)) = text.char_indices().nth(PREVIEW_CHARS)
     {
         let mut preview = String::with_capacity(end + 3);
         preview.push_str(&text[..end]);
@@ -272,6 +354,18 @@ mod tests {
             session_preview_text(&format!("{prefix}{}", "🦀".repeat(65_536))),
             Some(expected),
         );
+    }
+
+    #[test]
+    fn structured_preview_only_ellipsizes_after_nonblank_suffix() {
+        let head = "界".repeat(159);
+        for (tail, expected) in [(" \u{2003}\t", head.clone()), ("x", format!("{head}\n..."))] {
+            let result = ToolResult::ok("structured".into(), "").with_content(vec![
+                ToolContent::Text { text: head.clone() },
+                ToolContent::Text { text: tail.into() },
+            ]);
+            assert_eq!(preview_tool_result(&result), Some(expected));
+        }
     }
 
     #[test]
