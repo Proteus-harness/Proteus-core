@@ -14,6 +14,18 @@ impl JournalValidationState {
         Ok(())
     }
 
+    pub fn apply_decoded_ref(
+        &mut self,
+        session_id: SessionId,
+        record: &JournalReadRecord,
+        expected_seq: &mut u64,
+    ) -> Result<()> {
+        check_envelope(session_id, record, *expected_seq)?;
+        self.apply_with_blocks(record, Some(record))?;
+        *expected_seq = expected_seq.saturating_add(1);
+        Ok(())
+    }
+
     /// Fold an owned journal record in a temporary recovery pass. The observer
     /// receives the original record only after full validation, and before any
     /// owned append or replacement messages are moved. Discard this state on error, just as
@@ -25,6 +37,16 @@ impl JournalValidationState {
         expected_seq: &mut u64,
         observe: impl FnOnce(&JournalRecord),
     ) -> Result<()> {
+        self.apply_decoded_for_read(session_id, record.into(), expected_seq, observe)
+    }
+
+    pub fn apply_decoded_for_read(
+        &mut self,
+        session_id: SessionId,
+        record: JournalReadRecord,
+        expected_seq: &mut u64,
+        observe: impl FnOnce(&JournalRecord),
+    ) -> Result<()> {
         check_envelope(session_id, &record, *expected_seq)?;
         if let JournalEntry::HistoryMutated(mutation) = &record.entry
             && matches!(
@@ -33,7 +55,7 @@ impl JournalValidationState {
             )
         {
             self.require_new_record_id(&record)?;
-            self.validate_history_mutation(&record, mutation)?;
+            self.validate_history_mutation(&record, mutation, Some(&record))?;
             let replace = mutation.mutation == HistoryMutationKind::Replace;
             if replace {
                 self.prepare_history_replacement(mutation)?;
@@ -48,7 +70,7 @@ impl JournalValidationState {
             }
             self.finish_history_mutation(&record, mutation);
             observe(&record);
-            let JournalEntry::HistoryMutated(mutation) = record.entry else {
+            let JournalEntry::HistoryMutated(mutation) = record.into_record().entry else {
                 unreachable!("validated history mutation");
             };
             if replace || self.history.is_empty() {
@@ -57,7 +79,7 @@ impl JournalValidationState {
                 Arc::make_mut(&mut self.history).extend(mutation.messages);
             }
         } else {
-            self.apply(&record)?;
+            self.apply_with_blocks(&record, Some(&record))?;
             observe(&record);
         }
         *expected_seq = expected_seq.saturating_add(1);

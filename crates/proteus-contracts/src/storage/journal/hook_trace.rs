@@ -73,7 +73,7 @@ fn matching_json_bytes<T: Serialize + PartialEq>(
 }
 
 // Preserve the exact persisted JSON length without retaining its bytes.
-fn encoded_len(value: &Value) -> serde_json::Result<usize> {
+pub(super) fn encoded_len(value: &impl Serialize) -> serde_json::Result<usize> {
     #[derive(Default)]
     struct Count(usize);
 
@@ -244,9 +244,18 @@ pub(super) fn deserialize<'de, D: Deserializer<'de>>(
     from_value(Value::deserialize(deserializer)?).map_err(D::Error::custom)
 }
 
-pub(super) fn from_value(mut value: Value) -> serde_json::Result<HookTrace> {
+pub(super) fn from_value(value: Value) -> serde_json::Result<HookTrace> {
+    decode_with_shared(value, &mut super::replay::SharedMessageFields::default())
+}
+
+pub(super) fn decode_with_shared(
+    mut value: Value,
+    shared: &mut super::replay::SharedMessageFields,
+) -> serde_json::Result<HookTrace> {
     if value.get("encoding").is_none() {
-        return serde_json::from_value(value);
+        let mut decoded = serde_json::from_value(value)?;
+        fill_shared_trace(&mut decoded, "", shared)?;
+        return Ok(decoded);
     }
     // Validate the same envelope without deserializing its largest owned
     // trees into fresh Values. Missing fields and wrong types still fail.
@@ -270,7 +279,7 @@ pub(super) fn from_value(mut value: Value) -> serde_json::Result<HookTrace> {
     let allowed: HashSet<_> = message_paths(&compact.trace).into_iter().collect();
     let mut restored = HashSet::new();
     let mut remaining = vec![0; compact.messages.len()];
-    let mut bytes = encoded_len(&compact.trace)?;
+    let mut bytes = shared.expanded_trace_bytes(encoded_len(&compact.trace)?);
     if bytes > MAX_BYTES {
         return Err(serde_json::Error::custom(
             "expanded hook trace exceeds maximum",
@@ -279,13 +288,18 @@ pub(super) fn from_value(mut value: Value) -> serde_json::Result<HookTrace> {
     let sizes: Vec<_> = compact
         .messages
         .iter()
-        .map(|messages| {
+        .enumerate()
+        .map(|(index, messages)| {
             if !messages.is_array() {
                 return Err(serde_json::Error::custom(
                     "hook message pool contains a non-array",
                 ));
             }
-            encoded_len(messages)
+            if let Some(bytes) = shared.json_bytes(&format!("/messages/{index}")) {
+                Ok(bytes)
+            } else {
+                encoded_len(messages)
+            }
         })
         .collect::<Result<_, _>>()?;
     for reference in &compact.references {
@@ -322,11 +336,22 @@ pub(super) fn from_value(mut value: Value) -> serde_json::Result<HookTrace> {
     if bytes > MAX_BYTES >> copies {
         // Near the limit, measure the restored sources exactly before copying
         // more fields. The common path can keep the document unexpanded.
+        for path in shared.paths() {
+            if let Some(trace_path) = path.strip_prefix("/trace") {
+                *compact
+                    .trace
+                    .pointer_mut(trace_path)
+                    .expect("checked shared trace slot") =
+                    shared.expanded(path).expect("checked shared trace path");
+            }
+        }
         for reference in compact.references {
             *compact
                 .trace
                 .pointer_mut(&reference.path)
-                .expect("checked target") = compact.messages[reference.index].clone();
+                .expect("checked target") = shared
+                .expanded(&format!("/messages/{}", reference.index))
+                .unwrap_or_else(|| compact.messages[reference.index].clone());
         }
         let restored = restore_shared_fields(
             compact.trace,
@@ -342,12 +367,14 @@ pub(super) fn from_value(mut value: Value) -> serde_json::Result<HookTrace> {
         ensure_empty_target(&trace, "/output")?;
     }
     let mut decoded: HookTrace = serde_json::from_value(trace)?;
+    fill_shared_trace(&mut decoded, "/trace", shared)?;
     let mut pools = compact
         .messages
         .into_iter()
         .zip(&remaining)
-        .map(|(pool, uses)| {
-            if *uses == 0 {
+        .enumerate()
+        .map(|(index, (pool, uses))| {
+            if *uses == 0 || shared.json_bytes(&format!("/messages/{index}")).is_some() {
                 Ok(Vec::new())
             } else {
                 serde_json::from_value::<Vec<CanonicalMessage>>(pool)
@@ -360,11 +387,16 @@ pub(super) fn from_value(mut value: Value) -> serde_json::Result<HookTrace> {
         })?;
         let index = reference.index;
         remaining[index] -= 1;
-        *target = if remaining[index] == 0 {
-            std::mem::take(&mut pools[index])
+        let pool_path = format!("/messages/{index}");
+        if shared.json_bytes(&pool_path).is_some() {
+            shared.fill(&pool_path, target);
         } else {
-            pools[index].clone()
-        };
+            *target = if remaining[index] == 0 {
+                std::mem::take(&mut pools[index])
+            } else {
+                pools[index].clone()
+            };
+        }
     }
     if shared_input
         && let HookEvent::BeforeContext { input, .. } = &decoded.input.event
@@ -381,6 +413,24 @@ pub(super) fn from_value(mut value: Value) -> serde_json::Result<HookTrace> {
         decoded.output = Some(decoded.input.event.clone());
     }
     Ok(decoded)
+}
+
+fn fill_shared_trace(
+    trace: &mut HookTrace,
+    prefix: &str,
+    shared: &mut super::replay::SharedMessageFields,
+) -> serde_json::Result<()> {
+    let paths: Vec<_> = shared
+        .paths()
+        .filter(|path| path.starts_with(prefix))
+        .map(str::to_owned)
+        .collect();
+    for path in paths {
+        let target = message_slot(trace, &path[prefix.len()..])
+            .ok_or_else(|| serde_json::Error::custom("invalid shared hook message target"))?;
+        shared.fill(&path, target);
+    }
+    Ok(())
 }
 
 fn message_slot<'a>(trace: &'a mut HookTrace, path: &str) -> Option<&'a mut Vec<CanonicalMessage>> {

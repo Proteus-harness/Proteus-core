@@ -12,7 +12,11 @@ use crate::{
 use serde::{Deserialize, Serialize};
 mod history_decode;
 mod hook_trace;
+mod replay;
 pub use history_decode::HistoryDecodeCache;
+pub use replay::{
+    JournalReadRecord, JournalRecordHeader, SharedJournalBlock, SharedJournalSequence,
+};
 
 #[derive(Deserialize)]
 #[serde(transparent)]

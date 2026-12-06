@@ -1,0 +1,350 @@
+//! A decoded record owns both the canonical DTO and its immutable block origins.
+//! Block origins can only be registered while constructing the corresponding arrays.
+use super::*;
+use ring::digest::{Context, SHA256};
+use serde::de::Error;
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    io::{self, BufWriter, Write},
+    ops::Deref,
+    sync::Arc,
+};
+
+#[derive(Clone)]
+pub struct SharedJournalBlock {
+    raw: Arc<[Value]>,
+    messages: Arc<[CanonicalMessage]>,
+    json_bytes: usize,
+    fingerprint: [u8; 32],
+}
+
+impl SharedJournalBlock {
+    pub fn decode(raw: Vec<Value>) -> serde_json::Result<Self> {
+        let messages = raw
+            .iter()
+            .map(CanonicalMessage::deserialize)
+            .collect::<serde_json::Result<Vec<_>>>()?;
+        let mut hash = BlockHash {
+            digest: Context::new(&SHA256),
+            bytes: 0,
+        };
+        let mut writer = BufWriter::new(&mut hash);
+        serde_json::to_writer(&mut writer, &raw)?;
+        writer.flush().map_err(serde_json::Error::io)?;
+        drop(writer);
+        let fingerprint = hash
+            .digest
+            .finish()
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 size");
+        Ok(Self {
+            raw: raw.into(),
+            messages: messages.into(),
+            json_bytes: hash.bytes,
+            fingerprint,
+        })
+    }
+
+    pub fn messages(&self) -> &[CanonicalMessage] {
+        &self.messages
+    }
+
+    pub fn json_bytes(&self) -> usize {
+        self.json_bytes
+    }
+
+    pub fn fingerprint(&self) -> [u8; 32] {
+        self.fingerprint
+    }
+}
+
+struct BlockHash {
+    digest: Context,
+    bytes: usize,
+}
+
+impl Write for BlockHash {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.bytes = self
+            .bytes
+            .checked_add(bytes.len())
+            .ok_or_else(|| io::Error::other("journal block size overflow"))?;
+        self.digest.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub struct SharedJournalSequence {
+    blocks: Vec<SharedJournalBlock>,
+    json_bytes: usize,
+}
+
+impl SharedJournalSequence {
+    pub fn new(blocks: Vec<SharedJournalBlock>) -> Self {
+        let json_bytes = blocks
+            .iter()
+            .map(|block| block.json_bytes.saturating_sub(2))
+            .fold(
+                2_usize.saturating_add(blocks.len().saturating_sub(1)),
+                usize::saturating_add,
+            );
+        Self { blocks, json_bytes }
+    }
+}
+
+pub struct JournalRecordHeader {
+    pub schema_version: u32,
+    pub record_id: RecordId,
+    pub session_seq: u64,
+    pub timestamp_ms: i64,
+    pub session_id: SessionId,
+    pub execution_id: Option<ExecutionId>,
+    pub thread_id: Option<ThreadId>,
+    pub turn_id: Option<TurnId>,
+}
+
+impl JournalRecordHeader {
+    pub fn with_entry(self, entry: JournalEntry) -> JournalRecord {
+        JournalRecord {
+            schema_version: self.schema_version,
+            record_id: self.record_id,
+            session_seq: self.session_seq,
+            timestamp_ms: self.timestamp_ms,
+            session_id: self.session_id,
+            execution_id: self.execution_id,
+            thread_id: self.thread_id,
+            turn_id: self.turn_id,
+            entry,
+        }
+    }
+}
+
+pub struct JournalReadRecord {
+    record: JournalRecord,
+    origins: Vec<MessageOrigin>,
+}
+
+impl From<JournalRecord> for JournalReadRecord {
+    fn from(record: JournalRecord) -> Self {
+        Self {
+            record,
+            origins: Vec::new(),
+        }
+    }
+}
+
+impl Deref for JournalReadRecord {
+    type Target = JournalRecord;
+
+    fn deref(&self) -> &Self::Target {
+        &self.record
+    }
+}
+
+impl JournalReadRecord {
+    pub fn decode_shared(
+        header: JournalRecordHeader,
+        kind: JournalKind,
+        payload: Value,
+        sequences: HashMap<String, SharedJournalSequence>,
+    ) -> serde_json::Result<Self> {
+        let allowed = JournalEntry::stored_message_paths(kind, &payload);
+        for path in sequences.keys() {
+            if !allowed.contains(path)
+                || !payload
+                    .pointer(path)
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+            {
+                return Err(serde_json::Error::custom(
+                    "invalid shared journal message slot",
+                ));
+            }
+        }
+        let mut shared = SharedMessageFields {
+            sequences,
+            origins: Vec::new(),
+        };
+        let entry = if kind == JournalKind::HookInvoked {
+            JournalEntry::HookInvoked(hook_trace::decode_with_shared(payload, &mut shared)?)
+        } else {
+            let mut entry = JournalEntry::from_kind_and_payload(kind, payload)?;
+            match &mut entry {
+                JournalEntry::HistoryMutated(history) => {
+                    shared.fill("/messages", &mut history.messages)
+                }
+                JournalEntry::ModelRequestRecorded(model) => {
+                    shared.fill("/request/messages", &mut model.request.messages)
+                }
+                _ => {}
+            }
+            entry
+        };
+        Ok(Self {
+            record: header.with_entry(entry),
+            origins: shared.origins,
+        })
+    }
+
+    pub fn into_record(self) -> JournalRecord {
+        self.record
+    }
+
+    pub fn shared_blocks(&self, messages: &[CanonicalMessage]) -> Option<&[SharedJournalBlock]> {
+        // The owning record is immutable while an origin is available. We only
+        // compare its allocation identity and never dereference a saved pointer.
+        self.origins
+            .iter()
+            .find(|origin| {
+                origin.start == messages.as_ptr() as usize && origin.len == messages.len()
+            })
+            .map(|origin| origin.blocks.as_slice())
+    }
+}
+
+struct MessageOrigin {
+    start: usize,
+    len: usize,
+    blocks: Vec<SharedJournalBlock>,
+}
+
+#[derive(Default)]
+pub(super) struct SharedMessageFields {
+    sequences: HashMap<String, SharedJournalSequence>,
+    origins: Vec<MessageOrigin>,
+}
+
+impl SharedMessageFields {
+    pub(super) fn paths(&self) -> impl Iterator<Item = &str> {
+        self.sequences.keys().map(String::as_str)
+    }
+
+    pub(super) fn json_bytes(&self, path: &str) -> Option<usize> {
+        self.sequences.get(path).map(|sequence| sequence.json_bytes)
+    }
+
+    pub(super) fn expanded_trace_bytes(&self, raw: usize) -> usize {
+        self.sequences
+            .iter()
+            .filter(|(path, _)| path.starts_with("/trace/"))
+            .fold(raw, |size, (_, sequence)| {
+                size.saturating_add(sequence.json_bytes.saturating_sub(2))
+            })
+    }
+
+    pub(super) fn fill(&mut self, path: &str, messages: &mut Vec<CanonicalMessage>) {
+        if let Some(sequence) = self.sequences.get(path) {
+            *messages = sequence
+                .blocks
+                .iter()
+                .flat_map(|block| block.messages.iter().cloned())
+                .collect();
+            if !messages.is_empty() {
+                self.origins.push(MessageOrigin {
+                    start: messages.as_ptr() as usize,
+                    len: messages.len(),
+                    blocks: sequence.blocks.clone(),
+                });
+            }
+        }
+    }
+
+    pub(super) fn expanded(&self, path: &str) -> Option<Value> {
+        self.sequences.get(path).map(|sequence| {
+            Value::Array(
+                sequence
+                    .blocks
+                    .iter()
+                    .flat_map(|block| block.raw.iter().cloned())
+                    .collect(),
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        contracts::{
+            ContextPreparationInput, ContextPreparationOutput, ExecutionAttribution, HookEvent,
+            HookInput, HookTrace, OperationOwner,
+        },
+        domain::{new_execution_id, new_record_id, new_session_id},
+        model_standard::MessageRole,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn shared_hook_pool_preserves_the_canonical_trace_and_marks_its_message_slots() {
+        let messages = vec![CanonicalMessage::text(
+            MessageRole::User,
+            "shared history ".repeat(1024),
+        )];
+        let event = HookEvent::BeforeContext {
+            input: ContextPreparationInput::new(messages.clone(), None),
+            output: ContextPreparationOutput::unchanged(messages),
+            model_capabilities: None,
+            target: None,
+        };
+        let execution = new_execution_id();
+        let expected = JournalEntry::HookInvoked(HookTrace {
+            owner: OperationOwner::Workflow,
+            input: HookInput {
+                event: event.clone(),
+                attribution: ExecutionAttribution::detached(execution),
+                cwd: ".".into(),
+                conversation: None,
+            },
+            steps: Vec::new(),
+            output: Some(event),
+        });
+        let mut payload = expected.stored_payload_value().unwrap();
+        let raw = std::mem::replace(&mut payload["messages"][0], json!([]));
+        let Value::Array(raw) = raw else {
+            panic!("expected a shared message pool");
+        };
+        let block = SharedJournalBlock::decode(raw).unwrap();
+        let fingerprint = block.fingerprint();
+        let record = JournalReadRecord::decode_shared(
+            JournalRecordHeader {
+                schema_version: JOURNAL_SCHEMA_VERSION,
+                record_id: new_record_id(),
+                session_seq: 1,
+                timestamp_ms: 1,
+                session_id: new_session_id(),
+                execution_id: Some(execution),
+                thread_id: None,
+                turn_id: None,
+            },
+            JournalKind::HookInvoked,
+            payload,
+            HashMap::from([(
+                "/messages/0".to_owned(),
+                SharedJournalSequence::new(vec![block]),
+            )]),
+        )
+        .unwrap();
+
+        assert_eq!(record.entry, expected);
+        let JournalEntry::HookInvoked(trace) = &record.entry else {
+            unreachable!()
+        };
+        let HookEvent::BeforeContext { input, output, .. } = &trace.input.event else {
+            unreachable!()
+        };
+        for messages in [&input.messages, &output.messages] {
+            assert_eq!(
+                record.shared_blocks(messages).unwrap()[0].fingerprint(),
+                fingerprint
+            );
+        }
+        assert!(record.shared_blocks(&input.messages.clone()).is_none());
+    }
+}

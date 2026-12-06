@@ -29,6 +29,8 @@ impl PartIdentity {
     }
 
     pub(super) fn new(part: &CanonicalPart) -> Self {
+        #[cfg(test)]
+        COMPUTED.with(|count| count.set(count.get() + 1));
         let mut hash = DigestHasher(Context::new(&SHA256));
         std::mem::discriminant(&part.provenance).hash(&mut hash);
         std::mem::discriminant(&part.scope).hash(&mut hash);
@@ -72,6 +74,11 @@ impl PartIdentity {
         let digest = hash.0.finish();
         Self::Digest(digest.as_ref().try_into().expect("SHA256 length"))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static COMPUTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 struct DigestHasher(Context);

@@ -3,6 +3,14 @@ use super::*;
 
 impl JournalValidationState {
     pub fn apply(&mut self, record: &JournalRecord) -> Result<()> {
+        self.apply_with_blocks(record, None)
+    }
+
+    pub(super) fn apply_with_blocks(
+        &mut self,
+        record: &JournalRecord,
+        decoded: Option<&JournalReadRecord>,
+    ) -> Result<()> {
         self.require_new_record_id(record)?;
 
         match &record.entry {
@@ -33,7 +41,7 @@ impl JournalValidationState {
                     }
                 }
                 for messages in crate::journal::hooks::model_messages(trace) {
-                    Self::validate_part_id_stability(&mut self.known_parts, messages)?;
+                    self.check_message_content(messages, decoded, false)?;
                 }
             }
             JournalEntry::TurnOpened(opened) => {
@@ -75,7 +83,7 @@ impl JournalValidationState {
                 }
             }
             JournalEntry::HistoryMutated(mutation) => {
-                self.validate_history_mutation(record, mutation)?;
+                self.validate_history_mutation(record, mutation, decoded)?;
                 match mutation.mutation {
                     HistoryMutationKind::Append => {
                         validate_history_append(mutation)?;
@@ -123,7 +131,7 @@ impl JournalValidationState {
             }
             JournalEntry::ModelRequestRecorded(request) => {
                 let owner = self.require_execution_fact(record)?;
-                Self::validate_part_id_stability(&mut self.known_parts, &request.request.messages)?;
+                self.check_message_content(&request.request.messages, decoded, false)?;
                 if self
                     .model_requests
                     .insert(request.exchange_id, owner)
@@ -367,6 +375,7 @@ impl JournalValidationState {
         &mut self,
         record: &JournalRecord,
         mutation: &super::super::types::HistoryMutated,
+        decoded: Option<&JournalReadRecord>,
     ) -> Result<()> {
         reject_execution_id(record)?;
         if record.turn_id.is_some() {
@@ -386,8 +395,7 @@ impl JournalValidationState {
                 mutation.new_revision
             );
         }
-        validate_conversation_messages(&mutation.messages)?;
-        Self::validate_part_id_stability(&mut self.known_parts, &mutation.messages)?;
+        self.check_message_content(&mutation.messages, decoded, true)?;
         if mutation.mutation != HistoryMutationKind::Checkpoint && !mutation.tool_results.is_empty()
         {
             bail!("only a workflow checkpoint may bind tool results");

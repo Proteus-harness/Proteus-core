@@ -7,6 +7,7 @@ mod part_identity;
 #[cfg(test)]
 mod retention_tests;
 mod sequence;
+mod shared_blocks;
 mod subagent;
 mod suspended;
 
@@ -20,6 +21,7 @@ use proteus_contracts::{
         CallId, ExchangeId, ExecutionId, PartId, RecordId, SessionId, ThreadId, ToolResult, TurnId,
     },
     model_standard::{CanonicalMessage, PartScope},
+    storage::journal::JournalReadRecord,
 };
 
 use super::types::{
@@ -40,6 +42,8 @@ pub struct JournalValidationState {
     interrupted_turns: Arc<Vec<proteus_contracts::contracts::WorkflowHistoryInterruption>>,
     record_ids: SharedSet<RecordId>,
     known_parts: SharedMap<PartId, part_identity::PartIdentity>,
+    #[serde(skip)]
+    shared_blocks: shared_blocks::SharedBlockChecks,
     opened_turns: SharedMap<TurnId, TurnLifecycle>,
     execution_turns: SharedMap<ExecutionId, TurnId>,
     detached_executions: SharedSet<ExecutionId>,
