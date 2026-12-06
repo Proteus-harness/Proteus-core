@@ -269,6 +269,16 @@ async fn model_setting_can_acknowledge_before_the_inactive_catalog() {
     assert_eq!(response["output"]["config"]["model"]["name"], "next");
     assert!(!marker.exists());
 
+    let dir = server.session_dir_path().unwrap();
+    let uri = format!("/config?catalog=active&session_dir={}", dir.display());
+    let active = read_local_config(&state, &uri).await;
+    assert_eq!(active.model.unwrap().name, "next");
+    assert_eq!(active.reasoning.effort_options, ["high", "future"]);
+    assert!(
+        !marker.exists(),
+        "active config never queries the other provider"
+    );
+
     std::fs::write(&release, "ready").unwrap();
     let response = route_request(state, authed_json_request("/session/setting", setting))
         .await

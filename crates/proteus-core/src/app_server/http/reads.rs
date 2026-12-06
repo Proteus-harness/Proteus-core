@@ -1,3 +1,4 @@
+use crate::app_server::config_summary::CatalogScope;
 use anyhow::Result;
 use hyper::StatusCode;
 
@@ -96,10 +97,23 @@ async fn read(state: &HttpAppState, path: &str, query: Option<&str>) -> Result<H
             let server = server_for_query(state, query).await?;
             match path {
                 "/events" => sse_response(state.clone(), server).await,
-                "/config" | "/config/local" => json_response(
-                    StatusCode::OK,
-                    &config_summary_with_activity(state, &server, path == "/config").await,
-                ),
+                "/config" | "/config/local" => {
+                    let catalog = if path == "/config/local" {
+                        CatalogScope::Local
+                    } else if query
+                        .unwrap_or_default()
+                        .split('&')
+                        .any(|part| part == "catalog=active")
+                    {
+                        CatalogScope::Active
+                    } else {
+                        CatalogScope::All
+                    };
+                    json_response(
+                        StatusCode::OK,
+                        &config_summary_with_activity(state, &server, catalog).await,
+                    )
+                }
                 "/config/builder" => {
                     json_response(StatusCode::OK, &server.config_builder_snapshot().await)
                 }

@@ -9,6 +9,13 @@ use crate::{
     domain::PermissionMode,
 };
 
+#[derive(Clone, Copy)]
+pub(super) enum CatalogScope {
+    Local,
+    Active,
+    All,
+}
+
 fn render_config_summary(
     config: &AppConfig,
     config_path: Option<&Path>,
@@ -103,46 +110,50 @@ fn registered_tool_summaries(tools: &ToolRegistry) -> Vec<ConfigTool> {
 
 impl super::AppServerHandle {
     pub async fn config_summary(&self) -> Value {
-        let summary = serde_json::to_value(self.config_summary_with_catalog(true).await)
-            .expect("config summary JSON");
+        let summary =
+            serde_json::to_value(self.config_summary_with_catalog(CatalogScope::All).await)
+                .expect("config summary JSON");
         self.rearm_idle_worker_retirement().await;
         summary
     }
 
     /// Selected configuration is local data; remote discovery must not delay it.
     pub async fn local_config_summary(&self) -> Value {
-        serde_json::to_value(self.config_summary_with_catalog(false).await)
+        serde_json::to_value(self.config_summary_with_catalog(CatalogScope::Local).await)
             .expect("config summary JSON")
     }
 
     pub(super) async fn config_summary_with_catalog(
         &self,
-        discover: bool,
+        catalog: CatalogScope,
     ) -> proteus_contracts::app_protocol::config::ConfigSummary {
         use proteus_contracts::app_protocol::config::*;
         let (snapshot, model_ref, reasoning, mode) = self.runtime.configuration_view().await;
         let module_epoch = snapshot.epoch;
         let config = snapshot.assembly_plan.config();
-        let (mut selection, inactive_options) = if discover {
-            let (active_catalog, inactive) = tokio::join!(
-                snapshot.registry.model_catalog(),
-                super::model_selection::inactive_model_options(
-                    config,
-                    model_ref.as_ref(),
-                    &snapshot.registry,
-                ),
-            );
-            (
-                super::model_selection::selection_summary(
-                    config,
-                    &model_ref,
-                    &reasoning,
-                    active_catalog,
-                ),
-                inactive,
-            )
-        } else {
-            super::model_selection::local_model_options(config, &model_ref, &reasoning)
+        use super::model_selection::{
+            inactive_model_options, local_model_options, selection_summary,
+        };
+        let (mut selection, inactive_options) = match catalog {
+            CatalogScope::Local => local_model_options(config, &model_ref, &reasoning),
+            CatalogScope::Active => {
+                let (_, inactive) = local_model_options(config, &model_ref, &reasoning);
+                let active = snapshot.registry.model_catalog().await;
+                (
+                    selection_summary(config, &model_ref, &reasoning, active),
+                    inactive,
+                )
+            }
+            CatalogScope::All => {
+                let (active, inactive) = tokio::join!(
+                    snapshot.registry.model_catalog(),
+                    inactive_model_options(config, model_ref.as_ref(), &snapshot.registry),
+                );
+                (
+                    selection_summary(config, &model_ref, &reasoning, active),
+                    inactive,
+                )
+            }
         };
         let registered_tools = registered_tool_summaries(&snapshot.registry.tools);
         let session_settings =

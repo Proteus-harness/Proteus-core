@@ -12,6 +12,10 @@ async fn route_new_session_registers_an_independently_addressable_session() {
     )
     .await
     .expect("app server");
+    server
+        .set_model_name("inherited-choice".into())
+        .await
+        .unwrap();
     let original_session_dir = server
         .config_summary()
         .await
@@ -47,12 +51,16 @@ async fn route_new_session_registers_an_independently_addressable_session() {
         .and_then(Value::as_str)
         .expect("new session dir");
     assert_ne!(next_session_dir, original_session_dir);
-    assert!(
-        state
-            .server_for_session_dir(PathBuf::from(next_session_dir).as_path())
-            .await
-            .is_some()
+    let next_dir = PathBuf::from(next_session_dir);
+    let next = state.server_for_session_dir(&next_dir).await.unwrap();
+    assert_eq!(
+        next.runtime.model_ref().await.unwrap().model,
+        "inherited-choice"
     );
+    next.set_model_name("draft-choice".into()).await.unwrap();
+    next.set_reasoning_effort(Some("high".into()))
+        .await
+        .unwrap();
 
     let response = route_request(
         state.clone(),
@@ -65,11 +73,10 @@ async fn route_new_session_registers_an_independently_addressable_session() {
     let sessions: Vec<Value> = serde_json::from_slice(&bytes).expect("sessions JSON");
     assert!(!PathBuf::from(next_session_dir).exists());
     assert!(
-        sessions.iter().any(|session| {
-            session.get("session_dir").and_then(Value::as_str) == Some(next_session_dir)
-                && session.get("message_count").and_then(Value::as_u64) == Some(0)
+        sessions.iter().all(|session| {
+            session.get("session_dir").and_then(Value::as_str) != Some(next_session_dir)
         }),
-        "active empty session should be listed before the first message"
+        "drafts stay out of the catalog before the first message"
     );
 
     let response = route_request(
@@ -98,11 +105,49 @@ async fn route_new_session_registers_an_independently_addressable_session() {
     let bytes = response_bytes(response).await;
     let sessions: Vec<Value> = serde_json::from_slice(&bytes).expect("sessions JSON");
     assert!(
-        sessions.iter().any(|session| {
-            session.get("session_dir").and_then(Value::as_str) == Some(next_session_dir)
+        sessions.iter().all(|session| {
+            session.get("session_dir").and_then(Value::as_str) != Some(next_session_dir)
         }),
-        "every live empty session should remain listed"
+        "changing the active session does not publish a draft"
     );
+
+    let response = route_request(
+        state.clone(),
+        authed_json_request(
+            "/send",
+            json!({
+                "text": "first input in draft",
+                "session_dir": next_dir,
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        response_output(response).await,
+        StdioOutput::Response { ok: true, .. }
+    ));
+    assert!(next_dir.join("journal.jsonl").is_file());
+    next.shutdown().await;
+
+    let resumed = AgentAppServer::launch_resumed_with_storage(
+        crate::test_model::config().into(),
+        cwd.path().to_owned(),
+        Some(&config_path),
+        next_dir,
+        state.storage_service().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        resumed.runtime.model_ref().await.unwrap().model,
+        "draft-choice"
+    );
+    assert_eq!(
+        resumed.runtime.reasoning().await.effort.as_deref(),
+        Some("high")
+    );
+    resumed.shutdown().await;
 
     shutdown_test_servers(&state).await;
 }
