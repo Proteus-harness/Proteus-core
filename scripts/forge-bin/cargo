@@ -1,0 +1,13 @@
+#!/usr/bin/env sh
+set -eu
+
+case "${1:-}" in
+    build|run|test|check|install|doc|clippy|bench|rustc|rustdoc)
+        exec "${PROTEUS_FORGE_BINARY:?run scripts/with-forge}" "$@"
+        ;;
+    *)
+        RUSTC=${FORGE_RUSTC:?run scripts/with-forge}
+        export RUSTC
+        exec "${FORGE_CARGO:?run scripts/with-forge}" "$@"
+        ;;
+esac

@@ -104,6 +104,35 @@ Proteus-modules, затем атомарно публикует их в `~/.prot
 `target/sources/modules`. `CARGO_TARGET_DIR`
 поддерживается. Для одной сборки harness достаточно `cargo build --release -p proteus-core`.
 
+### Локальная сборка с Forge
+
+[Forge v0.1.4](https://github.com/0xtlt/forge/releases/tag/v0.1.4) заменяет
+бэкенд кодогенерации `rustc`, но сохраняет Cargo и `Cargo.lock`. В этом режиме
+используется Rust 1.100.1. Обычные команды Cargo и CI не меняются.
+Экспериментальный режим проверяется на Linux x86-64.
+
+Из корня Core:
+
+```sh
+./scripts/with-forge cargo build --locked --release -p proteus-core
+./scripts/with-forge ./scripts/test.py -p proteus-core --test cli_dispatch
+./scripts/with-forge ./install.sh
+```
+
+Обёртка использует локальный пилот из `.local/forge-pilot`, если он есть.
+Без него установите указанную версию по инструкции Forge в `~/.forge` и
+установите Rust 1.100.1 через `rustup`. Для других путей можно передать
+`FORGE_HOME`, `FORGE_CARGO` и `FORGE_RUSTC`. Результаты хранятся в
+`target/forge-v0.1.4` (или в явно заданном `CARGO_TARGET_DIR`). Обёртка
+поддерживает прежний пилот 0.1.3 с его каталогом `target/forge`. Forge может оставить
+часть крейтов на LLVM; причины он пишет в журнал сборки.
+При установке этот режим действует и на сборку модулей. Для сборки из рабочего
+checkout задайте `PROTEUS_MODULES_SOURCE` абсолютным путём.
+Для portable-поставки на Forge используйте
+[режим сборки Desktop](https://github.com/Proteus-harness/Proteus-desktop/blob/main/BUILDING.md#сборка-с-forge).
+
+### Запуск CLI
+
 ```bash
 proteus-model-pack-module auth openai_codex login
 cd /path/to/project
