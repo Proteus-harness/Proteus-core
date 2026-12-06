@@ -15,9 +15,9 @@ use super::{
 };
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
-// A lost display cache can require a complete journal fold inside one call.
-// Leave time for paging under Desktop's 90-second startup window.
-const DISPLAY_RECOVERY_TIMEOUT_MS: u64 = 60_000;
+// Cold snapshots and hibernated writers can require a complete journal fold
+// inside one call. Leave time for paging under Desktop's startup window.
+const JOURNAL_RECOVERY_TIMEOUT_MS: u64 = 60_000;
 
 pub struct ProcessSessionStorage {
     client: ProcessExportClient,
@@ -26,7 +26,7 @@ pub struct ProcessSessionStorage {
 
 impl ProcessSessionStorage {
     pub fn new(config: ProcessExportConfig, workspace: &Path) -> Result<Self> {
-        let recovery_timeout = config.timeout(DISPLAY_RECOVERY_TIMEOUT_MS);
+        let recovery_timeout = config.timeout(JOURNAL_RECOVERY_TIMEOUT_MS);
         let client = ProcessExportClient::connect(
             "session_storage",
             PROCESS_SESSION_STORAGE_CONTRACT_VERSION,
@@ -42,9 +42,10 @@ impl ProcessSessionStorage {
     }
 
     fn client_for(&self, request: &SessionStorageRequest) -> &ProcessExportClient {
-        match request {
-            SessionStorageRequest::OpenDisplaySnapshot { .. } => &self.recovery_client,
-            _ => &self.client,
+        if recovery_operation(request).is_some() {
+            &self.recovery_client
+        } else {
+            &self.client
         }
     }
 
@@ -57,7 +58,7 @@ impl ProcessSessionStorage {
             .client_for(request)
             .invoke(PROCESS_SESSION_STORAGE_EXECUTE_METHOD, request)
             .await
-            .map_err(storage_failure)?;
+            .map_err(|error| storage_failure(error, request))?;
         request.validate_response(&response)?;
         Ok(response)
     }
@@ -91,20 +92,43 @@ impl SessionStorage for ProcessSessionStorage {
         let response = self
             .client_for(&request)
             .invoke_blocking(PROCESS_SESSION_STORAGE_EXECUTE_METHOD, &request)
-            .map_err(storage_failure)?;
+            .map_err(|error| storage_failure(error, &request))?;
         request.validate_response(&response)?;
         Ok(response)
     }
 }
 
-fn storage_failure(error: anyhow::Error) -> anyhow::Error {
-    if let Some(ProcessInvocationFailure::Module(rpc)) = error
+fn recovery_operation(request: &SessionStorageRequest) -> Option<&'static str> {
+    use SessionStorageRequest::*;
+    Some(match request {
+        AcquireWriter { .. } => "acquire_writer",
+        Resume { .. } => "resume",
+        ReadExecutionState { .. } => "read_execution_state",
+        ReadCommittedTurn { .. } => "read_committed_turn",
+        ReadWriterModelContextBeforeTurn { .. } => "read_writer_model_context_before_turn",
+        Commit { .. } => "commit",
+        OpenSnapshot { .. } => "open_snapshot",
+        OpenDisplaySnapshot { .. } => "open_display_snapshot",
+        List { .. } => "list",
+        _ => return None,
+    })
+}
+
+fn storage_failure(error: anyhow::Error, request: &SessionStorageRequest) -> anyhow::Error {
+    let failure = error
         .downcast_ref::<ProcessInvocationError>()
-        .map(ProcessInvocationError::failure)
+        .map(ProcessInvocationError::failure);
+    if let Some(ProcessInvocationFailure::Module(rpc)) = failure
         && let Some(data) = &rpc.data
         && let Ok(failure) = serde_json::from_value::<SessionStorageFailure>(data.clone())
     {
         return error.context(failure);
+    }
+    if matches!(failure, Some(ProcessInvocationFailure::TimedOut))
+        && let Some(operation) = recovery_operation(request)
+    {
+        let message = format!("session storage {operation}: {error}");
+        return error.context(message);
     }
     error
 }
