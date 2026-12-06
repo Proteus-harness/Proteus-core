@@ -1,0 +1,4 @@
+#!/usr/bin/env sh
+set -eu
+
+exec "${FORGE_RUSTC:?run scripts/with-forge}" "$@"

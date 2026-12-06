@@ -1,0 +1,59 @@
+#!/usr/bin/env sh
+set -eu
+
+fail() { printf 'with-forge: %s\n' "$*" >&2; exit 1; }
+
+[ "$#" -gt 0 ] || fail 'usage: scripts/with-forge COMMAND [ARGS...]'
+
+scripts_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+core=$(dirname -- "$scripts_dir")
+pilot="$core/.local/forge-pilot"
+toolchain=1.100.1
+
+if [ -x "$pilot/forge/bin/forge" ]; then
+    FORGE_HOME=${FORGE_HOME:-$pilot/forge}
+else
+    FORGE_HOME=${FORGE_HOME:-$HOME/.forge}
+fi
+[ -x "$FORGE_HOME/bin/forge" ] || fail 'install Forge v0.1.4 or set FORGE_HOME (see README.md)'
+FORGE_HOME=$(CDPATH= cd -- "$FORGE_HOME" && pwd)
+PROTEUS_FORGE_BINARY="$FORGE_HOME/bin/forge"
+
+if [ -x "$pilot/rust/bin/cargo" ] && [ -x "$pilot/rust/bin/rustc" ]; then
+    FORGE_CARGO=${FORGE_CARGO:-$pilot/rust/bin/cargo}
+    FORGE_RUSTC=${FORGE_RUSTC:-$pilot/rust/bin/rustc}
+fi
+FORGE_CARGO=${FORGE_CARGO:-$(rustup which --toolchain "$toolchain" cargo)}
+FORGE_RUSTC=${FORGE_RUSTC:-$(rustup which --toolchain "$toolchain" rustc)}
+case "$FORGE_CARGO:$FORGE_RUSTC" in
+    /*:/*) ;;
+    *) fail 'FORGE_CARGO and FORGE_RUSTC must be absolute paths' ;;
+esac
+[ -x "$FORGE_CARGO" ] && [ -x "$FORGE_RUSTC" ] || fail "Rust $toolchain is not installed"
+
+forge_version=$("$PROTEUS_FORGE_BINARY" --forge-version)
+case "$forge_version" in
+    "forge v0.1.3 "*) target="$core/target/forge" ;;
+    "forge v0.1.4 "*) target="$core/target/forge-v0.1.4" ;;
+    *) fail 'expected Forge v0.1.3 or v0.1.4' ;;
+esac
+PROTEUS_FORGE_VERSION=$(printf '%s\n' "$forge_version" | head -n 1)
+rust_version=$("$FORGE_RUSTC" --version)
+case "$rust_version" in
+    "rustc $toolchain "*) ;;
+    *) fail "expected rustc $toolchain, got $rust_version" ;;
+esac
+
+CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$target}
+case "$CARGO_TARGET_DIR" in
+    /*) ;;
+    *) CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR" ;;
+esac
+FORGE_JOBS=${FORGE_JOBS:-${CARGO_BUILD_JOBS:-2}}
+FORGE_THREADS=${FORGE_THREADS:-1}
+PATH="$scripts_dir/forge-bin:$PATH"
+export FORGE_HOME FORGE_CARGO FORGE_RUSTC PROTEUS_FORGE_BINARY CARGO_TARGET_DIR
+export PROTEUS_FORGE_VERSION
+export FORGE_JOBS FORGE_THREADS PATH
+
+exec "$@"
