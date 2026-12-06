@@ -12,6 +12,7 @@ use crate::{
 #[derive(Clone, Copy)]
 pub(super) enum CatalogScope {
     Local,
+    Cached,
     Active,
     All,
 }
@@ -127,18 +128,44 @@ impl super::AppServerHandle {
         &self,
         catalog: CatalogScope,
     ) -> proteus_contracts::app_protocol::config::ConfigSummary {
+        self.project_config_summary(catalog).await.0
+    }
+
+    pub(super) async fn project_config_summary(
+        &self,
+        catalog: CatalogScope,
+    ) -> (proteus_contracts::app_protocol::config::ConfigSummary, bool) {
         use proteus_contracts::app_protocol::config::*;
         let (snapshot, model_ref, reasoning, mode) = self.runtime.configuration_view().await;
         let module_epoch = snapshot.epoch;
         let config = snapshot.assembly_plan.config();
         use super::model_selection::{
-            inactive_model_options, local_model_options, selection_summary,
+            cached_inactive_model_options, inactive_model_options, local_model_options,
+            selection_summary,
         };
+        let mut catalog_pending = false;
         let (mut selection, inactive_options) = match catalog {
             CatalogScope::Local => local_model_options(config, &model_ref, &reasoning),
+            CatalogScope::Cached => {
+                let (local, inactive) = local_model_options(config, &model_ref, &reasoning);
+                let inactive = cached_inactive_model_options(inactive, &snapshot.registry);
+                match model_ref
+                    .as_ref()
+                    .and_then(|model| snapshot.registry.cached_model_catalog(&model.provider))
+                {
+                    Some(active) => (
+                        selection_summary(config, &model_ref, &reasoning, Ok(active)),
+                        inactive,
+                    ),
+                    None => {
+                        catalog_pending = model_ref.is_some();
+                        (local, inactive)
+                    }
+                }
+            }
             CatalogScope::Active => {
                 let (_, inactive) = local_model_options(config, &model_ref, &reasoning);
-                let active = snapshot.registry.model_catalog().await;
+                let active = snapshot.registry.interactive_model_catalog().await;
                 (
                     selection_summary(config, &model_ref, &reasoning, active),
                     inactive,
@@ -146,7 +173,7 @@ impl super::AppServerHandle {
             }
             CatalogScope::All => {
                 let (active, inactive) = tokio::join!(
-                    snapshot.registry.model_catalog(),
+                    snapshot.registry.interactive_model_catalog(),
                     inactive_model_options(config, model_ref.as_ref(), &snapshot.registry),
                 );
                 (
@@ -229,7 +256,7 @@ impl super::AppServerHandle {
                 .collect(),
             activity: None,
         };
-        summary
+        (summary, catalog_pending)
     }
 }
 

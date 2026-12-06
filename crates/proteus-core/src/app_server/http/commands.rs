@@ -249,9 +249,12 @@ pub(super) async fn execute_set_session_setting(
         let server = server_for_session(state, command.session_dir).await?;
         server.set_session_setting(command.setting).await?;
         let output = if local_catalog {
+            let (config, catalog_pending) = server
+                .project_config_summary(crate::app_server::config_summary::CatalogScope::Cached)
+                .await;
             json!({
-                "config": server.local_config_summary().await,
-                "catalog_pending": true,
+                "config": config,
+                "catalog_pending": catalog_pending,
             })
         } else {
             json!({ "config": server.config_summary().await })

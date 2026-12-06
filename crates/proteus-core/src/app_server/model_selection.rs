@@ -37,7 +37,7 @@ impl super::AppServerHandle {
             &config,
             &active,
             &reasoning,
-            self.runtime.model_catalog().await,
+            self.runtime.interactive_model_catalog().await,
         );
         ModelSelection {
             active,
@@ -125,10 +125,13 @@ pub(super) async fn inactive_model_options(
         if Instant::now() >= deadline {
             return None;
         }
-        let catalog = timeout_at(deadline, registry.inactive_model_catalog(provider))
-            .await
-            .ok()?
-            .ok()?;
+        let catalog = timeout_at(
+            deadline,
+            registry.interactive_inactive_model_catalog(provider),
+        )
+        .await
+        .ok()?
+        .ok()?;
         Some((provider, configured, catalog))
     };
     let mut groups = groups.into_iter();
@@ -153,6 +156,29 @@ pub(super) async fn inactive_model_options(
                     .map(|model| configured_option(provider, model)),
             ),
             None => {}
+        }
+    }
+    options
+}
+
+pub(super) fn cached_inactive_model_options(
+    configured: Vec<ModelOption>,
+    registry: &RuntimeRegistry,
+) -> Vec<ModelOption> {
+    let groups = group_configured_models(
+        configured
+            .iter()
+            .map(|option| (option.provider.as_str(), option.name.as_str())),
+    );
+    let mut options = Vec::new();
+    for (provider, models) in groups {
+        match registry.cached_model_catalog(provider).flatten() {
+            Some(catalog) => options.extend(discovered_options(provider, catalog)),
+            None => options.extend(
+                models
+                    .into_iter()
+                    .map(|model| configured_option(provider, model)),
+            ),
         }
     }
     options

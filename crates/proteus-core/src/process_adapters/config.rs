@@ -448,6 +448,25 @@ pub(crate) struct ProcessExportConfig {
 }
 
 impl ProcessExportConfig {
+    pub(super) fn model_catalog_key(&self, workspace: &Path) -> Result<[u8; 32]> {
+        let launch = &self.launcher.config;
+        let spec = launch.process_spec(workspace)?;
+        let bytes = serde_json::to_vec(&(
+            workspace,
+            &spec.cwd,
+            self.component_id(),
+            launch.execution_identity(),
+            spec.resolved_environment()?,
+            self.module_id(),
+            &self.binding.contract_version,
+            &self.binding.module_config,
+        ))?;
+        Ok(ring::digest::digest(&ring::digest::SHA256, &bytes)
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 digest length"))
+    }
+
     pub(crate) fn component_id(&self) -> &str {
         self.launcher.component_id()
     }

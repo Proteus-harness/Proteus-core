@@ -87,6 +87,16 @@ impl AgentRuntime {
         self.snapshot().await.registry.model_catalog().await
     }
 
+    pub(crate) async fn interactive_model_catalog(
+        &self,
+    ) -> Result<Option<crate::contracts::ModelCatalog>> {
+        self.snapshot()
+            .await
+            .registry
+            .interactive_model_catalog()
+            .await
+    }
+
     pub async fn set_model_name(&self, model: String) -> Result<()> {
         self.set_model_name_with_commit(model, None, |_, _, _| async { Ok(()) })
             .await
@@ -116,7 +126,7 @@ impl AgentRuntime {
         );
         let current = model_ref.model == model;
         let config = snapshot.assembly_plan.config();
-        let catalog = snapshot.registry.model_catalog().await?;
+        let catalog = snapshot.registry.interactive_model_catalog().await?;
         if expected_provider.is_some() && catalog.is_none() {
             anyhow::ensure!(
                 current
@@ -246,7 +256,7 @@ impl AgentRuntime {
     {
         let _guard = self.services.reload_lock.lock().await;
         let snapshot = self.snapshot().await;
-        let catalog = snapshot.registry.model_catalog().await?;
+        let catalog = snapshot.registry.interactive_model_catalog().await?;
         let state = self.services.execution_state.read().await;
         anyhow::ensure!(
             state.runtime.epoch == snapshot.epoch,
