@@ -1,5 +1,10 @@
 //! Lossless journal representation; live hook and analysis DTOs keep their wire format.
-use crate::contracts::{HookEvent, HookInput, HookStep, HookTrace, OperationOwner};
+use crate::{
+    contracts::{
+        HookEvent, HookInput, HookResponse, HookStep, HookStepOutcome, HookTrace, OperationOwner,
+    },
+    model_standard::CanonicalMessage,
+};
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use serde_json::Value;
@@ -264,6 +269,7 @@ pub(super) fn from_value(mut value: Value) -> serde_json::Result<HookTrace> {
     }
     let allowed: HashSet<_> = message_paths(&compact.trace).into_iter().collect();
     let mut restored = HashSet::new();
+    let mut remaining = vec![0; compact.messages.len()];
     let mut bytes = encoded_len(&compact.trace)?;
     if bytes > MAX_BYTES {
         return Err(serde_json::Error::custom(
@@ -282,16 +288,16 @@ pub(super) fn from_value(mut value: Value) -> serde_json::Result<HookTrace> {
             encoded_len(messages)
         })
         .collect::<Result<_, _>>()?;
-    for reference in compact.references {
+    for reference in &compact.references {
         if !allowed.contains(&reference.path) || !restored.insert(reference.path.clone()) {
             return Err(serde_json::Error::custom(
                 "hook message reference has an invalid or repeated path",
             ));
         }
-        let messages = compact
-            .messages
-            .get(reference.index)
+        let uses = remaining
+            .get_mut(reference.index)
             .ok_or_else(|| serde_json::Error::custom("hook message reference is out of range"))?;
+        *uses += 1;
         bytes = bytes
             .saturating_sub(4)
             .saturating_add(sizes[reference.index]);
@@ -307,28 +313,144 @@ pub(super) fn from_value(mut value: Value) -> serde_json::Result<HookTrace> {
             .ok_or_else(|| {
                 serde_json::Error::custom("hook message reference overwrites existing data")
             })?;
-        *target = messages.clone();
+        *target = Value::Array(Vec::new());
     }
     // Each remaining copy takes a subtree already counted in the current
     // trace. When even doubling per copy fits, avoid encoding the copied
     // fields a second time merely to obtain their individual lengths.
     let copies = u32::from(shared_input) + u32::from(compact.unchanged_output);
-    let mut exact_bytes = (bytes > MAX_BYTES >> copies).then_some(bytes);
+    if bytes > MAX_BYTES >> copies {
+        // Near the limit, measure the restored sources exactly before copying
+        // more fields. The common path can keep the document unexpanded.
+        for reference in compact.references {
+            *compact
+                .trace
+                .pointer_mut(&reference.path)
+                .expect("checked target") = compact.messages[reference.index].clone();
+        }
+        let restored = restore_shared_fields(
+            compact.trace,
+            shared_input,
+            compact.unchanged_output,
+            &mut Some(bytes),
+        )?;
+        return serde_json::from_value(restored);
+    }
+    let trace = restore_shared_fields(compact.trace, shared_input, false, &mut None)?;
+    let unchanged = compact.unchanged_output;
+    if unchanged {
+        ensure_empty_target(&trace, "/output")?;
+    }
+    let mut decoded: HookTrace = serde_json::from_value(trace)?;
+    let mut pools = compact
+        .messages
+        .into_iter()
+        .zip(&remaining)
+        .map(|(pool, uses)| {
+            if *uses == 0 {
+                Ok(Vec::new())
+            } else {
+                serde_json::from_value::<Vec<CanonicalMessage>>(pool)
+            }
+        })
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    for reference in compact.references {
+        let target = message_slot(&mut decoded, &reference.path).ok_or_else(|| {
+            serde_json::Error::custom("hook message reference has an invalid target")
+        })?;
+        let index = reference.index;
+        remaining[index] -= 1;
+        *target = if remaining[index] == 0 {
+            std::mem::take(&mut pools[index])
+        } else {
+            pools[index].clone()
+        };
+    }
+    if shared_input
+        && let HookEvent::BeforeContext { input, .. } = &decoded.input.event
+        && let Some(HookEvent::BeforeContext {
+            input: output_input,
+            ..
+        }) = &mut decoded.output
+    {
+        // The shared-input restore copied the placeholders. Carry over the
+        // restored messages as well as the scalar fields of the source.
+        *output_input = input.clone();
+    }
+    if unchanged {
+        decoded.output = Some(decoded.input.event.clone());
+    }
+    Ok(decoded)
+}
+
+fn message_slot<'a>(trace: &'a mut HookTrace, path: &str) -> Option<&'a mut Vec<CanonicalMessage>> {
+    if path == "/input/conversation/messages" {
+        return Some(&mut trace.input.conversation.as_mut()?.messages);
+    }
+    if let Some(step) = path.strip_prefix("/steps/") {
+        let (index, suffix) = step.split_once('/')?;
+        let HookStepOutcome::Accepted { response } =
+            &mut trace.steps.get_mut(index.parse::<usize>().ok()?)?.outcome
+        else {
+            return None;
+        };
+        return match (response, suffix) {
+            (HookResponse::ModelContext { messages, .. }, "outcome/response/messages") => {
+                Some(messages)
+            }
+            (HookResponse::ContextPreparation { output }, "outcome/response/output/messages") => {
+                Some(&mut output.messages)
+            }
+            _ => None,
+        };
+    }
+    let (event, suffix) = if let Some(suffix) = path.strip_prefix("/input/event") {
+        (&mut trace.input.event, suffix)
+    } else {
+        (trace.output.as_mut()?, path.strip_prefix("/output")?)
+    };
+    match (event, suffix) {
+        (
+            HookEvent::TurnStarted { history, .. } | HookEvent::BeforeStop { history, .. },
+            "/history",
+        ) => Some(history),
+        (HookEvent::BeforeModel { request, .. }, "/request/messages") => {
+            Some(&mut request.messages)
+        }
+        (HookEvent::BeforeContext { input, .. }, "/input/messages") => Some(&mut input.messages),
+        (HookEvent::BeforeContext { input, .. }, "/input/request/messages") => {
+            Some(&mut input.request.as_mut()?.messages)
+        }
+        (HookEvent::BeforeContext { output, .. }, "/output/messages") => Some(&mut output.messages),
+        _ => None,
+    }
+}
+
+fn restore_shared_fields(
+    mut trace: Value,
+    shared_input: bool,
+    unchanged_output: bool,
+    exact_bytes: &mut Option<usize>,
+) -> serde_json::Result<Value> {
     if shared_input {
-        let (source, target) = shared_input_paths(&compact.trace).ok_or_else(|| {
+        let (source, target) = shared_input_paths(&trace).ok_or_else(|| {
             serde_json::Error::custom("shared hook input requires a matching event")
         })?;
-        restore_field(&mut compact.trace, source, target, &mut exact_bytes)?;
+        restore_field(&mut trace, source, target, exact_bytes)?;
     }
-    if compact.unchanged_output {
-        restore_field(
-            &mut compact.trace,
-            "/input/event",
-            "/output",
-            &mut exact_bytes,
-        )?;
+    if unchanged_output {
+        restore_field(&mut trace, "/input/event", "/output", exact_bytes)?;
     }
-    serde_json::from_value(compact.trace)
+    Ok(trace)
+}
+
+fn ensure_empty_target(trace: &Value, target: &str) -> serde_json::Result<()> {
+    if !trace.pointer(target).is_some_and(Value::is_null) {
+        return Err(serde_json::Error::custom(
+            "shared hook field overwrites existing data",
+        ));
+    }
+    Ok(())
 }
 
 fn restore_field(
@@ -337,11 +459,7 @@ fn restore_field(
     target: &str,
     exact_bytes: &mut Option<usize>,
 ) -> serde_json::Result<()> {
-    if !trace.pointer(target).is_some_and(Value::is_null) {
-        return Err(serde_json::Error::custom(
-            "shared hook field overwrites existing data",
-        ));
-    }
+    ensure_empty_target(trace, target)?;
     let input = trace
         .pointer(source)
         .filter(|input| !input.is_null())

@@ -121,6 +121,44 @@ fn changed_outputs_and_failed_traces_keep_their_complete_evidence() {
 }
 
 #[test]
+fn shared_context_input_keeps_pooled_request_messages_in_both_events() {
+    let mut trace = trace();
+    let HookEvent::BeforeContext { input, .. } = &mut trace.input.event else {
+        unreachable!();
+    };
+    input.request = Some(crate::model_standard::CanonicalModelRequest::new(
+        crate::domain::ModelRef::new("fixture", "fixture"),
+        input.messages.clone(),
+    ));
+    trace.input.conversation = Some(crate::contracts::ConversationSnapshot {
+        revision: 1,
+        messages: input.messages.clone(),
+        model_context: Vec::new(),
+    });
+    let mut event = trace.input.event.clone();
+    let HookEvent::BeforeContext { output, .. } = &mut event else {
+        unreachable!();
+    };
+    output.summary = Some("prepared".into());
+    trace.output = Some(event);
+
+    let compact = to_value(&trace).unwrap();
+    assert_eq!(compact["encoding"], SHARED_INPUT_ENCODING);
+    assert!(
+        compact["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reference| { reference["path"] == "/input/event/input/request/messages" })
+    );
+    let decoded = from_value(compact).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&decoded).unwrap(),
+        serde_json::to_vec(&trace).unwrap()
+    );
+}
+
+#[test]
 fn selection_restores_the_original_catalog_then_its_unchanged_output() {
     use crate::{
         contracts::{ToolSelectionInput, ToolSelectionOutput, ToolSelectionRequest},
