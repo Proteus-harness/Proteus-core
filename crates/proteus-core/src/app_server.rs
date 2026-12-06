@@ -589,6 +589,7 @@ impl AgentAppServer {
             None,
             None,
             None,
+            false,
         ))
         .await
     }
@@ -610,6 +611,7 @@ impl AgentAppServer {
             None,
             peer_output,
             None,
+            false,
         ))
         .await
     }
@@ -636,13 +638,18 @@ impl AgentAppServer {
         cwd: PathBuf,
         config_path: Option<&Path>,
         storage: Option<StorageService>,
-        preview: bool,
+        interactive_http: bool,
     ) -> Result<AppServerHandle> {
         let resumed = if let (Some(config_path), Some(storage)) = (config_path, storage.clone()) {
             let root = config_store_root(config_path);
             let workspace = cwd.clone();
             tokio::task::spawn_blocking(move || {
-                crate::core::prepare_latest_workspace_session(storage, &root, &workspace, preview)
+                crate::core::prepare_latest_workspace_session(
+                    storage,
+                    &root,
+                    &workspace,
+                    interactive_http,
+                )
             })
             .await
             .map_err(|error| anyhow!("session lookup task failed: {error}"))??
@@ -659,6 +666,7 @@ impl AgentAppServer {
             storage,
             None,
             None,
+            interactive_http,
         ))
         .await
     }
@@ -684,7 +692,7 @@ impl AgentAppServer {
         Self::launch_resumed_with_storage(config, cwd, config_path, session_dir, storage).await
     }
 
-    pub(crate) async fn launch_with_storage(
+    pub(crate) async fn launch_http_draft(
         config: Arc<AppConfig>,
         cwd: PathBuf,
         config_path: Option<&Path>,
@@ -700,6 +708,7 @@ impl AgentAppServer {
             storage,
             None,
             None,
+            true,
         ))
         .await
     }
@@ -764,6 +773,7 @@ impl AgentAppServer {
             Some(storage),
             None,
             preview,
+            false,
         ))
         .await
     }
@@ -785,6 +795,7 @@ impl AgentAppServer {
             None,
             None,
             None,
+            false,
         ))
         .await
     }
@@ -799,6 +810,7 @@ impl AgentAppServer {
         storage: Option<StorageService>,
         peer_output: Option<&tokio::sync::mpsc::Sender<stdio::WriterOutput>>,
         preview: Option<ResumePreview>,
+        defer_fresh_session: bool,
     ) -> Result<AppServerHandle> {
         if let Some(session_store) = resumed_session.as_ref() {
             cwd = session_store.workspace_path()?;
@@ -877,6 +889,10 @@ impl AgentAppServer {
             builder = builder.with_module_catalog(module_catalog);
         }
         let runtime = Arc::new(builder.build_async().await?);
+        let fresh_http_session = selection_is_new && defer_fresh_session;
+        if fresh_http_session && let Some(store) = runtime.session_store() {
+            store.defer_new_session_metadata().await;
+        }
         #[cfg(feature = "memory-diagnostics")]
         crate::memory_diagnostics::point("startup.runtime.built", &[]);
         session_selection::restore(&runtime, &config, config_path, selection_is_new).await?;
@@ -890,6 +906,7 @@ impl AgentAppServer {
                 );
                 let transcript = match initial_transcript {
                     Some(transcript) => transcript,
+                    None if fresh_http_session => read_model::CompletedTranscript::default(),
                     None => completed_transcript(runtime.clone()).await?,
                 };
                 events.attach_runtime(&runtime, transcript);
@@ -938,6 +955,7 @@ impl AgentAppServer {
                 profile_error: Mutex::new(None),
                 settings_transition: Mutex::new(()),
                 behavior: RwLock::new(Default::default()),
+                fresh_http_session,
             }),
         };
         session_model::restore(&handle, selection_is_new).await?;

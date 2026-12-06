@@ -1,14 +1,16 @@
 use super::*;
+use anyhow::Context;
 use proteus_contracts::{
     contracts::{
         ExecutionAttribution, SessionStorageFailure, StorageCommit, StorageCommitAck,
-        StorageRecordAttribution, StorageResumeState, StorageRevision, StorageSnapshot,
-        StorageWriterLease,
+        StorageMetadataDocument, StorageRecordAttribution, StorageResumeState, StorageRevision,
+        StorageSnapshot, StorageWriterLease,
     },
     domain::new_record_id,
     storage::journal::{HistoryMutated, HistoryMutationKind, JournalEntry, JournalRecord},
 };
 use proteus_module_protocol::v3::ComponentFailure;
+use std::collections::HashMap;
 
 use crate::process_adapters::{ProcessInvocationError, ProcessInvocationFailure};
 
@@ -23,6 +25,11 @@ mod tests;
 struct DisplayCapture {
     start: StorageSnapshot,
     records: DisplayRecordWriter,
+}
+
+struct DraftMetadata {
+    operation_id: uuid::Uuid,
+    document: StorageMetadataDocument,
 }
 
 fn process_failure(error: &anyhow::Error) -> Option<&ProcessInvocationFailure> {
@@ -51,6 +58,8 @@ pub(super) struct RemoteWriter {
     revision: StorageRevision,
     retired: bool,
     display_capture: Option<DisplayCapture>,
+    draft_metadata: Option<HashMap<String, DraftMetadata>>,
+    promoted_etags: HashMap<String, (String, String)>,
 }
 
 // A newly opened read handle and a live runtime can address the same session.
@@ -102,14 +111,51 @@ impl RemoteWriter {
             revision: StorageRevision::default(),
             retired: false,
             display_capture: None,
+            draft_metadata: None,
+            promoted_etags: HashMap::new(),
         }
     }
 
     async fn acquire(&mut self) -> Result<StorageWriterLease> {
         ensure!(!self.retired, "session writer has been retired");
-        if let Some(lease) = &self.lease {
-            return Ok(lease.clone());
+        let mut lease = match &self.lease {
+            Some(lease) => lease.clone(),
+            None => self.acquire_lease().await?,
+        };
+        match self.promote_draft_metadata(&lease).await {
+            Err(error) if lease_lost(&error) => {
+                lease = self.acquire_lease().await?;
+                self.promote_draft_metadata(&lease).await?;
+            }
+            result => result?,
         }
+        Ok(lease)
+    }
+
+    async fn promote_draft_metadata(&mut self, lease: &StorageWriterLease) -> Result<()> {
+        if let Some(pending) = &mut self.draft_metadata {
+            while let Some((key, draft)) = pending.iter().next() {
+                let saved = Self::write_metadata_request(
+                    &self.service,
+                    lease.clone(),
+                    draft.operation_id,
+                    key.clone(),
+                    None,
+                    Some(draft.document.value.clone()),
+                )
+                .await?
+                .context("storage did not return the promoted metadata")?;
+                self.promoted_etags
+                    .insert(key.clone(), (draft.document.etag.clone(), saved.etag));
+                let key = key.clone();
+                pending.remove(&key);
+            }
+            self.draft_metadata = None;
+        }
+        Ok(())
+    }
+
+    async fn acquire_lease(&mut self) -> Result<StorageWriterLease> {
         self.display_capture = None;
         match self
             .service
@@ -128,6 +174,29 @@ impl RemoteWriter {
                 Ok(lease)
             }
             _ => bail!("storage returned an unexpected writer response"),
+        }
+    }
+
+    async fn write_metadata_request(
+        service: &StorageService,
+        lease: StorageWriterLease,
+        operation_id: uuid::Uuid,
+        key: String,
+        expected_etag: Option<String>,
+        value: Option<serde_json::Value>,
+    ) -> Result<Option<StorageMetadataDocument>> {
+        match service
+            .execute(Request::CompareExchangeMetadata {
+                lease,
+                operation_id,
+                key,
+                expected_etag,
+                value,
+            })
+            .await?
+        {
+            Response::Metadata { document } => Ok(document),
+            _ => bail!("storage returned an unexpected metadata write response"),
         }
     }
 
@@ -298,6 +367,24 @@ impl Drop for RemoteWriter {
 }
 
 impl RemoteSessionStore {
+    pub(crate) async fn defer_new_session_metadata(&self) {
+        if self.created_root.is_some() {
+            self.handles.writer.lock().await.draft_metadata = Some(HashMap::new());
+        }
+    }
+
+    pub(super) async fn draft_metadata(
+        &self,
+        key: &str,
+    ) -> Option<Option<StorageMetadataDocument>> {
+        let writer = self.handles.writer.lock().await;
+        let pending = writer.draft_metadata.as_ref()?;
+        // A promotion may already have written some keys before a storage error.
+        if writer.promoted_etags.contains_key(key) {
+            return None;
+        }
+        Some(pending.get(key).map(|draft| draft.document.clone()))
+    }
     pub(super) fn read_current_usage_blocking(
         &self,
     ) -> Result<crate::domain::SessionUsageSnapshot> {
@@ -630,24 +717,65 @@ impl RemoteSessionStore {
         key: String,
         expected_etag: Option<String>,
         value: Option<serde_json::Value>,
-    ) -> Result<Option<proteus_contracts::contracts::StorageMetadataDocument>> {
+    ) -> Result<Option<StorageMetadataDocument>> {
         self.transaction(move |writer| {
             Box::pin(async move {
-                let lease = writer.acquire().await?;
-                match writer
-                    .service
-                    .execute(Request::CompareExchangeMetadata {
-                        lease,
-                        operation_id: uuid::Uuid::new_v4(),
-                        key,
-                        expected_etag,
-                        value,
-                    })
-                    .await?
+                ensure!(!writer.retired, "session writer has been retired");
+                let operation_id = uuid::Uuid::new_v4();
+                if writer.lease.is_none()
+                    && let Some(pending) = &mut writer.draft_metadata
                 {
-                    Response::Metadata { document } => Ok(document),
-                    _ => bail!("storage returned an unexpected metadata write response"),
+                    // The request's validation applies to buffered and persisted data alike.
+                    Request::CompareExchangeMetadata {
+                        lease: StorageWriterLease {
+                            session: writer.session.clone(),
+                            token: uuid::Uuid::nil(),
+                            generation: uuid::Uuid::nil(),
+                        },
+                        operation_id,
+                        key: key.clone(),
+                        expected_etag: expected_etag.clone(),
+                        value: value.clone(),
+                    }
+                    .validate()?;
+                    let actual = pending.get(&key).map(|draft| &draft.document.etag);
+                    ensure!(actual == expected_etag.as_ref(), "metadata etag conflict");
+                    let document = value.map(|value| StorageMetadataDocument {
+                        etag: operation_id.to_string(),
+                        value,
+                    });
+                    if let Some(document) = &document {
+                        pending.insert(
+                            key,
+                            DraftMetadata {
+                                operation_id,
+                                document: document.clone(),
+                            },
+                        );
+                    } else {
+                        pending.remove(&key);
+                    }
+                    return Ok(document);
                 }
+                let lease = writer.acquire().await?;
+                // A CAS prepared just before the first write can still name the
+                // draft version. An intervening storage write invalidates it.
+                let expected_etag =
+                    expected_etag.map(|etag| match writer.promoted_etags.get(&key) {
+                        Some((draft, saved)) if *draft == etag => saved.clone(),
+                        _ => etag,
+                    });
+                let result = RemoteWriter::write_metadata_request(
+                    &writer.service,
+                    lease,
+                    operation_id,
+                    key.clone(),
+                    expected_etag,
+                    value,
+                )
+                .await?;
+                writer.promoted_etags.remove(&key);
+                Ok(result)
             })
         })
         .await
@@ -659,6 +787,10 @@ impl RemoteSessionStore {
                     owned || writer.lease.is_none(),
                     "session has an active local writer"
                 );
+                if writer.lease.is_none() && writer.draft_metadata.take().is_some() {
+                    writer.retired = true;
+                    return Ok(());
+                }
                 let lease = writer.acquire().await?;
                 match writer
                     .service

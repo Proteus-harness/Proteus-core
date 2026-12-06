@@ -275,6 +275,9 @@ impl RemoteSessionStore {
         &self,
         key: &str,
     ) -> Result<Option<proteus_contracts::contracts::StorageMetadataDocument>> {
+        if let Some(document) = self.draft_metadata(key).await {
+            return Ok(document);
+        }
         let store = self.clone();
         let key = key.to_owned();
         tokio::task::spawn_blocking(move || {

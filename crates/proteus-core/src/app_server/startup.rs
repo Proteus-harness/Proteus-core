@@ -39,7 +39,10 @@ pub(super) async fn launch_http_selected(
 ) -> Result<(AppServerHandle, PathBuf)> {
     let Some(path) = preferred.filter(|p| p.is_absolute() && resume.is_none() && !fresh) else {
         let config = Arc::new(config);
-        let server = if resume.is_some() || fresh {
+        let server = if fresh && resume.is_none() {
+            let storage = super::selected_storage(config.clone(), &cwd).await?;
+            AgentAppServer::launch_http_draft(config, cwd, config_path, storage).await?
+        } else if resume.is_some() {
             launch_selected(config, cwd, config_path, resume, fresh).await?
         } else {
             let storage = super::selected_storage(config.clone(), &cwd).await?;

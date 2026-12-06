@@ -288,7 +288,7 @@ async fn route_history_can_read_requested_cold_session_without_changing_live_reg
         .await
         .expect("append saved history");
     let faults = crate::app_server::read_model::faults::CacheFaults::default();
-    let server = AgentAppServer::launch_with_storage(
+    let server = AgentAppServer::launch_http_draft(
         crate::test_model::config().into(),
         cwd.path().to_path_buf(),
         Some(&config_path),

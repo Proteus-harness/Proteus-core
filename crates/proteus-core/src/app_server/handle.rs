@@ -32,6 +32,7 @@ pub struct AppServerState {
     pub(super) profile_error: Mutex<Option<String>>,
     pub(super) settings_transition: Mutex<()>,
     pub(super) behavior: RwLock<super::session_behavior::Selection>,
+    pub(super) fresh_http_session: bool,
 }
 
 impl Deref for AppServerHandle {

@@ -153,7 +153,7 @@ pub(super) async fn execute_new_session(
         };
         ensure_storage_binding(state, &config)?;
         let cwd = workspace.unwrap_or(cwd);
-        let next = AgentAppServer::launch_with_storage(
+        let next = AgentAppServer::launch_http_draft(
             config,
             cwd,
             config_path.as_deref(),
@@ -167,7 +167,6 @@ pub(super) async fn execute_new_session(
         {
             next.set_permission_mode(mode).await?;
         }
-        next.start_session().await?;
         state.remember_server(next.clone()).await;
         session_opened(state, &next).await
     }
@@ -301,10 +300,13 @@ async fn session_opened(state: &HttpAppState, server: &AppServerHandle) -> Resul
 pub(super) async fn config_summary_with_activity(
     state: &HttpAppState,
     server: &AppServerHandle,
-    discover: bool,
+    catalog: crate::app_server::config_summary::CatalogScope,
 ) -> ConfigSummary {
-    let mut summary = server.config_summary_with_catalog(discover).await;
-    if discover {
+    let mut summary = server.config_summary_with_catalog(catalog).await;
+    if !matches!(
+        catalog,
+        crate::app_server::config_summary::CatalogScope::Local
+    ) {
         server.rearm_idle_worker_retirement().await;
     }
     summary.activity = Some(state.activity_for_server(server).await);

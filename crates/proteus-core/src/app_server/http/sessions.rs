@@ -78,6 +78,9 @@ pub(super) async fn session_summaries(
         let Some(session_dir) = server.session_dir_path() else {
             continue;
         };
+        if server.fresh_http_session && resident_session_summary(server).0 == 0 {
+            continue;
+        }
         let activity = state.activity_for_server(server).await;
         summaries.push(known_session_summary(server, &session_dir, activity, display_only).await?);
     }

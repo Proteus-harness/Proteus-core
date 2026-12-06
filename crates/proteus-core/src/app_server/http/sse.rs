@@ -27,7 +27,8 @@ pub(super) async fn sse_response(
     let body = StreamBody::new(stream! {
         yield Ok::<Frame<Bytes>, Infallible>(Frame::data(Bytes::from_static(b": connected\n\n")));
 
-        if let Err(error) = server.start_session().await {
+        // A fresh HTTP session emits SessionStarted with its first turn.
+        if !server.fresh_http_session && let Err(error) = server.start_session().await {
             let output = command_response(None, Err(error));
             yield Ok(Frame::data(encode_sse_output(&output)));
             return;
