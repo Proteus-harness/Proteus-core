@@ -7,7 +7,7 @@ use super::projection::ExecutionFactOwner;
 
 /// Context builds share the execution recorder's attribution and have no
 /// caller-selected operation owner or conversation requirement.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct ContextLifecycle {
     requests: HashMap<Uuid, ExecutionFactOwner>,
     responses: HashSet<Uuid>,

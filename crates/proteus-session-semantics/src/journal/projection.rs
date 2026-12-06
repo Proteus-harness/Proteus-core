@@ -8,8 +8,10 @@ mod part_identity;
 mod retention_tests;
 mod sequence;
 mod subagent;
+mod suspended;
 
 use im::{HashMap as SharedMap, HashSet as SharedSet};
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
@@ -24,13 +26,14 @@ use super::types::{
     HistoryMutationKind, JOURNAL_SCHEMA_VERSION, JournalEntry, JournalRecord, ToolCallRecordPhase,
 };
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 // Append clones this candidate before validation. Shared indices and immutable
 // payloads keep that transaction cheap; mutations must preserve COW isolation.
 pub struct JournalValidationState {
     capture: Arc<super::history_capture::HistoryCapture>,
     capture_owner: Option<JournalRecordAttributionOwner>,
     history: Arc<Vec<CanonicalMessage>>,
+    #[serde(skip)]
     active_ids: Option<Arc<active_ids::ActiveIds>>,
     history_revision: u64,
     history_turn: Option<TurnId>,
@@ -47,26 +50,27 @@ pub struct JournalValidationState {
     tool_calls: SharedMap<CallId, Arc<ToolLifecycle>>,
     // Only results still needed for validation or capture belong to this map.
     // Settlement can release an owner's effects without scanning past calls.
+    #[serde(with = "suspended")]
     pending_tool_effects: SharedMap<ExecutionFactOwner, SharedMap<CallId, Arc<ToolResult>>>,
 }
 
 type JournalRecordAttributionOwner = (ThreadId, TurnId);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct TurnLifecycle {
     root_thread_id: ThreadId,
     execution_id: ExecutionId,
     history_compactions: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) struct ExecutionFactOwner {
     execution_id: ExecutionId,
     thread_id: Option<ThreadId>,
     turn_id: Option<TurnId>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ToolLifecycle {
     owner: Option<ExecutionFactOwner>,
     call: Option<proteus_contracts::domain::ToolCall>,

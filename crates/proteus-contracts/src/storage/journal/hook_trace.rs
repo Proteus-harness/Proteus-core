@@ -110,7 +110,7 @@ fn event_paths(value: &Value, base: &str, paths: &mut Vec<String>) {
     paths.extend(suffixes.iter().map(|suffix| format!("{base}{suffix}")));
 }
 
-fn message_paths(trace: &Value) -> Vec<String> {
+pub(super) fn message_paths(trace: &Value) -> Vec<String> {
     let mut paths = vec!["/input/conversation/messages".into()];
     event_paths(&trace["input"]["event"], "/input/event", &mut paths);
     event_paths(&trace["output"], "/output", &mut paths);

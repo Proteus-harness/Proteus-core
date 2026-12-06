@@ -11,7 +11,7 @@ use crate::{
 /// An explicitly declared ordered result suffix. Completion order may differ
 /// from call order; stable identities and insertion positions preserve both
 /// ordinary workflow output and cold projection.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct HistoryCapture {
     base: usize,
     calls: Vec<(WorkflowToolResultBinding, bool)>,

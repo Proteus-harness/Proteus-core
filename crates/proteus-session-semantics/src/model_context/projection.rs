@@ -8,7 +8,7 @@ use crate::{
     journal::{HistoryMutationKind, JournalEntry, JournalRecord, ModelResponseOutcome},
 };
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct ModelContextProjection {
     pub(super) context: ModelContextState,
     root_executions: HashMap<TurnId, (ThreadId, ExecutionId)>,

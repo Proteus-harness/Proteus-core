@@ -15,7 +15,7 @@ use crate::{
 
 pub mod projection;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct ModelContextState {
     observations: Vec<ModelContextObservation>,
     requests: HashMap<ExchangeId, (ModelCallOrigin, Option<u32>)>,

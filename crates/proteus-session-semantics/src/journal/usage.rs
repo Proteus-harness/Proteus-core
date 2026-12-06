@@ -7,7 +7,7 @@ use crate::domain::{
 
 /// Компактная проекция: не удерживает тексты prompts, ответов и tools.
 /// Обновляется только после успешной durable записи, под mutex writer-а.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct UsageProjection {
     revision: u64,
     latest_turn_id: Option<TurnId>,

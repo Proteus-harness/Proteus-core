@@ -12,7 +12,7 @@ use proteus_contracts::{
 };
 use ring::digest::{Context, SHA256};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) enum PartIdentity {
     Digest([u8; 32]),
     // Complex and future variants retain exact comparison until their complete

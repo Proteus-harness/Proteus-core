@@ -269,6 +269,27 @@ macro_rules! decode_entry {
 }
 
 impl JournalEntry {
+    /// Locations of canonical message arrays in the stored payload. A durable
+    /// backend may share their encoding while keeping the full typed record.
+    pub fn stored_message_paths(kind: JournalKind, payload: &serde_json::Value) -> Vec<String> {
+        match kind {
+            JournalKind::HistoryMutated => vec!["/messages".into()],
+            JournalKind::ModelRequestRecorded => vec!["/request/messages".into()],
+            JournalKind::HookInvoked if payload.get("encoding").is_some() => {
+                let mut paths = hook_trace::message_paths(&payload["trace"])
+                    .into_iter()
+                    .map(|path| format!("/trace{path}"))
+                    .collect::<Vec<_>>();
+                if let Some(pools) = payload["messages"].as_array() {
+                    paths.extend((0..pools.len()).map(|index| format!("/messages/{index}")));
+                }
+                paths
+            }
+            JournalKind::HookInvoked => hook_trace::message_paths(payload),
+            _ => Vec::new(),
+        }
+    }
+
     /// Lossless compact payload for built-in durable storage. Live DTO serialization
     /// continues to use the full canonical representation.
     pub fn stored_payload_value(&self) -> serde_json::Result<serde_json::Value> {
