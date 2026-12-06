@@ -884,8 +884,10 @@ category, control}`. У select `control = {type: "select", value, options}`,
 `POST /session/setting` принимает `{id, session_dir, setting: {id, value}}`,
 проверяет значение по актуальному описанию и возвращает обычный command
 response с полным `output.config`. Параметр `?catalog=local` возвращает
-`output.config` в форме `GET /config/local` и `output.catalog_pending: true`.
-После подтверждения клиент может получить полный каталог отдельным `GET /config`.
+`output.config` использует локальный профиль и свежие каталоги из кэша Core.
+`output.catalog_pending: true` означает, что каталога выбранного подключения
+ещё нет в кэше. Каталоги для меню и выбора модели хранятся пять минут для
+одинаковой конфигурации подключения и workspace, включая новые чаты.
 Это не отменяет проверку модели при выборе. Сейчас доступны `mode`, `model` и
 `reasoning_effort` (`_default` снимает явный effort; остальные value имеют
 форму `effort:<имя>`). ACP проецирует тот же список и использует тот же setter.

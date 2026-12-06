@@ -92,10 +92,45 @@ impl RuntimeRegistry {
     }
 
     pub(crate) async fn model_catalog(&self) -> Result<Option<crate::contracts::ModelCatalog>> {
+        if let Some(export) = self
+            .model_config
+            .as_ref()
+            .and_then(|model| self.model_exports.get(&model.provider))
+        {
+            return export
+                .refresh_model_catalog(&self.cwd, self.runtime_config.model_timeout_ms)
+                .await;
+        }
         match &self.model_service {
             Some(model) => model.catalog().await,
             None => Ok(None),
         }
+    }
+
+    pub(crate) async fn interactive_model_catalog(
+        &self,
+    ) -> Result<Option<crate::contracts::ModelCatalog>> {
+        match self
+            .model_config
+            .as_ref()
+            .and_then(|model| self.model_exports.get(&model.provider))
+        {
+            Some(export) => {
+                export
+                    .interactive_model_catalog(&self.cwd, self.runtime_config.model_timeout_ms)
+                    .await
+            }
+            None => self.model_catalog().await,
+        }
+    }
+
+    pub(crate) fn cached_model_catalog(
+        &self,
+        provider: &str,
+    ) -> Option<Option<crate::contracts::ModelCatalog>> {
+        self.model_exports
+            .get(provider)?
+            .cached_model_catalog(&self.cwd)
     }
 
     pub(crate) async fn release_idle_component_workers(&self) -> Result<usize> {
@@ -131,29 +166,28 @@ impl RuntimeRegistry {
 
     /// Reuse the configured component's metadata path without preparing an
     /// assembly, binding a model, or calling the provider's describe method.
-    pub(crate) async fn inactive_model_catalog(
+    pub(crate) async fn refresh_inactive_model_catalog(
         &self,
         provider: &str,
     ) -> Result<Option<crate::contracts::ModelCatalog>> {
-        use crate::contracts::PROCESS_MODEL_CONTRACT_VERSION;
-        use crate::process_adapters::ProcessExportClient;
-
-        let Some(export) = self.model_exports.get(provider).cloned() else {
+        let Some(export) = self.model_exports.get(provider) else {
             return Ok(None);
         };
-        let cwd = self.cwd.clone();
-        let timeout = self.runtime_config.model_timeout_ms;
-        let client = tokio::task::spawn_blocking(move || {
-            ProcessExportClient::connect(
-                "model",
-                PROCESS_MODEL_CONTRACT_VERSION,
-                export,
-                &cwd,
-                timeout,
-            )
-        })
-        .await??;
-        client.model_catalog().await
+        export
+            .refresh_model_catalog(&self.cwd, self.runtime_config.model_timeout_ms)
+            .await
+    }
+
+    pub(crate) async fn interactive_inactive_model_catalog(
+        &self,
+        provider: &str,
+    ) -> Result<Option<crate::contracts::ModelCatalog>> {
+        let Some(export) = self.model_exports.get(provider) else {
+            return Ok(None);
+        };
+        export
+            .interactive_model_catalog(&self.cwd, self.runtime_config.model_timeout_ms)
+            .await
     }
 
     pub(crate) fn model_capabilities(

@@ -170,7 +170,11 @@ async fn validate(
             "reasoning effort must not be empty"
         );
     }
-    match registry.model_catalog().await? {
+    let catalog = match admission {
+        Admission::Exact => registry.model_catalog().await?,
+        Admission::Picker => registry.interactive_model_catalog().await?,
+    };
+    match catalog {
         Some(catalog) => {
             let entry = catalog
                 .models
@@ -411,7 +415,7 @@ pub(super) async fn restore(server: &AppServerHandle, fresh: bool) -> Result<()>
         let runtime = server.runtime.snapshot().await;
         let catalog = runtime
             .registry
-            .inactive_model_catalog(&model.provider)
+            .refresh_inactive_model_catalog(&model.provider)
             .await;
         if !matches!(catalog, Ok(Some(catalog)) if !catalog.models.iter().any(|entry| entry.id == model.model))
         {

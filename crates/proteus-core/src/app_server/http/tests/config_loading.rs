@@ -224,12 +224,17 @@ async fn model_setting_can_acknowledge_before_the_inactive_catalog() {
     let config_dir = tempfile::tempdir().unwrap();
     let marker = config_dir.path().join("catalog-started");
     let release = config_dir.path().join("catalog-release");
+    let active_marker = config_dir.path().join("active-started");
+    let active_release = config_dir.path().join("active-release");
+    std::fs::write(&active_release, "ready").unwrap();
     let mut fixture = catalog_fixture(&marker, &release);
     fixture["active_provider"] = json!("fast");
     fixture["providers"]["fast"] = json!({"provider":"fast", "model":"initial"});
     fixture["components"]["independent"]["exports"]["model"]["fast"] = json!({});
     let mut fast = fixture["module_config"]["model"]["external"].clone();
-    fast["catalog_wait"] = json!(false);
+    fast["catalog_wait"] = json!(true);
+    fast["catalog_marker"] = json!(active_marker);
+    fast["catalog_release"] = json!(active_release);
     fast["catalog"]["models"][0]["id"] = json!("initial");
     let mut selected = fast["catalog"]["models"][0].clone();
     selected["id"] = json!("next");
@@ -249,8 +254,23 @@ async fn model_setting_can_acknowledge_before_the_inactive_catalog() {
     .unwrap();
     let (shutdown, _) = broadcast::channel(1);
     let state = HttpAppState::new(server.clone(), shutdown, test_security()).await;
+    let uri = session_uri("/config?catalog=active", &server);
+    let initial = read_local_config(&state, &uri).await;
+    assert_eq!(initial.model.unwrap().name, "initial");
+    std::fs::remove_file(&active_marker).unwrap();
+    std::fs::remove_file(&active_release).unwrap();
+
+    // The catalog belongs to the connection, including newly opened chats.
+    let response = route_request(
+        state.clone(),
+        authed_json_request("/new-session", json!({})),
+    )
+    .await
+    .unwrap();
+    let opened: Value = serde_json::from_slice(&response_bytes(response).await).unwrap();
+    assert_eq!(opened["ok"], true, "{opened}");
     let setting = json!({
-        "session_dir": server.session_dir_path().unwrap(),
+        "session_dir": opened["output"]["session_dir"],
         "setting": {"id":"model", "value":{"provider":"fast", "model":"next"}}
     });
     let response = tokio::time::timeout(
@@ -261,16 +281,23 @@ async fn model_setting_can_acknowledge_before_the_inactive_catalog() {
         ),
     )
     .await
-    .expect("local model acknowledgement must not wait for the inactive catalog")
+    .expect("model acknowledgement should reuse the warm catalog from another chat")
     .unwrap();
     let response: Value = serde_json::from_slice(&response_bytes(response).await).unwrap();
     assert_eq!(response["ok"], true, "{response}");
-    assert_eq!(response["output"]["catalog_pending"], true);
+    assert_eq!(response["output"]["catalog_pending"], false);
     assert_eq!(response["output"]["config"]["model"]["name"], "next");
+    assert_eq!(
+        response["output"]["config"]["reasoning"]["effort_options"],
+        json!(["high", "future"])
+    );
+    assert!(!active_marker.exists());
     assert!(!marker.exists());
 
-    let dir = server.session_dir_path().unwrap();
-    let uri = format!("/config?catalog=active&session_dir={}", dir.display());
+    let uri = format!(
+        "/config?catalog=active&session_dir={}",
+        opened["output"]["session_dir"].as_str().unwrap()
+    );
     let active = read_local_config(&state, &uri).await;
     assert_eq!(active.model.unwrap().name, "next");
     assert_eq!(active.reasoning.effort_options, ["high", "future"]);
@@ -280,15 +307,22 @@ async fn model_setting_can_acknowledge_before_the_inactive_catalog() {
     );
 
     std::fs::write(&release, "ready").unwrap();
-    let response = route_request(state, authed_json_request("/session/setting", setting))
-        .await
-        .unwrap();
+    let response = route_request(
+        state.clone(),
+        authed_json_request("/session/setting", setting),
+    )
+    .await
+    .unwrap();
     let response: Value = serde_json::from_slice(&response_bytes(response).await).unwrap();
     assert_eq!(response["ok"], true, "{response}");
     assert_eq!(response["output"]["config"]["model"]["name"], "next");
     assert!(response["output"].get("catalog_pending").is_none());
     assert!(marker.exists(), "legacy acknowledgement includes discovery");
-    server.shutdown().await;
+    assert!(
+        !active_marker.exists(),
+        "full config reuses the active catalog"
+    );
+    shutdown_test_servers(&state).await;
 }
 
 async fn read_local_config(state: &HttpAppState, uri: &str) -> ConfigSummary {

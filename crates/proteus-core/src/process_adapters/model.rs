@@ -30,6 +30,8 @@ use crate::{
     model_standard::{CanonicalModelRequest, ModelCapabilities, ModelStreamEvent},
 };
 
+mod catalog_cache;
+
 pub struct ProcessModel {
     client: Arc<ProcessExportClient>,
     adapter_id: String,
