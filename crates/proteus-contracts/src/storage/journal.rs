@@ -10,7 +10,9 @@ use crate::{
     },
 };
 use serde::{Deserialize, Serialize};
+mod history_decode;
 mod hook_trace;
+pub use history_decode::HistoryDecodeCache;
 
 #[derive(Deserialize)]
 #[serde(transparent)]
@@ -51,7 +53,7 @@ pub enum HistoryMutationKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "HistoryMutationFields<Vec<CanonicalMessage>>")]
 pub struct HistoryMutated {
     pub previous_revision: u64,
     pub new_revision: u64,
@@ -59,6 +61,40 @@ pub struct HistoryMutated {
     pub messages: Vec<CanonicalMessage>,
     pub compaction: Option<HistoryCompactionReport>,
     pub tool_results: Vec<crate::contracts::WorkflowToolResultBinding>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryMutationFields<M> {
+    previous_revision: u64,
+    new_revision: u64,
+    mutation: HistoryMutationKind,
+    messages: M,
+    compaction: Option<HistoryCompactionReport>,
+    tool_results: Vec<crate::contracts::WorkflowToolResultBinding>,
+}
+
+impl<M> HistoryMutationFields<M> {
+    fn decode_messages<E>(
+        self,
+        decode: impl FnOnce(M) -> Result<Vec<CanonicalMessage>, E>,
+    ) -> Result<HistoryMutated, E> {
+        Ok(HistoryMutated {
+            previous_revision: self.previous_revision,
+            new_revision: self.new_revision,
+            mutation: self.mutation,
+            messages: decode(self.messages)?,
+            compaction: self.compaction,
+            tool_results: self.tool_results,
+        })
+    }
+}
+
+impl From<HistoryMutationFields<Vec<CanonicalMessage>>> for HistoryMutated {
+    fn from(fields: HistoryMutationFields<Vec<CanonicalMessage>>) -> Self {
+        let Ok(mutation) = fields.decode_messages(Ok::<_, std::convert::Infallible>);
+        mutation
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
