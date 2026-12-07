@@ -33,6 +33,41 @@ fn catalog_fixture(marker: &std::path::Path, release: &std::path::Path) -> Value
 }
 
 #[tokio::test]
+async fn resetting_effort_does_not_start_catalog_discovery() {
+    let workspace = tempfile::tempdir().unwrap();
+    let marker = workspace.path().join("catalog-started");
+    let release = workspace.path().join("catalog-release");
+    let mut config = serde_json::from_value(catalog_fixture(&marker, &release)).unwrap();
+    crate::test_support::storage_config(&mut config);
+    let server = AgentAppServer::launch(
+        config,
+        workspace.path().into(),
+        Some(&workspace.path().join("config.toml")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        server.runtime.reasoning().await.effort.as_deref(),
+        Some("high")
+    );
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        server.set_session_setting(
+            proteus_contracts::app_protocol::settings::SessionSettingUpdate {
+                id: "reasoning_effort".into(),
+                value: json!("_default"),
+            },
+        ),
+    )
+    .await
+    .expect("reset does not wait for the catalog")
+    .unwrap();
+    assert!(!marker.exists());
+    assert!(server.runtime.reasoning().await.effort.is_none());
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn local_config_remains_available_while_external_catalog_is_loading() {
     let config_dir = tempfile::tempdir().unwrap();
     let marker = config_dir.path().join("catalog-started");

@@ -126,7 +126,14 @@ impl AgentRuntime {
         );
         let current = model_ref.model == model;
         let config = snapshot.assembly_plan.config();
-        let catalog = snapshot.registry.interactive_model_catalog().await?;
+        let catalog = snapshot
+            .registry
+            .model_catalog_for_choice(&model_ref.provider, |catalog| {
+                catalog.models.iter().any(|entry| {
+                    entry.id == model && (expected_provider.is_none() || !entry.hidden || current)
+                })
+            })
+            .await?;
         if expected_provider.is_some() && catalog.is_none() {
             anyhow::ensure!(
                 current
@@ -255,8 +262,25 @@ impl AgentRuntime {
         Fut: std::future::Future<Output = Result<()>>,
     {
         let _guard = self.services.reload_lock.lock().await;
-        let snapshot = self.snapshot().await;
-        let catalog = snapshot.registry.interactive_model_catalog().await?;
+        let admission = self.capture_execution_snapshot(None).await;
+        let snapshot = admission.runtime;
+        let catalog = match (admission.model_ref.as_ref(), effort.as_deref()) {
+            (Some(active), Some(effort)) => {
+                snapshot
+                    .registry
+                    .model_catalog_for_choice(&active.provider, |catalog| {
+                        catalog.models.iter().any(|entry| {
+                            entry.id == active.model
+                                && entry
+                                    .reasoning_efforts
+                                    .iter()
+                                    .any(|choice| choice == effort)
+                        })
+                    })
+                    .await?
+            }
+            _ => None,
+        };
         let state = self.services.execution_state.read().await;
         anyhow::ensure!(
             state.runtime.epoch == snapshot.epoch,

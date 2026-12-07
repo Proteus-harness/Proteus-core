@@ -172,7 +172,7 @@ pub(super) fn cached_inactive_model_options(
     );
     let mut options = Vec::new();
     for (provider, models) in groups {
-        match registry.cached_model_catalog(provider).flatten() {
+        match registry.last_model_catalog(provider) {
             Some(catalog) => options.extend(discovered_options(provider, catalog)),
             None => options.extend(
                 models

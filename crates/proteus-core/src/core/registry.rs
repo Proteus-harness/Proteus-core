@@ -133,6 +133,28 @@ impl RuntimeRegistry {
             .cached_model_catalog(&self.cwd)
     }
 
+    /// A choice the picker has already advertised remains usable while a
+    /// refresh is pending. A miss still goes through ordinary discovery.
+    pub(crate) fn last_model_catalog(
+        &self,
+        provider: &str,
+    ) -> Option<crate::contracts::ModelCatalog> {
+        self.model_exports
+            .get(provider)?
+            .last_model_catalog(&self.cwd)
+    }
+
+    pub(crate) async fn model_catalog_for_choice(
+        &self,
+        provider: &str,
+        known: impl FnOnce(&crate::contracts::ModelCatalog) -> bool,
+    ) -> Result<Option<crate::contracts::ModelCatalog>> {
+        if let Some(catalog) = self.last_model_catalog(provider).filter(known) {
+            return Ok(Some(catalog));
+        }
+        self.interactive_model_catalog().await
+    }
+
     pub(crate) async fn release_idle_component_workers(&self) -> Result<usize> {
         use futures_util::stream::{FuturesUnordered, StreamExt};
 

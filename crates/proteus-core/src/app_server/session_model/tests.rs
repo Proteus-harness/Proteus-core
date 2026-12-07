@@ -428,7 +428,77 @@ async fn scoped_choice_survives_cold_resume_without_changing_another_new_session
 }
 
 #[tokio::test]
-async fn cold_resume_falls_back_when_scoped_model_leaves_catalog() {
+async fn resume_restores_scoped_model_while_catalog_is_unavailable() {
+    use crate::domain::{BehaviorModeDefinition, new_thread_id};
+    use crate::model_standard::{CanonicalMessage, MessageRole};
+
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let marker = root.path().join("catalog-started");
+    let release = root.path().join("catalog-release");
+    let mut baseline = config();
+    baseline.modes.insert(
+        "quiet".into(),
+        BehaviorModeDefinition {
+            permission_mode: Some(PermissionMode::Plan),
+            ..Default::default()
+        },
+    );
+    let second = baseline
+        .module_config
+        .get_mut("model")
+        .unwrap()
+        .get_mut("second")
+        .unwrap();
+    second["catalog_wait"] = json!(true);
+    second["catalog_marker"] = json!(marker);
+    second["catalog_release"] = json!(release);
+    std::fs::write(&release, "ready").unwrap();
+
+    let server = launch(baseline.clone(), root.path(), cwd.path()).await;
+    let model = ModelRef::new("second", "second-other");
+    select(&server, model.clone()).await.unwrap();
+    server.set_behavior_mode("quiet".into()).await.unwrap();
+    assert!(marker.exists());
+    let reasoning = server.runtime.reasoning().await;
+    let directory = server.session_dir_path().unwrap();
+    server
+        .runtime
+        .session_store()
+        .unwrap()
+        .append_history(
+            new_thread_id(),
+            None,
+            &[CanonicalMessage::text(MessageRole::User, "saved message")],
+        )
+        .await
+        .unwrap();
+    server.shutdown().await;
+    drop(server);
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::remove_file(&release).unwrap();
+
+    let resumed = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        AgentAppServer::launch_resumed(
+            baseline,
+            cwd.path().into(),
+            Some(&root.path().join("agent.json")),
+            directory,
+        ),
+    )
+    .await
+    .expect("resume does not wait for the catalog")
+    .unwrap();
+    assert!(!marker.exists());
+    assert_eq!(resumed.permission_mode().await, PermissionMode::Plan);
+    assert_eq!(resumed.runtime.model_ref().await, Some(model));
+    assert_eq!(resumed.runtime.reasoning().await, reasoning);
+    resumed.shutdown().await;
+}
+
+#[tokio::test]
+async fn cold_resume_falls_back_when_catalog_already_reports_scoped_model_missing() {
     cold_resume_after_catalog_removal(false).await;
 }
 
@@ -482,11 +552,14 @@ async fn cold_resume_after_catalog_removal(describe_from_catalog: bool) {
         )
         .await
         .unwrap();
+    catalog["models"].as_array_mut().unwrap().pop().unwrap();
+    std::fs::write(&catalog_path, catalog.to_string()).unwrap();
+    if !describe_from_catalog {
+        server.runtime.model_catalog().await.unwrap();
+    }
     server.shutdown().await;
     drop(server);
 
-    catalog["models"].as_array_mut().unwrap().pop().unwrap();
-    std::fs::write(&catalog_path, catalog.to_string()).unwrap();
     let resumed = AgentAppServer::launch_resumed(
         baseline,
         cwd.path().into(),

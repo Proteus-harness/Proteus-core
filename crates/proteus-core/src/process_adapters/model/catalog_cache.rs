@@ -39,6 +39,12 @@ impl ProcessExportConfig {
         entry.fresh()
     }
 
+    pub(crate) fn last_model_catalog(&self, workspace: &Path) -> Option<ModelCatalog> {
+        let key = self.model_catalog_key(workspace).ok()?;
+        let entry = CATALOGS.lock().unwrap().get(&key)?.clone();
+        entry.cached.lock().unwrap().as_ref()?.1.clone()
+    }
+
     pub(crate) async fn interactive_model_catalog(
         &self,
         workspace: &Path,
@@ -66,7 +72,7 @@ impl ProcessExportConfig {
         };
         let entry = {
             let mut catalogs = CATALOGS.lock().unwrap();
-            if !catalogs.contains_key(&key) {
+            if catalogs.len() >= MAX_CONNECTIONS && !catalogs.contains_key(&key) {
                 catalogs.retain(|_, entry| {
                     Arc::strong_count(entry) > 1
                         || entry

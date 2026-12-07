@@ -58,7 +58,8 @@ impl AppServerHandle {
         };
         let assembly = match &scoped {
             super::session_model::Stored::Current(selected) => {
-                super::session_model::prepare(self, assembly.plan().config(), selected).await?
+                super::session_model::prepare_saved(self, assembly.plan().config(), selected)
+                    .await?
             }
             _ => assembly,
         };

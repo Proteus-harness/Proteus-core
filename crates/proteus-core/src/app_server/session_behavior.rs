@@ -108,7 +108,7 @@ pub(super) async fn prepare(
     effective.validate_semantics()?;
     match super::session_model::stored(server, config).await? {
         super::session_model::Stored::Current(model) => {
-            super::session_model::prepare(server, &effective, &model).await
+            super::session_model::prepare_saved(server, &effective, &model).await
         }
         _ => prepare_assembly(effective, &server.cwd, server.config_path.as_deref()).await,
     }

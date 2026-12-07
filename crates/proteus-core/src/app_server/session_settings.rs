@@ -6,6 +6,7 @@ use proteus_contracts::app_protocol::settings::{
 };
 
 use super::model_selection::{ModelOption, ModelSelection, SelectionSummary};
+use super::session_selection::SelectionUpdate;
 use crate::domain::{ModelRef, PermissionMode, ReasoningConfig};
 
 const DEFAULT_EFFORT: &str = "_default";
@@ -244,6 +245,40 @@ impl super::AppServerHandle {
                 .into());
             }
             return super::session_model::select(self, model).await;
+        }
+        if matches!(update.id.as_str(), "model" | "reasoning_effort") {
+            let (snapshot, active, _, _) = self.runtime.configuration_view().await;
+            if let (Some(active), Some(value)) = (active, update.value.as_str()) {
+                if update.id == "reasoning_effort" && value == DEFAULT_EFFORT {
+                    return self.set_reasoning_effort(None).await;
+                }
+                if let Some(catalog) = snapshot.registry.last_model_catalog(&active.provider) {
+                    if update.id == "model"
+                        && catalog.models.iter().any(|entry| {
+                            entry.id == value && (!entry.hidden || entry.id == active.model)
+                        })
+                    {
+                        return self
+                            .update_selection(SelectionUpdate::Model {
+                                model: value.into(),
+                                expected_provider: Some(active.provider),
+                            })
+                            .await;
+                    }
+                    if update.id == "reasoning_effort"
+                        && let Some(effort) = value.strip_prefix("effort:")
+                        && catalog.models.iter().any(|entry| {
+                            entry.id == active.model
+                                && entry
+                                    .reasoning_efforts
+                                    .iter()
+                                    .any(|choice| choice == effort)
+                        })
+                    {
+                        return self.set_reasoning_effort(Some(effort.into())).await;
+                    }
+                }
+            }
         }
         let settings = self.session_settings().await;
         let setting = settings

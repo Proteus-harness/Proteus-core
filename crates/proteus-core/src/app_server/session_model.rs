@@ -35,6 +35,7 @@ pub(super) enum Stored {
 enum Admission {
     Exact,
     Picker,
+    Restore,
 }
 
 #[derive(Debug)]
@@ -92,12 +93,12 @@ async fn persist(server: &AppServerHandle, selected: &Configuration) -> Result<(
         .await
 }
 
-pub(super) async fn prepare(
+pub(super) async fn prepare_saved(
     server: &AppServerHandle,
     baseline: &AppConfig,
     selected: &Configuration,
 ) -> Result<PreparedAssembly> {
-    prepare_with_admission(server, baseline, selected, Admission::Exact).await
+    prepare_with_admission(server, baseline, selected, Admission::Restore).await
 }
 
 async fn prepare_with_admission(
@@ -172,7 +173,26 @@ async fn validate(
     }
     let catalog = match admission {
         Admission::Exact => registry.model_catalog().await?,
-        Admission::Picker => registry.interactive_model_catalog().await?,
+        Admission::Picker => {
+            registry
+                .model_catalog_for_choice(&selected.model.provider, |catalog| {
+                    catalog.models.iter().any(|entry| {
+                        entry.id == selected.model.model
+                            && !entry.hidden
+                            && selected
+                                .reasoning
+                                .effort
+                                .as_ref()
+                                .is_none_or(|effort| entry.reasoning_efforts.contains(effort))
+                    })
+                })
+                .await?
+        }
+        // The saved choice passed admission before it was written. The profile
+        // binding and provider descriptor are still checked during restore.
+        Admission::Restore => registry
+            .cached_model_catalog(&selected.model.provider)
+            .flatten(),
     };
     match catalog {
         Some(catalog) => {
@@ -192,6 +212,7 @@ async fn validate(
                 );
             }
         }
+        None if matches!(admission, Admission::Restore) => {}
         None => {
             let mut profiles = baseline
                 .providers
@@ -395,7 +416,7 @@ pub(super) async fn restore(server: &AppServerHandle, fresh: bool) -> Result<()>
         return Ok(());
     }
     let model = &selected.model;
-    let Err(error) = apply(server, &baseline, &selected, false, Admission::Exact).await else {
+    let Err(error) = apply(server, &baseline, &selected, false, Admission::Restore).await else {
         return Ok(());
     };
     if !error.is::<ModelAbsentFromCatalog>() {

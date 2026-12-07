@@ -149,10 +149,17 @@ impl super::AppServerHandle {
             CatalogScope::Cached => {
                 let (local, inactive) = local_model_options(config, &model_ref, &reasoning);
                 let inactive = cached_inactive_model_options(inactive, &snapshot.registry);
-                match model_ref
-                    .as_ref()
-                    .and_then(|model| snapshot.registry.cached_model_catalog(&model.provider))
-                {
+                match model_ref.as_ref().and_then(|model| {
+                    snapshot
+                        .registry
+                        .cached_model_catalog(&model.provider)
+                        .or_else(|| {
+                            snapshot
+                                .registry
+                                .last_model_catalog(&model.provider)
+                                .map(Some)
+                        })
+                }) {
                     Some(active) => (
                         selection_summary(config, &model_ref, &reasoning, Ok(active)),
                         inactive,
