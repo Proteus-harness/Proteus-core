@@ -75,6 +75,65 @@ async fn returning_to_a_model_restores_its_effort_after_same_and_cross_provider_
     server.shutdown().await;
 }
 
+#[tokio::test]
+async fn new_chats_use_last_model_and_restore_each_providers_remembered_effort() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let baseline = config();
+    let sol = ModelRef::new("first", "first-other");
+    let luna = ModelRef::new("second", "second-other");
+
+    let first = launch(baseline.clone(), root.path(), cwd.path()).await;
+    select(&first, sol.clone()).await.unwrap();
+    first
+        .set_reasoning_effort(Some("high".into()))
+        .await
+        .unwrap();
+    select(&first, ModelRef::new("first", "first-default"))
+        .await
+        .unwrap();
+    assert_eq!(
+        first.runtime.reasoning().await.effort.as_deref(),
+        Some("low")
+    );
+    select(&first, luna.clone()).await.unwrap();
+    first
+        .set_reasoning_effort(Some("low".into()))
+        .await
+        .unwrap();
+
+    let second = launch(baseline.clone(), root.path(), cwd.path()).await;
+    assert_eq!(second.runtime.model_ref().await, Some(luna.clone()));
+    assert_eq!(
+        second.runtime.reasoning().await.effort.as_deref(),
+        Some("low")
+    );
+    select(&second, sol.clone()).await.unwrap();
+    assert_eq!(
+        second.runtime.reasoning().await.effort.as_deref(),
+        Some("high")
+    );
+    assert_eq!(first.runtime.model_ref().await, Some(luna.clone()));
+
+    let third = launch(baseline, root.path(), cwd.path()).await;
+    assert_eq!(third.runtime.model_ref().await, Some(sol.clone()));
+    assert_eq!(
+        third.runtime.reasoning().await.effort.as_deref(),
+        Some("high")
+    );
+    select(&third, luna.clone()).await.unwrap();
+    assert_eq!(
+        third.runtime.reasoning().await.effort.as_deref(),
+        Some("low")
+    );
+    third.set_reasoning_effort(None).await.unwrap();
+    select(&second, luna).await.unwrap();
+    assert!(second.runtime.reasoning().await.effort.is_none());
+    for server in [first, second, third] {
+        server.shutdown().await;
+    }
+}
+
 async fn launch(config: AppConfig, root: &Path, cwd: &Path) -> AppServerHandle {
     let path = root.join("agent.json");
     if !path.exists() {
@@ -260,7 +319,6 @@ async fn picker_discovers_both_routes_and_switches_an_identical_model_id() {
         server.runtime.reasoning().await.effort.as_deref(),
         Some("low")
     );
-    let defaults = last_files(root.path());
     server
         .set_session_setting(setting(json!({"provider": "second", "model": "shared"})))
         .await
@@ -270,7 +328,6 @@ async fn picker_discovers_both_routes_and_switches_an_identical_model_id() {
         Some(ModelRef::new("second", "shared"))
     );
     assert_eq!(server.runtime.reasoning().await, ReasoningConfig::default());
-    assert_eq!(last_files(root.path()), defaults);
     assert_eq!(
         std::fs::read(root.path().join("agent.json")).unwrap(),
         original
@@ -572,10 +629,10 @@ async fn cold_resume_after_catalog_removal(describe_from_catalog: bool) {
 
     let server = launch(baseline.clone(), root.path(), cwd.path()).await;
     server.set_model_name("first-other".into()).await.unwrap();
-    let defaults = last_files(root.path());
-    assert_eq!(defaults.len(), 1);
     let scoped = ModelRef::new("second", "second-other");
     select(&server, scoped.clone()).await.unwrap();
+    let defaults = last_files(root.path());
+    assert_eq!(defaults.len(), 1);
     server.set_behavior_mode("quiet".into()).await.unwrap();
     let directory = server.session_dir_path().unwrap();
     server
@@ -814,6 +871,7 @@ async fn scoped_model_admission_accepts_equal_republish_but_rejects_changed_prof
         model: model.clone(),
         reasoning: reasoning(),
         stream: true,
+        interactive: false,
     };
 
     // A caller may have chosen the model against a previous but identical

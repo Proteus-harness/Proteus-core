@@ -19,7 +19,7 @@ const FILE: &str = "model-selection.json";
 const MAX_BYTES: u64 = 16 * 1024;
 
 /// The session remembers the effort of models it has switched away from.
-#[derive(Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct ModelEfforts(VecDeque<(ModelRef, Option<String>)>);
 
 impl ModelEfforts {
@@ -33,7 +33,7 @@ impl ModelEfforts {
     pub(super) fn remember(&mut self, model: ModelRef, effort: Option<String>) {
         const MAX_MODELS: usize = 64;
         self.0.retain(|(key, _)| key != &model);
-        if self.0.len() == MAX_MODELS {
+        while self.0.len() >= MAX_MODELS {
             self.0.pop_front();
         }
         self.0.push_back((model, effort));
@@ -47,6 +47,22 @@ struct Selection {
     binding: String,
     model: ModelRef,
     reasoning: ReasoningConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile: Option<ProfilePreferences>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfilePreferences {
+    efforts: ModelEfforts,
+    scoped: Option<ProfileRoute>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileRoute {
+    binding: String,
+    stream: bool,
 }
 
 impl Selection {
@@ -231,31 +247,30 @@ async fn persist_pair(
     store: &crate::core::SessionStore,
     last: PathBuf,
     selection: Selection,
+    key: &'static str,
+    value: serde_json::Value,
+    remember_effort: bool,
 ) -> Result<()> {
-    let bytes = serde_json::to_vec(&selection)?;
-    ensure!(
-        bytes.len() as u64 <= MAX_BYTES,
-        "selection exceeds {MAX_BYTES} bytes"
-    );
-    let previous = store.read_metadata_document(FILE).await?;
+    let previous = store.read_metadata_document(key).await?;
     let written = store
         .compare_exchange_metadata(
-            FILE.to_owned(),
+            key.to_owned(),
             previous.as_ref().map(|document| document.etag.clone()),
-            Some(serde_json::to_value(&selection)?),
+            Some(value),
         )
         .await?
         .context("session selection write did not return a document")?;
     // Global last-used preferences are app-owned. On ordinary failure restore
     // the exact session value only if our own write still owns its version.
-    if let Err(error) = tokio::task::spawn_blocking(move || atomic_write(&last, &bytes))
-        .await
-        .context("last-used selection writer failed")
-        .and_then(|result| result)
+    if let Err(error) =
+        tokio::task::spawn_blocking(move || update_profile(&last, selection, remember_effort))
+            .await
+            .context("last-used selection writer failed")
+            .and_then(|result| result)
     {
         let rollback = store
             .compare_exchange_metadata(
-                FILE.to_owned(),
+                key.to_owned(),
                 Some(written.etag),
                 previous.map(|document| document.value),
             )
@@ -268,6 +283,72 @@ async fn persist_pair(
         };
     }
     Ok(())
+}
+
+fn update_profile(path: &Path, mut selection: Selection, remember_effort: bool) -> Result<()> {
+    // Desktop can run several Core processes on the same profile. Hold the
+    // file lock only for merging and publishing the small preference file.
+    let locks = path
+        .parent()
+        .context("selection path has no parent")?
+        .join(".locks");
+    std::fs::create_dir_all(&locks)?;
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(locks.join(path.file_name().context("selection path has no filename")?))?;
+    lock.lock()?;
+    let prior = read_selection(path, &selection.binding)?;
+    let mut preferences = selection.profile.take().unwrap_or_default();
+    preferences.efforts = prior.map(saved_efforts).unwrap_or_default();
+    if remember_effort {
+        preferences
+            .efforts
+            .remember(selection.model.clone(), selection.reasoning.effort.clone());
+    }
+    loop {
+        selection.profile = Some(preferences);
+        let bytes = serde_json::to_vec(&selection)?;
+        if bytes.len() as u64 <= MAX_BYTES {
+            return atomic_write(path, &bytes);
+        }
+        preferences = selection.profile.take().expect("profile initialized");
+        ensure!(
+            preferences.efforts.0.pop_front().is_some(),
+            "selection exceeds its size limit"
+        );
+    }
+}
+
+fn saved_efforts(selection: Selection) -> ModelEfforts {
+    if let Some(profile) = selection.profile {
+        return profile.efforts;
+    }
+    let mut efforts = ModelEfforts::default();
+    if selection.reasoning.effort.is_some() {
+        efforts.remember(selection.model, selection.reasoning.effort);
+    }
+    efforts
+}
+
+pub(super) async fn profile_effort(
+    config: &AppConfig,
+    path: Option<&Path>,
+    model: &ModelRef,
+) -> Result<Option<Option<String>>> {
+    let Some(path) = path else { return Ok(None) };
+    let Some(binding) = binding(config, path)? else {
+        return Ok(None);
+    };
+    let last = last_path(config, path)?;
+    let model = model.clone();
+    tokio::task::spawn_blocking(move || {
+        Ok(read_selection(&last, &binding)?
+            .and_then(|selection| saved_efforts(selection).get(&model).cloned()))
+    })
+    .await
+    .context("saved model effort reader failed")?
 }
 
 pub(super) enum SelectionUpdate {
@@ -295,18 +376,25 @@ impl super::AppServerHandle {
                     let target = previous
                         .as_ref()
                         .map(|previous| ModelRef::new(&previous.provider, model.trim()));
-                    let preferred = target
+                    let preferred = if let Some(target) = target
                         .as_ref()
                         .filter(|target| Some(*target) != previous.as_ref())
-                        .and_then(|target| transition.get(target));
+                    {
+                        let baseline = server.config.read().await.clone();
+                        profile_effort(&baseline, server.config_path.as_deref(), target)
+                            .await?
+                            .or_else(|| transition.get(target).cloned())
+                    } else {
+                        None
+                    };
                     server
                         .runtime
                         .set_model_name_with_commit(
                             model,
                             expected_provider.as_deref(),
-                            preferred,
+                            preferred.as_ref(),
                             |config, model, reasoning| {
-                                server.persist_selection(config, model, reasoning)
+                                server.persist_selection(config, model, reasoning, false)
                             },
                         )
                         .await?;
@@ -321,7 +409,7 @@ impl super::AppServerHandle {
                     server
                         .runtime
                         .set_reasoning_enabled_with_commit(enabled, |config, model, reasoning| {
-                            server.persist_selection(config, model, reasoning)
+                            server.persist_selection(config, model, reasoning, true)
                         })
                         .await
                 }
@@ -329,7 +417,7 @@ impl super::AppServerHandle {
                     server
                         .runtime
                         .set_reasoning_effort_with_commit(effort, |config, model, reasoning| {
-                            server.persist_selection(config, model, reasoning)
+                            server.persist_selection(config, model, reasoning, true)
                         })
                         .await
                 }
@@ -344,11 +432,20 @@ impl super::AppServerHandle {
         config: AppConfig,
         model: ModelRef,
         reasoning: ReasoningConfig,
+        remember_effort: bool,
     ) -> Result<()> {
-        if super::session_model::persist_if_scoped(self, &config, &model, &reasoning).await? {
+        if super::session_model::persist_if_scoped(
+            self,
+            &config,
+            &model,
+            &reasoning,
+            remember_effort,
+        )
+        .await?
+        {
             return Ok(());
         }
-        let (Some(path), Some(store)) = (&self.config_path, self.runtime.session_store()) else {
+        let Some(path) = &self.config_path else {
             return Ok(());
         };
         let (binding, provider) =
@@ -362,8 +459,25 @@ impl super::AppServerHandle {
             binding,
             model,
             reasoning,
+            profile: None,
         };
-        let last = last_path(&config, path)?;
+        let value = serde_json::to_value(&selection)?;
+        self.persist_profile_choice(&config, selection, FILE, value, remember_effort)
+            .await
+    }
+
+    async fn persist_profile_choice(
+        &self,
+        config: &AppConfig,
+        selection: Selection,
+        key: &'static str,
+        value: serde_json::Value,
+        remember_effort: bool,
+    ) -> Result<()> {
+        let (Some(path), Some(store)) = (&self.config_path, self.runtime.session_store()) else {
+            return Ok(());
+        };
+        let last = last_path(config, path)?;
         let lock = super::config_builder::path_lock(&last)?;
         let guard = lock.lock_owned().await;
         let store = store.clone();
@@ -375,10 +489,45 @@ impl super::AppServerHandle {
                 let session = store.session_dir().join(FILE);
                 tokio::task::spawn_blocking(move || tests::pause_persistence(&session)).await?;
             }
-            persist_pair(&store, last, selection).await
+            persist_pair(&store, last, selection, key, value, remember_effort).await
         })
         .await
         .context("selection persistence task failed")?
+    }
+
+    pub(super) async fn persist_scoped_profile_choice(
+        &self,
+        baseline: &AppConfig,
+        selected: &super::session_model::Configuration,
+        remember_effort: bool,
+    ) -> Result<bool> {
+        let Some(path) = &self.config_path else {
+            return Ok(false);
+        };
+        let Some(binding) = binding(baseline, path)? else {
+            return Ok(false);
+        };
+        self.persist_profile_choice(
+            baseline,
+            Selection {
+                version: 1,
+                binding,
+                model: selected.model.clone(),
+                reasoning: selected.reasoning.clone(),
+                profile: Some(ProfilePreferences {
+                    scoped: Some(ProfileRoute {
+                        binding: selected.binding.clone(),
+                        stream: selected.stream,
+                    }),
+                    ..Default::default()
+                }),
+            },
+            super::session_model::FILE,
+            serde_json::to_value(selected)?,
+            remember_effort,
+        )
+        .await?;
+        Ok(true)
     }
 }
 
@@ -387,12 +536,12 @@ pub(super) async fn restore(
     config: &AppConfig,
     config_path: Option<&Path>,
     is_new: bool,
-) -> Result<()> {
+) -> Result<Option<super::session_model::Configuration>> {
     let (Some(path), Some(store)) = (config_path, runtime.session_store()) else {
-        return Ok(());
+        return Ok(None);
     };
     let Some((binding, provider)) = binding_with_provider(config, path)? else {
-        return Ok(());
+        return Ok(None);
     };
     let selected = if is_new {
         let source = last_path(config, path)?;
@@ -406,7 +555,16 @@ pub(super) async fn restore(
             None => None,
         }
     };
-    if let Some(selection) = selected {
+    if let Some(mut selection) = selected {
+        if is_new && let Some(route) = selection.profile.take().and_then(|profile| profile.scoped) {
+            return Ok(Some(super::session_model::Configuration {
+                binding: route.binding,
+                stream: route.stream,
+                model: selection.model,
+                reasoning: selection.reasoning,
+                interactive: true,
+            }));
+        }
         ensure!(
             provider == selection.model.provider,
             "saved selection provider mismatch"
@@ -422,7 +580,7 @@ pub(super) async fn restore(
                 .await?;
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]

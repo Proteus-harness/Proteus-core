@@ -414,6 +414,7 @@ fn oversized_and_invalid_metadata_are_explicit_errors_and_wrong_binding_is_ignor
         binding: "old-provider".into(),
         model: ModelRef::new("fake", "a"),
         reasoning: ReasoningConfig::default(),
+        profile: None,
     };
     std::fs::write(&path, serde_json::to_vec(&selection).unwrap()).unwrap();
     assert!(read_selection(&path, "expected").unwrap().is_none());
@@ -440,6 +441,7 @@ async fn profile_and_session_apply_the_same_saved_model_validation_before_bindin
             model: ModelRef::new("fake", name),
             reasoning: ReasoningConfig::default(),
             binding: "stale-binding".into(),
+            profile: None,
         };
         std::fs::create_dir_all(last.parent().unwrap()).unwrap();
         std::fs::write(&last, serde_json::to_vec(&selection).unwrap()).unwrap();

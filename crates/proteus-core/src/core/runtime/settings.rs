@@ -162,12 +162,24 @@ impl AgentRuntime {
         model_ref.model = model.to_owned();
         let tools = snapshot.registry.tools_for_model(Some(&model_ref))?;
         let mut reasoning = admission.reasoning;
-        if selected.is_none()
-            && !current
-            && let Some(profile) = configured
-        {
-            reasoning = profile.reasoning.clone();
+        if !current {
+            if let Some(profile) =
+                configured.filter(|_| selected.is_none() || expected_provider.is_some())
+            {
+                reasoning = profile.reasoning.clone();
+            } else if expected_provider.is_some() {
+                reasoning.effort = None;
+            }
         }
+        let preferred_effort = preferred_effort.filter(|effort| {
+            effort.as_ref().is_none_or(|effort| match selected {
+                Some(option) => option.reasoning_efforts.contains(effort),
+                None => configured.is_none_or(|profile| {
+                    profile.reasoning_efforts.is_empty()
+                        || profile.reasoning_efforts.contains(effort)
+                }),
+            })
+        });
         if let Some(effort) = preferred_effort {
             reasoning.effort.clone_from(effort);
         }

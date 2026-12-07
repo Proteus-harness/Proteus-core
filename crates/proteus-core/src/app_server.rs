@@ -895,7 +895,8 @@ impl AgentAppServer {
         }
         #[cfg(feature = "memory-diagnostics")]
         crate::memory_diagnostics::point("startup.runtime.built", &[]);
-        session_selection::restore(&runtime, &config, config_path, selection_is_new).await?;
+        let inherited_model =
+            session_selection::restore(&runtime, &config, config_path, selection_is_new).await?;
         let events = match peer_output {
             Some(output) => AppEventPublisher::for_process_peer(runtime.session_id(), output),
             None => {
@@ -955,7 +956,7 @@ impl AgentAppServer {
                 fresh_http_session,
             }),
         };
-        session_model::restore(&handle, selection_is_new).await?;
+        session_model::restore(&handle, selection_is_new, inherited_model).await?;
         Box::pin(session_behavior::restore(&handle, selection_is_new)).await?;
         handle.command_catalog().await?;
         #[cfg(feature = "memory-diagnostics")]

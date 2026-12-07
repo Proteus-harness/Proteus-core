@@ -13,16 +13,22 @@ use crate::{
     process_adapters::{ProcessInvocationError, ProcessInvocationFailure},
 };
 
-const FILE: &str = "model-configuration.json";
+pub(super) const FILE: &str = "model-configuration.json";
 const MAX_BYTES: u64 = 16 * 1024;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Configuration {
-    binding: String,
+    pub(super) binding: String,
     pub model: ModelRef,
     pub reasoning: ReasoningConfig,
     pub stream: bool,
+    #[serde(default = "legacy_interactive_selection")]
+    pub(super) interactive: bool,
+}
+
+fn legacy_interactive_selection() -> bool {
+    true
 }
 
 pub(super) enum Stored {
@@ -91,6 +97,26 @@ async fn persist(server: &AppServerHandle, selected: &Configuration) -> Result<(
     store
         .write_metadata(FILE, serde_json::to_value(selected)?)
         .await
+}
+
+async fn persist_choice(
+    server: &AppServerHandle,
+    baseline: &AppConfig,
+    selected: &Configuration,
+    remember_effort: bool,
+) -> Result<()> {
+    if selected.interactive
+        && server
+            .runtime
+            .session_store()
+            .is_some_and(|store| store.parent_session_id().is_none())
+        && server
+            .persist_scoped_profile_choice(baseline, selected, remember_effort)
+            .await?
+    {
+        return Ok(());
+    }
+    persist(server, selected).await
 }
 
 pub(super) async fn prepare_saved(
@@ -302,6 +328,7 @@ impl AppServerHandle {
                 model,
                 reasoning,
                 stream,
+                interactive: false,
             };
             apply(&server, &baseline, &selected, true, Admission::Exact).await
         })
@@ -347,6 +374,7 @@ pub(super) async fn select(server: &AppServerHandle, model: ModelRef) -> Result<
                 .unwrap_or_default(),
             stream: exact.unwrap_or(first).stream,
             model,
+            interactive: true,
         };
         apply(&server, &baseline, &selected, true, Admission::Picker).await
     })
@@ -390,10 +418,18 @@ async fn apply(
         let previous = current
             .filter(|model| model != &selected.model)
             .map(|model| (model, reasoning.effort));
-        (previous, transition.get(&selected.model))
+        let preferred = super::session_selection::profile_effort(
+            baseline,
+            server.config_path.as_deref(),
+            &selected.model,
+        )
+        .await?
+        .or_else(|| transition.get(&selected.model).cloned());
+        (previous, preferred)
     } else {
         (None, None)
     };
+    let preferred_effort = preferred_effort.as_ref();
     if server
         .runtime
         .apply_bound_model_configuration(&selected.model, selected.stream, |snapshot| async move {
@@ -406,7 +442,7 @@ async fn apply(
             )
             .await?;
             if write {
-                persist(server, &selected).await?;
+                persist_choice(server, baseline, &selected, false).await?;
             }
             Ok(selected.reasoning)
         })
@@ -438,7 +474,7 @@ async fn apply(
             Some(reasoning),
             || async {
                 if write {
-                    persist(server, &selected).await?;
+                    persist_choice(server, baseline, &selected, false).await?;
                 }
                 Ok(())
             },
@@ -455,12 +491,21 @@ async fn apply(
     Ok(())
 }
 
-pub(super) async fn restore(server: &AppServerHandle, fresh: bool) -> Result<()> {
-    let Some(store) = server.runtime.session_store().filter(|_| !fresh) else {
+pub(super) async fn restore(
+    server: &AppServerHandle,
+    fresh: bool,
+    inherited: Option<Configuration>,
+) -> Result<()> {
+    let Some(store) = server.runtime.session_store() else {
         return Ok(());
     };
-    let saved: Option<(Configuration, String)> =
-        super::session_selection::read_session_with_etag(store, FILE).await?;
+    let saved = if fresh {
+        inherited.map(|selected| (selected, None))
+    } else {
+        super::session_selection::read_session_with_etag(store, FILE)
+            .await?
+            .map(|(selected, etag)| (selected, Some(etag)))
+    };
     let Some((selected, etag)) = saved else {
         return Ok(());
     };
@@ -470,8 +515,15 @@ pub(super) async fn restore(server: &AppServerHandle, fresh: bool) -> Result<()>
     }
     let model = &selected.model;
     let Err(error) = apply(server, &baseline, &selected, false, Admission::Restore).await else {
+        if fresh {
+            persist(server, &selected).await?;
+        }
         return Ok(());
     };
+    if fresh {
+        eprintln!("warning: could not restore the profile's last model in a new chat: {error:#}");
+        return Ok(());
+    }
     if !error.is::<ModelAbsentFromCatalog>() {
         let rejected_description =
             error
@@ -498,9 +550,11 @@ pub(super) async fn restore(server: &AppServerHandle, fresh: bool) -> Result<()>
     }
     // Keep the restored baseline and clear the obsolete choice before behavior
     // restore or profile reload can read it again.
-    store
-        .compare_exchange_metadata(FILE.to_owned(), Some(etag), None)
-        .await?;
+    if let Some(etag) = etag {
+        store
+            .compare_exchange_metadata(FILE.to_owned(), Some(etag), None)
+            .await?;
+    }
     Ok(())
 }
 
@@ -510,17 +564,21 @@ pub(super) async fn persist_if_scoped(
     effective: &AppConfig,
     model: &ModelRef,
     reasoning: &ReasoningConfig,
+    remember_effort: bool,
 ) -> Result<bool> {
     let baseline = server.config.read().await.clone();
-    if let Stored::Current(_) = stored(server, &baseline).await? {
-        persist(
+    if let Stored::Current(previous) = stored(server, &baseline).await? {
+        persist_choice(
             server,
+            &baseline,
             &Configuration {
                 binding: binding(&baseline, model)?,
                 model: model.clone(),
                 reasoning: reasoning.clone(),
                 stream: effective.active_model_config()?.stream,
+                interactive: previous.interactive,
             },
+            remember_effort,
         )
         .await?;
         return Ok(true);
