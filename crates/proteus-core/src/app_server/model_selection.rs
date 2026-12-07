@@ -129,11 +129,9 @@ pub(super) async fn inactive_model_options(
             )
             .await
         {
-            return Some((provider, configured, catalog));
+            return (provider, configured, catalog);
         }
-        registry
-            .last_model_catalog(provider)
-            .map(|catalog| (provider, configured, Some(catalog)))
+        (provider, configured, registry.last_model_catalog(provider))
     };
     let mut groups = groups.into_iter();
     let mut lookups = FuturesOrdered::new();
@@ -148,15 +146,14 @@ pub(super) async fn inactive_model_options(
             lookups.push_back(lookup(group));
         }
         match result {
-            Some((provider, _, Some(catalog))) => {
+            (provider, _, Some(catalog)) => {
                 options.extend(discovered_options(provider, catalog));
             }
-            Some((provider, configured, None)) => options.extend(
+            (provider, configured, None) => options.extend(
                 configured
                     .into_iter()
                     .map(|model| configured_option(provider, model)),
             ),
-            None => {}
         }
     }
     options

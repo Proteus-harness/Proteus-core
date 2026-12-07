@@ -153,9 +153,16 @@ impl RuntimeRegistry {
     pub(crate) async fn model_catalog_for_choice(
         &self,
         provider: &str,
+        configured: bool,
         known: impl FnOnce(&crate::contracts::ModelCatalog) -> bool,
     ) -> Result<Option<crate::contracts::ModelCatalog>> {
-        if let Some(catalog) = self.last_model_catalog(provider).filter(known) {
+        let catalog = self.last_model_catalog(provider);
+        // Configured models already have local capability checks. Discovery
+        // can run independently of the first selection.
+        if configured && catalog.is_none() {
+            return Ok(None);
+        }
+        if let Some(catalog) = catalog.filter(known) {
             return Ok(Some(catalog));
         }
         self.interactive_model_catalog().await

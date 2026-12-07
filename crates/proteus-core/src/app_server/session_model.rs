@@ -185,8 +185,11 @@ async fn validate(
     let catalog = match admission {
         Admission::Exact => registry.model_catalog().await?,
         Admission::Picker => {
+            let configured = baseline.providers.values().any(|profile| {
+                profile.provider == selected.model.provider && profile.model == selected.model.model
+            });
             registry
-                .model_catalog_for_choice(&selected.model.provider, |catalog| {
+                .model_catalog_for_choice(&selected.model.provider, configured, |catalog| {
                     catalog.models.iter().any(|entry| {
                         entry.id == selected.model.model
                             && !entry.hidden

@@ -126,9 +126,13 @@ impl AgentRuntime {
         );
         let current = model_ref.model == model;
         let config = snapshot.assembly_plan.config();
+        let configured = config
+            .providers
+            .values()
+            .find(|profile| profile.provider == model_ref.provider && profile.model == model);
         let catalog = snapshot
             .registry
-            .model_catalog_for_choice(&model_ref.provider, |catalog| {
+            .model_catalog_for_choice(&model_ref.provider, configured.is_some(), |catalog| {
                 catalog.models.iter().any(|entry| {
                     entry.id == model && (expected_provider.is_none() || !entry.hidden || current)
                 })
@@ -136,10 +140,7 @@ impl AgentRuntime {
             .await?;
         if expected_provider.is_some() && catalog.is_none() {
             anyhow::ensure!(
-                current
-                    || config.providers.values().any(|profile| {
-                        profile.provider == model_ref.provider && profile.model == model
-                    }),
+                current || configured.is_some(),
                 "model {model:?} is absent from the configured provider models"
             );
         }
@@ -161,6 +162,12 @@ impl AgentRuntime {
         model_ref.model = model.to_owned();
         let tools = snapshot.registry.tools_for_model(Some(&model_ref))?;
         let mut reasoning = admission.reasoning;
+        if selected.is_none()
+            && !current
+            && let Some(profile) = configured
+        {
+            reasoning = profile.reasoning.clone();
+        }
         if let Some(effort) = preferred_effort {
             reasoning.effort.clone_from(effort);
         }
@@ -273,7 +280,7 @@ impl AgentRuntime {
             (Some(active), Some(effort)) => {
                 snapshot
                     .registry
-                    .model_catalog_for_choice(&active.provider, |catalog| {
+                    .model_catalog_for_choice(&active.provider, false, |catalog| {
                         catalog.models.iter().any(|entry| {
                             entry.id == active.model
                                 && entry

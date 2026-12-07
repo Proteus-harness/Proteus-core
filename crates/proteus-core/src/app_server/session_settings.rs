@@ -252,12 +252,22 @@ impl super::AppServerHandle {
                 if update.id == "reasoning_effort" && value == DEFAULT_EFFORT {
                     return self.set_reasoning_effort(None).await;
                 }
-                if let Some(catalog) = snapshot.registry.last_model_catalog(&active.provider) {
-                    if update.id == "model"
-                        && catalog.models.iter().any(|entry| {
+                let catalog = snapshot.registry.last_model_catalog(&active.provider);
+                if update.id == "model" {
+                    let available = match &catalog {
+                        Some(catalog) => catalog.models.iter().any(|entry| {
                             entry.id == value && (!entry.hidden || entry.id == active.model)
-                        })
-                    {
+                        }),
+                        None => snapshot
+                            .assembly_plan
+                            .config()
+                            .providers
+                            .values()
+                            .any(|profile| {
+                                profile.provider == active.provider && profile.model == value
+                            }),
+                    };
+                    if available {
                         return self
                             .update_selection(SelectionUpdate::Model {
                                 model: value.into(),
@@ -265,18 +275,20 @@ impl super::AppServerHandle {
                             })
                             .await;
                     }
-                    if update.id == "reasoning_effort"
-                        && let Some(effort) = value.strip_prefix("effort:")
-                        && catalog.models.iter().any(|entry| {
+                }
+                if update.id == "reasoning_effort"
+                    && let Some(effort) = value.strip_prefix("effort:")
+                    && catalog.is_some_and(|catalog| {
+                        catalog.models.iter().any(|entry| {
                             entry.id == active.model
                                 && entry
                                     .reasoning_efforts
                                     .iter()
                                     .any(|choice| choice == effort)
                         })
-                    {
-                        return self.set_reasoning_effort(Some(effort.into())).await;
-                    }
+                    })
+                {
+                    return self.set_reasoning_effort(Some(effort.into())).await;
                 }
             }
         }

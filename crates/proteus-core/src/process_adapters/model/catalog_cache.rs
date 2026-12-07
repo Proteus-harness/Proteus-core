@@ -2,7 +2,10 @@ use std::{
     collections::HashMap,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex, OnceLock},
+    sync::{
+        Arc, LazyLock, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -20,15 +23,24 @@ type CachedCatalog = Option<ModelCatalog>;
 type Entry = Arc<ConnectionCatalog>;
 static CATALOGS: LazyLock<Mutex<HashMap<[u8; 32], Entry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static CATALOG_ACCESSES: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
 struct ConnectionCatalog {
     cached: Mutex<Option<(Option<Instant>, CachedCatalog)>>,
     fetching: tokio::sync::Mutex<()>,
     snapshot_loaded: OnceLock<()>,
+    last_used: AtomicU64,
 }
 
 impl ConnectionCatalog {
+    fn touch(&self) {
+        self.last_used.store(
+            CATALOG_ACCESSES.fetch_add(1, Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+    }
+
     fn fresh(&self) -> Option<CachedCatalog> {
         let cached = self.cached.lock().unwrap();
         let (fetched, catalog) = cached.as_ref()?;
@@ -40,13 +52,13 @@ impl ConnectionCatalog {
 impl ProcessExportConfig {
     pub(crate) fn cached_model_catalog(&self, workspace: &Path) -> Option<CachedCatalog> {
         let key = self.model_catalog_key(workspace).ok()?;
-        let entry = CATALOGS.lock().unwrap().get(&key)?.clone();
+        let entry = find_connection(&key)?;
         entry.fresh()
     }
 
     pub(crate) fn last_model_catalog(&self, workspace: &Path) -> Option<ModelCatalog> {
         let key = self.model_catalog_key(workspace).ok()?;
-        let entry = CATALOGS.lock().unwrap().get(&key)?.clone();
+        let entry = find_connection(&key)?;
         entry.cached.lock().unwrap().as_ref()?.1.clone()
     }
 
@@ -138,24 +150,35 @@ impl ProcessExportConfig {
     }
 }
 
+fn find_connection(key: &[u8; 32]) -> Option<Entry> {
+    let catalogs = CATALOGS.lock().unwrap();
+    let entry = catalogs.get(key)?;
+    entry.touch();
+    Some(entry.clone())
+}
+
 fn connection_entry(key: [u8; 32]) -> Entry {
     let mut catalogs = CATALOGS.lock().unwrap();
-    if catalogs.len() >= MAX_CONNECTIONS && !catalogs.contains_key(&key) {
-        catalogs.retain(|_, entry| {
-            Arc::strong_count(entry) > 1
-                || entry
-                    .cached
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .is_some_and(|(time, _)| time.is_some_and(|time| time.elapsed() < TTL))
-        });
+    if let Some(entry) = catalogs.get(&key) {
+        entry.touch();
+        return entry.clone();
     }
-    if catalogs.len() < MAX_CONNECTIONS || catalogs.contains_key(&key) {
-        catalogs.entry(key).or_default().clone()
-    } else {
-        Entry::default()
+    if catalogs.len() >= MAX_CONNECTIONS {
+        let oldest = catalogs
+            .iter()
+            .filter(|(_, entry)| Arc::strong_count(entry) == 1)
+            .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
+            .map(|(key, _)| *key);
+        if let Some(oldest) = oldest {
+            catalogs.remove(&oldest);
+        }
     }
+    let entry = Entry::default();
+    entry.touch();
+    if catalogs.len() < MAX_CONNECTIONS {
+        catalogs.insert(key, entry.clone());
+    }
+    entry
 }
 
 fn snapshot_path(key: &[u8; 32]) -> Option<PathBuf> {

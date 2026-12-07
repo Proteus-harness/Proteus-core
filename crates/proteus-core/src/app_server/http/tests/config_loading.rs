@@ -255,6 +255,70 @@ async fn local_permission_and_behavior_settings_do_not_query_model_catalog() {
 }
 
 #[tokio::test]
+async fn configured_provider_can_be_selected_during_first_catalog_refresh() {
+    let workspace = tempfile::tempdir().unwrap();
+    let marker = workspace.path().join("catalog-started");
+    let release = workspace.path().join("catalog-release");
+    let mut fixture = catalog_fixture(&marker, &release);
+    fixture["active_provider"] = json!("fast");
+    fixture["providers"]["fast"] = json!({"provider":"fast", "model":"initial"});
+    fixture["providers"]["fixture"]["reasoning"] = json!({});
+    fixture["components"]["independent"]["exports"]["model"]["fast"] = json!({});
+    let mut fast = fixture["module_config"]["model"]["external"].clone();
+    fast["catalog_wait"] = json!(false);
+    fast["catalog"]["models"][0]["id"] = json!("initial");
+    fixture["module_config"]["model"]["fast"] = fast;
+    let mut config = serde_json::from_value(fixture).unwrap();
+    crate::test_support::storage_config(&mut config);
+    let server = AgentAppServer::launch(
+        config,
+        workspace.path().into(),
+        Some(&workspace.path().join("config.toml")),
+    )
+    .await
+    .unwrap();
+    let (shutdown, _) = broadcast::channel(1);
+    let state = HttpAppState::new(server.clone(), shutdown, test_security()).await;
+    let config_uri = session_uri("/config", &server);
+    let background = tokio::spawn(route_request(
+        state.clone(),
+        authed_get_request(&config_uri),
+    ));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("background discovery reaches the target provider");
+
+    let response = tokio::time::timeout(
+        Duration::from_secs(3),
+        route_request(
+            state.clone(),
+            authed_json_request(
+                "/session/setting?catalog=local",
+                json!({
+                    "session_dir": server.session_dir_path().unwrap(),
+                    "setting": {"id":"model", "value":{"provider":"external", "model":"selected"}}
+                }),
+            ),
+        ),
+    )
+    .await
+    .expect("configured model can be selected before discovery completes")
+    .unwrap();
+    let response: Value = serde_json::from_slice(&response_bytes(response).await).unwrap();
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(response["output"]["config"]["model"]["name"], "selected");
+    assert_eq!(response["output"]["catalog_pending"], true);
+    assert!(!background.is_finished());
+    std::fs::write(&release, "ready").unwrap();
+    background.await.unwrap().unwrap();
+    shutdown_test_servers(&state).await;
+}
+
+#[tokio::test]
 async fn model_setting_can_acknowledge_before_the_inactive_catalog() {
     let config_dir = tempfile::tempdir().unwrap();
     let marker = config_dir.path().join("catalog-started");
