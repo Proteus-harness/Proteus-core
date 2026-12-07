@@ -22,13 +22,12 @@ impl AgentRuntime {
     pub(crate) async fn apply_bound_model_configuration<F, Fut>(
         &self,
         model: &ModelRef,
-        reasoning: &ReasoningConfig,
         stream: bool,
         commit: F,
     ) -> Result<bool>
     where
         F: FnOnce(Arc<super::RuntimeSnapshot>) -> Fut,
-        Fut: std::future::Future<Output = Result<()>>,
+        Fut: std::future::Future<Output = Result<ReasoningConfig>>,
     {
         let _guard = self.services.reload_lock.lock().await;
         let state = self.capture_execution_snapshot(None).await;
@@ -42,7 +41,7 @@ impl AgentRuntime {
             return Ok(false);
         }
         let tools = state.runtime.registry.tools_for_model(Some(model))?;
-        commit(state.runtime).await?;
+        let reasoning = commit(state.runtime).await?;
         let mut state = self.services.execution_state.write().await;
         state.model_ref = Some(model.clone());
         state.reasoning = reasoning.clone();
@@ -52,7 +51,7 @@ impl AgentRuntime {
             provider: model.provider.clone(),
             model: model.model.clone(),
             stream,
-            reasoning: reasoning.clone(),
+            reasoning,
         });
         Ok(true)
     }

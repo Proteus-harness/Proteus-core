@@ -98,7 +98,9 @@ pub(super) async fn prepare_saved(
     baseline: &AppConfig,
     selected: &Configuration,
 ) -> Result<PreparedAssembly> {
-    prepare_with_admission(server, baseline, selected, Admission::Restore).await
+    prepare_with_admission(server, baseline, selected, Admission::Restore, None)
+        .await
+        .map(|(assembly, _)| assembly)
 }
 
 async fn prepare_with_admission(
@@ -106,7 +108,8 @@ async fn prepare_with_admission(
     baseline: &AppConfig,
     selected: &Configuration,
     admission: Admission,
-) -> Result<PreparedAssembly> {
+    preferred_effort: Option<&Option<String>>,
+) -> Result<(PreparedAssembly, Configuration)> {
     // The caller may choose only a route configured for this session. Rebinding a
     // different adapter requires a real assembly, never just a changed ModelRef.
     let alias = baseline
@@ -144,8 +147,15 @@ async fn prepare_with_admission(
     });
     let assembly =
         prepare_assembly(effective.into(), &server.cwd, server.config_path.as_deref()).await?;
-    validate(assembly.registry(), baseline, selected, admission).await?;
-    Ok(assembly)
+    let selected = validate(
+        assembly.registry(),
+        baseline,
+        selected,
+        admission,
+        preferred_effort,
+    )
+    .await?;
+    Ok((assembly, selected))
 }
 
 async fn validate(
@@ -153,7 +163,8 @@ async fn validate(
     baseline: &AppConfig,
     selected: &Configuration,
     admission: Admission,
-) -> Result<()> {
+    preferred_effort: Option<&Option<String>>,
+) -> Result<Configuration> {
     ensure!(
         !selected.model.provider.trim().is_empty() && !selected.model.model.trim().is_empty(),
         "model provider and name must not be empty"
@@ -194,6 +205,7 @@ async fn validate(
             .cached_model_catalog(&selected.model.provider)
             .flatten(),
     };
+    let mut selected = selected.clone();
     match catalog {
         Some(catalog) => {
             let entry = catalog
@@ -204,6 +216,13 @@ async fn validate(
                         && (!matches!(admission, Admission::Picker) || !entry.hidden)
                 })
                 .ok_or(ModelAbsentFromCatalog)?;
+            if let Some(effort) = preferred_effort.filter(|effort| {
+                effort
+                    .as_ref()
+                    .is_none_or(|effort| entry.reasoning_efforts.contains(effort))
+            }) {
+                selected.reasoning.effort.clone_from(effort);
+            }
             if let Some(effort) = &selected.reasoning.effort {
                 ensure!(
                     entry.reasoning_efforts.contains(effort),
@@ -228,18 +247,31 @@ async fn validate(
                     "selected model is absent from the configured provider models"
                 );
             }
+            // With no declarations, the configuration doesn't restrict effort.
+            let allowed = |effort: &str| {
+                let mut options = profiles
+                    .clone()
+                    .flat_map(|profile| &profile.reasoning_efforts);
+                options
+                    .next()
+                    .is_none_or(|first| first == effort || options.any(|item| item == effort))
+            };
+            if let Some(effort) =
+                preferred_effort.filter(|effort| effort.as_deref().is_none_or(allowed))
+            {
+                selected.reasoning.effort.clone_from(effort);
+            }
             if let Some(effort) = &selected.reasoning.effort {
-                // Only the fallback uses local declarations. No declarations
-                // means the configuration doesn't restrict the effort.
-                let mut allowed = profiles.flat_map(|profile| &profile.reasoning_efforts);
                 ensure!(
-                    allowed
-                        .next()
-                        .is_none_or(|first| first == effort || allowed.any(|item| item == effort)),
+                    allowed(effort),
                     "unsupported configured reasoning effort {effort:?}"
                 );
             }
         }
+    }
+    if preferred_effort.is_some() && selected.reasoning.effort.as_deref() == Some("none") {
+        selected.reasoning.summary = false;
+        selected.reasoning.budget_tokens = None;
     }
     if let Some(capabilities) = registry.model_capabilities(&selected.model)? {
         ensure!(
@@ -247,7 +279,7 @@ async fn validate(
             "selected model does not support reasoning configuration"
         );
     }
-    Ok(())
+    Ok(selected)
 }
 
 impl AppServerHandle {
@@ -350,52 +382,31 @@ async fn apply(
         );
     }
     let mut transition = server.settings_transition.lock().await;
-    let mut restored_choice = None;
-    let previous = if matches!(admission, Admission::Picker) {
-        let (snapshot, current, reasoning, _) = server.runtime.configuration_view().await;
-        if let Some(effort) = transition.get(&selected.model)
-            && effort.as_ref().is_none_or(|effort| {
-                let model = &selected.model;
-                let registry = &snapshot.registry;
-                matches!(registry.cached_model_catalog(&model.provider), Some(None))
-                    || registry
-                        .last_model_catalog(&model.provider)
-                        .is_some_and(|catalog| {
-                            catalog.models.iter().any(|entry| {
-                                entry.id == model.model && entry.reasoning_efforts.contains(effort)
-                            })
-                        })
-            })
-        {
-            let mut choice = selected.clone();
-            choice.reasoning.effort.clone_from(effort);
-            if choice.reasoning.effort.as_deref() == Some("none") {
-                choice.reasoning.summary = false;
-                choice.reasoning.budget_tokens = None;
-            }
-            restored_choice = Some(choice);
-        }
-        current
+    let (previous, preferred_effort) = if matches!(admission, Admission::Picker) {
+        let (_, current, reasoning, _) = server.runtime.configuration_view().await;
+        let previous = current
             .filter(|model| model != &selected.model)
-            .map(|model| (model, reasoning.effort))
+            .map(|model| (model, reasoning.effort));
+        (previous, transition.get(&selected.model))
     } else {
-        None
+        (None, None)
     };
-    let selected = restored_choice.as_ref().unwrap_or(selected);
     if server
         .runtime
-        .apply_bound_model_configuration(
-            &selected.model,
-            &selected.reasoning,
-            selected.stream,
-            |snapshot| async move {
-                validate(&snapshot.registry, baseline, selected, admission).await?;
-                if write {
-                    persist(server, selected).await?;
-                }
-                Ok(())
-            },
-        )
+        .apply_bound_model_configuration(&selected.model, selected.stream, |snapshot| async move {
+            let selected = validate(
+                &snapshot.registry,
+                baseline,
+                selected,
+                admission,
+                preferred_effort,
+            )
+            .await?;
+            if write {
+                persist(server, &selected).await?;
+            }
+            Ok(selected.reasoning)
+        })
         .await?
     {
         if let Some((model, effort)) = previous {
@@ -404,7 +415,8 @@ async fn apply(
         return Ok(());
     }
     let behavior = super::session_behavior::effective(server, baseline).await;
-    let assembly = prepare_with_admission(server, &behavior, selected, admission).await?;
+    let (assembly, selected) =
+        prepare_with_admission(server, &behavior, selected, admission, preferred_effort).await?;
     let snapshot = SessionConfigSnapshot::from_runtime_config(
         assembly.plan().config(),
         assembly.registry(),
@@ -423,7 +435,7 @@ async fn apply(
             Some(reasoning),
             || async {
                 if write {
-                    persist(server, selected).await?;
+                    persist(server, &selected).await?;
                 }
                 Ok(())
             },
