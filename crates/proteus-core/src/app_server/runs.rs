@@ -337,6 +337,11 @@ impl AppServerHandle {
             if let Some(mut previous_cleanup) = previous_cleanup {
                 let _ = previous_cleanup.wait_for(|done| *done).await;
             }
+            // Cache publication authenticates its source against the journal.
+            // Let the existing refresh publish its verified base before this
+            // run appends to that source. Execution still validates independently
+            // if display recovery failed.
+            let _ = server.wait_for_display_refresh().await;
             let capture_display = server.events.projects_transcript();
             // Keep the runtime reservation until its terminal state has been
             // published. The next user message can then be echoed immediately.

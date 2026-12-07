@@ -418,7 +418,13 @@ impl AppServerHandle {
     }
 
     async fn read_transcript(&self) -> Result<FullTranscript> {
-        self.wait_for_display_refresh().await?;
+        if self
+            .events
+            .completed_history()
+            .is_some_and(|history| history.provisional)
+        {
+            self.wait_for_display_refresh().await?;
+        }
         let parts = self.events.transcript_parts()?;
         if parts.history.provisional {
             let store = self
@@ -446,15 +452,9 @@ impl AppServerHandle {
 
     async fn wait_for_display_refresh(&self) -> Result<()> {
         if let Some(mut refresh) = self.display_refresh.clone()
-            && self
-                .events
-                .completed_history()
-                .is_some_and(|history| history.provisional)
+            && let Some(Err(error)) = refresh.wait_for(Option::is_some).await?.as_ref()
         {
-            let status = refresh.wait_for(Option::is_some).await?;
-            if let Some(Err(error)) = status.as_ref() {
-                anyhow::bail!("{error}");
-            }
+            anyhow::bail!("{error}");
         }
         Ok(())
     }
@@ -929,13 +929,10 @@ impl AgentAppServer {
             approval_timeout,
         );
 
-        let (refresh_ready, display_refresh) =
-            if matches!(display_restore, Some(crate::core::DisplayRestore::Preview)) {
-                let (ready, refresh) = tokio::sync::watch::channel(None);
-                (Some(ready), Some(refresh))
-            } else {
-                (None, None)
-            };
+        let (refresh_ready, display_refresh) = display_restore
+            .as_ref()
+            .map(|_| tokio::sync::watch::channel(None))
+            .unzip();
         let storage = runtime.session_storage();
         let handle = AppServerHandle {
             inner: Arc::new(AppServerState {
@@ -964,12 +961,12 @@ impl AgentAppServer {
         #[cfg(feature = "memory-diagnostics")]
         crate::memory_diagnostics::point("startup.runtime.settings_ready", &[]);
         profile_watch::start(&handle).await;
-        if let Some(restore) = display_restore {
+        if let Some((restore, ready)) = display_restore.zip(refresh_ready) {
             let source = match restore {
                 crate::core::DisplayRestore::Cached(source) => Some(source),
                 crate::core::DisplayRestore::Preview => None,
             };
-            read_model::refresh_in_background(&handle, source, refresh_ready);
+            read_model::refresh_in_background(&handle, source, ready);
         }
         Ok(handle)
     }

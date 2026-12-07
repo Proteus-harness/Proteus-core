@@ -54,6 +54,124 @@ async fn start(
 }
 
 #[tokio::test]
+async fn cold_first_send_reuses_the_display_refresh_as_its_projection_base() {
+    use crate::contracts::{
+        SessionStorage, SessionStorageRequest as Request, SessionStorageResponse as Response,
+    };
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    struct PausedPublication {
+        inner: crate::core::StorageService,
+        pause: Mutex<Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>>,
+        display_opens: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionStorage for PausedPublication {
+        fn supports_display_projection(&self) -> bool {
+            self.inner.supports_display_projection()
+        }
+
+        fn supports_display_tail(&self) -> bool {
+            self.inner.supports_display_tail()
+        }
+
+        async fn execute(&self, request: Request) -> Result<Response> {
+            self.inner.execute(request).await
+        }
+
+        fn execute_blocking(&self, request: Request) -> Result<Response> {
+            if matches!(request, Request::OpenDisplaySnapshot { .. }) {
+                self.display_opens.fetch_add(1, Ordering::SeqCst);
+            }
+            if matches!(request, Request::WriteCache { .. }) {
+                let pause = self.pause.lock().unwrap().take();
+                if let Some((entered, resume)) = pause {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            }
+            self.inner.execute_blocking(request)
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let inner = crate::test_support::storage(cwd.path());
+    let (entered, publication_paused) = oneshot::channel();
+    let (resume, paused) = mpsc::channel();
+    let storage = Arc::new(PausedPublication {
+        inner,
+        pause: Mutex::new(Some((entered, paused))),
+        display_opens: AtomicUsize::new(0),
+    });
+    let store = SessionStore::new(
+        storage.clone(),
+        root.path(),
+        cwd.path(),
+        new_session_id(),
+    )
+    .unwrap();
+    store
+        .append_history(
+            new_thread_id(),
+            None,
+            &[CanonicalMessage::text(MessageRole::User, "old user input")],
+        )
+        .await
+        .unwrap();
+    let dir = store.session_dir().to_owned();
+    let journal = store.journal_path();
+    let before = std::fs::read(&journal).unwrap();
+    drop(store);
+
+    let prepared = crate::core::PreparedSession::from_dir_for_http(storage.clone(), dir).unwrap();
+    let server = crate::app_server::AgentAppServer::launch_prepared_with_storage(
+        finalization_config().into(),
+        cwd.path().into(),
+        Some(&root.path().join("config.toml")),
+        prepared,
+        storage.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    bounded(publication_paused).await.unwrap();
+    let mut events = server.subscribe();
+    let first = start(&server, "first", "first input after reopening").await;
+    assert!(server.events.has_unstarted_input());
+    let started = async {
+        loop {
+            if let AppServerEvent::Runtime { envelope } = events.recv().await.unwrap()
+                && matches!(envelope.event, Event::TurnStarted { .. })
+            {
+                break;
+            }
+        }
+    };
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), started)
+            .await
+            .is_err(),
+        "a turn started while the validated display was still being written"
+    );
+    assert_eq!(std::fs::read(&journal).unwrap(), before);
+    resume.send(()).unwrap();
+    bounded(first).await.unwrap().unwrap();
+    assert_eq!(storage.display_opens.load(Ordering::SeqCst), 1);
+    let rows = server.transcript().await.unwrap();
+    assert_eq!(
+        rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+        ["old user input", "first input after reopening", "completed"]
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn next_input_is_acknowledged_while_the_previous_display_is_still_saving() {
     let root = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();

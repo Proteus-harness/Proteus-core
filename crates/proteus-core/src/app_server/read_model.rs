@@ -229,7 +229,7 @@ pub(super) type DisplayRefresh =
 pub(super) fn refresh_in_background(
     server: &AppServerHandle,
     cached_source: Option<crate::core::session_read_cache::SourceFingerprint>,
-    ready: Option<tokio::sync::watch::Sender<Option<Result<(), std::sync::Arc<str>>>>>,
+    ready: tokio::sync::watch::Sender<Option<Result<(), std::sync::Arc<str>>>>,
 ) {
     let server = server.clone();
     let Some(baseline) = server.events.completed_history() else {
@@ -258,14 +258,12 @@ pub(super) fn refresh_in_background(
             Ok(())
         }
         .await;
-        if let Some(ready) = ready {
-            ready.send_replace(Some(
-                result
-                    .as_ref()
-                    .map(|_| ())
-                    .map_err(|error| format!("{error:#}").into()),
-            ));
-        }
+        ready.send_replace(Some(
+            result
+                .as_ref()
+                .map(|_| ())
+                .map_err(|error| format!("{error:#}").into()),
+        ));
         if let Err(error) = result {
             let message = format!("Не удалось обновить сохранённую историю: {error:#}");
             eprintln!("warning: {message}");
