@@ -144,6 +144,12 @@ impl RuntimeRegistry {
             .last_model_catalog(&self.cwd)
     }
 
+    pub(crate) fn preload_model_catalog(&self, provider: &str) {
+        if let Some(export) = self.model_exports.get(provider) {
+            export.preload_model_catalog(&self.cwd);
+        }
+    }
+
     pub(crate) async fn model_catalog_for_choice(
         &self,
         provider: &str,

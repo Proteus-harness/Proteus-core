@@ -143,10 +143,33 @@ impl super::AppServerHandle {
             cached_inactive_model_options, inactive_model_options, local_model_options,
             selection_summary,
         };
+        if matches!(catalog, CatalogScope::Local) {
+            let snapshot = snapshot.clone();
+            let mut providers = config
+                .providers
+                .values()
+                .map(|profile| profile.provider.clone())
+                .collect::<std::collections::BTreeSet<_>>();
+            providers.extend(model_ref.iter().map(|model| model.provider.clone()));
+            let _ = tokio::task::spawn_blocking(move || {
+                for provider in providers {
+                    snapshot.registry.preload_model_catalog(&provider);
+                }
+            })
+            .await;
+        }
+        let active_catalog = |result: anyhow::Result<_>| {
+            result.or_else(|error| {
+                model_ref
+                    .as_ref()
+                    .and_then(|model| snapshot.registry.last_model_catalog(&model.provider))
+                    .map(Some)
+                    .ok_or(error)
+            })
+        };
         let mut catalog_pending = false;
         let (mut selection, inactive_options) = match catalog {
-            CatalogScope::Local => local_model_options(config, &model_ref, &reasoning),
-            CatalogScope::Cached => {
+            CatalogScope::Local | CatalogScope::Cached => {
                 let (local, inactive) = local_model_options(config, &model_ref, &reasoning);
                 let inactive = cached_inactive_model_options(inactive, &snapshot.registry);
                 match model_ref.as_ref().and_then(|model| {
@@ -174,7 +197,7 @@ impl super::AppServerHandle {
                 let (_, inactive) = local_model_options(config, &model_ref, &reasoning);
                 let active = snapshot.registry.interactive_model_catalog().await;
                 (
-                    selection_summary(config, &model_ref, &reasoning, active),
+                    selection_summary(config, &model_ref, &reasoning, active_catalog(active)),
                     inactive,
                 )
             }
@@ -184,7 +207,7 @@ impl super::AppServerHandle {
                     inactive_model_options(config, model_ref.as_ref(), &snapshot.registry),
                 );
                 (
-                    selection_summary(config, &model_ref, &reasoning, active),
+                    selection_summary(config, &model_ref, &reasoning, active_catalog(active)),
                     inactive,
                 )
             }

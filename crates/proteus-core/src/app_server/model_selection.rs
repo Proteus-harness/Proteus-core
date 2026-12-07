@@ -122,17 +122,18 @@ pub(super) async fn inactive_model_options(
     );
     let deadline = Instant::now() + INACTIVE_CATALOG_LIMIT;
     let lookup = |(provider, configured)| async move {
-        if Instant::now() >= deadline {
-            return None;
+        if Instant::now() < deadline
+            && let Ok(Ok(catalog)) = timeout_at(
+                deadline,
+                registry.interactive_inactive_model_catalog(provider),
+            )
+            .await
+        {
+            return Some((provider, configured, catalog));
         }
-        let catalog = timeout_at(
-            deadline,
-            registry.interactive_inactive_model_catalog(provider),
-        )
-        .await
-        .ok()?
-        .ok()?;
-        Some((provider, configured, catalog))
+        registry
+            .last_model_catalog(provider)
+            .map(|catalog| (provider, configured, Some(catalog)))
     };
     let mut groups = groups.into_iter();
     let mut lookups = FuturesOrdered::new();
