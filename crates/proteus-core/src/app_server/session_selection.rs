@@ -1,5 +1,6 @@
 //! Small user preferences, separate from canonical history and shared profiles.
 use std::{
+    collections::VecDeque,
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
@@ -16,6 +17,28 @@ use crate::{
 
 const FILE: &str = "model-selection.json";
 const MAX_BYTES: u64 = 16 * 1024;
+
+/// The session remembers the effort of models it has switched away from.
+#[derive(Default)]
+pub(super) struct ModelEfforts(VecDeque<(ModelRef, Option<String>)>);
+
+impl ModelEfforts {
+    pub(super) fn get(&self, model: &ModelRef) -> Option<&Option<String>> {
+        self.0
+            .iter()
+            .find(|(key, _)| key == model)
+            .map(|(_, effort)| effort)
+    }
+
+    pub(super) fn remember(&mut self, model: ModelRef, effort: Option<String>) {
+        const MAX_MODELS: usize = 64;
+        self.0.retain(|(key, _)| key != &model);
+        if self.0.len() == MAX_MODELS {
+            self.0.pop_front();
+        }
+        self.0.push_back((model, effort));
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -262,22 +285,37 @@ impl super::AppServerHandle {
     pub(super) async fn update_selection(&self, update: SelectionUpdate) -> Result<()> {
         let server = self.clone();
         tokio::spawn(async move {
-            let _transition = server.settings_transition.lock().await;
+            let mut transition = server.settings_transition.lock().await;
             match update {
                 SelectionUpdate::Model {
                     model,
                     expected_provider,
                 } => {
+                    let (_, previous, reasoning, _) = server.runtime.configuration_view().await;
+                    let target = previous
+                        .as_ref()
+                        .map(|previous| ModelRef::new(&previous.provider, model.trim()));
+                    let preferred = target
+                        .as_ref()
+                        .filter(|target| Some(*target) != previous.as_ref())
+                        .and_then(|target| transition.get(target));
                     server
                         .runtime
                         .set_model_name_with_commit(
                             model,
                             expected_provider.as_deref(),
+                            preferred,
                             |config, model, reasoning| {
                                 server.persist_selection(config, model, reasoning)
                             },
                         )
-                        .await
+                        .await?;
+                    if let Some(previous) =
+                        previous.filter(|previous| Some(previous) != target.as_ref())
+                    {
+                        transition.remember(previous, reasoning.effort);
+                    }
+                    Ok(())
                 }
                 SelectionUpdate::ReasoningEnabled(enabled) => {
                     server

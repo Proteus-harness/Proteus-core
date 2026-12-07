@@ -950,7 +950,7 @@ impl AgentAppServer {
                 message_admission: Mutex::new(()),
                 profile_stop: CancellationToken::new(),
                 profile_error: Mutex::new(None),
-                settings_transition: Mutex::new(()),
+                settings_transition: Mutex::default(),
                 behavior: RwLock::new(Default::default()),
                 fresh_http_session,
             }),

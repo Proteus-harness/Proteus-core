@@ -16,7 +16,7 @@ use crate::{
 const FILE: &str = "model-configuration.json";
 const MAX_BYTES: u64 = 16 * 1024;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Configuration {
     binding: String,
@@ -349,7 +349,39 @@ async fn apply(
             "profile changed during model configuration; retry selection"
         );
     }
-    let _transition = server.settings_transition.lock().await;
+    let mut transition = server.settings_transition.lock().await;
+    let mut restored_choice = None;
+    let previous = if matches!(admission, Admission::Picker) {
+        let (snapshot, current, reasoning, _) = server.runtime.configuration_view().await;
+        if let Some(effort) = transition.get(&selected.model)
+            && effort.as_ref().is_none_or(|effort| {
+                let model = &selected.model;
+                let registry = &snapshot.registry;
+                matches!(registry.cached_model_catalog(&model.provider), Some(None))
+                    || registry
+                        .last_model_catalog(&model.provider)
+                        .is_some_and(|catalog| {
+                            catalog.models.iter().any(|entry| {
+                                entry.id == model.model && entry.reasoning_efforts.contains(effort)
+                            })
+                        })
+            })
+        {
+            let mut choice = selected.clone();
+            choice.reasoning.effort.clone_from(effort);
+            if choice.reasoning.effort.as_deref() == Some("none") {
+                choice.reasoning.summary = false;
+                choice.reasoning.budget_tokens = None;
+            }
+            restored_choice = Some(choice);
+        }
+        current
+            .filter(|model| model != &selected.model)
+            .map(|model| (model, reasoning.effort))
+    } else {
+        None
+    };
+    let selected = restored_choice.as_ref().unwrap_or(selected);
     if server
         .runtime
         .apply_bound_model_configuration(
@@ -366,6 +398,9 @@ async fn apply(
         )
         .await?
     {
+        if let Some((model, effort)) = previous {
+            transition.remember(model, effort);
+        }
         return Ok(());
     }
     let behavior = super::session_behavior::effective(server, baseline).await;
@@ -394,6 +429,9 @@ async fn apply(
             },
         )
         .await?;
+    if let Some((model, effort)) = previous {
+        transition.remember(model, effort);
+    }
     let _ = server.events.send(AppServerEvent::ModulesReloaded {
         old_epoch: report.old_epoch,
         new_epoch: report.new_epoch,

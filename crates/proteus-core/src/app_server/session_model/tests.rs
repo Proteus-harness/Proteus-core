@@ -38,6 +38,43 @@ fn reasoning() -> ReasoningConfig {
     ReasoningConfig::new(Some("high".into()), true).with_budget_tokens(Some(73))
 }
 
+#[tokio::test]
+async fn returning_to_a_model_restores_its_effort_after_same_and_cross_provider_switches() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut baseline = config();
+    for provider in ["first", "second"] {
+        let catalog = &mut baseline
+            .module_config
+            .get_mut("model")
+            .unwrap()
+            .get_mut(provider)
+            .unwrap()["catalog"];
+        catalog["models"][1]["reasoning_efforts"] = json!([]);
+        catalog["models"][1]["default_reasoning_effort"] = serde_json::Value::Null;
+    }
+    let server = launch(baseline, root.path(), cwd.path()).await;
+    server
+        .set_reasoning_effort(Some("high".into()))
+        .await
+        .unwrap();
+    for target in [
+        ModelRef::new("first", "first-other"),
+        ModelRef::new("second", "second-other"),
+    ] {
+        select(&server, target).await.unwrap();
+        assert!(server.runtime.reasoning().await.effort.is_none());
+        select(&server, ModelRef::new("first", "first-default"))
+            .await
+            .unwrap();
+        assert_eq!(
+            server.runtime.reasoning().await.effort.as_deref(),
+            Some("high")
+        );
+    }
+    server.shutdown().await;
+}
+
 async fn launch(config: AppConfig, root: &Path, cwd: &Path) -> AppServerHandle {
     let path = root.join("agent.json");
     if !path.exists() {

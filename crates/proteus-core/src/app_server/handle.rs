@@ -30,7 +30,7 @@ pub struct AppServerState {
     pub(super) message_admission: Mutex<()>,
     pub(super) profile_stop: CancellationToken,
     pub(super) profile_error: Mutex<Option<String>>,
-    pub(super) settings_transition: Mutex<()>,
+    pub(super) settings_transition: Mutex<super::session_selection::ModelEfforts>,
     pub(super) behavior: RwLock<super::session_behavior::Selection>,
     pub(super) fresh_http_session: bool,
 }

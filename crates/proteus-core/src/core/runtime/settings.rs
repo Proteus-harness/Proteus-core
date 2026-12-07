@@ -98,7 +98,7 @@ impl AgentRuntime {
     }
 
     pub async fn set_model_name(&self, model: String) -> Result<()> {
-        self.set_model_name_with_commit(model, None, |_, _, _| async { Ok(()) })
+        self.set_model_name_with_commit(model, None, None, |_, _, _| async { Ok(()) })
             .await
     }
 
@@ -106,6 +106,7 @@ impl AgentRuntime {
         &self,
         model: String,
         expected_provider: Option<&str>,
+        preferred_effort: Option<&Option<String>>,
         commit: F,
     ) -> Result<()>
     where
@@ -161,11 +162,16 @@ impl AgentRuntime {
         model_ref.model = model.to_owned();
         let tools = snapshot.registry.tools_for_model(Some(&model_ref))?;
         let mut reasoning = admission.reasoning;
+        if let Some(effort) = preferred_effort {
+            reasoning.effort.clone_from(effort);
+        }
         if let Some(selected) = selected {
             if reasoning
                 .effort
                 .as_ref()
-                .is_none_or(|effort| !selected.reasoning_efforts.contains(effort))
+                .map_or(preferred_effort.is_none(), |effort| {
+                    !selected.reasoning_efforts.contains(effort)
+                })
             {
                 reasoning.effort = selected.default_reasoning_effort.clone();
             }
