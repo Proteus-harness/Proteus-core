@@ -1,7 +1,8 @@
 # Proteus Core
 
-Здесь живут runtime, публичные контракты, CLI и app-server. Реализации моделей,
-инструментов и хранилищ находятся в [Proteus-modules](https://github.com/Proteus-harness/Proteus-modules).
+Здесь живут ядро Proteus, публичные контракты и сервер, к которому приложение
+Desktop подключается по HTTP/SSE. `proteus` также можно запустить из терминала.
+Реализации моделей, инструментов и хранилищ находятся в [Proteus-modules](https://github.com/Proteus-harness/Proteus-modules).
 Действующее устройство и планы собраны в [указателе документации](docs/README.md).
 При изменении поведения обновляйте соответствующий справочник на русском языке.
 

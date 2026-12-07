@@ -72,7 +72,7 @@ Go preset `cheap`, сохраняя собственные workflow/tools/prompt
 - **Основное приложение:** чат, проекты, настройки и диагностика в одном окне.
 - **Расширения клиента:** значки, панели, вкладки документов и страницы
   настроек, в том числе внешние программы без пересборки приложения.
-- **CLI и редакторы:** выполнение задач из терминала и подключение
+- **Терминал и редакторы:** выполнение задач из терминала и подключение
   по Agent Client Protocol (ACP).
 - **Задачи без модели:** отдельные алгоритмы, например проверка проекта,
   могут выполняться без обращения к языковой модели.
@@ -81,12 +81,12 @@ Go preset `cheap`, сохраняя собственные workflow/tools/prompt
 
 | Репозиторий | Ответственность |
 |---|---|
-| **Proteus-core** (этот) | Core, публичные контракты, process host, HTTP/SSE и CLI |
+| **Proteus-core** (этот) | Ядро, публичные контракты, запуск модулей и HTTP/SSE-сервер для Desktop |
 | [Proteus-modules](https://github.com/Proteus-harness/Proteus-modules) | Реализации по слотам и reference executable |
 | [Proteus-desktop](https://github.com/Proteus-harness/Proteus-desktop) | Приложение GPUI и общие правила клиента |
 | [Proteus-desktop-extensions](https://github.com/Proteus-harness/Proteus-desktop-extensions) | Поставляемые по умолчанию процессные расширения приложения |
 
-Для CLI нужны Rust, Git и Python 3:
+Для установки `proteus` из исходников нужны Rust, Git и Python 3.
 
 ```bash
 git clone https://github.com/Proteus-harness/Proteus-core.git
@@ -131,7 +131,7 @@ checkout задайте `PROTEUS_MODULES_SOURCE` абсолютным путём
 Для portable-поставки на Forge используйте
 [режим сборки Desktop](https://github.com/Proteus-harness/Proteus-desktop/blob/main/BUILDING.md#сборка-с-forge).
 
-### Запуск CLI
+### Запуск из терминала
 
 ```bash
 proteus-model-pack-module auth openai_codex login
@@ -139,9 +139,9 @@ cd /path/to/project
 proteus --config codex-subscription "Расскажи о структуре этого проекта"
 ```
 
-Профили и prompts из `configs/` устанавливаются вместе с CLI. Пользовательские
-настройки и авторизация остаются в прежних местах; имя Git-репозитория их не
-меняет. `proteus` без запроса открывает интерактивный CLI.
+Профили и prompts из `configs/` устанавливаются вместе с `proteus`.
+Пользовательские настройки и авторизация остаются в прежних местах.
+`proteus` без запроса открывает интерактивный сеанс в терминале.
 При разовом запросе полученный ответ печатается перед остановкой локального
 app-server; ошибка его завершения сохраняет ответ в stdout и ненулевой exit code.
 
@@ -221,9 +221,9 @@ Core, а разрешённые операции определяются кон
 
 После установки:
 
-В CLI REPL и приложении `/help` показывает общий каталог slash-команд сборки:
-служебные `/status`, `/history`, `/clear`, `/usage`, `/model`, `/mode`,
-module-owned команды и prompt-команды профиля. В приложении `/` открывает
+В терминале и приложении `/help` показывает общий каталог команд. В него
+входят `/status`, `/history`, `/clear`, `/usage`, `/model`, `/mode`, команды
+модулей и профиля. В приложении `/` открывает
 подсказки; `//текст` отправляет буквальный `/текст` агенту.
 [Семантика и настройка](docs/guides/runtime-and-events.md#slash-команды).
 
