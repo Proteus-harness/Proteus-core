@@ -707,6 +707,7 @@ impl RemoteSessionStore {
         expected_etag: Option<String>,
         value: Option<serde_json::Value>,
     ) -> Result<Option<StorageMetadataDocument>> {
+        let reserved = self.created_root.is_some();
         self.transaction(move |writer| {
             Box::pin(async move {
                 ensure!(!writer.retired, "session writer has been retired");
@@ -742,7 +743,9 @@ impl RemoteSessionStore {
                     }
                     return Ok(document);
                 }
-                if writer.lease.is_none() {
+                // An ordinary reservation still needs its first writer to
+                // materialize the session. Resumed stores already exist.
+                if writer.lease.is_none() && !reserved {
                     return RemoteWriter::write_metadata_request(
                         &writer.service,
                         Request::CompareExchangeSessionMetadata {
