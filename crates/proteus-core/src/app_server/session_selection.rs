@@ -140,13 +140,23 @@ pub(super) fn binding_changed(previous: &AppConfig, next: &AppConfig, path: &Pat
 fn last_path(config: &AppConfig, path: &Path) -> Result<PathBuf> {
     // Exactly one value file per profile/provider alias. Route revisions affect
     // the binding stored inside, never create a growing file for each edit.
-    let key = serde_json::to_vec(&(
-        resolved_path(path)?,
-        &config.profile.name,
-        &config.active_provider,
-    ))?;
+    profile_preference_path(
+        config,
+        path,
+        "model-selections",
+        config.active_provider.as_deref(),
+    )
+}
+
+pub(super) fn profile_preference_path(
+    config: &AppConfig,
+    path: &Path,
+    directory: &str,
+    provider_alias: Option<&str>,
+) -> Result<PathBuf> {
+    let key = serde_json::to_vec(&(resolved_path(path)?, &config.profile.name, provider_alias))?;
     Ok(config_store_root(path)
-        .join("model-selections")
+        .join(directory)
         .join(format!("{}.json", sha256(&key))))
 }
 

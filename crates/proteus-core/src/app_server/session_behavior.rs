@@ -2,7 +2,7 @@
 //! every overlay definition.
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use super::{AppServerEvent, AppServerHandle, prepare_assembly};
 use crate::{
@@ -14,6 +14,19 @@ use crate::{
 const FILE: &str = "behavior-selection.json";
 const MAX_BYTES: usize = 16 * 1024;
 pub(super) const DEFAULT: &str = "_default";
+
+pub(super) enum PermissionUpdate {
+    Session(PermissionMode),
+    Remember(PermissionMode),
+    Inherit(Option<PermissionMode>),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PermissionPreference {
+    profile_default: PermissionMode,
+    mode: PermissionMode,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -146,10 +159,25 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
-    let Some(store) = server.runtime.session_store().filter(|_| invalidate) else {
+    if !invalidate {
+        return Box::pin(commit()).await;
+    }
+    persist_with_commit(server, &Selection::default(), commit).await
+}
+
+async fn persist_with_commit<F, Fut>(
+    server: &AppServerHandle,
+    selected: &Selection,
+    commit: F,
+) -> Result<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let Some(store) = server.runtime.session_store() else {
         return Box::pin(commit()).await;
     };
-    let value = selection_value(binding(server)?, &Selection::default())?;
+    let value = selection_value(binding(server)?, selected)?;
     let previous = store.read_metadata_document(FILE).await?;
     let document = store
         .compare_exchange_metadata(
@@ -175,6 +203,45 @@ where
         };
     }
     Ok(())
+}
+
+fn permission_preference_path(
+    server: &AppServerHandle,
+    baseline: &AppConfig,
+) -> Result<Option<PathBuf>> {
+    server
+        .config_path
+        .as_deref()
+        .map(|path| {
+            super::session_selection::profile_preference_path(
+                baseline,
+                path,
+                "permission-selections",
+                None,
+            )
+        })
+        .transpose()
+}
+
+async fn inherited_permission(
+    server: &AppServerHandle,
+    baseline: &AppConfig,
+) -> Result<Option<PermissionMode>> {
+    let Some(path) = permission_preference_path(server, baseline)? else {
+        return Ok(None);
+    };
+    let profile_default = baseline.permissions.mode;
+    tokio::task::spawn_blocking(move || {
+        let Some(bytes) = super::session_selection::read_bytes(&path)? else {
+            return Ok(None);
+        };
+        let saved: PermissionPreference = serde_json::from_slice(&bytes)?;
+        Ok((saved.profile_default == profile_default
+            && PermissionMode::SELECTABLE.contains(&saved.mode))
+        .then_some(saved.mode))
+    })
+    .await
+    .context("permission preference reader failed")?
 }
 
 async fn apply(server: &AppServerHandle, selected: Selection, write: bool) -> Result<()> {
@@ -260,11 +327,35 @@ impl AppServerHandle {
         .context("behavior selection task failed")?
     }
 
-    pub(super) async fn set_behavior_permission(&self, mode: PermissionMode) -> Result<()> {
+    pub(super) async fn set_behavior_permission(&self, update: PermissionUpdate) -> Result<()> {
         let server = self.clone();
         tokio::spawn(async move {
             let _transition = server.settings_transition.lock().await;
             let baseline = server.config.read().await.clone();
+            let (mode, remember) = match update {
+                PermissionUpdate::Session(mode) => (mode, false),
+                PermissionUpdate::Remember(mode) => {
+                    (mode, PermissionMode::SELECTABLE.contains(&mode))
+                }
+                PermissionUpdate::Inherit(fallback) => {
+                    let saved = match inherited_permission(&server, &baseline).await {
+                        Ok(saved) => saved,
+                        Err(error) => {
+                            eprintln!(
+                                "warning: could not restore permission preference: {error:#}"
+                            );
+                            None
+                        }
+                    };
+                    let Some(mode) = saved.or(fallback) else {
+                        return Ok(());
+                    };
+                    if server.permission_mode().await == mode {
+                        return Ok(());
+                    }
+                    (mode, false)
+                }
+            };
             let previous = server.behavior.read().await.clone();
             let mut selected = resolved(previous.clone(), &baseline);
             if baseline.modes.is_empty() {
@@ -279,7 +370,28 @@ impl AppServerHandle {
             server
                 .runtime
                 .set_permission_mode_with_commit(mode, || async {
-                    if selected != previous {
+                    if remember && let Some(path) = permission_preference_path(&server, &baseline)?
+                    {
+                        let state = PermissionPreference {
+                            profile_default: baseline.permissions.mode,
+                            mode,
+                        };
+                        let publish = || async move {
+                            tokio::task::spawn_blocking(move || {
+                                super::session_selection::atomic_write(
+                                    &path,
+                                    &serde_json::to_vec(&state)?,
+                                )
+                            })
+                            .await
+                            .context("permission preference writer failed")?
+                        };
+                        if selected != previous {
+                            persist_with_commit(&server, &selected, publish).await?;
+                        } else {
+                            publish().await?;
+                        }
+                    } else if selected != previous {
                         persist(&server, &selected).await?;
                     }
                     Ok(())

@@ -220,7 +220,9 @@ impl super::AppServerHandle {
                 .chain([PermissionMode::Auto])
                 .find(|mode| mode.as_str() == value)
                 .ok_or_else(|| InvalidSessionSetting::absent(&update.id))?;
-            return self.set_permission_mode(mode).await;
+            return self
+                .set_behavior_permission(super::session_behavior::PermissionUpdate::Remember(mode))
+                .await;
         }
         if update.id == "behavior_mode" {
             let baseline = self.config.read().await;

@@ -733,8 +733,98 @@ async fn route_delete_unsaved_live_session_removes_it_without_replacement() {
 }
 
 #[tokio::test]
+async fn fresh_desktop_chats_use_the_last_permission_choice_for_their_profile() {
+    use crate::domain::PermissionMode;
+
+    async fn select_mode(state: &HttpAppState, server: &AppServerHandle, mode: PermissionMode) {
+        let response = route_request(
+            state.clone(),
+            authed_json_request(
+                "/session/setting?catalog=local",
+                json!({
+                    "session_dir": server.session_dir_path().unwrap(),
+                    "setting": {"id": "mode", "value": mode.as_str()}
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            response_output(response).await,
+            StdioOutput::Response { ok: true, .. }
+        ));
+    }
+
+    async fn new_chat(state: &HttpAppState, source: Option<&AppServerHandle>) -> AppServerHandle {
+        let response = execute_new_session(
+            state,
+            None,
+            source.and_then(AppServerHandle::session_dir_path),
+            None,
+        )
+        .await;
+        let StdioOutput::Response {
+            ok: true,
+            output: Some(value),
+            ..
+        } = response
+        else {
+            panic!("{response:?}")
+        };
+        let opened: proteus_contracts::app_protocol::http::SessionOpened =
+            serde_json::from_value(value).unwrap();
+        assert!(
+            !opened.session_dir.exists(),
+            "inheriting a setting must leave an empty chat as a draft"
+        );
+        state
+            .server_for_session_dir(&opened.session_dir)
+            .await
+            .unwrap()
+    }
+
+    let (state, first, config_dir) = test_state().await;
+    select_mode(&state, &first, PermissionMode::FullAccess).await;
+    let second = new_chat(&state, None).await;
+    assert_eq!(second.permission_mode().await, PermissionMode::FullAccess);
+    select_mode(&state, &second, PermissionMode::Normal).await;
+    let third = new_chat(&state, Some(&first)).await;
+    assert_eq!(third.permission_mode().await, PermissionMode::Normal);
+    assert_eq!(first.permission_mode().await, PermissionMode::FullAccess);
+
+    select_mode(&state, &third, PermissionMode::Plan).await;
+    for server in [first, second, third] {
+        server.shutdown().await;
+    }
+    drop(state);
+    let config_path = config_dir.path().join("config.toml");
+    let (restarted, _) = crate::app_server::startup::launch_http_selected(
+        crate::test_model::config(),
+        config_dir.path().to_path_buf(),
+        Some(&config_path),
+        None,
+        true,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(restarted.permission_mode().await, PermissionMode::Plan);
+    assert!(!restarted.session_dir_path().unwrap().exists());
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
 async fn new_session_loads_published_profile_before_starting_components() {
     let (state, server, config_dir) = test_state().await;
+    server
+        .set_session_setting(
+            proteus_contracts::app_protocol::settings::SessionSettingUpdate {
+                id: "mode".into(),
+                value: json!("full_access"),
+            },
+        )
+        .await
+        .unwrap();
     let mut config = crate::test_model::config();
     config.permissions.mode = crate::domain::PermissionMode::Plan;
     tokio::fs::write(
@@ -760,6 +850,10 @@ async fn new_session_loads_published_profile_before_starting_components() {
         .unwrap();
     assert_eq!(
         next.config.read().await.permissions.mode,
+        crate::domain::PermissionMode::Plan
+    );
+    assert_eq!(
+        next.permission_mode().await,
         crate::domain::PermissionMode::Plan
     );
     next.shutdown().await;

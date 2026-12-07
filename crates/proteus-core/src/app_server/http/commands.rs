@@ -121,7 +121,9 @@ async fn execute_session_request(
             .await
             .map(|_| None),
         StdioRequest::SetPermissionMode { mode, .. } => server
-            .set_permission_mode(mode)
+            .set_behavior_permission(
+                crate::app_server::session_behavior::PermissionUpdate::Remember(mode),
+            )
             .await
             .map(|()| Some(json!({ "mode": mode }))),
         StdioRequest::SetModel { model, .. } => {

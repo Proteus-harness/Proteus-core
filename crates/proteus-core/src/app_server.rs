@@ -276,7 +276,8 @@ impl AppServerHandle {
     }
 
     pub async fn set_permission_mode(&self, mode: PermissionMode) -> Result<()> {
-        self.set_behavior_permission(mode).await
+        self.set_behavior_permission(session_behavior::PermissionUpdate::Session(mode))
+            .await
     }
 
     pub async fn permission_mode(&self) -> PermissionMode {
@@ -656,6 +657,9 @@ impl AgentAppServer {
         } else {
             None
         };
+        if interactive_http && resumed.is_none() {
+            return Self::launch_http_draft(config, cwd, config_path, storage, None).await;
+        }
         Box::pin(Self::launch_inner(
             config,
             cwd,
@@ -697,8 +701,9 @@ impl AgentAppServer {
         cwd: PathBuf,
         config_path: Option<&Path>,
         storage: Option<StorageService>,
+        fallback_permission: Option<PermissionMode>,
     ) -> Result<AppServerHandle> {
-        Box::pin(Self::launch_inner(
+        let server = Box::pin(Self::launch_inner(
             config,
             cwd,
             config_path,
@@ -710,7 +715,13 @@ impl AgentAppServer {
             None,
             true,
         ))
-        .await
+        .await?;
+        server
+            .set_behavior_permission(session_behavior::PermissionUpdate::Inherit(
+                fallback_permission,
+            ))
+            .await?;
+        Ok(server)
     }
 
     pub(crate) async fn launch_resumed_with_storage(

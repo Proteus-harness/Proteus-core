@@ -158,15 +158,9 @@ pub(super) async fn execute_new_session(
             cwd,
             config_path.as_deref(),
             state.storage.clone(),
+            permission_mode,
         )
         .await?;
-        // Inherit the source session override without changing the published
-        // profile that config saves and unrelated reloads use as their baseline.
-        if let Some(mode) = permission_mode
-            && mode != next.permission_mode().await
-        {
-            next.set_permission_mode(mode).await?;
-        }
         state.remember_server(next.clone()).await;
         session_opened(state, &next).await
     }

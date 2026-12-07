@@ -293,6 +293,7 @@ async fn route_history_can_read_requested_cold_session_without_changing_live_reg
         cwd.path().to_path_buf(),
         Some(&config_path),
         Some(faults.wrap(saved_store.service.clone())),
+        None,
     )
     .await
     .expect("app server");
