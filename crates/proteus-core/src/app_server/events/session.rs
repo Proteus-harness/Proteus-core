@@ -335,7 +335,7 @@ impl AppEventPublisher {
     pub(in crate::app_server) fn finish_run_progress(&self, history: Result<CompletedTranscript>) {
         let mut view = self.0.view.lock().expect("session view lock");
         view.seq = view.seq.checked_add(1).expect("session sequence");
-        if view.progress.has_unstarted_input() {
+        if view.progress.turn_identity().is_none() && view.progress.has_unstarted_input() {
             // Admission echoed the input, but execution failed before TurnStarted
             // could consume it. Keep that non-durable row and the last validated
             // prefix; a corrupt/locked resume must still publish its terminal
@@ -343,7 +343,7 @@ impl AppEventPublisher {
             // this input, while explicit clear_history uses finish_progress.
             return;
         }
-        view.progress.finish_parent_turn();
+        view.progress.finish_started_turn();
         view.history = history
             .map(Arc::new)
             .map_err(|error| Arc::new(format!("{error:#}")));

@@ -220,11 +220,15 @@ impl TurnProgress {
     }
 
     pub(super) fn finish_parent_turn(&mut self) {
-        self.clear_turn_rows();
-        self.turn_id = None;
+        self.finish_started_turn();
         self.submitted = None;
         self.submitted_at = None;
         self.submitted_images.clear();
+    }
+
+    pub(super) fn finish_started_turn(&mut self) {
+        self.clear_turn_rows();
+        self.turn_id = None;
     }
 
     pub(super) fn thread_id(&self) -> Option<ThreadId> {

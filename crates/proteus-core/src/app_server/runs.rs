@@ -24,15 +24,16 @@ mod tests;
 
 #[derive(Default)]
 pub(super) struct RunRegistry {
-    // Ownership outlives the visible run while a canceled turn's display
-    // projection is refreshed. Shutdown still waits for its cleanup.
     active: Option<RunningRun>,
+    // A new run can be admitted while its predecessor refreshes the display.
+    // Its execution and any removal of session files still wait for that task.
+    cleanup: Option<watch::Receiver<bool>>,
     last: Option<AppRun>,
     closed: bool,
     operations: std::collections::HashMap<String, StandaloneOperation>,
     worker_idle_since: Option<watch::Sender<Option<Instant>>>,
     #[cfg(test)]
-    pause_cancel_cleanup: Option<oneshot::Receiver<()>>,
+    pause_display_cleanup: Option<oneshot::Receiver<()>>,
 }
 
 pub(super) struct RunningRun {
@@ -65,7 +66,7 @@ impl RunRegistry {
     }
 
     fn is_idle(&self) -> bool {
-        !self.closed && self.active.is_none() && self.operations.is_empty()
+        !self.closed && self.active.is_none() && self.cleanup.is_none() && self.operations.is_empty()
     }
 
     fn publish_worker_idle(&self) {
@@ -198,7 +199,7 @@ impl AppServerHandle {
         if runs.closed {
             return Err(anyhow!("session is shutting down"));
         }
-        if runs.active.is_some() || !runs.operations.is_empty() {
+        if !runs.is_idle() {
             return Err(anyhow!("cannot clear history while a run is active"));
         }
         self.runtime.clear_history().await?;
@@ -317,6 +318,7 @@ impl AppServerHandle {
         };
         let options = reserved.options();
         let (settled_tx, settled) = watch::channel(false);
+        let previous_cleanup = runs.cleanup.clone();
         runs.active = Some(RunningRun {
             info: AppRun {
                 run_id: run_id.clone(),
@@ -325,18 +327,21 @@ impl AppServerHandle {
                 error: None,
             },
             cancellation: cancellation.clone(),
-            settled,
+            settled: settled.clone(),
             is_command: false,
         });
         runs.publish(self);
         let (tx, rx) = oneshot::channel();
         let server = self.clone();
         tokio::spawn(async move {
+            if let Some(mut previous_cleanup) = previous_cleanup {
+                let _ = previous_cleanup.wait_for(|done| *done).await;
+            }
             let capture_display = server.events.projects_transcript();
             // Keep the runtime reservation until its terminal state has been
-            // published under the admission lock. A new send cannot overtake it.
+            // published. The next user message can then be echoed immediately.
             let unsettled = &server;
-            let mut completion = server
+            let completion = server
                 .runtime
                 .run_reserved_completion_notifying(
                     reserved,
@@ -348,37 +353,11 @@ impl AppServerHandle {
                     },
                 )
                 .await;
-            // Keep the finalization guard through the projection. The next
-            // send can wait safely even after the canceled run becomes idle
-            // in the UI, and the displayed rows keep their current owner.
-            let history = if capture_display {
-                let display = completion
-                    .as_mut()
-                    .ok()
-                    .and_then(|result| result.display.take());
-                Some(completed_transcript_from_commit(server.runtime.clone(), display).await)
-            } else {
-                None
-            };
             let mut runs = server.runs.lock().await;
             let canceled_was_published = runs
                 .active
                 .as_ref()
                 .is_some_and(|run| run.info.status == AppRunStatus::Canceled);
-            if let Some(history) = history {
-                match history {
-                    Err(error) if canceled_was_published => {
-                        // Keep the validated prefix and stopped live rows
-                        // readable until a later refresh can replace both.
-                        let _ = server.events.send(AppServerEvent::Error {
-                            message: format!(
-                                "Не удалось обновить историю после остановки. {error:#}"
-                            ),
-                        });
-                    }
-                    history => server.events.finish_run_progress(history),
-                }
-            }
             // The asynchronous HTTP send normally has no remaining reply
             // receiver. Its terminal event can own the output directly.
             let result = server.publish_turn_completion(completion, !tx.is_closed());
@@ -397,6 +376,7 @@ impl AppServerHandle {
                 }
             };
             runs.active = None;
+            runs.cleanup = capture_display.then_some(settled);
             runs.last = Some(AppRun {
                 run_id,
                 options,
@@ -405,11 +385,43 @@ impl AppServerHandle {
             });
             if canceled_was_published {
                 runs.publish_worker_idle();
-                server.events.drain_child_bindings();
             } else {
                 runs.publish(&server);
             }
-            let snapshot = server.events.publish_snapshot();
+            #[cfg(test)]
+            let pause = runs.pause_display_cleanup.take();
+            drop(runs);
+
+            let snapshot = if capture_display {
+                #[cfg(test)]
+                if let Some(pause) = pause {
+                    let _ = pause.await;
+                }
+                let display = server.runtime.finish_run_display().await;
+                let history =
+                    completed_transcript_from_commit(server.runtime.clone(), display).await;
+                let mut runs = server.runs.lock().await;
+                match history {
+                    Err(error) if canceled_was_published => {
+                        // A later refresh can replace the readable prefix and live rows.
+                        let _ = server.events.send(AppServerEvent::Error {
+                            message: format!(
+                                "Не удалось обновить историю после остановки. {error:#}"
+                            ),
+                        });
+                    }
+                    history => server.events.finish_run_progress(history),
+                }
+                if canceled_was_published {
+                    server.events.drain_child_bindings();
+                }
+                let snapshot = server.events.publish_snapshot();
+                runs.cleanup = None;
+                runs.publish_worker_idle();
+                snapshot
+            } else {
+                Ok(())
+            };
             let result = if canceled_was_published {
                 if let Err(error) = snapshot {
                     eprintln!("warning: stopped turn snapshot could not be published: {error:#}");
@@ -418,7 +430,6 @@ impl AppServerHandle {
             } else {
                 snapshot.and(result)
             };
-            drop(runs);
             settled_tx.send_replace(true);
             if let Some(reply) = result.transpose() {
                 let _ = tx.send(reply);
@@ -436,14 +447,6 @@ impl AppServerHandle {
         run.info.status = AppRunStatus::Canceled;
         run.info.error = Some(error);
         runs.publish(self);
-        #[cfg(test)]
-        {
-            let pause = runs.pause_cancel_cleanup.take();
-            drop(runs);
-            if let Some(pause) = pause {
-                let _ = pause.await;
-            }
-        }
     }
 
     pub(super) async fn cancel_run(&self, target_id: &str) -> Result<()> {
@@ -456,6 +459,12 @@ impl AppServerHandle {
             run.cancellation.cancel();
         } else if let Some(operation) = runs.operations.get(target_id) {
             operation.cancellation.cancel();
+        } else if runs.cleanup.is_some()
+            && runs.last.as_ref().is_some_and(|run| {
+                run.run_id == target_id && run.status == AppRunStatus::Canceled
+            })
+        {
+            return Ok(());
         } else {
             anyhow::bail!("unknown or completed run id for session: {target_id}");
         }
@@ -474,7 +483,7 @@ impl AppServerHandle {
         let (settled_tx, settled) = watch::channel(false);
         let mut runs = self.runs.lock().await;
         anyhow::ensure!(
-            !runs.closed && runs.active.is_none(),
+            !runs.closed && runs.active.is_none() && runs.cleanup.is_none(),
             "commands require an idle session"
         );
         anyhow::ensure!(
@@ -542,6 +551,7 @@ impl AppServerHandle {
                 }
                 settled.push(run.settled.clone());
             }
+            settled.extend(runs.cleanup.iter().cloned());
             runs.publish(self);
             settled
         };

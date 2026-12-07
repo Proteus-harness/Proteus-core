@@ -104,9 +104,13 @@ impl AgentRuntime {
         cancellation: CancellationToken,
         capture_display: bool,
     ) -> Result<ReservedRunCompletion> {
-        self.run_reserved_completion_notifying(reserved, cancellation, capture_display, |_| async {
-        })
-        .await
+        let completion = self
+            .run_reserved_completion_notifying(reserved, cancellation, capture_display, |_| async {})
+            .await?;
+        if capture_display {
+            self.finish_run_display().await;
+        }
+        Ok(completion)
     }
 
     pub(crate) async fn run_reserved_completion_notifying<F>(
@@ -197,16 +201,23 @@ impl AgentRuntime {
             // cleanup can still take time on a long journal.
             on_canceled(error).await;
         }
-        let display = match store {
+        if !capture_display {
+            self.session.release_history().await;
+        }
+        ReservedRunCompletion {
+            result,
+            _finalization: finalization,
+        }
+    }
+
+    pub(crate) async fn finish_run_display(&self) -> Option<crate::core::CommittedDisplay> {
+        let _run_guard = self.session.run_lock.lock().await;
+        let display = match &self.session.session_store {
             Some(store) => store.finish_display_capture().await,
             None => None,
         };
         self.session.release_history().await;
-        ReservedRunCompletion {
-            result,
-            _finalization: finalization,
-            display,
-        }
+        display
     }
 
     async fn run_one_turn(

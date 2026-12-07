@@ -54,12 +54,58 @@ async fn start(
 }
 
 #[tokio::test]
-async fn canceled_run_is_terminal_before_display_cleanup_and_defers_the_next_send() {
+async fn next_input_is_acknowledged_while_the_previous_display_is_still_saving() {
     let root = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
     let server = resumed_server(root.path(), cwd.path()).await;
     let (resume, pause) = oneshot::channel();
-    server.runs.lock().await.pause_cancel_cleanup = Some(pause);
+    server.runs.lock().await.pause_display_cleanup = Some(pause);
+    let mut events = server.subscribe();
+    let previous = start(&server, "previous", "previous input").await;
+    bounded(async {
+        loop {
+            if matches!(
+                events.recv().await.unwrap(),
+                AppServerEvent::ExecutionUpdated { execution }
+                    if execution.active.is_none()
+                        && execution.last.as_ref().is_some_and(|run|
+                            run.run_id == "previous" && run.status == AppRunStatus::Success)
+            ) {
+                break;
+            }
+        }
+    })
+    .await;
+
+    let started = std::time::Instant::now();
+    let next = start(&server, "next", "next input").await;
+    eprintln!("next admission during paused display: {:?}", started.elapsed());
+    let snapshot = server.events.session_snapshot().unwrap();
+    assert_eq!(snapshot.transcript.last().unwrap().text, "next input");
+    assert_eq!(snapshot.execution.active.unwrap().run_id, "next");
+    assert!(server.events.has_unstarted_input());
+
+    resume.send(()).unwrap();
+    bounded(previous).await.unwrap().unwrap();
+    bounded(next).await.unwrap().unwrap();
+    let snapshot = server.events.session_snapshot().unwrap();
+    let inputs: Vec<_> = snapshot
+        .transcript
+        .iter()
+        .filter(|row| row.role == "user")
+        .map(|row| row.text.as_str())
+        .collect();
+    assert_eq!(inputs, ["saved history", "previous input", "next input"]);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn canceled_run_is_terminal_and_accepts_the_next_send_during_display_cleanup() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let server = resumed_server(root.path(), cwd.path()).await;
+    let (resume, pause) = oneshot::channel();
+    server.runs.lock().await.pause_display_cleanup = Some(pause);
     let mut events = server.subscribe();
     let result = start(&server, "stop-me", "wait until canceled").await;
     bounded(async {
@@ -110,17 +156,11 @@ async fn canceled_run_is_terminal_before_display_cleanup_and_defers_the_next_sen
             .is_none()
     );
 
-    let next_server = server.clone();
-    let next = tokio::spawn(async move { start(&next_server, "next", "after cancellation").await });
-    bounded(server.runtime.wait_deferred_admission_for_test()).await;
-    assert!(
-        !next.is_finished(),
-        "new input must wait for the preceding projection"
-    );
+    let next_result = start(&server, "next", "after cancellation").await;
+    assert!(server.events.has_unstarted_input());
     resume.send(()).unwrap();
 
     assert!(bounded(result).await.unwrap().is_err());
-    let next_result = bounded(next).await.unwrap();
     assert!(bounded(next_result).await.unwrap().is_ok());
     let snapshot = server.events.session_snapshot().unwrap();
     assert!(
