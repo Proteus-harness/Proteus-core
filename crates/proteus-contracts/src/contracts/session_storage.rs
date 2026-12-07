@@ -338,6 +338,15 @@ pub enum SessionStorageRequest {
         expected_etag: Option<String>,
         value: Option<serde_json::Value>,
     },
+    /// Update metadata of an existing session under temporary writer ownership.
+    /// This does not recover, create or modify a journal.
+    CompareExchangeSessionMetadata {
+        session: SessionLocator,
+        operation_id: Uuid,
+        key: String,
+        expected_etag: Option<String>,
+        value: Option<serde_json::Value>,
+    },
     PutBlob {
         lease: StorageWriterLease,
         operation_id: Uuid,
@@ -446,6 +455,7 @@ impl SessionStorageRequest {
         }
         if let Self::ReadMetadata { key, .. }
         | Self::CompareExchangeMetadata { key, .. }
+        | Self::CompareExchangeSessionMetadata { key, .. }
         | Self::ReadCache { key, .. }
         | Self::WriteCache { key, .. } = self
         {
@@ -459,6 +469,9 @@ impl SessionStorageRequest {
             );
         }
         if let Self::CompareExchangeMetadata {
+            value: Some(value), ..
+        }
+        | Self::CompareExchangeSessionMetadata {
             value: Some(value), ..
         } = self
         {

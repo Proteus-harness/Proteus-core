@@ -137,11 +137,13 @@ impl RemoteWriter {
             while let Some((key, draft)) = pending.iter().next() {
                 let saved = Self::write_metadata_request(
                     &self.service,
-                    lease.clone(),
-                    draft.operation_id,
-                    key.clone(),
-                    None,
-                    Some(draft.document.value.clone()),
+                    Request::CompareExchangeMetadata {
+                        lease: lease.clone(),
+                        operation_id: draft.operation_id,
+                        key: key.clone(),
+                        expected_etag: None,
+                        value: Some(draft.document.value.clone()),
+                    },
                 )
                 .await?
                 .context("storage did not return the promoted metadata")?;
@@ -179,22 +181,9 @@ impl RemoteWriter {
 
     async fn write_metadata_request(
         service: &StorageService,
-        lease: StorageWriterLease,
-        operation_id: uuid::Uuid,
-        key: String,
-        expected_etag: Option<String>,
-        value: Option<serde_json::Value>,
+        request: Request,
     ) -> Result<Option<StorageMetadataDocument>> {
-        match service
-            .execute(Request::CompareExchangeMetadata {
-                lease,
-                operation_id,
-                key,
-                expected_etag,
-                value,
-            })
-            .await?
-        {
+        match service.execute(request).await? {
             Response::Metadata { document } => Ok(document),
             _ => bail!("storage returned an unexpected metadata write response"),
         }
@@ -726,12 +715,8 @@ impl RemoteSessionStore {
                     && let Some(pending) = &mut writer.draft_metadata
                 {
                     // The request's validation applies to buffered and persisted data alike.
-                    Request::CompareExchangeMetadata {
-                        lease: StorageWriterLease {
-                            session: writer.session.clone(),
-                            token: uuid::Uuid::nil(),
-                            generation: uuid::Uuid::nil(),
-                        },
+                    Request::CompareExchangeSessionMetadata {
+                        session: writer.session.clone(),
                         operation_id,
                         key: key.clone(),
                         expected_etag: expected_etag.clone(),
@@ -757,6 +742,19 @@ impl RemoteSessionStore {
                     }
                     return Ok(document);
                 }
+                if writer.lease.is_none() {
+                    return RemoteWriter::write_metadata_request(
+                        &writer.service,
+                        Request::CompareExchangeSessionMetadata {
+                            session: writer.session.clone(),
+                            operation_id,
+                            key,
+                            expected_etag,
+                            value,
+                        },
+                    )
+                    .await;
+                }
                 let lease = writer.acquire().await?;
                 // A CAS prepared just before the first write can still name the
                 // draft version. An intervening storage write invalidates it.
@@ -767,11 +765,13 @@ impl RemoteSessionStore {
                     });
                 let result = RemoteWriter::write_metadata_request(
                     &writer.service,
-                    lease,
-                    operation_id,
-                    key.clone(),
-                    expected_etag,
-                    value,
+                    Request::CompareExchangeMetadata {
+                        lease,
+                        operation_id,
+                        key: key.clone(),
+                        expected_etag,
+                        value,
+                    },
                 )
                 .await?;
                 writer.promoted_etags.remove(&key);

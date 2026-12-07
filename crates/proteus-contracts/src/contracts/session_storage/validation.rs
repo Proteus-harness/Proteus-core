@@ -376,10 +376,14 @@ impl SessionStorageRequest {
                 SessionStorageResponse::ModelContext { .. },
             ) => {}
             (
-                Self::ReadMetadata { .. } | Self::CompareExchangeMetadata { .. },
+                Self::ReadMetadata { .. }
+                | Self::CompareExchangeMetadata { .. }
+                | Self::CompareExchangeSessionMetadata { .. },
                 SessionStorageResponse::Metadata { document },
             ) => {
-                if let Self::CompareExchangeMetadata { value, .. } = self {
+                if let Self::CompareExchangeMetadata { value, .. }
+                | Self::CompareExchangeSessionMetadata { value, .. } = self
+                {
                     ensure!(
                         document.as_ref().map(|document| &document.value) == value.as_ref(),
                         "storage metadata ACK changed the committed value"
