@@ -9,7 +9,7 @@ Proteus принимает TOML и JSON; init и Config Builder сохраняю
 и preset `cheap` (`deepseek-v4.1-flash`, effort `high`). Поведение выбирается
 слотами, а не этим preset. ChatGPT OAuth выбирается отдельно через
 [codex-subscription.config.toml](../../configs/codex-subscription.config.toml).
-Минимальный fake-model профиль:
+Профиль для пробы без API-ключа:
 [proteus.example.toml](../../examples/configs/proteus.example.toml).
 
 ## Самодостаточный Конфиг Агента
@@ -356,65 +356,17 @@ Installer сохраняет существующие named configs, но обн
 собственном include. Настройка сворачивания карточек tools хранится клиентом;
 устаревшая секция `[web]` не принимается agent config.
 
-## Минимальная Форма
+## Пример С Тестовой Моделью
 
-```toml
-active_provider = "fake"
+Для запуска без API-ключа используйте
+[`proteus.example.toml`](../../examples/configs/proteus.example.toml). Он
+подключает модель `fake` и хранилище JSONL через самостоятельные модули,
+которые `./install.sh` устанавливает вместе с Core.
 
-[profile]
-name = "dev-basic"
-
-[providers.fake]
-provider = "fake"
-model = "fake-tool-model"
-stream = true
-
-[components.session-storage]
-command = "proteus-session-storage-module"
-transport.max_frame_bytes = 134217728
-
-[components.session-storage.exports.session_storage.jsonl]
-
-[components.reference-model]
-command = "proteus-reference-module"
-
-[components.reference-model.exports.model.fake]
-
-[module_config.model.fake]
-implementation = "fake"
-
-[modules]
-session_storage = "jsonl"
-workflow = "coding.single_loop"
-context = "simple"
-policy = "ask_write"
-
-[components.reference-workflow]
-command = "proteus-reference-module"
-
-[components.reference-workflow.exports.workflow."coding.single_loop"]
-
-[components.reference-context]
-command = "proteus-reference-module"
-
-[components.reference-context.exports.context.simple]
-
-[components.reference-capabilities]
-command = "proteus-reference-module"
-
-[components.reference-capabilities.exports.policy.ask_write]
-
-[tools]
-enabled = []
-
-[permissions]
-mode = "normal"
-```
-
-Этот aggregate-пример предназначен для source/test окружения: собранный
-`proteus-reference-module` должен находиться в `PATH`. `./install.sh`
-поставляет самостоятельные `proteus-<id>-module`, а не reference aggregate;
-для установленного запуска используйте поставляемый профиль `coding` или `codex`.
+Если нужно проверить несколько слотов в одном процессе, есть отдельный
+[тестовый пример](../../examples/configs/proteus.one-component.example.toml).
+Для него нужно отдельно собрать `proteus-reference-module` и добавить его
+в `PATH`: в штатную поставку этот бинарник не входит.
 
 `active_provider` необязателен. Если его нет, Core не создаёт model adapter;
 `providers` можно опустить или оставить с невыбранными profiles. Пустой или
