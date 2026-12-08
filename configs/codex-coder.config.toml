@@ -170,6 +170,12 @@ text = "You are a focused coding subagent inside the Proteus harness, working in
 [tools]
 enabled = ["exec_command", "write_stdin", "apply_patch", "update_plan", "request_user_input"]
 
+[tools.owners]
+exec_command = { component_id = "shell-tool", module_id = "shell_tools" }
+write_stdin = { component_id = "shell-tool", module_id = "shell_tools" }
+apply_patch = { component_id = "codex-patch", module_id = "codex_patch" }
+update_plan = { component_id = "plan-tool", module_id = "plan_tool" }
+
 [permissions]
 mode = "normal"
 

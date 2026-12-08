@@ -46,12 +46,44 @@ impl AppServerHandle {
         let (runtime, _, _, _) = self.runtime.configuration_view().await;
         let tools = &runtime.registry.tool_inventory;
         let baseline = self.config.read().await.clone();
+        let available = if baseline.tools.owners.is_empty() {
+            None
+        } else {
+            let config = baseline.clone();
+            let cwd = runtime.registry.cwd.clone();
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    crate::core::ModuleCatalog::from_config(&config)?.discover_tool_specs(&cwd)
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result),
+            )
+        };
         let mut snapshot = config_builder_snapshot_from_plan(
             &runtime.assembly_plan,
             &baseline,
             tools,
-            &runtime.registry.process_tool_specs,
+            available
+                .as_ref()
+                .and_then(|result| result.as_ref().ok())
+                .map_or(
+                    runtime.registry.process_tool_specs.as_slice(),
+                    |(specs, _)| specs,
+                ),
         );
+        if let Some(available) = available {
+            let errors = match available {
+                Ok((_, errors)) => errors,
+                Err(error) => vec![error],
+            };
+            snapshot
+                .warnings
+                .extend(errors.into_iter().map(|error| ConfigBuilderWarning {
+                    severity: "warning".into(),
+                    message: format!("{error:#}"),
+                }));
+        }
         if let Some(message) = self.profile_error.lock().await.clone() {
             snapshot.warnings.push(ConfigBuilderWarning {
                 severity: "error".into(),

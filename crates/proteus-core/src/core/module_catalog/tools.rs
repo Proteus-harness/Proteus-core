@@ -31,6 +31,18 @@ impl ModuleCatalog {
             .map(|surface| surface.tools)
     }
 
+    pub(crate) fn discover_tool_specs(
+        &self,
+        cwd: &Path,
+    ) -> Result<(Vec<(ToolSource, ToolSpec)>, Vec<anyhow::Error>)> {
+        let discovery = crate::process_adapters::build_process_tools(
+            &self.process_tools,
+            cwd,
+            &Default::default(),
+        )?;
+        Ok((process_specs(&discovery), discovery.failures))
+    }
+
     pub(crate) fn build_tools(
         &self,
         config: &AppConfig,
@@ -39,14 +51,35 @@ impl ModuleCatalog {
         plugin_servers: &[crate::domain::ConfiguredMcpServerConfig],
     ) -> Result<BuiltToolSurface> {
         let mut tools = ToolRegistry::new();
-        let discovery =
-            crate::process_adapters::build_process_tools(&self.process_tools, cwd, skills)?;
-        let process_tools_by_name = discovery.tools;
-        let mut process_tool_specs = process_tools_by_name
-            .values()
-            .map(|provided| (provided.source.clone(), provided.tool.spec()))
-            .collect::<Vec<_>>();
-        process_tool_specs.sort_by(|(_, left), (_, right)| left.name.cmp(&right.name));
+        let selected = &config.tools.enabled;
+        let owners = &config.tools.owners;
+        // An unqualified legacy selection may need any declared export. When
+        // every selected process tool has a binding, no discovery is necessary
+        // outside that set. The settings catalog can discover those on demand.
+        let candidates = if !owners.is_empty()
+            && selected
+                .iter()
+                .all(|name| is_builtin_tool_name(name) || owners.contains_key(name))
+        {
+            self.process_tools
+                .iter()
+                .filter(|export| {
+                    selected
+                        .iter()
+                        .filter_map(|name| owners.get(name))
+                        .any(|owner| {
+                            owner.component_id == export.component_id()
+                                && owner.module_id == export.module_id()
+                        })
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            self.process_tools.clone()
+        };
+        let discovery = crate::process_adapters::build_process_tools(&candidates, cwd, skills)?;
+        let process_tool_specs = process_specs(&discovery);
+        let mut selected_process_tools = Vec::new();
         let builtin_names = config
             .tools
             .enabled
@@ -54,11 +87,41 @@ impl ModuleCatalog {
             .filter(|name| is_builtin_tool_name(name))
             .cloned()
             .collect::<Vec<_>>();
-        if let Some(name) = config.tools.enabled.iter().find(|name| {
-            config.behavior_tools.is_none()
-                && !is_builtin_tool_name(name)
-                && !process_tools_by_name.contains_key(*name)
-        }) {
+        for name in selected.iter().filter(|name| !is_builtin_tool_name(name)) {
+            let owner = owners.get(name);
+            let mut offered = discovery
+                .tools
+                .get(name)
+                .into_iter()
+                .flatten()
+                .filter(|item| {
+                    owner.is_none_or(|owner| item.source.process_owner() == Some(owner))
+                });
+            if let Some(tool) = offered.next() {
+                if offered.next().is_some() {
+                    bail!(
+                        "selected tool {name:?} is ambiguous; specify its component_id and module_id in tools.owners"
+                    );
+                }
+                selected_process_tools.push(tool);
+                continue;
+            }
+            if config.behavior_tools.is_some() && owner.is_none() {
+                continue;
+            }
+            if let Some(owner) = owner {
+                let errors = discovery
+                    .failures
+                    .iter()
+                    .map(|error| format!("{error:#}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                bail!(
+                    "selected tool {name:?} was not supplied by {}/tool/{}: {errors}",
+                    owner.component_id,
+                    owner.module_id
+                );
+            }
             if !discovery.failures.is_empty() {
                 let failures = discovery
                     .failures
@@ -87,10 +150,7 @@ impl ModuleCatalog {
         }
         let states = register_mcp_tools(&mut tools, &mcp_servers, cwd)?;
 
-        for name in &config.tools.enabled {
-            let Some(provided) = process_tools_by_name.get(name) else {
-                continue;
-            };
+        for provided in selected_process_tools {
             let spec = provided.tool.spec();
             if tools.get(&spec.name).is_some() {
                 bail!(
@@ -108,10 +168,58 @@ impl ModuleCatalog {
     }
 }
 
+pub(crate) fn process_specs(
+    discovery: &crate::process_adapters::ProcessToolDiscovery,
+) -> Vec<(ToolSource, ToolSpec)> {
+    let mut specs = discovery
+        .tools
+        .values()
+        .flatten()
+        .map(|provided| (provided.source.clone(), provided.tool.spec()))
+        .collect::<Vec<_>>();
+    specs.sort_by(|(left_owner, left), (right_owner, right)| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left_owner.label().cmp(&right_owner.label()))
+    });
+    specs
+}
+
 #[cfg(test)]
 mod inspection_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn explicit_tool_owner_skips_other_exports_and_bare_selection_rejects_ambiguity() {
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path();
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/process_probe_tool.py");
+        let marker = cwd.join("other-export-started");
+        let mut config: AppConfig = serde_json::from_value(json!({
+            "tools": {"enabled": ["active_probe"], "owners": {"active_probe": {
+                "component_id": "chosen", "module_id": "active_probe"
+            }}},
+            "components": {
+                "chosen": {"command": "python3", "args": ["-B", fixture],
+                    "exports": {"tool": {"active_probe": {}}}},
+                "other": {"command": "python3", "args": ["-B", "-c",
+                    "import pathlib,runpy,sys; pathlib.Path(sys.argv[1]).touch(); runpy.run_path(sys.argv[2])",
+                    marker, fixture], "exports": {"tool": {"active_probe": {}}}}
+            }
+        })).unwrap();
+        let catalog = ModuleCatalog::from_config(&config).unwrap();
+        let tools = catalog.build_tools_for_inspection(&config, cwd).unwrap();
+        assert!(tools.get("active_probe").is_some());
+        assert!(!marker.exists());
+        config.tools.owners.clear();
+        let Err(error) = catalog.build_tools_for_inspection(&config, cwd) else {
+            panic!("a bare ambiguous name must not select an arbitrary owner");
+        };
+        assert!(marker.exists());
+        assert!(error.to_string().contains("ambiguous"));
+    }
 
     #[test]
     fn unavailable_process_tool_only_blocks_missing_selected_tools() {

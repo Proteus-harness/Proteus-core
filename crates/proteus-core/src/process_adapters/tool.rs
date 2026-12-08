@@ -1,6 +1,6 @@
 use std::{collections::HashMap, path::Path, sync::Arc};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 
 use crate::contracts::{
@@ -15,7 +15,7 @@ use super::{ProcessExportClient, ProcessExportConfig};
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
 pub(crate) struct ProcessToolDiscovery {
-    pub tools: HashMap<String, ProvidedTool>,
+    pub tools: HashMap<String, Vec<ProvidedTool>>,
     pub failures: Vec<anyhow::Error>,
 }
 
@@ -24,7 +24,7 @@ pub(crate) fn build_process_tools(
     workspace: &Path,
     skills: &crate::domain::SkillRuntimeSettings,
 ) -> Result<ProcessToolDiscovery> {
-    let mut tools = HashMap::new();
+    let mut tools = HashMap::<String, Vec<ProvidedTool>>::new();
     let mut failures = Vec::new();
     for config in configs.iter().cloned() {
         let discovery = (|| -> Result<_> {
@@ -84,12 +84,10 @@ pub(crate) fn build_process_tools(
                     module_id: config.module_id().to_owned(),
                 },
             };
-            if tools
-                .insert(name.clone(), ProvidedTool::new(source, tool))
-                .is_some()
-            {
-                bail!("duplicate process tool name: {name}");
-            }
+            tools
+                .entry(name)
+                .or_default()
+                .push(ProvidedTool::new(source, tool));
         }
     }
     Ok(ProcessToolDiscovery { tools, failures })

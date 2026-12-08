@@ -194,6 +194,21 @@ enabled = [
   "git_status", "git_diff",
 ]
 
+[tools.owners]
+exec_command = { component_id = "shell-tool", module_id = "shell_tools" }
+write_stdin = { component_id = "shell-tool", module_id = "shell_tools" }
+apply_patch = { component_id = "codex-patch", module_id = "codex_patch" }
+update_plan = { component_id = "plan-tool", module_id = "plan_tool" }
+code_mode = { component_id = "code-mode", module_id = "code_mode" }
+read_file = { component_id = "file-tools", module_id = "file_tools" }
+read_many_files = { component_id = "file-tools", module_id = "file_tools" }
+list_dir = { component_id = "file-tools", module_id = "file_tools" }
+find_files = { component_id = "file-tools", module_id = "file_tools" }
+grep = { component_id = "file-tools", module_id = "file_tools" }
+search = { component_id = "rg-search", module_id = "rg_search" }
+git_status = { component_id = "git-tools", module_id = "git_tools" }
+git_diff = { component_id = "git-tools", module_id = "git_tools" }
+
 [permissions]
 mode = "normal"
 
@@ -370,6 +385,17 @@ priority = 110
 text = "You are a read-only codebase researcher inside the Proteus harness. Answer the specific question you were given.\n\n- Inspect through the available read/search tools; do not modify files.\n- Locate relevant paths with targeted search. Read the sections needed to support the answer, expanding to whole files when context requires it.\n- Batch independent calls and related reads when useful.\n- Return concise findings with file paths and line numbers. Distinguish verified facts from hypotheses; if something is missing, say where you looked.\n"
 [agent_control.roles.config.tools]
 enabled = ["skill", "search", "read_file", "read_many_files", "list_dir", "find_files", "grep", "git_status", "git_diff"]
+
+[agent_control.roles.config.tools.owners]
+skill = { component_id = "skill-pack", module_id = "skill_tool" }
+search = { component_id = "rg-search", module_id = "rg_search" }
+read_file = { component_id = "file-tools", module_id = "file_tools" }
+read_many_files = { component_id = "file-tools", module_id = "file_tools" }
+list_dir = { component_id = "file-tools", module_id = "file_tools" }
+find_files = { component_id = "file-tools", module_id = "file_tools" }
+grep = { component_id = "file-tools", module_id = "file_tools" }
+git_status = { component_id = "git-tools", module_id = "git_tools" }
+git_diff = { component_id = "git-tools", module_id = "git_tools" }
 
 [agent_control.roles.config.permissions]
 mode = "normal"

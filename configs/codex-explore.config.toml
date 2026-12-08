@@ -166,6 +166,17 @@ text = "You are a read-only codebase researcher inside the Proteus harness. Answ
 [tools]
 enabled = ["skill", "search", "read_file", "read_many_files", "list_dir", "find_files", "grep", "git_status", "git_diff"]
 
+[tools.owners]
+skill = { component_id = "skill-pack", module_id = "skill_tool" }
+search = { component_id = "rg-search", module_id = "rg_search" }
+read_file = { component_id = "file-tools", module_id = "file_tools" }
+read_many_files = { component_id = "file-tools", module_id = "file_tools" }
+list_dir = { component_id = "file-tools", module_id = "file_tools" }
+find_files = { component_id = "file-tools", module_id = "file_tools" }
+grep = { component_id = "file-tools", module_id = "file_tools" }
+git_status = { component_id = "git-tools", module_id = "git_tools" }
+git_diff = { component_id = "git-tools", module_id = "git_tools" }
+
 [permissions]
 mode = "normal"
 

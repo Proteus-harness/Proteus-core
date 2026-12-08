@@ -539,6 +539,9 @@ impl ModulesConfig {
 pub struct ToolsConfig {
     #[serde(default = "default_tools")]
     pub enabled: Vec<String>,
+    /// Optional binding for a selected tool whose name is offered by one or more exports.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub owners: std::collections::BTreeMap<String, crate::contracts::ProcessToolOwner>,
     #[serde(default)]
     pub mcp_servers: Vec<ConfiguredMcpServerConfig>,
 }
@@ -547,6 +550,7 @@ impl Default for ToolsConfig {
     fn default() -> Self {
         Self {
             enabled: default_tools(),
+            owners: Default::default(),
             mcp_servers: Vec::new(),
         }
     }
