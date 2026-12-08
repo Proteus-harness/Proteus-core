@@ -39,8 +39,9 @@ impl ModuleCatalog {
         plugin_servers: &[crate::domain::ConfiguredMcpServerConfig],
     ) -> Result<BuiltToolSurface> {
         let mut tools = ToolRegistry::new();
-        let process_tools_by_name =
+        let discovery =
             crate::process_adapters::build_process_tools(&self.process_tools, cwd, skills)?;
+        let process_tools_by_name = discovery.tools;
         let mut process_tool_specs = process_tools_by_name
             .values()
             .map(|provided| (provided.source.clone(), provided.tool.spec()))
@@ -58,9 +59,23 @@ impl ModuleCatalog {
                 && !is_builtin_tool_name(name)
                 && !process_tools_by_name.contains_key(*name)
         }) {
+            if !discovery.failures.is_empty() {
+                let failures = discovery
+                    .failures
+                    .iter()
+                    .map(|error| format!("{error:#}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                bail!(
+                    "selected tool {name:?} is unavailable; process tool discovery failed:\n{failures}"
+                );
+            }
             bail!(
                 "unsupported tool: '{name}'. Configure a process Tool module that provides it or remove it from tools.enabled."
             );
+        }
+        for error in discovery.failures {
+            eprintln!("warning: {error:#}");
         }
 
         let builtin_tools = BuiltinToolProvider::new(builtin_names);
@@ -97,6 +112,37 @@ impl ModuleCatalog {
 mod inspection_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn unavailable_process_tool_only_blocks_missing_selected_tools() {
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path();
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/process_probe_tool.py");
+        let mut config: AppConfig = serde_json::from_value(json!({
+            "tools": {"enabled": ["active_probe"]},
+            "components": {
+                "good": {"command": "python3", "args": ["-B", fixture],
+                         "exports": {"tool": {"active_probe": {}}}},
+                "unavailable": {"command": cwd.join("missing-executable"),
+                                "exports": {"tool": {"broken_probe": {}}}}
+            }
+        }))
+        .unwrap();
+        let catalog = ModuleCatalog::from_config(&config).unwrap();
+        let tools = catalog.build_tools_for_inspection(&config, cwd).unwrap();
+        assert!(tools.get("active_probe").is_some());
+        config.tools.enabled.push("broken_probe".into());
+        let Err(error) = catalog.build_tools_for_inspection(&config, cwd) else {
+            panic!("a missing selected tool must fail explicitly");
+        };
+        let error = format!("{error:#}");
+        assert!(error.contains("selected tool \"broken_probe\""), "{error}");
+        assert!(
+            error.contains("\"unavailable\"/tool/broken_probe"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn tool_inspection_is_independent_of_a_non_tool_context_provider() {

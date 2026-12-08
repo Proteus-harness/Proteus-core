@@ -1,6 +1,6 @@
 use std::{collections::HashMap, path::Path, sync::Arc};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 
 use crate::contracts::{
@@ -14,28 +14,50 @@ use super::{ProcessExportClient, ProcessExportConfig};
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
-pub fn build_process_tools(
+pub(crate) struct ProcessToolDiscovery {
+    pub tools: HashMap<String, ProvidedTool>,
+    pub failures: Vec<anyhow::Error>,
+}
+
+pub(crate) fn build_process_tools(
     configs: &[ProcessExportConfig],
     workspace: &Path,
     skills: &crate::domain::SkillRuntimeSettings,
-) -> Result<HashMap<String, ProvidedTool>> {
+) -> Result<ProcessToolDiscovery> {
     let mut tools = HashMap::new();
+    let mut failures = Vec::new();
     for config in configs.iter().cloned() {
-        let client = ProcessExportClient::connect(
-            "tool",
-            PROCESS_TOOL_CONTRACT_VERSION,
-            config.clone(),
-            workspace,
-            DEFAULT_TIMEOUT_MS,
-        )?;
-        let response: ProcessToolListResponse =
-            client.invoke_bootstrap(PROCESS_TOOL_LIST_METHOD, &())?;
-        if response.result.is_empty() {
-            bail!(
+        let discovery = (|| -> Result<_> {
+            let client = ProcessExportClient::connect(
+                "tool",
+                PROCESS_TOOL_CONTRACT_VERSION,
+                config.clone(),
+                workspace,
+                DEFAULT_TIMEOUT_MS,
+            )?;
+            let response: ProcessToolListResponse =
+                client.invoke_bootstrap(PROCESS_TOOL_LIST_METHOD, &())?;
+            ensure!(
+                !response.result.is_empty(),
                 "process Tool module {:?} returned no tool specs",
                 client.module_id()
             );
-        }
+            Ok((client, response))
+        })()
+        .with_context(|| {
+            format!(
+                "tool discovery for {:?}/tool/{}",
+                config.component_id(),
+                config.module_id()
+            )
+        });
+        let (client, response) = match discovery {
+            Ok(discovery) => discovery,
+            Err(error) => {
+                failures.push(error);
+                continue;
+            }
+        };
         for definition in response.result {
             let spec = definition.spec;
             let name = spec.name.clone();
@@ -70,7 +92,7 @@ pub fn build_process_tools(
             }
         }
     }
-    Ok(tools)
+    Ok(ProcessToolDiscovery { tools, failures })
 }
 
 struct ProcessTool {
