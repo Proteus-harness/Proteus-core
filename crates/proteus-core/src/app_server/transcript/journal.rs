@@ -29,8 +29,8 @@ use crate::{
 };
 
 use super::{
-    AppTranscriptMessage, TranscriptRows, append_owned_transcript_tool_result,
-    append_transcript_parts, append_transcript_tool_call, append_transcript_tool_result,
+    AppTranscriptMessage, TranscriptRows, append_delegated_tool_call,
+    append_owned_transcript_tool_result, append_transcript_parts, append_transcript_tool_result,
 };
 
 /// Строит завершённый web transcript из canonical journal. Active streaming
@@ -193,7 +193,8 @@ impl TranscriptReplay {
                     && visibility.displays_tool(record.turn_id, &tool.call.id) =>
             {
                 match &tool.phase {
-                    ToolCallRecordPhase::Requested { .. } => state.append_tool_call(&tool.call),
+                    ToolCallRecordPhase::Requested { owner } => state
+                        .append_tool_call(&tool.call, owner.parent_call_id().map(String::as_str)),
                     ToolCallRecordPhase::Resolved { resolution } => {
                         state.apply_resolution(&tool.call, resolution)
                     }
@@ -569,9 +570,14 @@ impl TranscriptProjectionState {
         }
     }
 
-    fn append_tool_call(&mut self, call: &crate::domain::ToolCall) {
+    fn append_tool_call(&mut self, call: &crate::domain::ToolCall, parent_call_id: Option<&str>) {
         if self.seen_calls.insert(call.id.clone()) {
-            append_transcript_tool_call(&mut self.transcript, call, self.timestamps.call(&call.id));
+            append_delegated_tool_call(
+                &mut self.transcript,
+                call,
+                self.timestamps.call(&call.id),
+                parent_call_id,
+            );
         }
     }
 

@@ -116,8 +116,16 @@ impl TurnProgress {
                     streaming: false,
                 });
             }
-            Event::ToolCallRequested { call } => {
-                self.append_tool_call(envelope.thread_id, call, envelope.timestamp_ms);
+            Event::ToolCallRequested {
+                call,
+                parent_call_id,
+            } => {
+                self.append_tool_call(
+                    envelope.thread_id,
+                    call,
+                    parent_call_id.as_deref(),
+                    envelope.timestamp_ms,
+                );
             }
             Event::ToolCallResolved { call } => {
                 if let Some((tool, _)) = self.tool_mut(envelope.thread_id, &call.id) {
@@ -319,11 +327,17 @@ impl TurnProgress {
         }
     }
 
-    fn append_tool_call(&mut self, thread_id: ThreadId, call: &ToolCall, timestamp_ms: i64) {
+    fn append_tool_call(
+        &mut self,
+        thread_id: ThreadId,
+        call: &ToolCall,
+        parent: Option<&str>,
+        timestamp_ms: i64,
+    ) {
         if self.turn_thread_id != Some(thread_id) {
             let child = thread_id.to_string();
-            if append_subagent_tool(&mut self.background_subagents, &child, call, true)
-                || append_subagent_tool(&mut self.messages, &child, call, false)
+            if append_subagent_tool(&mut self.background_subagents, &child, call, parent, true)
+                || append_subagent_tool(&mut self.messages, &child, call, parent, false)
                 || self.turn_thread_id.is_some()
             {
                 return;
@@ -339,6 +353,7 @@ impl TurnProgress {
             role: "system".to_owned(),
             text: String::new(),
             tool: Some(AppTranscriptTool {
+                parent_call_id: parent.map(str::to_owned),
                 terminal: None,
                 effective_args: None,
                 call_id: call.id.clone(),
@@ -465,6 +480,7 @@ fn append_subagent_tool(
     messages: &mut [AppTranscriptMessage],
     thread_id: &str,
     call: &ToolCall,
+    parent: Option<&str>,
     compact: bool,
 ) -> bool {
     let Some(subagent) = messages
@@ -485,6 +501,7 @@ fn append_subagent_tool(
             subagent.tools.remove(index);
         }
         subagent.tools.push(AppTranscriptTool {
+            parent_call_id: parent.map(str::to_owned),
             terminal: None,
             effective_args: None,
             call_id: call.id.clone(),

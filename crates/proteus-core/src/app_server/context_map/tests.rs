@@ -67,6 +67,7 @@ fn telemetry_cache_reuses_ready_state_but_keeps_caller_history_and_activity_curr
             session,
             1,
             Event::ToolCallRequested {
+                parent_call_id: None,
                 call: ToolCall::new("a", "zeta", serde_json::json!({})),
             },
         ),
@@ -74,6 +75,7 @@ fn telemetry_cache_reuses_ready_state_but_keeps_caller_history_and_activity_curr
             session,
             2,
             Event::ToolCallRequested {
+                parent_call_id: None,
                 call: ToolCall::new("b", "alpha", serde_json::json!({})),
             },
         ),

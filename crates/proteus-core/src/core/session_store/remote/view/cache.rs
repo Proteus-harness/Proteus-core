@@ -22,10 +22,11 @@ use super::*;
 use crate::core::session_store::remote::snapshot::RemoteJournalCursor;
 pub(super) use proteus_session_semantics::session_preview::canonical as session_preview;
 
-const FORMAT: u32 = 1;
+// Rebuild older projections: their tool rows omitted the canonical caller.
+const FORMAT: u32 = 2;
 pub(super) const PAGE_ROWS: usize = 50;
-const HEAD: &str = "display-view-v1-head";
-const PREFIX: &str = "display-view-v1-prefix";
+const HEAD: &str = "display-view-v2-head";
+const PREFIX: &str = "display-view-v2-prefix";
 
 mod pages;
 pub(super) use pages::{

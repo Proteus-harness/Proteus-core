@@ -5,7 +5,7 @@ use crate::domain::{HostedToolActivity, HostedToolStatus, WebSearchAction};
 fn resolution_targets_latest_hosted_collision_and_reset_forgets_it() {
     let call = ToolCall::new("same", "probe", json!({"effective": true}));
     let mut state = TranscriptProjectionState::default();
-    state.append_tool_call(&call);
+    state.append_tool_call(&call, None);
     state.append_message(
         &CanonicalMessage::new(
             MessageRole::Assistant,

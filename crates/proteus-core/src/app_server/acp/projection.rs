@@ -80,7 +80,7 @@ impl Projection {
             Event::AssistantReasoningDelta { text } => Some(SessionUpdate::AgentThoughtChunk(
                 ContentChunk::new(ContentBlock::Text(TextContent::new(text))),
             )),
-            Event::ToolCallRequested { call } => {
+            Event::ToolCallRequested { call, .. } => {
                 self.tools.insert(call.id.to_string());
                 Some(SessionUpdate::ToolCall(
                     ToolCall::new(call.id.to_string(), call.name)

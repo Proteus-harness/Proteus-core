@@ -129,6 +129,7 @@ fn nested_display_calls_remain_bound_to_their_root_thread_and_turn() {
     let tools: Vec<_> = rows.iter().filter_map(|row| row.tool.as_ref()).collect();
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].call_id, "child");
+    assert_eq!(tools[0].parent_call_id.as_deref(), Some("parent"));
     assert_eq!(tools[0].result.as_deref(), Some("correct child output"));
     let live = journal_transcript_messages(records, Some(turn));
     assert!(live.is_empty(), "an active root turn remains event-owned");

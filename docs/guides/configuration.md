@@ -1129,8 +1129,10 @@ tool:             reference.tools и узкие selectors, direct_patch, codex_p
 Export `tool/code_mode` предоставляет инструмент `code_mode`; массив
 `tools.enabled` должен содержать также настоящие имена вызываемых инструментов.
 `await tools.call(name, args)` возвращает `ToolResult`, а `text()` и `console.log()`
-выбирают короткий вывод модели. Дочерние вызовы проходят общий policy/approval
-и сохраняются в журнале; JavaScript сам по себе не получает файловые, сетевые
+выбирают короткий вывод, который модель получает одним ответом после скрипта.
+Дочерние вызовы проходят общий policy/approval и сохраняются в журнале;
+клиент чата получает их настоящую родительскую связь, а не дополнительный
+ответ модели. JavaScript сам по себе не получает файловые, сетевые
 или системные API. Это process tool, а не формат Agent Plugins 1.0.
 API, ограничения и сборка — в
 [документации пакета](https://github.com/Proteus-harness/Proteus-modules/tree/main/tool/code-mode).

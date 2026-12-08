@@ -80,7 +80,7 @@ async fn descendant_origin_survives_resume_and_session_rotation() {
             let id = format!("{name}-{}", source["turn"].as_str().unwrap());
             let forwarded = envelopes
                 .iter()
-                .find(|e| matches!(&e.event,Event::ToolCallRequested{call} if call.id==id))
+                .find(|e| matches!(&e.event,Event::ToolCallRequested { call, .. } if call.id==id))
                 .unwrap();
             assert_eq!(forwarded.thread_id.to_string(), expected_thread, "{name}");
             assert_eq!(
@@ -207,7 +207,7 @@ async fn descendant_origin_survives_cancellation_settlement() {
     let source = envelopes
         .iter()
         .find_map(|e| match &e.event {
-            Event::ToolCallRequested { call } => Some(&call.args),
+            Event::ToolCallRequested { call, .. } => Some(&call.args),
             _ => None,
         })
         .unwrap();

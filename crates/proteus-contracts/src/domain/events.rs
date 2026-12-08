@@ -283,6 +283,9 @@ pub enum Event {
     },
     ToolCallRequested {
         call: ToolCall,
+        /// Host-assigned owner of a delegated tool invocation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_call_id: Option<CallId>,
     },
     /// Host-owned projection of the invocation admitted after hooks and policy.
     ToolCallResolved {

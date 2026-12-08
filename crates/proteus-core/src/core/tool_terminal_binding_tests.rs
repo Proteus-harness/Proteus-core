@@ -324,7 +324,7 @@ async fn direct_nested_and_hook_terminals_use_exact_call_ids_and_one_live_row() 
 
     let events = sink.envelopes().await;
     for id in ["direct", "nested-child", "hook-child"] {
-        let requested: Vec<_> = events.iter().enumerate().filter(|(_, envelope)| matches!(&envelope.event, Event::ToolCallRequested { call } if call.id == id)).collect();
+        let requested: Vec<_> = events.iter().enumerate().filter(|(_, envelope)| matches!(&envelope.event, Event::ToolCallRequested { call, .. } if call.id == id)).collect();
         let published: Vec<_> = events.iter().enumerate().filter(|(_, envelope)| matches!(&envelope.event, Event::ToolTerminalBound { call_id, .. } if call_id == id)).collect();
         let finished: Vec<_> = events.iter().enumerate().filter(|(_, envelope)| matches!(&envelope.event, Event::ToolFinished { result } if result.call_id == id)).collect();
         assert_eq!(
@@ -333,6 +333,13 @@ async fn direct_nested_and_hook_terminals_use_exact_call_ids_and_one_live_row() 
             "one live row and binding for {id}"
         );
         assert!(requested[0].0 < published[0].0 && published[0].0 < finished[0].0);
+        let Event::ToolCallRequested { parent_call_id, .. } = &requested[0].1.event else {
+            unreachable!("filtered request event");
+        };
+        assert_eq!(
+            parent_call_id.as_deref(),
+            (id == "nested-child").then_some("outer")
+        );
         for (_, envelope) in [requested[0], published[0], finished[0]] {
             assert_eq!(
                 (envelope.session_id, envelope.thread_id, envelope.turn_id),

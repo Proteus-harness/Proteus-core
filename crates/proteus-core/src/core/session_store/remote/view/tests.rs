@@ -70,6 +70,7 @@ fn tool_index_writes_only_the_latest_accepted_call() {
         ("read", "failed", "failed"),
     ]) {
         row.tool = Some(AppTranscriptTool {
+            parent_call_id: None,
             terminal: None,
             call_id: call.to_owned(),
             name: name.to_owned(),
@@ -88,7 +89,10 @@ fn tool_index_writes_only_the_latest_accepted_call() {
     assert_eq!(tools.len(), 2);
     let key = &tools["read"];
     let state = backend.0.lock().unwrap();
-    assert_eq!(state.cache[&format!("display-data-{key}")]["call_id"], "new");
+    assert_eq!(
+        state.cache[&format!("display-data-{key}")]["call_id"],
+        "new"
+    );
 }
 
 #[test]
@@ -199,7 +203,7 @@ fn published_view_rejects_displaced_head_and_rechecks_source_after_page_read() {
     assert!(cache::load_published_view(&store, &old).is_none());
     assert_eq!(
         backend.0.lock().unwrap().cache_reads,
-        ["display-view-v1-head"]
+        ["display-view-v2-head"]
     );
 
     assert!(cache::load_published_view(&store, &latest_header.source).is_some());
@@ -274,6 +278,7 @@ fn cache_pages_have_a_byte_budget_and_tool_index_repairs_without_journal_scan() 
         row.text = "x".repeat(2 * 1024 * 1024);
     }
     model.transcript.last_mut().unwrap().tool = Some(AppTranscriptTool {
+        parent_call_id: None,
         terminal: None,
         call_id: "one-tool".into(),
         name: "edit".into(),
@@ -350,7 +355,7 @@ fn full_cache_reads_keep_physical_order_and_pinned_history() {
     .unwrap();
     cache::read_section::<ModelContextObservation>(&store, &header.context, 0, header.context.rows)
         .unwrap();
-    let mut current_reads = vec!["display-view-v1-head".to_owned()];
+    let mut current_reads = vec!["display-view-v2-head".to_owned()];
     current_reads.append(&mut backend.0.lock().unwrap().cache_reads);
     cache::read_section::<AppTranscriptMessage>(
         &store,
@@ -429,7 +434,7 @@ fn conversation_projection_validates_every_transcript_page_without_reading_histo
 fn full_cache_reads_reject_bad_unused_manifest_and_bad_typed_body() {
     use serde_json::json;
 
-    const HEAD: &str = "display-view-v1-head";
+    const HEAD: &str = "display-view-v2-head";
     let (backend, store) = Backend::store();
     backend.append(4);
     store.project_read_model(full).unwrap();

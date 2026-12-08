@@ -59,6 +59,9 @@ pub struct AppTranscriptMessage {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AppTranscriptTool {
+    /// Immediate tool caller, if the host admitted this as a delegated call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_call_id: Option<crate::domain::CallId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<crate::contracts::ToolTerminalRef>,
     pub call_id: String,

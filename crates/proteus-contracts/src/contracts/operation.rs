@@ -18,6 +18,15 @@ pub enum OperationOwner {
     Hook { invocation_id: uuid::Uuid },
     Tool { call_id: CallId },
 }
+
+impl OperationOwner {
+    pub fn parent_call_id(&self) -> Option<&CallId> {
+        match self {
+            Self::Tool { call_id } => Some(call_id),
+            Self::Workflow | Self::Hook { .. } => None,
+        }
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct OperationCompleteModelRequest {

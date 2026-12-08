@@ -32,6 +32,7 @@ fn startup_save_preserves_borrowed_cache_bytes_and_operations() {
             last_tokens: 17,
         }];
         model.transcript[140].tool = Some(AppTranscriptTool {
+            parent_call_id: None,
             terminal: None,
             call_id: "fixture-call".into(),
             name: "fixture-tool".into(),

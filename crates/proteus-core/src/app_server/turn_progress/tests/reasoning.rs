@@ -119,6 +119,7 @@ fn late_text_and_reasoning_keep_their_original_rows_behind_the_live_tail() {
     apply(
         &mut progress,
         Event::ToolCallRequested {
+            parent_call_id: None,
             call: ToolCall::new("fixture-call", "display_fixture", json!({})),
         },
     );
@@ -167,7 +168,11 @@ fn removing_earlier_reasoning_and_appending_a_tool_closes_every_live_row() {
     apply(&mut progress, delta_for(3, "second"));
     apply(&mut progress, delta_for(2, " late"));
     assert_eq!(
-        progress.snapshot().iter().filter(|row| row.streaming).count(),
+        progress
+            .snapshot()
+            .iter()
+            .filter(|row| row.streaming)
+            .count(),
         2
     );
     apply(
@@ -180,6 +185,7 @@ fn removing_earlier_reasoning_and_appending_a_tool_closes_every_live_row() {
     apply(
         &mut progress,
         Event::ToolCallRequested {
+            parent_call_id: None,
             call: ToolCall::new("one", "synthetic_probe", json!({})),
         },
     );
@@ -194,6 +200,7 @@ fn removing_earlier_reasoning_and_appending_a_tool_closes_every_live_row() {
     apply(
         &mut progress,
         Event::ToolCallRequested {
+            parent_call_id: None,
             call: ToolCall::new("two", "synthetic_probe", json!({})),
         },
     );

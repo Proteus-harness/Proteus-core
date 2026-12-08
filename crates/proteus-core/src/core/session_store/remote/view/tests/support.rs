@@ -193,7 +193,7 @@ impl SessionStorage for Backend {
             Request::WriteCache {
                 key, source, value, ..
             } => {
-                if !current(&state, &source) || (state.fail_head && key == "display-view-v1-head") {
+                if !current(&state, &source) || (state.fail_head && key == "display-view-v2-head") {
                     return Ok(Response::CacheWritten { etag: None });
                 }
                 state.writes.push(key.clone());

@@ -14,6 +14,7 @@ use crate::{
 #[test]
 fn forward_filter_passes_tool_lifecycle_and_drops_child_telemetry() {
     assert!(should_forward_child_event(&Event::ToolCallRequested {
+        parent_call_id: None,
         call: ToolCall::new("call-1", "shell", json!({})),
     }));
     assert!(should_forward_child_event(&Event::ToolFinished {

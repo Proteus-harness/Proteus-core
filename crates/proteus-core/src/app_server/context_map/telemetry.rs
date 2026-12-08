@@ -133,7 +133,7 @@ impl Telemetry {
         latest_usage: &mut Option<UsageSample>,
     ) {
         match envelope.event {
-            Event::ToolCallRequested { call } => {
+            Event::ToolCallRequested { call, .. } => {
                 self.tools.requested += 1;
                 names.insert(call.name);
             }

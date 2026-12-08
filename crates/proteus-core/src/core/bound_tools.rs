@@ -351,9 +351,11 @@ impl BoundTools {
         {
             call.args = parsed_arguments;
         }
+        let owner = current_operation_owner();
+        let parent_call_id = owner.parent_call_id().cloned();
         self.binding
             .recorder
-            .tool_call_requested(self.binding.attribution, current_operation_owner(), &call)
+            .tool_call_requested(self.binding.attribution, owner, &call)
             .await?;
         with_operation_scope(
             crate::contracts::OperationOwner::Tool {
@@ -361,7 +363,7 @@ impl BoundTools {
             },
             lineage,
             cancellation,
-            self.execute_requested(cwd, call, observer, enrich),
+            self.execute_requested(cwd, call, parent_call_id, observer, enrich),
         )
         .await
     }
@@ -370,6 +372,7 @@ impl BoundTools {
         &self,
         cwd: PathBuf,
         mut call: ToolCall,
+        parent_call_id: Option<crate::domain::CallId>,
         observer: &dyn ToolExecutionObserver,
         enrich: F,
     ) -> Result<ToolResult>
@@ -382,7 +385,7 @@ impl BoundTools {
             anyhow::bail!("tool execution canceled");
         }
 
-        observer.tool_call_requested(&call).await?;
+        observer.tool_call_requested(&call, parent_call_id).await?;
 
         let tool_spec = self.registry.spec(&call.name).ok();
         if let Some(spec) = tool_spec.as_ref()
@@ -627,7 +630,13 @@ impl BoundTools {
 
 #[async_trait]
 pub(crate) trait ToolExecutionObserver: Send + Sync {
-    async fn tool_call_requested(&self, call: &ToolCall) -> Result<()>;
+    async fn tool_call_requested(
+        &self,
+        _call: &ToolCall,
+        _parent_call_id: Option<crate::domain::CallId>,
+    ) -> Result<()> {
+        Ok(())
+    }
     async fn tool_call_resolved(&self, _call: &ToolCall) -> Result<()> {
         Ok(())
     }
@@ -640,10 +649,6 @@ pub(crate) struct NoopToolExecutionObserver;
 
 #[async_trait]
 impl ToolExecutionObserver for NoopToolExecutionObserver {
-    async fn tool_call_requested(&self, _call: &ToolCall) -> Result<()> {
-        Ok(())
-    }
-
     async fn approval_requested(&self, _call: &ToolCall, _reason: &str) -> Result<()> {
         Ok(())
     }

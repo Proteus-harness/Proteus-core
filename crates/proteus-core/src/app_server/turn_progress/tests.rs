@@ -104,6 +104,7 @@ fn accumulates_text_segments_around_tool_calls() {
     apply(
         &mut progress,
         Event::ToolCallRequested {
+            parent_call_id: None,
             call: ToolCall::new("call-1", "read_file", json!({ "path": "src/lib.rs" })),
         },
     );
@@ -145,6 +146,7 @@ fn trailing_tool_is_not_marked_streaming() {
     apply(
         &mut progress,
         Event::ToolCallRequested {
+            parent_call_id: None,
             call: ToolCall::new("call-1", "shell", json!({})),
         },
     );
@@ -233,6 +235,7 @@ fn snapshots_subagent_card_and_nested_child_tools() {
     progress.apply(&envelope(
         child_thread_id,
         Event::ToolCallRequested {
+            parent_call_id: None,
             call: ToolCall::new("call-child", "read_file", json!({ "path": "src/lib.rs" })),
         },
     ));
@@ -328,6 +331,7 @@ fn tool_finish_borrows_direct_text_before_truncating_at_a_scalar_boundary() {
         apply(
             &mut progress,
             Event::ToolCallRequested {
+                parent_call_id: None,
                 call: ToolCall::new(call_id, "synthetic", json!({})),
             },
         );
@@ -366,6 +370,7 @@ fn tool_finish_bounds_structured_json_without_splitting_utf8() {
     apply(
         &mut progress,
         Event::ToolCallRequested {
+            parent_call_id: None,
             call: ToolCall::new(call_id, "synthetic", json!({})),
         },
     );
@@ -412,6 +417,7 @@ fn collaboration_subagent_survives_parent_turn_and_keeps_late_tools_nested() {
     apply(
         &mut progress,
         Event::ToolCallRequested {
+            parent_call_id: None,
             call: ToolCall::new(
                 "spawn-1",
                 "spawn_agent",
@@ -448,6 +454,7 @@ fn collaboration_subagent_survives_parent_turn_and_keeps_late_tools_nested() {
     progress.apply(&envelope(
         child_thread_id,
         Event::ToolCallRequested {
+            parent_call_id: None,
             call: ToolCall::new("child-1", "read_file", json!({ "path": "src/lib.rs" })),
         },
     ));
@@ -513,6 +520,7 @@ fn collaboration_followup_owns_a_background_card() {
     apply(
         &mut progress,
         Event::ToolCallRequested {
+            parent_call_id: None,
             call: ToolCall::new(
                 "followup-1",
                 "followup_task",
@@ -544,6 +552,7 @@ fn collaboration_followup_owns_a_background_card() {
     progress.apply(&envelope(
         child_thread_id,
         Event::ToolCallRequested {
+            parent_call_id: None,
             call: ToolCall::new("child-late", "grep", json!({ "pattern": "mailbox" })),
         },
     ));
@@ -644,6 +653,7 @@ fn creation_dates_do_not_follow_text_deltas_completion_or_tool_finish() {
             text: "complete".into(),
         },
         Event::ToolCallRequested {
+            parent_call_id: None,
             call: ToolCall::new("dated", "probe", json!({})),
         },
         Event::ToolFinished {
@@ -669,7 +679,10 @@ fn terminal_button_is_bound_before_tool_result_and_survives_final_metadata() {
         crate::domain::ToolCall::new("terminal-call", "exec_command", json!({"cmd":"synthetic"}));
     apply(
         &mut progress,
-        Event::ToolCallRequested { call: call.clone() },
+        Event::ToolCallRequested {
+            call: call.clone(),
+            parent_call_id: None,
+        },
     );
     let terminal = crate::contracts::ToolTerminalRef {
         id: uuid::Uuid::new_v4(),
@@ -718,6 +731,7 @@ fn live_history_routes_same_tool_call_id_to_its_owning_thread() {
             },
         );
         let request = |name| Event::ToolCallRequested {
+            parent_call_id: None,
             call: ToolCall::new("same", name, json!({})),
         };
         apply(&mut progress, request("root_read"));

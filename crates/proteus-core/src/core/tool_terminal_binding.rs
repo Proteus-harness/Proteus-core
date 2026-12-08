@@ -35,9 +35,16 @@ impl EventToolExecutionObserver {
 
 #[async_trait]
 impl super::ToolExecutionObserver for EventToolExecutionObserver {
-    async fn tool_call_requested(&self, call: &ToolCall) -> Result<()> {
-        self.emit(Event::ToolCallRequested { call: call.clone() })
-            .await
+    async fn tool_call_requested(
+        &self,
+        call: &ToolCall,
+        parent_call_id: Option<CallId>,
+    ) -> Result<()> {
+        self.emit(Event::ToolCallRequested {
+            call: call.clone(),
+            parent_call_id,
+        })
+        .await
     }
 
     async fn tool_call_resolved(&self, call: &ToolCall) -> Result<()> {

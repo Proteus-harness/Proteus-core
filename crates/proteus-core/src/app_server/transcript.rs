@@ -128,6 +128,15 @@ fn append_transcript_tool_call(
     call: &ToolCall,
     timestamp_ms: Option<i64>,
 ) {
+    append_delegated_tool_call(transcript, call, timestamp_ms, None);
+}
+
+fn append_delegated_tool_call(
+    transcript: &mut TranscriptRows,
+    call: &ToolCall,
+    timestamp_ms: Option<i64>,
+    parent_call_id: Option<&str>,
+) {
     transcript.push(AppTranscriptMessage {
         timestamp_ms,
         images: Vec::new(),
@@ -136,6 +145,7 @@ fn append_transcript_tool_call(
         role: "system".to_owned(),
         text: String::new(),
         tool: Some(AppTranscriptTool {
+            parent_call_id: parent_call_id.map(str::to_owned),
             terminal: None,
             effective_args: None,
             call_id: call.id.clone(),
@@ -211,6 +221,7 @@ fn append_hosted_tool_activity(
         role: "system".to_owned(),
         text: String::new(),
         tool: Some(AppTranscriptTool {
+            parent_call_id: None,
             terminal: None,
             effective_args: None,
             call_id: activity.id().to_owned(),
@@ -404,6 +415,7 @@ fn apply_transcript_tool_result(
         role: "system".to_owned(),
         text: String::new(),
         tool: Some(AppTranscriptTool {
+            parent_call_id: None,
             terminal,
             effective_args: None,
             call_id: call_id.to_owned(),
