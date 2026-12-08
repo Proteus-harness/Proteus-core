@@ -40,6 +40,24 @@ fn delta(text: &str) -> Event {
 }
 
 #[test]
+fn compaction_progress_only_shows_changed_root_reports() {
+    let mut progress = TurnProgress::default();
+    progress.turn_thread_id = Some(root_thread_id());
+    let mut report = crate::domain::HistoryCompactionReport::unchanged(4, Some("manual".into()));
+    let event = |report| Event::HistoryCompactionCompleted { report };
+    apply(&mut progress, event(report.clone()));
+    report.changed = true;
+    progress.apply(&envelope(child_thread_id(), event(report.clone())));
+    assert!(progress.messages.is_empty());
+    apply(&mut progress, event(report));
+    assert_eq!(progress.messages.len(), 1);
+    assert_eq!(progress.messages[0].role, "system");
+    assert_eq!(progress.messages[0].text, "Контекст сжат");
+    progress.finish_parent_turn();
+    assert!(progress.messages.is_empty());
+}
+
+#[test]
 fn session_binding_updates_only_the_exact_existing_child_row() {
     let mut progress = TurnProgress::default();
     let child = child_thread_id();

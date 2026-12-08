@@ -98,6 +98,14 @@ impl TurnProgress {
             {
                 self.update_reasoning(*message_id, None, text, envelope.timestamp_ms);
             }
+            Event::HistoryCompactionCompleted { report }
+                if self.turn_thread_id == Some(envelope.thread_id) =>
+            {
+                self.messages.extend(AppTranscriptMessage::compaction_notice(
+                    report,
+                    Some(envelope.timestamp_ms),
+                ));
+            }
             Event::SteeringDelivered {
                 message_id,
                 text,

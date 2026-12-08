@@ -57,6 +57,31 @@ pub struct AppTranscriptMessage {
     pub streaming: bool,
 }
 
+impl AppTranscriptMessage {
+    /// The same system row for live progress and the committed history mutation.
+    pub fn compaction_notice(
+        report: &crate::domain::HistoryCompactionReport,
+        timestamp_ms: Option<i64>,
+    ) -> Option<Self> {
+        report.changed.then(|| Self {
+            timestamp_ms,
+            message_id: None,
+            phase: None,
+            role: "system".into(),
+            text: if report.reason.as_deref() == Some("manual") {
+                "Контекст сжат"
+            } else {
+                "Контекст автоматически сжат"
+            }
+            .into(),
+            images: Vec::new(),
+            tool: None,
+            subagent: None,
+            streaming: false,
+        })
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AppTranscriptTool {
     /// Immediate tool caller, if the host admitted this as a delegated call.

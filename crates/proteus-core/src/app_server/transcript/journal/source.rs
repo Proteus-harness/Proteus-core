@@ -502,9 +502,12 @@ mod tests {
             crate::core::JournalProjection::build(first.session_id, vec![first, second]).unwrap();
         let (rows, passes) = counted_replay(&projection.records);
         assert_eq!(passes, 2);
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
         assert_eq!(rows[1].text, "part two");
         assert_eq!(rows[1].timestamp_ms, Some(42));
+        assert_eq!(rows[2].role, "system");
+        assert_eq!(rows[2].text, "Контекст автоматически сжат");
+        assert_eq!(rows[2].timestamp_ms, Some(15));
     }
 
     #[test]

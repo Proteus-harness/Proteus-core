@@ -172,6 +172,7 @@ impl TranscriptReplay {
                 for message in &mutation.messages {
                     state.append_message(message, hide_compactor_parts);
                 }
+                state.append_compaction_notice(mutation.compaction.as_ref(), record.timestamp_ms);
             }
             JournalEntry::ModelResponseRecorded(response)
                 if visibility.displays_model_response(
@@ -264,6 +265,7 @@ impl TranscriptReplay {
                     self.state.append_owned_message(&mut message);
                 }
             }
+            self.state.append_compaction_notice(mutation.compaction.as_ref(), record.timestamp_ms);
             return;
         }
         if let JournalEntry::ModelResponseRecorded(model) = &mut record.entry {
@@ -618,6 +620,18 @@ impl TranscriptProjectionState {
         };
         tool.status = "failed".to_owned();
         tool.result = Some(reason);
+    }
+
+    fn append_compaction_notice(
+        &mut self,
+        report: Option<&crate::domain::HistoryCompactionReport>,
+        timestamp_ms: i64,
+    ) {
+        if let Some(row) = report.and_then(|report| {
+            AppTranscriptMessage::compaction_notice(report, Some(timestamp_ms))
+        }) {
+            self.transcript.push(row);
+        }
     }
 
     fn append_turn_failure(&mut self, settled: &TurnSettled, timestamp_ms: i64) {

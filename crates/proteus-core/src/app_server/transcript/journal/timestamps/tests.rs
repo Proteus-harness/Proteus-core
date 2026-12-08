@@ -201,6 +201,7 @@ fn late_reasoning_does_not_redate_shifted_history() {
             ("reasoning", "late reasoning", Some(90)),
             ("assistant", "first answer", Some(90)),
             ("assistant", "second answer", Some(405)),
+            ("system", "Контекст автоматически сжат", Some(801)),
         ]
     );
 }

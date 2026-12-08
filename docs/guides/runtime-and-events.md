@@ -767,9 +767,10 @@ provider-side reuse или creation prompt-prefix/cache entries, а не лок�
 `HistoryCompactionFailed` испускаются вокруг host capability
 `prepare_context_json` (`host.context.prepare`). Completed содержит `HistoryCompactionReport`: было ли
 реальное изменение, сколько сообщений/tokens было до и после, какой threshold
-сработал, источник summary и metadata конкретной preparation strategy. Основной интерфейс
-показывает status `сжимает историю`; при `changed = true` добавляет короткую
-system-строку в transcript.
+сработал, источник summary и metadata конкретной preparation strategy. При
+`changed = true` в чате появляется отдельная system-строка; по завершении хода
+запись восстанавливается из подтверждённой мутации истории, а не дублируется
+из журнала событий. Нулевые изменения заметку не создают.
 
 ## App Server Boundary
 

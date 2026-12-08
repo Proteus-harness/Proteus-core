@@ -173,11 +173,13 @@ fn turn_lifecycles_replay_in_two_passes_until_a_visible_hard_reset() {
                 }
             );
             if end == reset && live.is_none() {
-                assert_eq!(rows.len(), 3);
+                assert_eq!(rows.len(), 4);
                 assert_eq!(rows[1].text, "AppServer error: first failed");
                 assert_eq!(rows[1].timestamp_ms, Some(3));
                 assert_eq!(rows[2].text, "follow-up");
                 assert_eq!(rows[2].timestamp_ms, Some(42));
+                assert_eq!(rows[3].text, "Контекст автоматически сжат");
+                assert_eq!(rows[3].timestamp_ms, Some(15));
             }
         }
     }
@@ -331,7 +333,7 @@ fn compaction_is_not_a_barrier_and_citations_and_images_still_rewrite_rows() {
     let projection = fixture.projection();
     assert_eq!(replay_start(&projection.records, None), reset);
     let rows = journal_transcript_messages(projection.records.clone(), None);
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
     assert_eq!(
         rows[0].tool.as_ref().unwrap().metadata["citations"]
             .as_array()
@@ -343,6 +345,7 @@ fn compaction_is_not_a_barrier_and_citations_and_images_still_rewrite_rows() {
     // replaces the last matching row's image list rather than adding a row.
     assert_eq!(rows[1].images, vec![image("new")]);
     assert_eq!(rows[1].text, "illustrated");
+    assert_eq!(rows[2].text, "Контекст автоматически сжат");
 }
 
 #[test]

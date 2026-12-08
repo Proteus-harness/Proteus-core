@@ -384,8 +384,12 @@ fn replacement_and_compaction_keep_first_dates_of_retained_message_or_part_ids()
             records.push(item);
             let projection = JournalProjection::build(session_id, records.clone()).unwrap();
             let rows = journal_transcript_messages(projection.records.clone(), None);
-            assert_eq!(rows.len(), 1);
+            assert_eq!(rows.len(), if compacted { 2 } else { 1 });
             assert_eq!(rows[0].timestamp_ms, Some(100));
+            if compacted {
+                assert_eq!(rows[1].role, "system");
+                assert!(rows[1].tool.is_none());
+            }
         }
     }
 }
