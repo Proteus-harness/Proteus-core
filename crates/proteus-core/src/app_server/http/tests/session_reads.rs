@@ -424,6 +424,8 @@ async fn route_history_can_read_requested_cold_session_without_changing_live_reg
 
 #[tokio::test]
 async fn route_context_can_read_requested_cold_session_without_changing_live_registry() {
+    use std::io::Write;
+
     let cwd = tempfile::tempdir().expect("cwd");
     let config_dir = tempfile::tempdir().expect("config dir");
     let config_path = config_dir.path().join("config.toml");
@@ -456,6 +458,45 @@ async fn route_context_can_read_requested_cold_session_without_changing_live_reg
     let (shutdown, _) = broadcast::channel(1);
     let state = HttpAppState::new(server.clone(), shutdown, test_security()).await;
 
+    let log = server.context_event_log_path(cwd.path()).await;
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .unwrap();
+    let token_usage = crate::domain::TokenUsageSnapshot::new(
+        crate::domain::ModelRef::new("fixture", "context-model"),
+        42,
+        Vec::new(),
+    )
+    .with_max_input_tokens(Some(1000));
+    let envelope = crate::domain::EventEnvelope::new(
+        crate::domain::EventContext::new(saved_session_id, crate::domain::new_thread_id(), None),
+        1,
+        crate::domain::Event::TokenUsageUpdated { usage: token_usage },
+    );
+    serde_json::to_writer(&mut file, &envelope).unwrap();
+    writeln!(file).unwrap();
+
+    #[cfg(unix)]
+    assert!(saved_store.fresh_context_summary().is_none());
+    let usage = route_request(
+        state.clone(),
+        authed_get_request(&format!(
+            "/context?session_dir={}&view=usage",
+            saved_store.session_dir().display()
+        )),
+    )
+    .await
+    .expect("compact context response");
+    assert_eq!(usage.status(), StatusCode::OK);
+    let usage: Value = serde_json::from_slice(&response_bytes(usage).await).unwrap();
+    assert_eq!(usage["latest_usage"]["estimated_input_tokens"], 42);
+    assert_eq!(usage["latest_usage"]["max_input_tokens"], 1000);
+    #[cfg(unix)]
+    assert!(saved_store.fresh_context_summary().is_none());
+
     let response = route_request(
         state.clone(),
         authed_get_request(&format!(
@@ -469,6 +510,7 @@ async fn route_context_can_read_requested_cold_session_without_changing_live_reg
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = response_bytes(response).await;
     let snapshot: Value = serde_json::from_slice(&bytes).expect("context JSON");
+    assert_eq!(usage, json!({"latest_usage": snapshot["latest_usage"]}));
     assert_eq!(
         snapshot
             .pointer("/history/messages")
@@ -508,7 +550,7 @@ async fn route_context_can_read_requested_cold_session_without_changing_live_reg
         snapshot
             .get("diagnostics")
             .and_then(Value::as_array)
-            .is_some_and(|items| !items.is_empty())
+            .is_some_and(Vec::is_empty)
     );
     assert!(
         state

@@ -329,6 +329,7 @@ async fn model_setting_can_acknowledge_before_the_inactive_catalog() {
     let mut fixture = catalog_fixture(&marker, &release);
     fixture["active_provider"] = json!("fast");
     fixture["providers"]["fast"] = json!({"provider":"fast", "model":"initial"});
+    fixture["providers"]["fixture"]["reasoning"] = json!({});
     fixture["components"]["independent"]["exports"]["model"]["fast"] = json!({});
     let mut fast = fixture["module_config"]["model"]["external"].clone();
     fast["catalog_wait"] = json!(true);
@@ -337,6 +338,8 @@ async fn model_setting_can_acknowledge_before_the_inactive_catalog() {
     fast["catalog"]["models"][0]["id"] = json!("initial");
     let mut selected = fast["catalog"]["models"][0].clone();
     selected["id"] = json!("next");
+    selected["reasoning_efforts"] = json!(["low", "medium"]);
+    selected["default_reasoning_effort"] = json!("medium");
     fast["catalog"]["models"]
         .as_array_mut()
         .unwrap()
@@ -388,7 +391,7 @@ async fn model_setting_can_acknowledge_before_the_inactive_catalog() {
     assert_eq!(response["output"]["config"]["model"]["name"], "next");
     assert_eq!(
         response["output"]["config"]["reasoning"]["effort_options"],
-        json!(["high", "future"])
+        json!(["low", "medium"])
     );
     assert!(!active_marker.exists());
     assert!(!marker.exists());
@@ -399,7 +402,7 @@ async fn model_setting_can_acknowledge_before_the_inactive_catalog() {
     );
     let active = read_local_config(&state, &uri).await;
     assert_eq!(active.model.unwrap().name, "next");
-    assert_eq!(active.reasoning.effort_options, ["high", "future"]);
+    assert_eq!(active.reasoning.effort_options, ["low", "medium"]);
     assert!(
         !marker.exists(),
         "active config never queries the other provider"
@@ -421,6 +424,40 @@ async fn model_setting_can_acknowledge_before_the_inactive_catalog() {
         !active_marker.exists(),
         "full config reuses the active catalog"
     );
+
+    std::fs::remove_file(&marker).unwrap();
+    let active = read_local_config(&state, &uri).await;
+    let inactive = active
+        .model_options
+        .iter()
+        .find(|model| model.provider == "external" && model.name == "selected")
+        .unwrap();
+    assert_eq!(inactive.reasoning_efforts, ["high", "future"]);
+    assert_eq!(active.reasoning.effort_options, ["low", "medium"]);
+    assert!(!marker.exists(), "active config reuses the inactive snapshot");
+
+    let response = route_request(
+        state.clone(),
+        authed_json_request(
+            "/session/setting?catalog=local",
+            json!({
+                "session_dir": opened["output"]["session_dir"],
+                "setting": {"id":"model", "value":{"provider":"external", "model":"selected"}}
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let response: Value = serde_json::from_slice(&response_bytes(response).await).unwrap();
+    assert_eq!(response["ok"], true, "{response}");
+    let output = &response["output"];
+    assert_eq!(output["config"]["model"]["provider"], "external");
+    assert_eq!(output["catalog_pending"], false);
+    assert_eq!(
+        output["config"]["reasoning"]["effort_options"],
+        json!(["high", "future"])
+    );
+    assert!(!marker.exists(), "the switch uses the previously advertised catalog");
     shutdown_test_servers(&state).await;
 }
 

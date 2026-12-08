@@ -4,7 +4,9 @@ use anyhow::Result;
 
 use crate::{domain::SessionId, model_standard::CanonicalMessage};
 
-use super::{AppContextHistorySummary, AppContextMapSnapshot, AppSessionActivity};
+use super::{
+    AppContextHistorySummary, AppContextMapSnapshot, AppContextUsageSnapshot, AppSessionActivity,
+};
 
 use crate::core::{SessionStore, StorageService, event_log_path, summarize_context_history};
 
@@ -54,6 +56,31 @@ pub(super) fn stored_snapshot(
         history: HistorySource::Summary(summary),
         event_log_path: log,
         diagnostics: Vec::new(),
+    })
+}
+
+pub(super) fn stored_latest_usage(
+    storage: StorageService,
+    session_dir: PathBuf,
+    event_log_config_path: &Path,
+    config_path: Option<&Path>,
+) -> Result<Option<AppContextUsageSnapshot>> {
+    let store = SessionStore::open(storage, session_dir.clone())?;
+    let log = event_log_path(event_log_config_path, config_path, &store.workspace_path()?);
+    latest_usage(&log, Some(store.session_id()), Some(&session_dir))
+}
+
+/// The context indicator only needs telemetry. Share the same cache as the full
+/// report without opening the conversation or computing its history summary.
+pub(super) fn latest_usage(
+    event_log_path: &Path,
+    session_id: Option<SessionId>,
+    session_dir: Option<&Path>,
+) -> Result<Option<AppContextUsageSnapshot>> {
+    let telemetry = telemetry::read(event_log_path, session_id, session_dir)?;
+    Ok(match std::sync::Arc::try_unwrap(telemetry) {
+        Ok(telemetry) => telemetry.latest_usage,
+        Err(telemetry) => telemetry.latest_usage.clone(),
     })
 }
 

@@ -198,7 +198,7 @@ impl super::AppServerHandle {
                 let active = snapshot.registry.interactive_model_catalog().await;
                 (
                     selection_summary(config, &model_ref, &reasoning, active_catalog(active)),
-                    inactive,
+                    cached_inactive_model_options(inactive, &snapshot.registry),
                 )
             }
             CatalogScope::All => {

@@ -483,11 +483,7 @@ impl AppServerHandle {
         let session_id = Some(self.runtime.session_id());
         // Desktop refreshes context on each session snapshot. The preview
         // already has its rows, but its context is available on the next snapshot.
-        if self
-            .events
-            .completed_history()
-            .is_some_and(|history| history.provisional)
-        {
+        if self.context_history_is_provisional() {
             let mut snapshot = AppContextMapSnapshot::new(
                 session_dir,
                 session_id,
@@ -524,6 +520,26 @@ impl AppServerHandle {
         tokio::task::spawn_blocking(move || context_map::build_context_map_snapshot(input))
             .await
             .map_err(|error| anyhow!("context map task failed: {error}"))?
+    }
+
+    async fn context_usage_snapshot(&self) -> Result<Option<AppContextUsageSnapshot>> {
+        if self.context_history_is_provisional() {
+            return Ok(None);
+        }
+        let event_log_path = self.context_event_log_path(&self.cwd).await;
+        let session_dir = self.session_dir_path();
+        let session_id = self.runtime.session_id();
+        tokio::task::spawn_blocking(move || {
+            context_map::latest_usage(&event_log_path, Some(session_id), session_dir.as_deref())
+        })
+        .await
+        .map_err(|error| anyhow!("context usage task failed: {error}"))?
+    }
+
+    fn context_history_is_provisional(&self) -> bool {
+        self.events
+            .completed_history()
+            .is_some_and(|history| history.provisional)
     }
 
     pub async fn context_map_snapshot_for_session_dir(

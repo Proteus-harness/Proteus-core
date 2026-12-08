@@ -425,6 +425,11 @@ async fn http_resume_exposes_preview_while_strict_history_is_blocked() {
         .expect("the context widget must not wait for strict history")
         .unwrap();
     assert_eq!(context.history, Default::default());
+    let usage = tokio::time::timeout(Duration::from_secs(1), handle.context_usage_snapshot())
+        .await
+        .expect("the context indicator must not wait for strict history")
+        .unwrap();
+    assert_eq!(usage, None);
     release.send(()).unwrap();
     assert_eq!(handle.transcript().await.unwrap()[0].text, "verified");
     assert!(!handle.events.completed_history().unwrap().provisional);

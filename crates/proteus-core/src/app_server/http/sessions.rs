@@ -19,7 +19,7 @@ use super::{
     state::session_key_ref as canonical_session_key,
 };
 use crate::app_server::{
-    AppContextMapSnapshot, AppServerHandle, AppSessionActivity, AppSessionSummary, FullTranscript,
+    AppContextUsageSnapshot, AppServerHandle, AppSessionActivity, AppSessionSummary, FullTranscript,
 };
 use proteus_contracts::{
     app_protocol::{AppTranscriptPage, AppTranscriptTurns},
@@ -179,23 +179,48 @@ impl serde::Serialize for FullTranscript {
     }
 }
 
-pub(super) async fn context_map_json(
+pub(super) async fn context_response(
     state: &HttpAppState,
     query: Option<&str>,
-) -> Result<AppContextMapSnapshot> {
+) -> Result<HttpResponse> {
+    let usage_only = query
+        .unwrap_or_default()
+        .split('&')
+        .any(|pair| pair == "view=usage");
     let session_dir = required_session_query(query)?;
     let session_dir = state
         .resolve_session_dir(canonicalize_session_dir_path(session_dir)?)
         .await?;
     if let Some(server) = state.server_for_session_dir(&session_dir).await {
+        if usage_only {
+            return Ok(context_usage_response(
+                server.context_usage_snapshot().await?,
+            ));
+        }
         let activity = state.activity_for_server(&server).await;
-        return server.context_map_snapshot(Some(activity)).await;
+        return Ok(json_response(
+            StatusCode::OK,
+            &server.context_map_snapshot(Some(activity)).await?,
+        ));
     }
 
     let event_log_config_path = state.launch.config.event_log.path.clone();
     let config_path = state.launch.config_path.clone();
     let storage = state.storage_service()?;
-    tokio::task::spawn_blocking(move || {
+    if usage_only {
+        let usage = tokio::task::spawn_blocking(move || {
+            crate::app_server::context_map::stored_latest_usage(
+                storage,
+                session_dir,
+                &event_log_config_path,
+                config_path.as_deref(),
+            )
+        })
+        .await
+        .map_err(|error| anyhow!("cold context usage task failed: {error}"))??;
+        return Ok(context_usage_response(usage));
+    }
+    let snapshot = tokio::task::spawn_blocking(move || {
         crate::app_server::context_map::stored_snapshot(
             storage,
             session_dir,
@@ -205,7 +230,16 @@ pub(super) async fn context_map_json(
         )
     })
     .await
-    .map_err(|error| anyhow!("cold context task failed: {error}"))?
+    .map_err(|error| anyhow!("cold context task failed: {error}"))??;
+    Ok(json_response(StatusCode::OK, &snapshot))
+}
+
+fn context_usage_response(latest_usage: Option<AppContextUsageSnapshot>) -> HttpResponse {
+    #[derive(serde::Serialize)]
+    struct Usage {
+        latest_usage: Option<AppContextUsageSnapshot>,
+    }
+    json_response(StatusCode::OK, &Usage { latest_usage })
 }
 
 pub(super) async fn conversation_json(
