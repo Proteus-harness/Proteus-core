@@ -56,7 +56,7 @@ fn config(code: &str, independent: bool) -> AppConfig {
         "descriptor": ProcessModelDescriptor {
             adapter_id: "code-mode-test".into(),
             capabilities: proteus_contracts::model_standard::ModelCapabilities::basic_text_and_tools(),
-            hosted_tools: vec![],
+            hosted_tools: vec![], session_options: vec![],
         },
         "code": code
     }));

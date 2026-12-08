@@ -11,7 +11,7 @@ use crate::{
     contracts::{
         ApprovalPolicy, ApprovalRequest, ApprovalTransport, ExecutionAttribution,
         ExecutionPermissionGrants, ExecutionScope, NoopToolExecutionRecorder, PolicyContext,
-        PolicyVisibilityContext, RequestOrigin, ToolContext, ToolExecutionRecorder, ToolRegistry,
+        RequestOrigin, ToolContext, ToolExecutionRecorder, ToolRegistry,
     },
     domain::{PolicyDecision, ToolCall, ToolCallResolution, ToolResult, ToolSpec},
 };
@@ -191,22 +191,18 @@ impl BoundTools {
         self
     }
 
-    pub fn visible_specs(&self, cwd: &Path) -> Vec<ToolSpec> {
-        self.registry
-            .specs()
-            .into_iter()
-            .filter(|spec| self.spec_is_visible(cwd, spec))
-            .collect()
+    pub async fn visible_specs(&self, cwd: &Path) -> Result<Vec<ToolSpec>> {
+        self.filter_visible_specs(cwd, self.registry.specs()).await
     }
 
     /// Capture only the distinct names needed by a batch's scheduling decision.
     /// This is the same model-visibility gate as the full discovery catalog;
     /// execution still performs fresh argument and policy checks per call.
-    pub(crate) fn visible_specs_for<'a>(
+    pub(crate) async fn visible_specs_for<'a>(
         &self,
         cwd: &Path,
         names: impl IntoIterator<Item = &'a str>,
-    ) -> Vec<ToolSpec> {
+    ) -> Result<Vec<ToolSpec>> {
         let mut names = names.into_iter().collect::<Vec<_>>();
         names.sort_unstable();
         names.dedup();
@@ -219,28 +215,55 @@ impl BoundTools {
                 (spec.name == name).then_some(spec)
             })
             .collect::<Vec<_>>();
-        specs
+        self.filter_visible_specs(cwd, specs).await
+    }
+
+    async fn filter_visible_specs(
+        &self,
+        cwd: &Path,
+        mut specs: Vec<ToolSpec>,
+    ) -> Result<Vec<ToolSpec>> {
+        specs.retain(|spec| {
+            self.registry
+                .get(&spec.name)
+                .is_some_and(|tool| tool.model_visible())
+        });
+        let decisions = self.visibility_decisions(cwd, &specs).await?;
+        Ok(specs
             .into_iter()
-            .filter(|spec| self.spec_is_visible(cwd, spec))
-            .collect()
+            .zip(decisions)
+            .filter_map(|(spec, decision)| {
+                visibility_decision_allows(&spec, decision, self.approval.can_request_approval())
+                    .then_some(spec)
+            })
+            .collect())
     }
 
-    fn spec_is_visible(&self, cwd: &Path, spec: &ToolSpec) -> bool {
-        self.registry
-            .get(&spec.name)
-            .is_some_and(|tool| tool.model_visible())
-            && visibility_decision_allows(
-                spec,
-                self.policy
-                    .evaluate_visibility(&PolicyVisibilityContext::new(
-                        cwd.to_path_buf(),
-                        spec.clone(),
-                    )),
-                self.approval.can_request_approval(),
-            )
+    async fn visibility_decisions(
+        &self,
+        cwd: &Path,
+        specs: &[ToolSpec],
+    ) -> Result<Vec<PolicyDecision>> {
+        if specs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cancellation =
+            super::model_call_scope::operation_cancellation(&self.binding.scope.cancellation);
+        let decisions = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => anyhow::bail!("policy visibility canceled"),
+            result = self.policy.evaluate_visible_tools(cwd, specs) => {
+                result.map_err(|error| anyhow!("policy component failed while checking tool visibility: {error:#}"))?
+            }
+        };
+        anyhow::ensure!(
+            decisions.len() == specs.len(),
+            "invalid policy visibility result length"
+        );
+        Ok(decisions)
     }
 
-    pub(crate) fn validate_model_tools(&self, tools: &[ToolSpec], cwd: &Path) -> Result<()> {
+    pub(crate) async fn validate_model_tools(&self, tools: &[ToolSpec], cwd: &Path) -> Result<()> {
         let mut names = std::collections::HashSet::new();
         for tool in tools {
             anyhow::ensure!(
@@ -248,7 +271,7 @@ impl BoundTools {
                 "duplicate model tool: {}",
                 tool.name
             );
-            let registered = if matches!(
+            if matches!(
                 tool.surface,
                 crate::domain::ToolSurface::WorkflowFunction { .. }
             ) {
@@ -259,7 +282,6 @@ impl BoundTools {
                 );
                 crate::domain::tool_validation::validate_tool_input_schema(tool)
                     .map_err(anyhow::Error::msg)?;
-                tool.clone()
             } else {
                 let registered = self.registry.spec(&tool.name)?;
                 anyhow::ensure!(
@@ -274,18 +296,14 @@ impl BoundTools {
                     "model request changed registered tool '{}'",
                     tool.name
                 );
-                registered
-            };
+            }
+        }
+        for (tool, decision) in tools
+            .iter()
+            .zip(self.visibility_decisions(cwd, tools).await?)
+        {
             anyhow::ensure!(
-                visibility_decision_allows(
-                    tool,
-                    self.policy
-                        .evaluate_visibility(&PolicyVisibilityContext::new(
-                            cwd.to_path_buf(),
-                            registered
-                        )),
-                    self.approval.can_request_approval(),
-                ),
+                visibility_decision_allows(tool, decision, self.approval.can_request_approval(),),
                 "model request contains policy-hidden tool '{}'",
                 tool.name
             );
@@ -396,7 +414,7 @@ impl BoundTools {
         {
             anyhow::bail!("tool execution canceled");
         }
-        let decision = self.evaluate_access(&cwd, &call, tool_spec.clone());
+        let decision = self.evaluate_access(&cwd, &call, tool_spec.clone()).await?;
         let mut enrich = Some(enrich);
         match decision {
             PolicyDecision::Allow => {
@@ -503,22 +521,28 @@ impl BoundTools {
         }
     }
 
-    fn evaluate_access(
+    async fn evaluate_access(
         &self,
         cwd: &Path,
         call: &ToolCall,
         tool_spec: Option<ToolSpec>,
-    ) -> PolicyDecision {
+    ) -> Result<PolicyDecision> {
         let Some(spec) = tool_spec else {
-            return PolicyDecision::Deny {
+            return Ok(PolicyDecision::Deny {
                 reason: format!("unknown tool: {}", call.name),
-            };
+            });
         };
-        self.policy.evaluate(
-            call,
-            &PolicyContext::new(cwd.to_path_buf(), Some(spec))
-                .with_granted_permissions(self.permission_grants.snapshot()),
-        )
+        let ctx = PolicyContext::new(cwd.to_path_buf(), Some(spec))
+            .with_granted_permissions(self.permission_grants.snapshot());
+        let cancellation =
+            super::model_call_scope::operation_cancellation(&self.binding.scope.cancellation);
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => anyhow::bail!("policy evaluation canceled"),
+            result = self.policy.evaluate_call(call, &ctx) => {
+                result.map_err(|error| anyhow!("policy component failed while checking tool call: {error:#}"))
+            }
+        }
     }
 
     async fn record_resolution(

@@ -225,6 +225,15 @@ impl RuntimeRegistry {
             .await
     }
 
+    pub(crate) fn model_session_options(
+        &self,
+        model: &ModelRef,
+    ) -> Result<Vec<crate::contracts::ModelSessionOption>> {
+        self.model_service
+            .as_ref()
+            .map_or_else(|| Ok(Vec::new()), |service| service.session_options(model))
+    }
+
     pub(crate) fn model_capabilities(
         &self,
         model: &ModelRef,

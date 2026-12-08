@@ -158,6 +158,9 @@ impl ProcessInvocationLineage {
     }
 }
 
+/// Opt-in to the optional invocation time budget on the same wire version.
+pub const PROCESS_INVOCATION_BUDGET_METADATA: &str = "proteus/invocation_budget_v1";
+
 /// Обёртка каждого module-method invocation. Target и lineage задаёт host;
 /// module получает их только как routing metadata.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -165,6 +168,8 @@ impl ProcessInvocationLineage {
 pub struct ProcessComponentInvocation {
     pub export: ProcessComponentExportRef,
     pub lineage: ProcessInvocationLineage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_ms: Option<u64>,
     pub params: serde_json::Value,
 }
 
@@ -177,6 +182,7 @@ impl ProcessComponentInvocation {
         Self {
             export,
             lineage,
+            budget_ms: None,
             params,
         }
     }

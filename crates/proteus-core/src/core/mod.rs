@@ -8,6 +8,7 @@ mod bound_tools;
 mod cancellation;
 mod config;
 mod context_preparation;
+pub(crate) mod model_session_options;
 pub(crate) use config::{CONFIG_BUILDER_OVERLAY, config_files};
 mod config_snapshot;
 pub(crate) mod core_slots;

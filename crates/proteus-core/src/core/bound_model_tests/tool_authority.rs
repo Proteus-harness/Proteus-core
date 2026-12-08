@@ -82,22 +82,29 @@ async fn model_request_cannot_redefine_or_expose_policy_hidden_tools() {
     assert!(
         !tools
             .visible_specs(&cwd)
+            .await
+            .unwrap()
             .iter()
             .any(|tool| tool.name == "user_only")
     );
     assert!(
         tools
             .validate_model_tools(&[user_only], &cwd)
+            .await
             .unwrap_err()
             .to_string()
             .contains("user-only")
     );
-    tools.validate_model_tools(&[owned.clone()], &cwd).unwrap();
+    tools
+        .validate_model_tools(&[owned.clone()], &cwd)
+        .await
+        .unwrap();
     let mut shadow = owned.clone();
     shadow.name = local.name.clone();
     assert!(
         tools
             .validate_model_tools(&[shadow], &cwd)
+            .await
             .unwrap_err()
             .to_string()
             .contains("shadows")
@@ -107,6 +114,7 @@ async fn model_request_cannot_redefine_or_expose_policy_hidden_tools() {
     assert!(
         tools
             .validate_model_tools(&[denied], &cwd)
+            .await
             .unwrap_err()
             .to_string()
             .contains("policy-hidden")
@@ -116,6 +124,7 @@ async fn model_request_cannot_redefine_or_expose_policy_hidden_tools() {
     assert!(
         tools
             .validate_model_tools(&[ordinary], &cwd)
+            .await
             .unwrap_err()
             .to_string()
             .contains("unknown tool")

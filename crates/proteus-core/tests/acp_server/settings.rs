@@ -57,7 +57,7 @@ async fn selectors_use_external_catalog_and_apply_to_journaled_request() {
         config.module_config.entry("model".into()).or_default().insert("external".into(), json!({
             "descriptor":ProcessModelDescriptor { adapter_id:"external".into(),
                 capabilities:ModelCapabilities::basic_text_and_tools().with_streaming(true).with_reasoning_config(true),
-                hosted_tools:vec![] },
+                hosted_tools:vec![], session_options: vec![], },
             "catalog":{"models":[
                 {"id":"first","display_name":"First","hidden":false,"description":null,
                     "reasoning_efforts":["high","ultra"],"default_reasoning_effort":"high"},

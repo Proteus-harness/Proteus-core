@@ -63,6 +63,12 @@ impl ExecutionHooks for RuntimeHookChain {
             .iter()
             .any(|(id, _)| self.subscriptions.includes(id, event))
     }
+    fn needs_conversation(&self, event: HookEventKind) -> bool {
+        self.handlers.iter().any(|(id, handler)| {
+            self.subscriptions.includes(id, event) && handler.needs_conversation()
+        })
+    }
+
     async fn apply(&self, input: HookInput) -> Result<HookEvent> {
         if input.attribution.execution_id != self.scope.execution_id {
             anyhow::bail!("hook attribution conflicts with bound execution scope");
@@ -110,7 +116,11 @@ impl ExecutionHooks for RuntimeHookChain {
                 event: event.clone(),
                 attribution: trace.input.attribution,
                 cwd: trace.input.cwd.clone(),
-                conversation: trace.input.conversation.clone(),
+                conversation: if handler.needs_conversation() {
+                    trace.input.conversation.clone()
+                } else {
+                    None
+                },
             };
             let invocation_id = uuid::Uuid::new_v4();
             let host = Arc::new(super::extension_operations::InvocationOperations {
@@ -153,11 +163,11 @@ impl ExecutionHooks for RuntimeHookChain {
                     return Ok((response, None));
                 }
                 // Parts removed by an earlier contribution remain immutable at this boundary.
-                if !unchanged
-                    && accepted.is_some()
+                if accepted.is_some()
                     && matches!(
-                        &trace.input.event,
-                        HookEvent::BeforeModel { .. } | HookEvent::BeforeToolSelection { .. }
+                        response,
+                        crate::contracts::HookResponse::ModelContext { .. }
+                            | crate::contracts::HookResponse::ToolSelection { .. }
                     )
                 {
                     apply_hook_response(&trace.input.event, &response)?;

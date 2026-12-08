@@ -579,7 +579,7 @@ async fn discovered_mcp_tool_preserves_approval_and_structured_result_in_cold_hi
         "descriptor": proteus_contracts::contracts::ProcessModelDescriptor {
             adapter_id: "mcp-roundtrip".into(),
             capabilities: proteus_contracts::model_standard::ModelCapabilities::basic_text_and_tools(),
-            hosted_tools: vec![],
+            hosted_tools: vec![], session_options: vec![],
         }
     }));
     config.event_log.path = fixture.dir.path().join("runtime-events.jsonl");

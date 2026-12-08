@@ -15,6 +15,8 @@ pub const PROCESS_HOOK_CONTRACT_VERSION: &str = "v8";
 pub const HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE: &str =
     "hook.context_preparation_diagnostics.v1";
 pub const HOOK_SHARED_CONTEXT_MESSAGES_FEATURE: &str = "hook_shared_context_messages_v1";
+pub const HOOK_MODEL_INSTRUCTIONS_FEATURE: &str = "hook.model_instructions.v1";
+pub const HOOK_NO_CONVERSATION_FEATURE: &str = "hook.no_conversation.v1";
 pub const PROCESS_HOOK_INVOKE_METHOD: &str = "hook.invoke";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -121,6 +123,9 @@ pub enum HookResponse {
     ContextPreparationDiagnostics {
         diagnostics: super::ContextPreparationDiagnostics,
     },
+    ModelInstructions {
+        instructions: Vec<InstructionBlock>,
+    },
     ModelContext {
         messages: Vec<CanonicalMessage>,
         instructions: Vec<InstructionBlock>,
@@ -155,6 +160,9 @@ impl<'de> Deserialize<'de> for HookResponse {
             ContextPreparationDiagnostics {
                 diagnostics: super::ContextPreparationDiagnostics,
             },
+            ModelInstructions {
+                instructions: Vec<InstructionBlock>,
+            },
             ModelContext {
                 messages: Vec<CanonicalMessage>,
                 instructions: Vec<InstructionBlock>,
@@ -179,6 +187,7 @@ impl<'de> Deserialize<'de> for HookResponse {
             Wire::ContextPreparationDiagnostics { diagnostics } => {
                 Self::ContextPreparationDiagnostics { diagnostics }
             }
+            Wire::ModelInstructions { instructions } => Self::ModelInstructions { instructions },
             Wire::ModelContext {
                 messages,
                 instructions,
@@ -238,6 +247,12 @@ pub fn apply_hook_response_owned(
             output.set_diagnostics(diagnostics);
             output.original_token_estimate = original_token_estimate;
             super::validate_context_preparation_output(input, output)?;
+        }
+        (
+            HookEvent::BeforeModel { request, .. },
+            HookResponse::ModelInstructions { instructions },
+        ) => {
+            request.instructions = instructions.clone();
         }
         (
             HookEvent::BeforeModel { request, .. },
@@ -344,6 +359,10 @@ fn validate_model_context(
 
 #[async_trait]
 pub trait HookHandler: Send + Sync {
+    fn needs_conversation(&self) -> bool {
+        true
+    }
+
     async fn invoke(
         &self,
         input: HookInput,
@@ -357,6 +376,9 @@ pub trait ExecutionHooks: Send + Sync {
     }
     fn is_active_for(&self, _event: HookEventKind) -> bool {
         self.is_active()
+    }
+    fn needs_conversation(&self, event: HookEventKind) -> bool {
+        self.is_active_for(event)
     }
     async fn apply(&self, input: HookInput) -> Result<HookEvent>;
 }

@@ -1,6 +1,9 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
 };
 
 use proteus_contracts::{
@@ -18,8 +21,8 @@ use proteus_contracts::{
     domain::{AgentTask, ContextBundle, ContextChunk, Event, ToolCall, ToolResult, ToolSpec},
     model_standard::{CanonicalModelRequest, CanonicalModelResponse},
     process_module::{
-        ContextBuilderModuleHost, HookModuleHost, ProcessModuleError, ToolModuleHost,
-        WorkflowModuleHost,
+        ContextBuilderModuleHost, HookModuleHost, ModuleInvocation, ProcessModuleError,
+        ToolModuleHost, WorkflowModuleHost,
     },
 };
 use serde_json::{Value, json};
@@ -31,6 +34,7 @@ pub struct HostBridge {
     transport: Arc<ModuleTransport>,
     invocation_id: String,
     canceled: Arc<AtomicBool>,
+    deadline: Option<Instant>,
 }
 
 impl HostBridge {
@@ -38,16 +42,21 @@ impl HostBridge {
         transport: Arc<ModuleTransport>,
         invocation_id: String,
         canceled: Arc<AtomicBool>,
+        deadline: Option<Instant>,
     ) -> Self {
         Self {
             transport,
             invocation_id,
             canceled,
+            deadline,
         }
     }
 
     pub fn is_cancelled(&self) -> bool {
         self.canceled.load(Ordering::SeqCst)
+            || self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
     fn call(&self, method: &str, params: Value) -> anyhow::Result<Value> {
@@ -56,11 +65,29 @@ impl HostBridge {
     }
 }
 
+impl ModuleInvocation for HostBridge {
+    fn id(&self) -> &str {
+        &self.invocation_id
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.is_cancelled()
+    }
+}
+
 pub struct ToolHostBridge(pub HostBridge, pub bool);
 
 pub struct ModelHostBridge(pub HostBridge);
 
 impl proteus_contracts::process_module::ModelModuleHost for ModelHostBridge {
+    fn invocation(&self) -> Option<&dyn ModuleInvocation> {
+        Some(&self.0)
+    }
+
     fn is_cancelled(&self) -> bool {
         self.0.is_cancelled()
     }
@@ -85,6 +112,10 @@ impl proteus_contracts::process_module::ModelModuleHost for ModelHostBridge {
 }
 
 impl ToolModuleHost for ToolHostBridge {
+    fn invocation(&self) -> Option<&dyn ModuleInvocation> {
+        Some(&self.0)
+    }
+
     fn supports_terminal_publish(&self) -> bool {
         self.1
     }
@@ -155,6 +186,10 @@ impl ToolModuleHost for ToolHostBridge {
 pub struct ContextHostBridge(pub HostBridge);
 
 impl ContextBuilderModuleHost for ContextHostBridge {
+    fn invocation(&self) -> Option<&dyn ModuleInvocation> {
+        Some(&self.0)
+    }
+
     fn context_provider_json(
         &self,
         provider_id: String,
@@ -201,6 +236,10 @@ impl ContextHostBridge {
 pub struct HookHostBridge(pub HostBridge);
 
 impl HookModuleHost for HookHostBridge {
+    fn invocation(&self) -> Option<&dyn ModuleInvocation> {
+        Some(&self.0)
+    }
+
     fn estimate_model_input_json(
         &self,
         request_json: String,
@@ -257,6 +296,10 @@ fn model_callback_error(error: anyhow::Error) -> ProcessModuleError {
 pub struct WorkflowHostBridge(pub HostBridge);
 
 impl WorkflowModuleHost for WorkflowHostBridge {
+    fn invocation(&self) -> Option<&dyn ModuleInvocation> {
+        Some(&self.0)
+    }
+
     fn checkpoint_history(
         &self,
         checkpoint: &WorkflowHistoryCheckpoint,

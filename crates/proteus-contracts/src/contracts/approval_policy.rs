@@ -4,6 +4,8 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 
+use std::path::Path;
+
 use crate::domain::{PolicyDecision, ToolCall, ToolSpec};
 
 /// Permission grants owned by one execution capability binding.
@@ -81,10 +83,35 @@ impl PolicyVisibilityContext {
     }
 }
 
+#[async_trait::async_trait]
 pub trait ApprovalPolicy: Send + Sync {
     fn evaluate(&self, call: &ToolCall, ctx: &PolicyContext) -> PolicyDecision;
 
     fn evaluate_visibility(&self, ctx: &PolicyVisibilityContext) -> PolicyDecision;
+
+    async fn evaluate_call(
+        &self,
+        call: &ToolCall,
+        ctx: &PolicyContext,
+    ) -> anyhow::Result<PolicyDecision> {
+        Ok(self.evaluate(call, ctx))
+    }
+
+    async fn evaluate_visible_tools(
+        &self,
+        cwd: &Path,
+        tools: &[ToolSpec],
+    ) -> anyhow::Result<Vec<PolicyDecision>> {
+        Ok(tools
+            .iter()
+            .map(|tool| {
+                self.evaluate_visibility(&PolicyVisibilityContext::new(
+                    cwd.to_path_buf(),
+                    tool.clone(),
+                ))
+            })
+            .collect())
+    }
 }
 
 #[cfg(test)]

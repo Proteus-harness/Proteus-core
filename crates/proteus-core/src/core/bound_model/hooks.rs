@@ -10,7 +10,9 @@ impl BoundModel {
         request: CanonicalModelRequest,
     ) -> Result<CanonicalModelRequest> {
         if let Some(tools) = &self.tool_authority {
-            tools.validate_model_tools(&request.tools, &self.hook_cwd)?;
+            tools
+                .validate_model_tools(&request.tools, &self.hook_cwd)
+                .await?;
         }
         let mut request = self.service.prepare_request(request)?;
         self.binding.bind_request(&mut request)?;
@@ -22,7 +24,7 @@ impl BoundModel {
         {
             return Ok(request);
         }
-        let conversation = if self.hooks.is_active_for(HookEventKind::BeforeModel) {
+        let conversation = if self.hooks.needs_conversation(HookEventKind::BeforeModel) {
             match &self.binding.conversation {
                 Some(reader) => Some(reader.read().await?),
                 None => None,
@@ -52,7 +54,9 @@ impl BoundModel {
         let mut request = self.service.prepare_request(transformed)?;
         self.binding.bind_request(&mut request)?;
         if let Some(tools) = &self.tool_authority {
-            tools.validate_model_tools(&request.tools, &self.hook_cwd)?;
+            tools
+                .validate_model_tools(&request.tools, &self.hook_cwd)
+                .await?;
         }
         Ok(request)
     }

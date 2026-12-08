@@ -27,8 +27,12 @@ impl Default for ToolOrchestrator {
 }
 
 impl ToolOrchestrator {
-    pub fn visible_tool_specs(&self, ctx: &AgentWorkflowContext, cwd: &Path) -> Vec<ToolSpec> {
-        self.bind(ctx).visible_specs(cwd)
+    pub async fn visible_tool_specs(
+        &self,
+        ctx: &AgentWorkflowContext,
+        cwd: &Path,
+    ) -> Result<Vec<ToolSpec>> {
+        self.bind(ctx).visible_specs(cwd).await
     }
 
     pub async fn execute(

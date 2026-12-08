@@ -5,6 +5,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -151,7 +152,10 @@ pub fn serve_with_transport(
         protocol_version: PROCESS_COMPONENT_PROTOCOL_VERSION.to_owned(),
         component_id: binding.component_id.clone(),
         exports: manifests,
-        metadata: Default::default(),
+        metadata: proteus_contracts::extension_metadata::ExtensionMetadata(BTreeMap::from([(
+            proteus_contracts::contracts::PROCESS_INVOCATION_BUDGET_METADATA.into(),
+            Value::Bool(true),
+        )])),
     };
     let transport = Arc::new(ModuleTransport::new(
         initialize_wire_id.generation,
@@ -250,10 +254,19 @@ impl ModuleRuntime {
         let invocation_id = request_id;
         let thread_id = invocation_id.replace(':', "-");
         let invocation_id_for_thread = invocation_id.clone();
+        let deadline = call
+            .budget_ms
+            .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
         match thread::Builder::new()
             .name(format!("component-invocation-{thread_id}"))
             .spawn(move || {
-                runtime.execute_invocation(invocation_id_for_thread, method, call, cancellation);
+                runtime.execute_invocation(
+                    invocation_id_for_thread,
+                    method,
+                    call,
+                    cancellation,
+                    deadline,
+                );
             }) {
             Ok(handle) => drop(handle),
             Err(error) => {
@@ -277,11 +290,13 @@ impl ModuleRuntime {
         method: String,
         call: ProcessComponentInvocation,
         cancellation: Arc<AtomicBool>,
+        deadline: Option<Instant>,
     ) {
         let bridge = HostBridge::new(
             Arc::clone(&self.transport),
             invocation_id.clone(),
             Arc::clone(&cancellation),
+            deadline,
         );
         let result = self.component.dispatch(call, &method, &bridge);
         let response = if cancellation.load(Ordering::SeqCst) {

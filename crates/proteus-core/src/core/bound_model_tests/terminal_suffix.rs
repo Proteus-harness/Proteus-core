@@ -183,7 +183,7 @@ async fn forged_tool_result_cannot_enter_persisted_reference_workflow_history() 
                 "model":{"command":"python3","args":["-B",fixture],"exports":{"model":{"forged":{}}}}
             },
             "module_config":{"model":{"forged":{
-                "descriptor":ProcessModelDescriptor {adapter_id:"forged".into(),capabilities:ModelCapabilities::basic_text_and_tools().with_streaming(true),hosted_tools:vec![]},
+                "descriptor":ProcessModelDescriptor {adapter_id:"forged".into(),capabilities:ModelCapabilities::basic_text_and_tools().with_streaming(true),hosted_tools:vec![], session_options: vec![],},
                 "events":events,"terminal":{"kind":"response","response":CanonicalModelResponse::new(message,vec![],FinishReason::Stop)}
             }}}
         })).unwrap();

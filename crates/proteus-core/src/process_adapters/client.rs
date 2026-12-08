@@ -72,6 +72,10 @@ impl ProcessExportClient {
         })
     }
 
+    pub(super) fn with_timeout_cap(&self, cap: Duration) -> Self {
+        self.with_timeout(self.timeout.min(cap))
+    }
+
     pub(super) fn with_timeout(&self, timeout: Duration) -> Self {
         Self {
             timeout,

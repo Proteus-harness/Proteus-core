@@ -184,10 +184,65 @@ async fn with_behavior(
     if let Some(behavior) = super::session_behavior::setting(server).await {
         settings.insert(0, behavior);
     }
+    match provider_settings(server).await {
+        Ok(options) => settings.extend(options),
+        Err(error) => eprintln!("warning: cannot read model session options: {error:#}"),
+    }
     settings
 }
 
+fn option_id(model: &ModelRef, name: &str) -> String {
+    format!("model/{}/{name}", model.provider)
+}
+
+async fn provider_settings(server: &super::AppServerHandle) -> Result<Vec<SessionSetting>> {
+    let (runtime, active, _, _) = server.runtime.configuration_view().await;
+    let (Some(model), Some(store)) = (active, server.runtime.session_store()) else {
+        return Ok(Vec::new());
+    };
+    let options = runtime.registry.model_session_options(&model)?;
+    if options.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stored = crate::core::model_session_options::read(store).await?;
+    let mut chosen = stored.effective(&model, &options);
+    Ok(options
+        .into_iter()
+        .map(|option| {
+            let value = chosen.remove(&option.id).unwrap_or(option.default);
+            select(
+                &option_id(&model, &option.id),
+                &option.name,
+                "model_option",
+                value,
+                option.choices,
+            )
+        })
+        .collect())
+}
+
 impl super::AppServerHandle {
+    async fn set_model_option(&self, update: SessionSettingUpdate) -> Result<()> {
+        let _transition = self.settings_transition.lock().await;
+        let (runtime, active, _, _) = self.runtime.configuration_view().await;
+        let model = active.ok_or_else(|| InvalidSessionSetting::unavailable(&update.id))?;
+        let option = runtime
+            .registry
+            .model_session_options(&model)?
+            .into_iter()
+            .find(|option| option_id(&model, &option.id) == update.id)
+            .ok_or_else(|| InvalidSessionSetting::unavailable(&update.id))?;
+        let value = select_value(update.value)?;
+        if !option.allows(&value) {
+            return Err(InvalidSessionSetting::absent(&update.id).into());
+        }
+        let store = self
+            .runtime
+            .session_store()
+            .ok_or_else(|| InvalidSessionSetting::unavailable(&update.id))?;
+        crate::core::model_session_options::set(store, model, option.id, value).await
+    }
+
     pub async fn session_settings(&self) -> Vec<SessionSetting> {
         let ModelSelection {
             active,
@@ -212,6 +267,9 @@ impl super::AppServerHandle {
     pub async fn set_session_setting(&self, update: SessionSettingUpdate) -> Result<()> {
         // These settings are owned by the session and profile, not the
         // provider's model catalogue or its presentation choices.
+        if update.id.starts_with("model/") {
+            return self.set_model_option(update).await;
+        }
         if update.id == "mode" {
             let value = select_value(update.value)?;
             // Older clients may still submit a cached legacy choice.

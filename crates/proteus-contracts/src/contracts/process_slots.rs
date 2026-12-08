@@ -18,6 +18,9 @@ pub const PROCESS_POLICY_CONTRACT_VERSION: &str = "v2";
 pub const PROCESS_POLICY_EVALUATE_METHOD: &str = "evaluate";
 pub const PROCESS_POLICY_VISIBILITY_METHOD: &str = "evaluate_visibility";
 
+pub const PROCESS_POLICY_VISIBILITY_BATCH_METHOD: &str = "evaluate_visibility_batch";
+pub const POLICY_VISIBILITY_BATCH_FEATURE: &str = "policy.visibility_batch.v1";
+
 pub const PROCESS_CONTEXT_CONTRACT_VERSION: &str = "v3";
 pub const PROCESS_CONTEXT_BUILD_METHOD: &str = "build";
 pub const CONTEXT_HOST_PROVIDER_METHOD: &str = "host.context.provide";
@@ -59,6 +62,13 @@ pub struct ProcessPolicyEvaluateInput {
 pub struct ProcessPolicyVisibilityInput {
     pub cwd: PathBuf,
     pub tool_spec: ToolSpec,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessPolicyVisibilityBatchInput {
+    pub cwd: PathBuf,
+    pub tools: Vec<ToolSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

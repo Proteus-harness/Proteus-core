@@ -271,6 +271,8 @@ async fn bound_process_tool_executes_without_chat_or_agent_context() {
     assert_eq!(
         tools
             .visible_specs(workspace.path())
+            .await
+            .unwrap()
             .into_iter()
             .map(|spec| spec.name)
             .collect::<Vec<_>>(),

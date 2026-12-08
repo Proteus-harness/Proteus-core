@@ -60,6 +60,13 @@ impl Model for ModelService {
         self.adapter.provider_hosted_tools(model)
     }
 
+    fn session_options(
+        &self,
+        model: &ModelRef,
+    ) -> Result<Vec<crate::contracts::ModelSessionOption>> {
+        self.adapter.session_options(model)
+    }
+
     async fn catalog(&self) -> Result<Option<crate::contracts::ModelCatalog>> {
         self.adapter.catalog().await
     }

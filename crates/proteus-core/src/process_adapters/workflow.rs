@@ -190,8 +190,10 @@ impl AsyncHostRequestDispatcher for ProcessWorkflowDispatcher {
                     Ok(input) => input,
                     Err(error) => return Box::pin(async move { Err(error) }),
                 };
-                let result = host_result(self.runtime.visible_tools(input.cwd), &method);
-                Box::pin(async move { result })
+                let runtime = Arc::clone(&self.runtime);
+                Box::pin(
+                    async move { host_result(runtime.visible_tools(input.cwd).await, &method) },
+                )
             }
             WORKFLOW_HOST_SELECT_TOOLS_METHOD => {
                 let input = match decode::<WorkflowSelectToolsRequest>(request.params, &method) {

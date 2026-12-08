@@ -326,7 +326,7 @@ async fn selection_snapshot_uses_one_fresh_policy_pass_and_host_owned_candidates
 
     // Explicit dynamic discovery remains fresh and is not served from a cache.
     deny_available.store(false, Ordering::Relaxed);
-    let visible = host.visible_tools("/tmp".into()).unwrap();
+    let visible = host.visible_tools("/tmp".into()).await.unwrap();
     assert_eq!(calls.load(Ordering::Relaxed), 9);
     assert_eq!(visible.len(), 2);
 }

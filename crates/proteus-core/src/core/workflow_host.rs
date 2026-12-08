@@ -231,11 +231,11 @@ impl WorkflowHostRuntime {
         .await
     }
 
-    pub(crate) fn visible_tools(&self, cwd: PathBuf) -> Result<Vec<ToolSpec>> {
+    pub(crate) async fn visible_tools(&self, cwd: PathBuf) -> Result<Vec<ToolSpec>> {
         self.ensure_active()?;
         match self.ctx.agent() {
-            Ok(ctx) => Ok(self.tool_orchestrator.visible_tool_specs(ctx, &cwd)),
-            Err(_) => Ok(self.detached_tools().visible_specs(&cwd)),
+            Ok(ctx) => self.tool_orchestrator.visible_tool_specs(ctx, &cwd).await,
+            Err(_) => self.detached_tools().visible_specs(&cwd).await,
         }
     }
 
@@ -243,7 +243,7 @@ impl WorkflowHostRuntime {
         &self,
         request: ToolSelectionRequest,
     ) -> Result<ToolSelectionSnapshot> {
-        let candidates = self.visible_tools(request.cwd.clone())?;
+        let candidates = self.visible_tools(request.cwd.clone()).await?;
         let input = ToolSelectionInput::new(request, candidates.clone());
         let execution = self.ctx.execution();
         let attribution = self
@@ -378,7 +378,8 @@ async fn execute_tool_batch(
     // would synchronously query policy for every enabled but uncalled tool.
     let specs = host
         .detached_tools()
-        .visible_specs_for(&task.cwd, calls.iter().map(|call| call.name.as_str()));
+        .visible_specs_for(&task.cwd, calls.iter().map(|call| call.name.as_str()))
+        .await?;
     let ordinary_parallel = |call: &ToolCall| {
         // Task calls belong to the separate role-based scheduler, even
         // when a registered spec advertises ordinary parallel execution.

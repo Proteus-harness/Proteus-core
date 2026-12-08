@@ -26,7 +26,7 @@ fn config(images_supported: bool, capture: &Path) -> AppConfig {
             "vision":{"command":"python3","args":["-B",workspace_file("crates/proteus-core/tests/fixtures/process_model.py")],"exports":{"model":{"vision":{}}}}
         },
         "module_config":{"model":{"vision":{
-            "descriptor":ProcessModelDescriptor {adapter_id:"vision-probe".into(), capabilities:ModelCapabilities::basic_text_and_tools().with_streaming(true).with_image_input(images_supported), hosted_tools:vec![]},
+            "descriptor":ProcessModelDescriptor {adapter_id:"vision-probe".into(), capabilities:ModelCapabilities::basic_text_and_tools().with_streaming(true).with_image_input(images_supported), hosted_tools:vec![], session_options: vec![],},
             "mode":"image_probe", "capture_path":capture, "terminal":{"kind":"response","response":response}
         }}}
     })).unwrap();

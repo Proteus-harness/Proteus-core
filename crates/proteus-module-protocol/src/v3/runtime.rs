@@ -520,6 +520,15 @@ impl LoopState {
             return;
         }
 
+        let supports_budget = self.worker.as_ref().is_some_and(|worker| {
+            worker
+                .manifest
+                .metadata
+                .0
+                .get(proteus_contracts::contracts::PROCESS_INVOCATION_BUDGET_METADATA)
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        });
         let frame = {
             let pending = self
                 .pending
@@ -536,6 +545,15 @@ impl LoopState {
                 &pending.invocation.root_id,
                 pending.invocation.parent_id.as_deref(),
                 pending.invocation.depth,
+                supports_budget.then(|| {
+                    let remaining = pending
+                        .invocation
+                        .deadline
+                        .saturating_duration_since(Instant::now());
+                    u64::try_from(remaining.as_millis())
+                        .unwrap_or(u64::MAX)
+                        .saturating_add(1)
+                }),
                 params,
             ) {
                 Ok(frame) => frame,

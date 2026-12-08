@@ -27,6 +27,7 @@ const HOOK_HOST_METHODS: &[&str] = &[
 const POLICY_METHODS: &[&str] = &[
     PROCESS_POLICY_EVALUATE_METHOD,
     PROCESS_POLICY_VISIBILITY_METHOD,
+    proteus_contracts::contracts::PROCESS_POLICY_VISIBILITY_BATCH_METHOD,
 ];
 const CONTEXT_METHODS: &[&str] = &[PROCESS_CONTEXT_BUILD_METHOD];
 const CONTEXT_HOST_METHODS: &[&str] = &[CONTEXT_HOST_PROVIDER_METHOD];
@@ -133,6 +134,7 @@ pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
             proteus_contracts::contracts::MODEL_CATALOG_FEATURE,
             proteus_contracts::contracts::MODEL_QUOTA_FEATURE,
             proteus_contracts::contracts::MODEL_INPUT_ESTIMATE_FEATURE,
+            proteus_contracts::contracts::MODEL_SESSION_OPTIONS_FEATURE,
         ],
         required_features: NO_PROTOCOL_FEATURES,
     },
@@ -146,6 +148,8 @@ pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
         host_features: &[
             proteus_contracts::contracts::HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE,
             proteus_contracts::contracts::HOOK_SHARED_CONTEXT_MESSAGES_FEATURE,
+            proteus_contracts::contracts::HOOK_MODEL_INSTRUCTIONS_FEATURE,
+            proteus_contracts::contracts::HOOK_NO_CONVERSATION_FEATURE,
         ],
         required_features: NO_PROTOCOL_FEATURES,
     },
@@ -154,9 +158,12 @@ pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
         contract_version: PROCESS_POLICY_CONTRACT_VERSION,
         composition: ProcessModuleComposition::SelectOne,
         module_methods: POLICY_METHODS,
-        module_method_features: &[],
+        module_method_features: &[(
+            proteus_contracts::contracts::PROCESS_POLICY_VISIBILITY_BATCH_METHOD,
+            proteus_contracts::contracts::POLICY_VISIBILITY_BATCH_FEATURE,
+        )],
         host_methods: NO_HOST_METHODS,
-        host_features: NO_PROTOCOL_FEATURES,
+        host_features: &[proteus_contracts::contracts::POLICY_VISIBILITY_BATCH_FEATURE],
         required_features: NO_PROTOCOL_FEATURES,
     },
     ProcessContractAuthority {
@@ -328,6 +335,8 @@ mod tests {
             [
                 proteus_contracts::contracts::HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE,
                 proteus_contracts::contracts::HOOK_SHARED_CONTEXT_MESSAGES_FEATURE,
+                proteus_contracts::contracts::HOOK_MODEL_INSTRUCTIONS_FEATURE,
+                proteus_contracts::contracts::HOOK_NO_CONVERSATION_FEATURE,
             ]
         );
         assert!(authority.required_features.is_empty());

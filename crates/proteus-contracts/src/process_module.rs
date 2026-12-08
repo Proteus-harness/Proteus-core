@@ -6,7 +6,7 @@
 //! may implement that JSON protocol directly in any language and do not need
 //! this helper module.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -58,6 +58,13 @@ impl From<ProcessModuleError> for crate::contracts::WorkflowFailure {
 
 pub type ProcessModuleResult<T> = Result<T, ProcessModuleError>;
 
+/// Execution control for an invocation. It carries no host callback authority.
+pub trait ModuleInvocation: Send + Sync {
+    fn id(&self) -> &str;
+    fn deadline(&self) -> Option<Instant>;
+    fn is_cancelled(&self) -> bool;
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ToolModuleInvocationContext {
@@ -69,6 +76,10 @@ pub struct ToolModuleInvocationContext {
 }
 
 pub trait ToolModuleHost: Send + Sync {
+    fn invocation(&self) -> Option<&dyn ModuleInvocation> {
+        None
+    }
+
     fn supports_terminal_publish(&self) -> bool {
         false
     }
@@ -164,6 +175,29 @@ pub trait PolicyModule: Send + Sync + 'static {
     -> ProcessModuleResult<String>;
 
     fn evaluate_visibility_json(&self, context_json: String) -> ProcessModuleResult<String>;
+
+    fn evaluate_call(
+        &self,
+        call: &crate::domain::ToolCall,
+        context: &PolicyModuleInvocationContext,
+    ) -> ProcessModuleResult<crate::domain::PolicyDecision> {
+        let encode = |error: serde_json::Error| ProcessModuleError::new(error.to_string());
+        let output = self.evaluate_json(
+            serde_json::to_string(call).map_err(encode)?,
+            serde_json::to_string(context).map_err(encode)?,
+        )?;
+        serde_json::from_str(&output).map_err(encode)
+    }
+
+    fn evaluate_tool_visibility(
+        &self,
+        context: &PolicyModuleVisibilityContext,
+    ) -> ProcessModuleResult<crate::domain::PolicyDecision> {
+        let encode = |error: serde_json::Error| ProcessModuleError::new(error.to_string());
+        let output =
+            self.evaluate_visibility_json(serde_json::to_string(context).map_err(encode)?)?;
+        serde_json::from_str(&output).map_err(encode)
+    }
 }
 
 pub type PolicyModuleObject = Box<dyn PolicyModule>;
@@ -183,11 +217,32 @@ pub trait ContextProviderModule: Send + Sync + 'static {
         serde_json::from_str(&output).map_err(|error| ProcessModuleError::new(error.to_string()))
     }
 
+    fn provide_for_invocation(
+        &self,
+        input: crate::contracts::ProcessContextProviderRequest,
+        invocation: &dyn ModuleInvocation,
+    ) -> ProcessModuleResult<Vec<crate::domain::ContextChunk>> {
+        if invocation.is_cancelled() {
+            return Err(ProcessModuleError::new("context provider canceled"));
+        }
+        self.provide(input)
+    }
+
     fn skill_catalog(
         &self,
         _input: crate::contracts::ProcessSkillCatalogInput,
     ) -> ProcessModuleResult<Option<crate::domain::SkillCatalog>> {
         Ok(None)
+    }
+    fn skill_catalog_for_invocation(
+        &self,
+        input: crate::contracts::ProcessSkillCatalogInput,
+        invocation: &dyn ModuleInvocation,
+    ) -> ProcessModuleResult<Option<crate::domain::SkillCatalog>> {
+        if invocation.is_cancelled() {
+            return Err(ProcessModuleError::new("context provider canceled"));
+        }
+        self.skill_catalog(input)
     }
 }
 
@@ -203,6 +258,10 @@ pub struct ContextBuilderModuleInput {
 }
 
 pub trait ContextBuilderModuleHost: Send + Sync {
+    fn invocation(&self) -> Option<&dyn ModuleInvocation> {
+        None
+    }
+
     fn context_provider_json(
         &self,
         provider_id: String,
@@ -236,6 +295,10 @@ pub trait ContextBuilderModule: Send + Sync + 'static {
 pub type ContextBuilderModuleObject = Box<dyn ContextBuilderModule>;
 
 pub trait HookModuleHost: Send + Sync {
+    fn invocation(&self) -> Option<&dyn ModuleInvocation> {
+        None
+    }
+
     fn estimate_model_input_json(&self, _request_json: String) -> ProcessModuleResult<String> {
         Ok("null".to_owned())
     }
@@ -253,6 +316,21 @@ pub trait HookModuleHost: Send + Sync {
 }
 
 pub trait HookModule: Send + Sync + 'static {
+    fn needs_conversation(&self) -> bool {
+        true
+    }
+
+    fn invoke(
+        &self,
+        input: &crate::contracts::HookInput,
+        host: &mut dyn HookModuleHost,
+    ) -> ProcessModuleResult<crate::contracts::HookResponse> {
+        let input = serde_json::to_string(input)
+            .map_err(|error| ProcessModuleError::new(error.to_string()))?;
+        let response = self.invoke_json(input, host)?;
+        serde_json::from_str(&response).map_err(|error| ProcessModuleError::new(error.to_string()))
+    }
+
     fn invoke_json(
         &self,
         input_json: String,
@@ -285,6 +363,10 @@ pub struct WorkflowModuleOutput {
 }
 
 pub trait WorkflowModuleHost: Send + Sync {
+    fn invocation(&self) -> Option<&dyn ModuleInvocation> {
+        None
+    }
+
     fn checkpoint_history(
         &self,
         checkpoint: &crate::contracts::WorkflowHistoryCheckpoint,
@@ -340,6 +422,10 @@ pub trait WorkflowModule: Send + Sync + 'static {
 pub type WorkflowModuleObject = Box<dyn WorkflowModule>;
 
 pub trait ModelModuleHost: Send + Sync {
+    fn invocation(&self) -> Option<&dyn ModuleInvocation> {
+        None
+    }
+
     fn is_cancelled(&self) -> bool;
     fn emit(&self, event: crate::contracts::ProcessModelEvent) -> ProcessModuleResult<()>;
 }

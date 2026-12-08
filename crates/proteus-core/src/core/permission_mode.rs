@@ -53,7 +53,39 @@ impl ModeAwarePolicy {
     }
 }
 
+#[async_trait::async_trait]
 impl ApprovalPolicy for ModeAwarePolicy {
+    async fn evaluate_call(
+        &self,
+        call: &ToolCall,
+        ctx: &PolicyContext,
+    ) -> anyhow::Result<PolicyDecision> {
+        let Some(spec) = ctx.tool_spec.as_ref() else {
+            return Ok(PolicyDecision::Deny {
+                reason: format!("unknown tool '{}'", call.name),
+            });
+        };
+        let decision = self.inner.evaluate_call(call, ctx).await?;
+        Ok(self.apply_mode(&call.name, &spec.safety, decision))
+    }
+
+    async fn evaluate_visible_tools(
+        &self,
+        cwd: &std::path::Path,
+        tools: &[crate::domain::ToolSpec],
+    ) -> anyhow::Result<Vec<PolicyDecision>> {
+        let decisions = self.inner.evaluate_visible_tools(cwd, tools).await?;
+        anyhow::ensure!(
+            decisions.len() == tools.len(),
+            "invalid policy visibility result length"
+        );
+        Ok(tools
+            .iter()
+            .zip(decisions)
+            .map(|(tool, decision)| self.apply_mode(&tool.name, &tool.safety, decision))
+            .collect())
+    }
+
     fn evaluate(&self, call: &ToolCall, ctx: &PolicyContext) -> PolicyDecision {
         let Some(spec) = ctx.tool_spec.as_ref() else {
             return PolicyDecision::Deny {

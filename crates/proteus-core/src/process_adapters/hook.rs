@@ -36,6 +36,12 @@ impl ProcessHookAdapter {
 }
 #[async_trait]
 impl HookHandler for ProcessHookAdapter {
+    fn needs_conversation(&self) -> bool {
+        !self
+            .client
+            .supports_feature(crate::contracts::HOOK_NO_CONVERSATION_FEATURE)
+    }
+
     async fn invoke(&self, mut input: HookInput, host: Arc<dyn HookHost>) -> Result<HookResponse> {
         let reuse_input_messages = match &mut input.event {
             HookEvent::BeforeContext { input, output, .. }

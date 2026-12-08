@@ -40,6 +40,10 @@ const RESERVED_ATTRIBUTION_KEYS: [&str; 3] = ["session_id", "thread_id", "turn_i
 #[derive(Clone)]
 pub struct ModelExecutionBinding {
     scope: ExecutionScope,
+    model_options: Option<(
+        crate::domain::ModelRef,
+        std::collections::BTreeMap<String, String>,
+    )>,
     conversation: Option<Arc<dyn crate::contracts::ConversationReader>>,
     recorder: Arc<dyn ExecutionRecorder>,
     turn: Option<ModelTurnAttribution>,
@@ -63,6 +67,7 @@ impl ModelExecutionBinding {
     pub fn with_recorder(scope: ExecutionScope, recorder: Arc<dyn ExecutionRecorder>) -> Self {
         Self {
             scope,
+            model_options: None,
             conversation: None,
             recorder,
             turn: None,
@@ -81,6 +86,7 @@ impl ModelExecutionBinding {
     ) -> Self {
         Self {
             scope,
+            model_options: None,
             conversation: None,
             recorder,
             tool_recorder: Arc::new(crate::contracts::NoopToolExecutionRecorder),
@@ -92,6 +98,17 @@ impl ModelExecutionBinding {
                 turn_id,
             }),
         }
+    }
+
+    pub(crate) fn with_model_options(
+        mut self,
+        options: Option<(
+            crate::domain::ModelRef,
+            std::collections::BTreeMap<String, String>,
+        )>,
+    ) -> Self {
+        self.model_options = options;
+        self
     }
 
     pub fn scope(&self) -> &ExecutionScope {
@@ -169,6 +186,22 @@ impl ModelExecutionBinding {
     }
 
     fn bind_request(&self, request: &mut CanonicalModelRequest) -> Result<()> {
+        let key = crate::contracts::MODEL_SESSION_OPTIONS_KEY;
+        if let Some(metadata) = request.metadata.as_object_mut() {
+            metadata.remove(key);
+        }
+        if let Some((model, options)) = &self.model_options
+            && model == &request.model
+        {
+            if request.metadata.is_null() {
+                request.metadata = serde_json::Value::Object(Default::default());
+            }
+            let metadata = request
+                .metadata
+                .as_object_mut()
+                .ok_or_else(|| anyhow!("model session options require object metadata"))?;
+            metadata.insert(key.into(), serde_json::to_value(options)?);
+        }
         let Some(turn) = &self.turn else {
             if let Some(key) = RESERVED_ATTRIBUTION_KEYS
                 .iter()

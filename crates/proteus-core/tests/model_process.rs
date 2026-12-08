@@ -43,7 +43,7 @@ fn response() -> CanonicalModelResponse {
 fn settings() -> Value {
     json!({
         "descriptor": ProcessModelDescriptor { adapter_id: "independent-model".into(),
-            capabilities: ModelCapabilities::basic_text_and_tools().with_streaming(true), hosted_tools: vec![] },
+            capabilities: ModelCapabilities::basic_text_and_tools().with_streaming(true), hosted_tools: vec![], session_options: vec![], },
         "events": [{"TextDelta": {"message_id": response().messages[0].id, "phase": null, "text": "hello"}}],
         "terminal": {"kind": "response", "response": response()}
     })
@@ -485,8 +485,8 @@ async fn one_export_describes_and_shapes_distinct_models_and_hosted_tools() {
     let mut setup = settings();
     setup["descriptors"] = json!({
         "fixture": setup["descriptor"].clone(),
-        "small": ProcessModelDescriptor {adapter_id:"independent-model".into(), capabilities: small_caps.clone(), hosted_tools:vec![]},
-        "large": ProcessModelDescriptor {adapter_id:"independent-model".into(), capabilities: large_caps.clone(), hosted_tools:vec![hosted.clone()]},
+        "small": ProcessModelDescriptor {adapter_id:"independent-model".into(), capabilities: small_caps.clone(), hosted_tools:vec![], session_options: vec![],},
+        "large": ProcessModelDescriptor {adapter_id:"independent-model".into(), capabilities: large_caps.clone(), hosted_tools:vec![hosted.clone()], session_options: vec![],},
     });
     let mut small_request = request("multi");
     small_request.model = small.clone();

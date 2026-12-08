@@ -20,6 +20,10 @@ pub trait Model: Send + Sync {
     /// Immutable per-model metadata; a failed description must propagate.
     fn capabilities(&self, model: &ModelRef) -> Result<ModelCapabilities>;
 
+    fn session_options(&self, _model: &ModelRef) -> Result<Vec<super::ModelSessionOption>> {
+        Ok(Vec::new())
+    }
+
     /// Live selection metadata owned by this provider. None means discovery
     /// is unsupported; an empty catalog is an authoritative empty result.
     async fn catalog(&self) -> Result<Option<super::ModelCatalog>> {

@@ -33,6 +33,7 @@ pub(crate) fn invocation_request(
     root_id: &str,
     parent_id: Option<&str>,
     depth: usize,
+    budget_ms: Option<u64>,
     params: Value,
 ) -> Result<Value> {
     Ok(request(
@@ -45,6 +46,7 @@ pub(crate) fn invocation_request(
                 parent_invocation_id: parent_id.map(str::to_owned),
                 depth,
             },
+            budget_ms,
             params,
         })?,
     ))
@@ -116,6 +118,7 @@ mod tests {
             "h:1:1",
             Some("h:1:2"),
             2,
+            None,
             Value::String(input),
         )
         .unwrap();

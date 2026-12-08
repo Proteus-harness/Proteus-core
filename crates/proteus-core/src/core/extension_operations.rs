@@ -147,6 +147,11 @@ impl ExecutionHooks for WeakExecutionHooks {
             .upgrade()
             .is_some_and(|hooks| hooks.is_active_for(event))
     }
+    fn needs_conversation(&self, event: crate::contracts::HookEventKind) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|hooks| hooks.needs_conversation(event))
+    }
     async fn apply(&self, input: HookInput) -> Result<HookEvent> {
         let hooks = self
             .0

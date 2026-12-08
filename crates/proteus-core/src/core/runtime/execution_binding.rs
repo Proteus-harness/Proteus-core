@@ -53,6 +53,21 @@ impl AgentRuntime {
         );
         let conversation: Arc<dyn crate::contracts::ConversationReader> =
             Arc::new(self.session.conversation_reader());
+        let options = match (
+            snapshot.model_ref.as_ref(),
+            self.session.session_store.as_ref(),
+        ) {
+            (Some(model), Some(store)) => {
+                let schema = snapshot.runtime.registry.model_session_options(model)?;
+                if schema.is_empty() {
+                    None
+                } else {
+                    let values = crate::core::model_session_options::read(store).await?;
+                    Some((model.clone(), values.effective(model, &schema)))
+                }
+            }
+            _ => None,
+        };
         let model_binding = ModelExecutionBinding::for_turn(
             scope,
             self.services.events.clone(),
@@ -61,6 +76,7 @@ impl AgentRuntime {
             turn_id,
             execution_recorder,
         )
+        .with_model_options(options)
         .with_conversation(conversation.clone())
         .with_tool_recorder(tool_recorder.clone())
         .with_tool_terminal_registry(self.services.terminals.clone());

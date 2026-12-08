@@ -22,6 +22,8 @@ pub use crate::model_standard::{
     ModelInputEstimate, ModelInputEstimateRequest, ModelPartTokenEstimate,
 };
 
+pub const MODEL_SESSION_OPTIONS_FEATURE: &str = "model.session_options.v1";
+pub const MODEL_SESSION_OPTIONS_KEY: &str = "proteus/model_session_options";
 pub const MODEL_QUOTA_FEATURE: &str = "model.quota.v1";
 pub const PROCESS_MODEL_DESCRIBE_METHOD: &str = "describe";
 pub const PROCESS_MODEL_CATALOG_METHOD: &str = "catalog";
@@ -79,6 +81,66 @@ pub struct ProcessModelDescriptor {
     pub adapter_id: String,
     pub capabilities: ModelCapabilities,
     pub hosted_tools: Vec<ToolSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_options: Vec<ModelSessionOption>,
+}
+
+/// A provider-owned, bounded select control for the current chat.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ModelSessionOption {
+    pub id: String,
+    pub name: String,
+    pub default: String,
+    pub choices: Vec<crate::app_protocol::settings::SessionSettingChoice>,
+}
+
+impl ModelSessionOption {
+    pub fn allows(&self, value: &str) -> bool {
+        self.choices.iter().any(|choice| choice.value == value)
+    }
+}
+
+pub fn validate_model_session_options(options: &[ModelSessionOption]) -> anyhow::Result<()> {
+    use anyhow::ensure;
+    ensure!(options.len() <= 32, "too many model session options");
+    let mut ids = std::collections::HashSet::new();
+    for option in options {
+        ensure!(
+            !option.id.is_empty()
+                && option.id.len() <= 64
+                && option
+                    .id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                && ids.insert(&option.id),
+            "invalid or duplicate model session option id"
+        );
+        ensure!(
+            !option.name.trim().is_empty()
+                && option.name.len() <= 256
+                && option.choices.len() <= 32
+                && option.allows(&option.default),
+            "invalid model session options for {:?}",
+            option.id
+        );
+        let mut choices = std::collections::HashSet::new();
+        for choice in &option.choices {
+            ensure!(
+                !choice.value.is_empty()
+                    && choice.value.len() <= 256
+                    && !choice.name.trim().is_empty()
+                    && choice.name.len() <= 256
+                    && choice
+                        .description
+                        .as_ref()
+                        .is_none_or(|description| description.len() <= 1024)
+                    && choices.insert(&choice.value),
+                "invalid or duplicate model session choice"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

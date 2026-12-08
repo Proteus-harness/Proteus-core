@@ -4,6 +4,7 @@ use std::{
     path::Path,
     pin::Pin,
     sync::{Arc, Mutex as StdMutex},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
@@ -32,6 +33,10 @@ use crate::{
 
 mod catalog_cache;
 
+/// Metadata can be fetched independently of generation. Keep its deadline in
+/// the broker so timeout also cancels the invocation in the worker.
+const MODEL_METADATA_BUDGET: Duration = Duration::from_secs(5);
+
 pub struct ProcessModel {
     client: Arc<ProcessExportClient>,
     adapter_id: String,
@@ -54,12 +59,15 @@ impl ProcessModel {
             cwd,
             timeout_ms,
         )?);
-        let descriptor: ProcessModelDescriptor = client.invoke_bootstrap(
-            PROCESS_MODEL_DESCRIBE_METHOD,
-            &crate::contracts::ProcessModelDescribeRequest {
-                model: model.clone(),
-            },
-        )?;
+        let descriptor: ProcessModelDescriptor = client
+            .with_timeout_cap(MODEL_METADATA_BUDGET)
+            .invoke_bootstrap(
+                PROCESS_MODEL_DESCRIBE_METHOD,
+                &crate::contracts::ProcessModelDescribeRequest {
+                    model: model.clone(),
+                },
+            )?;
+        crate::contracts::validate_model_session_options(&descriptor.session_options)?;
         if descriptor.adapter_id.trim().is_empty() {
             client.reset();
             bail!("model describe returned an empty adapter_id");
@@ -86,12 +94,16 @@ impl ProcessModel {
         }
         // Never hold the cache lock across a broker call: another export of the
         // same component can be the active parent of this callback-free probe.
-        let descriptor: ProcessModelDescriptor = self.client.invoke_blocking(
-            PROCESS_MODEL_DESCRIBE_METHOD,
-            &crate::contracts::ProcessModelDescribeRequest {
-                model: model.clone(),
-            },
-        )?;
+        let descriptor: ProcessModelDescriptor = self
+            .client
+            .with_timeout_cap(MODEL_METADATA_BUDGET)
+            .invoke_blocking(
+                PROCESS_MODEL_DESCRIBE_METHOD,
+                &crate::contracts::ProcessModelDescribeRequest {
+                    model: model.clone(),
+                },
+            )?;
+        crate::contracts::validate_model_session_options(&descriptor.session_options)?;
         if descriptor.adapter_id != self.adapter_id {
             self.client.reset();
             bail!("model describe changed adapter_id for the same export");
@@ -105,6 +117,7 @@ impl ProcessModel {
 impl ProcessExportClient {
     async fn start_model_metadata(&self, method: &str) -> Result<Option<InvocationHandle>> {
         match self
+            .with_timeout_cap(MODEL_METADATA_BUDGET)
             .start(
                 method,
                 Value::Null,
@@ -233,6 +246,13 @@ impl Model for ProcessModel {
     }
     fn provider_hosted_tools(&self, model: &ModelRef) -> anyhow::Result<Vec<ToolSpec>> {
         self.describe_model(model, |descriptor| descriptor.hosted_tools.clone())
+    }
+
+    fn session_options(
+        &self,
+        model: &ModelRef,
+    ) -> Result<Vec<crate::contracts::ModelSessionOption>> {
+        self.describe_model(model, |descriptor| descriptor.session_options.clone())
     }
 
     async fn catalog(&self) -> Result<Option<crate::contracts::ModelCatalog>> {

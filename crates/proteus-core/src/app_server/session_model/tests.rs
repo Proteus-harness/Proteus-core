@@ -12,7 +12,7 @@ fn config() -> AppConfig {
         json!({
             "descriptor": ProcessModelDescriptor { adapter_id: format!("adapter-{provider}"),
                 capabilities: ModelCapabilities::basic_text_and_tools().with_streaming(true)
-                    .with_reasoning_config(true).with_max_input_tokens(Some(limit)), hosted_tools: vec![] },
+                    .with_reasoning_config(true).with_max_input_tokens(Some(limit)), hosted_tools: vec![], session_options: vec![], },
             "features": ["model.catalog.v1"],
             "catalog": {"models": (["default", "other"].map(|suffix| json!({
                 "id": format!("{provider}-{suffix}"), "display_name": suffix,
@@ -36,6 +36,105 @@ fn config() -> AppConfig {
 
 fn reasoning() -> ReasoningConfig {
     ReasoningConfig::new(Some("high".into()), true).with_budget_tokens(Some(73))
+}
+
+#[tokio::test]
+async fn module_session_option_is_validated_scoped_and_restored() {
+    use crate::domain::new_thread_id;
+    use crate::model_standard::{CanonicalMessage, MessageRole};
+    use proteus_contracts::app_protocol::settings::{SessionSettingControl, SessionSettingUpdate};
+
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut baseline = config();
+    let first = baseline
+        .module_config
+        .get_mut("model")
+        .unwrap()
+        .get_mut("first")
+        .unwrap();
+    first["features"] = json!(["model.catalog.v1", "model.session_options.v1"]);
+    first["descriptor"]["session_options"] = json!([{
+        "id":"style", "name":"Style", "default":"short",
+        "choices":[{"value":"short", "name":"Short", "description":null},
+                   {"value":"long", "name":"Long", "description":null}]
+    }]);
+    let server = launch(baseline.clone(), root.path(), cwd.path()).await;
+    let update = |id: &str, value: &str| SessionSettingUpdate {
+        id: id.into(),
+        value: json!(value),
+    };
+    let value = |summary: Vec<proteus_contracts::app_protocol::settings::SessionSetting>| {
+        summary
+            .into_iter()
+            .find_map(|setting| match setting.control {
+                SessionSettingControl::Select { value, .. }
+                    if setting.id == "model/first/style" =>
+                {
+                    Some(value)
+                }
+                _ => None,
+            })
+    };
+    assert_eq!(
+        value(server.session_settings().await).as_deref(),
+        Some("short")
+    );
+    assert!(
+        server
+            .set_session_setting(update("model/second/style", "long"))
+            .await
+            .is_err()
+    );
+    assert!(
+        server
+            .set_session_setting(update("model/first/style", "unknown"))
+            .await
+            .is_err()
+    );
+    server
+        .set_session_setting(update("model/first/style", "long"))
+        .await
+        .unwrap();
+    assert_eq!(
+        value(server.session_settings().await).as_deref(),
+        Some("long")
+    );
+    let directory = server.session_dir_path().unwrap();
+    server
+        .runtime
+        .session_store()
+        .unwrap()
+        .append_history(
+            new_thread_id(),
+            None,
+            &[CanonicalMessage::text(
+                MessageRole::User,
+                "synthetic saved session",
+            )],
+        )
+        .await
+        .unwrap();
+    server.shutdown().await;
+    drop(server);
+
+    let resumed = AgentAppServer::launch_resumed(
+        baseline,
+        cwd.path().into(),
+        Some(&root.path().join("agent.json")),
+        directory,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        value(resumed.session_settings().await).as_deref(),
+        Some("long")
+    );
+    select(&resumed, ModelRef::new("second", "second-default"))
+        .await
+        .unwrap();
+    assert_eq!(value(resumed.session_settings().await), None);
+    resumed.shutdown().await;
 }
 
 #[tokio::test]
