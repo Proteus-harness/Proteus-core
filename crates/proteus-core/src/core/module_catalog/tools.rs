@@ -205,8 +205,8 @@ mod inspection_tests {
                 "chosen": {"command": "python3", "args": ["-B", fixture],
                     "exports": {"tool": {"active_probe": {}}}},
                 "other": {"command": "python3", "args": ["-B", "-c",
-                    "import pathlib,runpy,sys; pathlib.Path(sys.argv[1]).touch(); runpy.run_path(sys.argv[2])",
-                    marker, fixture], "exports": {"tool": {"active_probe": {}}}}
+                    "import os,pathlib,runpy,sys; os.environ['PROTEUS_FIXTURE_TOOL_NAME']='active_probe'; pathlib.Path(sys.argv[1]).touch(); runpy.run_path(sys.argv[2])",
+                    marker, fixture], "exports": {"tool": {"other_probe": {}}}}
             }
         })).unwrap();
         let catalog = ModuleCatalog::from_config(&config).unwrap();

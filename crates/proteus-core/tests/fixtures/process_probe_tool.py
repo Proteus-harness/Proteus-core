@@ -1,4 +1,5 @@
 """Small tool/v7 component for reload and checkpoint revision evidence."""
+import os
 import sys
 from pathlib import Path
 
@@ -16,7 +17,7 @@ def initialize(params):
 
 
 def invoke(context, method, params):
-    name = context.export["module_id"]
+    name = os.environ.get("PROTEUS_FIXTURE_TOOL_NAME", context.export["module_id"])
     if method == "list":
         return {"result": [{"spec": {
             "name": name, "description": "Process probe fixture",
