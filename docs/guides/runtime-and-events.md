@@ -454,7 +454,8 @@ replay не применяет output contribution дважды и не повт
 Журнал связывает дочерние model/tool records с вызвавшим hook/tool. Для
 `BeforeContext` сохраняются также
 failed и unchanged результаты, которым не нужен changed checkpoint.
-Раздел «Анализ ходов» в настройках показывает hook traces. Пример включения —
+Hook traces доступны через [`GET /analysis`](inspect.md#анализ-сохранённого-хода).
+Пример подключения хуков —
 [`hooks.config.toml`](../../examples/configs/hooks.config.toml).
 
 ## Файлы Сессии И Durable Snapshots
@@ -741,8 +742,8 @@ sessions не выдаются за запросы текущего журнал
 Живой writer обновляет компактную проекцию только после успешной durable записи.
 Чтение cold session заново валидирует журнал, не захватывает write ownership,
 не исправляет хвост и не меняет файлы. Проекция не содержит prompts, ответов и
-аргументов tools. Цены и суммирование по выбранному периоду принадлежат клиенту:
-[страница «Расход и контекст»](https://github.com/Proteus-harness/Proteus-desktop/blob/main/README.md) клиента использует
+аргументов tools. Цены и суммирование по всему чату принадлежат клиенту:
+[расширение «Объём сессии»](https://github.com/Proteus-harness/Proteus-desktop-extensions/blob/main/README.md) использует
 один публичный snapshot. Тарифы не входят в Core или model contract.
 
 `GET /context?session_dir=<path>` возвращает diagnostic context map для
@@ -753,9 +754,6 @@ runtime truth: фактические totals берутся из `TokenUsage` pr
 оценкой состава prompt. Provider prompt cache telemetry в этой карте означает
 provider-side reuse или creation prompt-prefix/cache entries, а не локальное
 переиспользование ответа; такие строки помечаются `source = "provider"`.
-Экран контекста приложения дополнительно считает cache hit rate как
-`cached_input_tokens / input_tokens` и показывает состояние provider input
-cache как `cold`, `warming` или `hot`.
 Для live session карта использует последний runtime snapshot; после resume или
 для cold session она восстанавливается из durable event log, а если usage events
 нет - деградирует до оценки по history/event log без provider-only полей.
