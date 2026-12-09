@@ -3,8 +3,8 @@ use anyhow::{Result, bail};
 use proteus_contracts::contracts::{
     PROCESS_SESSION_STORAGE_CONTRACT_VERSION, PROCESS_SESSION_STORAGE_EXECUTE_METHOD,
     ProcessComponentExportInitialize, ProcessComponentExportManifest, ProcessModuleComposition,
-    SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE, SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
-    SessionStorageRequest, SessionStorageResponse,
+    SESSION_STORAGE_DELETE_CLOSED_FEATURE, SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE,
+    SESSION_STORAGE_DISPLAY_TAIL_FEATURE, SessionStorageRequest, SessionStorageResponse,
 };
 use serde_json::Value;
 
@@ -19,6 +19,10 @@ pub trait SessionStorageModule: Send + Sync {
     }
 
     fn supports_display_tail(&self) -> bool {
+        false
+    }
+
+    fn supports_delete_closed(&self) -> bool {
         false
     }
 
@@ -49,6 +53,7 @@ impl<T: SessionStorageModule> SessionStorageExport<T> {
                 self.storage.supports_display_projection()
             }
             SESSION_STORAGE_DISPLAY_TAIL_FEATURE => self.storage.supports_display_tail(),
+            SESSION_STORAGE_DELETE_CLOSED_FEATURE => self.storage.supports_delete_closed(),
             _ => false,
         };
         supported
@@ -70,6 +75,7 @@ impl<T: SessionStorageModule> Export for SessionStorageExport<T> {
             module_features: [
                 SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE,
                 SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
+                SESSION_STORAGE_DELETE_CLOSED_FEATURE,
             ]
             .into_iter()
             .filter(|feature| self.negotiated(feature))
@@ -96,6 +102,11 @@ impl<T: SessionStorageModule> Export for SessionStorageExport<T> {
             && !self.negotiated(SESSION_STORAGE_DISPLAY_TAIL_FEATURE)
         {
             bail!("session storage display tail was not negotiated");
+        }
+        if matches!(request, SessionStorageRequest::DeleteClosed { .. })
+            && !self.negotiated(SESSION_STORAGE_DELETE_CLOSED_FEATURE)
+        {
+            bail!("session storage closed deletion was not negotiated");
         }
         request.validate()?;
         let read_blob = matches!(

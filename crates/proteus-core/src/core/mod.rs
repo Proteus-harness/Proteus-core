@@ -93,7 +93,8 @@ pub(crate) use session_store::subscribe_catalog_updates;
 pub(crate) use session_store::{
     CommittedDisplay, CompactTextRow, DisplayRecords, DisplayRestore, DisplayRows,
     PrefixIdentities, PreparedSession, SessionTranscriptAppend, StagedRenderRecord, StagedTextRow,
-    prepare_latest_workspace_session, session_storage_binding, transcript_role,
+    delete_stored_session, prepare_latest_workspace_session, session_storage_binding,
+    transcript_role,
 };
 pub use session_store::{
     SessionStore, StorageService, canonicalize_session_dir_path, configured_session_storage,

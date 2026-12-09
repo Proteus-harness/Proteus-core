@@ -104,12 +104,22 @@ impl RemoteSessionStore {
         if self.created_root.as_ref() == Some(&root) {
             return Ok(());
         }
-        let expected = list(self.service.clone(), &root, Some(&workspace), false)?;
-        ensure!(
-            expected
+        let present = if self.service.supports_display_tail() {
+            candidates(self.service.clone(), &root, Some(&workspace))?
                 .iter()
-                .any(|entry| entry.session_id == self.session_id()
-                    && entry.session_dir == self.session_dir()),
+                .any(|entry| {
+                    entry.session == self.descriptor.session
+                        && entry.local_path == self.descriptor.local_path
+                })
+        } else {
+            list(self.service.clone(), &root, Some(&workspace), false)?
+                .iter()
+                .any(|entry| {
+                    entry.session_id == self.session_id() && entry.session_dir == self.session_dir()
+                })
+        };
+        ensure!(
+            present,
             "session is outside the configured workspace catalog"
         );
         Ok(())
@@ -129,20 +139,45 @@ impl RemoteSessionStore {
 pub(crate) async fn delete(
     service: StorageService,
     config_root: &Path,
-    workspace_path: &Path,
+    workspace: Option<&Path>,
     path: PathBuf,
 ) -> Result<bool> {
     let root = config_root.to_owned();
-    let cwd = workspace_path.to_owned();
+    let cwd = workspace.map(Path::to_owned);
     let store = tokio::task::spawn_blocking(move || {
+        let root = crate::core::canonicalize_session_dir_path(root)?;
         let store = RemoteSessionStore::open(service, path)?;
-        store.validate_owned_delete_scope(&root, &cwd)?;
-        Ok::<_, anyhow::Error>(store)
+        if let Some(cwd) = cwd {
+            ensure!(
+                store.descriptor.workspace_path == std::fs::canonicalize(cwd)?,
+                "session belongs to another workspace"
+            );
+        }
+        if !store.service.supports_delete_closed() {
+            store.validate_owned_delete_scope(&root, &store.descriptor.workspace_path)?;
+        }
+        Ok::<_, anyhow::Error>((root, store))
     })
     .await?;
     match store {
-        Ok(store) => {
-            store.delete(false).await?;
+        Ok((root, store)) => {
+            if store.service.supports_delete_closed() {
+                let response = store
+                    .service
+                    .execute(Request::DeleteClosed {
+                        config_root: root,
+                        session: store.descriptor.session.clone(),
+                        operation_id: uuid::Uuid::new_v4(),
+                    })
+                    .await?;
+                ensure!(
+                    matches!(response, Response::Done),
+                    "storage returned an unexpected deletion response"
+                );
+                notify_update();
+            } else {
+                store.delete(false).await?;
+            }
             Ok(true)
         }
         Err(error)

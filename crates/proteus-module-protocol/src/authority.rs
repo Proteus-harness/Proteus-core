@@ -101,6 +101,7 @@ pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
         host_features: &[
             proteus_contracts::contracts::SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE,
             proteus_contracts::contracts::SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
+            proteus_contracts::contracts::SESSION_STORAGE_DELETE_CLOSED_FEATURE,
         ],
         required_features: NO_PROTOCOL_FEATURES,
     },
@@ -292,6 +293,7 @@ mod tests {
             [
                 proteus_contracts::contracts::SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE,
                 proteus_contracts::contracts::SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
+                proteus_contracts::contracts::SESSION_STORAGE_DELETE_CLOSED_FEATURE,
             ]
         );
         assert!(authority.required_features.is_empty());

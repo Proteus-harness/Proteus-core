@@ -18,6 +18,7 @@ pub const PROCESS_SESSION_STORAGE_CONTRACT_VERSION: &str = "v2";
 pub const PROCESS_SESSION_STORAGE_EXECUTE_METHOD: &str = "execute";
 pub const SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE: &str = "display_projection";
 pub const SESSION_STORAGE_DISPLAY_TAIL_FEATURE: &str = "display_tail";
+pub const SESSION_STORAGE_DELETE_CLOSED_FEATURE: &str = "delete_closed";
 pub const SESSION_STORAGE_MAX_DISPLAY_TAIL_RECORDS: usize = 128;
 pub const SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES: usize = 32 * 1024 * 1024;
 pub const SESSION_STORAGE_MAX_PAGE_RECORDS: u32 = 1024;
@@ -366,6 +367,13 @@ pub enum SessionStorageRequest {
         lease: StorageWriterLease,
         operation_id: Uuid,
     },
+    /// Retire an existing session under exclusive storage ownership without
+    /// opening its journal. The module checks membership in the supplied root.
+    DeleteClosed {
+        config_root: PathBuf,
+        session: SessionLocator,
+        operation_id: Uuid,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -510,6 +518,10 @@ pub trait SessionStorage: Send + Sync {
     }
 
     fn supports_display_tail(&self) -> bool {
+        false
+    }
+
+    fn supports_delete_closed(&self) -> bool {
         false
     }
 

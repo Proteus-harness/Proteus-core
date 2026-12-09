@@ -16,6 +16,7 @@ mod workspace_dir;
 pub(crate) use context_summary::summarize_context_history;
 pub use remote::RemoteSessionStore as SessionStore;
 pub use remote::StorageService;
+pub(crate) use remote::catalog::delete as delete_stored_session;
 pub(crate) use remote::catalog::list_display as list_display_session_summaries;
 pub(crate) use remote::{
     prepared::{DisplayRestore, PreparedSession, prepare_latest_workspace_session},
@@ -83,7 +84,7 @@ pub async fn delete_workspace_session(
     cwd: &Path,
     path: PathBuf,
 ) -> Result<bool> {
-    remote::catalog::delete(service, root, cwd, path).await
+    delete_stored_session(service, root, Some(cwd), path).await
 }
 pub fn canonicalize_session_dir_path(path: PathBuf) -> Result<PathBuf> {
     canonicalize_session_dir_ref(&path)

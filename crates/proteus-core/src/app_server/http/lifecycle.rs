@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use super::state::HttpAppState;
 use crate::{
     app_server::{AgentAppServer, AppServerHandle, ResumePreview, StdioOutput, command_response},
-    core::{canonicalize_session_dir_path, config_store_root, delete_workspace_session},
+    core::{canonicalize_session_dir_path, config_store_root, delete_stored_session},
 };
 
 pub(super) async fn bootstrap(state: &HttpAppState) -> AppBootstrap {
@@ -189,38 +189,16 @@ pub(super) async fn execute_delete_session(
             .ok_or_else(|| anyhow!("HTTP sessions require a config path for storage"))?;
         let live_server = state.server_for_session_dir(&session_dir).await;
         let was_live = live_server.is_some();
-        let storage = state.storage_service()?;
-        let workspace = match &live_server {
-            Some(server) => {
-                let store = server
-                    .runtime
-                    .session_store()
-                    .cloned()
-                    .ok_or_else(|| anyhow!("session has no storage"))?;
-                let root = config_store_root(config_path);
-                let cwd = server.cwd.clone();
-                tokio::task::spawn_blocking(move || store.validate_owned_delete_scope(&root, &cwd))
-                    .await??;
-                server.cwd.clone()
-            }
-            None => {
-                let root = config_store_root(config_path);
-                let selected = storage.clone();
-                let path = session_dir.clone();
-                let summaries = tokio::task::spawn_blocking(move || {
-                    crate::core::list_session_summaries(selected, &root)
-                })
-                .await??;
-                let Some(summary) = summaries
-                    .into_iter()
-                    .find(|summary| super::super::paths_equal(&summary.session_dir, &path))
-                else {
-                    return Ok(Some(json!({"deleted": false})));
-                };
-                summary.workspace_path
-            }
-        };
+        let root = config_store_root(config_path);
         let deleted = if let Some(server) = live_server {
+            let store = server
+                .runtime
+                .session_store()
+                .cloned()
+                .ok_or_else(|| anyhow!("session has no storage"))?;
+            let cwd = server.cwd.clone();
+            tokio::task::spawn_blocking(move || store.validate_owned_delete_scope(&root, &cwd))
+                .await??;
             // Keep the owner's lease throughout terminal settlement. Removing a
             // cache entry is not ownership release: other handles remain valid
             // references to the generation that owned deletion will retire.
@@ -228,13 +206,7 @@ pub(super) async fn execute_delete_session(
             state.remove_session_server(&session_dir).await;
             server.delete_closed_session().await?
         } else {
-            delete_workspace_session(
-                storage,
-                &config_store_root(config_path),
-                &workspace,
-                session_dir,
-            )
-            .await?
+            delete_stored_session(state.storage_service()?, &root, None, session_dir).await?
         };
         drop(lifecycle);
         // Our handle has been dropped and its registry entry removed. Return

@@ -449,7 +449,8 @@ impl SessionStorageRequest {
                 Self::ReleaseWriter { .. }
                 | Self::HibernateWriter { .. }
                 | Self::ReleaseSnapshot { .. }
-                | Self::Delete { .. },
+                | Self::Delete { .. }
+                | Self::DeleteClosed { .. },
                 SessionStorageResponse::Done,
             ) => {}
             _ => anyhow::bail!("storage response does not match the requested operation"),

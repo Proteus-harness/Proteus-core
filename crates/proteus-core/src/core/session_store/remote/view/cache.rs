@@ -27,6 +27,7 @@ const FORMAT: u32 = 2;
 pub(super) const PAGE_ROWS: usize = 50;
 const HEAD: &str = "display-view-v2-head";
 const PREFIX: &str = "display-view-v2-prefix";
+const LEGACY_CATALOG_HEAD: &str = "display-view-v1-head";
 
 mod pages;
 pub(super) use pages::{
@@ -159,30 +160,36 @@ impl RemoteSessionStore {
             summary: AppSessionSummary,
         }
 
-        let Response::Metadata {
-            document: Some(document),
-        } = service
-            .execute_blocking(Request::ReadCache {
-                session: descriptor.session.clone(),
-                key: HEAD.to_owned(),
-                source: None,
+        // The sidebar fields are unchanged across these formats. Transcript
+        // readers still require the current header and its current sections.
+        [(HEAD, FORMAT), (LEGACY_CATALOG_HEAD, 1)]
+            .into_iter()
+            .find_map(|(key, expected_format)| {
+                let Response::Metadata {
+                    document: Some(document),
+                } = service
+                    .execute_blocking(Request::ReadCache {
+                        session: descriptor.session.clone(),
+                        key: key.to_owned(),
+                        source: None,
+                    })
+                    .ok()?
+                else {
+                    return None;
+                };
+                let CatalogHeader {
+                    format,
+                    source,
+                    summary,
+                } = serde_json::from_value(document.value).ok()?;
+                (format == expected_format
+                    && source.snapshot.session == descriptor.session
+                    && summary.session_id == descriptor.session.session_id
+                    && summary.parent_session_id == descriptor.parent_session_id
+                    && descriptor.local_path.as_deref() == Some(summary.session_dir.as_path())
+                    && summary.workspace_path == descriptor.workspace_path)
+                    .then_some((summary.message_count, summary.preview))
             })
-            .ok()?
-        else {
-            return None;
-        };
-        let CatalogHeader {
-            format,
-            source,
-            summary,
-        } = serde_json::from_value(document.value).ok()?;
-        (format == FORMAT
-            && source.snapshot.session == descriptor.session
-            && summary.session_id == descriptor.session.session_id
-            && summary.parent_session_id == descriptor.parent_session_id
-            && descriptor.local_path.as_deref() == Some(summary.session_dir.as_path())
-            && summary.workspace_path == descriptor.workspace_path)
-            .then_some((summary.message_count, summary.preview))
     }
 }
 
