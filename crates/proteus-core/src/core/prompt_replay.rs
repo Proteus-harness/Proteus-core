@@ -304,6 +304,10 @@ fn build_report(
         .as_ref()
         .zip(replay_text.as_ref())
         .map(|(recorded, replay)| recorded == replay);
+    let local_tool_call_names = PromptReplayNames {
+        recorded: local_tool_call_names(recorded_response),
+        replay: local_tool_call_names(replay_response),
+    };
 
     PromptReplayReport {
         schema_version: PROMPT_REPLAY_REPORT_SCHEMA_VERSION,
@@ -326,13 +330,10 @@ fn build_report(
         },
         text_equal,
         local_tool_calls: PromptReplayCounts {
-            recorded: recorded_response.map_or(0, |response| response.tool_calls.len()),
-            replay: replay_response.map_or(0, |response| response.tool_calls.len()),
+            recorded: local_tool_call_names.recorded.len(),
+            replay: local_tool_call_names.replay.len(),
         },
-        local_tool_call_names: PromptReplayNames {
-            recorded: local_tool_call_names(recorded_response),
-            replay: local_tool_call_names(replay_response),
-        },
+        local_tool_call_names,
         hosted_activities: PromptReplayCounts {
             recorded: count_parts(recorded_response, is_hosted_activity),
             replay: count_parts(replay_response, is_hosted_activity),

@@ -139,7 +139,7 @@ impl LoopState {
                             .manifest
                             .clone()
                     })
-                    .map_err(|error| error.to_string());
+                    .map_err(|error| format!("{error:#}"));
                 let _ = ack.send(result);
             }
             ControlCommand::StartNested(request) => self.accept_start(*request),
@@ -221,7 +221,7 @@ impl LoopState {
                     "failed to spawn component generation {}: {error:#}",
                     self.generation
                 ));
-                return Err(error);
+                return Err(component_spawn_error(error));
             }
         };
         let manifest = match initialize_transport(
@@ -388,9 +388,7 @@ impl LoopState {
             Err(error) => {
                 request.ack.send(Err(ComponentBrokerError::new(
                     ComponentBrokerErrorKind::RuntimeUnavailable,
-                    format!(
-                        "component-v3 worker failed to initialize; next call may retry: {error:#}"
-                    ),
+                    format!("component-v3 worker startup failed; next call may retry: {error:#}"),
                 )));
                 return;
             }
@@ -589,6 +587,10 @@ impl LoopState {
             self.active_nested += 1;
         }
     }
+}
+
+fn component_spawn_error(error: anyhow::Error) -> anyhow::Error {
+    error.context("failed to spawn component process")
 }
 
 #[cfg(test)]

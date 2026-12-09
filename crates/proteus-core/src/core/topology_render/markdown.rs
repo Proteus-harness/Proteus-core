@@ -35,13 +35,14 @@ pub fn render_topology_markdown(snapshot: &TopologySnapshot) -> String {
     out.push_str("\n## Runtime Path\n\n");
     write_plain_block(&mut out, |out| write_topology_runtime_path(snapshot, out));
 
+    let slots = ordered_slots(snapshot);
     out.push_str("\n## Diagnostic Map\n\n");
-    write_plain_block(&mut out, |out| write_topology_map(snapshot, out));
+    write_plain_block(&mut out, |out| write_topology_map(snapshot, &slots, out));
 
     out.push_str("\n## Active Slots\n\n");
     out.push_str("| Slot | Active Module | Source | Responsibility |\n");
     out.push_str("|---|---|---|---|\n");
-    for slot in ordered_slots(snapshot) {
+    for slot in slots {
         let active = slot.active_module.as_deref().unwrap_or("-");
         let source = slot
             .active_module

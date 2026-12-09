@@ -31,7 +31,7 @@ mod session_store;
 mod tool_orchestrator;
 mod tool_terminal_binding;
 mod topology;
-pub(crate) use topology::{missing_enabled_tool_messages, runtime_managed_tool, tool_safety_label};
+pub(crate) use topology::{missing_enabled_tool_messages, runtime_managed_tool};
 mod topology_render;
 mod user_input;
 pub(crate) mod workflow_host;

@@ -19,33 +19,8 @@ pub(super) struct SelectionSummary {
     pub error: Option<String>,
 }
 
-pub(super) struct ModelSelection {
-    pub active: Option<ModelRef>,
-    pub reasoning: ReasoningConfig,
-    pub summary: SelectionSummary,
-}
-
 const INACTIVE_CATALOG_LIMIT: Duration = Duration::from_secs(6);
 const INACTIVE_CATALOG_CONCURRENCY: usize = 4;
-
-impl super::AppServerHandle {
-    pub(super) async fn model_selection(&self) -> ModelSelection {
-        let active = self.runtime.model_ref().await;
-        let reasoning = self.runtime.reasoning().await;
-        let config = self.config.read().await.clone();
-        let summary = selection_summary(
-            &config,
-            &active,
-            &reasoning,
-            self.runtime.interactive_model_catalog().await,
-        );
-        ModelSelection {
-            active,
-            reasoning,
-            summary,
-        }
-    }
-}
 
 fn discovered_options(provider: &str, catalog: ModelCatalog) -> impl Iterator<Item = ModelOption> {
     catalog.models.into_iter().map(move |model| ModelOption {
@@ -68,9 +43,11 @@ fn configured_option(provider: &str, model: &str) -> ModelOption {
     }
 }
 
+pub(super) type ConfiguredModelGroups<'a> = BTreeMap<&'a str, Vec<&'a str>>;
+
 fn group_configured_models<'a>(
     models: impl IntoIterator<Item = (&'a str, &'a str)>,
-) -> BTreeMap<&'a str, Vec<&'a str>> {
+) -> ConfiguredModelGroups<'a> {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     for (provider, model) in models {
         groups.entry(provider).or_default().push(model);
@@ -78,11 +55,11 @@ fn group_configured_models<'a>(
     groups
 }
 
-pub(super) fn local_model_options(
-    config: &AppConfig,
+pub(super) fn local_model_options<'a>(
+    config: &'a AppConfig,
     active: &Option<ModelRef>,
     reasoning: &ReasoningConfig,
-) -> (SelectionSummary, Vec<ModelOption>) {
+) -> (SelectionSummary, ConfiguredModelGroups<'a>) {
     let mut groups = group_configured_models(configured_models(config));
     let summary = match active {
         Some(active) => configured_selection(
@@ -97,15 +74,7 @@ pub(super) fn local_model_options(
             error: None,
         },
     };
-    let inactive = groups
-        .into_iter()
-        .flat_map(|(provider, models)| {
-            models
-                .into_iter()
-                .map(move |model| configured_option(provider, model))
-        })
-        .collect();
-    (summary, inactive)
+    (summary, groups)
 }
 
 /// Catalogs are grouped by the configured model route, not by model names:
@@ -160,17 +129,12 @@ pub(super) async fn inactive_model_options(
 }
 
 pub(super) fn cached_inactive_model_options(
-    configured: Vec<ModelOption>,
-    registry: &RuntimeRegistry,
+    groups: ConfiguredModelGroups<'_>,
+    mut last_catalog: impl FnMut(&str) -> Option<ModelCatalog>,
 ) -> Vec<ModelOption> {
-    let groups = group_configured_models(
-        configured
-            .iter()
-            .map(|option| (option.provider.as_str(), option.name.as_str())),
-    );
     let mut options = Vec::new();
     for (provider, models) in groups {
-        match registry.last_model_catalog(provider) {
+        match last_catalog(provider) {
             Some(catalog) => options.extend(discovered_options(provider, catalog)),
             None => options.extend(
                 models
@@ -358,6 +322,7 @@ mod tests {
         let active = Some(ModelRef::new("open", "live-only"));
         let reasoning = ReasoningConfig::default();
         let (local, inactive) = local_model_options(&config, &active, &reasoning);
+        let inactive = cached_inactive_model_options(inactive, |_| None);
         let fallback = selection_summary(&config, &active, &reasoning, Ok(None));
 
         assert_eq!(

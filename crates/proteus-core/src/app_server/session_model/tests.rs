@@ -130,9 +130,20 @@ async fn module_session_option_is_validated_scoped_and_restored() {
         value(resumed.session_settings().await).as_deref(),
         Some("long")
     );
+    // Pause the real cached-summary projection after it has captured provider one;
+    // finish switching before polling that same single-threaded future again.
+    let guard = resumed.config.write().await;
+    let pending = resumed
+        .config_summary_with_catalog(crate::app_server::config_summary::CatalogScope::Cached);
+    tokio::pin!(pending);
+    assert!(futures_util::poll!(pending.as_mut()).is_pending());
+    drop(guard);
     select(&resumed, ModelRef::new("second", "second-default"))
         .await
         .unwrap();
+    let earlier = pending.await;
+    assert_eq!(earlier.model.unwrap().provider, "first");
+    assert_eq!(value(earlier.session_settings).as_deref(), Some("long"));
     assert_eq!(value(resumed.session_settings().await), None);
     resumed.shutdown().await;
 }

@@ -1,13 +1,9 @@
-use std::{fmt::Write, path::Path};
+use std::fmt::Write;
 
-use proteus_contracts::app_protocol::config::ConfigTool;
+use proteus_contracts::app_protocol::config::{ConfigSummary, ConfigTool};
 use serde_json::Value;
 
-use crate::{
-    contracts::ToolRegistry,
-    core::{AppConfig, config_files},
-    domain::PermissionMode,
-};
+use crate::{contracts::ToolRegistry, core::config_files};
 
 #[derive(Clone, Copy)]
 pub(super) enum CatalogScope {
@@ -17,60 +13,56 @@ pub(super) enum CatalogScope {
     All,
 }
 
-fn render_config_summary(
-    config: &AppConfig,
-    config_path: Option<&Path>,
-    config_files: &[String],
-    cwd: &Path,
-    mode: PermissionMode,
-    tools: &[ConfigTool],
-    module_epoch: crate::core::ModuleEpoch,
-) -> String {
+fn render_config_summary(summary: &ConfigSummary, subagent_surface: &str) -> String {
     let mut text = String::from("Config summary\nconfig path: ");
-    match config_path {
-        Some(path) => write!(text, "{}", path.display()).unwrap(),
-        None => text.push_str("(default discovery / none)"),
-    }
-    if !config_files.is_empty() {
+    text.push_str(
+        summary
+            .config_path
+            .as_deref()
+            .unwrap_or("(default discovery / none)"),
+    );
+    if !summary.config_files.is_empty() {
         text.push_str("\nconfig files:");
-        for path in config_files {
+        for path in &summary.config_files {
             write!(text, "\n  - {path}").unwrap();
         }
     }
     write!(
         text,
         "\ncwd: {}\nprofile: {}\nmodule epoch: {}",
-        cwd.display(),
-        config.profile.name,
-        module_epoch.as_u64()
+        summary.cwd, summary.profile, summary.module_epoch
     )
     .unwrap();
-    if let Ok(Some(model)) = config.selected_provider_profile() {
-        write!(text, "\nmodel: {}/{}", model.provider, model.model).unwrap();
-    }
-    write!(text, "\npermission mode: {mode:?}\nmodules:").unwrap();
-    for (kind, id) in config.modules.iter() {
-        write!(text, "\n  {}: {id}", kind.as_str()).unwrap();
+    if let Some(model) = &summary.model {
+        write!(text, "\nmodel: {}", model.label).unwrap();
     }
     write!(
         text,
-        "\nsubagent surface: {}\ntools.enabled:",
-        config.agent_control.surface.as_str()
+        "\npermission mode: {}\nmodules:",
+        summary.permission_mode
     )
     .unwrap();
-    if config.tools.enabled.is_empty() {
+    for module in &summary.modules {
+        write!(text, "\n  {}: {}", module.slot, module.id).unwrap();
+    }
+    write!(
+        text,
+        "\nsubagent surface: {subagent_surface}\ntools.enabled:"
+    )
+    .unwrap();
+    if summary.tools_enabled.is_empty() {
         text.push_str("\n  (none)");
     } else {
-        for tool in &config.tools.enabled {
+        for tool in &summary.tools_enabled {
             write!(text, "\n  - {tool}").unwrap();
         }
     }
 
     text.push_str("\nregistered tools:");
-    if tools.is_empty() {
+    if summary.registered_tools.is_empty() {
         text.push_str("\n  (none)");
     } else {
-        for tool in tools {
+        for tool in &summary.registered_tools {
             write!(
                 text,
                 "\n  - {} [{} {}] {}",
@@ -95,7 +87,7 @@ fn registered_tool_summaries(tools: &ToolRegistry) -> Vec<ConfigTool> {
             ConfigTool {
                 name: spec.name,
                 source: entry.source.label(),
-                safety: format!("{:?}", spec.safety),
+                safety: crate::tool_diagnostics::tool_safety_label(&spec.safety).to_owned(),
                 supports_parallel_tool_calls: spec.supports_parallel_tool_calls,
                 description: spec.description,
             }
@@ -167,11 +159,12 @@ impl super::AppServerHandle {
                     .ok_or(error)
             })
         };
+        let last_catalog = |provider: &str| snapshot.registry.last_model_catalog(provider);
         let mut catalog_pending = false;
         let (mut selection, inactive_options) = match catalog {
             CatalogScope::Local | CatalogScope::Cached => {
                 let (local, inactive) = local_model_options(config, &model_ref, &reasoning);
-                let inactive = cached_inactive_model_options(inactive, &snapshot.registry);
+                let inactive = cached_inactive_model_options(inactive, last_catalog);
                 match model_ref.as_ref().and_then(|model| {
                     snapshot
                         .registry
@@ -198,7 +191,7 @@ impl super::AppServerHandle {
                 let active = snapshot.registry.interactive_model_catalog().await;
                 (
                     selection_summary(config, &model_ref, &reasoning, active_catalog(active)),
-                    cached_inactive_model_options(inactive, &snapshot.registry),
+                    cached_inactive_model_options(inactive, last_catalog),
                 )
             }
             CatalogScope::All => {
@@ -213,8 +206,15 @@ impl super::AppServerHandle {
             }
         };
         let registered_tools = registered_tool_summaries(&snapshot.registry.tools);
-        let session_settings =
-            super::session_settings::compose(self, mode, &model_ref, &reasoning, &selection).await;
+        let session_settings = super::session_settings::compose(
+            self,
+            &snapshot.registry,
+            mode,
+            &model_ref,
+            &reasoning,
+            &selection,
+        )
+        .await;
         let model_options = if selection.models.is_empty() {
             inactive_options
         } else {
@@ -228,16 +228,8 @@ impl super::AppServerHandle {
             .iter()
             .map(|path| path.display().to_string())
             .collect::<Vec<_>>();
-        let summary = ConfigSummary {
-            display_text: render_config_summary(
-                config,
-                self.config_path.as_deref(),
-                &config_files,
-                &self.cwd,
-                mode,
-                &registered_tools,
-                module_epoch,
-            ),
+        let mut summary = ConfigSummary {
+            display_text: String::new(),
             config_path: self.config_path.as_ref().map(|p| p.display().to_string()),
             config_files,
             cwd: self.cwd.display().to_string(),
@@ -286,6 +278,9 @@ impl super::AppServerHandle {
                 .collect(),
             activity: None,
         };
+        // The plain-text view describes the same active session snapshot as JSON.
+        summary.display_text =
+            render_config_summary(&summary, config.agent_control.surface.as_str());
         (summary, catalog_pending)
     }
 }
@@ -293,6 +288,33 @@ impl super::AppServerHandle {
 #[cfg(test)]
 mod tests {
     use proteus_contracts::app_protocol::config::ConfigSummary;
+
+    #[test]
+    fn config_text_shows_only_the_active_model() {
+        use proteus_contracts::app_protocol::config::{ConfigModel, ModelOption};
+
+        let mut summary = ConfigSummary {
+            model: Some(ConfigModel {
+                provider: "profile".into(),
+                name: "live".into(),
+                label: "profile/live".into(),
+            }),
+            model_options: vec![ModelOption {
+                provider: "profile".into(),
+                name: "configured-default".into(),
+                label: "profile/configured-default".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let text = super::render_config_summary(&summary, "none");
+        assert!(text.lines().any(|line| line == "model: profile/live"));
+        assert!(!text.contains("configured-default"));
+
+        summary.model = None;
+        let text = super::render_config_summary(&summary, "none");
+        assert!(!text.lines().any(|line| line.starts_with("model:")));
+    }
 
     #[tokio::test]
     async fn config_text_and_json_use_the_same_registered_tools() {

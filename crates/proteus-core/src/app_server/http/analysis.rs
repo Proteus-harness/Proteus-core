@@ -71,7 +71,10 @@ fn project(
         })
     });
     let mut turns: Vec<AppAnalysisTurn> = Vec::new();
-    let mut indices = HashMap::new();
+    // Journal validation guarantees one opening and at most one settlement per turn.
+    // Only unsettled turns need an index; a requested turn may already have settled.
+    let mut unsettled_indices = HashMap::new();
+    let mut missing_requested = requested;
     // Build the catalogue while dropping payloads unrelated to the selected turn.
     records.retain(|record| {
         let Some(turn_id) = record.turn_id else {
@@ -80,7 +83,10 @@ fn project(
         match &record.entry {
             JournalEntry::ContextRequestRecorded(_) | JournalEntry::ContextResponseRecorded(_) => {}
             JournalEntry::TurnOpened(opened) => {
-                indices.insert(turn_id, turns.len());
+                unsettled_indices.insert(turn_id, turns.len());
+                if missing_requested == Some(turn_id) {
+                    missing_requested = None;
+                }
                 turns.push(AppAnalysisTurn {
                     turn_id,
                     number: turns.len() + 1,
@@ -91,7 +97,7 @@ fn project(
                 });
             }
             JournalEntry::TurnSettled(settled) => {
-                if let Some(&index) = indices.get(&turn_id) {
+                if let Some(index) = unsettled_indices.remove(&turn_id) {
                     turns[index].finished_at_ms = Some(record.timestamp_ms);
                     turns[index].status = match settled.status {
                         TurnSettlementStatus::Success => AppAnalysisTurnStatus::Success,
@@ -105,10 +111,10 @@ fn project(
         }
         Some(turn_id) == selected_id
     });
-    if requested.is_some_and(|id| !indices.contains_key(&id)) {
+    if missing_requested.is_some() {
         return Err(anyhow!("requested turn does not belong to this session"));
     }
-    drop(indices);
+    drop(unsettled_indices);
     let selected = selected_id
         .map(|id| turn_details(records, id))
         .transpose()?;

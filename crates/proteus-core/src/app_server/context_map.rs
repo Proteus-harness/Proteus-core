@@ -111,8 +111,8 @@ pub(super) fn build_context_map_snapshot(input: ContextMapInput) -> Result<AppCo
         diagnostics
     };
     if latest_usage.is_none() {
-        diagnostics
-            .push("token usage telemetry unavailable; showing history-only fallback".to_owned());
+        // Other context diagnostics may still be available without a usage sample.
+        diagnostics.push("token usage telemetry unavailable".to_owned());
     }
     Ok(AppContextMapSnapshot {
         session_dir: input.session_dir,

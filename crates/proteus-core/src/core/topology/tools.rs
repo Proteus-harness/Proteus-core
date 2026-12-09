@@ -3,7 +3,8 @@ use std::{borrow::Cow, collections::BTreeSet};
 use crate::{
     contracts::ToolSource,
     core::{AppConfig, agent_control},
-    domain::{ToolSafety, ToolSpec},
+    domain::ToolSpec,
+    tool_diagnostics::tool_safety_label,
 };
 
 use super::{ToolTopology, TopologyWarning};
@@ -88,19 +89,24 @@ pub(crate) fn runtime_managed_tool(source: &ToolSource) -> bool {
         )
 }
 
-pub(crate) fn tool_safety_label(safety: &ToolSafety) -> &'static str {
-    match safety {
-        ToolSafety::ReadOnly => "ReadOnly",
-        ToolSafety::WritesFiles => "WritesFiles",
-        ToolSafety::RunsCommands => "RunsCommands",
-        ToolSafety::Network => "Network",
-        ToolSafety::Dangerous => "Dangerous",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_safety_diagnostic_labels_keep_the_published_spelling() {
+        use crate::domain::ToolSafety;
+
+        for (safety, label) in [
+            (ToolSafety::ReadOnly, "ReadOnly"),
+            (ToolSafety::WritesFiles, "WritesFiles"),
+            (ToolSafety::RunsCommands, "RunsCommands"),
+            (ToolSafety::Network, "Network"),
+            (ToolSafety::Dangerous, "Dangerous"),
+        ] {
+            assert_eq!(tool_safety_label(&safety), label);
+        }
+    }
 
     #[test]
     fn runtime_managed_tool_stays_managed_with_explicit_enabled_entry() {

@@ -98,13 +98,18 @@ impl TurnProgress {
             {
                 self.update_reasoning(*message_id, None, text, envelope.timestamp_ms);
             }
+            // The root thread also identifies the idle session. Only an
+            // active turn owns live rows; settled rows come from history.
             Event::HistoryCompactionCompleted { report }
-                if self.turn_thread_id == Some(envelope.thread_id) =>
+                if self.turn_identity().is_some_and(|(thread_id, turn_id)| {
+                    thread_id == envelope.thread_id && Some(turn_id) == envelope.turn_id
+                }) =>
             {
-                self.messages.extend(AppTranscriptMessage::compaction_notice(
-                    report,
-                    Some(envelope.timestamp_ms),
-                ));
+                self.messages
+                    .extend(AppTranscriptMessage::compaction_notice(
+                        report,
+                        Some(envelope.timestamp_ms),
+                    ));
             }
             Event::SteeringDelivered {
                 message_id,
@@ -282,7 +287,7 @@ impl TurnProgress {
         }
     }
 
-    fn snapshot_len(&self) -> usize {
+    pub(super) fn snapshot_len(&self) -> usize {
         self.messages.len()
             + usize::from(self.submitted.is_some())
             + self.background_subagents.len()

@@ -79,12 +79,22 @@ pub(in crate::app_server) struct TranscriptSummaryParts {
 }
 
 impl TranscriptSummaryParts {
-    fn capture(history: Arc<CompletedTranscript>, progress: &TurnProgress) -> Self {
-        let skip = if cfg!(unix) && history.archived_revision().is_some() {
+    fn overlap_skip(history: &CompletedTranscript) -> usize {
+        if cfg!(unix) && history.archived_revision().is_some() {
             super::super::ARCHIVED_TRANSCRIPT_TAIL
         } else {
             0
-        };
+        }
+    }
+
+    fn has_resident_rows(history: &CompletedTranscript, progress: &TurnProgress) -> bool {
+        let skip = Self::overlap_skip(history);
+        let completed = history.messages.len();
+        completed > skip || progress.snapshot_len() > skip.saturating_sub(completed)
+    }
+
+    fn capture(history: Arc<CompletedTranscript>, progress: &TurnProgress) -> Self {
+        let skip = Self::overlap_skip(&history);
         let (progress_count, progress_preview) =
             progress.summary_after(skip.saturating_sub(history.messages.len()));
         Self {
@@ -264,6 +274,13 @@ impl AppEventPublisher {
             .lock()
             .expect("session view lock")
             .transcript_parts()
+    }
+
+    pub(in crate::app_server) fn has_resident_transcript_rows(&self) -> bool {
+        let view = self.0.view.lock().expect("session view lock");
+        view.history
+            .as_ref()
+            .is_ok_and(|history| TranscriptSummaryParts::has_resident_rows(history, &view.progress))
     }
 
     pub(in crate::app_server) fn transcript_summary_parts(&self) -> Result<TranscriptSummaryParts> {

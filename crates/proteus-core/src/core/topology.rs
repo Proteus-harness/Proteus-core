@@ -2,7 +2,7 @@ mod edges;
 mod modules;
 mod slots;
 mod tools;
-pub(crate) use tools::{missing_enabled_tool_messages, runtime_managed_tool, tool_safety_label};
+pub(crate) use tools::{missing_enabled_tool_messages, runtime_managed_tool};
 mod types;
 
 pub use types::*;

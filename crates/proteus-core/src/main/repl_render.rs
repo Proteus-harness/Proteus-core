@@ -6,42 +6,42 @@ pub(super) fn repl_header(config: &Value) -> Result<String> {
     let profile = config_string(config, &["profile"])?;
     let model = config_model_label(config)?.unwrap_or("not selected");
     let cwd = config_string(config, &["cwd"])?;
-    let modules = config
-        .get("modules")
-        .and_then(Value::as_array)
-        .map(|modules| {
-            modules
-                .iter()
-                .filter_map(|module| {
-                    Some(format!(
-                        "{}={}",
-                        module.get("slot")?.as_str()?,
-                        module.get("id")?.as_str()?
-                    ))
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .unwrap_or_default();
-    let tools = config
-        .get("tools_enabled")
-        .and_then(Value::as_array)
-        .map(|tools| {
-            tools
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .unwrap_or_default();
+    let mut modules = String::from("modules: ");
+    for (index, (slot, id)) in config["modules"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|module| Some((module["slot"].as_str()?, module["id"].as_str()?)))
+        .enumerate()
+    {
+        if index != 0 {
+            modules.push(' ');
+        }
+        modules.push_str(slot);
+        modules.push('=');
+        modules.push_str(id);
+    }
+    let mut tools = String::from("tools: ");
+    for (index, tool) in config["tools_enabled"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .enumerate()
+    {
+        if index != 0 {
+            tools.push_str(", ");
+        }
+        tools.push_str(tool);
+    }
     let mut lines = vec![
         "Proteus REPL".to_owned(),
         "type a task, /help, or /exit".to_owned(),
         format!("profile: {profile}"),
         format!("model: {model}"),
         format!("cwd: {cwd}"),
-        format!("modules: {modules}"),
-        format!("tools: {tools}"),
+        modules,
+        tools,
     ];
     if let Some(session_dir) = config.get("session_dir").and_then(Value::as_str) {
         lines.push(format!("session: {session_dir}"));
@@ -171,6 +171,19 @@ mod tests {
             json!({"context":{"token_estimate":100000,"chunks":2}}),
         );
         assert_eq!(footer_context(&output), "Context 100000 in · 2 chunks");
+    }
+
+    #[test]
+    fn header_keeps_valid_module_and_tool_labels_in_order() {
+        let config = json!({
+            "profile":"check", "model":null, "cwd":"/workspace",
+            "modules":[{"slot":"model","id":"fake"}, null, {"slot":"missing"},
+                       {"slot":"","id":"вид"}, {"slot":"model","id":"fake"}],
+            "tools_enabled":["", 1, "read", "見る", "read"]
+        });
+        let header = repl_header(&config).unwrap();
+        assert!(header.contains("│ modules: model=fake =вид model=fake "));
+        assert!(header.contains("│ tools: , read, 見る, read "));
     }
 
     #[test]

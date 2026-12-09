@@ -5,7 +5,11 @@ use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use serde::{Serialize, Serializer, ser::SerializeSeq};
 
-use super::{command::run, repository};
+use super::{
+    command::run,
+    history::{LOG_COMMIT_FORMAT, parse_commit_time},
+    repository,
+};
 
 pub(crate) const DEFAULT_LOG_ENTRIES: usize = 50;
 const MAX_LOG_ENTRIES: usize = 500;
@@ -79,7 +83,7 @@ pub(crate) fn log_json(root: &Path, query: LogQuery) -> Result<Bytes> {
         &skip,
         "--no-show-signature",
         "--decorate=full",
-        "--format=%H%x00%h%x00%P%x00%an%x00%ae%x00%ct%x00%D%x00%s",
+        LOG_COMMIT_FORMAT,
     ];
     if query.all {
         args.extend(["--date-order", "--branches", "--remotes", "--tags"]);
@@ -110,7 +114,7 @@ pub(crate) fn log_json(root: &Path, query: LogQuery) -> Result<Bytes> {
             summary,
             author,
             email,
-            time: time.parse().context("invalid Git commit time")?,
+            time: parse_commit_time(time).context("invalid Git commit time")?,
             refs,
         });
     }

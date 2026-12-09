@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 
-use crate::core::TopologySnapshot;
+use crate::core::{ToolTopology, TopologySnapshot};
 
 use super::helpers::{
     active_module_source, finish_plain_text, mermaid_label, plain_text, write_ordered_hooks,
@@ -42,11 +42,10 @@ pub(super) fn write_topology_runtime_path(snapshot: &TopologySnapshot, out: &mut
     render_runtime_slot(snapshot, "context", "context build", out);
     render_runtime_slot(snapshot, "model", "model call", out);
     render_runtime_slot(snapshot, "policy", "approval gate", out);
+    let (registered, enabled) = tool_counts(&snapshot.tools);
     writeln!(
         out,
-        "  tools           -> ToolRegistry             [{} registered, {} enabled]",
-        snapshot.tools.iter().filter(|tool| tool.registered).count(),
-        snapshot.tools.iter().filter(|tool| tool.enabled).count()
+        "  tools           -> ToolRegistry             [{registered} registered, {enabled} enabled]"
     )
     .expect("writing to String cannot fail");
 
@@ -91,16 +90,7 @@ pub fn render_topology_runtime_mermaid(snapshot: &TopologySnapshot) -> String {
     ] {
         node.write(&mut out, &runtime_mermaid_slot_label(snapshot, slot));
     }
-    let (registered, enabled) =
-        snapshot
-            .tools
-            .iter()
-            .fold((0, 0), |(registered, enabled), tool| {
-                (
-                    registered + usize::from(tool.registered),
-                    enabled + usize::from(tool.enabled),
-                )
-            });
+    let (registered, enabled) = tool_counts(&snapshot.tools);
     Tools.write(
         &mut out,
         &format!("ToolRegistry<br/>{registered} registered / {enabled} enabled"),
@@ -141,6 +131,15 @@ pub fn render_topology_runtime_mermaid(snapshot: &TopologySnapshot) -> String {
         .expect("writing to String cannot fail");
     }
     out
+}
+
+fn tool_counts(tools: &[ToolTopology]) -> (usize, usize) {
+    tools.iter().fold((0, 0), |(registered, enabled), tool| {
+        (
+            registered + usize::from(tool.registered),
+            enabled + usize::from(tool.enabled),
+        )
+    })
 }
 
 // Stable IDs in the diagnostic's original lexicographic node order.

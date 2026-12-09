@@ -5,8 +5,9 @@ use proteus_contracts::app_protocol::settings::{
     SessionSetting, SessionSettingChoice, SessionSettingControl, SessionSettingUpdate,
 };
 
-use super::model_selection::{ModelOption, ModelSelection, SelectionSummary};
+use super::model_selection::{ModelOption, SelectionSummary, selection_summary};
 use super::session_selection::SelectionUpdate;
+use crate::core::{RuntimeRegistry, SessionStore};
 use crate::domain::{ModelRef, PermissionMode, ReasoningConfig};
 
 const DEFAULT_EFFORT: &str = "_default";
@@ -52,8 +53,8 @@ fn choice(
 }
 
 fn select(
-    id: &str,
-    name: &str,
+    id: impl Into<String>,
+    name: impl Into<String>,
     category: &str,
     value: String,
     options: Vec<SessionSettingChoice>,
@@ -169,22 +170,31 @@ fn render_selection(
 /// HTTP's local projection must not start a second catalog discovery.
 pub(super) async fn compose(
     server: &super::AppServerHandle,
+    registry: &RuntimeRegistry,
     mode: PermissionMode,
     active: &Option<ModelRef>,
     reasoning: &ReasoningConfig,
     summary: &SelectionSummary,
 ) -> Vec<SessionSetting> {
-    with_behavior(server, render(mode, active, reasoning, summary)).await
+    with_behavior(
+        server,
+        registry,
+        active.as_ref(),
+        render(mode, active, reasoning, summary),
+    )
+    .await
 }
 
 async fn with_behavior(
     server: &super::AppServerHandle,
+    registry: &RuntimeRegistry,
+    model: Option<&ModelRef>,
     mut settings: Vec<SessionSetting>,
 ) -> Vec<SessionSetting> {
     if let Some(behavior) = super::session_behavior::setting(server).await {
         settings.insert(0, behavior);
     }
-    match provider_settings(server).await {
+    match provider_settings(server.runtime.session_store(), registry, model).await {
         Ok(options) => settings.extend(options),
         Err(error) => eprintln!("warning: cannot read model session options: {error:#}"),
     }
@@ -195,24 +205,27 @@ fn option_id(model: &ModelRef, name: &str) -> String {
     format!("model/{}/{name}", model.provider)
 }
 
-async fn provider_settings(server: &super::AppServerHandle) -> Result<Vec<SessionSetting>> {
-    let (runtime, active, _, _) = server.runtime.configuration_view().await;
-    let (Some(model), Some(store)) = (active, server.runtime.session_store()) else {
+async fn provider_settings(
+    store: Option<&SessionStore>,
+    registry: &RuntimeRegistry,
+    model: Option<&ModelRef>,
+) -> Result<Vec<SessionSetting>> {
+    let (Some(model), Some(store)) = (model, store) else {
         return Ok(Vec::new());
     };
-    let options = runtime.registry.model_session_options(&model)?;
+    let options = registry.model_session_options(model)?;
     if options.is_empty() {
         return Ok(Vec::new());
     }
     let stored = crate::core::model_session_options::read(store).await?;
-    let mut chosen = stored.effective(&model, &options);
+    let mut chosen = stored.effective(model, &options);
     Ok(options
         .into_iter()
         .map(|option| {
             let value = chosen.remove(&option.id).unwrap_or(option.default);
             select(
-                &option_id(&model, &option.id),
-                &option.name,
+                option_id(model, &option.id),
+                option.name,
                 "model_option",
                 value,
                 option.choices,
@@ -244,13 +257,16 @@ impl super::AppServerHandle {
     }
 
     pub async fn session_settings(&self) -> Vec<SessionSetting> {
-        let ModelSelection {
-            active,
-            reasoning,
-            summary,
-        } = self.model_selection().await;
+        let (snapshot, active, reasoning, mode) = self.runtime.configuration_view().await;
+        let catalog = snapshot.registry.interactive_model_catalog().await;
+        let summary = selection_summary(
+            snapshot.assembly_plan.config(),
+            &active,
+            &reasoning,
+            catalog,
+        );
         let settings = render_selection(
-            self.permission_mode().await,
+            mode,
             &active,
             &reasoning,
             summary
@@ -261,7 +277,7 @@ impl super::AppServerHandle {
             &summary.efforts,
             summary.error.is_some(),
         );
-        with_behavior(self, settings).await
+        with_behavior(self, &snapshot.registry, active.as_ref(), settings).await
     }
 
     pub async fn set_session_setting(&self, update: SessionSettingUpdate) -> Result<()> {

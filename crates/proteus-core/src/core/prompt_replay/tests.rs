@@ -180,6 +180,53 @@ fn text_response(text: &str) -> CanonicalModelResponse {
     )
 }
 
+#[test]
+fn local_call_counts_follow_the_ordered_names_even_with_failed_outcomes() {
+    let names = ["inspect", "inspect", "summarize"];
+    let calls = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| ToolCall::new(format!("fixture-{i}"), *name, json!({})))
+        .collect();
+    let complete = ModelResponseOutcome::Response {
+        response: CanonicalModelResponse::new(
+            CanonicalMessage::text(MessageRole::Assistant, "inert"),
+            calls,
+            FinishReason::ToolCalls,
+        ),
+    };
+    let failed = ModelResponseOutcome::Error {
+        failure: crate::model_standard::ModelFailure::other("inert failure"),
+    };
+    for (recorded, replay, expected_recorded, expected_replay) in [
+        (complete.clone(), failed.clone(), &names[..], &[][..]),
+        (failed, complete, &[][..], &names[..]),
+    ] {
+        let report = build_report(
+            "inert.jsonl".into(),
+            new_session_id(),
+            RecordedExchange {
+                exchange_id: new_exchange_id(),
+                execution_id: new_execution_id(),
+                thread_id: None,
+                turn_id: None,
+                request: request("inert"),
+                outcome: recorded,
+            },
+            ModelRef::new("fake", "fixture"),
+            "fixture".into(),
+            replay,
+            Vec::new(),
+            false,
+            0,
+        );
+        assert_eq!(report.local_tool_calls.recorded, expected_recorded.len());
+        assert_eq!(report.local_tool_calls.replay, expected_replay.len());
+        assert_eq!(report.local_tool_call_names.recorded, expected_recorded);
+        assert_eq!(report.local_tool_call_names.replay, expected_replay);
+    }
+}
+
 #[tokio::test]
 async fn single_complete_exchange_is_selected_without_id() {
     let journal = TestJournal::new().await;

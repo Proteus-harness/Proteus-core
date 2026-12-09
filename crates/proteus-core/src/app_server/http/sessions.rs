@@ -78,7 +78,7 @@ pub(super) async fn session_summaries(
         let Some(session_dir) = server.session_dir_path() else {
             continue;
         };
-        if server.fresh_http_session && resident_session_summary(server).0 == 0 {
+        if server.fresh_http_session && !server.events.has_resident_transcript_rows() {
             continue;
         }
         let activity = state.activity_for_server(server).await;
@@ -258,9 +258,8 @@ pub(super) async fn conversation_json(
     let storage = state.storage_service()?;
     tokio::task::spawn_blocking(move || {
         let store = SessionStore::open(storage, session_dir)?;
-        Ok(crate::contracts::ConversationView::new(
+        Ok(crate::app_server::conversation::project_view(
             store.session_id(),
-            env!("CARGO_PKG_VERSION"),
             crate::app_server::read_model::current_conversation(&store)?,
         ))
     })

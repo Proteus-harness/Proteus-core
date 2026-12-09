@@ -9,7 +9,9 @@ use super::{
     command::{os, read, run},
     complete_records,
     diff::Diff,
-    empty_tree, prefix,
+    empty_tree,
+    history::{DETAIL_COMMIT_FORMAT, parse_commit_time},
+    prefix,
     stats::parse_numstat,
 };
 
@@ -51,7 +53,7 @@ pub(crate) fn commit_details(root: &Path, hash: &str) -> Result<CommitDetails> {
             "log",
             "-1",
             "--no-show-signature",
-            "--format=%h%x00%an%x00%ae%x00%ct%x00%s%x00%b",
+            DETAIL_COMMIT_FORMAT,
             &hash,
             "--",
         ],
@@ -79,7 +81,7 @@ pub(crate) fn commit_details(root: &Path, hash: &str) -> Result<CommitDetails> {
         short.to_owned(),
         author.to_owned(),
         email.to_owned(),
-        time.parse::<i64>(),
+        parse_commit_time(time),
         summary.to_owned(),
     );
     // The response needs only the message. Move the captured buffer into it

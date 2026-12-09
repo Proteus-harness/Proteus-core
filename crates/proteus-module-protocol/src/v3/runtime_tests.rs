@@ -31,6 +31,23 @@ use crate::{ProcessComponentBinding, ProcessExportBinding};
 
 const WAIT: Duration = Duration::from_secs(3);
 
+#[test]
+fn spawn_diagnostic_keeps_stage_and_original_error() {
+    use std::io::{Error, ErrorKind};
+
+    let error = super::component_spawn_error(
+        Error::new(ErrorKind::NotFound, "synthetic missing executable").into(),
+    );
+    assert_eq!(
+        format!("{error:#}"),
+        "failed to spawn component process: synthetic missing executable"
+    );
+    assert_eq!(
+        error.downcast_ref::<Error>().map(Error::kind),
+        Some(ErrorKind::NotFound)
+    );
+}
+
 fn state(spec: ProcessSpec) -> Result<LoopState> {
     let binding = ProcessComponentBinding::new(
         "admission",

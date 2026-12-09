@@ -94,7 +94,7 @@ fn append_transcript_parts<'a>(
                 append_hosted_tool_activity(transcript, activity, tool_date(activity.id()));
             }
             ContentPart::Citation { citation } => {
-                append_citation_metadata(&mut transcript.rows, citation);
+                append_citation_metadata(transcript, citation);
             }
             _ => {}
         }
@@ -240,21 +240,19 @@ fn append_hosted_tool_activity(
     });
 }
 
-fn append_citation_metadata(transcript: &mut [AppTranscriptMessage], citation: &Citation) {
+fn append_citation_metadata(transcript: &mut TranscriptRows, citation: &Citation) {
     let tool_name = match citation {
         Citation::Url { .. } => "web_search",
         Citation::File { .. } => "file_search",
         _ => return,
     };
-    let Some(tool) = transcript.iter_mut().rev().find_map(|message| {
-        message.tool.as_mut().filter(|tool| {
-            tool.name == tool_name
-                && tool
-                    .metadata
-                    .get("provider_hosted")
-                    .and_then(Value::as_bool)
-                    == Some(true)
-        })
+    let Some(tool) = transcript.tool_cards_mut().rev().find(|tool| {
+        tool.name == tool_name
+            && tool
+                .metadata
+                .get("provider_hosted")
+                .and_then(Value::as_bool)
+                == Some(true)
     }) else {
         return;
     };

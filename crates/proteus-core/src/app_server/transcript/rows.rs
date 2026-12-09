@@ -10,6 +10,8 @@ use super::{AppTranscriptMessage, AppTranscriptTool};
 pub(super) struct TranscriptRows {
     pub(super) rows: Vec<AppTranscriptMessage>,
     latest_tools: HashMap<String, usize>,
+    // Every tool card is in this prefix, including cards with duplicate IDs.
+    tool_rows_end: usize,
     reasoning_rows: HashMap<crate::domain::MessageId, usize>,
     answer_rows: HashMap<crate::domain::MessageId, usize>,
     // Only nonzero when the whole staged append is certified text-only.
@@ -55,6 +57,7 @@ impl TranscriptRows {
             self.reasoning_rows.insert(id, self.rows.len());
         }
         if let Some(tool) = &row.tool {
+            self.tool_rows_end = self.rows.len() + 1;
             self.latest_tools
                 .insert(tool.call_id.clone(), self.rows.len());
         }
@@ -66,16 +69,11 @@ impl TranscriptRows {
         self,
         mut decorate: impl FnMut(&mut AppTranscriptTool),
     ) -> Vec<AppTranscriptMessage> {
-        let mut rows = {
+        let (mut rows, tool_rows_end) = {
             let transcript = self;
-            if transcript.latest_tools.is_empty() {
-                return transcript.rows;
-            }
-            transcript.rows
+            (transcript.rows, transcript.tool_rows_end)
         };
-        // IDs can repeat: the lookup index certifies emptiness, but only
-        // walking the rows finalizes every card, not just the last per ID.
-        for tool in rows.iter_mut().filter_map(|row| row.tool.as_mut()) {
+        for tool in tool_cards(&mut rows[..tool_rows_end]) {
             if tool.status == "running" {
                 tool.status = "interrupted".to_owned();
             }
@@ -87,6 +85,7 @@ impl TranscriptRows {
     pub(super) fn clear(&mut self) {
         self.rows.clear();
         self.latest_tools.clear();
+        self.tool_rows_end = 0;
         self.reasoning_rows.clear();
         self.answer_rows.clear();
         self.text_append_ceiling = 0;
@@ -150,6 +149,9 @@ impl TranscriptRows {
     }
 
     fn shift_inserted_suffix(&mut self, start: usize) {
+        if start < self.tool_rows_end {
+            self.tool_rows_end += 1;
+        }
         let moved = self.rows.len() - start;
         let indexed = self.latest_tools.len() + self.reasoning_rows.len() + self.answer_rows.len();
         if moved <= 16
@@ -189,10 +191,22 @@ impl TranscriptRows {
         }
     }
 
+    pub(super) fn tool_cards_mut(
+        &mut self,
+    ) -> impl DoubleEndedIterator<Item = &mut AppTranscriptTool> {
+        tool_cards(&mut self.rows[..self.tool_rows_end])
+    }
+
     pub(super) fn tool_mut(&mut self, call_id: &str) -> Option<&mut AppTranscriptTool> {
         let index = *self.latest_tools.get(call_id)?;
         self.rows[index].tool.as_mut()
     }
+}
+
+fn tool_cards(
+    rows: &mut [AppTranscriptMessage],
+) -> impl DoubleEndedIterator<Item = &mut AppTranscriptTool> {
+    rows.iter_mut().filter_map(|row| row.tool.as_mut())
 }
 
 fn shift_if_selected(slot: Option<&mut usize>, old: usize) {

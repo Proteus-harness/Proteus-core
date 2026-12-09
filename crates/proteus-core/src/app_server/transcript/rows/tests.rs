@@ -14,7 +14,7 @@ fn hosted(id: &str) -> HostedToolActivity {
 
 fn cite(rows: &mut TranscriptRows) {
     append_citation_metadata(
-        &mut rows.rows,
+        rows,
         &Citation::Url {
             start_index: 0,
             end_index: 1,
@@ -207,4 +207,27 @@ fn late_reasoning_inherits_unknown_answer_date_without_redating_either_row() {
             .collect::<Vec<_>>(),
         [None, None, Some(200)]
     );
+}
+
+#[test]
+fn tool_prefix_follows_late_reasoning_and_resets() {
+    let mut rows = TranscriptRows::default();
+    let answer = CanonicalMessage::text(MessageRole::Assistant, "an answer");
+    append_transcript_message(&mut rows, &answer);
+    append_hosted_tool_activity(&mut rows, &hosted("source"), None);
+    append_transcript_message(
+        &mut rows,
+        &CanonicalMessage::text(MessageRole::Assistant, "text after the card"),
+    );
+
+    rows.append_reasoning(answer.id, "late reasoning", Some(25));
+    cite(&mut rows);
+    let tool = rows.rows[2].tool.as_ref().unwrap();
+    assert_eq!(tool.metadata["citations"].as_array().unwrap().len(), 1);
+    assert_eq!(rows.rows[3].text, "text after the card");
+
+    rows.clear();
+    append_transcript_message(&mut rows, &answer);
+    cite(&mut rows);
+    assert!(rows.rows[0].tool.is_none());
 }

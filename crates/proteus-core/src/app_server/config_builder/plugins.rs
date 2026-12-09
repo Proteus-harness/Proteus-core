@@ -7,12 +7,51 @@ use proteus_contracts::app_protocol::config_builder::{
 };
 
 use crate::{
-    contracts::ToolSource,
-    core::{AppConfig, runtime_managed_tool, tool_safety_label},
+    contracts::{ProcessToolOwner, ToolSource},
+    core::{AppConfig, runtime_managed_tool},
     domain::ToolSpec,
+    tool_diagnostics::tool_safety_label,
 };
 
 use super::{ConfigBuilderTool, ConfigBuilderWarning};
+
+struct PendingTool<'a> {
+    source: String,
+    owner: Option<&'a ProcessToolOwner>,
+    spec: &'a ToolSpec,
+    enabled: bool,
+    runtime_managed: bool,
+}
+
+impl<'a> PendingTool<'a> {
+    fn new(
+        source: &'a ToolSource,
+        spec: &'a ToolSpec,
+        enabled: bool,
+        runtime_managed: bool,
+    ) -> Self {
+        Self {
+            source: source.label(),
+            owner: source.process_owner(),
+            spec,
+            enabled,
+            runtime_managed,
+        }
+    }
+
+    fn into_row(self) -> ConfigBuilderTool {
+        ConfigBuilderTool {
+            name: self.spec.name.clone(),
+            source: self.source,
+            owner: self.owner.cloned(),
+            safety: tool_safety_label(&self.spec.safety).to_owned(),
+            description: self.spec.description.clone(),
+            enabled: self.enabled,
+            runtime_managed: self.runtime_managed,
+            registered: self.enabled,
+        }
+    }
+}
 
 pub(super) fn builder_tools(
     inventory: &[(ToolSource, ToolSpec)],
@@ -44,23 +83,14 @@ pub(super) fn builder_tools(
                 };
             (
                 spec.name.as_str(),
-                ConfigBuilderTool {
-                    name: spec.name.clone(),
-                    source: source.label(),
-                    owner: source.process_owner().cloned(),
-                    safety: tool_safety_label(&spec.safety).to_owned(),
-                    description: spec.description.clone(),
-                    enabled,
-                    runtime_managed,
-                    registered: enabled,
-                },
+                PendingTool::new(source, spec, enabled, runtime_managed),
             )
         })
         .collect::<BTreeMap<_, _>>();
     let mut warnings = Vec::new();
     for (source, spec) in process_tool_specs {
         if let Some(registered) = tools.get(spec.name.as_str()) {
-            if registered.owner.as_ref() != source.process_owner() {
+            if registered.owner != source.process_owner() {
                 warnings.push(ConfigBuilderWarning {
                     severity: "warning".into(),
                     message: format!("Tool {} from {} conflicts with registered source {}; its pack cannot enable it.", spec.name, source.label(), registered.source),
@@ -70,19 +100,14 @@ pub(super) fn builder_tools(
         }
         tools.insert(
             spec.name.as_str(),
-            ConfigBuilderTool {
-                name: spec.name.clone(),
-                source: source.label(),
-                owner: source.process_owner().cloned(),
-                safety: tool_safety_label(&spec.safety).to_owned(),
-                description: spec.description.clone(),
-                enabled: false,
-                runtime_managed: false,
-                registered: false,
-            },
+            PendingTool::new(source, spec, false, false),
         );
     }
-    (tools.into_values().collect(), warnings)
+    // The ordered merge needs only provenance until the final rows are built.
+    (
+        tools.into_values().map(PendingTool::into_row).collect(),
+        warnings,
+    )
 }
 
 fn pack_members(tools: &[ConfigBuilderTool]) -> BTreeMap<(&str, &str), (Vec<&str>, bool)> {

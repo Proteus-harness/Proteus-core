@@ -3,7 +3,7 @@ use std::{
     fmt::Write as _,
 };
 
-use crate::core::{ToolTopology, TopologyEdge, TopologySnapshot};
+use crate::core::{SlotTopology, ToolTopology, TopologyEdge, TopologySnapshot};
 
 use super::helpers::{
     active_module_source, finish_plain_text, ordered_slots, plain_text, write_ordered_hooks,
@@ -11,11 +11,15 @@ use super::helpers::{
 
 pub fn render_topology_map(snapshot: &TopologySnapshot) -> String {
     let mut out = String::new();
-    write_topology_map(snapshot, &mut out);
+    write_topology_map(snapshot, &ordered_slots(snapshot), &mut out);
     finish_plain_text(out)
 }
 
-pub(super) fn write_topology_map(snapshot: &TopologySnapshot, out: &mut String) {
+pub(super) fn write_topology_map(
+    snapshot: &TopologySnapshot,
+    slots: &[&SlotTopology],
+    out: &mut String,
+) {
     out.push_str("Proteus topology map\n");
     writeln!(
         out,
@@ -33,7 +37,6 @@ pub(super) fn write_topology_map(snapshot: &TopologySnapshot, out: &mut String) 
 
     write_ordered_hooks(out, &snapshot.hooks);
     out.push_str("\nRuntime path\n");
-    let slots = ordered_slots(snapshot);
     for slot in slots.iter().filter(|slot| slot.active_module.is_some()) {
         let active = slot.active_module.as_deref().unwrap_or("-");
         let source = active_module_source(snapshot, &slot.id, active);

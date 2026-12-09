@@ -86,16 +86,6 @@ impl AgentRuntime {
         self.snapshot().await.registry.model_catalog().await
     }
 
-    pub(crate) async fn interactive_model_catalog(
-        &self,
-    ) -> Result<Option<crate::contracts::ModelCatalog>> {
-        self.snapshot()
-            .await
-            .registry
-            .interactive_model_catalog()
-            .await
-    }
-
     pub async fn set_model_name(&self, model: String) -> Result<()> {
         self.set_model_name_with_commit(model, None, None, |_, _, _| async { Ok(()) })
             .await

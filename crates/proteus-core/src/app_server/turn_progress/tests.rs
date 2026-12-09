@@ -40,21 +40,60 @@ fn delta(text: &str) -> Event {
 }
 
 #[test]
-fn compaction_progress_only_shows_changed_root_reports() {
+fn compaction_progress_only_shows_changes_in_the_active_root_turn() {
     let mut progress = TurnProgress::default();
-    progress.turn_thread_id = Some(root_thread_id());
-    let mut report = crate::domain::HistoryCompactionReport::unchanged(4, Some("manual".into()));
-    let event = |report| Event::HistoryCompactionCompleted { report };
-    apply(&mut progress, event(report.clone()));
-    report.changed = true;
-    progress.apply(&envelope(child_thread_id(), event(report.clone())));
-    assert!(progress.messages.is_empty());
-    apply(&mut progress, event(report));
-    assert_eq!(progress.messages.len(), 1);
-    assert_eq!(progress.messages[0].role, "system");
-    assert_eq!(progress.messages[0].text, "Контекст сжат");
-    progress.finish_parent_turn();
-    assert!(progress.messages.is_empty());
+    let session = new_session_id();
+    let root = root_thread_id();
+    let turn = new_turn_id();
+    let next_turn = new_turn_id();
+    let envelope = |thread, turn, seq, event| {
+        let mut item = EventEnvelope::new(EventContext::new(session, thread, turn), seq, event);
+        item.timestamp_ms = i64::try_from(seq).unwrap();
+        item
+    };
+    let start = |turn, seq| {
+        envelope(
+            root,
+            Some(turn),
+            seq,
+            Event::TurnStarted {
+                session_id: session,
+                thread_id: root,
+                turn_id: turn,
+            },
+        )
+    };
+    let report = |changed| {
+        let mut report =
+            crate::domain::HistoryCompactionReport::unchanged(4, Some("manual".into()));
+        report.changed = changed;
+        Event::HistoryCompactionCompleted { report }
+    };
+
+    progress.apply(&envelope(root, Some(turn), 1, report(true)));
+    assert!(progress.snapshot().is_empty());
+    progress.apply(&start(turn, 2));
+    progress.apply(&envelope(root, Some(turn), 3, report(false)));
+    progress.apply(&envelope(child_thread_id(), Some(turn), 4, report(true)));
+    progress.apply(&envelope(root, None, 5, report(true)));
+    assert!(progress.snapshot().is_empty());
+    progress.apply(&envelope(root, Some(turn), 6, report(true)));
+    let rows = progress.snapshot();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].role, "system");
+    assert_eq!(rows[0].text, "Контекст сжат");
+    assert_eq!(rows[0].timestamp_ms, Some(6));
+
+    progress.apply(&start(next_turn, 7));
+    progress.apply(&envelope(root, Some(turn), 8, report(true)));
+    assert!(progress.snapshot().is_empty());
+    progress.apply(&envelope(root, Some(next_turn), 9, report(true)));
+    assert_eq!(progress.snapshot().len(), 1);
+    progress.finish_started_turn();
+    assert_eq!(progress.thread_id(), Some(root));
+
+    progress.apply(&envelope(root, Some(next_turn), 10, report(true)));
+    assert!(progress.snapshot().is_empty());
 }
 
 #[test]

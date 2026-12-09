@@ -8,6 +8,7 @@ pub(crate) mod memory_diagnostics;
 mod path_gates;
 pub mod process_adapters;
 pub(crate) mod stubs;
+mod tool_diagnostics;
 pub(crate) mod tools;
 
 pub(crate) fn release_unused_allocator_pages() {

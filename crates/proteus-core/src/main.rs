@@ -9,7 +9,7 @@ use anyhow::{Result, bail};
 use clap::{Parser, ValueEnum};
 use proteus_contracts::{
     contracts::ToolRegistry,
-    domain::{AgentOutput, ModuleManifest, PermissionMode, SessionId, ToolSafety},
+    domain::{AgentOutput, ModuleManifest, PermissionMode, SessionId},
 };
 use proteus_core::app_server::{http::run_http_app_server, stdio::run_stdio_app_server};
 use proteus_core::core::{
@@ -26,6 +26,7 @@ mod cli_doctor;
 mod cli_init;
 mod cli_prompt_replay;
 mod process_memory;
+mod tool_diagnostics;
 
 use cli_app::CliAppClient;
 use cli_commands::{CliCommand, InspectPlanFormat, InspectTopologyFormat, parse_cli_command};
@@ -37,6 +38,7 @@ use cli_commands::{
 use cli_doctor::run_doctor;
 use cli_init::run_init;
 use cli_prompt_replay::run_prompt_replay;
+use tool_diagnostics::tool_safety_label;
 
 #[cfg(test)]
 use cli_doctor::{
@@ -48,6 +50,8 @@ use cli_init::{
     INIT_CONFIG_FILE, InitProfile, init_config_path_from_arg, init_destination_path,
     mixed_config_files_warning, parse_init_command, single_config_file_for_warning,
 };
+#[cfg(test)]
+use proteus_contracts::domain::ToolSafety;
 #[cfg(test)]
 use std::path::Path;
 
@@ -428,51 +432,54 @@ fn render_tool_list(registry: &ToolRegistry) -> String {
 }
 
 fn render_eval_report(report: &proteus_core::core::EvalReport) -> String {
-    let mut lines = Vec::new();
-    lines.push(format!("Eval report: {}", report.journal_path.display()));
-    lines.push(format!(
-        "Status: {}",
-        if report.succeeded() {
-            "success"
-        } else {
-            "failed"
-        }
-    ));
-    lines.push(format!("Journal records: {}", report.records));
-    lines.push(format!(
-        "Turns: started={}, finished={}, failed={}",
-        report.turns_started, report.turns_finished, report.turns_failed
-    ));
-    lines.push(format!(
-        "Model calls: {}, tool calls: {} (failures={})",
-        report.model_calls, report.tool_calls, report.tool_failures
-    ));
-    lines.push(format!(
-        "Approvals: requested={}, resolved={}, approved={}, denied={}",
+    use std::fmt::Write as _;
+
+    let status = if report.succeeded() {
+        "success"
+    } else {
+        "failed"
+    };
+    let mut text = format!(
+        "Eval report: {}\n\
+         Status: {status}\n\
+         Journal records: {}\n\
+         Turns: started={}, finished={}, failed={}\n\
+         Model calls: {}, tool calls: {} (failures={})\n\
+         Approvals: requested={}, resolved={}, approved={}, denied={}\n\
+         Tokens: estimated_input={}, provider_input={}, provider_output={}",
+        report.journal_path.display(),
+        report.records,
+        report.turns_started,
+        report.turns_finished,
+        report.turns_failed,
+        report.model_calls,
+        report.tool_calls,
+        report.tool_failures,
         report.approvals_requested,
         report.approvals_resolved,
         report.approvals_approved,
-        report.approvals_denied
-    ));
-    lines.push(format!(
-        "Tokens: estimated_input={}, provider_input={}, provider_output={}",
-        report.estimated_input_tokens, report.provider_input_tokens, report.provider_output_tokens
-    ));
+        report.approvals_denied,
+        report.estimated_input_tokens,
+        report.provider_input_tokens,
+        report.provider_output_tokens,
+    );
     if let Some(duration_ms) = report.duration_ms {
-        lines.push(format!("Duration: {duration_ms} ms"));
+        write!(text, "\nDuration: {duration_ms} ms").expect("writing to a String cannot fail");
     }
-    if report.changed_files.is_empty() {
-        lines.push("Changed files: none".to_owned());
+    text.push_str("\nChanged files: ");
+    if let Some((first, rest)) = report.changed_files.split_first() {
+        text.push_str(first);
+        for path in rest {
+            text.push_str(", ");
+            text.push_str(path);
+        }
     } else {
-        lines.push(format!(
-            "Changed files: {}",
-            report.changed_files.join(", ")
-        ));
+        text.push_str("none");
     }
     if let Some(reason) = &report.failure_reason {
-        lines.push(format!("Failure reason: {reason}"));
+        write!(text, "\nFailure reason: {reason}").expect("writing to a String cannot fail");
     }
-    lines.join("\n")
+    text
 }
 
 fn render_table<const N: usize>(headers: [&str; N], rows: &[[impl AsRef<str>; N]]) -> String {
@@ -532,16 +539,6 @@ fn write_table_row<const N: usize>(
         }
         let cell = cell.as_ref();
         write!(rendered, "{cell:width$}").expect("writing to a String cannot fail");
-    }
-}
-
-fn tool_safety_label(safety: &ToolSafety) -> &'static str {
-    match safety {
-        ToolSafety::ReadOnly => "ReadOnly",
-        ToolSafety::WritesFiles => "WritesFiles",
-        ToolSafety::RunsCommands => "RunsCommands",
-        ToolSafety::Network => "Network",
-        ToolSafety::Dangerous => "Dangerous",
     }
 }
 

@@ -1,9 +1,29 @@
-use std::path::Path;
+use std::{num::ParseIntError, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
 use super::{super::MAX_ENTRIES, command::run, has_head, repository};
+
+// The log row and detail card use the commit's author identity and committer
+// time, not the author time. Their extra fields keep their own record order.
+macro_rules! commit_author_and_time {
+    () => {
+        "%an%x00%ae%x00%ct"
+    };
+}
+
+pub(super) const LOG_COMMIT_FORMAT: &str = concat!(
+    "--format=%H%x00%h%x00%P%x00",
+    commit_author_and_time!(),
+    "%x00%D%x00%s"
+);
+pub(super) const DETAIL_COMMIT_FORMAT: &str =
+    concat!("--format=%h%x00", commit_author_and_time!(), "%x00%s%x00%b");
+
+pub(super) fn parse_commit_time(text: &str) -> Result<i64, ParseIntError> {
+    text.parse()
+}
 
 #[derive(Serialize)]
 pub(crate) struct CommitSummary {
@@ -114,7 +134,7 @@ pub(crate) fn branches(root: &Path) -> Result<Branches> {
         result.branches.push(Branch {
             name: name.to_owned(),
             upstream: (!upstream.is_empty()).then(|| upstream.to_owned()),
-            last_commit_time: time.parse().ok(),
+            last_commit_time: parse_commit_time(time).ok(),
             last_commit_summary: summary.to_owned(),
             author: author.to_owned(),
         });

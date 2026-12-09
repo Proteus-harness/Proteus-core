@@ -183,9 +183,7 @@ impl HttpAppState {
     }
 
     pub(super) async fn activity_for_server(&self, server: &AppServerHandle) -> AppSessionActivity {
-        server
-            .session_activity(server.running_run_ids().await)
-            .await
+        read_session_activity(server).await
     }
 
     pub(super) async fn emit_session_activity_for_dir(&self, session_dir: &Path) {
@@ -289,14 +287,19 @@ impl HttpAppState {
     }
 }
 
+/// Polling responses and change events read the same activity for one handle.
+async fn read_session_activity(server: &AppServerHandle) -> AppSessionActivity {
+    server
+        .session_activity(server.running_run_ids().await)
+        .await
+}
+
 async fn publish_activity(
     activity_events: &broadcast::Sender<Arc<AppServerEvent>>,
     server: &AppServerHandle,
     session_dir: PathBuf,
 ) {
-    let activity = server
-        .session_activity(server.running_run_ids().await)
-        .await;
+    let activity = read_session_activity(server).await;
     let _ = activity_events.send(Arc::new(AppServerEvent::SessionActivityUpdated {
         session_dir,
         activity,

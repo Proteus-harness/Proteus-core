@@ -239,3 +239,38 @@ fn filtered_out_old_part_still_dates_a_rehosted_message() {
     assert_eq!(state.transcript.rows[1].timestamp_ms, Some(100));
     assert_eq!(state.transcript.rows[1].message_id, Some(rehosted.id));
 }
+
+#[test]
+fn owned_compaction_keeps_the_visible_text_buffer_but_not_the_summary_row() {
+    let body = "x".repeat(4_096).into_boxed_str().into_string();
+    let donor = body.as_ptr();
+    let retained = CanonicalMessage::text(MessageRole::Assistant, body);
+    let mut summary = CanonicalMessage::text(MessageRole::Assistant, "private summary");
+    summary.parts[0].provenance = PartProvenance::Compactor;
+    let mut report = crate::domain::HistoryCompactionReport::unchanged(2, Some("manual".into()));
+    report.changed = true;
+    let mut item = record(
+        new_session_id(),
+        None,
+        new_thread_id(),
+        new_turn_id(),
+        1,
+        JournalEntry::HistoryMutated(HistoryMutated {
+            previous_revision: 0,
+            new_revision: 1,
+            mutation: HistoryMutationKind::Replace,
+            messages: vec![summary, retained],
+            compaction: Some(report),
+            tool_results: vec![],
+        }),
+    );
+    let mut replay = TranscriptReplay::new(std::slice::from_ref(&item), 0);
+    replay.render_final_record(&mut item, None);
+    let rows = replay.finish();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].text.as_ptr(), donor);
+    assert_eq!(rows[0].text.len(), 4_096);
+    assert_eq!(rows[0].timestamp_ms, Some(1));
+    assert_eq!(rows[1].role, "system");
+    assert_eq!(rows[1].text, "Контекст сжат");
+}

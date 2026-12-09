@@ -259,13 +259,11 @@ impl TranscriptReplay {
             // These hydrated rows are consumed only by this display scan.
             // Drop the remaining payload of each row before rendering the next.
             for mut message in std::mem::take(&mut mutation.messages) {
-                if hide_compactor_parts {
-                    self.state.append_message(&message, true);
-                } else {
-                    self.state.append_owned_message(&mut message);
-                }
+                self.state
+                    .append_owned_message(&mut message, hide_compactor_parts);
             }
-            self.state.append_compaction_notice(mutation.compaction.as_ref(), record.timestamp_ms);
+            self.state
+                .append_compaction_notice(mutation.compaction.as_ref(), record.timestamp_ms);
             return;
         }
         if let JournalEntry::ModelResponseRecorded(model) = &mut record.entry {
@@ -279,7 +277,7 @@ impl TranscriptReplay {
                 // Earlier scans already captured visibility and dates. Only
                 // this final display pass owns and consumes these messages.
                 for mut message in std::mem::take(&mut response.messages) {
-                    self.state.append_owned_message(&mut message);
+                    self.state.append_owned_message(&mut message, false);
                 }
             }
             return;
@@ -481,19 +479,15 @@ impl TranscriptProjectionState {
         self.seen_results.clear();
     }
 
-    fn append_message(&mut self, message: &CanonicalMessage, hide_compactor_parts: bool) {
-        let timestamp_ms = None;
-        self.append_message_at(message, hide_compactor_parts, timestamp_ms);
-    }
-
     // An owned append payload is separate from canonical state. Only a lone
     // plain text part can become the row without joining.
-    fn append_owned_message(&mut self, message: &mut CanonicalMessage) {
-        let timestamp_ms = self.timestamps.message(message);
+    fn append_owned_message(&mut self, message: &mut CanonicalMessage, hide_compactor_parts: bool) {
         if let [part] = message.parts.as_mut_slice()
             && matches!(part.payload, ContentPart::Text { .. })
+            && !(hide_compactor_parts && part.provenance == PartProvenance::Compactor)
         {
             if let Some(text) = self.take_staged_text(part) {
+                let timestamp_ms = self.timestamps.message(message);
                 super::push_transcript_text(
                     &mut self.transcript,
                     super::transcript_role(&message.role),
@@ -503,7 +497,7 @@ impl TranscriptProjectionState {
                 );
             }
         } else {
-            self.append_message_at(message, false, timestamp_ms);
+            self.append_message(message, hide_compactor_parts);
         }
     }
 
@@ -534,12 +528,7 @@ impl TranscriptProjectionState {
         })
     }
 
-    fn append_message_at(
-        &mut self,
-        message: &CanonicalMessage,
-        hide_compactor_parts: bool,
-        known_timestamp_ms: Option<i64>,
-    ) {
+    fn append_message(&mut self, message: &CanonicalMessage, hide_compactor_parts: bool) {
         // Keep canonical payloads borrowed: duplicate checkpoints and hidden
         // parts must not be copied merely to discard them before rendering.
         let mut parts = message
@@ -563,7 +552,7 @@ impl TranscriptProjectionState {
             .peekable();
         if parts.peek().is_some() {
             // Hidden and already displayed parts need no date projection.
-            let timestamp_ms = known_timestamp_ms.or_else(|| self.timestamps.message(message));
+            let timestamp_ms = self.timestamps.message(message);
             // Late reasoning can insert before existing rows. Assign dates
             // when rows are created, never by index after the insertion.
             append_transcript_parts(&mut self.transcript, message, parts, timestamp_ms, |id| {
@@ -627,9 +616,9 @@ impl TranscriptProjectionState {
         report: Option<&crate::domain::HistoryCompactionReport>,
         timestamp_ms: i64,
     ) {
-        if let Some(row) = report.and_then(|report| {
-            AppTranscriptMessage::compaction_notice(report, Some(timestamp_ms))
-        }) {
+        if let Some(row) = report
+            .and_then(|report| AppTranscriptMessage::compaction_notice(report, Some(timestamp_ms)))
+        {
             self.transcript.push(row);
         }
     }
