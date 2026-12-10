@@ -6,6 +6,7 @@ pub mod aggregate_execution;
 pub mod app_server;
 pub mod core;
 mod digest_hex;
+mod domain_observers;
 mod json_size;
 #[cfg(feature = "local-aggregate-lab")]
 #[doc(hidden)]

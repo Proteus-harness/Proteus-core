@@ -113,7 +113,7 @@ pub async fn run_http_app_server(
         "HTTP app-server could not create a persistent session with the configured storage module"
     );
     let state =
-        HttpAppState::new_for_workspace(server, default_workspace, shutdown, security).await;
+        HttpAppState::new_for_workspace(server, default_workspace, shutdown, security).await?;
     let listener = TcpListener::bind(http_config.bind).await?;
     #[cfg(feature = "memory-diagnostics")]
     crate::memory_diagnostics::point("startup.http.launch.ready", &[]);

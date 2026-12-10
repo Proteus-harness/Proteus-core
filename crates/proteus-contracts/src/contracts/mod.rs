@@ -10,6 +10,7 @@ pub mod compaction_validation;
 pub mod context_builder;
 pub mod context_preparation;
 pub mod conversation;
+pub mod domain_observer;
 pub mod event_sink;
 pub mod execution;
 pub mod execution_attribution;

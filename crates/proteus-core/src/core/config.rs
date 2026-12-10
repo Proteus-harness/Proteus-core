@@ -593,6 +593,9 @@ pub struct StandaloneOperationsConfig {
     pub store_worker: Option<PathBuf>,
     #[serde(default)]
     pub storage: StandaloneStorage,
+    /// Explicit ordered subscriptions by exact domain point and export ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub observers: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]

@@ -1,6 +1,7 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use anyhow::{Result, bail};
+use proteus_contracts::contracts::domain_observer::DOMAIN_OBSERVER_SLOT;
 use proteus_contracts::standard_process_authority::{
     PROCESS_CONTRACT_AUTHORITIES, current_process_contract_authority,
 };
@@ -39,7 +40,17 @@ impl ModuleCatalog {
 
             let binding =
                 ProcessComponentBinding::new(component_id, bindings, PROCESS_CONTRACT_AUTHORITIES)?;
-            let launcher = ProcessComponentLauncher::new(component.clone(), binding)?;
+            let observer = component
+                .exports()
+                .all(|(slot, _, _)| slot == DOMAIN_OBSERVER_SLOT);
+            let launch = if observer {
+                component
+                    .clone()
+                    .with_handshake_timeout_cap(crate::domain_observers::OBSERVER_CALL_MS)
+            } else {
+                component.clone()
+            };
+            let launcher = ProcessComponentLauncher::new(launch, binding)?;
             for (slot_name, module_id, launch) in component.exports() {
                 let export = launcher.export(slot_name, module_id)?;
                 let description = component
@@ -52,7 +63,11 @@ impl ModuleCatalog {
                     });
                 self.register_process_export(export, description, config.runtime.model_timeout_ms)?;
             }
-            self.components.push(launcher);
+            // Standalone listeners have their own lifetime and must not be
+            // started by chat component and settings discovery.
+            if !observer {
+                self.components.push(launcher);
+            }
         }
         Ok(())
     }
@@ -99,6 +114,9 @@ impl ModuleCatalog {
             }
             "tool" => self.process_tools.push(export),
             "context_provider" => self.process_context_providers.push(export),
+            DOMAIN_OBSERVER_SLOT => {
+                self.domain_observers.insert(module_id, export);
+            }
             "context" => {
                 ensure_process_id_is_free(self, slot::CONTEXT, &module_id)?;
                 self.insert_entry(
@@ -167,6 +185,15 @@ fn validate_component_shapes(config: &AppConfig) -> Result<()> {
     let mut exports = BTreeSet::new();
     for (component_id, component) in &config.components {
         component.validate_for(component_id, &format!("components.{component_id}"))?;
+        if component
+            .exports()
+            .any(|(slot, _, _)| slot == DOMAIN_OBSERVER_SLOT)
+            && component
+                .exports()
+                .any(|(slot, _, _)| slot != DOMAIN_OBSERVER_SLOT)
+        {
+            bail!("domain observer component {component_id:?} requires its own process");
+        }
         for (slot, module_id, _) in component.exports() {
             if !exports.insert((slot, module_id)) {
                 bail!("duplicate process component export: {slot}/{module_id}");

@@ -1,11 +1,20 @@
 use std::path::Path;
 
-use proteus_contracts::app_protocol::execution::{ExecutionResult, SubmitAggregateExecution};
+use proteus_contracts::{
+    aggregate_lab::AggregateCompleted,
+    app_protocol::execution::{ExecutionResult, SubmitAggregateExecution},
+    contracts::domain_observer::{ObservationPayload, ObservationPoint},
+};
 
-use crate::{core::AppConfig, domain::ExecutionId};
+use crate::{core::AppConfig, domain::ExecutionId, domain_observers::DomainObservers};
 
 #[cfg(unix)]
 pub(crate) use unix::{read, submit};
+
+/// The standalone domain admits its own typed observation points.
+pub(crate) fn observation_points() -> [ObservationPoint; 1] {
+    [AggregateCompleted::point()]
+}
 
 #[derive(Debug)]
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -21,6 +30,7 @@ pub(crate) async fn submit(
     _: &AppConfig,
     _: Option<&Path>,
     _: SubmitAggregateExecution,
+    _: DomainObservers,
 ) -> Result<ExecutionResult, OperationError> {
     Err(OperationError::Disabled)
 }
@@ -72,6 +82,7 @@ mod unix {
         config: &AppConfig,
         config_path: Option<&Path>,
         request: SubmitAggregateExecution,
+        observers: DomainObservers,
     ) -> Result<ExecutionResult, OperationError> {
         let settings = settings(config)?;
         if request.submission_id.is_nil() {
@@ -99,7 +110,7 @@ mod unix {
         // A disconnected client may retry with its original key. Keep this bounded
         // operation alive after the response future is dropped.
         tokio::spawn(async move {
-            let _submission = gate.lock_owned().await;
+            let submission = gate.lock_owned().await;
             if store.reserve()? {
                 let receipt = store
                     .run_reserved(
@@ -110,6 +121,11 @@ mod unix {
                         |_| Ok(()),
                     )
                     .await?;
+                drop(submission);
+                observers.publish(|| AggregateCompleted {
+                    execution_id: id,
+                    result: receipt.accepted.result.clone(),
+                });
                 return Ok(completed(id, receipt));
             }
             match store.read_result().await? {

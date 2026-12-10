@@ -13,8 +13,54 @@ impl AppConfig {
         self.selected_model_config()?;
         self.validate_module_config_slots()?;
         self.modules.validate_hooks()?;
+        self.validate_observers()?;
         self.validate_commands()?;
         self.validate_behavior_modes()?;
+        Ok(())
+    }
+
+    fn validate_observers(&self) -> Result<()> {
+        use std::collections::BTreeSet;
+
+        use anyhow::ensure;
+        use proteus_contracts::contracts::domain_observer::DOMAIN_OBSERVER_SLOT;
+
+        let Some(operations) = &self.app_server.standalone_operations else {
+            return Ok(());
+        };
+        ensure!(
+            operations.observers.len() <= 16,
+            "at most 16 observer points may be configured"
+        );
+        let known_points =
+            crate::standalone_operations::observation_points().map(|point| point.selection_key());
+        let supported = self
+            .components
+            .values()
+            .flat_map(|component| component.exports())
+            .filter_map(|(slot, id, _)| (slot == DOMAIN_OBSERVER_SLOT).then_some(id))
+            .collect::<BTreeSet<_>>();
+        for (point, listeners) in &operations.observers {
+            ensure!(
+                known_points.contains(point),
+                "unknown observer point: {point:?}"
+            );
+            ensure!(
+                (1..=8).contains(&listeners.len()),
+                "observer point {point:?} requires 1–8 listeners"
+            );
+            let mut seen = BTreeSet::new();
+            for id in listeners {
+                ensure!(
+                    supported.contains(id.as_str()),
+                    "observer point {point:?} has unknown export {id:?}"
+                );
+                ensure!(
+                    seen.insert(id),
+                    "observer point {point:?} repeats export {id:?}"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -22,7 +68,11 @@ impl AppConfig {
         for slot in self.module_config.keys() {
             if matches!(
                 slot.as_str(),
-                "tool" | "context_provider" | "model" | "hook"
+                "tool"
+                    | "context_provider"
+                    | "model"
+                    | "hook"
+                    | proteus_contracts::contracts::domain_observer::DOMAIN_OBSERVER_SLOT
             ) {
                 continue;
             }
@@ -33,5 +83,57 @@ impl AppConfig {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn observers_must_select_a_known_domain_point_and_exports() {
+        let mut config = serde_json::to_value(AppConfig::default()).unwrap();
+        config["components"]["audit"] = json!({
+            "command": "observer-test-worker",
+            "exports": {"domain_observer": {"audit": {}}},
+        });
+        config["app_server"]["standalone_operations"] = json!({
+            "root": "operations",
+            "observers": {"aggregate/completed/v2": ["audit"]},
+        });
+        let check = |value: &serde_json::Value| {
+            serde_json::from_value::<AppConfig>(value.clone())
+                .unwrap()
+                .validate_observers()
+        };
+        assert!(
+            check(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown observer point")
+        );
+
+        let operations = &mut config["app_server"]["standalone_operations"];
+        operations["observers"] = json!({"aggregate/completed/v1": ["absent"]});
+        assert!(
+            check(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown export")
+        );
+
+        config["app_server"]["standalone_operations"]["observers"] =
+            json!({"aggregate/completed/v1": ["audit", "audit"]});
+        assert!(
+            check(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("repeats export")
+        );
+
+        config["app_server"]["standalone_operations"]["observers"] =
+            json!({"aggregate/completed/v1": ["audit"]});
+        check(&config).unwrap();
     }
 }

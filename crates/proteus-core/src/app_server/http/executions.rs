@@ -10,7 +10,13 @@ use super::{HttpResponse, error_response, json_response, state::HttpAppState};
 
 pub(super) async fn submit(state: &HttpAppState, input: SubmitAggregateExecution) -> HttpResponse {
     let launch = &state.launch;
-    match standalone_operations::submit(&launch.config, launch.config_path.as_deref(), input).await
+    match standalone_operations::submit(
+        &launch.config,
+        launch.config_path.as_deref(),
+        input,
+        state.observers.clone(),
+    )
+    .await
     {
         Ok(result) => json_response(StatusCode::OK, &result),
         Err(error) => operation_error(error),

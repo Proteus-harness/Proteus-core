@@ -64,6 +64,16 @@ const WORKFLOW_HOST_METHODS: &[&str] = &[
 /// conformance evidence.
 pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
     ProcessContractAuthority {
+        slot: crate::contracts::domain_observer::DOMAIN_OBSERVER_SLOT,
+        contract_version: crate::contracts::domain_observer::DOMAIN_OBSERVER_CONTRACT_VERSION,
+        composition: ProcessModuleComposition::OrderedMany,
+        module_methods: &[crate::contracts::domain_observer::DOMAIN_OBSERVER_METHOD],
+        module_method_features: &[],
+        host_methods: NO_HOST_METHODS,
+        host_features: NO_PROTOCOL_FEATURES,
+        required_features: NO_PROTOCOL_FEATURES,
+    },
+    ProcessContractAuthority {
         slot: "session_storage",
         contract_version: crate::contracts::PROCESS_SESSION_STORAGE_CONTRACT_VERSION,
         composition: ProcessModuleComposition::SelectOne,

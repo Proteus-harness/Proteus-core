@@ -387,7 +387,8 @@ async fn supervised_saved_chat_skips_unrelated_live_handle_and_keeps_launch_work
         let (shutdown, _) = broadcast::channel(1);
         let state =
             HttpAppState::new_for_workspace(server, default_workspace, shutdown, test_security())
-                .await;
+                .await
+                .unwrap();
         // Real handler path used by Desktop, including reuse for its second /resume.
         let opened =
             command_value(post_at(&state, "/resume", json!({"session_dir":dirs[1]})).await);

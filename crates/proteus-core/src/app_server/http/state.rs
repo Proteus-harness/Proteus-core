@@ -28,6 +28,7 @@ pub(super) struct HttpLaunchContext {
 pub(super) struct HttpAppState {
     pub(super) launch: Arc<HttpLaunchContext>,
     pub(super) storage: Option<crate::core::StorageService>,
+    pub(super) observers: crate::domain_observers::DomainObservers,
     // Only operations on the same session must wait for terminal settlement.
     // Owners/waiters keep gates alive; the registry keeps only weak references.
     session_lifecycle: Arc<StdMutex<PathGates>>,
@@ -52,7 +53,9 @@ impl HttpAppState {
         security: HttpSecurity,
     ) -> Self {
         let workspace = server.cwd.clone();
-        Self::new_for_workspace(server, workspace, shutdown, security).await
+        Self::new_for_workspace(server, workspace, shutdown, security)
+            .await
+            .unwrap()
     }
 
     pub(super) async fn new_for_workspace(
@@ -60,7 +63,7 @@ impl HttpAppState {
         cwd: PathBuf,
         shutdown: broadcast::Sender<()>,
         security: HttpSecurity,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
         let launch = HttpLaunchContext {
             config: server.config.read().await.clone(),
             cwd,
@@ -71,6 +74,8 @@ impl HttpAppState {
                 .is_some_and(|path| path.exists()),
             initial_session_dir: server.session_dir_path(),
         };
+        let observers =
+            crate::domain_observers::DomainObservers::from_config(&launch.config, &launch.cwd)?;
         let key = launch.initial_session_dir.clone().map(session_key);
         let mut session_servers = HashMap::new();
         if let Some(key) = &key {
@@ -80,6 +85,7 @@ impl HttpAppState {
         let state = Self {
             launch: Arc::new(launch),
             storage: server.storage.clone(),
+            observers,
             session_lifecycle: Arc::default(),
             session_servers: Arc::new(Mutex::new(session_servers)),
             activity_events,
@@ -90,7 +96,7 @@ impl HttpAppState {
         if let Some(key) = key {
             state.watch_server(&server, key);
         }
-        state
+        Ok(state)
     }
 
     pub(super) fn subscribe_activity(&self) -> broadcast::Receiver<Arc<PublishedActivity>> {

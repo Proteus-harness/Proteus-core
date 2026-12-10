@@ -78,6 +78,7 @@ pub struct ModuleCatalog {
     entries: HashMap<(SlotId, String), ModuleEntry>,
     process_tools: Vec<ProcessExportConfig>,
     process_context_providers: Vec<ProcessExportConfig>,
+    pub(crate) domain_observers: HashMap<String, ProcessExportConfig>,
     pub(crate) components: Vec<Arc<ProcessComponentLauncher>>,
     pub(crate) model_exports: HashMap<String, ProcessExportConfig>,
 }
@@ -88,6 +89,7 @@ impl ModuleCatalog {
             entries: HashMap::new(),
             process_tools: Vec::new(),
             process_context_providers: Vec::new(),
+            domain_observers: HashMap::new(),
             components: Vec::new(),
             model_exports: HashMap::new(),
         }

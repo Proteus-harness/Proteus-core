@@ -404,6 +404,7 @@ Rust host и модуль используют один
 | Slot | Contract | Module methods | Host callbacks |
 |---|---|---|---|
 | session_storage | v2 | `execute` | — |
+| domain_observer | v1 | `observe` | — |
 | hook | v8 | `hook.invoke` | `host.model.complete`, `host.model.estimate_input`, `host.tools.execute` (по фазе invocation) |
 | policy | v2 | `evaluate`, `evaluate_visibility` | — |
 | context provider | v4 | `provide`, `catalog` | — |

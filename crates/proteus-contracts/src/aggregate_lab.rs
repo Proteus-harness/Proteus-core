@@ -41,3 +41,17 @@ impl AggregateBatch {
         Ok(())
     }
 }
+
+/// Completion evidence available after the typed result is durable.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggregateCompleted {
+    pub execution_id: crate::domain::ExecutionId,
+    pub result: crate::record_store::AggregateResult,
+}
+
+impl crate::contracts::domain_observer::ObservationPayload for AggregateCompleted {
+    const OWNER: &'static str = "aggregate";
+    const NAME: &'static str = "completed";
+    const VERSION: u16 = 1;
+}

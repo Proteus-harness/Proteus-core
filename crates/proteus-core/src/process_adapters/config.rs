@@ -263,6 +263,15 @@ impl ProcessComponentConfig {
         self.sandbox.validate(path)
     }
 
+    pub(crate) fn with_handshake_timeout_cap(mut self, max_ms: u64) -> Self {
+        self.handshake_timeout_ms = Some(
+            self.handshake_timeout_ms
+                .unwrap_or(DEFAULT_HANDSHAKE_TIMEOUT_MS)
+                .min(max_ms),
+        );
+        self
+    }
+
     fn handshake_timeout(&self) -> Duration {
         Duration::from_millis(
             self.handshake_timeout_ms

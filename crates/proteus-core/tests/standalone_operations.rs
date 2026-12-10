@@ -206,3 +206,95 @@ fn distinct_operations_survive_core_restart_without_creating_chat_history() {
         assert!(!workspace.path().join("sessions").exists());
     }
 }
+
+fn wait_for_observers(path: &Path, rows: usize) -> Vec<Value> {
+    let deadline = std::time::Instant::now() + HTTP_TIMEOUT;
+    loop {
+        let observed = fs::read_to_string(path).unwrap_or_default();
+        let lines = observed
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect::<Vec<_>>();
+        if lines.len() >= rows {
+            return lines;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "observer timeout: {observed}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+#[ignore = "requires the private store worker plus Python 3 on PATH"]
+fn standalone_domain_observers_see_only_new_durable_completions() {
+    let worker = std::env::var_os("PROTEUS_TEST_PRIVATE_RECORD_STORE_MODULE")
+        .expect("provide a private record-store worker for the HTTP process test");
+    let worker = fs::canonicalize(worker).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let profile = workspace.path().join("config.json");
+    let log = workspace.path().join("observations");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/domain_observer.py");
+    let mut config = serde_json::to_value(test_model::config()).unwrap();
+    config["app_server"]["standalone_operations"] = json!({
+        "root": workspace.path().join("executions"),
+        "store_worker": worker,
+        "observers": {
+            "aggregate/completed/v1": ["audit", "metrics"]
+        },
+    });
+    for mode in ["audit", "metrics", "unused", "invalid", "slow"] {
+        config["components"][mode] = json!({
+            "command": "python3",
+            "args": [fixture, mode, log],
+            "exports": {"domain_observer": {(mode): {}}},
+        });
+    }
+    fs::write(&profile, serde_json::to_vec(&config).unwrap()).unwrap();
+    let key = uuid::Uuid::new_v4();
+    let server = Server::start(&profile, workspace.path());
+    let (status, result) = submit(&server, key, &[2, 5]);
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["result"]["sum"], 7);
+    let id = &result["execution_id"];
+    let exact_point = json!({"owner":"aggregate","name":"completed","version":1});
+    let first = [
+        json!(["audit", id, exact_point]),
+        json!(["metrics", id, {"count":2,"range":3}]),
+    ];
+    assert_eq!(wait_for_observers(&log, 2), first);
+    drop(server);
+
+    // The second launch reads the first result and swaps the two observers.
+    // The failing and timed-out observers have no effect on the new result
+    // and cannot prevent the final metrics observer from running.
+    config["app_server"]["standalone_operations"]["observers"]["aggregate/completed/v1"] =
+        json!(["metrics", "invalid", "slow", "audit"]);
+    fs::write(&profile, serde_json::to_vec(&config).unwrap()).unwrap();
+    let server = Server::start(&profile, workspace.path());
+    let read_path = format!("/executions/{}", id.as_str().unwrap());
+    assert_eq!(
+        server.request("GET", &read_path, None),
+        (200, result.clone())
+    );
+    assert_eq!(submit(&server, key, &[2, 5]), (200, result.clone()));
+    assert_eq!(submit(&server, key, &[1]).0, 409);
+
+    let (status, other) = submit(&server, uuid::Uuid::new_v4(), &[100]);
+    assert_eq!(status, 200, "{other}");
+    assert_eq!(other["result"]["sum"], 100);
+    let other_id = &other["execution_id"];
+    let observed = wait_for_observers(&log, 6);
+    assert_eq!(&observed[..2], &first);
+    assert_eq!(
+        observed[2..],
+        [
+            json!(["metrics", other_id, {"count":1,"range":0}]),
+            json!(["invalid", other_id, exact_point]),
+            json!(["slow", other_id, exact_point]),
+            json!(["audit", other_id, exact_point]),
+        ]
+    );
+    assert_eq!(server.request("GET", "/sessions", None), (200, json!([])));
+}
