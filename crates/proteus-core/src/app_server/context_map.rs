@@ -65,19 +65,18 @@ pub(super) fn stored_latest_usage(
     event_log_config_path: &Path,
     config_path: Option<&Path>,
 ) -> Result<Option<AppContextUsageSnapshot>> {
-    let store = SessionStore::open(storage, session_dir.clone())?;
+    let store = SessionStore::open(storage, session_dir)?;
     let log = event_log_path(event_log_config_path, config_path, &store.workspace_path()?);
-    latest_usage(&log, Some(store.session_id()), Some(&session_dir))
+    latest_usage(&log, store.session_id())
 }
 
 /// The context indicator only needs telemetry. Share the same cache as the full
 /// report without opening the conversation or computing its history summary.
 pub(super) fn latest_usage(
     event_log_path: &Path,
-    session_id: Option<SessionId>,
-    session_dir: Option<&Path>,
+    session_id: SessionId,
 ) -> Result<Option<AppContextUsageSnapshot>> {
-    let telemetry = telemetry::read(event_log_path, session_id, session_dir)?;
+    let telemetry = telemetry::read(event_log_path, Some(session_id), None)?;
     Ok(match std::sync::Arc::try_unwrap(telemetry) {
         Ok(telemetry) => telemetry.latest_usage,
         Err(telemetry) => telemetry.latest_usage.clone(),

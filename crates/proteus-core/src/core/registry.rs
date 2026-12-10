@@ -1,4 +1,4 @@
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, future::Future, path::PathBuf, sync::Arc};
 
 use anyhow::Result;
 
@@ -84,10 +84,17 @@ impl RuntimeRegistry {
             .with_subscriptions(self.hook_subscriptions.clone()),
         )
     }
-    pub(crate) async fn model_quota(&self) -> Result<Option<crate::contracts::ModelQuotaSnapshot>> {
-        match &self.model_service {
-            Some(model) => model.quota().await,
-            None => Ok(None),
+    /// Keep only the bound provider alive while reading account metadata.
+    pub(crate) fn model_quota(
+        &self,
+    ) -> impl Future<Output = Result<Option<crate::contracts::ModelQuotaSnapshot>>> + Send + use<>
+    {
+        let model = self.model_service.clone();
+        async move {
+            match model {
+                Some(model) => model.quota().await,
+                None => Ok(None),
+            }
         }
     }
 

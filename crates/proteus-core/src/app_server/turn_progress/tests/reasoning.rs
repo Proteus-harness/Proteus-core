@@ -81,6 +81,41 @@ fn readable_reasoning_keeps_item_identity_separate_from_answer_and_reconciles_co
 }
 
 #[test]
+fn replayed_reasoning_delta_does_not_reopen_a_completed_row() {
+    let mut progress = TurnProgress::default();
+    let id = uuid::Uuid::from_u128(23);
+    let delta = |offset, text: &str| Event::AssistantReasoningTextDelta {
+        message_id: id,
+        offset,
+        text: text.into(),
+    };
+    apply(&mut progress, delta(0, "Мы"));
+    apply(&mut progress, delta("М".len(), "ысль"));
+    assert_eq!(progress.snapshot()[0].text, "Мысль");
+    assert!(progress.snapshot()[0].streaming);
+    apply(
+        &mut progress,
+        Event::AssistantReasoningMessageCompleted {
+            message_id: id,
+            text: "Мысль".into(),
+        },
+    );
+    let completed = progress.snapshot();
+    assert!(!completed[0].streaming);
+    for event in [
+        delta(0, "Мы"),
+        delta("Мы".len(), "сль"),
+        delta("Мысль".len(), ""),
+    ] {
+        apply(&mut progress, event);
+        assert_eq!(
+            serde_json::to_value(progress.snapshot()).unwrap(),
+            serde_json::to_value(&completed).unwrap(),
+        );
+    }
+}
+
+#[test]
 fn completed_reasoning_without_live_deltas_precedes_answer_and_empty_completion_removes_it() {
     let mut progress = TurnProgress::default();
     let id = uuid::Uuid::from_u128(1);

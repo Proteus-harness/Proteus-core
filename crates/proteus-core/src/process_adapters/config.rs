@@ -117,6 +117,13 @@ impl ProcessComponentConfig {
         self.description.as_deref()
     }
 
+    pub(crate) fn export_description<'a>(
+        &'a self,
+        launch: &'a ProcessExportLaunchConfig,
+    ) -> Option<&'a str> {
+        launch.description().or_else(|| self.description())
+    }
+
     pub(crate) fn set_icon(&mut self, icon: String) {
         self.icon = Some(icon);
     }
@@ -320,7 +327,6 @@ impl ProcessComponentLauncher {
             launcher: Arc::clone(self),
             binding,
             timeout_ms: launch.timeout_ms,
-            description: launch.description.clone(),
         })
     }
 
@@ -444,7 +450,6 @@ pub(crate) struct ProcessExportConfig {
     launcher: Arc<ProcessComponentLauncher>,
     binding: ProcessExportBinding,
     timeout_ms: Option<u64>,
-    description: Option<String>,
 }
 
 impl ProcessExportConfig {
@@ -477,12 +482,6 @@ impl ProcessExportConfig {
 
     pub(crate) fn slot(&self) -> &str {
         &self.binding.slot
-    }
-
-    pub(crate) fn description(&self) -> Option<&str> {
-        self.description
-            .as_deref()
-            .or_else(|| self.launcher.config.description())
     }
 
     pub(crate) fn timeout(&self, default_timeout_ms: u64) -> Duration {

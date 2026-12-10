@@ -3,7 +3,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 #[cfg(test)]
-use futures_util::StreamExt;
+use {crate::domain::Event, futures_util::StreamExt};
 
 #[path = "bound_model/hooks.rs"]
 mod hooks;
@@ -24,8 +24,7 @@ use crate::{
     },
     core::{ModelService, model_call_scope::current_model_call_origin},
     domain::{
-        Event, EventContext, ExchangeId, ModelRef, SessionId, ThreadId, ToolSpec, TurnId,
-        new_exchange_id,
+        EventContext, ExchangeId, ModelRef, SessionId, ThreadId, ToolSpec, TurnId, new_exchange_id,
     },
     model_standard::{CanonicalModelRequest, ModelCapabilities, ModelOperation, ModelStreamEvent},
 };
@@ -219,29 +218,6 @@ impl ModelExecutionBinding {
         bind_reserved_id(request, "turn_id", turn.turn_id)?;
         Ok(())
     }
-
-    async fn emit_delta(&self, event: Event) {
-        let Some(turn) = &self.turn else {
-            return;
-        };
-        let context = EventContext::new(turn.session_id, turn.thread_id, Some(turn.turn_id));
-        // A failed presentation sink must not fail a model call.
-        let _ = turn.events.emit(context, event).await;
-    }
-
-    async fn emit_delta_before_deadline(
-        &self,
-        event: Event,
-        deadline: Option<tokio::time::Instant>,
-        cancellation: &crate::contracts::CancellationToken,
-    ) -> bool {
-        tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => false,
-            _ = wait_for_deadline(deadline), if deadline.is_some() => false,
-            _ = self.emit_delta(event) => true,
-        }
-    }
 }
 
 /// A model capability bound immutably to one `ExecutionScope`.
@@ -401,13 +377,18 @@ impl Model for BoundModel {
                 .and_then(|value| value.as_bool())
                 .unwrap_or(false);
         let stream = self.stream_with_deadline(request, deadline).await?;
-        if auxiliary {
+        // Recording is independent of UI. Only a visible turn needs a presenter.
+        let Some(turn) = self
+            .binding
+            .turn
+            .as_ref()
+            .filter(|_| !auxiliary && !suppress)
+        else {
             return Ok(stream.into_inner());
-        }
+        };
         Ok(presentation::present_stream(
             stream,
-            self.binding.clone(),
-            suppress,
+            turn.clone(),
             deadline,
             crate::core::model_call_scope::operation_cancellation(&self.binding.scope.cancellation),
         ))

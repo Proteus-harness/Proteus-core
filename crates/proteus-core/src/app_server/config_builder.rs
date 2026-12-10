@@ -187,7 +187,7 @@ impl AppServerHandle {
                 "expected_models requires a model catalogue replacement"
             );
             anyhow::ensure!(
-                expected == models::presets(&next_config),
+                models::presets_match(&next_config, &expected),
                 "model catalogue changed; refresh settings before saving"
             );
         }
@@ -328,11 +328,11 @@ fn config_builder_snapshot_from_plan(
     inventory: &[(crate::contracts::ToolSource, crate::domain::ToolSpec)],
     process_tool_specs: &[(crate::contracts::ToolSource, crate::domain::ToolSpec)],
 ) -> ConfigBuilderSnapshot {
+    let target_path = config_builder_target_path(plan.config_path.as_deref());
     let config_path = plan
         .config_path
         .as_deref()
         .map(|path| path.display().to_string());
-    let target_path = config_builder_target_path(config_path.as_deref().map(Path::new));
     let mut slots = plan
         .slots
         .iter()
@@ -357,7 +357,12 @@ fn config_builder_snapshot_from_plan(
     });
     let (tools, tool_warnings) =
         plugins::builder_tools(inventory, process_tool_specs, &config.tools.enabled);
-    let plugins = plugins::builder_plugins(config, &tools);
+    let active_model_provider = config
+        .active_provider
+        .as_ref()
+        .and_then(|alias| config.providers.get(alias))
+        .map(|preset| preset.provider.as_str());
+    let plugins = plugins::builder_plugins(config, &tools, active_model_provider);
     ConfigBuilderSnapshot {
         addon_settings: proteus_contracts::app_protocol::addons::AppAddonsUpdate {
             addons: config.addons.clone(),
@@ -373,14 +378,9 @@ fn config_builder_snapshot_from_plan(
         modes: config.modes.clone(),
         modes_writable: config.behavior_source.writable,
         model_roles: models::roles(config),
-        model_modules: {
-            let provider = config
-                .active_provider
-                .as_ref()
-                .and_then(|alias| config.providers.get(alias))
-                .map(|preset| preset.provider.as_str());
-            config_builder_modules(plan, "model", |id| provider == Some(id))
-        },
+        model_modules: config_builder_modules(plan, "model", |id| {
+            active_model_provider == Some(id)
+        }),
         permission_mode: permission_mode_str(config.permissions.mode),
         permission_modes: PermissionMode::SELECTABLE
             .iter()

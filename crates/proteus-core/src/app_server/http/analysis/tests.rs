@@ -343,3 +343,106 @@ async fn cold_analysis_projects_each_diagnostic_from_the_accepted_hook_step() {
     ));
     assert_eq!(std::fs::read(store.journal_path()).unwrap(), before);
 }
+
+#[tokio::test]
+async fn cold_analysis_drops_unshown_context_and_history_but_reports_the_source_revision() {
+    use crate::{
+        contracts::ContextBuildOutcome,
+        core::{
+            ContextRequestRecorded, ContextResponseRecorded, HistoryMutated, HistoryMutationKind,
+        },
+        domain::{ContextBundle, ContextChunk, HistoryCompactionReport},
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(
+        crate::test_support::storage(std::path::Path::new(".")),
+        root.path(),
+        root.path(),
+        new_session_id(),
+    )
+    .unwrap();
+    let turn = new_turn_id();
+    let owner = ExecutionAttribution::for_turn(
+        new_execution_id(),
+        store.session_id(),
+        new_thread_id(),
+        turn,
+    );
+    let mut report = HistoryCompactionReport::unchanged(0, Some("recorded compaction".into()));
+    report.changed = true;
+    let invocation_id = uuid::Uuid::new_v4();
+    let entries = [
+        JournalEntry::TurnOpened(TurnOpened {
+            task: AgentTask::new("visible prompt", root.path().into()),
+            intent: None,
+            base_history_revision: 0,
+            module_epoch: 5,
+            config_snapshot: json!({}),
+        }),
+        JournalEntry::HistoryMutated(HistoryMutated {
+            previous_revision: 0,
+            new_revision: 1,
+            mutation: HistoryMutationKind::Replace,
+            messages: Vec::new(),
+            compaction: Some(report.clone()),
+            tool_results: Vec::new(),
+        }),
+        JournalEntry::ContextRequestRecorded(ContextRequestRecorded {
+            invocation_id,
+            task: AgentTask::new("context-only task", root.path().into()),
+        }),
+        JournalEntry::ContextResponseRecorded(ContextResponseRecorded {
+            invocation_id,
+            outcome: ContextBuildOutcome::Success {
+                bundle: ContextBundle::new(vec![ContextChunk::new(
+                    "fixture",
+                    "context-only bytes".repeat(8_192),
+                )]),
+            },
+        }),
+        JournalEntry::HistoryMutated(HistoryMutated {
+            previous_revision: 1,
+            new_revision: 2,
+            mutation: HistoryMutationKind::Append,
+            messages: vec![CanonicalMessage::text(
+                MessageRole::User,
+                "history-only bytes".repeat(8_192),
+            )],
+            compaction: None,
+            tool_results: Vec::new(),
+        }),
+    ];
+    for entry in entries {
+        if matches!(entry, JournalEntry::HistoryMutated(_)) {
+            let agent = owner.agent.unwrap();
+            store
+                .append_journal_entry(agent.thread_id, Some(turn), entry)
+                .await
+                .unwrap();
+        } else {
+            append(&store, owner, entry).await;
+        }
+    }
+
+    let before = std::fs::read(store.journal_path()).unwrap();
+    let seq = store
+        .load_validated_records()
+        .unwrap()
+        .last()
+        .unwrap()
+        .session_seq;
+    let query = format!("session_dir={}", store.session_dir().display());
+    let analysis = read(Some(&query)).await.unwrap();
+    assert_eq!(analysis.revision, seq);
+    assert_eq!(analysis.turns[0].prompt_preview, "visible prompt");
+    let selected = analysis.selected.unwrap();
+    assert_eq!(selected.turn_id, turn);
+    assert_eq!(selected.steps.len(), 1);
+    assert!(matches!(
+        &selected.steps[0].data,
+        AppAnalysisStepData::Compaction { report: actual, history_revision: 1 }
+            if actual == &report
+    ));
+    assert_eq!(std::fs::read(store.journal_path()).unwrap(), before);
+}

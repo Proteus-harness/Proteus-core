@@ -36,6 +36,13 @@ pub(super) fn read(
     session_dir: Option<&Path>,
 ) -> Result<Arc<Telemetry>> {
     let before = cache::SourceStamp::read(path);
+    // With a known UUID, matches_session never consults the directory hint.
+    // Keep path-only fallback reads distinct, but do not index one UUID twice.
+    let session_dir = if session_id.is_some() {
+        None
+    } else {
+        session_dir
+    };
     let scope = (path, session_id, session_dir);
     if let Some(source) = before.as_ref()
         && let Some(telemetry) = cache::get(scope, source)

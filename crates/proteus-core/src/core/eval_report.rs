@@ -10,7 +10,7 @@ use crate::{
         JournalEntry, JournalRecord, ModelResponseOutcome, SessionStore, ToolCallRecordPhase,
         TurnSettlementStatus,
     },
-    domain::{CallId, ToolCall, ToolCallResolution, TurnId},
+    domain::{CallId, ToolCall, ToolCallResolution},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,7 +47,9 @@ impl EvalReport {
 #[derive(Debug, Default)]
 struct EvalAccumulator<'a> {
     records: usize,
-    turns: BTreeMap<TurnId, Option<TurnSettlementStatus>>,
+    turns_started: usize,
+    turns_finished: usize,
+    settled_failures: usize,
     first_timestamp_ms: Option<i64>,
     last_timestamp_ms: Option<i64>,
     model_calls: usize,
@@ -82,13 +84,15 @@ pub fn read_eval_report(
     let records = store.load_validated_records()?;
     let mut accumulator = EvalAccumulator::default();
     for record in &records {
-        accumulator.record(record)?;
+        accumulator.record_validated(record)?;
     }
     Ok(accumulator.finish(store.journal_path()))
 }
 
 impl<'a> EvalAccumulator<'a> {
-    fn record(&mut self, record: &'a JournalRecord) -> Result<()> {
+    // The shared journal gate has already guaranteed one open per turn and
+    // at most one settlement of that previously opened root turn.
+    fn record_validated(&mut self, record: &'a JournalRecord) -> Result<()> {
         self.records += 1;
         self.first_timestamp_ms = Some(
             self.first_timestamp_ms
@@ -101,11 +105,7 @@ impl<'a> EvalAccumulator<'a> {
 
         match &record.entry {
             JournalEntry::ContextRequestRecorded(_) | JournalEntry::ContextResponseRecorded(_) => {}
-            JournalEntry::TurnOpened(_) => {
-                if let Some(turn_id) = record.turn_id {
-                    self.turns.entry(turn_id).or_default();
-                }
-            }
+            JournalEntry::TurnOpened(_) => self.turns_started += 1,
             JournalEntry::ModelRequestRecorded(model) => {
                 self.model_calls += 1;
                 let bytes = crate::json_size::exact_encoded_len(&model.request)?;
@@ -158,11 +158,10 @@ impl<'a> EvalAccumulator<'a> {
                 }
             }
             JournalEntry::TurnSettled(settled) => {
-                if let Some(turn_id) = record.turn_id {
-                    self.turns.insert(turn_id, Some(settled.status));
-                }
-                if settled.status != TurnSettlementStatus::Success && self.failure_reason.is_none()
-                {
+                self.turns_finished += 1;
+                let failed = settled.status != TurnSettlementStatus::Success;
+                self.settled_failures += usize::from(failed);
+                if failed && self.failure_reason.is_none() {
                     self.failure_reason = settled
                         .error
                         .clone()
@@ -178,22 +177,11 @@ impl<'a> EvalAccumulator<'a> {
     }
 
     fn finish(mut self, journal_path: PathBuf) -> EvalReport {
-        let mut unfinished = 0;
-        let mut settled_failures = 0;
-        for status in self.turns.values() {
-            match status {
-                None => unfinished += 1,
-                Some(TurnSettlementStatus::Success) => {}
-                Some(_) => settled_failures += 1,
-            }
-        }
+        let unfinished = self.turns_started - self.turns_finished;
         if unfinished > 0 && self.failure_reason.is_none() {
             self.failure_reason = Some(format!("{unfinished} unfinished turn(s)"));
         }
 
-        let turns_started = self.turns.len();
-        let turns_finished = turns_started - unfinished;
-        let turns_failed = settled_failures + unfinished;
         let duration_ms = match (self.first_timestamp_ms, self.last_timestamp_ms) {
             (Some(first), Some(last)) if last >= first => Some((last - first) as u64),
             _ => None,
@@ -202,9 +190,9 @@ impl<'a> EvalAccumulator<'a> {
         EvalReport {
             journal_path,
             records: self.records,
-            turns_started,
-            turns_finished,
-            turns_failed,
+            turns_started: self.turns_started,
+            turns_finished: self.turns_finished,
+            turns_failed: self.settled_failures + unfinished,
             model_calls: self.model_calls,
             tool_calls: self.tool_calls,
             tool_failures: self.tool_failures,

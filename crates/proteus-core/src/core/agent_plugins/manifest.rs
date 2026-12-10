@@ -38,8 +38,9 @@ pub(super) fn parse(mut value: Value, warnings: &mut Vec<String>) -> Result<Mani
     let object = value
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("plugin.json must be an object"))?;
-    for key in object.keys().cloned().collect::<Vec<_>>() {
-        if ![
+    // Keep removal order: it also determines error precedence with ordered JSON maps.
+    let mut unknown = object.keys().filter(|key| {
+        ![
             "$schema",
             "name",
             "version",
@@ -52,7 +53,12 @@ pub(super) fn parse(mut value: Value, warnings: &mut Vec<String>) -> Result<Mani
             "extensions",
         ]
         .contains(&key.as_str())
-        {
+    });
+    if let Some(first) = unknown.next() {
+        let mut keys = Vec::with_capacity(object.len());
+        keys.push(first.clone());
+        keys.extend(unknown.cloned());
+        for key in keys {
             warnings.push(format!("unknown plugin.json field ignored: {key}"));
             object.remove(&key);
         }

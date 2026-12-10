@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, btree_map::Entry};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 
 use crate::core::TopologySnapshot;
 
@@ -10,7 +10,7 @@ use super::helpers::{mermaid_label, ordered_slots};
 /// контейнер реальных tool нод и runtime/uses edges из snapshot.
 pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
     let mut ids = MermaidIds::default();
-    let mut classes: Vec<(String, &'static str)> = Vec::new();
+    let mut classes = Vec::new();
     let mut out = String::from("flowchart LR\n");
     for def in [
         "classDef config fill:#1f2937,stroke:#5b8cff,color:#e6e7ea",
@@ -54,7 +54,7 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
     out.push_str("    subgraph sg_pipeline[\"Turn pipeline\"]\n");
     out.push_str("        direction LR\n");
     for slot in &pipeline_slots {
-        let id = ids.get(&format!("slot:{}", slot.id));
+        let id = ids.get(format!("slot:{}", slot.id));
         let active = slot.active_module.as_deref().unwrap_or("missing");
         writeln!(
             out,
@@ -72,7 +72,7 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
         ));
     }
     out.push_str("    end\n");
-    classes.push(("sg_pipeline".to_owned(), "zone"));
+    classes.push((MermaidId::Static("sg_pipeline"), "zone"));
 
     let (registered_tools, unregistered_tools): (Vec<_>, Vec<_>) =
         snapshot.tools.iter().partition(|tool| tool.registered);
@@ -85,31 +85,31 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
         )
         .expect("writing to String cannot fail");
         for tool in &registered_tools {
-            let id = ids.get(&format!("tool:{}", tool.name));
+            let id = ids.get(format!("tool:{}", tool.name));
             writeln!(out, "        {id}[\"{}\"]", quoted_node_label(&tool.name))
                 .expect("writing to String cannot fail");
             classes.push((id, if tool.enabled { "tool" } else { "tooldisabled" }));
         }
         out.push_str("    end\n");
-        classes.push(("sg_registry".to_owned(), "zone"));
+        classes.push((MermaidId::Static("sg_registry"), "zone"));
     }
 
     if !unregistered_tools.is_empty() {
         out.push_str("    subgraph sg_disabled[\"Provided · не в registry\"]\n");
         for tool in &unregistered_tools {
-            let id = ids.get(&format!("tool:{}", tool.name));
+            let id = ids.get(format!("tool:{}", tool.name));
             writeln!(out, "        {id}[\"{}\"]", quoted_node_label(&tool.name))
                 .expect("writing to String cannot fail");
             classes.push((id, "tooldisabled"));
         }
         out.push_str("    end\n");
-        classes.push(("sg_disabled".to_owned(), "zone"));
+        classes.push((MermaidId::Static("sg_disabled"), "zone"));
     }
 
     if !backend_slots.is_empty() {
         out.push_str("    subgraph sg_backends[\"Backends / post-turn\"]\n");
         for slot in &backend_slots {
-            let id = ids.get(&format!("slot:{}", slot.id));
+            let id = ids.get(format!("slot:{}", slot.id));
             let active = slot.active_module.as_deref().unwrap_or("missing");
             writeln!(
                 out,
@@ -120,38 +120,14 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
             classes.push((id, "backend"));
         }
         out.push_str("    end\n");
-        classes.push(("sg_backends".to_owned(), "zone"));
+        classes.push((MermaidId::Static("sg_backends"), "zone"));
     }
 
     for (id, class) in classes {
         writeln!(out, "    class {id} {class}").expect("writing to String cannot fail");
     }
 
-    let mut edges = BTreeMap::<String, ()>::new();
-    let add_edge = |ids: &MermaidIds,
-                    out: &mut String,
-                    edges: &mut BTreeMap<String, ()>,
-                    from_key: &str,
-                    to_key: &str,
-                    label: &str| {
-        let (Some(from), Some(to)) = (ids.lookup(from_key), ids.lookup(to_key)) else {
-            return;
-        };
-        let label = (!label.is_empty()).then(|| mermaid_label(label));
-        let label_bytes = label.as_ref().map_or(0, |label| label.len() + "||".len());
-        let mut line = String::with_capacity(
-            from.len() + to.len() + "    ".len() + " --> ".len() + "\n".len() + label_bytes,
-        );
-        write!(line, "    {from} -->").expect("writing to String cannot fail");
-        if let Some(label) = label {
-            write!(line, "|{label}|").expect("writing to String cannot fail");
-        }
-        writeln!(line, " {to}").expect("writing to String cannot fail");
-        if let Entry::Vacant(entry) = edges.entry(line) {
-            out.push_str(entry.key());
-            entry.insert(());
-        }
-    };
+    let mut edges = BTreeMap::new();
 
     add_edge(
         &ids,
@@ -180,6 +156,36 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
     out
 }
 
+type EdgeKey<'a> = (&'a str, &'a str, &'a str);
+
+fn add_edge<'a>(
+    ids: &MermaidIds,
+    out: &mut String,
+    edges: &mut BTreeMap<EdgeKey<'a>, ()>,
+    from_key: &'a str,
+    to_key: &'a str,
+    label: &'a str,
+) {
+    let (Some(from), Some(to)) = (ids.lookup(from_key), ids.lookup(to_key)) else {
+        return;
+    };
+    // Node keys have unique printed IDs: "tools" is the only key for
+    // sg_registry. Label escaping is lossless, so duplicates can be checked
+    // before allocating escaped text or formatting the output line.
+    if let Entry::Vacant(entry) = edges.entry((from_key, to_key, label)) {
+        let label = (!label.is_empty()).then(|| mermaid_label(label));
+        let label_bytes = label.as_ref().map_or(0, |label| label.len() + "||".len());
+        let framing = "    ".len() + " --> ".len() + "\n".len();
+        out.reserve(from.len() + to.len() + framing + label_bytes);
+        write!(out, "    {from} -->").expect("writing to String cannot fail");
+        if let Some(label) = label {
+            write!(out, "|{label}|").expect("writing to String cannot fail");
+        }
+        writeln!(out, " {to}").expect("writing to String cannot fail");
+        entry.insert(());
+    }
+}
+
 /// Mermaid quoted strings use entity codes, not backslash escapes. Protect
 /// literal entity introducers too, without re-encoding emitted codes.
 fn quoted_node_label(value: &str) -> Cow<'_, str> {
@@ -200,33 +206,121 @@ fn quoted_node_label(value: &str) -> Cow<'_, str> {
     Cow::Owned(encoded)
 }
 
+#[derive(Clone, Copy)]
+enum MermaidId {
+    Number(usize),
+    Static(&'static str),
+}
+
+impl MermaidId {
+    fn len(self) -> usize {
+        match self {
+            Self::Number(number) => 2 + number.ilog10() as usize,
+            Self::Static(id) => id.len(),
+        }
+    }
+}
+
+impl fmt::Display for MermaidId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Number(number) => write!(formatter, "n{number}"),
+            Self::Static(id) => formatter.write_str(id),
+        }
+    }
+}
+
 #[derive(Default)]
 struct MermaidIds {
-    ids: BTreeMap<String, String>,
+    ids: BTreeMap<Cow<'static, str>, MermaidId>,
 }
 
 impl MermaidIds {
-    fn get(&mut self, key: &str) -> String {
-        if let Some(id) = self.ids.get(key) {
-            return id.clone();
-        }
-        let id = format!("n{}", self.ids.len() + 1);
-        self.ids.insert(key.to_owned(), id.clone());
-        id
+    fn get(&mut self, key: impl Into<Cow<'static, str>>) -> MermaidId {
+        let next = self.ids.len() + 1;
+        *self
+            .ids
+            .entry(key.into())
+            .or_insert(MermaidId::Number(next))
     }
 
-    fn alias(&mut self, key: &str, id: &str) {
-        self.ids.insert(key.to_owned(), id.to_owned());
+    fn alias(&mut self, key: &'static str, id: &'static str) {
+        self.ids.insert(Cow::Borrowed(key), MermaidId::Static(id));
     }
 
-    fn lookup(&self, key: &str) -> Option<&str> {
-        self.ids.get(key).map(String::as_str)
+    fn lookup(&self, key: &str) -> Option<MermaidId> {
+        self.ids.get(key).copied()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mermaid_edges_keep_first_order_and_dedup_equivalent_labels() {
+        use crate::core::{SlotTopology, TopologyEdge};
+
+        let edge = |from: &str, to: &str, kind: &str, label: Option<&str>| TopologyEdge {
+            from: from.into(),
+            to: to.into(),
+            kind: kind.into(),
+            label: label.map(str::to_owned),
+        };
+        let snapshot = TopologySnapshot {
+            slots: vec![SlotTopology {
+                id: "workflow".into(),
+                category: "pipeline".into(),
+                ..Default::default()
+            }],
+            edges: vec![
+                edge(
+                    "config",
+                    "slot:workflow",
+                    "runtime",
+                    Some("selects modules"),
+                ),
+                edge("config", "slot:absent", "runtime", Some("missing target")),
+                edge("slot:workflow", "config", "runtime", None),
+                edge("slot:workflow", "config", "runtime", Some("")),
+                edge("slot:workflow", "config", "uses", Some("ignored label")),
+                edge("slot:workflow", "config", "runtime", Some("uses")),
+                edge(
+                    "slot:workflow",
+                    "config",
+                    "ignored",
+                    Some("skipped edge kind"),
+                ),
+                edge(
+                    "slot:workflow",
+                    "config",
+                    "runtime",
+                    Some(r#"Раз "два" \ три"#),
+                ),
+                edge(
+                    "slot:workflow",
+                    "config",
+                    "runtime",
+                    Some(r#"Раз "два" \ три"#),
+                ),
+            ],
+            ..Default::default()
+        };
+        let rendered = render_topology_mermaid(&snapshot);
+        let rendered_edges = rendered
+            .lines()
+            .filter(|line| line.contains(" -->"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rendered_edges,
+            [
+                "    n1 -->|selects modules| n2",
+                "    n2 --> n1",
+                "    n2 -->|uses| n1",
+                r#"    n2 -->|Раз \"два\" \\ три| n1"#,
+            ]
+        );
+    }
 
     #[test]
     fn quoted_profile_preserves_literal_punctuation() {

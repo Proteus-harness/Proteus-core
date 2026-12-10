@@ -134,7 +134,7 @@ async fn run_cli() -> Result<()> {
     if matches!(command, CliCommand::ModulesList) {
         let config = AppConfig::load(cli.config.as_deref()).await?;
         let catalog = proteus_core::core::ModuleCatalog::from_config(&config)?;
-        println!("{}", render_module_list(&catalog.manifests()));
+        println!("{}", render_module_list(&catalog.into_manifests()));
         return Ok(());
     }
     if let CliCommand::EvalReport(path) = command {
@@ -620,13 +620,6 @@ async fn run_repl(client: &mut CliAppClient) -> Result<()> {
     Ok(())
 }
 
-fn assistant_output(rendered: &str) -> String {
-    match rendered.split_once('\n') {
-        Some((first, rest)) => format!("● {first}\n{rest}"),
-        None => format!("● {rendered}"),
-    }
-}
-
 async fn run_with_spinner(
     client: &mut CliAppClient,
     input: String,
@@ -658,37 +651,19 @@ async fn run_with_spinner(
 
 async fn print_assistant_output(text: &str, tty_composer: bool) -> Result<()> {
     if !tty_composer {
-        println!("{}", assistant_output(text));
+        println!("● {text}");
         return Ok(());
     }
 
     print!("● ");
     io::stdout().flush()?;
 
-    let char_count = text.chars().count();
-    let batch_size = if char_count > 2_000 {
-        32
-    } else if char_count > 800 {
-        16
-    } else {
-        8
-    };
-
-    let mut buffer = String::new();
-    let mut buffered = 0usize;
-    for ch in text.chars() {
-        buffer.push(ch);
-        buffered += 1;
-        if buffered >= batch_size || ch == '\n' {
-            print!("{buffer}");
+    for (chunk, paced) in assistant_output_chunks(text) {
+        print!("{chunk}");
+        if paced {
             io::stdout().flush()?;
-            buffer.clear();
-            buffered = 0;
             sleep(Duration::from_millis(8)).await;
         }
-    }
-    if !buffer.is_empty() {
-        print!("{buffer}");
     }
     println!();
     io::stdout().flush()?;
@@ -726,7 +701,7 @@ fn composer_width(footer: &str) -> usize {
 
 #[path = "main/repl_render.rs"]
 mod repl_render;
-use repl_render::{footer_from_output, initial_footer, repl_header};
+use repl_render::{assistant_output_chunks, footer_from_output, initial_footer, repl_header};
 
 #[cfg(test)]
 #[path = "main_tests.rs"]

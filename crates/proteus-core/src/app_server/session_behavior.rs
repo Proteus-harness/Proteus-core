@@ -439,38 +439,44 @@ pub(super) async fn restore(server: &AppServerHandle, fresh: bool) -> Result<()>
 pub(super) async fn setting(
     server: &AppServerHandle,
 ) -> Option<proteus_contracts::app_protocol::settings::SessionSetting> {
+    let (baseline, selected) = {
+        let baseline = server.config.read().await;
+        if baseline.modes.is_empty() {
+            return None;
+        }
+        let selection = resolved(server.behavior.read().await.clone(), &baseline);
+        (baseline.clone(), selection.selected)
+    };
+    // The formatter works from an owned snapshot, not the live config lock.
+    Some(render_setting(&baseline.modes, selected))
+}
+
+fn render_setting(
+    modes: &std::collections::BTreeMap<String, crate::domain::BehaviorModeDefinition>,
+    selected: Option<String>,
+) -> proteus_contracts::app_protocol::settings::SessionSetting {
     use proteus_contracts::app_protocol::settings::{
         SessionSetting, SessionSettingChoice, SessionSettingControl,
     };
-    let baseline = server.config.read().await;
-    if baseline.modes.is_empty() {
-        return None;
-    }
-    let selection = resolved(server.behavior.read().await.clone(), &baseline);
     let mut options = vec![SessionSettingChoice {
         value: DEFAULT.into(),
         name: "Из конфига".into(),
         description: None,
     }];
-    options.extend(
-        baseline
-            .modes
-            .iter()
-            .map(|(id, definition)| SessionSettingChoice {
-                value: id.clone(),
-                name: definition.title.clone().unwrap_or_else(|| id.clone()),
-                description: None,
-            }),
-    );
-    Some(SessionSetting {
+    options.extend(modes.iter().map(|(id, definition)| SessionSettingChoice {
+        value: id.clone(),
+        name: definition.title.clone().unwrap_or_else(|| id.clone()),
+        description: None,
+    }));
+    SessionSetting {
         id: "behavior_mode".into(),
         name: "Режим поведения".into(),
         category: Some("behavior".into()),
         control: SessionSettingControl::Select {
-            value: selection.selected.unwrap_or_else(|| DEFAULT.into()),
+            value: selected.unwrap_or_else(|| DEFAULT.into()),
             options,
         },
-    })
+    }
 }
 
 #[cfg(test)]

@@ -95,6 +95,10 @@ impl TurnProgress {
                 else {
                     return;
                 };
+                if overlap == text.len() {
+                    // A retransmission has no new text and cannot reopen a row.
+                    return;
+                }
                 message.text.push_str(&text[overlap..]);
             } else {
                 replace_final_text(&mut message.text, text);

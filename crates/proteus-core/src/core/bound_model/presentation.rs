@@ -1,14 +1,18 @@
 use super::{
-    Event, ModelEventStream, ModelExecutionBinding, ModelStreamEvent, RecordedModelStream,
+    ModelEventStream, ModelStreamEvent, ModelTurnAttribution, RecordedModelStream,
+    wait_for_deadline,
+};
+use crate::{
+    contracts::CancellationToken,
+    domain::{Event, EventContext},
 };
 use futures_util::StreamExt;
 
 pub(super) fn present_stream(
     stream: RecordedModelStream,
-    binding: ModelExecutionBinding,
-    suppress_stream_deltas: bool,
+    turn: ModelTurnAttribution,
     deadline: Option<tokio::time::Instant>,
-    cancellation: crate::contracts::CancellationToken,
+    cancellation: CancellationToken,
 ) -> ModelEventStream {
     let mut stream = stream.into_inner();
     Box::pin(async_stream::try_stream! {
@@ -21,14 +25,12 @@ pub(super) fn present_stream(
             let event = event?;
             match &event {
                 ModelStreamEvent::Response { response } => {
-                    if !suppress_stream_deltas {
-                        for message in &response.messages {
-                            if !binding
-                                .emit_message(message, &mut completed, anonymous_summary_published, deadline, &cancellation)
-                                .await
-                            {
-                                break;
-                            }
+                    for message in &response.messages {
+                        if !turn
+                            .emit_message(message, &mut completed, anonymous_summary_published, deadline, &cancellation)
+                            .await
+                        {
+                            break;
                         }
                     }
                 }
@@ -36,11 +38,11 @@ pub(super) fn present_stream(
                     message_id,
                     phase,
                     text,
-                } if !suppress_stream_deltas => {
+                } => {
                     let cursor = text_offsets.entry(*message_id).or_insert(0);
                     let offset = *cursor;
                     *cursor += text.len();
-                    binding
+                    turn
                         .emit_delta_before_deadline(
                             Event::AssistantTextDelta {
                                 offset,
@@ -53,12 +55,12 @@ pub(super) fn present_stream(
                         )
                         .await;
                 }
-                ModelStreamEvent::ReasoningDelta { message_id, text } if !suppress_stream_deltas => {
+                ModelStreamEvent::ReasoningDelta { message_id, text } => {
                     let cursor = reasoning_offsets.entry(*message_id).or_insert(0);
                     let offset = *cursor;
                     *cursor += text.len();
                     completed.entry(*message_id).or_insert_with(CompletedMessage::default).reasoning_streamed = true;
-                    binding
+                    turn
                         .emit_delta_before_deadline(
                             Event::AssistantReasoningTextDelta {
                                 message_id: *message_id,
@@ -70,8 +72,8 @@ pub(super) fn present_stream(
                         )
                         .await;
                 }
-                ModelStreamEvent::MessageCompleted { message } if !suppress_stream_deltas => {
-                    binding
+                ModelStreamEvent::MessageCompleted { message } => {
+                    turn
                         .emit_message(message, &mut completed, anonymous_summary_published, deadline, &cancellation)
                         .await;
                 }
@@ -79,8 +81,8 @@ pub(super) fn present_stream(
                     call_id,
                     args_delta,
                     ..
-                } if !suppress_stream_deltas => {
-                    binding
+                } => {
+                    turn
                         .emit_delta_before_deadline(
                             Event::AssistantToolArgsDelta {
                                 call_id: call_id.clone(),
@@ -91,8 +93,8 @@ pub(super) fn present_stream(
                         )
                         .await;
                 }
-                ModelStreamEvent::ReasoningSummaryDelta { text } if !suppress_stream_deltas => {
-                    anonymous_summary_published |= binding
+                ModelStreamEvent::ReasoningSummaryDelta { text } => {
+                    anonymous_summary_published |= turn
                         .emit_delta_before_deadline(
                             Event::AssistantReasoningDelta { text: text.clone() },
                             deadline,
@@ -114,14 +116,34 @@ struct CompletedMessage {
     reasoning_streamed: bool,
 }
 
-impl ModelExecutionBinding {
+impl ModelTurnAttribution {
+    async fn emit_delta(&self, event: Event) {
+        let context = EventContext::new(self.session_id, self.thread_id, Some(self.turn_id));
+        // A failed presentation sink must not fail a model call.
+        let _ = self.events.emit(context, event).await;
+    }
+
+    async fn emit_delta_before_deadline(
+        &self,
+        event: Event,
+        deadline: Option<tokio::time::Instant>,
+        cancellation: &CancellationToken,
+    ) -> bool {
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => false,
+            _ = wait_for_deadline(deadline), if deadline.is_some() => false,
+            _ = self.emit_delta(event) => true,
+        }
+    }
+
     async fn emit_message(
         &self,
         message: &crate::model_standard::CanonicalMessage,
         completed: &mut std::collections::HashMap<crate::domain::MessageId, CompletedMessage>,
         anonymous_summary_published: bool,
         deadline: Option<tokio::time::Instant>,
-        cancellation: &crate::contracts::CancellationToken,
+        cancellation: &CancellationToken,
     ) -> bool {
         let state = completed.entry(message.id).or_default();
         // Anonymous summaries have already been published as progress, but cannot

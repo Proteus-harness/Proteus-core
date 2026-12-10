@@ -36,13 +36,16 @@ impl ModuleCatalog {
 
             let launcher =
                 ProcessComponentLauncher::new(component_id, component.clone(), bindings)?;
-            for (slot_name, module_id, _) in component.exports() {
+            for (slot_name, module_id, launch) in component.exports() {
                 let export = launcher.export(slot_name, module_id)?;
-                let description = export.description().map(str::to_owned).or_else(|| {
-                    Some(format!(
-                        "Process component {component_id} export {slot_name}/{module_id}."
-                    ))
-                });
+                let description = component
+                    .export_description(launch)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        Some(format!(
+                            "Process component {component_id} export {slot_name}/{module_id}."
+                        ))
+                    });
                 self.register_process_export(export, description, config.runtime.model_timeout_ms)?;
             }
             self.components.push(launcher);

@@ -472,6 +472,25 @@ pub(super) fn load_conversation(store: &RemoteSessionStore) -> Option<Conversati
 }
 
 pub(super) fn load_transcript(store: &RemoteSessionStore) -> Option<Vec<AppTranscriptMessage>> {
+    project_transcript(store, |section| section.read_full(store))
+}
+
+pub(super) fn visit_transcript(
+    store: &RemoteSessionStore,
+    mut visit: impl FnMut(&AppTranscriptMessage),
+) -> Option<()> {
+    project_transcript(store, |section| {
+        section.visit_full(store, |row: AppTranscriptMessage| {
+            visit(&row);
+            Some(())
+        })
+    })
+}
+
+fn project_transcript<T>(
+    store: &RemoteSessionStore,
+    project: impl FnOnce(CheckedSection<'_>) -> Option<T>,
+) -> Option<T> {
     load_cached(store, |checked| {
         // Verify the same typed rows and pages, but keep neither unused output vector.
         let message_count = checked
@@ -480,7 +499,7 @@ pub(super) fn load_transcript(store: &RemoteSessionStore) -> Option<Vec<AppTrans
         checked
             .context()
             .validate_full::<ModelContextObservation>(store)?;
-        Some((checked.transcript().read_full(store)?, message_count))
+        Some((project(checked.transcript())?, message_count))
     })
 }
 
@@ -620,7 +639,7 @@ pub(super) fn transcript_page(
     before: Option<usize>,
     expected: Option<&str>,
     stale_display: bool,
-) -> Option<AppTranscriptPage> {
+) -> Option<CachedTranscriptPage> {
     if let Some(revision) = expected {
         // A retained, explicitly named revision can be older than the journal.
         let (header, revision) = checked_header_at_revision(store, revision)?;
@@ -655,7 +674,7 @@ fn page_from_header(
     checked: CheckedHeader,
     before: Option<usize>,
     verified_revision: Option<String>,
-) -> Option<AppTranscriptPage> {
+) -> Option<CachedTranscriptPage> {
     // After checking the complete header, only the transcript index and the
     // returned metadata are needed. Release unrelated sections and usage before I/O.
     let (section, source, base) = {
@@ -665,17 +684,17 @@ fn page_from_header(
     let total = section.rows;
     let end = before.unwrap_or(total);
     if end > total {
-        return None;
+        return Some(CachedTranscriptPage::Outside);
     }
     let start = end.saturating_sub(PAGE_ROWS);
     let messages = CheckedSection(&section).read_range(store, start, end)?;
-    Some(AppTranscriptPage {
+    Some(CachedTranscriptPage::Ready(AppTranscriptPage {
         revision: verified_revision.or_else(|| source.revision())?,
         start,
         total,
         messages,
         base,
-    })
+    }))
 }
 
 pub(super) fn save_model(
@@ -1055,7 +1074,7 @@ pub(super) fn update_tools(
     // Only the last accepted call of each tool is reachable from the index.
     let mut latest = BTreeMap::new();
     for tool in rows.iter().filter_map(|row| row.tool.as_ref()) {
-        if accepted(&tool.status) {
+        if accepted(&tool.name, &tool.status) {
             latest.insert(tool.name.as_str(), tool);
         }
     }
@@ -1078,8 +1097,15 @@ pub(super) fn update_tools(
     (tools.len() <= 16_384).then_some(())
 }
 
-pub(super) fn accepted(status: &str) -> bool {
-    !matches!(status, "failed" | "denied")
+const PLAN_TOOL: &str = "update_plan";
+
+fn accepted(name: &str, status: &str) -> bool {
+    if name == PLAN_TOOL {
+        // Match the Plan panel's saved view, not its optimistic live preview.
+        status == "done"
+    } else {
+        !matches!(status, "failed" | "denied")
+    }
 }
 
 pub(super) fn tool_state(store: &RemoteSessionStore, name: &str) -> Option<AppLatestToolState> {
@@ -1090,7 +1116,7 @@ pub(super) fn tool_state(store: &RemoteSessionStore, name: &str) -> Option<AppLa
                 .iter()
                 .rev()
                 .filter_map(|row| row.tool.as_ref())
-                .find(|tool| tool.name == name && accepted(&tool.status))
+                .find(|tool| tool.name == name && accepted(&tool.name, &tool.status))
                 .map(AppToolState::from),
         };
         if RemoteCacheSource::read(store)?.revision()? == pending.revision {
@@ -1103,17 +1129,15 @@ pub(super) fn tool_state(store: &RemoteSessionStore, name: &str) -> Option<AppLa
     let header = fresh_header(store)?;
     let tool = match header.tools.get(name) {
         Some(digest) => match read_content::<AppToolState>(store, digest) {
-            Some(tool) => Some(tool),
-            None => return rebuild_tools(store, header, name),
+            Some(tool) if tool.name != name => return None,
+            Some(tool) if accepted(name, &tool.status) => Some(tool),
+            Some(_) if name != PLAN_TOOL => return None,
+            // Old indexes may point to an interrupted update. Recover the last
+            // confirmed row from verified pages, not from the session journal.
+            _ => return rebuild_tools(store, header, name),
         },
         None => None,
     };
-    if tool
-        .as_ref()
-        .is_some_and(|tool| tool.name != name || !accepted(&tool.status))
-    {
-        return None;
-    }
     (RemoteCacheSource::read(store).as_ref() == Some(&header.source)).then(|| {
         Some(AppLatestToolState {
             revision: header.source.revision()?,
@@ -1152,7 +1176,7 @@ fn rebuild_tools(
         header.transcript.rows,
         |row: CompactRow| {
             if let Some(tool) = row.tool
-                && accepted(&tool.status)
+                && accepted(&tool.name, &tool.status)
             {
                 let state = AppToolState {
                     call_id: tool.call_id,

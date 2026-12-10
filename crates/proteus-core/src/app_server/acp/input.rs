@@ -10,19 +10,36 @@ pub(super) fn prompt_text(mut blocks: Vec<ContentBlock>) -> Result<String> {
     {
         std::mem::take(&mut text.text)
     } else {
-        let mut parts = Vec::with_capacity(blocks.len());
-        for block in blocks {
-            parts.push(match block {
-                ContentBlock::Text(text) => text.text,
-                ContentBlock::ResourceLink(link) => format!("{} ({})", link.name, link.uri),
+        // Size and validate before formatting, so links and text share one exact buffer.
+        let mut len = blocks.len().saturating_sub(1);
+        for block in &blocks {
+            len += match block {
+                ContentBlock::Text(text) => text.text.len(),
+                ContentBlock::ResourceLink(link) => link.name.len() + link.uri.len() + 3,
                 _ => {
                     return Err(invalid(
                         "unsupported prompt content; use text or resource_link",
                     ));
                 }
-            });
+            };
         }
-        parts.join("\n")
+        let mut prompt = String::with_capacity(len);
+        for (index, block) in blocks.into_iter().enumerate() {
+            if index != 0 {
+                prompt.push('\n');
+            }
+            match block {
+                ContentBlock::Text(text) => prompt.push_str(&text.text),
+                ContentBlock::ResourceLink(link) => {
+                    prompt.push_str(&link.name);
+                    prompt.push_str(" (");
+                    prompt.push_str(&link.uri);
+                    prompt.push(')');
+                }
+                _ => unreachable!("validated above"),
+            }
+        }
+        prompt
     };
     if text.trim().is_empty() {
         return Err(invalid("prompt must not be empty"));

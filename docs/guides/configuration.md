@@ -169,6 +169,8 @@ Resume/followup продолжают с уже выбранной моделью
 directory файлы `.toml` / `.json` merge-ятся лексикографически, затем применяется
 управляемый `config-builder.toml`. Он имеет явный приоритет независимо от имени
 других fragments и заменяет целиком `modules`, `module_config`, `active_provider`.
+Config Builder определяет путь сохранения по исходному пути каталога,
+а не по тексту, который показывает пользователю.
 
 Directory mode предназначен для одного profile, разложенного на fragments.
 Каталог `configs/` в репозитории содержит альтернативные named profiles

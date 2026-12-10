@@ -129,7 +129,14 @@ impl AppServerHandle {
                 self.clear_history().await?;
                 "История очищена".into()
             }
-            "usage" => serde_json::to_string_pretty(&self.usage_snapshot().await?)?,
+            "usage" => match self.runtime.session_store() {
+                Some(store) => {
+                    store
+                        .project_usage(|usage| serde_json::to_string_pretty(usage.as_ref()))
+                        .await??
+                }
+                None => "null".to_owned(),
+            },
             "model" => {
                 if !args.is_empty() {
                     self.set_model_name(args.to_owned()).await?;

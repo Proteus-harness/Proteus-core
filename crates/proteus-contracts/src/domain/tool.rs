@@ -187,22 +187,21 @@ impl ToolResult {
         if let Some(text) = self.direct_text() {
             return text.to_owned();
         }
-        let mut items: Vec<_> = self
-            .display_items()
-            .map(|item| match item {
-                ToolDisplayItem::Text(text) => Cow::Borrowed(text),
-                item => Cow::Owned(item.to_string()),
-            })
-            .collect();
-        match items.as_mut_slice() {
-            [] => self.empty_status().to_owned(),
-            // Reuse the sole formatted piece, but shed spare capacity
-            // as the joined response would.
-            [only] => std::mem::take(only)
-                .into_owned()
-                .into_boxed_str()
-                .into_string(),
-            _ => items.join("\n"),
+        let mut items = self.display_items().map(|item| match item {
+            ToolDisplayItem::Text(text) => Cow::Borrowed(text),
+            item => Cow::Owned(item.to_string()),
+        });
+        // Short structured results don't need a heap-backed scratch list.
+        // Longer results keep the exact-size join.
+        match (items.next(), items.next(), items.next()) {
+            (None, _, _) => self.empty_status().to_owned(),
+            (Some(only), None, _) => only.into_owned().into_boxed_str().into_string(),
+            (Some(first), Some(second), None) => [first, second].join("\n"),
+            (Some(first), Some(second), Some(third)) => [first, second, third]
+                .into_iter()
+                .chain(items)
+                .collect::<Vec<_>>()
+                .join("\n"),
         }
     }
 
@@ -360,6 +359,56 @@ mod tests {
         ]);
 
         assert_eq!(result.text_or_status(), "structured text\n{\"ok\":true}");
+    }
+
+    #[test]
+    fn structured_result_text_matches_streamed_display_for_each_short_shape() {
+        let choices = [
+            ToolContent::Text { text: "".into() },
+            ToolContent::Text { text: " \n".into() },
+            ToolContent::Text {
+                text: "café 界\n🦀".into(),
+            },
+            ToolContent::Json {
+                value: json!({"v": ["é\t", 1, null]}),
+            },
+            ToolContent::Image {
+                mime_type: "image/png".into(),
+                data: "ignored-image".into(),
+            },
+            ToolContent::Binary {
+                mime_type: "application/octet-stream".into(),
+                data: "ignored-binary".into(),
+            },
+        ];
+        for len in 0..=4 {
+            for mut n in 0..choices.len().pow(len) {
+                let content: Vec<_> = (0..len)
+                    .map(|_| {
+                        let index = n % choices.len();
+                        n /= choices.len();
+                        choices[index].clone()
+                    })
+                    .collect();
+                let mut result = ToolResult::ok("display-fixture".into(), "").with_content(content);
+                for (ok, error, output) in [
+                    (true, None, ""),
+                    (false, None, ""),
+                    (true, Some(""), ""),
+                    (false, Some(""), "output"),
+                    (false, Some("error"), "output"),
+                    (true, None, " "),
+                ] {
+                    result.ok = ok;
+                    result.error = error.map(str::to_owned);
+                    result.output = output.to_owned();
+                    let mut streamed = Vec::new();
+                    result.write_text_or_status(&mut streamed).unwrap();
+                    let text = result.text_or_status();
+                    assert_eq!(text.as_bytes(), streamed);
+                }
+            }
+        }
     }
 
     #[test]

@@ -119,3 +119,54 @@ fn metadata_hints_only_apply_to_matching_opaque_parts() {
     assert!(!duplicate.write_metadata(&mut metadata));
     assert_eq!(metadata, json!({"other":1}));
 }
+
+#[test]
+fn empty_and_single_hint_retention_do_not_allocate_a_history_index() {
+    let mut history = CanonicalMessage::new(
+        MessageRole::Assistant,
+        (0..10_000)
+            .map(|_| ContentPart::Opaque {
+                format: "fixture/checkpoint".into(),
+                data: Value::Null,
+            })
+            .collect(),
+    );
+    let first = history.parts.first().unwrap().part_id;
+    let last = history.parts.last().unwrap().part_id;
+    let mut text = CanonicalMessage::text(MessageRole::User, "not an opaque checkpoint");
+    let text_part = text.parts.pop().unwrap();
+    let text_only = text_part.part_id;
+    history.parts.insert(0, text_part);
+    let messages = [history];
+
+    let row = |part_id| ModelPartTokenEstimate { part_id, tokens: 0 };
+    let measurements = [
+        ("empty", None, false),
+        ("first", Some(first), true),
+        ("last", Some(last), true),
+        ("non_opaque", Some(text_only), false),
+        ("missing", Some(crate::domain::new_part_id()), false),
+    ]
+    .map(|(name, id, keeps_hint)| {
+        let mut estimate = ModelInputEstimate {
+            parts: id.map(row).into_iter().collect(),
+        };
+        let ((), allocation) = crate::test_alloc::measure(|| estimate.retain_for(&messages));
+        assert_eq!(estimate.parts.len(), usize::from(keeps_hint));
+        if let Some(saved) = estimate.parts.first() {
+            assert_eq!(Some(saved.part_id), id);
+            assert_eq!(saved.tokens, 0);
+        }
+        println!(
+            "{name}: calls={} bytes={}",
+            allocation.calls, allocation.bytes
+        );
+        allocation
+    });
+    let mut many = ModelInputEstimate {
+        parts: vec![row(last), row(text_only), row(first), row(last)],
+    };
+    many.retain_for(&messages);
+    assert_eq!(many.parts, [row(last), row(first), row(last)]);
+    assert!(measurements.iter().all(|result| result.calls == 0));
+}

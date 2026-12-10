@@ -22,6 +22,8 @@ pub struct AppServerState {
     pub(super) config: RwLock<Arc<AppConfig>>,
     pub(super) config_path: Option<PathBuf>,
     pub(super) cwd: PathBuf,
+    // The live event sink keeps its launch path across profile publication.
+    pub(super) live_event_log_path: PathBuf,
     pub(super) events: AppEventPublisher,
     pub(super) display_refresh: Option<super::read_model::DisplayRefresh>,
     pub(super) pending_approvals: PendingApprovalResponders,

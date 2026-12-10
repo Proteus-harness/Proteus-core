@@ -20,7 +20,7 @@ use std::{
 use anyhow::{Result, bail, ensure};
 
 pub(crate) use diff::diff;
-pub(crate) use history::branches;
+pub(crate) use history::branches_json;
 pub(crate) use ignore::{IgnoreTarget, ignore};
 pub(crate) use log::{DEFAULT_LOG_ENTRIES, LogQuery, log_json};
 pub(crate) use remote::{fetch, pull, push};

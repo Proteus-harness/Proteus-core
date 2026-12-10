@@ -21,6 +21,7 @@ mod clear_history;
 mod config_snapshot;
 mod execution;
 mod interruption;
+mod model_quota;
 mod reasoning_reload;
 mod resume_cache;
 mod settlement;

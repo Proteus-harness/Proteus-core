@@ -296,17 +296,22 @@ impl AgentRuntime {
     }
 
     pub(crate) async fn topology_snapshot(&self) -> TopologySnapshot {
-        // Capture permission and registry at the same publication boundary.
+        // Capture settings and registry at the same publication boundary.
         // Project after dropping the state lock; the immutable snapshot stays alive.
-        let (runtime, permission_mode) = {
+        let (runtime, permission_mode, model_ref) = {
             let state = self.services.execution_state.read().await;
-            (state.runtime.clone(), state.permission_mode)
+            (
+                state.runtime.clone(),
+                state.permission_mode,
+                state.model_ref.clone(),
+            )
         };
         super::topology::build_owned_topology_snapshot(
             &runtime.assembly_plan,
             runtime.registry.tools.entries(),
             runtime.epoch,
             permission_mode,
+            model_ref,
         )
     }
 

@@ -37,3 +37,80 @@ fn malformed_commands_fail_before_config_loading_or_inference() {
     }
     assert!(!dir.path().join("sessions").exists());
 }
+
+#[test]
+fn module_list_moves_manifests_without_running_any_component() {
+    use proteus_contracts::domain::ModuleKind;
+    use proteus_core::core::{AppConfig, ModuleCatalog};
+
+    let fixture = serde_json::json!({
+        "components": {
+            "inert": {
+                "command": "fixture-component-that-does-not-exist",
+                "exports": {
+                    "model": {
+                        "zeta": {},
+                        "α": {"description": "model description • первая"}
+                    },
+                    "context": {"α": {}}
+                }
+            }
+        }
+    });
+    let config: AppConfig = serde_json::from_value(fixture.clone()).unwrap();
+    let catalog = ModuleCatalog::from_config(&config).unwrap();
+    let before = catalog.manifest(ModuleKind::Model, "α").unwrap();
+    let buffers = (
+        before.id.as_ptr(),
+        before.capabilities[0].as_ptr(),
+        before.description.as_ref().unwrap().as_ptr(),
+    );
+    let owned_reference = catalog.manifests();
+    let moved = catalog.into_manifests();
+    assert_eq!(moved, owned_reference);
+    assert_eq!(
+        moved
+            .iter()
+            .map(|m| (m.kind, m.id.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (ModuleKind::Model, "zeta"),
+            (ModuleKind::Model, "α"),
+            (ModuleKind::Context, "α"),
+        ]
+    );
+    let matching = &moved[1];
+    assert_eq!(
+        (
+            matching.id.as_ptr(),
+            matching.capabilities[0].as_ptr(),
+            matching.description.as_ref().unwrap().as_ptr(),
+        ),
+        buffers
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixture.json");
+    std::fs::write(&path, serde_json::to_vec(&fixture).unwrap()).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_proteus"))
+        .arg("--config")
+        .arg(&path)
+        .args(["modules", "list"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(output.stderr.is_empty());
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    let rows: Vec<_> = stdout
+        .lines()
+        .skip(2)
+        .map(|line| {
+            let mut columns = line.split_whitespace();
+            (columns.next().unwrap(), columns.next().unwrap())
+        })
+        .collect();
+    assert_eq!(rows, [("model", "zeta"), ("model", "α"), ("context", "α")]);
+    assert!(stdout.contains("model description • первая"));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}

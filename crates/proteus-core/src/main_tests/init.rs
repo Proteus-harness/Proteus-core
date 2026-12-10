@@ -56,16 +56,40 @@ fn mixed_config_files_warning_lists_sibling_config_files() {
     let dir = tempfile::tempdir().expect("config dir");
     let config = dir.path().join(INIT_CONFIG_FILE);
     std::fs::write(&config, "").expect("config");
-    std::fs::write(dir.path().join("00-provider.toml"), "").expect("sibling provider");
-    std::fs::write(dir.path().join("10-coding.toml"), "").expect("sibling profile");
-    std::fs::write(dir.path().join("notes.md"), "").expect("notes");
+    let provider = dir.path().join("00-provider.toml");
+    let profile = dir.path().join("10-профиль.json");
+    let ignored = dir.path().join("notes.md");
+    std::fs::write(&provider, "").expect("sibling provider");
+    std::fs::write(&profile, "").expect("sibling profile");
+    std::fs::write(&ignored, "").expect("notes");
+    std::fs::create_dir(dir.path().join("directory.toml")).unwrap();
 
-    let warning = mixed_config_files_warning(&config).expect("warning");
-
-    assert!(warning.contains("00-provider.toml"));
-    assert!(warning.contains("10-coding.toml"));
-    assert!(!warning.contains("notes.md"));
-    assert!(warning.contains("--config"));
+    let mut included = vec![provider, profile];
+    #[cfg(unix)]
+    {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt, os::unix::fs::symlink};
+        let linked = dir.path().join("link.toml");
+        let missing = dir.path().join("missing.json");
+        symlink(&ignored, &linked).unwrap();
+        symlink(dir.path().join("absent.txt"), &missing).unwrap();
+        included.push(linked);
+        let non_utf8 = dir
+            .path()
+            .join(OsString::from_vec(b"name-\xff.toml".to_vec()));
+        std::fs::write(&non_utf8, "").unwrap();
+        included.push(non_utf8);
+    }
+    included.sort();
+    let expected = format!(
+        "config dir also contains {}. Proteus loads every .toml/.json file when given the directory; move old files away or pass --config {} to load only this file.",
+        included
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
+        config.display()
+    );
+    assert_eq!(mixed_config_files_warning(&config), Some(expected));
 }
 
 #[test]

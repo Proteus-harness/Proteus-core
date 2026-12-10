@@ -234,3 +234,81 @@ async fn actual_app_server_resume_restores_root_context_across_threads_and_respe
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn usage_command_renders_saved_exchange_without_running_a_model() {
+    use proteus_contracts::app_protocol::commands::CommandOutput;
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut config = AppConfig::default();
+    config.active_provider = None;
+    config.tools.enabled.clear();
+
+    let draft = AgentAppServer::launch(config.clone(), workspace.path().to_owned(), None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        draft.execute_command(None, "/usage").await.unwrap(),
+        CommandOutput::Display { text } if text == "null"
+    ));
+    draft.shutdown().await;
+
+    let store = SessionStore::new(
+        crate::test_support::storage(Path::new(".")),
+        root.path(),
+        workspace.path(),
+        new_session_id(),
+    )
+    .unwrap();
+    let attribution = ExecutionAttribution::detached(new_execution_id());
+    let exchange_id = new_exchange_id();
+    let request =
+        CanonicalModelRequest::new(crate::domain::ModelRef::new("fixture", "модель"), vec![]);
+    let response = CanonicalModelResponse::from_messages(vec![], vec![], FinishReason::Stop)
+        .with_usage(TokenUsage::new(41, 7));
+    for entry in [
+        JournalEntry::ModelRequestRecorded(ModelRequestRecorded {
+            owner: crate::contracts::OperationOwner::Workflow,
+            exchange_id,
+            origin: ModelCallOrigin::Direct,
+            request,
+        }),
+        JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
+            exchange_id,
+            outcome: ModelResponseOutcome::Response { response },
+        }),
+    ] {
+        store
+            .append_execution_journal_entry(attribution, entry)
+            .await
+            .unwrap();
+    }
+    let expected = store.usage_snapshot().await.unwrap();
+    assert_eq!(expected.requests.len(), 1);
+    assert_eq!(expected.requests[0].exchange_id, exchange_id);
+    assert_eq!(
+        expected.requests[0].usage.as_ref().unwrap().output_tokens,
+        7
+    );
+
+    let server = AgentAppServer::launch_resumed_with_storage(
+        config.into(),
+        workspace.path().to_owned(),
+        None,
+        store.session_dir().to_owned(),
+        store.storage_service(),
+    )
+    .await
+    .unwrap();
+    let before = store.journal_snapshot().unwrap();
+    let CommandOutput::Display { text } = server.execute_command(None, "/usage").await.unwrap()
+    else {
+        panic!("/usage must display the recorded snapshot");
+    };
+    assert_eq!(text, serde_json::to_string_pretty(&Some(expected)).unwrap());
+    let after = store.journal_snapshot().unwrap();
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(after.content_sha256, before.content_sha256);
+    server.shutdown().await;
+}

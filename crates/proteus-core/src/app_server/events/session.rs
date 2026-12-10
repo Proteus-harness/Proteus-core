@@ -291,6 +291,29 @@ impl AppEventPublisher {
         ))
     }
 
+    pub(in crate::app_server) fn resident_catalog_summary(
+        &self,
+    ) -> Result<(usize, Option<String>)> {
+        let view = self.0.view.lock().expect("session view lock");
+        let history = view.transcript_history()?;
+        // A provisional catalogue row hides its excerpt. A validated paged
+        // view already has one from the same source; its tail cannot replace it.
+        if history.provisional || history.paged_catalog_preview.is_some() {
+            let count = (history.messages.len() + view.progress.snapshot_len())
+                .saturating_sub(TranscriptSummaryParts::overlap_skip(&history));
+            drop(view);
+            let preview = if history.provisional {
+                None
+            } else {
+                history.paged_catalog_preview.as_deref().map(str::to_owned)
+            };
+            return Ok((count, preview));
+        }
+        let parts = TranscriptSummaryParts::capture(history, &view.progress);
+        drop(view);
+        Ok(parts.finish(Default::default()))
+    }
+
     pub(in crate::app_server) fn session_snapshot(&self) -> Result<AppSessionSnapshot> {
         let parts = self
             .0

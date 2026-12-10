@@ -12,16 +12,41 @@ use std::{
 };
 
 use anyhow::{Result, anyhow, bail};
-use serde::Serialize;
+use serde::{Serialize, Serializer, ser::SerializeStruct};
 
 const MAX_ENTRIES: usize = 1000;
 const MAX_BYTES: usize = 512 * 1024;
 
-#[derive(Serialize)]
 pub(super) struct WorkspaceEntry {
-    name: String,
     path: String,
+    name_start: usize,
     kind: &'static str,
+}
+
+impl WorkspaceEntry {
+    fn new(path: String, name_len: usize, kind: &'static str) -> Self {
+        // Both producers supply the length of the final UTF-8 basename.
+        let name_start = path.len() - name_len;
+        Self {
+            path,
+            name_start,
+            kind,
+        }
+    }
+
+    fn name(&self) -> &str {
+        &self.path[self.name_start..]
+    }
+}
+
+impl Serialize for WorkspaceEntry {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut row = serializer.serialize_struct("WorkspaceEntry", 3)?;
+        row.serialize_field("name", self.name())?;
+        row.serialize_field("path", &self.path)?;
+        row.serialize_field("kind", self.kind)?;
+        row.end()
+    }
 }
 
 #[derive(Serialize)]
@@ -81,14 +106,19 @@ pub(super) fn list(root: &Path, relative: String) -> Result<WorkspaceListing> {
         } else {
             "special"
         };
-        let path = Path::new(&relative)
-            .join(&name)
-            .into_os_string()
-            .into_string()
-            .unwrap_or_else(|path| path.to_string_lossy().into_owned());
-        entries.push(WorkspaceEntry { name, path, kind });
+        let name_len = name.len();
+        let path = if relative.is_empty() {
+            name
+        } else {
+            Path::new(&relative)
+                .join(&name)
+                .into_os_string()
+                .into_string()
+                .unwrap_or_else(|path| path.to_string_lossy().into_owned())
+        };
+        entries.push(WorkspaceEntry::new(path, name_len, kind));
     }
-    entries.sort_by_cached_key(|entry| (entry.kind != "directory", entry.name.to_lowercase()));
+    entries.sort_by_cached_key(|entry| (entry.kind != "directory", entry.name().to_lowercase()));
     let workspace_path = if relative.is_empty() {
         path.into_os_string().into_string().ok()
     } else {
@@ -141,6 +171,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn workspace_display_rows_keep_path_spelling_and_borrow_the_basename() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir(root.path().join("Проект"))?;
+        fs::write(root.path().join("Проект/Ω🦀.rs"), "")?;
+        fs::write(root.path().join("Ω🦀.rs"), "")?;
+
+        for relative in ["", "Проект", "Проект/."] {
+            let listing = list(root.path(), relative.to_owned())?;
+            let entry = listing
+                .entries
+                .iter()
+                .find(|entry| entry.kind == "file")
+                .unwrap();
+            let name = "Ω🦀.rs";
+            let path = Path::new(relative)
+                .join(name)
+                .into_os_string()
+                .into_string()
+                .unwrap();
+            let quoted_name = serde_json::to_string(name)?;
+            let quoted_path = serde_json::to_string(&path)?;
+            assert_eq!(
+                serde_json::to_string(entry)?,
+                format!(r#"{{"name":{quoted_name},"path":{quoted_path},"kind":"file"}}"#)
+            );
+            assert_eq!(
+                entry.name().as_ptr(),
+                entry.path.as_bytes()[entry.path.len() - name.len()..].as_ptr()
+            );
+        }
+        let search = serde_json::to_value(search::search(root.path(), "Ω🦀".into())?)?;
+        let entries = search["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        let nested = Path::new("Проект").join("Ω🦀.rs");
+        let nested = nested.to_str().unwrap();
+        for expected_path in [nested, "Ω🦀.rs"] {
+            let entry = entries
+                .iter()
+                .find(|entry| entry["path"] == expected_path)
+                .unwrap();
+            // Preserve search's slash-based name projection, distinct from
+            // listing's native basename source.
+            assert_eq!(entry["name"], expected_path.rsplit('/').next().unwrap());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn listing_keeps_directory_first_unicode_order_and_stable_case_ties() -> Result<()> {
         let root = tempfile::tempdir()?;
         for name in ["яя", "Z-dir", "A-dir"] {
@@ -175,8 +253,8 @@ mod tests {
         assert_eq!(
             listing
                 .entries
-                .into_iter()
-                .map(|entry| entry.name)
+                .iter()
+                .map(WorkspaceEntry::name)
                 .collect::<Vec<_>>(),
             expected
                 .into_iter()

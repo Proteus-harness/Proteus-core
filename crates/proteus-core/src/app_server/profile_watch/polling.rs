@@ -33,6 +33,8 @@ impl Polling {
             report: PollReport::default(),
             #[cfg(test)]
             completed: None,
+            #[cfg(test)]
+            before_observation: None,
         })
     }
 
@@ -53,9 +55,27 @@ pub(super) struct Poll {
     report: PollReport,
     #[cfg(test)]
     completed: Option<tokio::sync::oneshot::Sender<PollReport>>,
+    #[cfg(test)]
+    before_observation: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
 }
 
 impl Poll {
+    #[cfg(test)]
+    pub(super) fn with_before_observation(
+        mut self,
+        gate: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Self {
+        self.before_observation = Some(Box::pin(gate));
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) async fn wait_before_observation(&mut self) {
+        if let Some(gate) = self.before_observation.take() {
+            gate.await;
+        }
+    }
+
     pub(super) fn inputs_current(&self, inputs: Option<&ConfigInputs>) -> bool {
         inputs.is_some_and(|inputs| {
             #[cfg(test)]
@@ -91,6 +111,7 @@ impl Poll {
             force_current,
             report: PollReport::default(),
             completed: Some(completed),
+            before_observation: None,
         }
     }
 }

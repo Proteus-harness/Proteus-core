@@ -73,10 +73,13 @@ impl AgentRuntime {
         )
     }
     pub async fn model_quota(&self) -> Result<Option<crate::contracts::ModelQuotaSnapshot>> {
-        let snapshot = self.snapshot().await;
-        let quota = snapshot.registry.model_quota().await?;
+        let (epoch, quota) = {
+            let snapshot = self.snapshot().await;
+            (snapshot.epoch, snapshot.registry.model_quota())
+        };
+        let quota = quota.await?;
         anyhow::ensure!(
-            self.snapshot().await.epoch == snapshot.epoch,
+            self.module_epoch().await == epoch,
             "model provider changed during quota lookup; retry lookup"
         );
         Ok(quota)

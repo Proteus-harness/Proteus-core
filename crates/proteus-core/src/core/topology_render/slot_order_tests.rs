@@ -102,6 +102,56 @@ fn map_keeps_stable_slot_order_and_alternative_limit() {
     assert!(slots[1].starts_with("  slot:beta"));
     assert!(slots[2].starts_with("  slot:alpha"));
     assert!(slots[1].ends_with(" | available: β, second, second, fourth, +2 more"));
-    assert!(!slots[0].contains("available:"));
+    assert!(slots[0].ends_with(" | available: -"));
     assert!(!slots[2].contains("available:"));
+}
+
+#[test]
+fn map_grouped_modules_match_the_unsorted_scan_without_reordering_rows() {
+    use super::render_topology_map;
+    use crate::core::{ModuleSourceTopology, ModuleTopology};
+
+    let slot = |id: &str, active: Option<&str>| SlotTopology {
+        id: id.into(),
+        active_module: active.map(str::to_owned),
+        ..Default::default()
+    };
+    let module = |slot: &str, id: &str, source| ModuleTopology {
+        id: id.into(),
+        slot: slot.into(),
+        source,
+        ..Default::default()
+    };
+    let mut snapshot = TopologySnapshot {
+        slots: vec![
+            slot("β", Some("shown")),
+            slot("hook", None),
+            slot("after", Some("missing")),
+            slot("", None),
+        ],
+        hooks: vec!["second".into(), "first".into()],
+        modules: vec![
+            module("hook", "first", ModuleSourceTopology::Builtin),
+            module("hook", "second", ModuleSourceTopology::Process),
+            module("β", "shown", ModuleSourceTopology::Process),
+            module("β", "β1", ModuleSourceTopology::Process),
+            module("β", "shown", ModuleSourceTopology::Builtin),
+            module("β", "-", ModuleSourceTopology::Builtin),
+            module("β", "β4", ModuleSourceTopology::Builtin),
+            module("β", "β5", ModuleSourceTopology::Builtin),
+            module("β", "β6", ModuleSourceTopology::Builtin),
+            module("β", "β7", ModuleSourceTopology::Builtin),
+        ],
+        ..Default::default()
+    };
+    snapshot.modules[0].active = true;
+    let grouped = render_topology_map(&snapshot);
+    snapshot.modules.rotate_left(2);
+    assert_eq!(render_topology_map(&snapshot), grouped);
+    let beta = grouped
+        .lines()
+        .find(|line| line.starts_with("  slot:β") && line.contains(" active="))
+        .unwrap();
+    assert!(beta.contains("source=process"));
+    assert!(beta.ends_with(" | available: β1, -, β4, β5, +2 more"));
 }
