@@ -1,8 +1,8 @@
 use super::{AgentRuntime, execution::ExecutionAdmission};
 use crate::{
     contracts::{
-        ExecutionAttribution, ExecutionRecorder, HookEvent, HookEventKind, HookInput,
-        HookTurnStatus, NoopExecutionRecorder,
+        ExecutionAttribution, ExecutionHooks, ExecutionRecorder, HookEvent, HookEventKind,
+        HookInput, HookTurnStatus, NoopExecutionRecorder,
     },
     core::{SessionExecutionRecorder, TurnSettlementStatus},
     domain::{AgentOutput, TurnId},
@@ -54,6 +54,10 @@ impl AgentRuntime {
         output: Option<&AgentOutput>,
         error: Option<&str>,
     ) {
+        let registry = &admission.binding().runtime.registry;
+        if !registry.has_hook_subscriber(HookEventKind::TurnSettled) {
+            return;
+        }
         let execution_id = admission.scope().execution_id;
         let attribution = ExecutionAttribution::for_turn(
             execution_id,
@@ -76,11 +80,7 @@ impl AgentRuntime {
             TurnSettlementStatus::Canceled => HookTurnStatus::Canceled,
             TurnSettlementStatus::Timeout => HookTurnStatus::Timeout,
         };
-        let hooks = admission
-            .binding()
-            .runtime
-            .registry
-            .bind_hooks(admission.scope().clone(), recorder);
+        let hooks = registry.bind_hooks(admission.scope().clone(), recorder);
         if let Err(error) = hooks
             .apply(HookInput {
                 event: HookEvent::TurnSettled {

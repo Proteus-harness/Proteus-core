@@ -101,10 +101,7 @@ fn validate_trace_inner(record: &JournalRecord, trace: &HookTrace, redacted: boo
         }
         output.validate_against(&input.candidates)?;
     }
-    let notification = matches!(
-        &trace.input.event,
-        HookEvent::TurnStarted { .. } | HookEvent::TurnSettled { .. }
-    );
+    let notification = trace.input.event.kind().is_notification();
     let mut event = Cow::Borrowed(&trace.input.event);
     let mut failed = false;
     let mut ids = std::collections::HashSet::new();

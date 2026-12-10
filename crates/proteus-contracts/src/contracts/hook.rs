@@ -88,6 +88,21 @@ pub enum HookEventKind {
     TurnSettled,
 }
 
+impl HookEventKind {
+    /// An observer failure is recorded but does not stop the remaining notifications.
+    pub fn is_notification(self) -> bool {
+        match self {
+            Self::TurnStarted | Self::TurnSettled => true,
+            Self::BeforeToolSelection
+            | Self::BeforeContext
+            | Self::BeforeModel
+            | Self::BeforeTool
+            | Self::AfterTool
+            | Self::BeforeStop => false,
+        }
+    }
+}
+
 impl HookEvent {
     pub fn kind(&self) -> HookEventKind {
         match self {
@@ -233,7 +248,7 @@ pub fn apply_hook_response_owned(
             HookEvent::BeforeContext { input, output, .. },
             HookResponse::ContextPreparation { output: candidate },
         ) => {
-            *output = super::context_preparation::compose_outputs(input, output, candidate)?;
+            super::context_preparation::compose_outputs_in_place(input, output, candidate)?;
         }
         (
             HookEvent::BeforeContext { input, output, .. },

@@ -18,13 +18,14 @@ fn composition_allocates_one_result_payload_without_cloning_bound_request() {
             messages,
         )),
     );
-    let previous = ContextPreparationOutput::unchanged(input.messages.clone());
+    let mut previous = ContextPreparationOutput::unchanged(input.messages.clone());
     let candidate = previous.clone();
     let (expected, old) =
         test_alloc::measure(|| legacy_compose_outputs(&input, &previous, &candidate).unwrap());
-    let (actual, new) =
-        test_alloc::measure(|| compose_outputs(&input, &previous, &candidate).unwrap());
-    assert_eq!(actual, expected);
+    let ((), new) = test_alloc::measure(|| {
+        compose_outputs_in_place(&input, &mut previous, &candidate).unwrap()
+    });
+    assert_eq!(previous, expected);
     let payload = ROWS * BYTES;
     // One owned result is required. Identity indices and borrowed material
     // should fit in another payload's worth, independently of string content.
@@ -47,6 +48,39 @@ fn composition_allocates_one_result_payload_without_cloning_bound_request() {
             "scope":"same indexed validator; aggregate allocation traffic on this thread, not RSS"
         })
     );
+}
+
+#[test]
+fn unchanged_hook_keeps_owned_prepared_message_buffer() {
+    use crate::contracts::{HookEvent, HookResponse, apply_hook_response_owned};
+
+    let retained = CanonicalMessage::text(MessageRole::User, "question");
+    let input = ContextPreparationInput::new(
+        vec![
+            retained.clone(),
+            CanonicalMessage::text(MessageRole::Assistant, "answer"),
+        ],
+        None,
+    )
+    .with_token_estimate(Some(10));
+    let previous = ContextPreparationOutput::changed(vec![retained], Some("prepared".to_owned()));
+    let candidate = ContextPreparationOutput::unchanged(previous.messages.clone());
+    let expected = legacy_compose_outputs(&input, &previous, &candidate).unwrap();
+    let owned_buffer = previous.messages.as_ptr();
+    let event = HookEvent::BeforeContext {
+        model_capabilities: None,
+        input,
+        output: previous,
+        target: None,
+    };
+    let response = HookResponse::ContextPreparation { output: candidate };
+    let HookEvent::BeforeContext { output, .. } =
+        apply_hook_response_owned(event, &response).unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(output, expected);
+    assert_eq!(output.messages.as_ptr(), owned_buffer);
 }
 
 fn legacy_compose_outputs(
