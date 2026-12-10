@@ -37,6 +37,7 @@ pub mod analysis;
 pub mod commands;
 pub mod config;
 pub mod config_builder;
+pub mod execution;
 pub mod http;
 mod live;
 pub mod settings;

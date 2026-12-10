@@ -7,6 +7,7 @@ use hyper::{
     Method, Request, Response, StatusCode, body::Body, server::conn::http1, service::service_fn,
 };
 use hyper_util::rt::TokioIo;
+use proteus_contracts::app_protocol::execution::SubmitAggregateExecution;
 use proteus_contracts::app_protocol::http::{
     ApprovalRequest, CancelRequest, DeleteQueuedMessageRequest, DeleteSessionRequest,
     EditQueuedMessageRequest, NewSessionRequest, ResendRetainedMessageRequest,
@@ -28,6 +29,7 @@ use super::{AppServerEvent, AppServerHandle, AppSessionActivity, StdioRequest, c
 mod analysis;
 mod commands;
 mod config;
+mod executions;
 mod lifecycle;
 mod query;
 mod queued_messages;
@@ -192,12 +194,22 @@ where
     }
 
     if method == Method::GET {
-        let mut response = reads::route_get(&state, &path, query.as_deref()).await;
+        let mut response = if let Some(id) = path.strip_prefix("/executions/") {
+            executions::get(&state, id).await
+        } else {
+            reads::route_get(&state, &path, query.as_deref()).await
+        };
         add_cors_headers(&mut response, cors_origin.as_ref());
         return Ok(response);
     }
 
     let response = match (method, path.as_str()) {
+        (Method::POST, "/executions/aggregate") => {
+            match read_json::<SubmitAggregateExecution, _>(request).await {
+                Ok(input) => executions::submit(&state, input).await,
+                Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
+            }
+        }
         (Method::POST, "/terminals/input" | "/terminals/resize" | "/terminals/stop") => {
             match read_json::<terminals::TerminalControlRequest, _>(request).await {
                 Ok(command) => match terminals::control(&state, &path, command).await {

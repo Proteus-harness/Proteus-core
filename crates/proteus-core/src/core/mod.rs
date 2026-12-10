@@ -51,8 +51,8 @@ pub use config::{
     BehaviorSourceMetadata, ConfiguredMcpServerConfig, EventLogConfig, InstructionSourceConfig,
     ModelConfig, ModelSourceMetadata, ModulesConfig, PermissionsConfig, ProcessEnvironmentConfig,
     ProfileConfig, PromptCommandConfig, ProviderProfileConfig, RuntimeConfig, SourceModelRole,
-    ToolsConfig, config_reference, config_selection, expand_user_path, physical_config_path,
-    selected_config_value_mut,
+    StandaloneOperationsConfig, StandaloneStorage, ToolsConfig, config_reference, config_selection,
+    expand_user_path, physical_config_path, selected_config_value_mut,
 };
 pub(crate) use config::{ConfigInputs, ModelSourceEdits};
 pub use config_snapshot::{

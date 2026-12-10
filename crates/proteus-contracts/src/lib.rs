@@ -3,7 +3,6 @@
 //! Этот crate содержит canonical contracts, общие для host и process workers.
 //! Внешние workers не зависят от `proteus-core`.
 
-#[cfg(feature = "local-aggregate-lab")]
 pub mod aggregate_lab;
 pub mod app_protocol;
 pub mod contracts;

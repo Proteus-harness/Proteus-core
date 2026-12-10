@@ -25,7 +25,7 @@ use crate::process_adapters::{
 };
 
 #[derive(Clone, Copy, ValueEnum)]
-pub(super) enum Implementation {
+pub(crate) enum Implementation {
     Fold,
     Sorted,
 }

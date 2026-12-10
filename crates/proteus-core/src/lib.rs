@@ -1,5 +1,8 @@
 pub(crate) use proteus_contracts::{contracts, domain, model_standard};
 
+#[cfg(unix)]
+#[doc(hidden)]
+pub mod aggregate_execution;
 pub mod app_server;
 pub mod core;
 mod digest_hex;
@@ -11,6 +14,7 @@ pub mod local_aggregate_lab;
 pub(crate) mod memory_diagnostics;
 mod path_gates;
 pub mod process_adapters;
+mod standalone_operations;
 pub(crate) mod stubs;
 mod tool_diagnostics;
 pub(crate) mod tools;

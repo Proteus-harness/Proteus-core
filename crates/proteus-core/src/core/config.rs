@@ -578,6 +578,29 @@ pub struct EventLogConfig {
 pub struct AppServerConfig {
     #[serde(default = "default_approval_timeout_ms")]
     pub approval_timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standalone_operations: Option<StandaloneOperationsConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StandaloneOperationsConfig {
+    /// Private operation root, relative to the profile or absolute.
+    pub root: PathBuf,
+    /// Approved stock worker, relative to the profile or absolute.
+    /// If omitted the server uses the worker beside its own executable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_worker: Option<PathBuf>,
+    #[serde(default)]
+    pub storage: StandaloneStorage,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StandaloneStorage {
+    #[default]
+    Jsonl,
+    Sqlite,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -603,6 +626,7 @@ impl Default for AppServerConfig {
     fn default() -> Self {
         Self {
             approval_timeout_ms: default_approval_timeout_ms(),
+            standalone_operations: None,
         }
     }
 }

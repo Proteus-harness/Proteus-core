@@ -13,14 +13,14 @@ path = "src/bin/local_aggregate.rs"
 required-features = ["local-aggregate-lab"]
 
 [features]
-local-aggregate-lab = ["dep:proteus-module-sdk", "proteus-module-sdk/local-aggregate-lab", "tokio/signal"]
+local-aggregate-lab = ["tokio/signal"]
 # Native gate only: build with two approved, separately supplied aggregate workers.
 local-aggregate-lab-pinned-fixtures = ["local-aggregate-lab"]
 # Synthetic memory investigations only; production builds keep probes absent.
 memory-diagnostics = []
 
 [dependencies]
-proteus-module-sdk = { path = "../proteus-module-sdk", default-features = false, optional = true }
+proteus-module-sdk = { path = "../proteus-module-sdk", default-features = false, features = ["local-aggregate-lab"] }
 proteus-kernel = { path = "../proteus-kernel" }
 base64 = "0.22"
 miniz_oxide = "0.8.9"

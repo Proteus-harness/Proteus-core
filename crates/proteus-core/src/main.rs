@@ -120,6 +120,10 @@ fn validate_parent_session(cli: &Cli, command: &CliCommand) -> Result<()> {
 
 fn main() -> Result<()> {
     process_memory::initialize();
+    #[cfg(unix)]
+    if let Some(result) = proteus_core::aggregate_execution::internal_worker() {
+        return result;
+    }
     run_cli()
 }
 

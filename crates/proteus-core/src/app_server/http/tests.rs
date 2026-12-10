@@ -274,6 +274,7 @@ mod commands;
 mod config;
 mod config_loading;
 mod conversation;
+mod executions;
 mod inspection;
 mod live;
 mod pending;

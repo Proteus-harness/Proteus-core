@@ -23,11 +23,11 @@ use super::sandbox::{resolve_process_cwd, resolve_sandbox};
 
 const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 30_000;
 
-#[cfg(any(test, feature = "local-aggregate-lab"))]
+#[cfg(unix)]
 mod record_store_client;
-#[cfg(any(test, feature = "local-aggregate-lab"))]
+#[cfg(unix)]
 pub(crate) use record_store_client::RecordStoreClient;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod record_store_integration;
 
 /// Host-owned launch description for one persistent process component.
@@ -282,7 +282,7 @@ pub(crate) struct ProcessComponentLauncher {
     config: ProcessComponentConfig,
     binding: ProcessComponentBinding,
     brokers: Mutex<HashMap<PathBuf, ComponentEntry>>,
-    #[cfg(any(test, feature = "local-aggregate-lab"))]
+    #[cfg(unix)]
     record_store_control: Option<proteus_contracts::record_store::RecordStoreFormat>,
 }
 
@@ -336,7 +336,7 @@ impl ProcessComponentLauncher {
             config,
             binding,
             brokers: Mutex::new(HashMap::new()),
-            #[cfg(any(test, feature = "local-aggregate-lab"))]
+            #[cfg(unix)]
             record_store_control: None,
         }))
     }
@@ -390,7 +390,7 @@ impl ProcessComponentLauncher {
 
     fn start_broker(&self, workspace: &Path) -> Result<ComponentBroker> {
         let process = self.config.process_spec(workspace)?;
-        #[cfg(any(test, feature = "local-aggregate-lab"))]
+        #[cfg(unix)]
         let process = if let Some(format) = self.record_store_control {
             process.env(INTERNAL_WORKER_ENV, format.worker_control())
         } else {

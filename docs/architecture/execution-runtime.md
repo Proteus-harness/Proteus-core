@@ -50,17 +50,37 @@ Conversation history, user/assistant messages, turns и compaction относя�
 измерений → вычисление агрегатов → запись структурированного результата.
 Данные события имеют собственную идентичность и описываются предметным DTO;
 текстовый prompt, модель и conversation history для вычисления не нужны.
-Сценарий работает в отдельной лабораторной программе на Linux. Штатная
-сборка и обычные профили используют прежний маршрут запуска чата.
+На Linux этот сценарий поддерживает штатный `proteus server http`. В
+поставляемом профиле он включён. Для другого профиля укажите свой каталог
+в `[app_server.standalone_operations]`:
 
-Из рабочей копии Core соберите `proteus-local-aggregate` с возможностью
-`local-aggregate-lab`. Из согласованной ревизии Modules соберите
-`proteus-session-storage-module` с возможностью `private-record-store`.
-Для `run` укажите отдельный каталог с правами `0700`, путь к воркеру,
-формат `sqlite-execution-log` или `jsonl-execution-log`, источник, ключ
-события и числа. Команда `show` с тем же каталогом, форматом, источником
-и ключом возвращает сохранённую квитанцию в новом процессе. Повтор с
-другими числами и тем же ключом отклоняется.
+```toml
+[app_server.standalone_operations]
+root = "operations.default"
+storage = "jsonl" # или "sqlite"
+```
+
+Путь относительно файла профиля. Core создаёт каталог с правами `0700` и
+по умолчанию использует штатный `proteus-session-storage-module` рядом со
+своим бинарником. Изменение формата или каталога переключает хранилище.
+Для чтения старых результатов сохраните исходную настройку.
+
+`POST /executions/aggregate` принимает `submission_id` (UUID, который
+выбирает клиент перед первой отправкой) и массив `values` от 1 до 64
+целых чисел в диапазоне ±1 000 000. В ответе есть `execution_id`, а после
+завершения также `result` с полями `count`, `sum`, `min` и `max`.
+`GET /executions/{execution_id}` возвращает тот же результат после
+перезапуска Core. Для обоих запросов действуют правила доступа HTTP-сервера.
+Запуски и чтение не требуют создания сессии.
+
+При повторе с тем же ID отправки Core читает исходное выполнение. Если
+завершённая запись содержит другой вход, сервер возвращает 409. Новый ID
+отправки запускает отдельное вычисление. Если подтверждён только допуск,
+сервер возвращает состояние `pending` и не повторяет вычисление.
+Недоступное хранилище даёт 503, неизвестное выполнение — 404.
+
+Лабораторный `proteus-local-aggregate` с возможностью `local-aggregate-lab`
+позволяет отдельно сравнить две реализации и сценарии отказа хранения.
 
 Опциональный режим `local-aggregate-lab-pinned-fixtures` дополнительно
 требует SHA-256 двух проверенных двоичных файлов на этапе сборки.
@@ -94,12 +114,12 @@ Conversation history, user/assistant messages, turns и compaction относя�
 |---|---|---|
 | Идентичность | [ExecutionScope](../../crates/proteus-kernel/src/execution_scope.rs) содержит `ExecutionId` и отмену без идентичности чата. `proteus-contracts` переэкспортирует тот же Rust-тип | Уже есть основа одного выполнения; `TurnId` и broker `InvocationRef` остаются отдельными identity |
 | Component invocation | [Component Runtime v2 / wire v3](process-module-architecture.md) обслуживает persistent multi-export процессы, callbacks, deadlines, отмену и restart | Общий process lifecycle можно использовать; terminal одного вызова не является durable settlement всей задачи |
-| Снимок и admission | [AgentRuntime](../../crates/proteus-core/src/core/runtime/execution.rs) захватывает snapshot и scope для Turn и `execute_tool`; `/remember` использует этот же tool path | Механизм уже есть для этих входов; публичного входа произвольной предметной задачи пока нет |
+| Снимок и admission | [AgentRuntime](../../crates/proteus-core/src/core/runtime/execution.rs) захватывает snapshot и scope для Turn и `execute_tool`. [Самостоятельная агрегация](../../crates/proteus-core/src/standalone_operations.rs) использует собственный допуск с `ExecutionScope` | Одно предметное семейство доступно по штатному HTTP |
 | Самостоятельный Workflow | [WorkflowInvocationContext](../../crates/proteus-contracts/src/contracts/workflow/invocation.rs) имеет `Execution` без conversation; [registry](../../crates/proteus-core/src/core/registry.rs) создаёт такой context | Прямой вызов процессора без модели и диалога возможен; отдельный registry invocation не получает admission и settlement произвольной операции от `AgentRuntime` |
-| Вход и результат | [AgentTask](../../crates/proteus-contracts/src/domain/task.rs) требует текст и `cwd`; [WorkflowOutput](../../crates/proteus-contracts/src/contracts/workflow.rs) содержит `AgentOutput`, messages и compactions | Событие можно закодировать текстом и результат положить в metadata, но естественный типизированный предметный вход и результат отсутствуют |
+| Вход и результат | [AgentTask](../../crates/proteus-contracts/src/domain/task.rs) задаёт текстовый вход чата. [Контракт самостоятельной агрегации](../../crates/proteus-contracts/src/app_protocol/execution.rs) задаёт числовой вход и результат | Самостоятельное выполнение хранит структурированный результат под своим ID |
 | Разрешённые действия | [WorkflowHostRuntime](../../crates/proteus-core/src/core/workflow_host.rs) исполняет detached tools через `BoundTools` | Общий policy/approval/safety path уже применяется без чата |
 | События и checkpoint | [EventEnvelope](../../crates/proteus-contracts/src/domain/events.rs) требует session/thread; `host.events.emit`, history checkpoint и compaction требуют `Agent` context | Для standalone вычисления отсутствуют предметный progress stream и checkpoint состояния |
-| Journal и завершение | [Execution attribution](canonical-turn-data.md#текущий-execution-owner) допускает detached model/tool facts; `TurnSettled` относится к chat lifecycle | Запись отдельных effects не даёт общего durable `ExecutionSettled` и cold result произвольной задачи |
+| Journal и завершение | [Execution attribution](canonical-turn-data.md#текущий-execution-owner) описывает факты чата и инструментов. Для агрегации `ExecutionLog/v1` хранит допуск и принятый результат в JSONL или SQLite | Результат агрегации доступен после перезапуска по исходному ID |
 | Каталог контрактов | [ModuleKind](../../crates/proteus-contracts/src/domain/module_manifest.rs), [authority table](../../crates/proteus-contracts/src/standard_process_authority.rs), config и adapters задают host-defined набор | Новое семейство контрактов пока требует согласованного изменения этих границ |
 
 Workflow получает завершённые элементы потока модели через общую очередь
@@ -123,6 +143,9 @@ admission, состояния и завершения.
 
 Существующие evidence targets:
 
+- [standalone_operations](../../crates/proteus-core/tests/standalone_operations.rs)
+  проверяет два результата через штатный HTTP на JSONL и SQLite, повтор с
+  исходным ключом и чтение после перезапуска процесса без создания чата.
 - [standalone_workflow_assembles_and_runs_without_model_or_conversation](../../crates/proteus-core/tests/execution_boundary/workflow.rs)
   вызывает реальный процессный Workflow через assembly/registry без модели и
   conversation, с пустой history. Он проверяет контракт вызова, а не вход

@@ -215,6 +215,10 @@ mode = "normal"
 [app_server]
 approval_timeout_ms = 0
 
+[app_server.standalone_operations]
+root = "operations.default"
+storage = "jsonl"
+
 [runtime]
 model_timeout_ms = 10800000
 context_timeout_ms = 30000
