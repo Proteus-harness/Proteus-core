@@ -1,4 +1,4 @@
-//! Own a single, bounded FIFO and retire it when its reader sees the terminal.
+//! Own a single, bounded FIFO until its reader sees the terminal or a stopped producer.
 use std::{num::NonZeroU32, sync::Arc};
 use tokio::{
     sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc},
@@ -134,12 +134,16 @@ impl<T, E> Fifo<T, E> {
         let item = tokio::select! {
             biased;
             _ = self.closing.cancelled() => return Err(FifoError::Closed),
-            item = stream.items.recv() => item.ok_or(FifoError::MissingOutcome)?.frame,
+            item = stream.items.recv() => item,
         };
-        if item.is_end() {
+        let Some(item) = item else {
+            active.take();
+            return Err(FifoError::MissingOutcome);
+        };
+        if item.frame.is_end() {
             active.take();
         }
-        Ok(item)
+        Ok(item.frame)
     }
 
     pub(super) async fn close(&self) -> bool {
@@ -184,6 +188,44 @@ mod tests {
         assert!(fifo.is_active());
         assert_eq!(fifo.next(id).await.unwrap(), Frame::End(SampleCount(2)));
         assert!(!fifo.is_active());
+    }
+
+    #[tokio::test]
+    async fn producer_without_terminal_drains_before_releasing_the_cursor() {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let fifo = Fifo::default();
+            let stopped = fifo
+                .start(1, NonZeroU32::new(1).unwrap(), |sender| {
+                    tokio::spawn(async move {
+                        sender.send(Frame::Item(1200u16), 1).await.unwrap();
+                    })
+                })
+                .unwrap();
+            assert_eq!(fifo.next(stopped).await.unwrap(), Frame::Item(1200));
+            assert!(fifo.is_active());
+            assert!(matches!(
+                fifo.next(stopped).await,
+                Err(FifoError::MissingOutcome)
+            ));
+            assert!(!fifo.is_active());
+            assert!(matches!(fifo.next(stopped).await, Err(FifoError::Idle)));
+
+            let healthy = fifo
+                .start(1, NonZeroU32::new(1).unwrap(), |sender| {
+                    tokio::spawn(async move {
+                        sender.send(Frame::End(0u8), 1).await.unwrap();
+                    })
+                })
+                .unwrap();
+            assert!(matches!(
+                fifo.next(stopped).await,
+                Err(FifoError::UnknownCursor)
+            ));
+            assert_eq!(fifo.next(healthy).await.unwrap(), Frame::End(0));
+            assert!(!fifo.is_active());
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
