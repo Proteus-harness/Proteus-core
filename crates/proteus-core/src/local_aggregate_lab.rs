@@ -232,7 +232,10 @@ mod tests {
     use super::*;
     use crate::aggregate_execution::private_permissions;
     use proteus_contracts::record_store::{RecordStoreInit, RecordStoreMode};
-    use std::fs;
+    use std::{
+        fs::{self, DirBuilder},
+        os::unix::fs::DirBuilderExt,
+    };
     use uuid::Uuid;
 
     #[test]
