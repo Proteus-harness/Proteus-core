@@ -89,6 +89,12 @@ Conversation history, user/assistant messages, turns и compaction относя�
 | Journal и завершение | [Execution attribution](canonical-turn-data.md#текущий-execution-owner) допускает detached model/tool facts; `TurnSettled` относится к chat lifecycle | Запись отдельных effects не даёт общего durable `ExecutionSettled` и cold result произвольной задачи |
 | Каталог контрактов | [ModuleKind](../../crates/proteus-contracts/src/domain/module_manifest.rs), [authority table](../../crates/proteus-contracts/src/standard_process_authority.rs), config и adapters задают host-defined набор | Новое семейство контрактов пока требует согласованного изменения этих границ |
 
+Workflow получает завершённые элементы потока модели через общую очередь
+ресурса. Она вмещает до 64 элементов и учитывает приблизительный объём
+данных с бюджетом 16 МиБ на поток. Элемент крупнее бюджета ждёт освобождения
+очереди и доставляется отдельно. Итог и ошибка идут в порядке поступления.
+Чтение итога или закрытие ресурса освобождает курсор.
+
 Ненастроенная модель действительно отсутствует. Другие невыбранные services
 получают текущие `Null`/`No*`/empty реализации в registry. Это поведение сборки
 не означает, что обработчик данных обязан использовать поиск, память,
