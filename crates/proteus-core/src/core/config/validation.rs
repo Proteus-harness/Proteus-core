@@ -28,6 +28,9 @@ impl AppConfig {
         let Some(operations) = &self.app_server.standalone_operations else {
             return Ok(());
         };
+        if operations.observers.is_empty() {
+            return Ok(());
+        }
         ensure!(
             operations.observers.len() <= 16,
             "at most 16 observer points may be configured"
