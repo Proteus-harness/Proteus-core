@@ -6,6 +6,7 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
+use proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES;
 use proteus_contracts::{
     contracts::{
         ExecutionAttribution, PROCESS_CONTEXT_PROVIDER_CONTRACT_VERSION,
@@ -141,7 +142,11 @@ async fn worker_scenario() -> Result<()> {
     let tool_ref = tool.export_ref();
     let broker = ComponentBroker::connect(
         spec,
-        ProcessComponentBinding::new("reference-capabilities", [provider, tool])?,
+        ProcessComponentBinding::new(
+            "reference-capabilities",
+            [provider, tool],
+            PROCESS_CONTRACT_AUTHORITIES,
+        )?,
         ComponentBrokerOptions::default(),
     )?;
     for (source, body) in [("user", "User body."), ("project", "Project override.")] {

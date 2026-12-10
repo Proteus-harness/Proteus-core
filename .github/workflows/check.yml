@@ -65,5 +65,5 @@ jobs:
         run: |
           export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
           cargo build --locked --manifest-path examples/modules/rust-tool/Cargo.toml
-          cargo build --locked -p proteus-module-protocol --features conformance-cli --bin proteus-component-conformance
+          cargo build --locked -p proteus-module-sdk --features conformance-cli --bin proteus-component-conformance
           python3 examples/modules/rust-tool/smoke.py --module "$CARGO_TARGET_DIR/debug/proteus-rust-tool-example" --conformance "$CARGO_TARGET_DIR/debug/proteus-component-conformance"

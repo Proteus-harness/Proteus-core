@@ -2,6 +2,7 @@
 use super::*;
 use crate::{ProcessExportBinding, v3::pending::PendingInvocation};
 use proteus_contracts::contracts::PROCESS_WORKFLOW_CONTRACT_VERSION;
+use proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES;
 use serde_json::json;
 
 struct RetainsBroker {
@@ -24,6 +25,7 @@ fn binding() -> ProcessComponentBinding {
             json!({}),
         )
         .unwrap()],
+        PROCESS_CONTRACT_AUTHORITIES,
     )
     .unwrap()
 }
@@ -65,7 +67,7 @@ fn final_owner_on_broker_thread(full: bool, reset: bool) {
                 invocation: InvocationRef {
                     id: id.clone(),
                     generation: 1,
-                    target: state.binding.exports[0].export_ref(),
+                    target: state.binding.exports()[0].export_ref(),
                     root_id: id.clone(),
                     parent_id: None,
                     depth: 0,
@@ -73,7 +75,10 @@ fn final_owner_on_broker_thread(full: bool, reset: bool) {
                 },
                 method: "workflow.run".to_owned(),
                 params: None,
-                authority: *state.binding.exports[0].authority().unwrap(),
+                authority: state
+                    .binding
+                    .authority(&state.binding.exports()[0].export_ref())
+                    .unwrap(),
                 dispatcher: Arc::new(RetainsBroker { _broker: broker }),
                 executor: None,
                 terminal: None,

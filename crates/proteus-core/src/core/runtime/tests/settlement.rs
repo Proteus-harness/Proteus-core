@@ -129,6 +129,17 @@ async fn hanging_settlement_hook_preserves_durable_timeout_and_releases_the_turn
         .expect("cleanup failure is recorded");
     let (hook_record, timeout_trace) = timeout_trace;
     assert_eq!(hook_record.turn_id, timeout_record.turn_id);
+    let opening = cold
+        .records
+        .iter()
+        .find(|record| {
+            record.turn_id == timeout_record.turn_id
+                && matches!(&record.entry, JournalEntry::TurnOpened(_))
+        })
+        .expect("timed-out turn was opened");
+    assert!(opening.execution_id.is_some());
+    assert_eq!(hook_record.execution_id, opening.execution_id);
+    assert!(opening.session_seq < hook_record.session_seq);
     assert!(hook_record.session_seq < timeout_record.session_seq);
     let [step] = timeout_trace.steps.as_slice() else {
         panic!("only the first hook should have been invoked");

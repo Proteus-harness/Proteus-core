@@ -13,6 +13,7 @@ use proteus_contracts::contracts::{
     WORKFLOW_HOST_BUILD_CONTEXT_METHOD, WORKFLOW_HOST_EMIT_EVENT_METHOD,
     WORKFLOW_HOST_EXECUTE_TOOL_METHOD, WORKFLOW_HOST_NEXT_MODEL_STREAM_METHOD,
 };
+use proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES;
 use proteus_module_protocol::v3::{
     AsyncHostRequestDispatcher, CancelCause, ComponentBroker, ComponentBrokerErrorKind,
     ComponentBrokerOptions, ComponentFailure, ComponentHostRequest, HostRequestFuture,
@@ -40,6 +41,7 @@ async fn configuration_metadata_is_validated_and_read_without_invocation() -> Re
             PROCESS_CONTEXT_PROVIDER_CONTRACT_VERSION,
             json!({"schema_fixture":schema}),
         )?],
+        PROCESS_CONTRACT_AUTHORITIES,
     )?;
     let broker =
         ComponentBroker::connect(fixture_spec()?, binding, ComponentBrokerOptions::default())?;
@@ -64,6 +66,7 @@ async fn configuration_metadata_is_validated_and_read_without_invocation() -> Re
             PROCESS_CONTEXT_PROVIDER_CONTRACT_VERSION,
             json!({"schema_fixture":invalid}),
         )?],
+        PROCESS_CONTRACT_AUTHORITIES,
     )?;
     ensure!(
         ComponentBroker::connect(fixture_spec()?, binding, ComponentBrokerOptions::default())
@@ -1419,6 +1422,7 @@ fn binding() -> Result<ProcessComponentBinding> {
                 json!({}),
             )?,
         ],
+        PROCESS_CONTRACT_AUTHORITIES,
     )
 }
 

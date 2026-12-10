@@ -156,7 +156,9 @@ async fn dcp_process_preserves_history_changes_only_outgoing_context_and_replays
         assert_replay(&runtime, &config).await;
         assert_eq!(std::fs::read(&persisted[0]).unwrap(), decompressed);
     }
-    let authority = proteus_module_protocol::current_process_contract_authority("tool").unwrap();
+    let authority =
+        proteus_contracts::standard_process_authority::current_process_contract_authority("tool")
+            .unwrap();
     assert_eq!(
         authority.host_methods,
         &[

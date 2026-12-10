@@ -1,0 +1,11 @@
+[package]
+name = "proteus-kernel"
+version = "0.1.0-alpha.2"
+edition = "2024"
+
+[dependencies]
+proteus-kernel-contracts = { path = "../proteus-kernel-contracts" }
+tokio = { version = "1", default-features = false, features = ["sync"] }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "time"] }

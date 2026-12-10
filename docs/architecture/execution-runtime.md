@@ -79,7 +79,7 @@ Conversation history, user/assistant messages, turns и compaction относя�
 
 | Граница | Текущее поведение | Значение для контрольного сценария |
 |---|---|---|
-| Идентичность | [ExecutionScope](../../crates/proteus-contracts/src/contracts/execution.rs) содержит `ExecutionId` и cancellation без chat identity | Уже есть основа одного выполнения; `TurnId` и broker `InvocationRef` остаются отдельными identity |
+| Идентичность | [ExecutionScope](../../crates/proteus-kernel/src/execution_scope.rs) содержит `ExecutionId` и отмену без идентичности чата. `proteus-contracts` переэкспортирует тот же Rust-тип | Уже есть основа одного выполнения; `TurnId` и broker `InvocationRef` остаются отдельными identity |
 | Component invocation | [Component Runtime v2 / wire v3](process-module-architecture.md) обслуживает persistent multi-export процессы, callbacks, deadlines, отмену и restart | Общий process lifecycle можно использовать; terminal одного вызова не является durable settlement всей задачи |
 | Снимок и admission | [AgentRuntime](../../crates/proteus-core/src/core/runtime/execution.rs) захватывает snapshot и scope для Turn и `execute_tool`; `/remember` использует этот же tool path | Механизм уже есть для этих входов; публичного входа произвольной предметной задачи пока нет |
 | Самостоятельный Workflow | [WorkflowInvocationContext](../../crates/proteus-contracts/src/contracts/workflow/invocation.rs) имеет `Execution` без conversation; [registry](../../crates/proteus-core/src/core/registry.rs) создаёт такой context | Прямой вызов процессора без модели и диалога возможен; отдельный registry invocation не получает admission и settlement произвольной операции от `AgentRuntime` |
@@ -87,7 +87,7 @@ Conversation history, user/assistant messages, turns и compaction относя�
 | Разрешённые действия | [WorkflowHostRuntime](../../crates/proteus-core/src/core/workflow_host.rs) исполняет detached tools через `BoundTools` | Общий policy/approval/safety path уже применяется без чата |
 | События и checkpoint | [EventEnvelope](../../crates/proteus-contracts/src/domain/events.rs) требует session/thread; `host.events.emit`, history checkpoint и compaction требуют `Agent` context | Для standalone вычисления отсутствуют предметный progress stream и checkpoint состояния |
 | Journal и завершение | [Execution attribution](canonical-turn-data.md#текущий-execution-owner) допускает detached model/tool facts; `TurnSettled` относится к chat lifecycle | Запись отдельных effects не даёт общего durable `ExecutionSettled` и cold result произвольной задачи |
-| Каталог контрактов | [ModuleKind](../../crates/proteus-contracts/src/domain/module_manifest.rs), [authority table](../../crates/proteus-module-protocol/src/authority.rs), config и adapters задают host-defined набор | Новое семейство контрактов пока требует согласованного изменения этих границ |
+| Каталог контрактов | [ModuleKind](../../crates/proteus-contracts/src/domain/module_manifest.rs), [authority table](../../crates/proteus-contracts/src/standard_process_authority.rs), config и adapters задают host-defined набор | Новое семейство контрактов пока требует согласованного изменения этих границ |
 
 Ненастроенная модель действительно отсутствует. Другие невыбранные services
 получают текущие `Null`/`No*`/empty реализации в registry. Это поведение сборки

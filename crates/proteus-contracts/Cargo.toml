@@ -3,7 +3,13 @@ name = "proteus-contracts"
 version = "0.1.0-alpha.2"
 edition = "2024"
 
+[features]
+local-aggregate-lab = []
+
 [dependencies]
+proteus-content-types = { path = "../proteus-content-types" }
+proteus-kernel = { path = "../proteus-kernel" }
+proteus-kernel-contracts = { path = "../proteus-kernel-contracts" }
 anyhow = "1"
 base64 = "0.22"
 async-trait = "0.1"

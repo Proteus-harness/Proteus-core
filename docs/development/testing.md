@@ -103,9 +103,9 @@ Runner готовит reference-модуль из отдельного Proteus-m
 и в полном gate; его свежесть обеспечивает вызывающий сценарий. Отсутствующий
 файл — ошибка. Отложенный DCP не подготавливается общим runner.
 
-Conformance CLI включается feature `proteus-module-protocol/conformance-cli`.
+Conformance CLI включается feature `proteus-module-sdk/conformance-cli`.
 `full` включает её явно, сохраняя unit tests бинарника. Для отдельной проверки:
-`./scripts/test.py -p proteus-module-protocol --features conformance-cli`.
+`./scripts/test.py -p proteus-module-sdk --features conformance-cli`.
 Обычная зависимость от protocol не включает CLI parser; wire, authority,
 cancellation и schema validation не меняются. Cargo features объединяются:
 отдельно проверьте normal dependency tree выбранного worker, а не только

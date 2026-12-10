@@ -657,8 +657,9 @@ memory/policy/context/preparation/workflow paths, включая callbacks.
 Правила процессной границы поддерживаются в одном месте:
 
 - форматы данных, версии и имена методов принадлежат `proteus-contracts`;
-- допустимые контракты, правила выбора и разрешённые обратные вызовы собраны в
-  `proteus-module-protocol::PROCESS_CONTRACT_AUTHORITIES`;
+- стандартные контракты, правила выбора и разрешённые обратные вызовы собраны в
+  `proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES`.
+  Core передаёт эту таблицу при создании связи; транспорт не выбирает правила за хост;
 - реализация слота ищется через `ProcessComponentBinding::export`, а параметры
   запуска остаются в конфигурации Core;
 - имя и версия в каталоге берутся из проверенной записи реализации, без
@@ -754,7 +755,7 @@ hook и tool в JSON и восстанавливает `ModelFailure` из да�
 ## Как Добавить Модуль
 
 1. Найти slot contract в `proteus-contracts`.
-2. Проверить authority в `proteus-module-protocol/src/authority.rs`.
+2. Проверить authority в `proteus-contracts/src/standard_process_authority.rs`.
 3. Реализовать executable без зависимости от `proteus-core`.
 4. Добавить component export и explicit selection.
 5. Пройти component conformance и slot boundary test.

@@ -15,13 +15,15 @@ use proteus_contracts::contracts::{
     ProcessComponentInitialize, ProcessComponentInvocation, ProcessComponentManifest,
     ProcessInvocationLineage, ProcessModuleCancel,
 };
+use proteus_contracts::{record_store, standard_process_authority::process_contract_authority};
 use proteus_module_protocol::{
-    ProcessContractAuthority, ProcessModuleRpcError, process_contract_authority,
+    ProcessContractAuthority, ProcessModuleRpcError,
     v3::{
         ComponentFrame, ComponentTransportConfig, WireDirection, parse_component_frame,
         parse_wire_id,
     },
 };
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
@@ -31,6 +33,34 @@ use crate::{
 };
 
 const MAX_ACTIVE_INVOCATIONS: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerContract {
+    Standard,
+    RecordStore(record_store::RecordStoreFormat),
+    #[cfg(feature = "local-aggregate-lab")]
+    LocalAggregate,
+}
+
+impl WorkerContract {
+    fn authority(self, slot: &str, version: &str) -> Option<&'static ProcessContractAuthority> {
+        match self {
+            Self::Standard => process_contract_authority(slot, version),
+            Self::RecordStore(_)
+                if slot == record_store::SLOT && version == record_store::CONTRACT_VERSION =>
+            {
+                Some(&record_store::AUTHORITY)
+            }
+            Self::RecordStore(_) => None,
+            #[cfg(feature = "local-aggregate-lab")]
+            Self::LocalAggregate => {
+                let authority = &proteus_contracts::aggregate_lab::AUTHORITY;
+                (slot == authority.slot && version == authority.contract_version)
+                    .then_some(authority)
+            }
+        }
+    }
+}
 
 struct ModuleExports {
     component_id: String,
@@ -70,6 +100,83 @@ pub fn run(
     )
 }
 
+/// Fixed host-only storage worker entry; never selected by the SDK's default run.
+#[doc(hidden)]
+pub fn run_record_store(
+    factory: impl Fn(ProcessComponentExportInitialize) -> Result<Box<dyn Export>>,
+) -> Result<()> {
+    run_fixed_record_store(record_store::RecordStoreFormat::SqliteAggregateV1, factory)
+}
+
+/// Fixed sibling entry, not an SDK-supplied choice of path, authority, or callback.
+#[doc(hidden)]
+pub fn run_jsonl_record_store(
+    factory: impl Fn(ProcessComponentExportInitialize) -> Result<Box<dyn Export>>,
+) -> Result<()> {
+    run_fixed_record_store(record_store::RecordStoreFormat::JsonlAggregateV1, factory)
+}
+
+/// Opt-in private SQLite execution log. The launcher must select this exact layout.
+#[doc(hidden)]
+pub fn run_sqlite_execution_log(
+    factory: impl Fn(ProcessComponentExportInitialize) -> Result<Box<dyn Export>>,
+) -> Result<()> {
+    run_fixed_execution_log(
+        record_store::RecordStoreFormat::SqliteExecutionLogV1,
+        factory,
+    )
+}
+
+/// Opt-in private JSONL execution log. Never infer the layout from the incoming request.
+#[doc(hidden)]
+pub fn run_jsonl_execution_log(
+    factory: impl Fn(ProcessComponentExportInitialize) -> Result<Box<dyn Export>>,
+) -> Result<()> {
+    run_fixed_execution_log(
+        record_store::RecordStoreFormat::JsonlExecutionLogV1,
+        factory,
+    )
+}
+
+fn run_fixed_execution_log(
+    format: record_store::RecordStoreFormat,
+    factory: impl Fn(ProcessComponentExportInitialize) -> Result<Box<dyn Export>>,
+) -> Result<()> {
+    let control = std::env::var_os(record_store::INTERNAL_WORKER_ENV);
+    anyhow::ensure!(
+        control.as_deref() == Some(std::ffi::OsStr::new(format.worker_control())),
+        "execution log worker requires its exact private launch mode"
+    );
+    run_fixed_record_store(format, factory)
+}
+
+fn run_fixed_record_store(
+    format: record_store::RecordStoreFormat,
+    factory: impl Fn(ProcessComponentExportInitialize) -> Result<Box<dyn Export>>,
+) -> Result<()> {
+    serve_worker(
+        std::io::BufReader::new(std::io::stdin()),
+        std::io::stdout(),
+        ComponentTransportConfig::from_environment()?,
+        WorkerContract::RecordStore(format),
+        factory,
+    )
+}
+
+#[cfg(feature = "local-aggregate-lab")]
+#[doc(hidden)]
+pub fn run_local_aggregate(
+    factory: impl Fn(ProcessComponentExportInitialize) -> Result<Box<dyn Export>>,
+) -> Result<()> {
+    serve_worker(
+        std::io::BufReader::new(std::io::stdin()),
+        std::io::stdout(),
+        ComponentTransportConfig::from_environment()?,
+        WorkerContract::LocalAggregate,
+        factory,
+    )
+}
+
 /// Serve the same protocol over owned streams, useful for worker integration tests.
 /// stdin must have a single reader; invocation threads share the synchronized writer.
 pub fn serve(
@@ -86,6 +193,16 @@ pub fn serve_with_transport(
     reader: impl std::io::BufRead + 'static,
     writer: impl std::io::Write + Send + 'static,
     transport: ComponentTransportConfig,
+    factory: impl Fn(ProcessComponentExportInitialize) -> Result<Box<dyn Export>>,
+) -> Result<()> {
+    serve_worker(reader, writer, transport, WorkerContract::Standard, factory)
+}
+
+fn serve_worker(
+    reader: impl std::io::BufRead + 'static,
+    writer: impl std::io::Write + Send + 'static,
+    transport: ComponentTransportConfig,
+    contract: WorkerContract,
     factory: impl Fn(ProcessComponentExportInitialize) -> Result<Box<dyn Export>>,
 ) -> Result<()> {
     transport.validate()?;
@@ -110,7 +227,7 @@ pub fn serve_with_transport(
     }
     let binding: ProcessComponentInitialize =
         serde_json::from_value(params).context("invalid process component initialize params")?;
-    validate_initialize(&binding)?;
+    validate_initialize(&binding, contract)?;
 
     let mut exports = BTreeMap::new();
     let mut manifests = Vec::with_capacity(binding.exports.len());
@@ -135,7 +252,8 @@ pub fn serve_with_transport(
                 bail!("export confirmed an unoffered or duplicate feature {feature:?}");
             }
         }
-        let authority = process_contract_authority(&manifest.slot, &manifest.contract_version)
+        let authority = contract
+            .authority(&manifest.slot, &manifest.contract_version)
             .expect("validated export authority");
         exports.insert(
             key,
@@ -470,7 +588,10 @@ fn validate_lineage_id(id: &str, generation: u64) -> Result<()> {
     Ok(())
 }
 
-fn validate_initialize(binding: &ProcessComponentInitialize) -> Result<()> {
+fn validate_initialize(
+    binding: &ProcessComponentInitialize,
+    contract: WorkerContract,
+) -> Result<()> {
     if binding.protocol_version != PROCESS_COMPONENT_PROTOCOL_VERSION {
         bail!("unsupported process component protocol version");
     }
@@ -479,6 +600,24 @@ fn validate_initialize(binding: &ProcessComponentInitialize) -> Result<()> {
     }
     if binding.exports.is_empty() {
         bail!("process component must declare exports");
+    }
+    if let WorkerContract::RecordStore(format) = contract {
+        anyhow::ensure!(
+            matches!(&binding.exports[..], [export]
+                if export.module_id == format.module_id() && export.host_features.is_empty()
+                    && export.module_config.get("format")
+                        .and_then(|v| record_store::RecordStoreFormat::deserialize(v).ok()) == Some(format)),
+            "record store worker requires one exact callback-free export"
+        );
+    }
+    #[cfg(feature = "local-aggregate-lab")]
+    if contract == WorkerContract::LocalAggregate {
+        use proteus_contracts::aggregate_lab::{FEATURE, MODULE_ID};
+        anyhow::ensure!(
+            matches!(&binding.exports[..], [export]
+                if export.module_id == MODULE_ID && export.host_features == [FEATURE]),
+            "aggregate worker requires one exact callback-free typed export"
+        );
     }
     let mut seen = BTreeSet::new();
     for export in &binding.exports {
@@ -496,7 +635,8 @@ fn validate_initialize(binding: &ProcessComponentInitialize) -> Result<()> {
                 export.module_id
             );
         }
-        let authority = process_contract_authority(&export.slot, &export.contract_version)
+        let authority = contract
+            .authority(&export.slot, &export.contract_version)
             .ok_or_else(|| {
                 anyhow!(
                     "unknown process contract {}/{}",
@@ -534,4 +674,87 @@ fn validate_initialize(binding: &ProcessComponentInitialize) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod fixed_record_store_tests {
+    use super::*;
+    use record_store::RecordStoreFormat::{
+        JsonlAggregateV1, JsonlExecutionLogV1, SqliteAggregateV1, SqliteExecutionLogV1,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn fixed_storage_entries_do_not_admit_each_other_or_standard_workers() {
+        let cases = [
+            (SqliteAggregateV1, "sqlite-aggregate/v1", "1"),
+            (JsonlAggregateV1, "jsonl-aggregate/v1", "jsonl-v1"),
+            (
+                SqliteExecutionLogV1,
+                "sqlite-execution-log/v1",
+                "sqlite-execution-log-v1",
+            ),
+            (
+                JsonlExecutionLogV1,
+                "jsonl-execution-log/v1",
+                "jsonl-execution-log-v1",
+            ),
+        ];
+        for (format, wire, control) in cases {
+            assert_eq!(serde_json::to_value(format).unwrap(), wire);
+            assert_eq!(format.worker_control(), control);
+            let export = ProcessComponentExportInitialize::new(
+                record_store::SLOT,
+                format.module_id(),
+                record_store::CONTRACT_VERSION,
+                record_store::AUTHORITY.composition,
+                json!({"format": wire}),
+                Vec::<String>::new(),
+            );
+            let bind = |export| ProcessComponentInitialize::new("fixture", [export]);
+            let own = WorkerContract::RecordStore(format);
+            assert!(validate_initialize(&bind(export.clone()), own).is_ok());
+            assert!(validate_initialize(&bind(export.clone()), WorkerContract::Standard).is_err());
+            for (other, _, _) in cases {
+                if other == format {
+                    continue;
+                }
+                // In particular, legacy and ExecutionLog share a physical module id.
+                assert!(
+                    validate_initialize(&bind(export.clone()), WorkerContract::RecordStore(other))
+                        .is_err()
+                );
+                let mut invalid = export.clone();
+                invalid.module_config = json!({"format":other});
+                assert!(validate_initialize(&bind(invalid), own).is_err());
+            }
+            let other_module = if format.module_id() == "sqlite" {
+                "jsonl"
+            } else {
+                "sqlite"
+            };
+            for (module_id, config, features) in [
+                (other_module, json!({"format":format}), vec![]),
+                (format.module_id(), json!({}), vec![]),
+                (
+                    format.module_id(),
+                    json!({"format":format}),
+                    vec!["extra".to_owned()],
+                ),
+            ] {
+                let mut invalid = export.clone();
+                invalid.module_id = module_id.to_owned();
+                invalid.module_config = config;
+                invalid.host_features = features;
+                assert!(validate_initialize(&bind(invalid), own).is_err());
+            }
+            assert!(
+                validate_initialize(
+                    &ProcessComponentInitialize::new("fixture", [export.clone(), export]),
+                    own
+                )
+                .is_err()
+            );
+        }
+    }
 }

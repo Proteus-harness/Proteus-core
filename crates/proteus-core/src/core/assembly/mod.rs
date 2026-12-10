@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Result, bail};
-use proteus_module_protocol::current_process_contract_authority;
+use proteus_contracts::standard_process_authority::current_process_contract_authority;
 
 use crate::{
     core::{

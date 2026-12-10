@@ -7,10 +7,20 @@ license = "MIT"
 
 [features]
 default = ["host"]
+local-aggregate-lab = ["proteus-contracts/local-aggregate-lab"]
 host = ["proteus-module-protocol/host"]
+conformance-cli = ["host", "dep:clap", "dep:proteus-process-host", "dep:tokio"]
+
+[[bin]]
+name = "proteus-component-conformance"
+path = "src/bin/proteus-component-conformance.rs"
+required-features = ["conformance-cli"]
 
 [dependencies]
 anyhow = "1"
+clap = { version = "4", features = ["derive"], optional = true }
+proteus-process-host = { path = "../proteus-process-host", optional = true }
+tokio = { version = "1", features = ["rt"], optional = true }
 proteus-contracts = { path = "../proteus-contracts" }
 proteus-module-protocol = { path = "../proteus-module-protocol", default-features = false }
 serde = "1"

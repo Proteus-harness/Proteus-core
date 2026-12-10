@@ -1,7 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/proteus-content-types",
     "crates/proteus-contracts",
+    "crates/proteus-kernel-contracts",
+    "crates/proteus-kernel",
     "crates/proteus-session-semantics",
     "crates/proteus-core",
     "crates/proteus-module-protocol",

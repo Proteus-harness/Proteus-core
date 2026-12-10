@@ -141,7 +141,7 @@ def main(args):
     )
     if full:
         args = ["--workspace", "--no-fail-fast",
-                "--features", "proteus-module-protocol/conformance-cli", *args[1:]]
+                "--features", "proteus-module-sdk/conformance-cli", *args[1:]]
     elif not selected_packages(args):
         raise SystemExit("Select -p PACKAGE, or full for the harness workspace gate")
     env = test_env()

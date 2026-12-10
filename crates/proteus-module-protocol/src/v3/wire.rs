@@ -1,5 +1,5 @@
 use anyhow::Result;
-use proteus_contracts::contracts::{
+use proteus_kernel_contracts::process_module::{
     PROCESS_COMPONENT_INITIALIZE_METHOD, PROCESS_MODULE_CANCEL_METHOD, ProcessComponentExportRef,
     ProcessComponentInvocation, ProcessInvocationLineage, ProcessModuleCallbackParams,
     ProcessModuleCancel, ProcessModuleCancelCause, ProcessModuleNotificationParams,

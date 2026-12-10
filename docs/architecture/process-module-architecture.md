@@ -413,7 +413,7 @@ Rust host и модуль используют один
 | workflow | v23 | `run` | runtime status, context, model, context preparation, history checkpoint, tool visibility/selection/execution, events |
 
 Canonical source:
-`crates/proteus-module-protocol/src/authority.rs`. Изменение таблицы требует
+`crates/proteus-contracts/src/standard_process_authority.rs`. Изменение таблицы требует
 DTO, adapter, protocol/conformance и swap evidence в одном commit.
 
 Общие model/tool callbacks для hooks/tools и подготовка рабочей истории
@@ -968,7 +968,7 @@ JS/TS [`hook-process`](../../examples/modules/hook-process/README.md) испол
 Новый component проверяется CLI:
 
 ```bash
-cargo run -p proteus-module-protocol --features conformance-cli --bin proteus-component-conformance -- \
+cargo run -p proteus-module-sdk --features conformance-cli --bin proteus-component-conformance -- \
   --component-id python-search \
   --export '{"slot":"tool","module_id":"python_rg","contract_version":"v7","module_config":{}}' \
   --probe-export tool/python_rg \

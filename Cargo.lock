@@ -1465,6 +1465,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "proteus-content-types"
+version = "0.1.0-alpha.2"
+dependencies = [
+ "proteus-kernel-contracts",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "proteus-contracts"
 version = "0.1.0-alpha.2"
 dependencies = [
@@ -1475,6 +1484,9 @@ dependencies = [
  "futures-core",
  "futures-util",
  "jsonschema",
+ "proteus-content-types",
+ "proteus-kernel",
+ "proteus-kernel-contracts",
  "ring",
  "rustix",
  "serde",
@@ -1503,7 +1515,9 @@ dependencies = [
  "libc",
  "miniz_oxide",
  "proteus-contracts",
+ "proteus-kernel",
  "proteus-module-protocol",
+ "proteus-module-sdk",
  "proteus-process-host",
  "proteus-session-semantics",
  "ring",
@@ -1518,12 +1532,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "proteus-kernel"
+version = "0.1.0-alpha.2"
+dependencies = [
+ "proteus-kernel-contracts",
+ "tokio",
+]
+
+[[package]]
+name = "proteus-kernel-contracts"
+version = "0.1.0-alpha.2"
+dependencies = [
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "proteus-module-protocol"
 version = "0.1.0-alpha.2"
 dependencies = [
  "anyhow",
- "clap",
  "proteus-contracts",
+ "proteus-kernel-contracts",
  "proteus-process-host",
  "serde",
  "serde_json",
@@ -1535,11 +1566,13 @@ name = "proteus-module-sdk"
 version = "0.1.0-alpha.2"
 dependencies = [
  "anyhow",
+ "clap",
  "proteus-contracts",
  "proteus-module-protocol",
  "proteus-process-host",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

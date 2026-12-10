@@ -491,8 +491,13 @@ mod tests {
             )
             .expect("policy binding"),
         ];
-        let launcher = ProcessComponentLauncher::new("scope-probe", component, bindings.to_vec())
-            .expect("launcher");
+        let binding = proteus_module_protocol::ProcessComponentBinding::new(
+            "scope-probe",
+            bindings,
+            proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES,
+        )
+        .expect("component binding");
+        let launcher = ProcessComponentLauncher::new(component, binding).expect("launcher");
         let context = Arc::new(
             ProcessExportClient::connect(
                 "context",

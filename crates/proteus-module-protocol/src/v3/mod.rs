@@ -41,7 +41,7 @@ pub use invocation::{
 };
 #[cfg(feature = "host")]
 pub use notification::{InvocationNotification, InvocationNotificationReceiver};
-pub use proteus_contracts::contracts::PROCESS_COMPONENT_PROTOCOL_VERSION as COMPONENT_PROTOCOL_V3;
+pub use proteus_kernel_contracts::process_module::PROCESS_COMPONENT_PROTOCOL_VERSION as COMPONENT_PROTOCOL_V3;
 pub use transport_config::{
     COMPONENT_MAX_FRAME_BYTES_ENV, ComponentTransportConfig, MAX_COMPONENT_FRAME_BYTES,
 };

@@ -1,11 +1,11 @@
-use super::{AgentRuntime, ExecutionAdmissionSnapshot};
+use super::{AgentRuntime, execution::ExecutionAdmission};
 use crate::{
     contracts::{
-        ExecutionAttribution, ExecutionRecorder, ExecutionScope, HookEvent, HookEventKind,
-        HookInput, HookTurnStatus, NoopExecutionRecorder,
+        ExecutionAttribution, ExecutionRecorder, HookEvent, HookEventKind, HookInput,
+        HookTurnStatus, NoopExecutionRecorder,
     },
     core::{SessionExecutionRecorder, TurnSettlementStatus},
-    domain::AgentOutput,
+    domain::{AgentOutput, TurnId},
 };
 use std::sync::Arc;
 
@@ -48,19 +48,25 @@ impl AgentRuntime {
 
     pub(super) async fn notify_turn_settled(
         &self,
-        snapshot: &ExecutionAdmissionSnapshot,
-        scope: ExecutionScope,
-        attribution: ExecutionAttribution,
+        admission: &ExecutionAdmission,
+        turn_id: TurnId,
         status: TurnSettlementStatus,
         output: Option<&AgentOutput>,
         error: Option<&str>,
     ) {
+        let execution_id = admission.scope().execution_id;
+        let attribution = ExecutionAttribution::for_turn(
+            execution_id,
+            self.session.session_id,
+            self.session.thread_id,
+            turn_id,
+        );
         let recorder: Arc<dyn ExecutionRecorder> = match &self.session.session_store {
             Some(store) => Arc::new(SessionExecutionRecorder::for_turn(
                 store.clone(),
-                scope.execution_id,
+                execution_id,
                 self.session.thread_id,
-                attribution.agent.expect("root turn attribution").turn_id,
+                turn_id,
             )),
             None => Arc::new(NoopExecutionRecorder),
         };
@@ -70,7 +76,11 @@ impl AgentRuntime {
             TurnSettlementStatus::Canceled => HookTurnStatus::Canceled,
             TurnSettlementStatus::Timeout => HookTurnStatus::Timeout,
         };
-        let hooks = snapshot.runtime.registry.bind_hooks(scope, recorder);
+        let hooks = admission
+            .binding()
+            .runtime
+            .registry
+            .bind_hooks(admission.scope().clone(), recorder);
         if let Err(error) = hooks
             .apply(HookInput {
                 event: HookEvent::TurnSettled {

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
+pub use proteus_kernel_contracts::storage::StorageBlobRef;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -203,13 +204,6 @@ pub struct StorageRecordPage {
 pub struct StorageMetadataDocument {
     pub etag: String,
     pub value: serde_json::Value,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct StorageBlobRef {
-    pub sha256: String,
-    pub bytes: u64,
 }
 
 /// The same operations and permissions apply to every storage implementation.

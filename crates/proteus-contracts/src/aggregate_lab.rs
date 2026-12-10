@@ -1,0 +1,43 @@
+//! Opt-in local measurement Program's compiled process contract.
+use proteus_kernel_contracts::{
+    process_authority::ProcessContractAuthority, process_module::ProcessModuleComposition,
+};
+use serde::{Deserialize, Serialize};
+
+pub const SLOT: &str = "calculations";
+pub const MODULE_ID: &str = "fixture";
+pub const CONTRACT_VERSION: &str = "v1";
+pub const PROGRAM: &str = "aggregate/v1";
+pub const METHOD: &str = "calculation.aggregate";
+pub const FEATURE: &str = "typed_sums";
+
+pub const AUTHORITY: ProcessContractAuthority = ProcessContractAuthority {
+    slot: SLOT,
+    contract_version: CONTRACT_VERSION,
+    composition: ProcessModuleComposition::SelectOne,
+    module_methods: &[METHOD],
+    module_method_features: &[(METHOD, FEATURE)],
+    host_methods: &[],
+    host_features: &[FEATURE],
+    required_features: &[FEATURE],
+};
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggregateBatch {
+    pub values: Vec<i32>,
+}
+
+impl AggregateBatch {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (1..=64).contains(&self.values.len())
+                && self
+                    .values
+                    .iter()
+                    .all(|value| (-1_000_000..=1_000_000).contains(value)),
+            "expected 1–64 integers between -1000000 and 1000000"
+        );
+        Ok(())
+    }
+}

@@ -261,18 +261,8 @@ impl LoopState {
             )));
             return;
         }
-        let export = match self.binding.export(&request.target) {
+        let authority = match self.binding.authority(&request.target) {
             Ok(export) => export,
-            Err(error) => {
-                request.ack.send(Err(ComponentBrokerError::new(
-                    ComponentBrokerErrorKind::InvalidInput,
-                    error.to_string(),
-                )));
-                return;
-            }
-        };
-        let authority = match export.authority() {
-            Ok(authority) => *authority,
             Err(error) => {
                 request.ack.send(Err(ComponentBrokerError::new(
                     ComponentBrokerErrorKind::InvalidInput,
@@ -523,7 +513,7 @@ impl LoopState {
                 .manifest
                 .metadata
                 .0
-                .get(proteus_contracts::contracts::PROCESS_INVOCATION_BUDGET_METADATA)
+                .get(proteus_kernel_contracts::process_module::PROCESS_INVOCATION_BUDGET_METADATA)
                 .and_then(serde_json::Value::as_bool)
                 == Some(true)
         });

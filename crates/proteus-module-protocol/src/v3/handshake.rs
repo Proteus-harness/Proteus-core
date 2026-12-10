@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use proteus_contracts::contracts::ProcessComponentManifest;
+use proteus_kernel_contracts::process_module::ProcessComponentManifest;
 use proteus_process_host::{NewlineJsonFraming, ProcessTransport};
 
 use crate::{ProcessComponentBinding, handshake::validate_manifest};
@@ -18,7 +18,7 @@ pub(crate) fn initialize_transport(
     timeout: Duration,
 ) -> Result<ProcessComponentManifest> {
     let started = Instant::now();
-    let initialize = binding.initialize()?;
+    let initialize = binding.initialize();
     let params = serde_json::to_value(initialize)?;
     let dispatch = transport
         .frame_writer()

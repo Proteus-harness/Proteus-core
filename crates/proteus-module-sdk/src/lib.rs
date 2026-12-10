@@ -17,7 +17,14 @@ pub mod tool;
 
 pub use proteus_contracts as contracts;
 pub use proteus_module_protocol as protocol;
+#[cfg(feature = "local-aggregate-lab")]
+#[doc(hidden)]
+pub use runtime::run_local_aggregate;
 pub use runtime::{run, serve, serve_with_transport};
+#[doc(hidden)]
+pub use runtime::{
+    run_jsonl_execution_log, run_jsonl_record_store, run_record_store, run_sqlite_execution_log,
+};
 
 /// An implementation already bound to one explicitly requested slot/module id.
 /// Construct it inside [`run`]'s factory; unsupported identities must fail there.

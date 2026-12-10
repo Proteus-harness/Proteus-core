@@ -2,7 +2,10 @@ use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use proteus_contracts::contracts::{PROCESS_COMPONENT_PROTOCOL_VERSION, ProcessComponentExportRef};
+use proteus_contracts::{
+    contracts::{PROCESS_COMPONENT_PROTOCOL_VERSION, ProcessComponentExportRef},
+    standard_process_authority::PROCESS_CONTRACT_AUTHORITIES,
+};
 use proteus_module_protocol::{
     ProcessComponentBinding, ProcessExportBinding,
     v3::{ComponentBroker, ComponentBrokerOptions, InvocationTerminal},
@@ -88,7 +91,11 @@ fn run(cli: Cli) -> Result<()> {
             )
         })
         .collect::<Result<Vec<_>>>()?;
-    let binding = ProcessComponentBinding::new(cli.component_id.clone(), exports)?;
+    let binding = ProcessComponentBinding::new(
+        cli.component_id.clone(),
+        exports,
+        PROCESS_CONTRACT_AUTHORITIES,
+    )?;
 
     let (command, args) = cli
         .command
@@ -112,10 +119,10 @@ fn run(cli: Cli) -> Result<()> {
         },
     )?;
     let exports = binding
-        .exports
+        .exports()
         .iter()
         .map(|export| {
-            let authority = export.authority()?;
+            let authority = binding.authority(&export.export_ref())?;
             Ok(json!({
                 "slot": export.slot,
                 "module_id": export.module_id,

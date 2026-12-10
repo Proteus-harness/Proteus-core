@@ -58,8 +58,10 @@ Native extension ABI отсутствует: нет dylib loader, `plugin.toml`,
 
 ```text
 crates/
-  proteus-contracts/       canonical DTO, traits, process module helper API
-  proteus-module-protocol/ handshake, authority table, JSON-RPC session
+  proteus-kernel-contracts/ нейтральное описание контракта и прав вызова
+  proteus-kernel/          идентичность выполнения и отмена; пока без отдельного engine
+  proteus-contracts/       canonical DTO, traits, standard process authority table
+  proteus-module-protocol/ handshake, проверка переданных хостом прав, JSON-RPC session
   proteus-process-host/    bounded duplex stdio + lifecycle без знания slots
   proteus-core/            runtime, wiring, adapters, CLI, app-server
 configs/                   packaged profiles
