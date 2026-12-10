@@ -260,6 +260,15 @@ async fn marker_is_one_of(marker: &Path, expected: &[&str]) {
 
 #[tokio::test]
 async fn dropped_unpolled_stream_cancels_without_killing_sibling_export() {
+    drop_stream_while_provider_waits(false).await;
+}
+
+#[tokio::test]
+async fn dropped_polled_stream_cancels_without_killing_sibling_export() {
+    drop_stream_while_provider_waits(true).await;
+}
+
+async fn drop_stream_while_provider_waits(poll_stream: bool) {
     let cwd = tempfile::tempdir().unwrap();
     let marker = cwd.path().join("cancel");
     let mut pending = settings();
@@ -288,8 +297,14 @@ async fn dropped_unpolled_stream_cancels_without_killing_sibling_export() {
     let sibling = catalog
         .build_model_adapter(&sibling_config, cwd.path())
         .unwrap();
-    let stream = adapter.stream(request("pending")).await.unwrap();
+    let mut stream = adapter.stream(request("pending")).await.unwrap();
     marker_is(&marker, "started").await;
+    if poll_stream {
+        // No events and no terminal until cancel. Polling next must also
+        // poll handle.result(), which moves the receiver into its future.
+        let mut next = Box::pin(stream.next());
+        assert!(futures_util::poll!(&mut next).is_pending());
+    }
     drop(stream);
     marker_is(&marker, "canceled").await;
     assert_eq!(

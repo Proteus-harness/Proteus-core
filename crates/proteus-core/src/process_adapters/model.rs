@@ -158,7 +158,7 @@ impl ProcessExportClient {
     }
 }
 
-// A stream can be dropped before its first poll, including by BoundModel cancellation.
+// Explicit metadata cancellation on drop. Stream cancellation is owned by the broker result receiver.
 struct CancelOnDrop(Option<InvocationCancelHandle>);
 
 impl CancelOnDrop {
@@ -333,7 +333,9 @@ impl Model for ProcessModel {
                 sink,
             )
             .await?;
-        let mut guard = CancelOnDrop(Some(handle.cancel_handle()));
+        // Before the first poll the handle owns the result receiver; once
+        // polled, handle.result() owns it. Its Drop wakes the broker to cancel
+        // an abandoned invocation without waiting for a control ACK here.
         Ok(Box::pin(async_stream::try_stream! {
             let mut terminal = Box::pin(handle.result());
             let mut received = 0u64;
@@ -357,7 +359,6 @@ impl Model for ProcessModel {
                 if event.is_err() { client.reset(); }
                 received += 1; yield event?;
             }
-            guard.disarm();
             let output: ProcessModelOutput = client.decode(PROCESS_MODEL_STREAM_METHOD, terminal?).map_err(model_invocation_error)?;
             if output.event_count != received {
                 client.reset();
