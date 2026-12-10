@@ -7,11 +7,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     core::{AgentRuntime, AppConfig, config_store_root},
+    digest_hex::sha256,
     domain::{ModelRef, ReasoningConfig},
 };
 
@@ -75,20 +75,6 @@ impl Selection {
         ensure!(!self.model.model.trim().is_empty(), "saved model is empty");
         Ok((self.binding == expected).then_some(self))
     }
-}
-
-fn sha256(bytes: &[u8]) -> String {
-    encode_digest(digest(&SHA256, bytes).as_ref())
-}
-
-fn encode_digest(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        output.push(char::from(HEX[usize::from(byte >> 4)]));
-        output.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    output
 }
 
 pub(super) fn resolved_path(path: &Path) -> Result<PathBuf> {
@@ -317,18 +303,30 @@ fn update_profile(path: &Path, mut selection: Selection, remember_effort: bool) 
             .efforts
             .remember(selection.model.clone(), selection.reasoning.effort.clone());
     }
-    loop {
-        selection.profile = Some(preferences);
-        let bytes = serde_json::to_vec(&selection)?;
-        if bytes.len() as u64 <= MAX_BYTES {
-            return atomic_write(path, &bytes);
+    selection.profile = Some(preferences);
+    let mut bytes = serde_json::to_vec(&selection)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        // Compact JSON arrays lose the encoded entry and, unless it was the
+        // only entry, one comma. Encode each evicted entry just once rather
+        // than encoding the entire selection once per eviction under the lock.
+        let profile = selection.profile.as_mut().expect("profile initialized");
+        let efforts = &mut profile.efforts.0;
+        let mut size = bytes.len();
+        while size as u64 > MAX_BYTES {
+            let oldest = efforts
+                .pop_front()
+                .context("selection exceeds its size limit")?;
+            size -=
+                crate::json_size::exact_encoded_len(&oldest)? + usize::from(!efforts.is_empty());
         }
-        preferences = selection.profile.take().expect("profile initialized");
+        bytes.clear();
+        serde_json::to_writer(&mut bytes, &selection)?;
         ensure!(
-            preferences.efforts.0.pop_front().is_some(),
+            bytes.len() as u64 <= MAX_BYTES,
             "selection exceeds its size limit"
         );
     }
+    atomic_write(path, &bytes)
 }
 
 fn saved_efforts(selection: Selection) -> ModelEfforts {

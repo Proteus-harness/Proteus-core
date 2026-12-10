@@ -166,7 +166,7 @@ impl TurnProgress {
                 description,
                 child_thread_id,
             } => {
-                let message = AppTranscriptMessage {
+                let message = || AppTranscriptMessage {
                     timestamp_ms: Some(envelope.timestamp_ms),
                     images: Vec::new(),
                     message_id: None,
@@ -188,7 +188,7 @@ impl TurnProgress {
                 if self.background_agent_parent_is_running(description.as_deref()) {
                     self.push_background_subagent(message);
                 } else {
-                    self.messages.push(message);
+                    self.messages.push(message());
                 }
             }
             Event::SubagentSessionBound {
@@ -348,9 +348,10 @@ impl TurnProgress {
         timestamp_ms: i64,
     ) {
         if self.turn_thread_id != Some(thread_id) {
-            let child = thread_id.to_string();
-            if append_subagent_tool(&mut self.background_subagents, &child, call, parent, true)
-                || append_subagent_tool(&mut self.messages, &child, call, parent, false)
+            let mut key = ThreadId::encode_buffer();
+            let child: &str = thread_id.hyphenated().encode_lower(&mut key);
+            if append_subagent_tool(&mut self.background_subagents, child, call, parent, true)
+                || append_subagent_tool(&mut self.messages, child, call, parent, false)
                 || self.turn_thread_id.is_some()
             {
                 return;
@@ -470,7 +471,7 @@ impl TurnProgress {
         })
     }
 
-    fn push_background_subagent(&mut self, message: AppTranscriptMessage) {
+    fn push_background_subagent(&mut self, message: impl FnOnce() -> AppTranscriptMessage) {
         while self.background_subagents.len() >= MAX_BACKGROUND_SUBAGENTS {
             let Some(index) = self.background_subagents.iter().position(|message| {
                 message
@@ -485,7 +486,7 @@ impl TurnProgress {
             };
             self.background_subagents.remove(index);
         }
-        self.background_subagents.push(message);
+        self.background_subagents.push(message());
     }
 }
 
@@ -606,17 +607,17 @@ fn compact_json(value: &serde_json::Value, max_bytes: usize) -> serde_json::Valu
     use bytes::BufMut;
     use serde_json::Value;
 
-    // These values have a fixed compact encoding; no preview buffer is needed
-    // when that encoding already fits. Keep the writer for smaller budgets.
-    let fixed_len = match value {
-        Value::Null | Value::Bool(true) => Some(4),
-        Value::Bool(false) => Some(5),
-        Value::Array(items) if items.is_empty() => Some(2),
-        Value::Object(fields) if fields.is_empty() => Some(2),
-        Value::String(text) if text.is_empty() => Some(2),
-        _ => None,
+    // A string needs two quotes and at most six JSON bytes per input byte
+    // (a control character escaped as \u00XX). If even that fits, skip encoding.
+    let fits_without_encoding = match value {
+        Value::Null | Value::Bool(true) => max_bytes >= 4,
+        Value::Bool(false) => max_bytes >= 5,
+        Value::Array(items) if items.is_empty() => max_bytes >= 2,
+        Value::Object(fields) if fields.is_empty() => max_bytes >= 2,
+        Value::String(text) => max_bytes >= 2 && text.len() <= (max_bytes - 2) / 6,
+        _ => false,
     };
-    if fixed_len.is_some_and(|len| len <= max_bytes) {
+    if fits_without_encoding {
         return value.clone();
     }
 

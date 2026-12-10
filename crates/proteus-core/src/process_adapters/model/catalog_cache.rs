@@ -10,6 +10,7 @@ use std::{
 };
 
 use anyhow::Result;
+use bytes::BufMut;
 
 use super::{
     MODEL_DISCOVERY_BUDGET, MODEL_METADATA_BUDGET, ProcessExportClient, ProcessExportConfig,
@@ -54,6 +55,18 @@ impl ConnectionCatalog {
         self.cached.lock().unwrap().as_ref()?.1.clone()
     }
 
+    /// Stale positive choices may be displayed while discovery runs. A
+    /// negative answer is authoritative for display only until its TTL expires.
+    fn for_display(&self) -> Option<SharedCatalog> {
+        let cached = self.cached.lock().unwrap();
+        let (fetched, catalog) = cached.as_ref()?;
+        if catalog.is_some() || fetched.is_some_and(|time| time.elapsed() < TTL) {
+            Some(catalog.clone())
+        } else {
+            None
+        }
+    }
+
     fn fresh(&self) -> Option<SharedCatalog> {
         let cached = self.cached.lock().unwrap();
         let (fetched, catalog) = cached.as_ref()?;
@@ -63,18 +76,26 @@ impl ConnectionCatalog {
 }
 
 impl ProcessExportConfig {
+    fn catalog_entry(&self, workspace: &Path) -> Option<Entry> {
+        find_connection(&self.model_catalog_key(workspace).ok()?)
+    }
+
     pub(crate) fn cached_model_catalog(&self, workspace: &Path) -> Option<CachedCatalog> {
-        let key = self.model_catalog_key(workspace).ok()?;
-        let entry = find_connection(&key)?;
-        entry
+        self.catalog_entry(workspace)?
             .fresh()
             .map(|catalog| catalog.map(Arc::unwrap_or_clone))
     }
 
+    pub(crate) fn model_catalog_for_display(&self, workspace: &Path) -> Option<CachedCatalog> {
+        self.catalog_entry(workspace)?
+            .for_display()
+            .map(|catalog| catalog.map(Arc::unwrap_or_clone))
+    }
+
     pub(crate) fn last_model_catalog(&self, workspace: &Path) -> Option<ModelCatalog> {
-        let key = self.model_catalog_key(workspace).ok()?;
-        let entry = find_connection(&key)?;
-        entry.last().map(Arc::unwrap_or_clone)
+        self.catalog_entry(workspace)?
+            .last()
+            .map(Arc::unwrap_or_clone)
     }
 
     /// Disk data is enough to display choices but never counts as fresh discovery.
@@ -231,10 +252,7 @@ fn snapshot_path(key: &[u8; 32]) -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| std::env::home_dir().map(|home| home.join(".cache")))?;
-    let name = key
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    let name = crate::digest_hex::encode(key);
     Some(
         base.join("proteus/model-catalog-v1")
             .join(format!("{name}.json")),
@@ -261,9 +279,13 @@ fn write_snapshot(path: &Path, catalog: Option<&ModelCatalog>) -> Result<()> {
         let _ = std::fs::remove_file(path);
         return Ok(());
     };
-    let bytes = serde_json::to_vec(catalog)?;
-    if bytes.len() > MAX_SNAPSHOT_BYTES {
-        return Ok(());
+    // An oversize live catalog is still valid; don't build its entire disk encoding.
+    let mut bytes = Vec::with_capacity(128);
+    let bounded = (&mut bytes).limit(MAX_SNAPSHOT_BYTES).writer();
+    match serde_json::to_writer(bounded, catalog) {
+        Ok(()) => {}
+        Err(error) if error.io_error_kind() == Some(std::io::ErrorKind::WriteZero) => return Ok(()),
+        Err(error) => return Err(error.into()),
     }
     let directory = path.parent().expect("snapshot directory");
     std::fs::create_dir_all(directory)?;
@@ -314,6 +336,24 @@ mod tests {
     }
 
     #[test]
+    fn display_accepts_stale_choices_but_not_a_stale_negative() {
+        let entry = ConnectionCatalog::default();
+        assert!(entry.for_display().is_none());
+
+        let now = Instant::now();
+        let catalog = Arc::new(test_catalog());
+        for stamp in [None, Some(now - TTL), Some(now)] {
+            for value in [None, Some(catalog.clone())] {
+                *entry.cached.lock().unwrap() = Some((stamp, value.clone()));
+                let previous = entry.fresh().or_else(|| entry.last().map(Some));
+                let displayed = entry.for_display();
+                assert_eq!(displayed, previous);
+                assert_eq!(displayed.is_some(), value.is_some() || stamp == Some(now));
+            }
+        }
+    }
+
+    #[test]
     fn disk_snapshot_retains_efforts_without_becoming_fresh() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("connection.json");
@@ -331,6 +371,24 @@ mod tests {
         write_snapshot(&path, None).unwrap();
         assert!(!path.exists());
     }
+    #[test]
+    fn disk_snapshot_accepts_exact_budget_and_keeps_it_on_oversize_refresh() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("connection.json");
+        let mut catalog = test_catalog();
+        catalog.models[0].description = Some(String::new());
+        let padding = MAX_SNAPSHOT_BYTES - serde_json::to_vec(&catalog).unwrap().len();
+        catalog.models[0].description = Some("x".repeat(padding));
+        write_snapshot(&path, Some(&catalog)).unwrap();
+        let exact = std::fs::read(&path).unwrap();
+        assert_eq!(exact.len(), MAX_SNAPSHOT_BYTES);
+        assert_eq!(read_snapshot(&path).as_ref(), Some(&catalog));
+
+        catalog.models[0].description.as_mut().unwrap().push('x');
+        write_snapshot(&path, Some(&catalog)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), exact);
+    }
+
     #[test]
     fn refresh_shares_saved_revision_and_owned_output_cannot_modify_it() {
         let entry = ConnectionCatalog::default();

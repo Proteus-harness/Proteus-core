@@ -144,10 +144,18 @@ fn map_grouped_modules_match_the_unsorted_scan_without_reordering_rows() {
         ],
         ..Default::default()
     };
+    // Exercise the table's grouped lookup as well as the short-catalogue path.
+    snapshot.modules.extend(
+        (0..32).map(|i| module("ω", &format!("unused-{i}"), ModuleSourceTopology::Builtin)),
+    );
     snapshot.modules[0].active = true;
     let grouped = render_topology_map(&snapshot);
+    let table = render_topology_table(&snapshot);
+    let markdown = render_topology_markdown(&snapshot);
     snapshot.modules.rotate_left(2);
     assert_eq!(render_topology_map(&snapshot), grouped);
+    assert_eq!(render_topology_table(&snapshot), table);
+    assert_eq!(render_topology_markdown(&snapshot), markdown);
     let beta = grouped
         .lines()
         .find(|line| line.starts_with("  slot:β") && line.contains(" active="))

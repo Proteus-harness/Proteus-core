@@ -2,6 +2,7 @@ pub(crate) use proteus_contracts::{contracts, domain, model_standard};
 
 pub mod app_server;
 pub mod core;
+mod digest_hex;
 mod json_size;
 #[cfg(feature = "local-aggregate-lab")]
 #[doc(hidden)]

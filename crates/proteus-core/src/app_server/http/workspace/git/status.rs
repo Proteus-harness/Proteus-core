@@ -147,7 +147,9 @@ pub(crate) fn changes(root: &Path) -> Result<Changes> {
         .filter(|oid| matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()));
     stats::annotate(root, &mut scan.entries, snapshot_head, scan.truncated)?;
     for entry in &mut scan.entries {
-        entry.revision = revision::token(root, &entry.path, scan.head_oid.as_deref(), &entry.index);
+        // Index stages are only input to the revision, never part of the reply.
+        let index = std::mem::take(&mut entry.index);
+        entry.revision = revision::token(root, &entry.path, head, &index);
     }
     Ok(Changes {
         repository: true,
@@ -404,6 +406,11 @@ mod tests {
         run(root, &["commit", "-qm", "first"])?.checked("commit")?;
         std::fs::write(root.join("tracked"), "before\nafter\n")?;
         run(root, &["add", "--", "tracked"])?.checked("add")?;
+
+        let view = changes(root)?;
+        assert_eq!(view.entries.len(), 1);
+        assert!(view.entries[0].revision.is_some());
+        assert_eq!(view.entries[0].index.capacity(), 0);
 
         let mut scan = scan(root, &[".".to_owned()])?;
         let captured = scan

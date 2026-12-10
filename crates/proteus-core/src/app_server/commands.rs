@@ -73,11 +73,11 @@ impl AppServerHandle {
         }
         drop(config);
         commands.sort_by(|a, b| a.name.cmp(&b.name));
-        for command in &commands {
+        // Diagnose reserved client names in lexical order, before duplicates.
+        for name in ["exit", "quit"] {
             ensure!(
-                !matches!(command.name.as_str(), "exit" | "quit"),
-                "command /{} is reserved for the client",
-                command.name
+                command_position(&commands, name).is_none(),
+                "command /{name} is reserved for the client"
             );
         }
         for pair in commands.windows(2) {
@@ -93,10 +93,8 @@ impl AppServerHandle {
     pub async fn execute_command(&self, id: Option<String>, text: &str) -> Result<CommandOutput> {
         let (name, args) = parse_command(text)?;
         let (catalog, has_remember_tool) = self.validated_command_catalog().await?;
-        let kind = catalog
-            .iter()
-            .find(|command| command.name == name)
-            .map(|command| command.kind)
+        let kind = command_position(&catalog, name)
+            .map(|i| catalog[i].kind)
             .ok_or_else(|| anyhow!("unknown command: /{name}"))?;
         // Only /help renders the validated catalogue. Other actions may
         // await a module or provider with no further use for its descriptions.
@@ -124,7 +122,7 @@ impl AppServerHandle {
                 ensure!(
                     result.ok,
                     "{}",
-                    result.error.unwrap_or_else(|| result.output.clone())
+                    result.error.as_deref().unwrap_or(&result.output)
                 );
                 return Ok(CommandOutput::Display {
                     text: result.output,
@@ -148,6 +146,7 @@ impl AppServerHandle {
             "usage" => match self.runtime.session_store() {
                 Some(store) => {
                     store
+                        .clone()
                         .project_usage(|usage| serde_json::to_string_pretty(usage.as_ref()))
                         .await??
                 }
@@ -192,12 +191,19 @@ impl AppServerHandle {
     }
 }
 
+// The catalog is sorted by name before validation, lookup or display.
+fn command_position(sorted: &[UserCommand], name: &str) -> Option<usize> {
+    sorted
+        .binary_search_by(|command| command.name.as_str().cmp(name))
+        .ok()
+}
+
 fn advertised_commands(
     mut commands: Vec<UserCommand>,
     has_remember_tool: bool,
 ) -> Vec<UserCommand> {
-    if !has_remember_tool {
-        commands.retain(|command| command.name != REMEMBER_COMMAND);
+    if !has_remember_tool && let Some(i) = command_position(&commands, REMEMBER_COMMAND) {
+        commands.remove(i);
     }
     commands
 }

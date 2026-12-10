@@ -2,8 +2,9 @@
 use super::{AppServerHandle, prepare_assembly};
 use crate::core::{AppConfig, ConfigInputs};
 use anyhow::Result;
-use ring::digest::{Context as Digest, SHA256, digest};
+use ring::digest::{Context as Digest, SHA256};
 use std::{
+    io::{self, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -35,8 +36,43 @@ struct Fingerprint {
     packages: [u8; 32],
 }
 
+// Feed long string fragments directly to SHA-256 and coalesce small JSON
+// tokens. Ordinary short documents use the same small initial buffer as to_vec.
+fn json_digest(value: &impl serde::Serialize) -> Result<ring::digest::Digest> {
+    const CHUNK: usize = 4096;
+    struct Writer {
+        context: Digest,
+        pending: Vec<u8>,
+    }
+    impl Write for Writer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > CHUNK - self.pending.len() {
+                self.flush()?;
+            }
+            if bytes.len() >= CHUNK {
+                self.context.update(bytes);
+            } else {
+                self.pending.extend_from_slice(bytes);
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.context.update(&self.pending);
+            self.pending.clear();
+            Ok(())
+        }
+    }
+    let mut writer = Writer {
+        context: Digest::new(&SHA256),
+        pending: Vec::with_capacity(128),
+    };
+    serde_json::to_writer(&mut writer, value)?;
+    writer.flush()?;
+    Ok(writer.context.finish())
+}
+
 fn config_digest(config: &AppConfig) -> Result<[u8; 32]> {
-    let hash = digest(&SHA256, &serde_json::to_vec(config)?);
+    let hash = json_digest(config)?;
     Ok(hash.as_ref().try_into().expect("SHA-256 length"))
 }
 
@@ -46,7 +82,7 @@ impl Fingerprint {
         for documents in crate::core::agent_plugins::fingerprint_documents(&config.addons, cwd) {
             // Fixed-width digests preserve package order and boundaries. Only
             // one package's metadata is live while computing the fingerprint.
-            packages.update(digest(&SHA256, &serde_json::to_vec(&documents)?).as_ref());
+            packages.update(json_digest(&documents)?.as_ref());
         }
         Ok(Self {
             config: config_digest(config)?,
@@ -153,6 +189,8 @@ async fn start_with_polling(handle: &AppServerHandle, path: PathBuf, mut polling
             let handle = AppServerHandle { inner };
             let expected = match input {
                 Input::Invalid(error) => {
+                    // A different stable input ends this failed reload attempt.
+                    failed = None;
                     handle.set_profile_error(Some(error)).await;
                     continue;
                 }
@@ -163,9 +201,6 @@ async fn start_with_polling(handle: &AppServerHandle, path: PathBuf, mut polling
                 failed = None;
                 continue;
             }
-            if failed.as_ref() == Some(&expected) {
-                continue;
-            };
             let already_published = {
                 let current = handle.config.read().await.clone();
                 expected.packages == applied.packages
@@ -175,9 +210,15 @@ async fn start_with_polling(handle: &AppServerHandle, path: PathBuf, mut polling
                 // A UI save has already published this session; other sessions
                 // still detect the file and go through normal preparation.
                 applied = expected;
+                failed = None;
                 handle.set_profile_error(None).await;
                 continue;
             }
+            // The UI may have published the previously failed profile.
+            // Adopt it above before suppressing a repeated background attempt.
+            if failed.as_ref() == Some(&expected) {
+                continue;
+            };
             poll.record_refresh();
             let result = tokio::select! {
                 _ = stop.cancelled() => break,

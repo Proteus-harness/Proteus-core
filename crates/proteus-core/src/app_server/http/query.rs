@@ -74,6 +74,17 @@ pub(super) fn required_session_query(query: Option<&str>) -> Result<PathBuf> {
 }
 
 pub(super) fn percent_decode_query_value(value: &str) -> Result<String> {
+    // Only percent escapes can produce bytes that need UTF-8 validation.
+    if value.as_bytes().contains(&b'%') {
+        decode_percent_escapes(value)
+    } else {
+        Ok(value.replace('+', " "))
+    }
+}
+
+// Keep the byte decoder off the common form-value path.
+#[inline(never)]
+fn decode_percent_escapes(value: &str) -> Result<String> {
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -109,5 +120,24 @@ fn hex_value(byte: u8) -> Option<u8> {
         b'a'..=b'f' => Some(byte - b'a' + 10),
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_query_preserves_plain_text_spaces_and_percent_escapes() {
+        for (query, expected) in [
+            ("папка/файл.rs", "папка/файл.rs"),
+            ("папка/a+b%2Bc", "папка/a b+c"),
+            ("папка/%D1%82", "папка/т"),
+            ("a%z+%", "a%z %"),
+            ("", ""),
+        ] {
+            assert_eq!(percent_decode_query_value(query).unwrap(), expected);
+        }
+        assert!(percent_decode_query_value("папка/%FF").is_err());
     }
 }

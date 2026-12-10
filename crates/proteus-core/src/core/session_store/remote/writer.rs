@@ -430,6 +430,9 @@ impl RemoteSessionStore {
             return None;
         }
         let lease = writer.lease.clone()?;
+        // A refused or unflushable stage cannot publish a display. Do not
+        // fetch the full resume state just to discard it in that case.
+        let records = capture.records.finish()?;
         let Response::Resumed { state } = writer
             .service
             .execute(Request::Resume { lease })
@@ -443,7 +446,7 @@ impl RemoteSessionStore {
             start: capture.start,
             end,
             state,
-            records: capture.records.finish()?,
+            records,
         })
     }
 

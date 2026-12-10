@@ -103,7 +103,7 @@ pub(super) fn parse_numstat(bytes: &[u8]) -> HashMap<Cow<'_, str>, LineCounts> {
     parse_matching_numstat(bytes, |_| true)
 }
 
-fn parse_matching_numstat(
+pub(super) fn parse_matching_numstat(
     bytes: &[u8],
     mut include: impl FnMut(&str) -> bool,
 ) -> HashMap<Cow<'_, str>, LineCounts> {
@@ -152,7 +152,6 @@ fn count_text_lines(mut input: impl Read) -> LineCounts {
     let mut buffer = [0; 8 * 1024];
     let mut newlines = 0;
     let mut last = b'\n';
-    let mut binary = false;
     loop {
         let len = match input.read(&mut buffer) {
             Ok(0) => break,
@@ -160,25 +159,32 @@ fn count_text_lines(mut input: impl Read) -> LineCounts {
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(_) => return None,
         };
-        // Drain the capped input even after finding binary data.
-        if binary {
-            continue;
-        }
         last = buffer[len - 1];
         // A chunk is at most 8 KiB. Reduce both byte tests together,
         // without branching once per byte of an ordinary text file.
         let (contains_nul, count) = buffer[..len].iter().fold((false, 0u16), |acc, &byte| {
             (acc.0 | (byte == 0), acc.1 + u16::from(byte == b'\n'))
         });
-        binary = contains_nul;
+        if contains_nul {
+            // Binary files have no line count. Admission already charged the
+            // full metadata size, so the remaining bytes need not be read.
+            return None;
+        }
         newlines += u64::from(count);
     }
-    (!binary).then_some((newlines + u64::from(last != b'\n'), 0))
+    Some((newlines + u64::from(last != b'\n'), 0))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_untracked_line_count_leaves_the_tail_unread() {
+        let mut source = std::io::repeat(0).take(MAX_UNTRACKED_FILE_BYTES);
+        assert_eq!(count_text_lines(&mut source), None);
+        assert!(source.limit() > 0);
+    }
 
     #[test]
     fn limited_numstat_keeps_last_counts_and_complete_rename_destinations() {

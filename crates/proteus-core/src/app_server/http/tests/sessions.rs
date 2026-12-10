@@ -244,6 +244,11 @@ async fn session_summaries_join_durable_activity_and_scope_drafts() {
         .iter()
         .find(|row| row.session_id == draft.session_id())
         .unwrap();
+    let draft_store = draft.runtime.session_store().unwrap();
+    assert_eq!(row.session_dir, draft_store.session_dir());
+    assert_eq!(row.workspace_path, draft.cwd_path());
+    assert_eq!(row.parent_session_id, draft_store.parent_session_id());
+    assert_eq!(row.updated_at_ms, draft_store.descriptor_updated_at_ms());
     assert_eq!(row.message_count, 1);
     assert_eq!(row.preview, cold.preview);
     assert!(!draft.session_dir_path().unwrap().exists());

@@ -64,6 +64,7 @@ async fn register_test_user_input(
         events,
         test_user_input_request(request_id),
         responder,
+        std::time::Duration::ZERO,
     )
     .await;
 }

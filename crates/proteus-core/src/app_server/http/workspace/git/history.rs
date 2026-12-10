@@ -83,7 +83,7 @@ pub(super) fn commit_summary(root: &Path, revision: &str) -> Result<CommitSummar
 /// the captured Git fields, before releasing the buffers on the blocking worker.
 pub(crate) fn branches_json(root: &Path) -> Result<Bytes> {
     if !repository(root)? {
-        return encode_branches(None, false, "");
+        return encode_branches(None, false, Vec::new());
     }
     let head = run(root, &["symbolic-ref", "--quiet", "HEAD"])?;
     let head = head.success.then(|| String::from_utf8_lossy(&head.bytes));
@@ -106,25 +106,27 @@ pub(crate) fn branches_json(root: &Path) -> Result<Bytes> {
         output.success || output.truncated,
         "cannot list Git branches"
     );
-    let mut text = match String::from_utf8(output.bytes) {
+    encode_branches(current, output.truncated, output.bytes)
+}
+
+fn encode_branches(current: Option<&str>, truncated: bool, mut bytes: Vec<u8>) -> Result<Bytes> {
+    // Git ref names never contain newlines. Discard the incomplete last row
+    // before decoding: even lossy text from that suffix cannot be displayed.
+    let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    bytes.truncate(end);
+    let mut text = match String::from_utf8(bytes) {
         Ok(text) => text,
         Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
     };
     // These slices live until the reply is encoded; don't retain the spare
     // capacity left by the bounded Git reader.
     text.shrink_to_fit();
-    encode_branches(current, output.truncated, &text)
-}
-
-fn encode_branches(current: Option<&str>, truncated: bool, text: &str) -> Result<Bytes> {
     let mut result = Branches {
         current,
         branches: Vec::new(),
         truncated,
     };
-    // Ref names cannot contain newlines; a line cut at the cap is incomplete.
-    let complete = text.rfind('\n').map_or("", |end| &text[..end]);
-    for line in complete.split('\n').filter(|line| !line.is_empty()) {
+    for line in text.split('\n').filter(|line| !line.is_empty()) {
         if result.branches.len() == MAX_ENTRIES {
             result.truncated = true;
             break;
@@ -157,16 +159,14 @@ mod tests {
 
     #[test]
     fn branch_wire_keeps_order_nulls_escaping_and_truncated_tail() {
-        let raw = String::from_utf8_lossy(
-            b"topic\x00origin/topic\x00-7\x00Author\x00subject \"\\\xff\nmain\x00\x00invalid\x00\x00\ncut",
-        );
-        let bytes = encode_branches(Some("topic"), true, &raw).unwrap();
+        let raw = b"topic\x00origin/topic\x00-7\x00Author\x00subject \"\\\xff\nmain\x00\x00invalid\x00\x00\ncut\xff";
+        let bytes = encode_branches(Some("topic"), true, raw.to_vec()).unwrap();
         assert_eq!(
             bytes.as_ref(),
             r#"{"current":"topic","branches":[{"name":"topic","upstream":"origin/topic","last_commit_time":-7,"last_commit_summary":"subject \"\\�","author":"Author"},{"name":"main","upstream":null,"last_commit_time":null,"last_commit_summary":"","author":""}],"truncated":true}"#.as_bytes()
         );
         assert_eq!(
-            encode_branches(None, false, "invalid complete record\n")
+            encode_branches(None, false, b"invalid complete record\n".to_vec())
                 .unwrap_err()
                 .to_string(),
             "invalid Git branch record"
@@ -177,7 +177,7 @@ mod tests {
     fn branch_limit_keeps_the_old_cut_before_an_extra_record() {
         let mut raw = "name\0\0\0author\0subject\n".repeat(MAX_ENTRIES);
         raw.push_str("invalid complete record past the entry budget\n");
-        let bytes = encode_branches(None, false, &raw).unwrap();
+        let bytes = encode_branches(None, false, raw.into_bytes()).unwrap();
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value["branches"].as_array().unwrap().len(), MAX_ENTRIES);
         assert_eq!(value["truncated"], true);

@@ -6,18 +6,22 @@ use std::{
 use crate::core::{ModuleTopology, SlotTopology, ToolTopology, TopologyEdge, TopologySnapshot};
 
 use super::helpers::{
-    active_module_source_in, finish_plain_text, ordered_slots, plain_text, write_ordered_hooks,
+    active_module_source_in, finish_plain_text, module_candidates, ordered_slots, plain_text,
+    write_ordered_hooks,
 };
 
 pub fn render_topology_map(snapshot: &TopologySnapshot) -> String {
     let mut out = String::new();
-    write_topology_map(snapshot, &ordered_slots(snapshot), &mut out);
+    let slots = ordered_slots(snapshot);
+    let for_slot = module_candidates(&snapshot.modules, slots.len() > 1);
+    write_topology_map(snapshot, &slots, &for_slot, &mut out);
     finish_plain_text(out)
 }
 
-pub(super) fn write_topology_map(
+pub(super) fn write_topology_map<'a>(
     snapshot: &TopologySnapshot,
     slots: &[&SlotTopology],
+    for_slot: &impl Fn(&str) -> &'a [ModuleTopology],
     out: &mut String,
 ) {
     out.push_str("Proteus topology map\n");
@@ -35,24 +39,12 @@ pub(super) fn write_topology_map(
             .expect("writing to String cannot fail");
     }
 
-    // Core-built topology snapshots already group modules by slot. Public
-    // renderers also accept unsorted DTOs, which keep the original scan order.
-    let modules = snapshot.modules.as_slice();
-    let grouped = slots.len() > 1 && modules.is_sorted_by(|left, right| left.slot <= right.slot);
-    let for_slot = |slot: &str| {
-        if !grouped {
-            return modules;
-        }
-        let first = modules.partition_point(|module| module.slot.as_str() < slot);
-        let end = first + modules[first..].partition_point(|module| module.slot.as_str() == slot);
-        &modules[first..end]
-    };
-
     write_ordered_hooks(out, &snapshot.hooks);
     out.push_str("\nRuntime path\n");
     for slot in slots.iter().filter(|slot| slot.active_module.is_some()) {
         let active = slot.active_module.as_deref().unwrap_or("-");
-        let source = active_module_source_in(for_slot(&slot.id), &slot.id, active);
+        let source =
+            active_module_source_in(for_slot(&slot.id), &slot.id, active).unwrap_or("unknown");
         writeln!(
             out,
             "  config -> slot:{:<14} -> module:{:<24} [{}]",
@@ -66,7 +58,9 @@ pub(super) fn write_topology_map(
         let slot_modules = for_slot(&slot.id);
         let active = slot.active_module.as_deref();
         let source = active
-            .map(|active| active_module_source_in(slot_modules, &slot.id, active))
+            .map(|active| {
+                active_module_source_in(slot_modules, &slot.id, active).unwrap_or("unknown")
+            })
             .unwrap_or("-");
         let requirement = if slot.required {
             "required"

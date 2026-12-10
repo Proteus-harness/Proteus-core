@@ -93,6 +93,14 @@ fn cache() -> &'static Mutex<Cache> {
 
 pub(super) fn get(scope: Scope<'_>, source: &SourceStamp) -> Option<Arc<Telemetry>> {
     let mut cache = cache().lock().unwrap_or_else(|poison| poison.into_inner());
+    // The most recently used scope is already at the back; a repeated read
+    // needs neither a roster scan nor queue mutation.
+    if let Some(entry) = cache.entries.back()
+        && entry.key.scope() == scope
+        && entry.source == *source
+    {
+        return Some(Arc::clone(&entry.telemetry));
+    }
     let index = cache
         .entries
         .iter()
@@ -100,6 +108,7 @@ pub(super) fn get(scope: Scope<'_>, source: &SourceStamp) -> Option<Arc<Telemetr
     let entry = cache.entries.remove(index).unwrap();
     if entry.source != *source {
         cache.bytes -= entry.bytes;
+        drop(cache);
         return None;
     }
     let telemetry = entry.telemetry.clone();
@@ -112,15 +121,24 @@ pub(super) fn insert(scope: Scope<'_>, source: SourceStamp, telemetry: Arc<Telem
     let Some(bytes) = crate::json_size::encoded_len(telemetry.as_ref(), MAX_ENTRY_BYTES) else {
         return;
     };
+    // These owners outlive the guard: dropping the last view of a large
+    // telemetry tree need not block readers of unrelated sessions.
+    let _replaced;
+    let mut evicted = Vec::new();
     let key = Key::new(scope);
     let mut cache = cache().lock().unwrap_or_else(|poison| poison.into_inner());
-    if let Some(index) = cache
-        .entries
-        .iter()
-        .position(|entry| entry.key.scope() == scope)
-    {
+    let mut known_log = false;
+    if let Some(index) = cache.entries.iter().position(|entry| {
+        let (path, session_id, session_dir) = entry.key.scope();
+        if path != scope.0 {
+            return false;
+        }
+        known_log = true;
+        session_id == scope.1 && session_dir == scope.2
+    }) {
         let old = cache.entries.remove(index).unwrap();
         cache.bytes -= old.bytes;
+        _replaced = old.telemetry;
     }
     cache.bytes += bytes;
     cache.entries.push_back(Entry {
@@ -132,6 +150,11 @@ pub(super) fn insert(scope: Scope<'_>, source: SourceStamp, telemetry: Arc<Telem
     while cache.entries.len() > MAX_ENTRIES || cache.bytes > MAX_BYTES {
         let old = cache.entries.pop_front().unwrap();
         cache.bytes -= old.bytes;
+        evicted.push(old.telemetry);
+    }
+    // Reusing a path cannot add a distinct log, and eviction can only remove logs.
+    if known_log || cache.entries.len() <= MAX_LOGS {
+        return;
     }
     // Keep the longest suffix with at most MAX_LOGS distinct paths.
     let discard = {
@@ -149,5 +172,6 @@ pub(super) fn insert(scope: Scope<'_>, source: SourceStamp, telemetry: Arc<Telem
     for _ in 0..discard {
         let old = cache.entries.pop_front().unwrap();
         cache.bytes -= old.bytes;
+        evicted.push(old.telemetry);
     }
 }

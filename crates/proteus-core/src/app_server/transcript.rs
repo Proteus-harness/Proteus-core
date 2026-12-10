@@ -38,7 +38,7 @@ pub(super) fn transcript_messages_owned(
             && let ContentPart::Text { text } = &mut part.payload
             && text.len() == text.capacity()
         {
-            if !text.trim().is_empty() {
+            if !text.trim_start().is_empty() {
                 let text = std::mem::take(text);
                 push_transcript_text(
                     &mut transcript,
@@ -78,7 +78,7 @@ fn append_transcript_parts<'a>(
                 transcript.append_reasoning(message.id, text, timestamp_ms);
             }
             ContentPart::Image { image } => images.push(image.clone()),
-            ContentPart::Text { text } if !text.trim().is_empty() => {
+            ContentPart::Text { text } if !text.trim_start().is_empty() => {
                 text_parts.push(text.as_str());
             }
             ContentPart::ToolCall { call } => {

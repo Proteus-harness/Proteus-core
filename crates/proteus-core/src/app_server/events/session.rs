@@ -11,7 +11,7 @@ use crate::{
 use anyhow::{Result, anyhow};
 use proteus_contracts::app_protocol::{AppExecutionState, AppSessionSnapshot};
 use proteus_session_semantics::session_preview::TextPreview;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, MutexGuard, OnceLock, Weak};
 
 #[derive(Clone)]
 pub(in crate::app_server) struct SequencedEvent {
@@ -208,6 +208,16 @@ impl SessionView {
 }
 
 impl AppEventPublisher {
+    pub(in crate::app_server) fn history_is_provisional(&self) -> bool {
+        self.0
+            .view
+            .lock()
+            .expect("session view lock")
+            .history
+            .as_ref()
+            .is_ok_and(|history| history.provisional)
+    }
+
     pub(in crate::app_server) fn completed_history(&self) -> Option<Arc<CompletedTranscript>> {
         self.0
             .view
@@ -265,15 +275,23 @@ impl AppEventPublisher {
     ) {
         let mut view = self.0.view.lock().expect("session view lock");
         view.runtime = Arc::downgrade(runtime);
-        view.history = Ok(Arc::new(history));
+        replace_history_and_unlock(view, Ok(history));
     }
 
-    pub(in crate::app_server) fn transcript_parts(&self) -> Result<TranscriptParts> {
-        self.0
-            .view
-            .lock()
-            .expect("session view lock")
-            .transcript_parts()
+    pub(in crate::app_server) fn confirmed_transcript_parts(
+        &self,
+    ) -> Result<Option<TranscriptParts>> {
+        let view = self.0.view.lock().expect("session view lock");
+        // A provisional full-history request reads storage instead. Don't copy
+        // the live progress rows that would be discarded on that branch.
+        if view
+            .history
+            .as_ref()
+            .is_ok_and(|history| history.provisional)
+        {
+            return Ok(None);
+        }
+        view.transcript_parts().map(Some)
     }
 
     pub(in crate::app_server) fn has_resident_transcript_rows(&self) -> bool {
@@ -357,9 +375,7 @@ impl AppEventPublisher {
         let mut view = self.0.view.lock().expect("session view lock");
         view.seq = view.seq.checked_add(1).expect("session sequence");
         view.progress.finish_parent_turn();
-        view.history = history
-            .map(Arc::new)
-            .map_err(|error| Arc::new(format!("{error:#}")));
+        replace_history_and_unlock(view, history);
     }
 
     #[cfg(test)]
@@ -384,10 +400,22 @@ impl AppEventPublisher {
             return;
         }
         view.progress.finish_started_turn();
-        view.history = history
-            .map(Arc::new)
-            .map_err(|error| Arc::new(format!("{error:#}")));
+        replace_history_and_unlock(view, history);
     }
+}
+
+// Replacing the last owner can free every row of the previous transcript.
+// Publish the new state atomically, but let readers proceed during that release.
+fn replace_history_and_unlock(
+    mut view: MutexGuard<'_, SessionView>,
+    history: Result<CompletedTranscript>,
+) {
+    let history = history
+        .map(Arc::new)
+        .map_err(|error| Arc::new(format!("{error:#}")));
+    let previous = std::mem::replace(&mut view.history, history);
+    drop(view);
+    drop(previous);
 }
 
 /// Bound after runtime assembly, before start_session/admission. No intermediate

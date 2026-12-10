@@ -11,10 +11,14 @@ struct Queue {
 
 impl Queue {
     fn new() -> Self {
+        Self::with_timeout(Duration::ZERO)
+    }
+
+    fn with_timeout(timeout: Duration) -> Self {
         let (send, receive) = mpsc::channel(8);
         let (events, _) = crate::app_server::events::test_event_channel(32);
         let pending = Arc::new(Mutex::new(HashMap::new()));
-        spawn_user_input_forwarder(receive, events.clone(), pending.clone(), Duration::ZERO);
+        spawn_user_input_forwarder(receive, events.clone(), pending.clone(), timeout);
         Self {
             send,
             receive: events.subscribe(),
@@ -148,4 +152,21 @@ async fn user_input_identity_cancellation_preserves_same_id_sibling() {
         second_response.await.unwrap().answers["answer"].answers,
         ["survived"]
     );
+}
+
+#[tokio::test]
+async fn settled_question_releases_queue_before_a_long_timeout() {
+    let mut queue = Queue::with_timeout(Duration::from_secs(600));
+    let weak = Arc::downgrade(&queue.pending);
+    let (request, response) = queue.request("answered").await;
+    queue.resolve(&request.request_id, "ok").await.unwrap();
+    assert_eq!(response.await.unwrap().answers["answer"].answers, ["ok"]);
+    drop(queue);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while weak.strong_count() != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("settled question must not retain the closed queue until its deadline");
 }

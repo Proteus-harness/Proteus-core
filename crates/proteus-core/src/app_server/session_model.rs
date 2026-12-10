@@ -1,7 +1,6 @@
 //! Exact model routing scoped to one durable session.
 //! The profile and its shared last-choice preference remain the source baseline.
 use anyhow::{Context, Result, ensure};
-use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -63,11 +62,7 @@ fn binding(config: &AppConfig, model: &ModelRef) -> Result<String> {
         route,
         components,
     ))?;
-    Ok(digest(&SHA256, &bytes)
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(crate::digest_hex::sha256(&bytes))
 }
 
 pub(super) async fn stored(server: &AppServerHandle, baseline: &AppConfig) -> Result<Stored> {

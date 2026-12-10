@@ -458,11 +458,12 @@ fn render_setting(
     use proteus_contracts::app_protocol::settings::{
         SessionSetting, SessionSettingChoice, SessionSettingControl,
     };
-    let mut options = vec![SessionSettingChoice {
+    let mut options = Vec::with_capacity(1 + modes.len());
+    options.push(SessionSettingChoice {
         value: DEFAULT.into(),
         name: "Из конфига".into(),
         description: None,
-    }];
+    });
     options.extend(modes.iter().map(|(id, definition)| SessionSettingChoice {
         value: id.clone(),
         name: definition.title.clone().unwrap_or_else(|| id.clone()),

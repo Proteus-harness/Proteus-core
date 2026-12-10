@@ -279,7 +279,9 @@ impl SessionSteering {
             "steering delivery targeted a stale root turn"
         );
         let queued = pop_front(&mut state, &self.queued_count);
-        self.publish_queue_snapshot(&state);
+        if queued.is_some() {
+            self.publish_queue_snapshot(&state);
+        }
         Ok(queued)
     }
 
@@ -345,12 +347,17 @@ impl SessionSteering {
             opening,
             ..
         } = &mut *state;
+        // Closing an unrelated turn with only retained drafts changes the
+        // reservation, not the two lists visible to queue subscribers.
+        let moved = opening.is_some() || !queued.is_empty();
         if let Some(opening) = opening.take() {
             retained.push_back(opening);
         }
         retained.append(queued);
         self.queued_count.store(0, Ordering::Release);
-        self.publish_queue_snapshot(&state);
+        if moved {
+            self.publish_queue_snapshot(&state);
+        }
     }
 
     #[cfg(test)]

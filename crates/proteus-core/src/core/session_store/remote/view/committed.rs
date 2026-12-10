@@ -58,6 +58,8 @@ impl RemoteSessionStore {
             return None;
         }
         let added = render_append(&mut records, &mut prefix, &baseline, history.len()).ok()??;
+        // The staged journal file is no longer an input to cache publication.
+        drop(records);
         if history.len().checked_sub(count)? != added.conversation_appended {
             return None;
         }
@@ -86,9 +88,12 @@ impl RemoteSessionStore {
         });
         next.base = Some(base);
         next.prefix = cache::write_prefix(self, &source, &prefix);
+        drop(prefix);
         cache::update_tools(self, &source, &mut next.tools, &added.transcript)?;
         drop(added);
         cache::publish(self, &next)?;
+        // Read-back validates a fresh header; do not retain both inventories.
+        drop(next);
         cache::load_published_view(self, &source)
     }
 }

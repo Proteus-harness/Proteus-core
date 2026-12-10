@@ -31,12 +31,13 @@ impl Output {
         if self.success {
             return Ok(self);
         }
-        let stderr = String::from_utf8_lossy(&self.stderr);
-        let stdout = String::from_utf8_lossy(&self.bytes);
-        let message = [stderr.trim(), stdout.trim()]
+        let message = [&self.stderr, &self.bytes]
             .into_iter()
-            .find(|text| !text.is_empty())
-            .map(|text| text.chars().take(MAX_ERROR_CHARS).collect::<String>())
+            .find_map(|bytes| {
+                let text = String::from_utf8_lossy(bytes);
+                let text = text.trim();
+                (!text.is_empty()).then(|| text.chars().take(MAX_ERROR_CHARS).collect::<String>())
+            })
             .unwrap_or_else(|| format!("git {action} failed"));
         bail!("{message}")
     }
@@ -197,4 +198,27 @@ fn drain_stderr(child: &mut Child) -> thread::JoinHandle<Vec<u8>> {
         let _ = io::copy(&mut stderr, &mut io::sink());
         bytes
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_git_output_prefers_nonblank_stderr_then_stdout() {
+        for (stderr, stdout, expected) in [
+            (&b" warning "[..], &b"ignored"[..], "warning"),
+            (" \u{3000} ".as_bytes(), &b"\xffok "[..], "�ok"),
+            (&b"\n"[..], &b"\t"[..], "git log failed"),
+        ] {
+            let output = Output {
+                success: false,
+                different: false,
+                truncated: false,
+                bytes: stdout.to_vec(),
+                stderr: stderr.to_vec(),
+            };
+            assert_eq!(output.checked("log").err().unwrap().to_string(), expected);
+        }
+    }
 }

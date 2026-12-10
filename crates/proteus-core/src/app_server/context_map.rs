@@ -65,9 +65,9 @@ pub(super) fn stored_latest_usage(
     event_log_config_path: &Path,
     config_path: Option<&Path>,
 ) -> Result<Option<AppContextUsageSnapshot>> {
-    let store = SessionStore::open(storage, session_dir)?;
-    let log = event_log_path(event_log_config_path, config_path, &store.workspace_path()?);
-    latest_usage(&log, store.session_id())
+    let (session_id, workspace) = SessionStore::location(storage, session_dir)?;
+    let log = event_log_path(event_log_config_path, config_path, &workspace);
+    latest_usage(&log, session_id)
 }
 
 /// The context indicator only needs telemetry. Share the same cache as the full

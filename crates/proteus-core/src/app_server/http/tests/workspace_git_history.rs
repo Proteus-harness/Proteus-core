@@ -228,6 +228,32 @@ fn workspace_git_log_all_refs_without_a_current_commit() {
 }
 
 #[test]
+fn workspace_git_merge_card_keeps_all_parents_but_file_diff_uses_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    init(root);
+    fs::write(root.join("common"), "root\n").unwrap();
+    commit_all(root, "base");
+    git(root, &["switch", "-qc", "side"]);
+    fs::write(root.join("side"), "from side\n").unwrap();
+    commit_all(root, "side");
+    let side = git(root, &["rev-parse", "HEAD"]).trim().to_owned();
+    git(root, &["switch", "-q", "main"]);
+    fs::write(root.join("main"), "already on main\n").unwrap();
+    commit_all(root, "main");
+    let main = git(root, &["rev-parse", "HEAD"]).trim().to_owned();
+    git(root, &["merge", "--no-ff", "-qm", "merge", "side"]);
+    let merge = git(root, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    let card = json(workspace_git::commit_details(root, &merge).unwrap());
+    assert_eq!(card["parents"], json!([main, side]));
+    let added = json(workspace_git::commit_diff(root, &merge, "side".into()).unwrap());
+    assert!(added["patch"].as_str().unwrap().contains("+from side"));
+    let unchanged = json(workspace_git::commit_diff(root, &merge, "main".into()).unwrap());
+    assert_eq!(unchanged["kind"], "unavailable");
+}
+
+#[test]
 fn workspace_git_commit_details_and_file_diff() {
     let repo = tempfile::tempdir().unwrap();
     init(repo.path());

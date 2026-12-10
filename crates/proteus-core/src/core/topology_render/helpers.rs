@@ -9,24 +9,40 @@ pub(super) fn ordered_slots(snapshot: &TopologySnapshot) -> Vec<&SlotTopology> {
     slots
 }
 
+/// Narrow each lookup to one contiguous slot group when possible. For arbitrary
+/// public snapshots callers still filter the original slice in source order.
+pub(super) fn module_candidates<'a>(
+    modules: &'a [ModuleTopology],
+    multiple_lookups: bool,
+) -> impl Fn(&str) -> &'a [ModuleTopology] {
+    let grouped = multiple_lookups && modules.is_sorted_by(|left, right| left.slot <= right.slot);
+    move |slot| {
+        if !grouped {
+            return modules;
+        }
+        let first = modules.partition_point(|module| module.slot.as_str() < slot);
+        let end = first + modules[first..].partition_point(|module| module.slot.as_str() == slot);
+        &modules[first..end]
+    }
+}
+
 pub(super) fn active_module_source(
     snapshot: &TopologySnapshot,
     slot_id: &str,
     module_id: &str,
 ) -> &'static str {
-    active_module_source_in(&snapshot.modules, slot_id, module_id)
+    active_module_source_in(&snapshot.modules, slot_id, module_id).unwrap_or("unknown")
 }
 
 pub(super) fn active_module_source_in(
     modules: &[ModuleTopology],
     slot_id: &str,
     module_id: &str,
-) -> &'static str {
+) -> Option<&'static str> {
     modules
         .iter()
         .find(|module| module.slot == slot_id && module.id == module_id)
         .map(|module| module.source.kind())
-        .unwrap_or("unknown")
 }
 
 pub(super) fn yes_no(value: bool) -> &'static str {

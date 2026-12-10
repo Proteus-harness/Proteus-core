@@ -1,8 +1,4 @@
-use std::{
-    borrow::Cow,
-    collections::HashSet,
-    path::{Path, PathBuf},
-};
+use std::{borrow::Cow, collections::HashSet, path::PathBuf};
 
 use anyhow::{Result, anyhow};
 use hyper::StatusCode;
@@ -65,24 +61,28 @@ pub(super) async fn session_summaries(
         }
     }
 
-    for (session_key, server) in &live {
-        if matched_live.contains(session_key) {
-            continue;
-        }
+    // All matched keys came from this fixed roster. Once its unmatched
+    // entries have been visited, the rest can only be stored rows.
+    let unmatched = live.len() - matched_live.len();
+    for server in live
+        .iter()
+        .filter_map(|(key, server)| (!matched_live.contains(key)).then_some(server))
+        .take(unmatched)
+    {
         if workspace
             .as_deref()
             .is_some_and(|cwd| !super::super::paths_equal(server.cwd_path(), cwd))
         {
             continue;
         }
-        let Some(session_dir) = server.session_dir_path() else {
+        let Some(store) = server.runtime.session_store() else {
             continue;
         };
         if server.fresh_http_session && !server.events.has_resident_transcript_rows() {
             continue;
         }
         let activity = state.activity_for_server(server).await;
-        summaries.push(known_session_summary(server, &session_dir, activity, display_only).await?);
+        summaries.push(known_session_summary(server, store, activity, display_only).await?);
     }
     summaries.sort_by(|left, right| {
         right
@@ -99,7 +99,7 @@ fn resident_session_summary(server: &AppServerHandle) -> (usize, Option<String>)
 
 async fn known_session_summary(
     server: &AppServerHandle,
-    session_dir: &Path,
+    store: &SessionStore,
     activity: AppSessionActivity,
     display_only: bool,
 ) -> Result<AppSessionSummary> {
@@ -108,17 +108,16 @@ async fn known_session_summary(
     } else {
         server.transcript_summary().await?
     };
-    let store = server.runtime.session_store();
     let mut summary = AppSessionSummary::new(
-        session_dir.to_path_buf(),
+        store.session_dir().to_path_buf(),
         server.session_id(),
         server.cwd_path().to_path_buf(),
         message_count,
-        store.and_then(SessionStore::descriptor_updated_at_ms),
+        store.descriptor_updated_at_ms(),
         preview,
     )
     .with_activity(activity);
-    summary.parent_session_id = store.and_then(SessionStore::parent_session_id);
+    summary.parent_session_id = store.parent_session_id();
     Ok(summary)
 }
 
@@ -308,9 +307,8 @@ async fn project_usage_json<T: Send + 'static>(
     let session_dir = state
         .resolve_session_dir(canonicalize_session_dir_path(session_dir)?)
         .await?;
-    let live = state.server_for_session_dir(&session_dir).await;
-    let opened;
-    let store = match &live {
+    // After admission, storage can answer without retaining a live session owner.
+    let (store, live) = match state.server_for_session_dir(&session_dir).await {
         Some(server) => {
             if cache_only && server.usage_publication_pending().await {
                 return Ok(project(None));
@@ -325,18 +323,19 @@ async fn project_usage_json<T: Send + 'static>(
                 // writer lock or asking storage for another strict replay.
                 server.wait_for_display_refresh().await?;
             }
-            server.runtime.session_store()
+            (server.runtime.session_store().cloned(), true)
         }
         None => {
             let storage = state.storage_service()?;
-            opened = tokio::task::spawn_blocking(move || SessionStore::open(storage, session_dir))
-                .await
-                .map_err(|error| anyhow!("cold usage task failed: {error}"))??;
-            Some(&opened)
+            let opened =
+                tokio::task::spawn_blocking(move || SessionStore::open(storage, session_dir))
+                    .await
+                    .map_err(|error| anyhow!("cold usage task failed: {error}"))??;
+            (Some(opened), false)
         }
     };
     match store {
-        Some(store) if cache_only => store.project_cached_usage(live.is_some(), project).await,
+        Some(store) if cache_only => store.project_cached_usage(live, project).await,
         Some(store) => store.project_usage(move |usage| project(Some(usage))).await,
         None => Ok(project(None)),
     }
@@ -396,29 +395,35 @@ fn with_latest_usage<T>(
     let Some(snapshot) = snapshot else {
         return project(None);
     };
-    let row = snapshot
-        .requests
-        .iter()
-        .filter(|row| {
-            row.origin == ModelCallOrigin::Direct
-                && row.status == ModelUsageStatus::Completed
-                && model.is_none_or(|key| {
-                    key == (row.model.provider.as_str(), row.model.model.as_str())
-                })
+    // Walk from the end so the last row wins ties. Earlier rows can still
+    // finish later; only check their model when their timestamp can win.
+    let mut rows = snapshot.requests.iter().rev().filter(|row| {
+        row.origin == ModelCallOrigin::Direct && row.status == ModelUsageStatus::Completed
+    });
+    let matches_model = |row: &crate::domain::ModelRequestUsage| {
+        model.is_none_or(|key| key == (row.model.provider.as_str(), row.model.model.as_str()))
+    };
+    let newest = rows
+        .find_map(|row| {
+            let finish = row.finished_at_ms?;
+            matches_model(row).then_some((row, finish))
         })
-        .filter_map(|row| Some((row, row.finished_at_ms?)))
-        // Same latest-finish and last-row tie rules as legacy clients.
-        .max_by_key(|&(_, finish)| finish)
-        .map(|(row, finish)| LatestUsageRow {
-            model: &row.model,
-            origin: row.origin,
-            status: row.status,
-            started_at_ms: row.started_at_ms,
-            finished_at_ms: finish,
-            usage: row.usage.as_ref().map(|usage| LatestOutputUsage {
-                output_tokens: usage.output_tokens,
-            }),
+        .map(|first| {
+            rows.fold(first, |best, row| match row.finished_at_ms {
+                Some(finish) if finish > best.1 && matches_model(row) => (row, finish),
+                _ => best,
+            })
         });
+    let row = newest.map(|(row, finish)| LatestUsageRow {
+        model: &row.model,
+        origin: row.origin,
+        status: row.status,
+        started_at_ms: row.started_at_ms,
+        finished_at_ms: finish,
+        usage: row.usage.as_ref().map(|usage| LatestOutputUsage {
+            output_tokens: usage.output_tokens,
+        }),
+    });
 
     // Encode the empty or one-row array without a Vec or copied model strings.
     project(Some(LatestUsage {
@@ -586,6 +591,22 @@ mod latest_usage_tests {
         with_latest_usage(snapshot, model, |latest| {
             serde_json::to_value(latest).unwrap()
         })
+    }
+
+    #[test]
+    fn an_earlier_request_can_finish_after_the_last_matching_row() {
+        let snapshot = SessionUsageSnapshot {
+            session_id: new_session_id(),
+            revision: 1,
+            latest_turn_id: None,
+            requests: vec![
+                row("fixture", "model", 9, Some(42)),
+                row("fixture", "other", 10, Some(100)),
+                row("fixture", "model", 2, Some(7)),
+            ],
+        };
+        let result = project_json(Some(&snapshot), Some(("fixture", "model")));
+        assert_eq!(result["requests"][0]["usage"]["output_tokens"], 42);
     }
 
     #[test]

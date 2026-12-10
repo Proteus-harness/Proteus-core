@@ -159,6 +159,15 @@ impl RuntimeRegistry {
             .cached_model_catalog(&self.cwd)
     }
 
+    pub(crate) fn model_catalog_for_display(
+        &self,
+        provider: &str,
+    ) -> Option<Option<crate::contracts::ModelCatalog>> {
+        self.model_exports
+            .get(provider)?
+            .model_catalog_for_display(&self.cwd)
+    }
+
     /// A choice the picker has already advertised remains usable while a
     /// refresh is pending. A miss still goes through ordinary discovery.
     pub(crate) fn last_model_catalog(

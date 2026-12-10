@@ -1,6 +1,6 @@
 pub(super) use proteus_contracts::app_protocol::config::ModelOption;
 
-use futures_util::{StreamExt, stream::FuturesOrdered};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
@@ -104,18 +104,24 @@ pub(super) async fn inactive_model_options(
         }
         (provider, configured, registry.last_model_catalog(provider))
     };
+    // Refill a slot when *any* provider finishes. A slow provider must not
+    // spend the shared deadline on behalf of untouched independent providers.
+    let mut completed = Vec::with_capacity(groups.len());
     let mut groups = groups.into_iter();
-    let mut lookups = FuturesOrdered::new();
+    let mut lookups = FuturesUnordered::new();
     for group in groups.by_ref().take(INACTIVE_CATALOG_CONCURRENCY) {
-        lookups.push_back(lookup(group));
+        lookups.push(lookup(group));
     }
-
-    // Keep lookup order, but write the models directly into the final list.
-    let mut options = Vec::new();
     while let Some(result) = lookups.next().await {
+        completed.push(result);
         if let Some(group) = groups.next() {
-            lookups.push_back(lookup(group));
+            lookups.push(lookup(group));
         }
+    }
+    // Restore configured provider order, not the order of individual model rows.
+    completed.sort_unstable_by_key(|(provider, _, _)| *provider);
+    let mut options = Vec::new();
+    for result in completed {
         match result {
             (provider, _, Some(catalog)) => {
                 options.extend(discovered_options(provider, catalog));

@@ -89,8 +89,9 @@ pub(crate) fn log_json(root: &Path, query: LogQuery) -> Result<Bytes> {
         args.extend(["--date-order", "--branches", "--remotes", "--tags"]);
     }
     if let Some(head) = result.head.as_deref() {
-        // A HEAD-only page and its response metadata must use the same commit.
-        args.push(if query.all { "HEAD" } else { head });
+        // Include the observed commit even if HEAD switches (or becomes unborn)
+        // before Git enumerates the live branches, remotes and tags.
+        args.push(head);
     }
     args.push("--");
     let output = run(root, &args)?.checked_or_truncated("log")?;

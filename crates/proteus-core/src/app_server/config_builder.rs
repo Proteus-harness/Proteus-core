@@ -43,7 +43,7 @@ pub use proteus_contracts::app_protocol::config_builder::{
 
 impl AppServerHandle {
     pub async fn config_builder_snapshot(&self) -> ConfigBuilderSnapshot {
-        let (runtime, _, _, _) = self.runtime.configuration_view().await;
+        let runtime = self.runtime.snapshot().await;
         let tools = &runtime.registry.tool_inventory;
         let baseline = self.config.read().await.clone();
         let available = if baseline.tools.owners.is_empty() {

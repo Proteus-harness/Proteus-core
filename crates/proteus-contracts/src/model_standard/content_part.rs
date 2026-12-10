@@ -232,8 +232,11 @@ fn join_visible_parts<'a>(parts: impl Iterator<Item = &'a str>) -> String {
     let Some(second) = parts.next() else {
         return first.to_owned();
     };
-    // Keep the single copy into an exactly sized output for multipart messages.
-    [first, second]
+    let Some(third) = parts.next() else {
+        return [first, second].join("\n");
+    };
+    // Keep the single copy into an exactly sized output for longer messages.
+    [first, second, third]
         .into_iter()
         .chain(parts)
         .collect::<Vec<_>>()

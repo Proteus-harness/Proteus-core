@@ -10,7 +10,7 @@ pub(super) struct Projection {
     texts: HashMap<MessageId, String>,
     thoughts: HashMap<MessageId, String>,
     last_message: Option<MessageId>,
-    tools: HashSet<String>,
+    tools: HashSet<Box<str>>,
 }
 
 impl Projection {
@@ -81,16 +81,17 @@ impl Projection {
                 ContentChunk::new(ContentBlock::Text(TextContent::new(text))),
             )),
             Event::ToolCallRequested { call, .. } => {
-                self.tools.insert(call.id.to_string());
+                let id = ToolCallId::new(call.id.as_str());
+                self.tools.insert(call.id.into_boxed_str());
                 Some(SessionUpdate::ToolCall(
-                    ToolCall::new(call.id.to_string(), call.name)
+                    ToolCall::new(id, call.name)
                         .status(ToolCallStatus::Pending)
                         .raw_input(call.args),
                 ))
             }
             Event::ApprovalResolved { call_id, approved } => {
                 Some(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-                    call_id.to_string(),
+                    ToolCallId::new(call_id.as_str()),
                     ToolCallUpdateFields::new().status(if approved {
                         ToolCallStatus::InProgress
                     } else {
@@ -101,7 +102,7 @@ impl Projection {
             Event::ToolFinished { result } => {
                 self.tools.remove(result.call_id.as_str());
                 let plan = super::tool_updates::plan(&result);
-                let id = result.call_id.to_string();
+                let id = ToolCallId::new(result.call_id.as_str());
                 let status = if result.ok {
                     ToolCallStatus::Completed
                 } else {
@@ -136,7 +137,8 @@ impl Projection {
     }
 
     pub(super) fn fallback_output(&self, text: String) -> Option<SessionUpdate> {
-        if self.texts.values().all(String::is_empty) {
+        // Only a nonempty answer chunk sets last_message; thought chunks don't.
+        if self.last_message.is_none() {
             message(text)
         } else {
             None
@@ -191,7 +193,7 @@ impl Projection {
     pub(super) fn settle_tools(&mut self) -> impl Iterator<Item = SessionUpdate> + '_ {
         self.tools.drain().map(|id| {
             SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-                id,
+                ToolCallId::new(id),
                 ToolCallUpdateFields::new()
                     .status(ToolCallStatus::Failed)
                     .content(vec![ToolCallContent::Content(Content::new(

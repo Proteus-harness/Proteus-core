@@ -3,7 +3,7 @@ use std::fmt::{self, Display, Write as _};
 use crate::core::TopologySnapshot;
 
 use super::{
-    helpers::{ordered_slots, yes_no},
+    helpers::{active_module_source_in, module_candidates, ordered_slots, yes_no},
     map::write_topology_map,
     runtime::write_topology_runtime_path,
 };
@@ -36,8 +36,11 @@ pub fn render_topology_markdown(snapshot: &TopologySnapshot) -> String {
     write_plain_block(&mut out, |out| write_topology_runtime_path(snapshot, out));
 
     let slots = ordered_slots(snapshot);
+    let for_slot = module_candidates(&snapshot.modules, slots.len() > 1);
     out.push_str("\n## Diagnostic Map\n\n");
-    write_plain_block(&mut out, |out| write_topology_map(snapshot, &slots, out));
+    write_plain_block(&mut out, |out| {
+        write_topology_map(snapshot, &slots, &for_slot, out)
+    });
 
     out.push_str("\n## Active Slots\n\n");
     out.push_str("| Slot | Active Module | Source | Responsibility |\n");
@@ -46,14 +49,8 @@ pub fn render_topology_markdown(snapshot: &TopologySnapshot) -> String {
         let active = slot.active_module.as_deref().unwrap_or("-");
         let source = slot
             .active_module
-            .as_ref()
-            .and_then(|active| {
-                snapshot
-                    .modules
-                    .iter()
-                    .find(|module| module.slot == slot.id && module.id == *active)
-            })
-            .map(|module| module.source.kind())
+            .as_deref()
+            .and_then(|active| active_module_source_in(for_slot(&slot.id), &slot.id, active))
             .unwrap_or("-");
         writeln!(
             out,

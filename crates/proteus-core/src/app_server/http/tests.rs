@@ -96,6 +96,7 @@ async fn register_pending_user_input(
             Vec::new(),
         ),
         responder,
+        std::time::Duration::ZERO,
     )
     .await;
 }

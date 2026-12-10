@@ -10,6 +10,7 @@ use super::session_selection::SelectionUpdate;
 use crate::core::{RuntimeRegistry, SessionStore};
 use crate::domain::{ModelRef, PermissionMode, ReasoningConfig};
 
+const MODEL_OPTION_PREFIX: &str = "model/";
 const DEFAULT_EFFORT: &str = "_default";
 
 #[derive(Debug)]
@@ -141,11 +142,12 @@ fn render_selection(
         ));
     }
     if !effort_options.is_empty() {
-        let mut efforts = vec![choice(
+        let mut efforts = Vec::with_capacity(1 + effort_options.len());
+        efforts.push(choice(
             DEFAULT_EFFORT,
             "Default",
             Some("Let the provider choose the reasoning effort".into()),
-        )];
+        ));
         efforts.extend(
             effort_options
                 .iter()
@@ -202,7 +204,13 @@ async fn with_behavior(
 }
 
 fn option_id(model: &ModelRef, name: &str) -> String {
-    format!("model/{}/{name}", model.provider)
+    [MODEL_OPTION_PREFIX, &model.provider, "/", name].concat()
+}
+
+fn option_name<'a>(model: &ModelRef, id: &'a str) -> Option<&'a str> {
+    id.strip_prefix(MODEL_OPTION_PREFIX)?
+        .strip_prefix(model.provider.as_str())?
+        .strip_prefix('/')
 }
 
 async fn provider_settings(
@@ -239,11 +247,9 @@ impl super::AppServerHandle {
         let _transition = self.settings_transition.lock().await;
         let (runtime, active, _, _) = self.runtime.configuration_view().await;
         let model = active.ok_or_else(|| InvalidSessionSetting::unavailable(&update.id))?;
-        let option = runtime
-            .registry
-            .model_session_options(&model)?
-            .into_iter()
-            .find(|option| option_id(&model, &option.id) == update.id)
+        let options = runtime.registry.model_session_options(&model)?;
+        let option = option_name(&model, &update.id)
+            .and_then(|name| options.into_iter().find(|option| option.id == name))
             .ok_or_else(|| InvalidSessionSetting::unavailable(&update.id))?;
         let value = select_value(update.value)?;
         if !option.allows(&value) {
@@ -283,7 +289,7 @@ impl super::AppServerHandle {
     pub async fn set_session_setting(&self, update: SessionSettingUpdate) -> Result<()> {
         // These settings are owned by the session and profile, not the
         // provider's model catalogue or its presentation choices.
-        if update.id.starts_with("model/") {
+        if update.id.starts_with(MODEL_OPTION_PREFIX) {
             return self.set_model_option(update).await;
         }
         if update.id == "mode" {
@@ -416,6 +422,17 @@ impl super::AppServerHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_option_id_matches_the_complete_active_provider() {
+        let model = ModelRef::new("local/demo", "test");
+        assert_eq!(
+            option_name(&model, &option_id(&model, "level")),
+            Some("level")
+        );
+        assert_eq!(option_name(&model, "model/local/demo2/level"), None);
+        assert_eq!(option_name(&model, "model/local/demo"), None);
+    }
 
     #[test]
     fn permission_choices_keep_full_access_canonical_and_legacy_auto_distinct() {

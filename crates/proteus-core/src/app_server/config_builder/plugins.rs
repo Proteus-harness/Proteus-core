@@ -1,6 +1,6 @@
 //! Process component inventory and tool provenance for the settings builder.
 //! Discovery stays separate from the executable ToolRegistry.
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 
 use proteus_contracts::app_protocol::config_builder::{
     ConfigBuilderPlugin, ConfigBuilderPluginExport, ConfigBuilderToolPack,
@@ -89,38 +89,39 @@ pub(super) fn builder_tools(
         .collect::<BTreeMap<_, _>>();
     let mut warnings = Vec::new();
     for (source, spec) in process_tool_specs {
-        if let Some(registered) = tools.get(spec.name.as_str()) {
-            let incoming_owner = source.process_owner();
-            if registered.owner != incoming_owner {
-                let source_label = source.label();
-                // The concatenated display label can hide where one owner field ends.
-                let message = match (incoming_owner, registered.owner) {
-                    (Some(incoming), Some(current)) if source_label == registered.source => {
-                        format!(
-                            "Tool {} from process [component={:?}, module={:?}] conflicts with registered source process [component={:?}, module={:?}]; its pack cannot enable it.",
-                            spec.name,
-                            incoming.component_id,
-                            incoming.module_id,
-                            current.component_id,
-                            current.module_id,
-                        )
-                    }
-                    _ => format!(
-                        "Tool {} from {} conflicts with registered source {}; its pack cannot enable it.",
-                        spec.name, source_label, registered.source,
-                    ),
-                };
-                warnings.push(ConfigBuilderWarning {
-                    severity: "warning".into(),
-                    message,
-                });
+        let occupied = match tools.entry(spec.name.as_str()) {
+            Entry::Vacant(slot) => {
+                slot.insert(PendingTool::new(source, spec, false, false));
+                continue;
             }
-            continue;
+            Entry::Occupied(slot) => slot,
+        };
+        let registered = occupied.get();
+        let incoming_owner = source.process_owner();
+        if registered.owner != incoming_owner {
+            let source_label = source.label();
+            // The concatenated display label can hide where one owner field ends.
+            let message = match (incoming_owner, registered.owner) {
+                (Some(incoming), Some(current)) if source_label == registered.source => {
+                    format!(
+                        "Tool {} from process [component={:?}, module={:?}] conflicts with registered source process [component={:?}, module={:?}]; its pack cannot enable it.",
+                        spec.name,
+                        incoming.component_id,
+                        incoming.module_id,
+                        current.component_id,
+                        current.module_id,
+                    )
+                }
+                _ => format!(
+                    "Tool {} from {} conflicts with registered source {}; its pack cannot enable it.",
+                    spec.name, source_label, registered.source,
+                ),
+            };
+            warnings.push(ConfigBuilderWarning {
+                severity: "warning".into(),
+                message,
+            });
         }
-        tools.insert(
-            spec.name.as_str(),
-            PendingTool::new(source, spec, false, false),
-        );
     }
     // The ordered merge needs only provenance until the final rows are built.
     (

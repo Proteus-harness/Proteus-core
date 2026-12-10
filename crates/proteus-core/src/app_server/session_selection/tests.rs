@@ -610,3 +610,33 @@ fn component_icon_does_not_invalidate_saved_model_selection_binding() {
     *component = serde_json::from_value(source).unwrap();
     assert_eq!(binding(&config, &path).unwrap(), before);
 }
+
+#[test]
+fn profile_budget_keeps_the_longest_fitting_suffix_at_the_exact_byte_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join(FILE);
+    let mut prior = Selection {
+        version: 1,
+        binding: "baseline".into(),
+        model: ModelRef::new("provider", "active"),
+        reasoning: ReasoningConfig::default(),
+        profile: Some(ProfilePreferences::default()),
+    };
+    let efforts = &mut prior.profile.as_mut().unwrap().efforts;
+    for name in ["old", "middle", "☃\"\n"] {
+        efforts.remember(ModelRef::new("provider", name), None);
+    }
+    std::fs::write(&path, serde_json::to_vec(&prior).unwrap()).unwrap();
+    let mut fitting = prior.clone();
+    fitting.profile.as_mut().unwrap().efforts.0.pop_front();
+    let room = MAX_BYTES as usize - serde_json::to_vec(&fitting).unwrap().len();
+    fitting.model.model.push_str(&"x".repeat(room));
+
+    let mut next = prior;
+    next.model = fitting.model.clone();
+    update_profile(&path, next, false).unwrap();
+
+    let bytes = std::fs::read(path).unwrap();
+    assert_eq!(bytes.len(), MAX_BYTES as usize);
+    assert_eq!(bytes, serde_json::to_vec(&fitting).unwrap());
+}

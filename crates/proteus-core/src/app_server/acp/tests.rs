@@ -174,6 +174,13 @@ fn readable_reasoning_uses_thought_chunks_without_duplicate_completion_or_answer
             .unwrap()
             .is_empty()
     );
+    let empty = event(Event::AssistantMessageCompleted {
+        message_id: id,
+        phase: None,
+        text: String::new(),
+    });
+    assert!(projection.collect_event(empty).unwrap().is_empty());
+    assert!(projection.fallback_output("answer".into()).is_some());
     let answer = projection
         .collect_event(event(Event::AssistantMessageCompleted {
             message_id: id,

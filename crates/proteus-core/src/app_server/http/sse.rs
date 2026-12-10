@@ -46,6 +46,8 @@ pub(super) async fn sse_response(
         }
 
         let mut heartbeat = tokio::time::interval(Duration::from_secs(SSE_HEARTBEAT_SECS));
+        // A slow reader needs a current keep-alive, not one for each missed period.
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut catalog_open = true;
         loop {
             tokio::select! {

@@ -30,6 +30,21 @@ fn package_fingerprint_tracks_semantic_changes_and_keeps_only_digests() {
     assert_eq!(std::mem::size_of::<Fingerprint>(), 64);
 }
 
+#[test]
+fn fingerprint_matches_compact_json_across_buffer_boundaries() {
+    for n in [0, 1, 127, 128, 129, 4095, 4096, 4097, 8193] {
+        let documents = vec![
+            serde_json::json!({"name":"пакет","body":"x".repeat(n)}),
+            serde_json::json!({"quote":"\"","rows": [true, null, 3]}),
+        ];
+        let bytes = serde_json::to_vec(&documents).unwrap();
+        assert_eq!(
+            json_digest(&documents).unwrap().as_ref(),
+            ring::digest::digest(&SHA256, &bytes).as_ref()
+        );
+    }
+}
+
 // Do not use reference processes here: none of the selected slots needs one.
 async fn isolated_observation_fixture(
     workspace: &Path,

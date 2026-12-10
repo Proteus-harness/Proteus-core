@@ -63,10 +63,22 @@ pub(crate) fn search(root: &Path, query: String) -> Result<WorkspaceSearch> {
     let terms = terms(&query);
     let canonical = root.canonicalize()?;
     let (entries, truncated) = match super::git::visible_files(&canonical, MAX_LISTING_BYTES)? {
-        Some(listing) => rank(root, &terms, listing.paths(), listing.truncated),
+        Some(listing) => rank(
+            root,
+            &terms,
+            listing.paths(),
+            std::iter::empty(),
+            listing.truncated,
+        ),
         None => {
-            let (files, truncated) = walk(&canonical);
-            rank(root, &terms, files.iter().map(String::as_str), truncated)
+            let (files, empty_dirs, truncated) = walk(&canonical);
+            rank(
+                root,
+                &terms,
+                files.iter().map(String::as_str),
+                empty_dirs.iter().map(String::as_str),
+                truncated,
+            )
         }
     };
     Ok(WorkspaceSearch {
@@ -80,6 +92,7 @@ fn rank<'a>(
     root: &Path,
     terms: &[String],
     files: impl Iterator<Item = &'a str>,
+    empty_dirs: impl Iterator<Item = &'a str>,
     truncated: bool,
 ) -> (Vec<WorkspaceEntry>, bool) {
     // Git lists files, not directories. Score each unique borrowed
@@ -87,7 +100,10 @@ fn rank<'a>(
     let mut directories = BTreeSet::new();
     let mut scored = Vec::new();
     let mut ascii_scratch = String::new();
-    for path in files {
+    for (path, directory) in files
+        .map(|path| (path, false))
+        .chain(empty_dirs.map(|path| (path, true)))
+    {
         let mut name_start = 0;
         let mut depth = 0;
         for (index, _) in path.match_indices('/') {
@@ -104,11 +120,13 @@ fn rank<'a>(
             depth += 1;
             name_start = index + 1;
         }
-        if let Some(score) = score(terms, path, name_start, depth, &mut ascii_scratch) {
+        if (!directory || directories.insert(path))
+            && let Some(score) = score(terms, path, name_start, depth, &mut ascii_scratch)
+        {
             scored.push(Ranked {
                 score,
                 path,
-                directory: false,
+                directory,
             });
         }
     }
@@ -116,6 +134,7 @@ fn rank<'a>(
     // Heapify the borrowed candidates and rank only the matches we need.
     let mut scored = BinaryHeap::from(scored);
     let mut entries = Vec::new();
+    let mut candidate = PathBuf::new();
     while entries.len() < MAX_RESULTS {
         let Some(Ranked {
             path, directory, ..
@@ -124,7 +143,9 @@ fn rank<'a>(
             break;
         };
         // Tracked files deleted from the work tree are still in the index.
-        if fs::symlink_metadata(root.join(path)).is_err() {
+        root.clone_into(&mut candidate);
+        candidate.push(path);
+        if fs::symlink_metadata(&candidate).is_err() {
             continue;
         }
         let name_len = path.rsplit('/').next().unwrap_or(path).len();
@@ -137,8 +158,9 @@ fn rank<'a>(
     (entries, truncated || !scored.is_empty())
 }
 
-/// Non-directory entries below `root`, without following symlinks.
-fn walk(root: &Path) -> (Vec<String>, bool) {
+/// Files and otherwise invisible empty directories below `root`, without following symlinks.
+fn walk(root: &Path) -> (Vec<String>, Vec<String>, bool) {
+    let mut empty_dirs = Vec::new();
     let mut files = Vec::new();
     let mut pending: Vec<PathBuf> = vec![PathBuf::new()];
     let mut seen = 0;
@@ -146,28 +168,48 @@ fn walk(root: &Path) -> (Vec<String>, bool) {
         let Ok(read) = fs::read_dir(root.join(&dir)) else {
             continue;
         };
+        let mut read = read.peekable();
+        if read.peek().is_none() {
+            if !dir.as_os_str().is_empty()
+                && let Ok(path) = dir.into_os_string().into_string()
+            {
+                // Ranking uses Git-style separators for parent and basename.
+                #[cfg(windows)]
+                let path = path.replace('\\', "/");
+                empty_dirs.push(path);
+            }
+            continue;
+        }
         for entry in read.flatten() {
             seen += 1;
             if seen > MAX_WALK_ENTRIES {
-                return (files, true);
+                return (files, empty_dirs, true);
             }
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
-            let relative = dir.join(&name);
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
+            if kind.is_dir() && name == ".git" {
+                continue;
+            }
+            let relative = if dir.as_os_str().is_empty() {
+                PathBuf::from(name)
+            } else {
+                let mut path = PathBuf::with_capacity(dir.as_os_str().len() + 1 + name.len());
+                path.push(&dir);
+                path.push(name);
+                path
+            };
             if kind.is_dir() {
-                if name != ".git" {
-                    pending.push(relative);
-                }
+                pending.push(relative);
             } else if let Ok(path) = relative.into_os_string().into_string() {
                 files.push(path);
             }
         }
     }
-    (files, false)
+    (files, empty_dirs, false)
 }
 
 /// Every term must match the path; `None` otherwise. Higher is better:
@@ -208,7 +250,8 @@ fn score(
             3000
         } else if name.contains(term) {
             2000
-        } else if lower.contains(term) {
+        } else if name_start != 0 && lower.contains(term) {
+            // For a top-level candidate the name was already the whole path.
             1000
         } else {
             subsequence(term, lower, name_start)?
@@ -262,6 +305,26 @@ mod tests {
             path.matches('/').count() as i64,
             &mut String::new(),
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_git_search_reuses_root_names_without_changing_walk_scope() {
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("sub/.git")).unwrap();
+        fs::write(root.join("needle"), "").unwrap();
+        fs::write(root.join("sub/needle-λ"), "").unwrap();
+        fs::write(root.join("sub/.git/needle-hidden"), "").unwrap();
+        fs::write(root.join(std::ffi::OsStr::from_bytes(b"needle-\xff")), "").unwrap();
+        symlink(root.join("sub"), root.join("needle-link")).unwrap();
+
+        let result = search(root, "needle".to_owned()).unwrap();
+        let mut paths: Vec<_> = result.entries.iter().map(|row| row.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["needle", "needle-link", "sub/needle-λ"]);
+        assert!(!result.truncated);
     }
 
     #[test]
@@ -319,6 +382,7 @@ mod tests {
         assert!(exact > prefix && prefix > inside && inside > directory);
         assert!(directory > scattered);
         assert_eq!(score(&query, "src/main.rs"), None);
+        assert_eq!(score(&query, "t_r_e_e.rs"), Some(scattered + 1));
     }
 
     #[test]
@@ -334,5 +398,28 @@ mod tests {
         assert!(score(&terms("files tree"), "src/files/tree.rs").is_some());
         assert_eq!(score(&terms("files graph"), "src/files/tree.rs"), None);
         assert!(score(&terms("FTR"), "src/files/tree.rs").is_some());
+    }
+
+    #[test]
+    fn non_git_search_finds_empty_directories_and_their_parents() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("needle-parent/needle-empty")).unwrap();
+        fs::create_dir_all(root.join("else/.git/needle-hidden")).unwrap();
+        let result = search(root, "needle".into()).unwrap();
+        let mut paths: Vec<_> = result
+            .entries
+            .iter()
+            .map(|row| (row.path.as_str(), row.kind))
+            .collect();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            [
+                ("needle-parent", "directory"),
+                ("needle-parent/needle-empty", "directory"),
+            ]
+        );
+        assert!(!result.truncated);
     }
 }

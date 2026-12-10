@@ -11,19 +11,26 @@ const PREVIEW_CHARS: usize = 160;
 
 /// A catalogue excerpt from canonical conversation messages.
 pub fn canonical(messages: &[CanonicalMessage]) -> Option<String> {
-    preferred_session_preview(
-        messages.iter(),
-        |message| message.role == MessageRole::User,
-        |message| {
-            message.parts.iter().find_map(|part| match &part.payload {
-                ContentPart::Text { text }
-                | ContentPart::Reasoning { text, .. }
-                | ContentPart::ReasoningSummary { text } => session_preview_text(text),
-                ContentPart::ToolResult { result } => preview_tool_result(result),
-                _ => None,
-            })
-        },
-    )
+    let preview = |message: &CanonicalMessage| {
+        message.parts.iter().find_map(|part| match &part.payload {
+            ContentPart::Text { text }
+            | ContentPart::Reasoning { text, .. }
+            | ContentPart::ReasoningSummary { text } => session_preview_text(text),
+            ContentPart::ToolResult { result } => preview_tool_result(result),
+            _ => None,
+        })
+    };
+    messages
+        .iter()
+        .filter(|message| message.role == MessageRole::User)
+        .find_map(preview)
+        // Every user message has already failed to produce an excerpt.
+        .or_else(|| {
+            messages
+                .iter()
+                .filter(|message| message.role != MessageRole::User)
+                .find_map(preview)
+        })
 }
 
 /// A catalogue excerpt from already-projected rows. The caller owns row extraction.
@@ -217,20 +224,25 @@ fn preferred_session_preview<'a, T: 'a>(
 }
 
 fn session_preview_text(text: &str) -> Option<String> {
-    let text = text.trim();
+    let text = text.trim_start();
     if text.is_empty() {
         return None;
     }
     // The public preview limit counts Unicode scalar values, not bytes.
     if text.len() > PREVIEW_CHARS
-        && let Some((end, _)) = text.char_indices().nth(PREVIEW_CHARS)
+        && let Some((end, next)) = text.char_indices().nth(PREVIEW_CHARS)
     {
+        // A visible scalar past the limit already proves truncation. Only
+        // inspect the suffix when that first extra scalar is whitespace.
+        if next.is_whitespace() && text[end..].trim_end().is_empty() {
+            return Some(text[..end].trim_end().to_owned());
+        }
         let mut preview = String::with_capacity(end + 3);
         preview.push_str(&text[..end]);
         preview.push_str("...");
         return Some(preview);
     }
-    Some(text.to_owned())
+    Some(text.trim_end().to_owned())
 }
 
 #[cfg(test)]

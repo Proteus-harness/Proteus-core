@@ -178,9 +178,12 @@ pub(super) async fn persist_config_builder_with_components(
             .get_mut("module_config")
             .and_then(toml_edit::Item::as_table_like_mut)
         {
-            match doc.get("module_config").and_then(|item| item.get("model")) {
+            match doc
+                .get_mut("module_config")
+                .and_then(|item| item.get_mut("model"))
+            {
                 Some(local) => {
-                    table.insert("model", local.clone());
+                    table.insert("model", std::mem::take(local));
                 }
                 None => {
                     table.remove("model");
@@ -188,11 +191,10 @@ pub(super) async fn persist_config_builder_with_components(
             }
         }
     }
-    if let Some(item) = module_config_doc.as_table().get("module_config") {
-        doc["module_config"] = item.clone();
-    } else {
-        doc["module_config"] = toml_edit::table();
-    }
+    doc["module_config"] = module_config_doc
+        .as_table_mut()
+        .remove("module_config")
+        .unwrap_or_else(toml_edit::table);
 
     if doc.get("tools").is_none_or(|item| !item.is_table_like()) {
         doc["tools"] = toml_edit::table();
@@ -215,7 +217,7 @@ pub(super) async fn persist_config_builder_with_components(
     struct McpToolsToml<'a> {
         mcp_servers: &'a [crate::domain::ConfiguredMcpServerConfig],
     }
-    let managed = toml::to_string_pretty(&AddonsToml {
+    let mut managed = toml::to_string_pretty(&AddonsToml {
         addons: &config.addons,
         tools: McpToolsToml {
             mcp_servers: &config.tools.mcp_servers,
@@ -223,8 +225,8 @@ pub(super) async fn persist_config_builder_with_components(
     })
     .context("addon settings cannot be represented as TOML")?
     .parse::<toml_edit::DocumentMut>()?;
-    doc["addons"] = managed["addons"].clone();
-    doc["tools"]["mcp_servers"] = managed["tools"]["mcp_servers"].clone();
+    doc["addons"] = std::mem::take(&mut managed["addons"]);
+    doc["tools"]["mcp_servers"] = std::mem::take(&mut managed["tools"]["mcp_servers"]);
     if !component_ids.is_empty() {
         // Persist only installed aliases, keeping unrelated inherited descriptors
         // driven by their fragments. Full touched descriptors retain launch controls.
@@ -232,7 +234,7 @@ pub(super) async fn persist_config_builder_with_components(
         struct ComponentsToml<'a> {
             components: BTreeMap<&'a String, &'a crate::process_adapters::ProcessComponentConfig>,
         }
-        let components = toml::to_string_pretty(&ComponentsToml {
+        let mut components = toml::to_string_pretty(&ComponentsToml {
             components: component_ids
                 .iter()
                 .filter_map(|id| config.components.get(id).map(|component| (id, component)))
@@ -245,10 +247,10 @@ pub(super) async fn persist_config_builder_with_components(
         }
         for id in component_ids {
             match components
-                .get("components")
-                .and_then(|components| components.get(id))
+                .get_mut("components")
+                .and_then(|components| components.get_mut(id))
             {
-                Some(component) => doc["components"][id] = component.clone(),
+                Some(component) => doc["components"][id] = std::mem::take(component),
                 None => {
                     doc["components"]
                         .as_table_like_mut()

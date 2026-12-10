@@ -62,6 +62,35 @@ async fn activity_subscribers_share_the_same_event_bytes() {
 }
 
 #[tokio::test]
+async fn activity_uses_the_registered_directory_for_equivalent_ordinary_paths() {
+    let (state, server, root) = test_state().await;
+    let session_dir = server.session_dir_path().unwrap();
+    let mut receiver = state.subscribe_activity();
+    let expected = encode_sse_output(&StdioOutput::Event {
+        event: Box::new(AppServerEvent::SessionActivityUpdated {
+            session_dir: session_dir.clone(),
+            activity: state.activity_for_server(&server).await,
+        }),
+    });
+    for dir in [session_dir.clone(), session_dir.join(".")] {
+        state.emit_session_activity_for_dir(&dir).await;
+        let frame = receiver
+            .try_recv()
+            .unwrap()
+            .sse_frame(super::super::sse::encode_sse_event);
+        assert_eq!(frame, expected);
+    }
+    state
+        .emit_session_activity_for_dir(&root.path().join("unknown"))
+        .await;
+    assert!(matches!(
+        receiver.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    ));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn parked_sse_body_does_not_retain_shutdown_session() {
     fn event(data: &Bytes) -> Option<Box<AppServerEvent>> {
         let payload = data.strip_prefix(b"event: output\ndata: ")?;

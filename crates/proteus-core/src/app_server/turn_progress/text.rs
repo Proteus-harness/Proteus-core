@@ -13,16 +13,28 @@ fn replace_final_text(current: &mut String, text: &str) {
 }
 
 impl TurnProgress {
-    fn text_row_index(&self, id: crate::domain::MessageId, role: &str) -> Option<usize> {
-        // Each item has at most one answer and one reasoning row. These
-        // usually occupy the last two rows; late revisions can be anywhere.
+    fn text_row_index(
+        &self,
+        id: crate::domain::MessageId,
+        role: &str,
+        mut other_role: impl FnMut(usize, &str),
+    ) -> Option<usize> {
+        // Look at the usual trailing pair first, then search earlier revisions.
         let split = self.messages.len().saturating_sub(2);
         let (earlier, tail) = self.messages.split_at(split);
-        let matches = |row: &AppTranscriptMessage| row.message_id == Some(id) && row.role == role;
-        tail.iter()
-            .position(matches)
-            .map(|index| index + split)
-            .or_else(|| earlier.iter().position(matches))
+        let mut search = |rows: &[AppTranscriptMessage], start: usize| {
+            rows.iter().enumerate().find_map(|(i, row)| {
+                if row.message_id != Some(id) {
+                    return None;
+                }
+                if row.role == role {
+                    return Some(start + i);
+                }
+                other_role(start + i, &row.role);
+                None
+            })
+        };
+        search(tail, split).or_else(|| search(earlier, 0))
     }
 
     pub(super) fn update_text(
@@ -33,7 +45,7 @@ impl TurnProgress {
         completed: bool,
         timestamp_ms: i64,
     ) {
-        if let Some(index) = self.text_row_index(message_id, "assistant") {
+        if let Some(index) = self.text_row_index(message_id, "assistant", |_, _| {}) {
             let message = &mut self.messages[index];
             if completed {
                 replace_final_text(&mut message.text, text);
@@ -78,8 +90,16 @@ impl TurnProgress {
         text: &str,
         timestamp_ms: i64,
     ) {
-        if let Some(index) = self.text_row_index(message_id, "reasoning") {
-            if offset.is_none() && text.trim().is_empty() {
+        // If this is the first reasoning row, it goes immediately before its
+        // answer. Remember that position in the same lookup.
+        let mut answer = None;
+        let existing = self.text_row_index(message_id, "reasoning", |index, role| {
+            if role == "assistant" {
+                answer.get_or_insert(index);
+            }
+        });
+        if let Some(index) = existing {
+            if offset.is_none() && text.trim_start().is_empty() {
                 self.messages.remove(index);
                 if let Some(start) = &mut self.first_possible_stream
                     && index < *start
@@ -110,15 +130,13 @@ impl TurnProgress {
             return;
         }
         if text.is_empty()
-            || (offset.is_none() && text.trim().is_empty())
+            || (offset.is_none() && text.trim_start().is_empty())
             || offset.is_some_and(|offset| offset != 0)
         {
             return;
         }
         self.clear_streaming();
-        let index = self
-            .text_row_index(message_id, "assistant")
-            .unwrap_or(self.messages.len());
+        let index = answer.unwrap_or(self.messages.len());
         if offset.is_some() {
             self.note_streaming(index);
         }

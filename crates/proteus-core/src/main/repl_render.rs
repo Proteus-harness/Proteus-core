@@ -75,11 +75,16 @@ pub(super) fn small_block(title: &str, lines: &[String]) -> String {
 
 /// Borrow complete UTF-8 chunks and mark the ones that flush and pause.
 pub(super) fn assistant_output_chunks(text: &str) -> impl Iterator<Item = (&str, bool)> {
-    // Counts beyond the largest threshold do not affect the display pace.
-    let char_count = text.chars().take(2_001).count();
-    let batch_size = if char_count > 2_000 {
+    // A Unicode scalar occupies 1..=4 UTF-8 bytes. Only the middle byte
+    // range needs a character count to decide the display pace.
+    let pace_count = match text.len() {
+        0..=800 => 0,
+        8_001.. => 2_001,
+        _ => text.chars().count(),
+    };
+    let batch_size = if pace_count > 2_000 {
         32
-    } else if char_count > 800 {
+    } else if pace_count > 800 {
         16
     } else {
         8
@@ -220,7 +225,7 @@ mod tests {
         }
 
         for count in [0, 1, 7, 8, 9, 16, 32, 799, 800, 801, 2_000, 2_001, 8_193] {
-            for pattern in ["a", "é界🦀\u{301}", "\n", "x\n🦀\r\n\0"] {
+            for pattern in ["a", "🦀", "é界🦀\u{301}", "\n", "x\n🦀\r\n\0"] {
                 let text: String = pattern.chars().cycle().take(count).collect();
                 let actual = assistant_output_chunks(&text).collect::<Vec<_>>();
                 let expected = previous(&text);

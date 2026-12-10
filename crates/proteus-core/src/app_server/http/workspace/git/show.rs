@@ -1,5 +1,8 @@
 //! One commit of the history: metadata, changed files and its patch.
-use std::path::{Component, Path, PathBuf};
+use std::{
+    borrow::Cow,
+    path::{Component, Path, PathBuf},
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
@@ -12,7 +15,7 @@ use super::{
     empty_tree,
     history::{DETAIL_COMMIT_FORMAT, parse_commit_time},
     prefix,
-    stats::parse_numstat,
+    stats::{parse_matching_numstat, parse_numstat},
 };
 
 #[derive(Serialize)]
@@ -46,7 +49,9 @@ const DIFF_FLAGS: [&str; 5] = ["diff", "-M", "--no-color", "--no-ext-diff", "--n
 /// Metadata and diff of a commit against its first parent (a root commit
 /// against the empty tree). Paths are relative to the repository root.
 pub(crate) fn commit_details(root: &Path, hash: &str) -> Result<CommitDetails> {
-    let (top, hash, parents) = resolve(root, hash)?;
+    let (top, hash, parents) = resolve(root, hash, |parents| {
+        parents.map(str::to_owned).collect::<Vec<_>>()
+    })?;
     let output = run(
         root,
         &[
@@ -89,10 +94,10 @@ pub(crate) fn commit_details(root: &Path, hash: &str) -> Result<CommitDetails> {
     body.truncate(message_end);
     drop(body.drain(..message_start));
     body.shrink_to_fit();
-    let base = base(root, &parents)?;
+    let base = diff_base(root, parents.first().map(String::as_str))?;
     let (files, files_truncated) = files(&top, &base, &hash)?;
     let mut args = DIFF_FLAGS.to_vec();
-    args.extend([base.as_str(), hash.as_str(), "--"]);
+    args.extend([base.as_ref(), hash.as_str(), "--"]);
     let patch = read(&top, &os(&args), MAX_BYTES)?.checked_or_truncated("diff")?;
     let mut bytes = patch.bytes;
     if patch.truncated {
@@ -134,10 +139,10 @@ pub(crate) fn commit_diff(root: &Path, hash: &str, path: String) -> Result<Diff>
             .all(|part| matches!(part, Component::Normal(_))),
         "commit path must be relative to the repository root and cannot contain '..'"
     );
-    let (top, hash, parents) = resolve(root, hash)?;
-    let base = base(root, &parents)?;
+    let (top, hash, parent) = resolve(root, hash, |mut parents| parents.next().map(str::to_owned))?;
+    let base = diff_base(root, parent.as_deref())?;
     let mut args = DIFF_FLAGS.to_vec();
-    args.extend([base.as_str(), hash.as_str(), "--", path.as_str()]);
+    args.extend([base.as_ref(), hash.as_str(), "--", path.as_str()]);
     let output = read(&top, &os(&args), MAX_BYTES)?;
     if output.success && !output.truncated && output.bytes.is_empty() {
         return Ok(Diff::unavailable(path));
@@ -145,8 +150,12 @@ pub(crate) fn commit_diff(root: &Path, hash: &str, path: String) -> Result<Diff>
     Diff::unavailable(path).classify(output)
 }
 
-/// Worktree, full hash and parents of a hex commit id (4..64 digits).
-fn resolve(root: &Path, hash: &str) -> Result<(PathBuf, String, Vec<String>)> {
+/// Resolve the commit once; only the detail card needs the entire parent list.
+fn resolve<T>(
+    root: &Path,
+    hash: &str,
+    project_parents: impl FnOnce(std::str::SplitWhitespace<'_>) -> T,
+) -> Result<(PathBuf, String, T)> {
     ensure!(
         (4..=64).contains(&hash.len()) && hash.bytes().all(|b| b.is_ascii_hexdigit()),
         "commit hash must be 4 to 64 hexadecimal digits"
@@ -157,10 +166,7 @@ fn resolve(root: &Path, hash: &str) -> Result<(PathBuf, String, Vec<String>)> {
     ensure!(output.success, "unknown commit: {hash}");
     let full = String::from_utf8_lossy(&output.bytes).trim().to_owned();
     let output = run(root, &["log", "-1", "--format=%P", &full, "--"])?.checked("log")?;
-    let parents = String::from_utf8_lossy(&output.bytes)
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect();
+    let parents = project_parents(String::from_utf8_lossy(&output.bytes).split_whitespace());
     Ok((top, full, parents))
 }
 
@@ -181,10 +187,10 @@ fn commit_worktree(root: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(top.trim_end_matches('\n')))
 }
 
-fn base(root: &Path, parents: &[String]) -> Result<String> {
-    match parents.first() {
-        Some(parent) => Ok(parent.clone()),
-        None => empty_tree(root),
+fn diff_base<'a>(root: &Path, parent: Option<&'a str>) -> Result<Cow<'a, str>> {
+    match parent {
+        Some(parent) => Ok(Cow::Borrowed(parent)),
+        None => empty_tree(root).map(Cow::Owned),
     }
 }
 
@@ -192,7 +198,6 @@ fn files(top: &Path, base: &str, hash: &str) -> Result<(Vec<CommitFile>, bool)> 
     let mut args = DIFF_FLAGS.to_vec();
     args.extend(["--numstat", "-z", base, hash, "--"]);
     let numstat = read(top, &os(&args), MAX_BYTES)?;
-    let counts = parse_numstat(&numstat.bytes);
     args.truncate(DIFF_FLAGS.len());
     args.extend(["--name-status", "-z", base, hash, "--"]);
     let output = read(top, &os(&args), MAX_BYTES)?.checked_or_truncated("diff")?;
@@ -207,7 +212,6 @@ fn files(top: &Path, base: &str, hash: &str) -> Result<(Vec<CommitFile>, bool)> 
             truncated = true;
             break;
         }
-        let lines = counts.get(path.as_ref()).copied().flatten();
         files.push(CommitFile {
             status: match code.as_bytes().first() {
                 Some(b'A') | Some(b'C') => "added",
@@ -217,9 +221,23 @@ fn files(top: &Path, base: &str, hash: &str) -> Result<(Vec<CommitFile>, bool)> 
             },
             original: original.map(|original| original.into_owned()),
             path: path.into_owned(),
-            added: lines.map(|(added, _)| added),
-            deleted: lines.map(|(_, deleted)| deleted),
+            added: None,
+            deleted: None,
         });
+    }
+    // Git may return many more numstat rows than this bounded card displays.
+    let counts = if truncated {
+        let visible: std::collections::HashSet<_> =
+            files.iter().map(|file| file.path.as_str()).collect();
+        parse_matching_numstat(&numstat.bytes, |path| visible.contains(path))
+    } else {
+        parse_numstat(&numstat.bytes)
+    };
+    for file in &mut files {
+        if let Some(Some((added, deleted))) = counts.get(file.path.as_str()) {
+            file.added = Some(*added);
+            file.deleted = Some(*deleted);
+        }
     }
     Ok((files, truncated))
 }

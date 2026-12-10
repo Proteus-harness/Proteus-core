@@ -43,19 +43,9 @@ pub(super) fn spawn_user_input_forwarder(
             // The caller's request ID is not an app-server queue identity:
             // independent peers can share local call IDs. As with approvals,
             // bind the reply to this invocation's responder, not its local ID.
-            let request_id = uuid::Uuid::new_v4().to_string();
-            request.request_id = request_id.clone();
-
-            register_pending_user_input(&pending_user_inputs, &events, request, responder).await;
-
-            if !timeout.is_zero() {
-                spawn_user_input_timeout(
-                    request_id,
-                    pending_user_inputs.clone(),
-                    events.clone(),
-                    timeout,
-                );
-            }
+            request.request_id = uuid::Uuid::new_v4().to_string();
+            register_pending_user_input(&pending_user_inputs, &events, request, responder, timeout)
+                .await;
         }
     });
 }
@@ -67,6 +57,7 @@ pub(super) async fn register_pending_user_input(
     events: &AppEventPublisher,
     request: UserInputRequest,
     responder: oneshot::Sender<UserInputResponse>,
+    timeout: Duration,
 ) {
     let request_id = request.request_id.clone();
     let (resolve_tx, resolve_rx) = oneshot::channel();
@@ -87,13 +78,38 @@ pub(super) async fn register_pending_user_input(
         return;
     }
     drop(pending);
-    tokio::spawn(watch_pending_user_input(
+    // Keep the default watcher unchanged. Only timed requests need the extra
+    // future, and it must not outlive the request that it can resolve.
+    let expiry = (!timeout.is_zero()).then(|| {
+        let id = request_id.clone();
+        let pending = pending_user_inputs.clone();
+        let events = events.clone();
+        async move {
+            tokio::time::sleep(timeout).await;
+            let _ = resolve_pending_user_input(&pending, &events, &id, UserInputResponse::empty())
+                .await;
+        }
+    });
+    let watch = watch_pending_user_input(
         request_id,
         responder,
         resolve_rx,
         pending_user_inputs.clone(),
         events.clone(),
-    ));
+    );
+    if let Some(expiry) = expiry {
+        tokio::spawn(async move {
+            tokio::pin!(watch);
+            tokio::select! {
+                biased;
+                () = &mut watch => {}
+                // The winning resolver owns the response; finish delivering it.
+                () = expiry => watch.await,
+            }
+        });
+    } else {
+        tokio::spawn(watch);
+    }
 }
 
 /// Разрешает pending user input ответом клиента. Возвращает ошибку для
@@ -130,24 +146,6 @@ pub(super) async fn resolve_pending_user_inputs_empty(
         let _ = events.send(AppServerEvent::UserInputResolved { request_id });
         let _ = entry.resolve.send(UserInputResponse::empty());
     }
-}
-
-fn spawn_user_input_timeout(
-    request_id: AppUserInputRequestId,
-    pending_user_inputs: PendingUserInputResponders,
-    events: AppEventPublisher,
-    timeout: Duration,
-) {
-    tokio::spawn(async move {
-        tokio::time::sleep(timeout).await;
-        let _ = resolve_pending_user_input(
-            &pending_user_inputs,
-            &events,
-            &request_id,
-            UserInputResponse::empty(),
-        )
-        .await;
-    });
 }
 
 /// Доставляет уже опубликованное решение tool-у либо удаляет запрос и

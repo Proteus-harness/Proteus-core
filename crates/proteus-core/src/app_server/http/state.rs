@@ -170,8 +170,11 @@ impl HttpAppState {
         &self,
         session_dir: &Path,
     ) -> Option<AppServerHandle> {
-        let key = session_key(session_dir.to_path_buf());
-        self.session_servers.lock().await.get(&key).cloned()
+        self.server_for_key(&session_key_ref(session_dir)).await
+    }
+
+    async fn server_for_key(&self, key: &Path) -> Option<AppServerHandle> {
+        self.session_servers.lock().await.get(key).cloned()
     }
 
     pub(super) async fn all_servers(&self) -> Vec<AppServerHandle> {
@@ -188,15 +191,11 @@ impl HttpAppState {
     }
 
     pub(super) async fn emit_session_activity_for_dir(&self, session_dir: &Path) {
-        let Some(server) = self.server_for_session_dir(session_dir).await else {
-            return;
-        };
-        publish_activity(
-            &self.activity_events,
-            &server,
-            session_key(session_dir.to_path_buf()),
-        )
-        .await;
+        // Label the publication with the same key that selected the server.
+        let key = session_key_ref(session_dir);
+        if let Some(server) = self.server_for_key(&key).await {
+            publish_activity(&self.activity_events, &server, key.into_owned()).await;
+        }
     }
 
     pub(super) async fn emit_session_activity_for_server(&self, server: &AppServerHandle) {

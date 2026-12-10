@@ -39,7 +39,16 @@ async fn quota_endpoint_requires_auth_and_distinguishes_unsupported() {
 }
 
 #[test]
-fn pending_analysis_keeps_storage_without_a_live_session_owner() {
+fn pending_journal_reads_keep_storage_without_a_live_session_owner() {
+    let routes = ["/analysis", "/usage", "/usage/latest"];
+    let retained = routes.map(pending_journal_read_retains_owner);
+    assert_eq!(
+        retained, [false; 3],
+        "retained session owners for {routes:?}"
+    );
+}
+
+fn pending_journal_read_retains_owner(route: &str) -> bool {
     use crate::{
         contracts::ExecutionAttribution,
         core::{JournalEntry, TurnOpened},
@@ -77,7 +86,12 @@ fn pending_analysis_keeps_storage_without_a_live_session_owner() {
                 .unwrap();
             let journal = store.journal_path();
             let before = std::fs::read(&journal).unwrap();
-            let uri = session_uri(&format!("/analysis?turn_id={turn}"), &server);
+            let route_with_query = if route == "/analysis" {
+                format!("{route}?turn_id={turn}")
+            } else {
+                route.to_owned()
+            };
+            let uri = session_uri(&route_with_query, &server);
             let session_dir = server.session_dir_path().unwrap();
             let owner = Arc::downgrade(&server.inner);
             let expected = route_request(state.clone(), authed_get_request(&uri))
@@ -85,7 +99,9 @@ fn pending_analysis_keeps_storage_without_a_live_session_owner() {
                 .unwrap();
             assert_eq!(expected.status(), StatusCode::OK);
             let expected = response_bytes(expected).await;
-            assert!(String::from_utf8_lossy(&expected).contains("synthetic analysis"));
+            if route == "/analysis" {
+                assert!(String::from_utf8_lossy(&expected).contains("synthetic analysis"));
+            }
 
             let (ready, waiting) = tokio::sync::oneshot::channel();
             let (release, held) = tokio::sync::oneshot::channel::<()>();
@@ -123,8 +139,8 @@ fn pending_analysis_keeps_storage_without_a_live_session_owner() {
             assert_eq!(response_bytes(cold).await, expected);
             assert!(state.server_for_session_dir(&session_dir).await.is_none());
             assert_eq!(std::fs::read(journal).unwrap(), before);
-            assert!(!retained, "pending analysis retained the removed session");
-        });
+            retained
+        })
 }
 
 #[tokio::test]
@@ -248,6 +264,7 @@ async fn route_inspect_topology_returns_json_and_mermaid() {
     .expect("assembly plan response");
     assert_eq!(response.status(), StatusCode::OK);
     let body = response_bytes(response).await;
+    assert_eq!(body.as_ref(), serde_json::to_vec(&plan).unwrap());
     let plan: Value = serde_json::from_slice(&body).expect("assembly plan JSON");
     assert_eq!(plan["schema_version"], 4);
     assert_eq!(plan["hooks"], json!([]));

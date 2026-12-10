@@ -20,12 +20,12 @@ impl RequestShaper {
                 request.model.model
             );
         }
-        if request
-            .messages
-            .iter()
-            .flat_map(|m| &m.parts)
-            .any(|part| matches!(part.payload, super::ContentPart::Image { .. }))
-            && !capabilities.supports_image_input
+        if !capabilities.supports_image_input
+            && request
+                .messages
+                .iter()
+                .flat_map(|m| &m.parts)
+                .any(|part| matches!(part.payload, super::ContentPart::Image { .. }))
         {
             bail!(
                 "model '{}' does not support image input",

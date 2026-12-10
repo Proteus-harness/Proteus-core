@@ -128,7 +128,10 @@ async fn read(state: &HttpAppState, path: &str, query: Option<&str>) -> Result<H
                     StatusCode::OK,
                     &session_summaries(state, Some(server.cwd_path().to_path_buf())).await?,
                 ),
-                "/inspect/plan" => json_response(StatusCode::OK, &server.assembly_plan().await),
+                "/inspect/plan" => {
+                    let snapshot = server.runtime.snapshot().await;
+                    json_response(StatusCode::OK, &snapshot.assembly_plan)
+                }
                 path => {
                     let snapshot = server.topology_snapshot().await;
                     match path {

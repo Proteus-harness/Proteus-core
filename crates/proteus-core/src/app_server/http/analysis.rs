@@ -78,11 +78,12 @@ fn project(
     let mut unsettled_indices = HashMap::new();
     let mut missing_requested = requested;
     // Build the catalogue while dropping payloads unrelated to the selected turn.
-    records.retain(|record| {
+    records.retain_mut(|record| {
         let Some(turn_id) = record.turn_id else {
             return false;
         };
-        match &record.entry {
+        let selected = Some(turn_id) == selected_id;
+        match &mut record.entry {
             // Already validated; analysis never renders these context payloads
             // or history mutations without a visible compaction report.
             JournalEntry::ContextRequestRecorded(_) | JournalEntry::ContextResponseRecorded(_) => {
@@ -97,7 +98,7 @@ fn project(
                 turns.push(AppAnalysisTurn {
                     turn_id,
                     number: turns.len() + 1,
-                    prompt_preview: prompt_preview(&opened.task.text),
+                    prompt_preview: prompt_preview(&mut opened.task.text, selected),
                     started_at_ms: record.timestamp_ms,
                     finished_at_ms: None,
                     status: AppAnalysisTurnStatus::Unsettled,
@@ -116,7 +117,7 @@ fn project(
             }
             _ => {}
         }
-        Some(turn_id) == selected_id
+        selected
     });
     if missing_requested.is_some() {
         return Err(anyhow!("requested turn does not belong to this session"));
@@ -133,7 +134,7 @@ fn project(
     })
 }
 
-fn prompt_preview(text: &str) -> String {
+fn prompt_preview(text: &mut String, selected: bool) -> String {
     const LIMIT: usize = 180;
     // Keep the scalar limit, but copy the original UTF-8 instead of encoding
     // each character into a growing string.
@@ -144,7 +145,13 @@ fn prompt_preview(text: &str) -> String {
             .nth(LIMIT)
             .map_or(text.len(), |(end, _)| end)
     };
-    text[..end].to_owned()
+    // Other turns lose their records below. Reuse a complete preview without
+    // retaining spare capacity or taking text needed by the selected detail.
+    if !selected && end == text.len() && end == text.capacity() {
+        std::mem::take(text)
+    } else {
+        text[..end].to_owned()
+    }
 }
 
 fn turn_details(records: Vec<JournalRecord>, turn_id: TurnId) -> Result<AppTurnAnalysis> {

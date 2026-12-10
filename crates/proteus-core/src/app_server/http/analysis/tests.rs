@@ -157,10 +157,13 @@ async fn cold_analysis_preserves_historical_inputs_failures_and_unknown_effects(
     );
     let report = read(Some(&query)).await.unwrap();
     assert_eq!(report.turns.len(), 2);
+    assert_eq!(report.turns[0].prompt_preview, "original");
+    assert_eq!(report.turns[1].prompt_preview, "new config");
     assert_eq!(report.turns[0].status, AppAnalysisTurnStatus::Error);
     assert_eq!(report.turns[1].status, AppAnalysisTurnStatus::Success);
     let selected = report.selected.unwrap();
     assert_eq!(selected.turn_id, first);
+    assert_eq!(selected.task.text, "original");
     assert_eq!(selected.config_snapshot["profile_name"], "original");
     assert_eq!(selected.module_epoch, 3);
     assert_eq!(selected.error.as_deref(), Some("root failure"));
@@ -204,7 +207,9 @@ async fn cold_analysis_preserves_historical_inputs_failures_and_unknown_effects(
     )))
     .await
     .unwrap();
-    assert_eq!(latest.selected.unwrap().turn_id, second);
+    let latest = latest.selected.unwrap();
+    assert_eq!(latest.turn_id, second);
+    assert_eq!(latest.task.text, "new config");
     assert!(
         read(Some(
             &query.replace(&first.to_string(), &new_turn_id().to_string())

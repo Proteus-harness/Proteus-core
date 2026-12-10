@@ -99,7 +99,7 @@ impl TranscriptRows {
         text: &str,
         timestamp_ms: Option<i64>,
     ) {
-        if text.trim().is_empty() {
+        if text.trim_start().is_empty() {
             return;
         }
         if let Some(index) = self.reasoning_rows.get(&message_id) {
@@ -149,14 +149,15 @@ impl TranscriptRows {
     }
 
     fn shift_inserted_suffix(&mut self, start: usize) {
-        if start < self.tool_rows_end {
+        let tool_end = self.tool_rows_end;
+        if start < tool_end {
             self.tool_rows_end += 1;
         }
         let moved = self.rows.len() - start;
         let indexed = self.latest_tools.len() + self.reasoning_rows.len() + self.answer_rows.len();
         if moved <= 16
             && indexed >= (moved * 8).max(64)
-            && self.rows[start..]
+            && self.rows[start..tool_end.max(start)]
                 .iter()
                 .filter_map(|row| row.tool.as_ref())
                 .all(|tool| tool.call_id.len() <= 128)
@@ -179,16 +180,19 @@ impl TranscriptRows {
             }
             return;
         }
-        for position in self
-            .latest_tools
-            .values_mut()
-            .chain(self.reasoning_rows.values_mut())
-            .chain(self.answer_rows.values_mut())
-        {
+        let shift = |position: &mut usize| {
             if *position >= start {
                 *position += 1;
             }
+        };
+        // When the insertion follows every tool card, their indexes cannot move.
+        if start < tool_end {
+            self.latest_tools.values_mut().for_each(shift);
         }
+        self.reasoning_rows
+            .values_mut()
+            .chain(self.answer_rows.values_mut())
+            .for_each(shift);
     }
 
     pub(super) fn tool_cards_mut(

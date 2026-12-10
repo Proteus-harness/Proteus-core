@@ -68,17 +68,30 @@ impl RemoteSessionStore {
             session_id,
             parent_session_id,
         })?;
-        let mut store = Self::from_descriptor(service, response)?;
+        let mut store = Self::from_descriptor(service, Self::session_descriptor(response)?);
         store.created_root = Some(root);
         Ok(store)
     }
 
     pub fn open(service: StorageService, path: PathBuf) -> Result<Self> {
-        let response = service.execute_blocking(Request::Open { path })?;
-        Self::from_descriptor(service, response)
+        let descriptor = Self::open_descriptor(&service, path)?;
+        Ok(Self::from_descriptor(service, descriptor))
     }
 
-    fn from_descriptor(service: StorageService, response: Response) -> Result<Self> {
+    /// Locate a saved session without joining its live writer/publication state.
+    pub(crate) fn location(service: StorageService, path: PathBuf) -> Result<(SessionId, PathBuf)> {
+        let descriptor = Self::open_descriptor(&service, path)?;
+        Ok((descriptor.session.session_id, descriptor.workspace_path))
+    }
+
+    fn open_descriptor(
+        service: &StorageService,
+        path: PathBuf,
+    ) -> Result<StorageSessionDescriptor> {
+        Self::session_descriptor(service.execute_blocking(Request::Open { path })?)
+    }
+
+    fn session_descriptor(response: Response) -> Result<StorageSessionDescriptor> {
         let Response::Session { descriptor } = response else {
             bail!("storage returned an unexpected session response")
         };
@@ -86,12 +99,16 @@ impl RemoteSessionStore {
             descriptor.local_path.is_some(),
             "this client requires a session display locator"
         );
-        Ok(Self {
+        Ok(descriptor)
+    }
+
+    fn from_descriptor(service: StorageService, descriptor: StorageSessionDescriptor) -> Self {
+        Self {
             handles: writer::shared_handles(&service, &descriptor.session),
             service,
             descriptor,
             created_root: None,
-        })
+        }
     }
 
     pub fn session_dir(&self) -> &Path {
@@ -139,17 +156,16 @@ impl RemoteSessionStore {
     }
 
     pub async fn usage_snapshot(&self) -> Result<proteus_contracts::domain::SessionUsageSnapshot> {
-        self.project_usage(|usage| usage.into_owned()).await
+        self.clone().project_usage(|usage| usage.into_owned()).await
     }
 
     pub(crate) async fn project_usage<T: Send + 'static>(
-        &self,
+        self,
         project: impl FnOnce(std::borrow::Cow<'_, proteus_contracts::domain::SessionUsageSnapshot>) -> T
         + Send
         + 'static,
     ) -> Result<T> {
-        let store = self.clone();
-        tokio::task::spawn_blocking(move || store.project_usage_blocking(project)).await?
+        tokio::task::spawn_blocking(move || self.project_usage_blocking(project)).await?
     }
 
     pub(crate) fn read_blob_by_hash(&self, sha256: String, max_bytes: u64) -> Result<Vec<u8>> {

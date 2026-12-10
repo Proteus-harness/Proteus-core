@@ -137,15 +137,20 @@ impl super::AppServerHandle {
         };
         if matches!(catalog, CatalogScope::Local) {
             let snapshot = snapshot.clone();
-            let mut providers = config
-                .providers
-                .values()
-                .map(|profile| profile.provider.clone())
-                .collect::<std::collections::BTreeSet<_>>();
-            providers.extend(model_ref.iter().map(|model| model.provider.clone()));
+            let active_provider = model_ref.as_ref().map(|model| model.provider.clone());
             let _ = tokio::task::spawn_blocking(move || {
+                let mut providers = std::collections::BTreeSet::new();
+                providers.extend(
+                    snapshot
+                        .assembly_plan
+                        .config()
+                        .providers
+                        .values()
+                        .map(|profile| profile.provider.as_str())
+                        .chain(active_provider.as_deref()),
+                );
                 for provider in providers {
-                    snapshot.registry.preload_model_catalog(&provider);
+                    snapshot.registry.preload_model_catalog(provider);
                 }
             })
             .await;
@@ -165,17 +170,10 @@ impl super::AppServerHandle {
             CatalogScope::Local | CatalogScope::Cached => {
                 let (local, inactive) = local_model_options(config, &model_ref, &reasoning);
                 let inactive = cached_inactive_model_options(inactive, last_catalog);
-                match model_ref.as_ref().and_then(|model| {
-                    snapshot
-                        .registry
-                        .cached_model_catalog(&model.provider)
-                        .or_else(|| {
-                            snapshot
-                                .registry
-                                .last_model_catalog(&model.provider)
-                                .map(Some)
-                        })
-                }) {
+                match model_ref
+                    .as_ref()
+                    .and_then(|model| snapshot.registry.model_catalog_for_display(&model.provider))
+                {
                     Some(active) => (
                         selection_summary(config, &model_ref, &reasoning, Ok(active)),
                         inactive,

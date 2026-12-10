@@ -101,29 +101,28 @@ fn validating_stream(
     mut stream: ModelEventStream,
     validation: ModelResponseValidationContext<'static>,
 ) -> ModelEventStream {
-    Box::pin(async_stream::try_stream! {
-        let mut terminal_seen = false;
-        while let Some(item) = stream.next().await {
-            let event = item?;
+    Box::pin(async_stream::stream! {
+        let terminal = loop {
+            let event = match stream.next().await {
+                Some(Ok(event)) => event,
+                Some(Err(error)) => break Err(error),
+                None => break Err(anyhow!("model stream ended without Response event")),
+            };
             match &event {
                 ModelStreamEvent::Response { response } => {
-                    validation.validate_response(response)
-                        .map_err(|error| anyhow!("model protocol error: {error}"))?;
-                    terminal_seen = true;
-                    yield event;
-                    break;
+                    if let Err(error) = validation.validate_response(response) {
+                        break Err(anyhow!("model protocol error: {error}"));
+                    }
+                    break Ok(event);
                 }
-                ModelStreamEvent::Error { .. } => {
-                    terminal_seen = true;
-                    yield event;
-                    break;
-                }
-                _ => yield event,
+                ModelStreamEvent::Error { .. } => break Ok(event),
+                _ => yield Ok(event),
             }
-        }
-        if !terminal_seen {
-            Err(anyhow!("model stream ended without Response event"))?;
-        }
+        };
+        // A reader may keep this wrapper without polling again after its terminal item.
+        drop(stream);
+        drop(validation);
+        yield terminal;
     })
 }
 
@@ -313,6 +312,28 @@ mod tests {
         assert!(response.messages[0].parts.is_empty());
         assert_eq!(response.finish_reason, FinishReason::Stop);
         assert_eq!(response.end_turn, Some(false));
+    }
+
+    #[tokio::test]
+    async fn terminal_response_releases_adapter_before_the_reader_polls_again() {
+        let owner = Arc::new(());
+        let held = Arc::downgrade(&owner);
+        let events = stream::iter([Ok(ModelStreamEvent::Response {
+            response: final_response(),
+        })])
+        .inspect(move |_| {
+            let _ = &owner;
+        });
+        let request = sample_request();
+        let validation = ModelResponseValidationContext::from_request(&request).into_owned();
+        let mut stream = validating_stream(Box::pin(events), validation);
+
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap(),
+            ModelStreamEvent::Response { .. }
+        ));
+        assert!(held.upgrade().is_none());
+        assert!(stream.next().await.is_none());
     }
 
     #[tokio::test]

@@ -13,12 +13,13 @@ fn json_bytes(value: &impl serde::Serialize) -> usize {
     crate::json_size::encoded_len(value, usize::MAX).unwrap_or_default()
 }
 
-// Null is the canonical default metadata; its JSON representation is literal.
-fn metadata_bytes(value: &Value) -> usize {
-    if value.is_null() {
-        NULL_JSON_BYTES
-    } else {
-        json_bytes(value)
+// Common empty metadata and argument containers have fixed compact JSON sizes.
+fn value_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null => NULL_JSON_BYTES,
+        Value::Object(fields) if fields.is_empty() => b"{}".len(),
+        Value::Array(items) if items.is_empty() => b"[]".len(),
+        _ => json_bytes(value),
     }
 }
 
@@ -61,7 +62,7 @@ pub(crate) fn summarize_context_history(messages: &[CanonicalMessage]) -> AppCon
     summary.messages = messages.len();
     let mut bytes = 0usize;
     for message in messages {
-        bytes += metadata_bytes(&message.metadata) + 4;
+        bytes += value_bytes(&message.metadata) + 4;
         note_role(&mut summary, &message.role);
         for part in &message.parts {
             match &part.payload {
@@ -78,20 +79,20 @@ pub(crate) fn summarize_context_history(messages: &[CanonicalMessage]) -> AppCon
                             .map(|path| path_display_bytes(path))
                             .unwrap_or_default()
                         + chunk.content.len()
-                        + metadata_bytes(&chunk.metadata);
+                        + value_bytes(&chunk.metadata);
                 }
                 ContentPart::FileRef { path, content } => {
                     bytes +=
                         path_display_bytes(path) + content.as_deref().unwrap_or_default().len();
                 }
                 ContentPart::ToolCall { call } => {
-                    bytes += call.name.len() + json_bytes(&call.args);
+                    bytes += call.name.len() + value_bytes(&call.args);
                 }
                 ContentPart::ToolResult { result } => {
                     summary.tool_results += 1;
                     bytes += result.output.len()
                         + result.error.as_deref().unwrap_or_default().len()
-                        + metadata_bytes(&result.metadata)
+                        + value_bytes(&result.metadata)
                         + result.content.iter().map(json_bytes).sum::<usize>();
                 }
                 ContentPart::Patch { patch } => {
