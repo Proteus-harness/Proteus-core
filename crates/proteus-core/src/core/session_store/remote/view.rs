@@ -376,18 +376,32 @@ impl RemoteSessionStore {
         Ok(project(Cow::Owned(usage)))
     }
 
-    /// An automatic UI read may only use a projection already verified for
-    /// this source. A cache miss does not acquire a writer or scan the log.
+    /// An open session can reuse its published report while a turn appends to
+    /// the journal. A closed session still verifies the saved report's source.
     pub(crate) async fn project_cached_usage<T: Send + 'static>(
         &self,
+        last_published: bool,
         project: impl FnOnce(Option<Cow<'_, SessionUsageSnapshot>>) -> T + Send + 'static,
     ) -> Result<T> {
         let store = self.clone();
         Ok(
-            tokio::task::spawn_blocking(move || match store.fresh_read_usage() {
-                Some(FreshUsage::Publishing(usage)) => project(Some(Cow::Borrowed(&usage))),
-                Some(FreshUsage::Saved(usage)) => project(Some(Cow::Owned(usage))),
-                None => project(None),
+            tokio::task::spawn_blocking(move || {
+                let usage = if last_published {
+                    cache::header(&store)
+                        .map(|header| FreshUsage::Saved(header.usage))
+                        .or_else(|| {
+                            store.publishing_transcript(None).map(|pending| {
+                                FreshUsage::Publishing(pending.usage.clone())
+                            })
+                        })
+                } else {
+                    store.fresh_read_usage()
+                };
+                match usage {
+                    Some(FreshUsage::Publishing(usage)) => project(Some(Cow::Borrowed(&usage))),
+                    Some(FreshUsage::Saved(usage)) => project(Some(Cow::Owned(usage))),
+                    None => project(None),
+                }
             })
             .await?,
         )

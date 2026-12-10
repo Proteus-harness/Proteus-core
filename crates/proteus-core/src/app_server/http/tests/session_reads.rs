@@ -1,5 +1,90 @@
 use super::*;
 
+#[tokio::test]
+async fn live_usage_endpoints_reuse_the_published_report_when_journal_advances() {
+    use crate::{
+        contracts::{ExecutionAttribution, ModelCallOrigin, OperationOwner},
+        core::JournalEntry,
+        domain::{ModelRef, new_exchange_id, new_execution_id},
+        model_standard::{CanonicalModelRequest, CanonicalModelResponse, FinishReason, TokenUsage},
+    };
+    use proteus_contracts::storage::journal::{
+        ModelRequestRecorded, ModelResponseOutcome, ModelResponseRecorded,
+    };
+
+    let (state, server, _root) = test_state().await;
+    let store = server.runtime.session_store().unwrap();
+    let attribution = ExecutionAttribution::detached(new_execution_id());
+    let exchange_id = new_exchange_id();
+    let request = CanonicalModelRequest::new(ModelRef::new("fixture", "metered"), vec![]);
+    let response = CanonicalModelResponse::from_messages(vec![], vec![], FinishReason::Stop)
+        .with_usage(TokenUsage::new(41, 7));
+    store
+        .append_execution_journal_entry(
+            attribution,
+            JournalEntry::ModelRequestRecorded(ModelRequestRecorded {
+                owner: OperationOwner::Workflow,
+                exchange_id,
+                origin: ModelCallOrigin::Direct,
+                request,
+            }),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    store
+        .append_execution_journal_entry(
+            attribution,
+            JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
+                exchange_id,
+                outcome: ModelResponseOutcome::Response { response },
+            }),
+        )
+        .await
+        .unwrap();
+
+    let report = store.usage_snapshot().await.unwrap();
+    assert_eq!(report.requests.len(), 1);
+    assert_eq!(report.requests[0].usage.as_ref().unwrap().output_tokens, 7);
+    let projected = store.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::app_server::read_model::project_completed_transcript(&projected)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    store
+        .append_history(
+            crate::domain::new_thread_id(),
+            None,
+            &[crate::model_standard::CanonicalMessage::text(
+                crate::model_standard::MessageRole::User,
+                "next message after the display checkpoint",
+            )],
+        )
+        .await
+        .unwrap();
+
+    for endpoint in ["/usage", "/usage/latest"] {
+        let uri = format!("{}&source=cache", session_uri(endpoint, &server));
+        let response = route_request(state.clone(), authed_get_request(&uri))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(&response_bytes(response).await).unwrap();
+        let row = &body["requests"][0];
+        assert_eq!(row["usage"]["output_tokens"], 7);
+        if endpoint == "/usage" {
+            assert_eq!(row["usage"]["input_tokens"], 41);
+        } else {
+            assert!(
+                row["finished_at_ms"].as_i64().unwrap() > row["started_at_ms"].as_i64().unwrap()
+            );
+        }
+    }
+    server.shutdown().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn streamed_resume_admits_a_cold_session_and_recovers_history() {

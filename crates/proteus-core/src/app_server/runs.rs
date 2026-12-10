@@ -443,6 +443,22 @@ impl AppServerHandle {
         Ok(SendDispatch::Started(rx))
     }
 
+    pub(super) async fn usage_publication_pending(&self) -> bool {
+        if self
+            .display_refresh
+            .as_ref()
+            .is_some_and(|refresh| refresh.borrow().is_none())
+        {
+            return true;
+        }
+        let runs = self.runs.lock().await;
+        runs.cleanup.is_some()
+            || runs
+                .active
+                .as_ref()
+                .is_some_and(|run| run.info.status == AppRunStatus::Canceled)
+    }
+
     async fn publish_canceled_run(&self, error: String) {
         let mut runs = self.runs.lock().await;
         let run = runs

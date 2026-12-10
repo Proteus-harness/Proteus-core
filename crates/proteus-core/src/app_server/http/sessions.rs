@@ -312,6 +312,9 @@ async fn project_usage_json<T: Send + 'static>(
     let opened;
     let store = match &live {
         Some(server) => {
+            if cache_only && server.usage_publication_pending().await {
+                return Ok(project(None));
+            }
             if !cache_only
                 && server
                     .display_refresh
@@ -333,7 +336,7 @@ async fn project_usage_json<T: Send + 'static>(
         }
     };
     match store {
-        Some(store) if cache_only => store.project_cached_usage(project).await,
+        Some(store) if cache_only => store.project_cached_usage(live.is_some(), project).await,
         Some(store) => store.project_usage(move |usage| project(Some(usage))).await,
         None => Ok(project(None)),
     }
