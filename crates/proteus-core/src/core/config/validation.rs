@@ -14,6 +14,15 @@ impl AppConfig {
         self.validate_module_config_slots()?;
         self.modules.validate_hooks()?;
         self.validate_observers()?;
+        if let Some(id) = &self.agent_control.coordinator
+            && !self.components.values().any(|component| {
+                component.exports().any(|(slot, export, _)| {
+                    slot == proteus_contracts::contracts::agent_coordination::SLOT && export == id
+                })
+            })
+        {
+            bail!("unknown agent coordination export {id:?}");
+        }
         self.validate_commands()?;
         self.validate_behavior_modes()?;
         Ok(())
@@ -75,6 +84,7 @@ impl AppConfig {
                     | "context_provider"
                     | "model"
                     | "hook"
+                    | proteus_contracts::contracts::agent_coordination::SLOT
                     | proteus_contracts::contracts::domain_observer::DOMAIN_OBSERVER_SLOT
             ) {
                 continue;

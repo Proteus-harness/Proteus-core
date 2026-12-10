@@ -143,6 +143,9 @@ pub struct AgentControlConfig {
     pub surface: AgentControlSurface,
     #[serde(default)]
     pub roles: Vec<AgentProfileConfig>,
+    /// Optional approval-free scheduling choice for already eligible task batches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator: Option<String>,
     /// Resolved model presets in this source scope, available to agent calls.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_presets: BTreeMap<String, ProviderProfileConfig>,
@@ -168,6 +171,7 @@ impl Default for AgentControlConfig {
         Self {
             surface: AgentControlSurface::default(),
             roles: Vec::new(),
+            coordinator: None,
             model_presets: BTreeMap::new(),
             model_defaults: None,
             binary: None,

@@ -6,6 +6,7 @@
 //! per-invocation binding and model-facing tool facades remain private here.
 
 mod collaboration;
+pub(crate) mod coordination;
 mod history;
 mod mailbox;
 mod model_options;
@@ -59,6 +60,13 @@ pub struct AgentControlRuntime {
 
 impl AgentControlRuntime {
     pub fn from_config(config: &AgentControlConfig) -> Result<Self> {
+        Self::with_coordinator(config, None)
+    }
+
+    pub(crate) fn with_coordinator(
+        config: &AgentControlConfig,
+        coordinator: Option<coordination::TaskCoordinator>,
+    ) -> Result<Self> {
         let service = if config.roles.is_empty() {
             None
         } else {
@@ -66,6 +74,7 @@ impl AgentControlRuntime {
             Some(Arc::new(ProcessAgentControl::from_config(
                 config.clone(),
                 history_notifier,
+                coordinator,
             )?) as Arc<dyn AgentControl>)
         };
         Ok(Self {

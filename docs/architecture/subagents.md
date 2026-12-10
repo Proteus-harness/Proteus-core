@@ -241,12 +241,40 @@ restart. Собственные wire envelopes поверх A2A, дублиру�
 [исследовательский стенд](../../examples/research/a2a-sdk-probe/README.md),
 который не является новым runtime path или conformance gate Proteus.
 
+## Планирование Группы Задач
+
+По умолчанию Core запускает подряд идущие вызовы инструмента `task` параллельно,
+если все роли допускают совмещение. Профиль может выбрать процессный модуль,
+который сохраняет параллельный запуск или переводит допустимую группу
+в последовательный режим.
+
+```toml
+[agent_control]
+surface = "task"
+coordinator = "serial_queue"
+
+[components.coordinator]
+command = "/opt/proteus/serial-coordinator"
+
+[components.coordinator.exports.agent_coordination.serial_queue]
+```
+
+`agent_coordination/v1` получает через `schedule_tasks` объект `{"count": 2}`.
+Допустимы значения от 2 до 64. Ответом служит `"serial"` или `"parallel"`.
+Core проверяет пригодность ролей до вызова модуля. Компонент запускается
+отдельно при первом подходящем запросе. При ошибке, истечении секунды или
+превышении лимита группы Core запускает её последовательно. Отмена родительского
+хода прекращает дальнейший запуск. Модуль получает только размер группы.
+Проверка прав каждого инструмента, лимиты выполняемых задач и порядок
+результатов принадлежат Core.
+
 ## AssemblyPlan И Живая Карта
 
 `AssemblyPlan` фиксирует model-facing `agent_control.surface`, но AgentControl
 не является behavior slot и не имеет выбранного subagent runner-а. Role
-profiles и process bounds читаются из top-level `[agent_control]`; безопасное
-summary ролей не входит в JSON projection. Конкретные peers появляются
+profiles и process bounds читаются из top-level `[agent_control]`.
+План показывает выбранный экспорт `agent_coordination` среди компонентов.
+Конкретные peers появляются
 и исчезают во время работы и не являются частью статического плана.
 
 Живые экземпляры, их адреса, parent edges, mailbox и состояния относятся к

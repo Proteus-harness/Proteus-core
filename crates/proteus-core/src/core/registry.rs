@@ -1,6 +1,6 @@
 use std::{collections::HashMap, future::Future, path::PathBuf, sync::Arc};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 mod config_schemas;
 
@@ -324,7 +324,23 @@ impl RuntimeRegistry {
                 Some(id) => catalog.build_context(id, &build_ctx)?,
                 None => Arc::new(EmptyContextBuilder),
             };
-        let agent_control_runtime = AgentControlRuntime::from_config(&config.agent_control)?;
+        let coordinator = config
+            .agent_control
+            .coordinator
+            .as_ref()
+            .map(|id| {
+                let export = catalog
+                    .agent_coordinators
+                    .get(id)
+                    .with_context(|| format!("unknown agent coordination export {id:?}"))?;
+                Ok::<_, anyhow::Error>(super::agent_control::coordination::TaskCoordinator::new(
+                    export.clone(),
+                    cwd.to_path_buf(),
+                ))
+            })
+            .transpose()?;
+        let agent_control_runtime =
+            AgentControlRuntime::with_coordinator(&config.agent_control, coordinator)?;
         let agent_control = agent_control_runtime.service();
         let surface = catalog.build_tools(config, cwd, &addons.skills, &addons.servers)?;
         let mut tools = surface.tools;

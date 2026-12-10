@@ -23,7 +23,7 @@ pub(super) fn task_tool_spec(roles: &[AgentProfile], timeout_ms: u64) -> ToolSpe
         role_description.push_str(&role.description);
     }
     let concurrency_line = if roles.iter().any(is_parallel_eligible) {
-        "Several task calls issued in one reply run concurrently when every requested role is parallel-safe or worktree-isolated (marked in the role list); use that for independent research or independent isolated changes. Any other combination runs sequentially."
+        "Several task calls issued in one reply may run concurrently when every requested role is parallel-safe or worktree-isolated (marked in the role list). Use concurrent calls for independent research or independent isolated changes. Other combinations run sequentially."
     } else {
         "Tasks run sequentially; start another task only after the current delegated work has returned."
     };

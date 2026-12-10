@@ -1,7 +1,9 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use anyhow::{Result, bail};
-use proteus_contracts::contracts::domain_observer::DOMAIN_OBSERVER_SLOT;
+use proteus_contracts::contracts::{
+    agent_coordination::SLOT as AGENT_COORDINATION_SLOT, domain_observer::DOMAIN_OBSERVER_SLOT,
+};
 use proteus_contracts::standard_process_authority::{
     PROCESS_CONTRACT_AUTHORITIES, current_process_contract_authority,
 };
@@ -43,10 +45,17 @@ impl ModuleCatalog {
             let observer = component
                 .exports()
                 .all(|(slot, _, _)| slot == DOMAIN_OBSERVER_SLOT);
+            let coordinator = component
+                .exports()
+                .all(|(slot, _, _)| slot == AGENT_COORDINATION_SLOT);
             let launch = if observer {
                 component
                     .clone()
                     .with_handshake_timeout_cap(crate::domain_observers::OBSERVER_CALL_MS)
+            } else if coordinator {
+                component.clone().with_handshake_timeout_cap(
+                    crate::core::agent_control::coordination::COORDINATOR_TIMEOUT_MS,
+                )
             } else {
                 component.clone()
             };
@@ -65,7 +74,7 @@ impl ModuleCatalog {
             }
             // Standalone listeners have their own lifetime and must not be
             // started by chat component and settings discovery.
-            if !observer {
+            if !observer && !coordinator {
                 self.components.push(launcher);
             }
         }
@@ -116,6 +125,9 @@ impl ModuleCatalog {
             "context_provider" => self.process_context_providers.push(export),
             DOMAIN_OBSERVER_SLOT => {
                 self.domain_observers.insert(module_id, export);
+            }
+            AGENT_COORDINATION_SLOT => {
+                self.agent_coordinators.insert(module_id, export);
             }
             "context" => {
                 ensure_process_id_is_free(self, slot::CONTEXT, &module_id)?;
@@ -185,14 +197,12 @@ fn validate_component_shapes(config: &AppConfig) -> Result<()> {
     let mut exports = BTreeSet::new();
     for (component_id, component) in &config.components {
         component.validate_for(component_id, &format!("components.{component_id}"))?;
-        if component
-            .exports()
-            .any(|(slot, _, _)| slot == DOMAIN_OBSERVER_SLOT)
-            && component
-                .exports()
-                .any(|(slot, _, _)| slot != DOMAIN_OBSERVER_SLOT)
-        {
-            bail!("domain observer component {component_id:?} requires its own process");
+        for dedicated in [DOMAIN_OBSERVER_SLOT, AGENT_COORDINATION_SLOT] {
+            if component.exports().any(|(slot, _, _)| slot == dedicated)
+                && component.exports().any(|(slot, _, _)| slot != dedicated)
+            {
+                bail!("{dedicated} component {component_id:?} requires its own process");
+            }
         }
         for (slot, module_id, _) in component.exports() {
             if !exports.insert((slot, module_id)) {

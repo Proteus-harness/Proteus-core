@@ -6,7 +6,9 @@ use std::{
 
 use anyhow::{Result, bail};
 use proteus_contracts::{
-    contracts::domain_observer::DOMAIN_OBSERVER_SLOT,
+    contracts::{
+        agent_coordination::SLOT as AGENT_COORDINATION_SLOT, domain_observer::DOMAIN_OBSERVER_SLOT,
+    },
     standard_process_authority::current_process_contract_authority,
 };
 
@@ -325,6 +327,10 @@ fn build_components<'a>(
                         if config.modules.hooks.iter().any(|id| id == module_id) {
                             AssemblyExportUse::Included
                         } else { AssemblyExportUse::Available }
+                    } else if slot == AGENT_COORDINATION_SLOT
+                        && config.agent_control.coordinator.as_deref() == Some(module_id)
+                    {
+                        AssemblyExportUse::Selected
                     } else if slot == DOMAIN_OBSERVER_SLOT {
                         if config.app_server.standalone_operations.as_ref().is_some_and(|settings| {
                             settings.observers.values().any(|listeners| listeners.iter().any(|id| id == module_id))

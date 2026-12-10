@@ -4,6 +4,7 @@
 //! adapters. Core wires these traits through the registry.
 
 pub mod agent_control;
+pub mod agent_coordination;
 pub mod approval_policy;
 pub mod approval_transport;
 pub mod compaction_validation;

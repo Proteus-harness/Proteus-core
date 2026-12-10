@@ -430,6 +430,11 @@ impl WorkspaceInfo {
 pub trait AgentControl: Send + Sync {
     fn profiles(&self) -> Vec<AgentProfile>;
 
+    /// May narrow an already eligible task batch to serial execution.
+    async fn permits_task_parallelism(&self, _count: usize) -> bool {
+        true
+    }
+
     async fn run(
         &self,
         request: AgentControlRequest,

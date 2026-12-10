@@ -23,7 +23,7 @@ use crate::{
 
 use super::{
     ToolOrchestrator,
-    agent_control::{TASK_TOOL, calls_are_parallel_eligible},
+    agent_control::{TASK_TOOL, calls_are_parallel_eligible, owns_tool_source},
     model_call_scope::with_model_call_origin,
 };
 
@@ -399,16 +399,25 @@ async fn execute_tool_batch(
             while queue.peek().is_some_and(|call| call.name == TASK_TOOL) {
                 group.push(queue.next().expect("peeked task call"));
             }
-            if calls_are_parallel_eligible(
-                &group,
-                &host
-                    .ctx
-                    .agent()
-                    .ok()
-                    .and_then(|ctx| ctx.agent_control.as_ref())
-                    .map(|control| control.profiles())
-                    .unwrap_or_default(),
-            ) {
+            let mut parallel = false;
+            if let Some(control) = host
+                .ctx
+                .agent()
+                .ok()
+                .and_then(|ctx| ctx.agent_control.as_ref())
+                && calls_are_parallel_eligible(&group, &control.profiles())
+            {
+                let delegated_batch = specs.iter().any(|spec| spec.name == TASK_TOOL)
+                    && host
+                        .ctx
+                        .execution()
+                        .tools
+                        .entry(TASK_TOOL)
+                        .is_some_and(|entry| owns_tool_source(&entry.source));
+                parallel = !delegated_batch || control.permits_task_parallelism(group.len()).await;
+            }
+            host.ensure_active()?;
+            if parallel {
                 let outputs = futures_util::future::join_all(
                     group
                         .into_iter()

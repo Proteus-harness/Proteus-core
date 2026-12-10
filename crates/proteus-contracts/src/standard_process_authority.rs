@@ -74,6 +74,16 @@ pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
         required_features: NO_PROTOCOL_FEATURES,
     },
     ProcessContractAuthority {
+        slot: crate::contracts::agent_coordination::SLOT,
+        contract_version: crate::contracts::agent_coordination::CONTRACT_VERSION,
+        composition: ProcessModuleComposition::SelectOne,
+        module_methods: &[crate::contracts::agent_coordination::SCHEDULE_TASKS_METHOD],
+        module_method_features: &[],
+        host_methods: NO_HOST_METHODS,
+        host_features: NO_PROTOCOL_FEATURES,
+        required_features: NO_PROTOCOL_FEATURES,
+    },
+    ProcessContractAuthority {
         slot: "session_storage",
         contract_version: crate::contracts::PROCESS_SESSION_STORAGE_CONTRACT_VERSION,
         composition: ProcessModuleComposition::SelectOne,

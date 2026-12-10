@@ -57,6 +57,7 @@ use crate::{
 };
 
 use super::{
+    coordination::TaskCoordinator,
     history::{HistoryNotifier, HistoryRetention},
     mailbox::ChildMailbox,
     pending::PendingChildren,
@@ -72,6 +73,7 @@ use turn::{ChildEventForwarder, PeerTurnContext, TurnEnd, TurnTracker};
 
 pub(super) struct ProcessAgentControl {
     inner: Arc<RunnerInner>,
+    coordinator: Option<TaskCoordinator>,
 }
 
 struct RunnerInner {
@@ -108,6 +110,7 @@ impl ProcessAgentControl {
     pub(super) fn from_config(
         parsed: AgentControlConfig,
         history_notifier: HistoryNotifier,
+        coordinator: Option<TaskCoordinator>,
     ) -> Result<Self> {
         let remaining_depth = config::effective_depth_budget(parsed.max_depth)?;
         let profiles = build_agent_profiles(&parsed.roles)?;
@@ -132,6 +135,7 @@ impl ProcessAgentControl {
             .collect();
 
         Ok(Self {
+            coordinator,
             inner: Arc::new(RunnerInner {
                 profiles,
                 roles,
@@ -492,6 +496,13 @@ impl RunnerInner {
 impl AgentControl for ProcessAgentControl {
     fn profiles(&self) -> Vec<AgentProfile> {
         self.inner.profiles.clone()
+    }
+
+    async fn permits_task_parallelism(&self, count: usize) -> bool {
+        match &self.coordinator {
+            Some(coordinator) => coordinator.permits_parallelism(count).await,
+            None => true,
+        }
     }
 
     /// `run` = `spawn` + `wait`: turn ребёнка живёт detached-таской, поэтому
