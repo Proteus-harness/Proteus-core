@@ -36,6 +36,9 @@ mod catalog_cache;
 /// Metadata can be fetched independently of generation. Keep its deadline in
 /// the broker so timeout also cancels the invocation in the worker.
 const MODEL_METADATA_BUDGET: Duration = Duration::from_secs(5);
+// Desktop gives configuration requests a 30-second HTTP deadline. Leave
+// time for connection setup and the response around the remote lookup.
+const MODEL_DISCOVERY_BUDGET: Duration = Duration::from_secs(25);
 
 pub struct ProcessModel {
     client: Arc<ProcessExportClient>,
@@ -115,9 +118,13 @@ impl ProcessModel {
 }
 
 impl ProcessExportClient {
-    async fn start_model_metadata(&self, method: &str) -> Result<Option<InvocationHandle>> {
+    async fn start_model_metadata(
+        &self,
+        method: &str,
+        budget: Duration,
+    ) -> Result<Option<InvocationHandle>> {
         match self
-            .with_timeout_cap(MODEL_METADATA_BUDGET)
+            .with_timeout_cap(budget)
             .start(
                 method,
                 Value::Null,
@@ -132,10 +139,13 @@ impl ProcessExportClient {
     }
 
     /// Reads a catalog from the configured export without binding a model.
-    pub(crate) async fn model_catalog(&self) -> Result<Option<crate::contracts::ModelCatalog>> {
+    pub(crate) async fn model_catalog(
+        &self,
+        budget: Duration,
+    ) -> Result<Option<crate::contracts::ModelCatalog>> {
         let method = crate::contracts::PROCESS_MODEL_CATALOG_METHOD;
         let Some(mut handle) = self
-            .start_model_metadata(method)
+            .start_model_metadata(method, budget)
             .await
             .with_context(|| self.invocation_context(method))?
         else {
@@ -256,12 +266,16 @@ impl Model for ProcessModel {
     }
 
     async fn catalog(&self) -> Result<Option<crate::contracts::ModelCatalog>> {
-        self.client.model_catalog().await
+        self.client.model_catalog(MODEL_METADATA_BUDGET).await
     }
 
     async fn quota(&self) -> Result<Option<crate::contracts::ModelQuotaSnapshot>> {
         let method = crate::contracts::PROCESS_MODEL_QUOTA_METHOD;
-        let Some(mut handle) = self.client.start_model_metadata(method).await? else {
+        let Some(mut handle) = self
+            .client
+            .start_model_metadata(method, MODEL_METADATA_BUDGET)
+            .await?
+        else {
             return Ok(None);
         };
         let mut guard = CancelOnDrop(Some(handle.cancel_handle()));

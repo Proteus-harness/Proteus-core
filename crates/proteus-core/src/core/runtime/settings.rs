@@ -278,11 +278,55 @@ impl AgentRuntime {
         F: FnOnce(AppConfig, ModelRef, ReasoningConfig) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
+        self.apply_reasoning_effort(effort, None, commit).await
+    }
+
+    /// A client-supplied fallback is scoped to this model and runtime.
+    pub(crate) async fn set_default_reasoning_effort(
+        &self,
+        model: &ModelRef,
+        effort: String,
+    ) -> Result<()> {
+        self.apply_reasoning_effort(Some(effort), Some(model), |_, _, _| async { Ok(()) })
+            .await
+    }
+
+    async fn apply_reasoning_effort<F, Fut>(
+        &self,
+        effort: Option<String>,
+        default_for: Option<&ModelRef>,
+        commit: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(AppConfig, ModelRef, ReasoningConfig) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
         let _guard = self.services.reload_lock.lock().await;
         let admission = self.capture_execution_snapshot(None).await;
+        if let Some(model) = default_for
+            && (admission.model_ref.as_ref() != Some(model) || admission.reasoning.effort.is_some())
+        {
+            return Ok(());
+        }
         let snapshot = admission.runtime;
-        let catalog = match (admission.model_ref.as_ref(), effort.as_deref()) {
-            (Some(active), Some(effort)) => {
+        let catalog = match (admission.model_ref.as_ref(), effort.as_deref(), default_for) {
+            (Some(active), Some(effort), Some(_)) => {
+                let Some(catalog) = snapshot.registry.last_model_catalog(&active.provider) else {
+                    return Ok(());
+                };
+                if !catalog.models.iter().any(|entry| {
+                    entry.id == active.model
+                        && entry.default_reasoning_effort.is_none()
+                        && entry
+                            .reasoning_efforts
+                            .iter()
+                            .any(|option| option == effort)
+                }) {
+                    return Ok(());
+                }
+                Some(catalog)
+            }
+            (Some(active), Some(effort), None) => {
                 snapshot
                     .registry
                     .model_catalog_for_choice(&active.provider, false, |catalog| {
@@ -342,9 +386,11 @@ impl AgentRuntime {
             None => reasoning.effort = None,
         }
         let model = state.model_ref.clone();
-        let config = state.runtime.assembly_plan.config().clone();
+        let config = default_for
+            .is_none()
+            .then(|| state.runtime.assembly_plan.config().clone());
         drop(state);
-        if let Some(model) = model {
+        if let (Some(config), Some(model)) = (config, model) {
             commit(config, model, reasoning.clone()).await?;
         }
         self.services.execution_state.write().await.reasoning = reasoning;

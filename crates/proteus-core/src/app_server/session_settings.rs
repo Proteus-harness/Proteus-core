@@ -322,6 +322,27 @@ impl super::AppServerHandle {
             }
             return super::session_model::select(self, model).await;
         }
+        if update.id == "reasoning_effort" && update.value.is_object() {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct DefaultEffort {
+                model: ModelRef,
+                if_unset: String,
+            }
+            let choice: DefaultEffort = serde_json::from_value(update.value)
+                .map_err(|_| InvalidSessionSetting::absent(&update.id))?;
+            let effort = choice
+                .if_unset
+                .strip_prefix("effort:")
+                .filter(|effort| !effort.trim().is_empty())
+                .ok_or_else(|| InvalidSessionSetting::absent(&update.id))?;
+            return self
+                .update_selection(SelectionUpdate::DefaultReasoningEffort {
+                    model: choice.model,
+                    effort: effort.into(),
+                })
+                .await;
+        }
         if matches!(update.id.as_str(), "model" | "reasoning_effort") {
             let (snapshot, active, _, _) = self.runtime.configuration_view().await;
             if let (Some(active), Some(value)) = (active, update.value.as_str()) {

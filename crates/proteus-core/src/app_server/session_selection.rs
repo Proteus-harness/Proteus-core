@@ -368,6 +368,10 @@ pub(super) enum SelectionUpdate {
     },
     ReasoningEnabled(bool),
     ReasoningEffort(Option<String>),
+    DefaultReasoningEffort {
+        model: ModelRef,
+        effort: String,
+    },
 }
 
 impl super::AppServerHandle {
@@ -429,6 +433,12 @@ impl super::AppServerHandle {
                         .set_reasoning_effort_with_commit(effort, |config, model, reasoning| {
                             server.persist_selection(config, model, reasoning, true)
                         })
+                        .await
+                }
+                SelectionUpdate::DefaultReasoningEffort { model, effort } => {
+                    server
+                        .runtime
+                        .set_default_reasoning_effort(&model, effort)
                         .await
                 }
             }

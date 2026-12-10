@@ -188,7 +188,7 @@ impl super::AppServerHandle {
             }
             CatalogScope::Active => {
                 let inactive = configured_inactive_model_groups(config, model_ref.as_ref());
-                let active = snapshot.registry.interactive_model_catalog().await;
+                let active = snapshot.registry.discover_active_model_catalog().await;
                 (
                     selection_summary(config, &model_ref, &reasoning, active_catalog(active)),
                     cached_inactive_model_options(inactive, last_catalog),
@@ -196,7 +196,7 @@ impl super::AppServerHandle {
             }
             CatalogScope::All => {
                 let (active, inactive) = tokio::join!(
-                    snapshot.registry.interactive_model_catalog(),
+                    snapshot.registry.discover_active_model_catalog(),
                     inactive_model_options(config, model_ref.as_ref(), &snapshot.registry),
                 );
                 (

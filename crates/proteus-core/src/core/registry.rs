@@ -135,6 +135,21 @@ impl RuntimeRegistry {
         }
     }
 
+    pub(crate) async fn discover_active_model_catalog(
+        &self,
+    ) -> Result<Option<crate::contracts::ModelCatalog>> {
+        if let Some(export) = self
+            .model_config
+            .as_ref()
+            .and_then(|model| self.model_exports.get(&model.provider))
+        {
+            return export
+                .discover_model_catalog(&self.cwd, self.runtime_config.model_timeout_ms)
+                .await;
+        }
+        self.model_catalog().await
+    }
+
     pub(crate) fn cached_model_catalog(
         &self,
         provider: &str,

@@ -68,6 +68,61 @@ async fn resetting_effort_does_not_start_catalog_discovery() {
 }
 
 #[tokio::test]
+async fn client_fallback_only_applies_to_the_current_automatic_effort() {
+    use proteus_contracts::app_protocol::settings::SessionSettingUpdate;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let marker = workspace.path().join("started");
+    let release = workspace.path().join("release");
+    std::fs::write(&release, "").unwrap();
+    let mut fixture = catalog_fixture(&marker, &release);
+    fixture["module_config"]["model"]["external"]["catalog"]["models"][0]["default_reasoning_effort"] =
+        Value::Null;
+    let mut config: AppConfig = serde_json::from_value(fixture).unwrap();
+    crate::test_support::storage_config(&mut config);
+    let profile = workspace.path().join("test-profile.toml");
+    let server = AgentAppServer::launch(config.clone(), workspace.path().into(), Some(&profile))
+        .await
+        .unwrap();
+    server.config_summary().await;
+    let update = |model: &str| SessionSettingUpdate {
+        id: "reasoning_effort".into(),
+        value: json!({
+            "model": {"provider":"external", "model": model},
+            "if_unset": "effort:future",
+        }),
+    };
+    server
+        .set_session_setting(update("selected"))
+        .await
+        .unwrap();
+    assert_eq!(
+        server.runtime.reasoning().await.effort.as_deref(),
+        Some("high")
+    );
+    server.set_reasoning_effort(None).await.unwrap();
+    server.set_session_setting(update("another")).await.unwrap();
+    assert!(server.runtime.reasoning().await.effort.is_none());
+    server
+        .set_session_setting(update("selected"))
+        .await
+        .unwrap();
+    assert_eq!(
+        server.runtime.reasoning().await.effort.as_deref(),
+        Some("future")
+    );
+    let new_chat = AgentAppServer::launch(config, workspace.path().into(), Some(&profile))
+        .await
+        .unwrap();
+    assert_ne!(
+        new_chat.runtime.reasoning().await.effort.as_deref(),
+        Some("future")
+    );
+    new_chat.shutdown().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn local_config_remains_available_while_external_catalog_is_loading() {
     let config_dir = tempfile::tempdir().unwrap();
     let marker = config_dir.path().join("catalog-started");
@@ -129,7 +184,11 @@ async fn local_config_remains_available_while_external_catalog_is_loading() {
     // Discovery must not hold the local configuration or settings behind its lock.
     let during_discovery = read_local_config(&state, &local_uri).await;
     assert_eq!(during_discovery, local);
-    assert!(!full.is_finished(), "catalog has not been released");
+    tokio::time::sleep(Duration::from_millis(5_200)).await;
+    assert!(
+        !full.is_finished(),
+        "remote catalog can exceed the descriptor deadline"
+    );
     std::fs::write(&release, "ready").unwrap();
     let response = tokio::time::timeout(Duration::from_secs(3), full)
         .await

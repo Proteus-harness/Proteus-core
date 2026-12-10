@@ -11,7 +11,9 @@ use std::{
 
 use anyhow::Result;
 
-use super::{ProcessExportClient, ProcessExportConfig};
+use super::{
+    MODEL_DISCOVERY_BUDGET, MODEL_METADATA_BUDGET, ProcessExportClient, ProcessExportConfig,
+};
 use crate::contracts::{ModelCatalog, PROCESS_MODEL_CONTRACT_VERSION};
 
 const TTL: Duration = Duration::from_secs(300);
@@ -103,7 +105,17 @@ impl ProcessExportConfig {
         workspace: &Path,
         timeout_ms: u64,
     ) -> Result<CachedCatalog> {
-        self.read_model_catalog(workspace, timeout_ms, false).await
+        self.read_model_catalog(workspace, timeout_ms, MODEL_METADATA_BUDGET, false)
+            .await
+    }
+
+    pub(crate) async fn discover_model_catalog(
+        &self,
+        workspace: &Path,
+        timeout_ms: u64,
+    ) -> Result<CachedCatalog> {
+        self.read_model_catalog(workspace, timeout_ms, MODEL_DISCOVERY_BUDGET, false)
+            .await
     }
 
     pub(crate) async fn refresh_model_catalog(
@@ -111,30 +123,45 @@ impl ProcessExportConfig {
         workspace: &Path,
         timeout_ms: u64,
     ) -> Result<CachedCatalog> {
-        self.read_model_catalog(workspace, timeout_ms, true).await
+        self.read_model_catalog(workspace, timeout_ms, MODEL_METADATA_BUDGET, true)
+            .await
     }
 
     async fn read_model_catalog(
         &self,
         workspace: &Path,
         timeout_ms: u64,
+        budget: Duration,
         refresh: bool,
     ) -> Result<CachedCatalog> {
         let Ok(key) = self.model_catalog_key(workspace) else {
-            return self.fetch_model_catalog(workspace, timeout_ms).await;
+            return self
+                .fetch_model_catalog(workspace, timeout_ms, budget)
+                .await;
         };
         let entry = connection_entry(key);
         if !refresh && let Some(catalog) = entry.fresh() {
             return Ok(catalog.map(Arc::unwrap_or_clone));
         }
-        let _fetch = entry.fetching.lock().await;
+        // A short selection lookup must also stay bounded when a background
+        // request already owns this connection's discovery lock.
+        let started = Instant::now();
+        let _fetch = tokio::time::timeout(budget, entry.fetching.lock())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("process module {:?}: catalog timed out", self.module_id())
+            })?;
         if !refresh && let Some(catalog) = entry.fresh() {
             return Ok(catalog.map(Arc::unwrap_or_clone));
         }
 
         // The cache and disk write share the exact fetched value. Only the
         // caller that needs an owned catalog may copy its model metadata.
-        let catalog = entry.record(self.fetch_model_catalog(workspace, timeout_ms).await?);
+        let remaining = budget.saturating_sub(started.elapsed());
+        let catalog = entry.record(
+            self.fetch_model_catalog(workspace, timeout_ms, remaining)
+                .await?,
+        );
         if let Some(path) = snapshot_path(&key) {
             let snapshot = catalog.clone();
             let _ = tokio::task::spawn_blocking(move || write_snapshot(&path, snapshot.as_deref()))
@@ -147,6 +174,7 @@ impl ProcessExportConfig {
         &self,
         workspace: &Path,
         timeout_ms: u64,
+        budget: Duration,
     ) -> Result<CachedCatalog> {
         let config = self.clone();
         let workspace = workspace.to_path_buf();
@@ -160,7 +188,7 @@ impl ProcessExportConfig {
             )
         })
         .await??;
-        client.model_catalog().await
+        client.model_catalog(budget).await
     }
 }
 
