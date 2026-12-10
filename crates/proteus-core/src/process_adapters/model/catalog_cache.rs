@@ -20,6 +20,7 @@ const MAX_SNAPSHOT_BYTES: usize = 512 * 1024;
 const MAX_SNAPSHOTS: usize = 64;
 
 type CachedCatalog = Option<ModelCatalog>;
+type SharedCatalog = Option<Arc<ModelCatalog>>;
 type Entry = Arc<ConnectionCatalog>;
 static CATALOGS: LazyLock<Mutex<HashMap<[u8; 32], Entry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -27,7 +28,7 @@ static CATALOG_ACCESSES: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
 struct ConnectionCatalog {
-    cached: Mutex<Option<(Option<Instant>, CachedCatalog)>>,
+    cached: Mutex<Option<(Option<Instant>, SharedCatalog)>>,
     fetching: tokio::sync::Mutex<()>,
     snapshot_loaded: OnceLock<()>,
     last_used: AtomicU64,
@@ -41,7 +42,17 @@ impl ConnectionCatalog {
         );
     }
 
-    fn fresh(&self) -> Option<CachedCatalog> {
+    fn record(&self, catalog: CachedCatalog) -> SharedCatalog {
+        let catalog = catalog.map(Arc::new);
+        *self.cached.lock().unwrap() = Some((Some(Instant::now()), catalog.clone()));
+        catalog
+    }
+
+    fn last(&self) -> SharedCatalog {
+        self.cached.lock().unwrap().as_ref()?.1.clone()
+    }
+
+    fn fresh(&self) -> Option<SharedCatalog> {
         let cached = self.cached.lock().unwrap();
         let (fetched, catalog) = cached.as_ref()?;
         fetched.filter(|time| time.elapsed() < TTL)?;
@@ -53,13 +64,15 @@ impl ProcessExportConfig {
     pub(crate) fn cached_model_catalog(&self, workspace: &Path) -> Option<CachedCatalog> {
         let key = self.model_catalog_key(workspace).ok()?;
         let entry = find_connection(&key)?;
-        entry.fresh()
+        entry
+            .fresh()
+            .map(|catalog| catalog.map(Arc::unwrap_or_clone))
     }
 
     pub(crate) fn last_model_catalog(&self, workspace: &Path) -> Option<ModelCatalog> {
         let key = self.model_catalog_key(workspace).ok()?;
         let entry = find_connection(&key)?;
-        entry.cached.lock().unwrap().as_ref()?.1.clone()
+        entry.last().map(Arc::unwrap_or_clone)
     }
 
     /// Disk data is enough to display choices but never counts as fresh discovery.
@@ -80,7 +93,7 @@ impl ProcessExportConfig {
                     .cached
                     .lock()
                     .unwrap()
-                    .get_or_insert((None, Some(catalog)));
+                    .get_or_insert((None, Some(Arc::new(catalog))));
             }
         });
     }
@@ -112,21 +125,22 @@ impl ProcessExportConfig {
         };
         let entry = connection_entry(key);
         if !refresh && let Some(catalog) = entry.fresh() {
-            return Ok(catalog);
+            return Ok(catalog.map(Arc::unwrap_or_clone));
         }
         let _fetch = entry.fetching.lock().await;
         if !refresh && let Some(catalog) = entry.fresh() {
-            return Ok(catalog);
+            return Ok(catalog.map(Arc::unwrap_or_clone));
         }
 
-        let catalog = self.fetch_model_catalog(workspace, timeout_ms).await?;
-        *entry.cached.lock().unwrap() = Some((Some(Instant::now()), catalog.clone()));
+        // The cache and disk write share the exact fetched value. Only the
+        // caller that needs an owned catalog may copy its model metadata.
+        let catalog = entry.record(self.fetch_model_catalog(workspace, timeout_ms).await?);
         if let Some(path) = snapshot_path(&key) {
             let snapshot = catalog.clone();
-            let _ =
-                tokio::task::spawn_blocking(move || write_snapshot(&path, snapshot.as_ref())).await;
+            let _ = tokio::task::spawn_blocking(move || write_snapshot(&path, snapshot.as_deref()))
+                .await;
         }
-        Ok(catalog)
+        Ok(catalog.map(Arc::unwrap_or_clone))
     }
 
     async fn fetch_model_catalog(
@@ -263,25 +277,61 @@ fn prune_snapshots(directory: &Path, written: &Path) {
 mod tests {
     use super::*;
 
+    fn test_catalog() -> ModelCatalog {
+        serde_json::from_value(serde_json::json!({"models": [{
+            "id": "model", "display_name": "Model", "description": null, "hidden": false,
+            "reasoning_efforts": ["low", "high"], "default_reasoning_effort": "high"
+        }]}))
+        .unwrap()
+    }
+
     #[test]
     fn disk_snapshot_retains_efforts_without_becoming_fresh() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("connection.json");
-        let catalog = serde_json::from_value(serde_json::json!({"models": [{
-            "id": "model", "display_name": "Model", "description": null, "hidden": false,
-            "reasoning_efforts": ["low", "high"], "default_reasoning_effort": "high"
-        }]}))
-        .unwrap();
+        let catalog = test_catalog();
         write_snapshot(&path, Some(&catalog)).unwrap();
         let saved = read_snapshot(&path).unwrap();
         assert_eq!(saved, catalog);
         let entry = ConnectionCatalog::default();
-        *entry.cached.lock().unwrap() = Some((None, Some(saved)));
+        *entry.cached.lock().unwrap() = Some((None, Some(Arc::new(saved))));
         assert!(entry.fresh().is_none());
+        assert_eq!(entry.last().as_deref(), Some(&catalog));
 
         std::fs::write(&path, b"{incomplete").unwrap();
         assert!(read_snapshot(&path).is_none());
         write_snapshot(&path, None).unwrap();
         assert!(!path.exists());
+    }
+    #[test]
+    fn refresh_shares_saved_revision_and_owned_output_cannot_modify_it() {
+        let entry = ConnectionCatalog::default();
+        assert!(entry.fresh().is_none());
+        let catalog = test_catalog();
+        let refreshed = entry.record(Some(catalog.clone())).unwrap();
+        assert!(Arc::ptr_eq(&refreshed, &entry.last().unwrap()));
+        assert!(Arc::ptr_eq(&refreshed, &entry.fresh().unwrap().unwrap()));
+
+        let writer = Arc::clone(&refreshed);
+        let mut owned = Arc::unwrap_or_clone(refreshed);
+        owned.models.clear();
+        assert_eq!(entry.last().as_deref(), Some(&catalog));
+
+        let mut replacement = catalog.clone();
+        replacement.models[0].display_name = "Later".into();
+        entry.record(Some(replacement.clone()));
+        assert_eq!(entry.last().as_deref(), Some(&replacement));
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("connection.json");
+        write_snapshot(&path, Some(writer.as_ref())).unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            serde_json::to_vec(&catalog).unwrap()
+        );
+
+        assert!(entry.record(None).is_none());
+        assert_eq!(entry.fresh(), Some(None));
+        assert!(entry.last().is_none());
     }
 }

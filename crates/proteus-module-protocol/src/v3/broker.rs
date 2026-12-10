@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use proteus_contracts::contracts::ProcessComponentExportRef;
+use proteus_kernel_contracts::process_module::ProcessComponentExportRef;
 use proteus_process_host::{ProcessSpec, ProcessWake};
 use serde_json::Value;
 use tokio::{runtime::Handle, sync::oneshot};
@@ -86,7 +86,9 @@ pub(crate) enum ControlCommand {
     },
     EnsureInitialized {
         allow_retired_metadata: bool,
-        ack: mpsc::Sender<Result<proteus_contracts::contracts::ProcessComponentManifest, String>>,
+        ack: mpsc::Sender<
+            Result<proteus_kernel_contracts::process_module::ProcessComponentManifest, String>,
+        >,
     },
     StartNested(Box<StartRequest>),
     Cancel {
@@ -193,7 +195,7 @@ impl ComponentBroker {
         let stopped = Arc::new(AtomicBool::new(false));
         let thread_stopped = Arc::clone(&stopped);
         let thread = thread::Builder::new()
-            .name(format!("component-v3-{}", binding.component_id))
+            .name(format!("component-v3-{}", binding.component_id()))
             .spawn(move || {
                 let mut state =
                     LoopState::new(spec, thread_binding, options, thread_control_tx, wake);
@@ -236,7 +238,7 @@ impl ComponentBroker {
         &self,
         target: &ProcessComponentExportRef,
     ) -> Result<ProcessContractAuthority> {
-        Ok(*self.inner.binding.export(target)?.authority()?)
+        self.inner.binding.authority(target)
     }
 
     pub fn downgrade(&self) -> WeakComponentBroker {
@@ -250,7 +252,9 @@ impl ComponentBroker {
     }
 
     /// Validated metadata of the current process generation; no invocation.
-    pub fn manifest(&self) -> Result<proteus_contracts::contracts::ProcessComponentManifest> {
+    pub fn manifest(
+        &self,
+    ) -> Result<proteus_kernel_contracts::process_module::ProcessComponentManifest> {
         self.read_manifest(false)
     }
 
@@ -258,14 +262,14 @@ impl ComponentBroker {
     /// making admission or capability decisions must use the live generation.
     pub fn discovery_manifest(
         &self,
-    ) -> Result<proteus_contracts::contracts::ProcessComponentManifest> {
+    ) -> Result<proteus_kernel_contracts::process_module::ProcessComponentManifest> {
         self.read_manifest(true)
     }
 
     fn read_manifest(
         &self,
         allow_retired_metadata: bool,
-    ) -> Result<proteus_contracts::contracts::ProcessComponentManifest> {
+    ) -> Result<proteus_kernel_contracts::process_module::ProcessComponentManifest> {
         let (ack_tx, ack_rx) = mpsc::channel();
         self.inner
             .control_tx

@@ -88,8 +88,9 @@ pub(crate) fn log_json(root: &Path, query: LogQuery) -> Result<Bytes> {
     if query.all {
         args.extend(["--date-order", "--branches", "--remotes", "--tags"]);
     }
-    if result.head.is_some() {
-        args.push("HEAD");
+    if let Some(head) = result.head.as_deref() {
+        // A HEAD-only page and its response metadata must use the same commit.
+        args.push(if query.all { "HEAD" } else { head });
     }
     args.push("--");
     let output = run(root, &args)?.checked_or_truncated("log")?;

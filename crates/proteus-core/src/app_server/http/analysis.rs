@@ -22,6 +22,8 @@ pub(super) async fn read(state: &HttpAppState, query: Option<&str>) -> Result<Ap
             .session_store()
             .cloned()
             .ok_or_else(|| anyhow!("session has no storage"))?;
+        // The store keeps its storage service alive during journal replay.
+        drop(server);
         return project_from_store(move || Ok(store), requested).await;
     }
     let storage = state.storage_service()?;
@@ -81,7 +83,12 @@ fn project(
             return false;
         };
         match &record.entry {
-            JournalEntry::ContextRequestRecorded(_) | JournalEntry::ContextResponseRecorded(_) => {}
+            // Already validated; analysis never renders these context payloads
+            // or history mutations without a visible compaction report.
+            JournalEntry::ContextRequestRecorded(_) | JournalEntry::ContextResponseRecorded(_) => {
+                return false;
+            }
+            JournalEntry::HistoryMutated(history) if history.compaction.is_none() => return false,
             JournalEntry::TurnOpened(opened) => {
                 unsettled_indices.insert(turn_id, turns.len());
                 if missing_requested == Some(turn_id) {

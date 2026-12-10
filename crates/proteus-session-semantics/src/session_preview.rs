@@ -47,31 +47,41 @@ pub fn from_text_row_iter<'a, T: 'a>(
 /// Bounded excerpt state for display rows that arrive one page at a time.
 #[derive(Default)]
 pub struct TextPreview {
-    user: Option<String>,
-    fallback: Option<String>,
+    choice: PreviewChoice,
+}
+
+#[derive(Default)]
+enum PreviewChoice {
+    #[default]
+    Empty,
+    Fallback(String),
+    User(String),
 }
 
 impl TextPreview {
     pub fn observe(&mut self, is_user: bool, text: &str) {
-        if self.user.is_some() {
-            return;
+        match (&self.choice, is_user) {
+            (PreviewChoice::User(_), _) | (PreviewChoice::Fallback(_), false) => return,
+            _ => {}
         }
-        if is_user {
-            self.user = session_preview_text(text);
-        } else if self.fallback.is_none() {
-            self.fallback = session_preview_text(text);
+        if let Some(text) = session_preview_text(text) {
+            self.choice = if is_user {
+                PreviewChoice::User(text)
+            } else {
+                PreviewChoice::Fallback(text)
+            };
         }
     }
 
     /// Already validated rows need not be visited after finding user text.
     /// Use `observe` with external readers that must still validate the suffix.
     pub fn observe_rows<'a>(&mut self, rows: impl IntoIterator<Item = (bool, &'a str)>) {
-        if self.user.is_some() {
+        if matches!(self.choice, PreviewChoice::User(_)) {
             return;
         }
         for (is_user, text) in rows {
             self.observe(is_user, text);
-            if self.user.is_some() {
+            if matches!(self.choice, PreviewChoice::User(_)) {
                 break;
             }
         }
@@ -79,12 +89,19 @@ impl TextPreview {
 
     /// Merge an excerpt from a later consecutive segment in row order.
     pub fn append(&mut self, later: Self) {
-        self.user = self.user.take().or(later.user);
-        self.fallback = self.fallback.take().or(later.fallback);
+        if matches!(
+            (&self.choice, &later.choice),
+            (PreviewChoice::Empty, _) | (PreviewChoice::Fallback(_), PreviewChoice::User(_))
+        ) {
+            self.choice = later.choice;
+        }
     }
 
     pub fn finish(self) -> Option<String> {
-        self.user.or(self.fallback)
+        match self.choice {
+            PreviewChoice::Empty => None,
+            PreviewChoice::Fallback(text) | PreviewChoice::User(text) => Some(text),
+        }
     }
 }
 
@@ -241,6 +258,30 @@ mod tests {
                 }
                 assert_eq!(
                     preview.finish(),
+                    from_text_rows(&rows[..end], |row| row.0, |row| row.1)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn merged_excerpts_match_the_title_from_consecutive_rows() {
+        let rows = [
+            (false, "first fallback"),
+            (true, " "),
+            (false, "second fallback"),
+            (true, "first user"),
+            (true, "second user"),
+        ];
+        for end in 0..=rows.len() {
+            for split in 0..=end {
+                let mut early = TextPreview::default();
+                early.observe_rows(rows[..split].iter().copied());
+                let mut later = TextPreview::default();
+                later.observe_rows(rows[split..end].iter().copied());
+                early.append(later);
+                assert_eq!(
+                    early.finish(),
                     from_text_rows(&rows[..end], |row| row.0, |row| row.1)
                 );
             }

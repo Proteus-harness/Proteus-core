@@ -331,16 +331,31 @@ fn workspace_git_commit_discovery_preserves_worktree_edges() {
     }
 }
 
-#[test]
-fn workspace_git_branches_report_last_commit() {
-    let root = tempfile::tempdir().unwrap();
+#[tokio::test]
+async fn workspace_git_branches_report_last_commit() {
+    let (state, server, root) = test_state().await;
     let root = root.path();
+    let uri = session_uri("/workspace/branches", &server);
+    let read = || async {
+        let response = route_request(state.clone(), authed_get_request(&uri))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        response_bytes(response).await
+    };
+    assert_eq!(
+        read().await.as_ref(),
+        br#"{"current":null,"branches":[],"truncated":false}"#
+    );
+
     init(root);
     fs::write(root.join("file.txt"), "one\n").unwrap();
     commit_all(root, "latest subject");
-    let body = json(workspace_git::branches(root).unwrap());
+    let body: Value = serde_json::from_slice(&read().await).unwrap();
     let branch = &body["branches"][0];
     assert_eq!(branch["name"], "main");
     assert_eq!(branch["last_commit_summary"], "latest subject");
     assert_eq!(branch["author"], "Workspace fixture");
+    server.shutdown().await;
 }

@@ -22,7 +22,7 @@ impl AgentRuntime {
         let result = async {
             self.validate_cached_resume().await?;
             let admission = self.admit_execution(cancellation).await;
-            let tool = command_tool(&admission.snapshot.runtime.registry.tools, name)
+            let tool = command_tool(&admission.binding().runtime.registry.tools, name)
                 .ok_or_else(|| anyhow!("unknown module command: /{name}"))?;
             let conversation = Arc::new(self.session.conversation_reader());
             self.bind_detached_tools(&admission)?

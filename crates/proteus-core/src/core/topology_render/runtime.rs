@@ -183,12 +183,11 @@ fn render_runtime_slot(snapshot: &TopologySnapshot, slot_id: &str, label: &str, 
     let Some(slot) = snapshot.slots.iter().find(|slot| slot.id == slot_id) else {
         return;
     };
-    let active = slot.active_module.as_deref().unwrap_or("-");
-    let source = if active == "-" {
-        "-"
-    } else {
-        active_module_source(snapshot, slot_id, active)
-    };
+    let (active, source) = slot
+        .active_module
+        .as_deref()
+        .map(|active| (active, active_module_source(snapshot, slot_id, active)))
+        .unwrap_or(("-", "-"));
     writeln!(
         out,
         "  {:<15} -> {:<24} [{:<20}] {}",
@@ -206,16 +205,55 @@ fn runtime_mermaid_slot_label(snapshot: &TopologySnapshot, slot_id: &str) -> Str
         };
         return format!("hook<br/>{chain}");
     }
-    let active = snapshot
-        .slots
-        .iter()
-        .find(|slot| slot.id == slot_id)
-        .and_then(|slot| slot.active_module.as_deref())
-        .unwrap_or("missing");
-    let source = if active == "missing" {
-        "-"
-    } else {
-        active_module_source(snapshot, slot_id, active)
+    let (active, source) = match snapshot.slots.iter().find(|slot| slot.id == slot_id) {
+        Some(slot) => match slot.active_module.as_deref() {
+            Some(active) => (active, active_module_source(snapshot, slot_id, active)),
+            None if !slot.required => ("not configured", "-"),
+            None => ("missing", "-"),
+        },
+        None => ("missing", "-"),
     };
     format!("{slot_id}<br/>{active}<br/>{source}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{ModuleSourceTopology, ModuleTopology, SlotTopology};
+
+    #[test]
+    fn runtime_mermaid_distinguishes_an_unselected_optional_slot_from_a_missing_provider() {
+        let mut snapshot = TopologySnapshot {
+            slots: vec![
+                SlotTopology {
+                    id: "model".to_owned(),
+                    ..Default::default()
+                },
+                SlotTopology {
+                    id: "workflow".to_owned(),
+                    required: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let output = render_topology_runtime_mermaid(&snapshot);
+        assert!(output.contains("model<br/>not configured<br/>-"));
+        assert!(output.contains("workflow<br/>missing<br/>-"));
+
+        snapshot.slots[0].active_module = Some("unavailable-provider".to_owned());
+        let output = render_topology_runtime_mermaid(&snapshot);
+        assert!(output.contains("model<br/>unavailable-provider<br/>unknown"));
+
+        snapshot.slots[0].active_module = Some("missing".to_owned());
+        snapshot.modules.push(ModuleTopology {
+            id: "missing".to_owned(),
+            slot: "model".to_owned(),
+            source: ModuleSourceTopology::Process,
+            active: true,
+            ..Default::default()
+        });
+        let output = render_topology_runtime_mermaid(&snapshot);
+        assert!(output.contains("model<br/>missing<br/>process"));
+    }
 }

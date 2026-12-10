@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail};
-use proteus_contracts::contracts::{ProcessComponentExportManifest, ProcessComponentManifest};
+use proteus_kernel_contracts::process_module::{
+    ProcessComponentExportManifest, ProcessComponentManifest,
+};
 
 use crate::{ProcessComponentBinding, ProcessContractAuthority, ProcessExportBinding};
 
@@ -17,18 +19,22 @@ pub(crate) fn validate_manifest(
             manifest.protocol_version
         );
     }
-    if manifest.component_id != binding.component_id {
+    if manifest.component_id != binding.component_id() {
         bail!(
             "process component id mismatch: expected {:?}, got {:?}",
-            binding.component_id,
+            binding.component_id(),
             manifest.component_id
         );
     }
 
     let expected = binding
-        .exports
-        .iter()
-        .map(|export| ((export.slot.as_str(), export.module_id.as_str()), export))
+        .admitted_exports()
+        .map(|(export, authority)| {
+            (
+                (export.slot.as_str(), export.module_id.as_str()),
+                (export, authority),
+            )
+        })
         .collect::<BTreeMap<_, _>>();
     let mut seen = BTreeSet::new();
     for export in &manifest.exports {
@@ -40,14 +46,14 @@ pub(crate) fn validate_manifest(
                 export.module_id
             );
         }
-        let Some(binding) = expected.get(&key) else {
+        let Some(&(bound_export, authority)) = expected.get(&key) else {
             bail!(
                 "process component returned undeclared export {}/{}",
                 export.slot,
                 export.module_id
             );
         };
-        validate_export_manifest(export, binding, *binding.authority()?)?;
+        validate_export_manifest(export, bound_export, authority)?;
     }
     if seen.len() != expected.len() {
         let missing = expected

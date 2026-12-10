@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use proteus_contracts::contracts::ProcessComponentExportRef;
+use proteus_kernel_contracts::process_module::ProcessComponentExportRef;
 use serde_json::Value;
 use tokio::sync::oneshot;
 

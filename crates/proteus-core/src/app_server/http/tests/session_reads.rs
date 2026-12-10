@@ -2,40 +2,45 @@ use super::*;
 
 #[cfg(unix)]
 #[tokio::test]
-async fn streamed_resume_sends_cold_history_before_admitting_the_session() {
-    assert_streamed_resume_history(false).await;
+async fn streamed_resume_admits_a_cold_session_and_recovers_history() {
+    assert_streamed_resume_history(ResumeCache::Missing).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn streamed_resume_replaces_stale_cache_before_showing_history() {
-    assert_streamed_resume_history(true).await;
+async fn streamed_resume_recovers_history_without_publishing_a_stale_page() {
+    assert_streamed_resume_history(ResumeCache::Stale).await;
 }
 
 #[cfg(unix)]
-async fn assert_streamed_resume_history(stale_cache: bool) {
+#[tokio::test]
+async fn streamed_resume_sends_a_checked_page_before_acknowledgement() {
+    assert_streamed_resume_history(ResumeCache::Fresh).await;
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResumeCache {
+    Missing,
+    Stale,
+    Fresh,
+}
+
+#[cfg(unix)]
+async fn assert_streamed_resume_history(cache: ResumeCache) {
     use proteus_contracts::app_protocol::http::ResumeUpdate;
 
     let (state, server, root) = test_state().await;
+    let storage = server.storage.clone().unwrap();
+    let supports_display_tail = storage.supports_display_tail();
     let store = crate::core::SessionStore::new(
-        server.storage.clone().unwrap(),
+        storage,
         root.path(),
         root.path(),
         crate::domain::new_session_id(),
     )
     .unwrap();
-    if stale_cache {
-        store
-            .append_history(
-                crate::domain::new_thread_id(),
-                None,
-                &[crate::model_standard::CanonicalMessage::text(
-                    crate::model_standard::MessageRole::User,
-                    "old cached history",
-                )],
-            )
-            .await
-            .unwrap();
+    let prime_cache = || async {
         let response = route_request(
             state.clone(),
             authed_get_request(&format!(
@@ -47,6 +52,20 @@ async fn assert_streamed_resume_history(stale_cache: bool) {
         .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(store.saved_display_page().unwrap().total, 1);
+    };
+    if cache == ResumeCache::Stale {
+        store
+            .append_history(
+                crate::domain::new_thread_id(),
+                None,
+                &[crate::model_standard::CanonicalMessage::text(
+                    crate::model_standard::MessageRole::User,
+                    "old cached history",
+                )],
+            )
+            .await
+            .unwrap();
+        prime_cache().await;
     }
     store
         .append_history(
@@ -59,7 +78,13 @@ async fn assert_streamed_resume_history(stale_cache: bool) {
         )
         .await
         .unwrap();
-    assert_eq!(store.saved_display_page().is_some(), stale_cache);
+    if cache == ResumeCache::Fresh {
+        prime_cache().await;
+    }
+    assert_eq!(
+        store.saved_display_page().is_some(),
+        cache != ResumeCache::Missing
+    );
     let before = std::fs::read(store.journal_path()).unwrap();
     let request = Request::post("/resume/stream")
         .header(AUTHORIZATION, "Bearer session-secret")
@@ -74,34 +99,41 @@ async fn assert_streamed_resume_history(stale_cache: bool) {
         .await
         .unwrap()
         .into_body();
-    let history = body.frame().await.unwrap().unwrap().into_data().unwrap();
-    let ResumeUpdate::History { session_dir, page } = serde_json::from_slice(&history).unwrap()
-    else {
-        panic!("expected an initial history page");
+    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    let first: ResumeUpdate = serde_json::from_slice(&first).unwrap();
+    let total = 1 + usize::from(cache == ResumeCache::Stale);
+    let expects_page = cache == ResumeCache::Fresh || !supports_display_tail;
+    assert_eq!(matches!(first, ResumeUpdate::History { .. }), expects_page);
+    let (page, finished) = match first {
+        ResumeUpdate::History { session_dir, page } => {
+            assert_eq!(session_dir, store.session_dir());
+            assert_eq!((page.start, page.total), (0, total));
+            let done = body.frame().await.unwrap().unwrap().into_data().unwrap();
+            (Some(page), serde_json::from_slice(&done).unwrap())
+        }
+        finished => (None, finished),
     };
-    assert_eq!(session_dir, store.session_dir());
-    assert_eq!(page.messages.last().unwrap().text, "cold streamed history");
-    assert_eq!((page.start, page.total), (0, 1 + usize::from(stale_cache)));
-    assert!(state.server_for_session_dir(&session_dir).await.is_none());
-    let done = body.frame().await.unwrap().unwrap().into_data().unwrap();
-    assert!(
-        matches!(serde_json::from_slice::<ResumeUpdate>(&done).unwrap(),
+    assert!(matches!(finished,
         ResumeUpdate::Finished {
             response: StdioOutput::Response { ok: true, id: Some(id), .. }
-        } if id == "streamed-open")
-    );
+        } if id == "streamed-open"));
     assert!(body.frame().await.is_none());
-    let live = state.server_for_session_dir(&session_dir).await.unwrap();
-    let mut events = live.subscribe_session();
-    let snapshot = loop {
-        if let AppServerEvent::SessionSnapshot { snapshot } = events.recv().await.unwrap() {
-            break snapshot;
-        }
-    };
-    assert_eq!(
-        serde_json::to_vec(&snapshot.transcript).unwrap(),
-        serde_json::to_vec(&page.messages).unwrap(),
-    );
+    let live = state
+        .server_for_session_dir(store.session_dir())
+        .await
+        .unwrap();
+    let rows = live.transcript().await.unwrap();
+    assert_eq!(rows.len(), total);
+    assert_eq!(rows.last().unwrap().text, "cold streamed history");
+    if cache == ResumeCache::Stale {
+        assert_eq!(rows[0].text, "old cached history");
+    }
+    if let Some(page) = page {
+        assert_eq!(
+            serde_json::to_vec(&rows).unwrap(),
+            serde_json::to_vec(&page.messages).unwrap(),
+        );
+    }
     assert_eq!(std::fs::read(store.journal_path()).unwrap(), before);
     shutdown_test_servers(&state).await;
 }
@@ -261,6 +293,87 @@ async fn paged_snapshot_full_history_and_revision_checked_pages_agree() {
         serde_json::to_value(&full[21..71]).unwrap()
     );
     assert_eq!(std::fs::read(store.journal_path()).unwrap(), before);
+}
+
+#[tokio::test]
+async fn cold_full_history_keeps_exact_bytes_after_the_last_cached_page_goes_missing() {
+    let cwd = tempfile::tempdir().unwrap();
+    let config_root = tempfile::tempdir().unwrap();
+    let config_path = config_root.path().join("config.toml");
+    let store = crate::core::SessionStore::new(
+        crate::test_support::storage(std::path::Path::new(".")),
+        config_root.path(),
+        cwd.path(),
+        crate::domain::new_session_id(),
+    )
+    .unwrap();
+    use crate::model_standard::{CanonicalMessage, MessageRole};
+    let messages: Vec<_> = (0..121)
+        .map(|i| {
+            let role = if i % 2 == 0 {
+                MessageRole::User
+            } else {
+                MessageRole::Assistant
+            };
+            CanonicalMessage::text(role, format!("{i}: escaped \" \\ \n and Unicode Ж"))
+        })
+        .collect();
+    store
+        .append_history(crate::domain::new_thread_id(), None, &messages)
+        .await
+        .unwrap();
+    let journal = std::fs::read(store.journal_path()).unwrap();
+    let faults = crate::app_server::read_model::faults::CacheFaults::default();
+    let server = AgentAppServer::launch_http_draft(
+        crate::test_model::config().into(),
+        cwd.path().into(),
+        Some(&config_path),
+        Some(faults.wrap(store.service.clone())),
+        None,
+    )
+    .await
+    .unwrap();
+    let (shutdown, _) = broadcast::channel(1);
+    let state = HttpAppState::new(server.clone(), shutdown, test_security()).await;
+    let url = format!("/history?session_dir={}", store.session_dir().display());
+    let request = || authed_get_request(&url);
+    let response = route_request(state.clone(), request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[hyper::header::CONTENT_TYPE],
+        "application/json"
+    );
+    let rebuilt = response_bytes(response).await;
+    let typed: Vec<proteus_contracts::app_protocol::AppTranscriptMessage> =
+        serde_json::from_slice(&rebuilt).unwrap();
+    assert_eq!(typed.len(), messages.len());
+    assert_eq!(rebuilt.as_ref(), serde_json::to_vec(&typed).unwrap());
+
+    let before = faults.content_reads();
+    let before_journal_reads = faults.journal_reads();
+    let response = route_request(state.clone(), request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response_bytes(response).await, rebuilt);
+    let leaves = faults.content_reads() - before;
+    assert!(leaves >= 3);
+    let journal_reads = faults.journal_reads();
+    let warm_journal_reads = journal_reads - before_journal_reads;
+    faults.corrupt_nth_content_read(leaves);
+    let response = route_request(state.clone(), request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response_bytes(response).await, rebuilt);
+    assert!(
+        faults.journal_reads() - journal_reads > warm_journal_reads,
+        "must recover after a late miss"
+    );
+    assert!(
+        state
+            .server_for_session_dir(store.session_dir())
+            .await
+            .is_none()
+    );
+    assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -448,17 +561,19 @@ async fn route_context_can_read_requested_cold_session_without_changing_live_reg
         )
         .await
         .expect("append saved history");
-    let server = AgentAppServer::launch(
-        crate::test_model::config(),
-        cwd.path().to_path_buf(),
+    let config = crate::test_model::config();
+    let log = crate::core::event_log_path(
+        &config.event_log.path,
         Some(&config_path),
-    )
-    .await
-    .expect("app server");
+        &saved_store.workspace_path().expect("saved workspace path"),
+    );
+    let server = AgentAppServer::launch(config, cwd.path().to_path_buf(), Some(&config_path))
+        .await
+        .expect("app server");
     let (shutdown, _) = broadcast::channel(1);
     let state = HttpAppState::new(server.clone(), shutdown, test_security()).await;
 
-    let log = server.context_event_log_path(cwd.path()).await;
+    let journal = std::fs::read(saved_store.journal_path()).unwrap();
     std::fs::create_dir_all(log.parent().unwrap()).unwrap();
     let mut file = std::fs::OpenOptions::new()
         .create(true)
@@ -496,6 +611,7 @@ async fn route_context_can_read_requested_cold_session_without_changing_live_reg
     assert_eq!(usage["latest_usage"]["max_input_tokens"], 1000);
     #[cfg(unix)]
     assert!(saved_store.fresh_context_summary().is_none());
+    assert_eq!(journal, std::fs::read(saved_store.journal_path()).unwrap());
 
     let response = route_request(
         state.clone(),
@@ -521,7 +637,11 @@ async fn route_context_can_read_requested_cold_session_without_changing_live_reg
     // can use its summary without loading conversation or transcript rows.
     #[cfg(unix)]
     assert!(saved_store.fresh_context_summary().is_some());
-    let journal = std::fs::read(saved_store.journal_path()).unwrap();
+    assert_eq!(
+        journal,
+        std::fs::read(saved_store.journal_path()).unwrap(),
+        "first cold HTTP context read must not change the canonical journal"
+    );
     let via_handle = server
         .context_map_snapshot_for_session_dir(saved_store.session_dir().to_owned(), None)
         .await

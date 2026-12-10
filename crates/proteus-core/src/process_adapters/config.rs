@@ -17,11 +17,18 @@ use proteus_process_host::ProcessSpec;
 use serde::{Deserialize, Serialize};
 
 use crate::contracts::{ProcessComponentExportRef, ProcessComponentManifest};
-use proteus_contracts::domain::ProcessSandboxConfig;
+use proteus_contracts::{domain::ProcessSandboxConfig, record_store::INTERNAL_WORKER_ENV};
 
 use super::sandbox::{resolve_process_cwd, resolve_sandbox};
 
 const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 30_000;
+
+#[cfg(any(test, feature = "local-aggregate-lab"))]
+mod record_store_client;
+#[cfg(any(test, feature = "local-aggregate-lab"))]
+pub(crate) use record_store_client::RecordStoreClient;
+#[cfg(test)]
+mod record_store_integration;
 
 /// Host-owned launch description for one persistent process component.
 ///
@@ -115,6 +122,13 @@ impl ProcessComponentConfig {
 
     pub fn description(&self) -> Option<&str> {
         self.description.as_deref()
+    }
+
+    pub(crate) fn export_description<'a>(
+        &'a self,
+        launch: &'a ProcessExportLaunchConfig,
+    ) -> Option<&'a str> {
+        launch.description().or_else(|| self.description())
     }
 
     pub(crate) fn set_icon(&mut self, icon: String) {
@@ -226,6 +240,14 @@ impl ProcessComponentConfig {
                 "{path}: {COMPONENT_MAX_FRAME_BYTES_ENV} is host-owned; configure transport.max_frame_bytes instead"
             );
         }
+        if self.env.contains_key(INTERNAL_WORKER_ENV)
+            || self
+                .env_allowlist
+                .iter()
+                .any(|name| name == INTERNAL_WORKER_ENV)
+        {
+            bail!("{path}: {INTERNAL_WORKER_ENV} is reserved for private host control");
+        }
         if let Some(transport) = self.transport {
             transport.validate().with_context(|| path.to_owned())?;
         }
@@ -257,10 +279,11 @@ impl ProcessComponentConfig {
 /// component. A catalog owns one launcher; adapters built for the same
 /// canonical workspace therefore share one persistent session and lifecycle.
 pub(crate) struct ProcessComponentLauncher {
-    component_id: String,
     config: ProcessComponentConfig,
     binding: ProcessComponentBinding,
     brokers: Mutex<HashMap<PathBuf, ComponentEntry>>,
+    #[cfg(any(test, feature = "local-aggregate-lab"))]
+    record_store_control: Option<proteus_contracts::record_store::RecordStoreFormat>,
 }
 
 enum ComponentEntry {
@@ -272,7 +295,7 @@ impl std::fmt::Debug for ProcessComponentLauncher {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ProcessComponentLauncher")
-            .field("component_id", &self.component_id)
+            .field("component_id", &self.component_id())
             .field("config", &self.config)
             .field("binding", &self.binding)
             .finish_non_exhaustive()
@@ -281,17 +304,40 @@ impl std::fmt::Debug for ProcessComponentLauncher {
 
 impl ProcessComponentLauncher {
     pub(crate) fn new(
-        component_id: impl Into<String>,
         config: ProcessComponentConfig,
-        exports: Vec<ProcessExportBinding>,
+        binding: ProcessComponentBinding,
     ) -> Result<Arc<Self>> {
-        let component_id = component_id.into();
-        let binding = ProcessComponentBinding::new(component_id.clone(), exports)?;
+        // The immutable binding owns the authority; launch config must name
+        // exactly those exports, including restricted one-export components.
+        for export in binding.exports() {
+            if config.export(&export.slot, &export.module_id).is_none() {
+                bail!(
+                    "component {:?} has no configured export {}/{}",
+                    binding.component_id(),
+                    export.slot,
+                    export.module_id
+                );
+            }
+        }
+        if config.exports().count() != binding.exports().len() {
+            for (slot, module_id, _) in config.exports() {
+                if binding
+                    .export(&ProcessComponentExportRef::new(slot, module_id))
+                    .is_err()
+                {
+                    bail!(
+                        "component {:?} has no bound export {slot}/{module_id}",
+                        binding.component_id()
+                    );
+                }
+            }
+        }
         Ok(Arc::new(Self {
-            component_id,
             config,
             binding,
             brokers: Mutex::new(HashMap::new()),
+            #[cfg(any(test, feature = "local-aggregate-lab"))]
+            record_store_control: None,
         }))
     }
 
@@ -303,7 +349,7 @@ impl ProcessComponentLauncher {
         let launch = self.config.export(slot, module_id).ok_or_else(|| {
             anyhow::anyhow!(
                 "component {:?} has no configured export {slot}/{module_id}",
-                self.component_id
+                self.component_id()
             )
         })?;
         let binding = self
@@ -313,14 +359,13 @@ impl ProcessComponentLauncher {
             .map_err(|_| {
                 anyhow::anyhow!(
                     "component {:?} has no bound export {slot}/{module_id}",
-                    self.component_id
+                    self.component_id()
                 )
             })?;
         Ok(ProcessExportConfig {
             launcher: Arc::clone(self),
             binding,
             timeout_ms: launch.timeout_ms,
-            description: launch.description.clone(),
         })
     }
 
@@ -328,12 +373,12 @@ impl ProcessComponentLauncher {
         let workspace = std::fs::canonicalize(workspace).with_context(|| {
             format!(
                 "failed to resolve component {:?} workspace {}",
-                self.component_id,
+                self.component_id(),
                 workspace.display()
             )
         })?;
         let mut brokers = self.brokers.lock().map_err(|_| {
-            anyhow::anyhow!("component {:?} broker cache poisoned", self.component_id)
+            anyhow::anyhow!("component {:?} broker cache poisoned", self.component_id())
         })?;
         if let Some(ComponentEntry::Connected(broker)) = brokers.get(&workspace) {
             return Ok(Arc::clone(broker));
@@ -344,8 +389,15 @@ impl ProcessComponentLauncher {
     }
 
     fn start_broker(&self, workspace: &Path) -> Result<ComponentBroker> {
+        let process = self.config.process_spec(workspace)?;
+        #[cfg(any(test, feature = "local-aggregate-lab"))]
+        let process = if let Some(format) = self.record_store_control {
+            process.env(INTERNAL_WORKER_ENV, format.worker_control())
+        } else {
+            process
+        };
         ComponentBroker::connect(
-            self.config.process_spec(workspace)?,
+            process,
             self.binding.clone(),
             self.config
                 .transport
@@ -358,7 +410,7 @@ impl ProcessComponentLauncher {
     }
 
     pub(crate) fn component_id(&self) -> &str {
-        &self.component_id
+        self.binding.component_id()
     }
 
     pub(crate) fn releases_when_idle(&self) -> bool {
@@ -379,7 +431,7 @@ impl ProcessComponentLauncher {
 
     pub(crate) fn discovery_manifest(&self, workspace: &Path) -> Result<ProcessComponentManifest> {
         let mut brokers = self.brokers.lock().map_err(|_| {
-            anyhow::anyhow!("component {:?} broker cache poisoned", self.component_id)
+            anyhow::anyhow!("component {:?} broker cache poisoned", self.component_id())
         })?;
         match brokers.get(workspace) {
             Some(ComponentEntry::Connected(broker)) => broker.discovery_manifest(),
@@ -404,7 +456,7 @@ impl ProcessComponentLauncher {
                 && self.config.exports.keys().all(|slot| slot == "tool"));
         let released: Vec<_> = {
             let mut brokers = self.brokers.lock().map_err(|_| {
-                anyhow::anyhow!("component {:?} broker cache poisoned", self.component_id)
+                anyhow::anyhow!("component {:?} broker cache poisoned", self.component_id())
             })?;
             // The cache is the only source of new broker owners. A sole
             // cached owner means no runtime adapter retained this worker.
@@ -429,7 +481,7 @@ impl ProcessComponentLauncher {
 
     fn cached_broker(&self, workspace: &Path) -> Result<Option<Arc<ComponentBroker>>> {
         let brokers = self.brokers.lock().map_err(|_| {
-            anyhow::anyhow!("component {:?} broker cache poisoned", self.component_id)
+            anyhow::anyhow!("component {:?} broker cache poisoned", self.component_id())
         })?;
         Ok(match brokers.get(workspace) {
             Some(ComponentEntry::Connected(broker)) => Some(Arc::clone(broker)),
@@ -444,7 +496,6 @@ pub(crate) struct ProcessExportConfig {
     launcher: Arc<ProcessComponentLauncher>,
     binding: ProcessExportBinding,
     timeout_ms: Option<u64>,
-    description: Option<String>,
 }
 
 impl ProcessExportConfig {
@@ -477,12 +528,6 @@ impl ProcessExportConfig {
 
     pub(crate) fn slot(&self) -> &str {
         &self.binding.slot
-    }
-
-    pub(crate) fn description(&self) -> Option<&str> {
-        self.description
-            .as_deref()
-            .or_else(|| self.launcher.config.description())
     }
 
     pub(crate) fn timeout(&self, default_timeout_ms: u64) -> Duration {
@@ -552,6 +597,128 @@ mod tests {
             "exports": {"context_provider": {"fixture": {}}}
         }))
         .expect_err("unknown launch fields must fail");
+    }
+
+    #[test]
+    fn launcher_rejects_any_difference_between_configured_and_admitted_exports() {
+        use proteus_contracts::{
+            contracts::PROCESS_POLICY_CONTRACT_VERSION,
+            standard_process_authority::PROCESS_CONTRACT_AUTHORITIES,
+        };
+
+        let config: ProcessComponentConfig = serde_json::from_value(serde_json::json!({
+            "command": "never-launched",
+            "exports": {"policy": {"one": {}, "two": {}}}
+        }))
+        .unwrap();
+        let build_binding = |ids: &[&str]| {
+            ProcessComponentBinding::new(
+                "probe",
+                ids.iter().map(|id| {
+                    ProcessExportBinding::new(
+                        "policy",
+                        *id,
+                        PROCESS_POLICY_CONTRACT_VERSION,
+                        serde_json::json!({}),
+                    )
+                    .unwrap()
+                }),
+                PROCESS_CONTRACT_AUTHORITIES,
+            )
+            .unwrap()
+        };
+
+        let exact = ProcessComponentLauncher::new(config.clone(), build_binding(&["two", "one"]))
+            .expect("binding order does not affect the configured export set");
+        assert_eq!(exact.component_id(), "probe");
+        for id in ["one", "two"] {
+            assert_eq!(exact.export("policy", id).unwrap().module_id(), id);
+        }
+        for (ids, expected) in [
+            (&["one"][..], "has no bound export policy/two"),
+            (
+                &["one", "other"][..],
+                "has no configured export policy/other",
+            ),
+            (
+                &["one", "two", "other"][..],
+                "has no configured export policy/other",
+            ),
+        ] {
+            let error = ProcessComponentLauncher::new(config.clone(), build_binding(ids))
+                .expect_err("the launcher must not be formed from mismatching exports");
+            assert_eq!(error.to_string(), format!("component \"probe\" {expected}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn launcher_consumes_a_preadmitted_nonstandard_binding() -> Result<()> {
+        use crate::contracts::ProcessModuleComposition;
+        use proteus_module_protocol::{
+            ProcessContractAuthority,
+            v3::{ComponentBrokerErrorKind, InvocationTerminal},
+        };
+        use serde_json::json;
+
+        let workspace = tempfile::tempdir()?;
+        let marker = workspace.path().join("started");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../proteus-module-protocol/tests/fixtures/neutral_calculation.py");
+        let config: ProcessComponentConfig = serde_json::from_value(json!({
+            "command": "python3",
+            "args": ["-B", fixture, marker, "yes"],
+            "handshake_timeout_ms": 3000,
+            "exports": {"calculations":{"fixture":{}}},
+        }))?;
+        let authority = ProcessContractAuthority {
+            slot: "calculations",
+            contract_version: "v1",
+            composition: ProcessModuleComposition::SelectOne,
+            module_methods: &["calculation.aggregate"],
+            module_method_features: &[("calculation.aggregate", "typed_sums")],
+            host_methods: &[],
+            host_features: &["typed_sums"],
+            required_features: &["typed_sums"],
+        };
+        let export = ProcessExportBinding::new("calculations", "fixture", "v1", json!({}))?;
+        let target = export.export_ref();
+        let binding = ProcessComponentBinding::new("neutral", [export], &[authority])?;
+        let launcher = ProcessComponentLauncher::new(config, binding)?;
+        assert!(
+            !marker.exists(),
+            "constructing a launcher must not start a worker"
+        );
+        let configured = launcher.export("calculations", "fixture")?;
+        let broker = configured.connect(workspace.path())?;
+        assert!(Arc::ptr_eq(
+            &broker,
+            &configured.connect(&workspace.path().join("."))?,
+        ));
+        assert_eq!(broker.authority(&target)?, authority);
+
+        let wait = Duration::from_secs(3);
+        let denied = broker
+            .start_invocation(&target, "calculation.other", json!({}), wait)
+            .await;
+        assert!(
+            matches!(denied, Err(error) if error.kind == ComponentBrokerErrorKind::InvalidInput)
+        );
+        assert_eq!(std::fs::read_to_string(&marker)?, "started\n");
+
+        let mut invocation = broker
+            .start_invocation(
+                &target,
+                "calculation.aggregate",
+                json!({"values": [-3, 5, 4]}),
+                wait,
+            )
+            .await?;
+        let InvocationTerminal::Success(value) = invocation.result().await? else {
+            bail!("expected inert arithmetic result");
+        };
+        assert_eq!(value, json!({"count":3,"sum":6}));
+        assert_eq!(std::fs::read_to_string(marker)?, "started\ndispatch\n");
+        Ok(())
     }
 
     #[test]

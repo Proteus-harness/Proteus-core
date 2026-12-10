@@ -24,7 +24,6 @@ mod workspace_lifecycle;
 mod tests;
 
 use spec::{is_parallel_eligible, task_tool_spec};
-use workspace_lifecycle::child_task_id;
 
 pub const TASK_TOOL: &str = "task";
 
@@ -167,6 +166,15 @@ pub(crate) fn calls_are_parallel_eligible(calls: &[ToolCall], roles: &[AgentProf
 
 fn task_error(call_id: &str, message: String) -> ToolResult {
     ToolResult::error(call_id.to_owned(), message).with_metadata(json!({ "tool": TASK_TOOL }))
+}
+
+fn child_task_id(result: &AgentControlResult) -> Option<String> {
+    result
+        .metadata
+        .get("resumable")
+        .and_then(Value::as_bool)
+        .filter(|resumable| *resumable)
+        .and_then(|_| result.child_thread_id.map(|id| id.to_string()))
 }
 
 fn result_to_tool_result(

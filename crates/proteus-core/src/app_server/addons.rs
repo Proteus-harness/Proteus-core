@@ -4,29 +4,35 @@ use proteus_contracts::app_protocol::{addons::*, http::SetConfigBuilderRequest};
 
 impl AppServerHandle {
     pub async fn addons_snapshot(&self) -> AppAddonsSnapshot {
-        // All four projections come from the same runtime generation.
-        let snapshot = self.runtime.snapshot().await;
-        let registry = &snapshot.registry;
-        let mut catalogs = Vec::with_capacity(registry.context_providers.len());
-        for (id, provider) in &registry.context_providers {
-            let (catalog, error) = match provider.skill_catalog(&registry.cwd).await {
+        // Capture one generation without retaining its unrelated registry state
+        // while querying providers, which own their own client handles.
+        let (settings, mcp_servers, plugins, providers, cwd) = {
+            let snapshot = self.runtime.snapshot().await;
+            let registry = &snapshot.registry;
+            let config = snapshot.assembly_plan.config();
+            (
+                AppAddonsUpdate {
+                    addons: config.addons.clone(),
+                    mcp_servers: config.tools.mcp_servers.clone(),
+                },
+                registry.mcp_servers.clone(),
+                registry.plugins.clone(),
+                registry.context_providers.clone(),
+                registry.cwd.clone(),
+            )
+        };
+        let mut catalogs = Vec::with_capacity(providers.len());
+        for (id, provider) in providers {
+            let (catalog, error) = match provider.skill_catalog(&cwd).await {
                 Ok(catalog) => (catalog, None),
                 Err(error) => (None, Some(format!("{error:#}"))),
             };
             catalogs.push(AppSkillCatalog {
-                provider: id.clone(),
+                provider: id,
                 catalog,
                 error,
             });
         }
-        let config = snapshot.assembly_plan.config();
-        let settings = AppAddonsUpdate {
-            addons: config.addons.clone(),
-            mcp_servers: config.tools.mcp_servers.clone(),
-        };
-        let mcp_servers = registry.mcp_servers.clone();
-        let plugins = registry.plugins.clone();
-        drop(snapshot);
         AppAddonsSnapshot {
             reload_error: self.profile_error.lock().await.clone(),
             writable: self.config_path.is_some(),

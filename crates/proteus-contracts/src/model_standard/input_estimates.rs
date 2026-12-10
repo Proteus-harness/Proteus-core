@@ -80,14 +80,25 @@ impl ModelInputEstimate {
 
     /// Only matching opaque identities survive; a hint never changes material.
     pub fn retain_for(&mut self, messages: &[CanonicalMessage]) {
-        let allowed: HashSet<_> = messages
+        let mut opaque_ids = messages
             .iter()
             .flat_map(|message| &message.parts)
             .filter(|part| matches!(part.payload, ContentPart::Opaque { .. }))
-            .map(|part| part.part_id)
-            .collect();
-        self.parts
-            .retain(|estimate| allowed.contains(&estimate.part_id));
+            .map(|part| part.part_id);
+        match self.parts.as_slice() {
+            [] => {}
+            // A single checkpoint hint does not need an index of the history.
+            [only] => {
+                if !opaque_ids.any(|id| id == only.part_id) {
+                    self.parts.clear();
+                }
+            }
+            _ => {
+                let allowed: HashSet<_> = opaque_ids.collect();
+                self.parts
+                    .retain(|estimate| allowed.contains(&estimate.part_id));
+            }
+        }
     }
 
     pub fn from_metadata(metadata: &Value) -> Option<Self> {

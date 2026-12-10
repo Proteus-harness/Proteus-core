@@ -73,21 +73,27 @@ impl UsageProjection {
 
     /// Finalize a temporary fold without duplicating its requests. Drop any
     /// geometric spare capacity before returning the detached view.
-    pub fn into_snapshot(self, session_id: SessionId) -> SessionUsageSnapshot {
-        SessionUsageSnapshot {
-            session_id,
-            revision: self.revision,
-            latest_turn_id: self.latest_turn_id,
-            requests: self.requests.into_boxed_slice().into_vec(),
-        }
+    pub fn into_snapshot(mut self, session_id: SessionId) -> SessionUsageSnapshot {
+        let requests = std::mem::take(&mut self.requests)
+            .into_boxed_slice()
+            .into_vec();
+        self.snapshot_with_requests(session_id, requests)
     }
 
     pub fn snapshot(&self, session_id: SessionId) -> SessionUsageSnapshot {
+        self.snapshot_with_requests(session_id, self.requests.clone())
+    }
+
+    fn snapshot_with_requests(
+        &self,
+        session_id: SessionId,
+        requests: Vec<ModelRequestUsage>,
+    ) -> SessionUsageSnapshot {
         SessionUsageSnapshot {
             session_id,
             revision: self.revision,
             latest_turn_id: self.latest_turn_id,
-            requests: self.requests.clone(),
+            requests,
         }
     }
 }

@@ -1,41 +1,11 @@
 use std::sync::Arc;
 
-use crate::{
-    contracts::{
-        ApprovalPolicy, ApprovalTransport, CancellationToken, ExecutionPermissionGrants, Model,
-        ToolRegistry,
-    },
-    domain::{ExecutionId, new_execution_id},
+pub use proteus_kernel::ExecutionScope;
+
+use crate::contracts::{
+    ApprovalPolicy, ApprovalTransport, CancellationToken, ExecutionPermissionGrants, Model,
+    ToolRegistry,
 };
-
-/// Generic identity and cancellation boundary for one logical workload.
-///
-/// The scope deliberately owns no runtime services, chat identity, history or
-/// process-broker lineage.
-#[derive(Debug, Clone)]
-pub struct ExecutionScope {
-    pub execution_id: ExecutionId,
-    pub cancellation: CancellationToken,
-}
-
-impl ExecutionScope {
-    pub fn new(execution_id: ExecutionId, cancellation: CancellationToken) -> Self {
-        Self {
-            execution_id,
-            cancellation,
-        }
-    }
-
-    pub fn fresh(cancellation: CancellationToken) -> Self {
-        Self::new(new_execution_id(), cancellation)
-    }
-
-    /// Creates a targeted cancellation view of the same logical execution.
-    /// This is not a child execution and therefore preserves `ExecutionId`.
-    pub fn child_cancellation_scope(&self) -> Self {
-        Self::new(self.execution_id, self.cancellation.child_token())
-    }
-}
 
 /// Generic runtime dependencies bound to one coherent execution snapshot.
 ///

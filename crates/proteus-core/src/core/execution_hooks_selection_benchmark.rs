@@ -103,9 +103,9 @@ async fn selection_hook_durable_cost() {
                 None,
             );
             if mode == "unsubscribed" {
-                chain = chain.with_subscriptions(
+                chain = chain.with_subscriptions(Arc::new(
                     serde_json::from_value(json!({"probe": ["before_context"]})).unwrap(),
-                );
+                ));
             }
             let input = selection_input(&scope, workspace.path(), size);
             let expected = serde_json::to_vec(&input.event).unwrap();

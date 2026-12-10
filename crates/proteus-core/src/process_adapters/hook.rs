@@ -121,7 +121,8 @@ mod tests {
         },
         process_adapters::{ProcessComponentConfig, ProcessComponentLauncher},
     };
-    use proteus_module_protocol::ProcessExportBinding;
+    use proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES;
+    use proteus_module_protocol::{ProcessComponentBinding, ProcessExportBinding};
     use serde_json::json;
 
     struct NoCallbacks;
@@ -161,8 +162,13 @@ mod tests {
                 json!({}),
             )
             .unwrap();
-            let launcher =
-                ProcessComponentLauncher::new("hook-fixture", config, vec![binding]).unwrap();
+            let component = ProcessComponentBinding::new(
+                "hook-fixture",
+                vec![binding],
+                PROCESS_CONTRACT_AUTHORITIES,
+            )
+            .unwrap();
+            let launcher = ProcessComponentLauncher::new(config, component).unwrap();
             let adapter = ProcessHookAdapter::new(
                 launcher.export("hook", "fixture").unwrap(),
                 workspace.path(),

@@ -1,12 +1,10 @@
 use std::sync::Arc;
 
 use anyhow::Result;
+use proteus_kernel::{AdmittedExecution, CancellationToken, ExecutionScope};
 
 use crate::{
-    contracts::{
-        ApprovalTransport, CancellationToken, ExecutionScope, NoopToolExecutionRecorder,
-        ToolExecutionRecorder,
-    },
+    contracts::{ApprovalTransport, NoopToolExecutionRecorder, ToolExecutionRecorder},
     core::{BoundTools, SessionConfigSnapshot, SessionToolExecutionRecorder, ToolExecutionBinding},
     domain::{ModelRef, PermissionMode, ReasoningConfig, ToolCall, ToolResult},
 };
@@ -51,10 +49,7 @@ impl ExecutionAdmissionSnapshot {
 }
 
 /// One top-level admission: exactly one immutable snapshot and one scope.
-pub(super) struct ExecutionAdmission {
-    pub(super) scope: ExecutionScope,
-    pub(super) snapshot: ExecutionAdmissionSnapshot,
-}
+pub(super) type ExecutionAdmission = AdmittedExecution<ExecutionAdmissionSnapshot>;
 
 impl AgentRuntime {
     /// Runs one configured tool as a top-level logical execution without
@@ -77,10 +72,10 @@ impl AgentRuntime {
         &self,
         cancellation: CancellationToken,
     ) -> ExecutionAdmission {
-        ExecutionAdmission {
-            scope: ExecutionScope::fresh(cancellation),
-            snapshot: self.capture_execution_snapshot(None).await,
-        }
+        ExecutionAdmission::new(
+            ExecutionScope::fresh(cancellation),
+            self.capture_execution_snapshot(None).await,
+        )
     }
 
     pub(super) async fn capture_execution_snapshot(
@@ -103,25 +98,26 @@ impl AgentRuntime {
             None => Arc::new(NoopToolExecutionRecorder),
         };
         let binding =
-            ToolExecutionBinding::detached(admission.scope.clone()).with_recorder(recorder);
-        let registry = &admission.snapshot.runtime.registry;
+            ToolExecutionBinding::detached(admission.scope().clone()).with_recorder(recorder);
+        let snapshot = admission.binding();
+        let registry = &snapshot.runtime.registry;
         let hook_recorder: Arc<dyn crate::contracts::ExecutionRecorder> =
             match &self.session.session_store {
                 Some(store) => Arc::new(crate::core::SessionExecutionRecorder::detached(
                     store.clone(),
-                    admission.scope.execution_id,
+                    admission.scope().execution_id,
                 )),
                 None => Arc::new(crate::contracts::NoopExecutionRecorder),
             };
         let execution = registry.execution_context_for_model(
             crate::core::ModelExecutionBinding::with_recorder(
-                admission.scope.clone(),
+                admission.scope().clone(),
                 hook_recorder,
             )
             .with_tool_recorder(binding.recorder()),
             self.services.approval.clone(),
-            admission.snapshot.permission_mode,
-            admission.snapshot.model_ref.as_ref(),
+            snapshot.permission_mode,
+            snapshot.model_ref.as_ref(),
         )?;
         Ok(BoundTools::new(
             execution.tools.clone(),

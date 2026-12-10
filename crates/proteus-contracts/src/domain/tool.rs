@@ -1,9 +1,4 @@
-use std::{
-    borrow::Cow,
-    fmt,
-    io::{self, Write},
-};
-
+pub use proteus_content_types::{ToolContent, ToolResult};
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{HostedToolConfig, HostedToolKind, ids::CallId};
@@ -84,199 +79,6 @@ impl ToolCallSurface {
             Self::Freeform => "freeform",
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-#[non_exhaustive]
-pub struct ToolResult {
-    pub call_id: CallId,
-    pub ok: bool,
-    pub output: String,
-    pub content: Vec<ToolContent>,
-    pub error: Option<String>,
-    pub metadata: serde_json::Value,
-}
-
-impl ToolResult {
-    /// Compare a joined result with its accepted outcome, excluding only
-    /// the host-added timing field in object metadata. Does not allocate.
-    pub fn same_outcome_ignoring_duration(&self, other: &Self) -> bool {
-        let ToolResult {
-            call_id,
-            ok,
-            output,
-            content,
-            error,
-            metadata,
-        } = self;
-        call_id == &other.call_id
-            && ok == &other.ok
-            && output == &other.output
-            && content == &other.content
-            && error == &other.error
-            && match (metadata.as_object(), other.metadata.as_object()) {
-                (Some(a), Some(b)) => {
-                    // Match object equality with only the top-level timing removed.
-                    const TIMING: &str = "duration_ms";
-                    a.len() - usize::from(a.contains_key(TIMING))
-                        == b.len() - usize::from(b.contains_key(TIMING))
-                        && a.iter()
-                            .all(|(key, value)| key == TIMING || b.get(key) == Some(value))
-                }
-                _ => metadata == &other.metadata,
-            }
-    }
-
-    /// Успешный результат с текстовым выводом.
-    pub fn ok(call_id: CallId, output: impl Into<String>) -> Self {
-        Self {
-            call_id,
-            ok: true,
-            output: output.into(),
-            content: Vec::new(),
-            error: None,
-            metadata: serde_json::Value::Null,
-        }
-    }
-
-    /// Результат-ошибка.
-    pub fn error(call_id: CallId, error: impl Into<String>) -> Self {
-        Self {
-            call_id,
-            ok: false,
-            output: String::new(),
-            content: Vec::new(),
-            error: Some(error.into()),
-            metadata: serde_json::Value::Null,
-        }
-    }
-
-    /// Полный конструктор со всеми полями.
-    pub fn new(
-        call_id: CallId,
-        ok: bool,
-        output: String,
-        content: Vec<ToolContent>,
-        error: Option<String>,
-        metadata: serde_json::Value,
-    ) -> Self {
-        Self {
-            call_id,
-            ok,
-            output,
-            content,
-            error,
-            metadata,
-        }
-    }
-
-    pub fn with_metadata(mut self, metadata: serde_json::Value) -> Self {
-        self.metadata = metadata;
-        self
-    }
-
-    pub fn with_content(mut self, content: Vec<ToolContent>) -> Self {
-        self.content = content;
-        self
-    }
-
-    /// Text representation for model/UI boundaries where an empty result would
-    /// otherwise disappear.
-    pub fn text_or_status(&self) -> String {
-        if let Some(text) = self.direct_text() {
-            return text.to_owned();
-        }
-        let mut items: Vec<_> = self
-            .display_items()
-            .map(|item| match item {
-                ToolDisplayItem::Text(text) => Cow::Borrowed(text),
-                item => Cow::Owned(item.to_string()),
-            })
-            .collect();
-        match items.as_mut_slice() {
-            [] => self.empty_status().to_owned(),
-            // Reuse the sole formatted piece, but shed spare capacity
-            // as the joined response would.
-            [only] => std::mem::take(only)
-                .into_owned()
-                .into_boxed_str()
-                .into_string(),
-            _ => items.join("\n"),
-        }
-    }
-
-    /// Stream the same text to a writer, propagating a byte limit or other
-    /// write error before formatting any remaining content.
-    pub fn write_text_or_status(&self, mut writer: impl Write) -> io::Result<()> {
-        if let Some(text) = self.direct_text() {
-            return writer.write_all(text.as_bytes());
-        }
-        let mut items = self.display_items();
-        let Some(first) = items.next() else {
-            return writer.write_all(self.empty_status().as_bytes());
-        };
-        write!(writer, "{first}")?;
-        for item in items {
-            write!(writer, "\n{item}")?;
-        }
-        Ok(())
-    }
-
-    fn direct_text(&self) -> Option<&str> {
-        self.error
-            .as_deref()
-            .filter(|text| !text.is_empty())
-            .or_else(|| (!self.output.is_empty()).then_some(self.output.as_str()))
-    }
-
-    fn display_items(&self) -> impl Iterator<Item = ToolDisplayItem<'_>> {
-        self.content.iter().filter_map(|content| match content {
-            ToolContent::Text { text } if !text.is_empty() => Some(ToolDisplayItem::Text(text)),
-            ToolContent::Json { value } => Some(ToolDisplayItem::Json(value)),
-            ToolContent::Image { mime_type, .. } => {
-                Some(ToolDisplayItem::Media("image", mime_type))
-            }
-            ToolContent::Binary { mime_type, .. } => {
-                Some(ToolDisplayItem::Media("binary", mime_type))
-            }
-            _ => None,
-        })
-    }
-
-    fn empty_status(&self) -> &'static str {
-        if self.ok {
-            "(no output)"
-        } else {
-            "(tool failed without an error message)"
-        }
-    }
-}
-
-enum ToolDisplayItem<'a> {
-    Text(&'a str),
-    Json(&'a serde_json::Value),
-    Media(&'static str, &'a str),
-}
-
-impl fmt::Display for ToolDisplayItem<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Text(text) => formatter.write_str(text),
-            Self::Json(value) => fmt::Display::fmt(value, formatter),
-            Self::Media(kind, mime_type) => write!(formatter, "[{kind} tool content: {mime_type}]"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum ToolContent {
-    Text { text: String },
-    Json { value: serde_json::Value },
-    Image { mime_type: String, data: String },
-    Binary { mime_type: String, data: String },
 }
 
 #[cfg(test)]
@@ -360,6 +162,56 @@ mod tests {
         ]);
 
         assert_eq!(result.text_or_status(), "structured text\n{\"ok\":true}");
+    }
+
+    #[test]
+    fn structured_result_text_matches_streamed_display_for_each_short_shape() {
+        let choices = [
+            ToolContent::Text { text: "".into() },
+            ToolContent::Text { text: " \n".into() },
+            ToolContent::Text {
+                text: "café 界\n🦀".into(),
+            },
+            ToolContent::Json {
+                value: json!({"v": ["é\t", 1, null]}),
+            },
+            ToolContent::Image {
+                mime_type: "image/png".into(),
+                data: "ignored-image".into(),
+            },
+            ToolContent::Binary {
+                mime_type: "application/octet-stream".into(),
+                data: "ignored-binary".into(),
+            },
+        ];
+        for len in 0..=4 {
+            for mut n in 0..choices.len().pow(len) {
+                let content: Vec<_> = (0..len)
+                    .map(|_| {
+                        let index = n % choices.len();
+                        n /= choices.len();
+                        choices[index].clone()
+                    })
+                    .collect();
+                let mut result = ToolResult::ok("display-fixture".into(), "").with_content(content);
+                for (ok, error, output) in [
+                    (true, None, ""),
+                    (false, None, ""),
+                    (true, Some(""), ""),
+                    (false, Some(""), "output"),
+                    (false, Some("error"), "output"),
+                    (true, None, " "),
+                ] {
+                    result.ok = ok;
+                    result.error = error.map(str::to_owned);
+                    result.output = output.to_owned();
+                    let mut streamed = Vec::new();
+                    result.write_text_or_status(&mut streamed).unwrap();
+                    let text = result.text_or_status();
+                    assert_eq!(text.as_bytes(), streamed);
+                }
+            }
+        }
     }
 
     #[test]

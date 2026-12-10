@@ -4,6 +4,7 @@ use anyhow::{Result, ensure};
 use proteus_contracts::contracts::{
     PROCESS_CONTEXT_PROVIDER_CONTRACT_VERSION, PROCESS_CONTEXT_PROVIDER_METHOD,
 };
+use proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES;
 use proteus_process_host::{NewlineJsonFraming, ProcessSpec, ProcessTransport};
 use serde_json::{Value, json};
 
@@ -27,6 +28,7 @@ fn cancel_tree_defers_admission_failure_and_next_generation_remains_usable() -> 
             PROCESS_CONTEXT_PROVIDER_CONTRACT_VERSION,
             json!({}),
         )?],
+        PROCESS_CONTRACT_AUTHORITIES,
     )?;
     let options = ComponentBrokerOptions {
         max_active_roots: 3,
@@ -69,7 +71,7 @@ fn cancel_tree_defers_admission_failure_and_next_generation_remains_usable() -> 
         transport,
         manifest: proteus_contracts::contracts::ProcessComponentManifest {
             protocol_version: "v3".into(),
-            component_id: binding.component_id.clone(),
+            component_id: binding.component_id().to_owned(),
             exports: vec![],
             metadata: Default::default(),
         },
@@ -189,7 +191,7 @@ fn pending(
     generation: u64,
     params: Value,
 ) -> Result<(PendingInvocation, mpsc::Receiver<InvocationTerminal>)> {
-    let export = &binding.exports[0];
+    let export = &binding.exports()[0];
     let (terminal, receiver) = mpsc::channel();
     let (notifications, _) = NotificationSink::channel(options.notification_limits);
     Ok((
@@ -206,7 +208,7 @@ fn pending(
             },
             method: PROCESS_CONTEXT_PROVIDER_METHOD.into(),
             params: Some(params),
-            authority: *export.authority()?,
+            authority: binding.authority(&export.export_ref())?,
             dispatcher: std::sync::Arc::new(NoAsyncHostRequests),
             executor: None,
             terminal: Some(TerminalSender::Blocking(terminal)),
@@ -231,6 +233,7 @@ fn cancelled_queued_roots_do_not_accumulate_ids_while_active_capacity_is_full() 
             PROCESS_CONTEXT_PROVIDER_CONTRACT_VERSION,
             json!({}),
         )?],
+        PROCESS_CONTRACT_AUTHORITIES,
     )?;
     let options = ComponentBrokerOptions::default();
     let wake = proteus_process_host::ProcessWake::default();

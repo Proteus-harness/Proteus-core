@@ -2,11 +2,11 @@ use std::{
     borrow::Cow,
     collections::HashSet,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Result, anyhow};
 use hyper::StatusCode;
+use serde::{Serializer, ser::SerializeSeq};
 
 use crate::core::{
     SessionStore, canonicalize_session_dir_path, config_store_root, list_display_session_summaries,
@@ -15,7 +15,7 @@ use crate::core::{
 use super::{
     HttpAppState, HttpResponse,
     query::{query_params, required_session_query},
-    responses::json_response,
+    responses::{error_response, json_response, response_with_body},
     state::session_key_ref as canonical_session_key,
 };
 use crate::app_server::{
@@ -94,15 +94,7 @@ pub(super) async fn session_summaries(
 }
 
 fn resident_session_summary(server: &AppServerHandle) -> (usize, Option<String>) {
-    server
-        .events
-        .transcript_summary_parts()
-        .map(|parts| {
-            let provisional = parts.history.provisional;
-            let (count, preview) = parts.finish(Default::default());
-            (count, preview.filter(|_| !provisional))
-        })
-        .unwrap_or_default()
+    server.events.resident_catalog_summary().unwrap_or_default()
 }
 
 async fn known_session_summary(
@@ -116,27 +108,18 @@ async fn known_session_summary(
     } else {
         server.transcript_summary().await?
     };
+    let store = server.runtime.session_store();
     let mut summary = AppSessionSummary::new(
         session_dir.to_path_buf(),
         server.session_id(),
         server.cwd_path().to_path_buf(),
         message_count,
-        Some(current_time_ms()),
+        store.and_then(SessionStore::descriptor_updated_at_ms),
         preview,
     )
     .with_activity(activity);
-    summary.parent_session_id = server
-        .runtime
-        .session_store()
-        .and_then(|store| store.parent_session_id());
+    summary.parent_session_id = store.and_then(SessionStore::parent_session_id);
     Ok(summary)
-}
-
-fn current_time_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis().try_into().unwrap_or(u64::MAX))
-        .unwrap_or(0)
 }
 
 pub(super) async fn history_response(
@@ -155,13 +138,39 @@ pub(super) async fn history_response(
     }
 
     let storage = state.storage_service()?;
-    let history = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let store = SessionStore::open(storage, session_dir)?;
-        crate::app_server::read_model::current_transcript(&store)
+        if let Some(body) = cached_history_body(&store) {
+            return Ok(match body {
+                Ok(body) => response_with_body(StatusCode::OK, "application/json", body.into()),
+                Err(error) => {
+                    error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("{error:#}"))
+                }
+            });
+        }
+        let rows = crate::app_server::read_model::rebuild_current_transcript(&store)?;
+        Ok(json_response(StatusCode::OK, &rows))
     })
     .await
-    .map_err(|error| anyhow!("cold history task failed: {error}"))??;
-    Ok(json_response(StatusCode::OK, &history))
+    .map_err(|error| anyhow!("cold history task failed: {error}"))?
+}
+
+fn cached_history_body(store: &SessionStore) -> Option<serde_json::Result<Vec<u8>>> {
+    let mut body = Vec::with_capacity(128);
+    let mut serializer = serde_json::Serializer::new(&mut body);
+    let mut seq = serializer.serialize_seq(None).ok()?;
+    let mut error = None;
+    // Encode as pages are decoded, but make no bytes observable until all
+    // pages and the final source identity check have succeeded.
+    store.visit_fresh_transcript(|row| {
+        if error.is_none() {
+            error = seq.serialize_element(row).err();
+        }
+    })?;
+    Some(match error {
+        Some(error) => Err(error),
+        None => seq.end().map(|()| body),
+    })
 }
 
 impl serde::Serialize for FullTranscript {
@@ -304,31 +313,35 @@ async fn project_usage_json<T: Send + 'static>(
     }
 }
 
-pub(super) async fn latest_usage_json(
+pub(super) async fn latest_usage_response(
     state: &HttpAppState,
     query: Option<&str>,
-) -> Result<Option<LatestUsage>> {
+) -> Result<HttpResponse> {
     let [provider, model] = query_params(query, ["provider", "model"])?;
     anyhow::ensure!(
         provider.is_some() == model.is_some(),
         "provider and model must be supplied together"
     );
     project_usage_json(state, query, move |usage| {
-        project_latest_usage(usage.as_deref(), provider.as_deref().zip(model.as_deref()))
+        with_latest_usage(
+            usage.as_deref(),
+            provider.as_deref().zip(model.as_deref()),
+            |latest| json_response(StatusCode::OK, &latest),
+        )
     })
     .await
 }
 
 #[derive(serde::Serialize)]
-pub(super) struct LatestUsage {
-    requests: Vec<LatestUsageRow>,
+struct LatestUsage<'a> {
+    requests: &'a [LatestUsageRow<'a>],
 }
 
 // Match the original insertion order (serde_json/preserve_order is enabled
 // by the pinned ACP dependency). Only the public subset is exposed.
 #[derive(serde::Serialize)]
-struct LatestUsageRow {
-    model: ModelRef,
+struct LatestUsageRow<'a> {
+    model: &'a ModelRef,
     origin: ModelCallOrigin,
     status: ModelUsageStatus,
     started_at_ms: i64,
@@ -341,12 +354,15 @@ struct LatestOutputUsage {
     output_tokens: u32,
 }
 
-fn project_latest_usage(
+fn with_latest_usage<T>(
     snapshot: Option<&SessionUsageSnapshot>,
     model: Option<(&str, &str)>,
-) -> Option<LatestUsage> {
-    let snapshot = snapshot?;
-    let latest = snapshot
+    project: impl FnOnce(Option<LatestUsage<'_>>) -> T,
+) -> T {
+    let Some(snapshot) = snapshot else {
+        return project(None);
+    };
+    let row = snapshot
         .requests
         .iter()
         .filter(|row| {
@@ -358,23 +374,22 @@ fn project_latest_usage(
         })
         .filter_map(|row| Some((row, row.finished_at_ms?)))
         // Same latest-finish and last-row tie rules as legacy clients.
-        .max_by_key(|&(_, finish)| finish);
+        .max_by_key(|&(_, finish)| finish)
+        .map(|(row, finish)| LatestUsageRow {
+            model: &row.model,
+            origin: row.origin,
+            status: row.status,
+            started_at_ms: row.started_at_ms,
+            finished_at_ms: finish,
+            usage: row.usage.as_ref().map(|usage| LatestOutputUsage {
+                output_tokens: usage.output_tokens,
+            }),
+        });
 
-    Some(LatestUsage {
-        requests: latest
-            .map(|(row, finish)| LatestUsageRow {
-                model: row.model.clone(),
-                origin: row.origin,
-                status: row.status,
-                started_at_ms: row.started_at_ms,
-                finished_at_ms: finish,
-                usage: row.usage.as_ref().map(|usage| LatestOutputUsage {
-                    output_tokens: usage.output_tokens,
-                }),
-            })
-            .into_iter()
-            .collect(),
-    })
+    // Encode the empty or one-row array without a Vec or copied model strings.
+    project(Some(LatestUsage {
+        requests: row.as_slice(),
+    }))
 }
 
 pub(super) async fn history_page_json(
@@ -534,7 +549,9 @@ mod latest_usage_tests {
         snapshot: Option<&SessionUsageSnapshot>,
         model: Option<(&str, &str)>,
     ) -> serde_json::Value {
-        serde_json::to_value(project_latest_usage(snapshot, model)).unwrap()
+        with_latest_usage(snapshot, model, |latest| {
+            serde_json::to_value(latest).unwrap()
+        })
     }
 
     #[test]
@@ -572,11 +589,9 @@ mod latest_usage_tests {
                 "started_at_ms":4,"finished_at_ms":4,"usage":null
             }]})
         );
-        let body = serde_json::to_string(&project_latest_usage(
-            Some(&snapshot),
-            Some(("fixture", "model")),
-        ))
-        .unwrap();
+        let body = with_latest_usage(Some(&snapshot), Some(("fixture", "model")), |latest| {
+            serde_json::to_string(&latest).unwrap()
+        });
         assert_eq!(
             body,
             r#"{"requests":[{"model":{"provider":"fixture","model":"model"},"origin":"direct","status":"completed","started_at_ms":4,"finished_at_ms":4,"usage":null}]}"#
@@ -590,5 +605,18 @@ mod latest_usage_tests {
             serde_json::json!({"requests":[]})
         );
         assert!(project_json(None, None).is_null());
+
+        for source in [Cow::Borrowed(&snapshot), Cow::Owned(snapshot.clone())] {
+            let chosen = &source.requests[1].model;
+            with_latest_usage(
+                Some(source.as_ref()),
+                Some(("fixture", "model")),
+                |latest| {
+                    let latest = latest.unwrap();
+                    assert!(std::ptr::eq(latest.requests[0].model, chosen));
+                    assert_eq!(serde_json::to_string(&latest).unwrap(), body);
+                },
+            );
+        }
     }
 }

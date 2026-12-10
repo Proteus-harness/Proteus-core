@@ -120,6 +120,37 @@ fn telemetry_cache_reuses_ready_state_but_keeps_caller_history_and_activity_curr
         serde_json::to_value(first.as_ref()).unwrap(),
         serde_json::to_value(warm.as_ref()).unwrap()
     );
+    #[cfg(unix)]
+    {
+        let with_directory = telemetry::read(&path, Some(session), Some(directory.path())).unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &with_directory),
+            "a known session UUID must reuse its telemetry irrespective of the directory hint"
+        );
+        let path_only = telemetry::read(&path, None, Some(directory.path())).unwrap();
+        let other_path = directory.path().join("unrelated");
+        let other_path_only = telemetry::read(&path, None, Some(&other_path)).unwrap();
+        assert!(!Arc::ptr_eq(&first, &path_only));
+        assert!(!Arc::ptr_eq(&path_only, &other_path_only));
+
+        // A copied session UUID is not a cache identity across event logs.
+        let other_log = directory.path().join("second.jsonl");
+        write_events(
+            &other_log,
+            &[event(
+                session,
+                1,
+                Event::ContextBuilt {
+                    chunks: 88,
+                    token_estimate: None,
+                },
+            )],
+            false,
+        );
+        let second = telemetry::read(&other_log, Some(session), Some(directory.path())).unwrap();
+        assert_eq!(second.latest_context.as_ref().unwrap().chunks, 88);
+        assert!(!Arc::ptr_eq(&first, &second));
+    }
     assert_eq!(first.tools.requested, 2);
     assert_eq!(first.tools.finished, 1);
     assert_eq!(first.tools.names, ["alpha", "zeta"]);

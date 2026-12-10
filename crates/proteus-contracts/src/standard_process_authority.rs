@@ -1,4 +1,6 @@
-use proteus_contracts::contracts::{
+//! Authority for the built-in standard families.
+
+use crate::contracts::{
     CONTEXT_HOST_PROVIDER_METHOD, MODEL_HOST_EMIT_METHOD, OPERATION_HOST_COMPLETE_MODEL_METHOD,
     OPERATION_HOST_EXECUTE_TOOL_METHOD, PROCESS_CONTEXT_BUILD_METHOD,
     PROCESS_CONTEXT_CONTRACT_VERSION, PROCESS_CONTEXT_PROVIDER_CATALOG_METHOD,
@@ -16,18 +18,19 @@ use proteus_contracts::contracts::{
     WORKFLOW_HOST_SELECT_TOOLS_METHOD, WORKFLOW_HOST_START_MODEL_STREAM_METHOD,
     WORKFLOW_HOST_VISIBLE_TOOLS_METHOD,
 };
+pub use proteus_kernel_contracts::process_authority::ProcessContractAuthority;
 
 const NO_HOST_METHODS: &[&str] = &[];
 const NO_PROTOCOL_FEATURES: &[&str] = &[];
 const HOOK_HOST_METHODS: &[&str] = &[
     OPERATION_HOST_COMPLETE_MODEL_METHOD,
     OPERATION_HOST_EXECUTE_TOOL_METHOD,
-    proteus_contracts::contracts::HOOK_HOST_ESTIMATE_MODEL_INPUT_METHOD,
+    crate::contracts::HOOK_HOST_ESTIMATE_MODEL_INPUT_METHOD,
 ];
 const POLICY_METHODS: &[&str] = &[
     PROCESS_POLICY_EVALUATE_METHOD,
     PROCESS_POLICY_VISIBILITY_METHOD,
-    proteus_contracts::contracts::PROCESS_POLICY_VISIBILITY_BATCH_METHOD,
+    crate::contracts::PROCESS_POLICY_VISIBILITY_BATCH_METHOD,
 ];
 const CONTEXT_METHODS: &[&str] = &[PROCESS_CONTEXT_BUILD_METHOD];
 const CONTEXT_HOST_METHODS: &[&str] = &[CONTEXT_HOST_PROVIDER_METHOD];
@@ -38,11 +41,11 @@ const CONTEXT_PROVIDER_METHODS: &[&str] = &[
 const TOOL_METHODS: &[&str] = &[
     PROCESS_TOOL_LIST_METHOD,
     PROCESS_TOOL_INVOKE_METHOD,
-    proteus_contracts::contracts::PROCESS_TOOL_TERMINAL_METHOD,
+    crate::contracts::PROCESS_TOOL_TERMINAL_METHOD,
 ];
 const WORKFLOW_METHODS: &[&str] = &[PROCESS_WORKFLOW_METHOD];
 const WORKFLOW_HOST_METHODS: &[&str] = &[
-    proteus_contracts::contracts::WORKFLOW_HOST_CHECKPOINT_HISTORY_METHOD,
+    crate::contracts::WORKFLOW_HOST_CHECKPOINT_HISTORY_METHOD,
     WORKFLOW_HOST_START_MODEL_STREAM_METHOD,
     WORKFLOW_HOST_NEXT_MODEL_STREAM_METHOD,
     WORKFLOW_HOST_RUNTIME_STATUS_METHOD,
@@ -56,52 +59,21 @@ const WORKFLOW_HOST_METHODS: &[&str] = &[
     WORKFLOW_HOST_EMIT_EVENT_METHOD,
 ];
 
-/// One host-defined process contract and its complete callback authority.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProcessContractAuthority {
-    pub slot: &'static str,
-    pub contract_version: &'static str,
-    pub composition: ProcessModuleComposition,
-    pub module_methods: &'static [&'static str],
-    /// Optional method -> per-export acknowledgement required at admission.
-    pub module_method_features: &'static [(&'static str, &'static str)],
-    pub host_methods: &'static [&'static str],
-    pub host_features: &'static [&'static str],
-    pub required_features: &'static [&'static str],
-}
-
-impl ProcessContractAuthority {
-    pub fn allows_host_method(self, method: &str) -> bool {
-        self.host_methods.contains(&method)
-    }
-
-    pub fn allows_module_method(self, method: &str) -> bool {
-        self.module_methods.contains(&method)
-    }
-
-    #[cfg(any(feature = "host", test))]
-    pub(crate) fn feature_for_module_method(self, method: &str) -> Option<&'static str> {
-        self.module_method_features
-            .iter()
-            .find_map(|(candidate, feature)| (*candidate == method).then_some(*feature))
-    }
-}
-
 /// Single source of truth for slot contracts admitted to Component Runtime v2.
 /// More slots are added only together with their contract and
 /// conformance evidence.
 pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
     ProcessContractAuthority {
         slot: "session_storage",
-        contract_version: proteus_contracts::contracts::PROCESS_SESSION_STORAGE_CONTRACT_VERSION,
+        contract_version: crate::contracts::PROCESS_SESSION_STORAGE_CONTRACT_VERSION,
         composition: ProcessModuleComposition::SelectOne,
-        module_methods: &[proteus_contracts::contracts::PROCESS_SESSION_STORAGE_EXECUTE_METHOD],
+        module_methods: &[crate::contracts::PROCESS_SESSION_STORAGE_EXECUTE_METHOD],
         module_method_features: &[],
         host_methods: NO_HOST_METHODS,
         host_features: &[
-            proteus_contracts::contracts::SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE,
-            proteus_contracts::contracts::SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
-            proteus_contracts::contracts::SESSION_STORAGE_DELETE_CLOSED_FEATURE,
+            crate::contracts::SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE,
+            crate::contracts::SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
+            crate::contracts::SESSION_STORAGE_DELETE_CLOSED_FEATURE,
         ],
         required_features: NO_PROTOCOL_FEATURES,
     },
@@ -114,28 +86,28 @@ pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
             PROCESS_MODEL_CATALOG_METHOD,
             PROCESS_MODEL_QUOTA_METHOD,
             PROCESS_MODEL_STREAM_METHOD,
-            proteus_contracts::contracts::PROCESS_MODEL_ESTIMATE_METHOD,
+            crate::contracts::PROCESS_MODEL_ESTIMATE_METHOD,
         ],
         module_method_features: &[
             (
-                proteus_contracts::contracts::PROCESS_MODEL_ESTIMATE_METHOD,
-                proteus_contracts::contracts::MODEL_INPUT_ESTIMATE_FEATURE,
+                crate::contracts::PROCESS_MODEL_ESTIMATE_METHOD,
+                crate::contracts::MODEL_INPUT_ESTIMATE_FEATURE,
             ),
             (
                 PROCESS_MODEL_CATALOG_METHOD,
-                proteus_contracts::contracts::MODEL_CATALOG_FEATURE,
+                crate::contracts::MODEL_CATALOG_FEATURE,
             ),
             (
                 PROCESS_MODEL_QUOTA_METHOD,
-                proteus_contracts::contracts::MODEL_QUOTA_FEATURE,
+                crate::contracts::MODEL_QUOTA_FEATURE,
             ),
         ],
         host_methods: &[MODEL_HOST_EMIT_METHOD],
         host_features: &[
-            proteus_contracts::contracts::MODEL_CATALOG_FEATURE,
-            proteus_contracts::contracts::MODEL_QUOTA_FEATURE,
-            proteus_contracts::contracts::MODEL_INPUT_ESTIMATE_FEATURE,
-            proteus_contracts::contracts::MODEL_SESSION_OPTIONS_FEATURE,
+            crate::contracts::MODEL_CATALOG_FEATURE,
+            crate::contracts::MODEL_QUOTA_FEATURE,
+            crate::contracts::MODEL_INPUT_ESTIMATE_FEATURE,
+            crate::contracts::MODEL_SESSION_OPTIONS_FEATURE,
         ],
         required_features: NO_PROTOCOL_FEATURES,
     },
@@ -147,10 +119,10 @@ pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
         module_method_features: &[],
         host_methods: HOOK_HOST_METHODS,
         host_features: &[
-            proteus_contracts::contracts::HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE,
-            proteus_contracts::contracts::HOOK_SHARED_CONTEXT_MESSAGES_FEATURE,
-            proteus_contracts::contracts::HOOK_MODEL_INSTRUCTIONS_FEATURE,
-            proteus_contracts::contracts::HOOK_NO_CONVERSATION_FEATURE,
+            crate::contracts::HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE,
+            crate::contracts::HOOK_SHARED_CONTEXT_MESSAGES_FEATURE,
+            crate::contracts::HOOK_MODEL_INSTRUCTIONS_FEATURE,
+            crate::contracts::HOOK_NO_CONVERSATION_FEATURE,
         ],
         required_features: NO_PROTOCOL_FEATURES,
     },
@@ -160,11 +132,11 @@ pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
         composition: ProcessModuleComposition::SelectOne,
         module_methods: POLICY_METHODS,
         module_method_features: &[(
-            proteus_contracts::contracts::PROCESS_POLICY_VISIBILITY_BATCH_METHOD,
-            proteus_contracts::contracts::POLICY_VISIBILITY_BATCH_FEATURE,
+            crate::contracts::PROCESS_POLICY_VISIBILITY_BATCH_METHOD,
+            crate::contracts::POLICY_VISIBILITY_BATCH_FEATURE,
         )],
         host_methods: NO_HOST_METHODS,
-        host_features: &[proteus_contracts::contracts::POLICY_VISIBILITY_BATCH_FEATURE],
+        host_features: &[crate::contracts::POLICY_VISIBILITY_BATCH_FEATURE],
         required_features: NO_PROTOCOL_FEATURES,
     },
     ProcessContractAuthority {
@@ -193,17 +165,17 @@ pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
         composition: ProcessModuleComposition::OrderedMany,
         module_methods: TOOL_METHODS,
         module_method_features: &[(
-            proteus_contracts::contracts::PROCESS_TOOL_TERMINAL_METHOD,
-            proteus_contracts::contracts::TOOL_TERMINAL_FEATURE,
+            crate::contracts::PROCESS_TOOL_TERMINAL_METHOD,
+            crate::contracts::TOOL_TERMINAL_FEATURE,
         )],
         host_methods: &[
-            proteus_contracts::contracts::TOOL_HOST_PUBLISH_TERMINAL_METHOD,
+            crate::contracts::TOOL_HOST_PUBLISH_TERMINAL_METHOD,
             OPERATION_HOST_COMPLETE_MODEL_METHOD,
             OPERATION_HOST_EXECUTE_TOOL_METHOD,
             TOOL_HOST_READ_CONVERSATION_METHOD,
-            proteus_contracts::contracts::TOOL_HOST_CONVERSATION_SNAPSHOT_METHOD,
+            crate::contracts::TOOL_HOST_CONVERSATION_SNAPSHOT_METHOD,
         ],
-        host_features: &[proteus_contracts::contracts::TOOL_TERMINAL_FEATURE],
+        host_features: &[crate::contracts::TOOL_TERMINAL_FEATURE],
         required_features: NO_PROTOCOL_FEATURES,
     },
     ProcessContractAuthority {
@@ -291,9 +263,9 @@ mod tests {
         assert_eq!(
             authority.host_features,
             [
-                proteus_contracts::contracts::SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE,
-                proteus_contracts::contracts::SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
-                proteus_contracts::contracts::SESSION_STORAGE_DELETE_CLOSED_FEATURE,
+                crate::contracts::SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE,
+                crate::contracts::SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
+                crate::contracts::SESSION_STORAGE_DELETE_CLOSED_FEATURE,
             ]
         );
         assert!(authority.required_features.is_empty());
@@ -335,10 +307,10 @@ mod tests {
         assert_eq!(
             authority.host_features,
             [
-                proteus_contracts::contracts::HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE,
-                proteus_contracts::contracts::HOOK_SHARED_CONTEXT_MESSAGES_FEATURE,
-                proteus_contracts::contracts::HOOK_MODEL_INSTRUCTIONS_FEATURE,
-                proteus_contracts::contracts::HOOK_NO_CONVERSATION_FEATURE,
+                crate::contracts::HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE,
+                crate::contracts::HOOK_SHARED_CONTEXT_MESSAGES_FEATURE,
+                crate::contracts::HOOK_MODEL_INSTRUCTIONS_FEATURE,
+                crate::contracts::HOOK_NO_CONVERSATION_FEATURE,
             ]
         );
         assert!(authority.required_features.is_empty());
@@ -347,7 +319,7 @@ mod tests {
 
     #[test]
     fn local_input_estimation_is_optional_for_models_and_hook_only_for_callbacks() {
-        let method = proteus_contracts::contracts::HOOK_HOST_ESTIMATE_MODEL_INPUT_METHOD;
+        let method = crate::contracts::HOOK_HOST_ESTIMATE_MODEL_INPUT_METHOD;
         for authority in PROCESS_CONTRACT_AUTHORITIES {
             assert_eq!(
                 authority.allows_host_method(method),
@@ -356,10 +328,8 @@ mod tests {
         }
         let model = current_process_contract_authority("model").unwrap();
         assert_eq!(
-            model.feature_for_module_method(
-                proteus_contracts::contracts::PROCESS_MODEL_ESTIMATE_METHOD
-            ),
-            Some(proteus_contracts::contracts::MODEL_INPUT_ESTIMATE_FEATURE)
+            model.feature_for_module_method(crate::contracts::PROCESS_MODEL_ESTIMATE_METHOD),
+            Some(crate::contracts::MODEL_INPUT_ESTIMATE_FEATURE)
         );
         assert!(model.required_features.is_empty());
         assert_eq!(model.contract_version, "v14");

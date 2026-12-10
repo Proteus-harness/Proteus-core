@@ -82,6 +82,7 @@ async fn start_with_polling(handle: &AppServerHandle, path: PathBuf, mut polling
     };
     let owner = std::sync::Arc::downgrade(&handle.inner);
     let stop = handle.profile_stop.clone();
+    let cwd = handle.cwd.clone();
     // Keep profile preparation/publication futures off the caller's native
     // stack; this owner can be started from deeply nested transport futures.
     tokio::spawn(Box::pin(async move {
@@ -100,8 +101,9 @@ async fn start_with_polling(handle: &AppServerHandle, path: PathBuf, mut polling
                     None => break,
                 },
             };
-            let Some(inner) = owner.upgrade() else { break };
-            let handle = AppServerHandle { inner };
+            if stop.is_cancelled() || owner.strong_count() == 0 {
+                break;
+            }
             if !source_seen && !physical.exists() {
                 continue;
             };
@@ -114,12 +116,14 @@ async fn start_with_polling(handle: &AppServerHandle, path: PathBuf, mut polling
             // Only actual semantic attempts advance the age, including failures.
             // A slow attempt does not earn another full interval after finishing.
             last_scan_started = Some(poll.now);
+            #[cfg(test)]
+            poll.wait_before_observation().await;
             poll.record_scan();
             let mut observed = ConfigInputs::watching();
             let input = match AppConfig::load_observed(Some(&path), &mut observed).await {
                 Ok(config) => {
-                    observed.observe_plugins(&config.addons, &handle.cwd);
-                    let fingerprint = Fingerprint::new(&config, &handle.cwd);
+                    observed.observe_plugins(&config.addons, &cwd);
+                    let fingerprint = Fingerprint::new(&config, &cwd);
                     addons = config.addons;
                     match fingerprint {
                         Ok(value) => Input::Valid(value),
@@ -127,10 +131,13 @@ async fn start_with_polling(handle: &AppServerHandle, path: PathBuf, mut polling
                     }
                 }
                 Err(error) => {
-                    observed.observe_plugins(&addons, &handle.cwd);
+                    observed.observe_plugins(&addons, &cwd);
                     Input::Invalid(format!("{error:#}"))
                 }
             };
+            if stop.is_cancelled() {
+                break;
+            }
             inputs = Some(observed);
             // Editors may temporarily write an incomplete file. A stable failure
             // is reported once; it never replaces the last validated assembly.
@@ -140,6 +147,10 @@ async fn start_with_polling(handle: &AppServerHandle, path: PathBuf, mut polling
                 continue;
             }
             pending = false;
+            // Observe the profile without keeping a session alive. Only a live
+            // owner can turn a stable observation into a status or reload.
+            let Some(inner) = owner.upgrade() else { break };
+            let handle = AppServerHandle { inner };
             let expected = match input {
                 Input::Invalid(error) => {
                     handle.set_profile_error(Some(error)).await;

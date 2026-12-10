@@ -45,7 +45,13 @@ fn client(workspace: &Path, env: Value) -> Arc<ProcessExportClient> {
         json!({}),
     )
     .unwrap();
-    let launcher = ProcessComponentLauncher::new("cancel-probe", config, vec![binding]).unwrap();
+    let binding = proteus_module_protocol::ProcessComponentBinding::new(
+        "cancel-probe",
+        [binding],
+        proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES,
+    )
+    .unwrap();
+    let launcher = ProcessComponentLauncher::new(config, binding).unwrap();
     Arc::new(
         ProcessExportClient::connect(
             "context",

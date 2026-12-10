@@ -87,6 +87,11 @@ async fn shared_catalog_prompt_expansion_and_module_commands_keep_policy_cancel_
     };
     let catalog: Vec<UserCommand> = serde_json::from_value(value).unwrap();
     assert!(catalog.windows(2).all(|pair| pair[0].name < pair[1].name));
+    assert!(!catalog.iter().any(|command| command.name == "remember"));
+    assert!(matches!(
+        output(command(&state, &server, "help", "/help").await),
+        CommandOutput::Display { text } if !text.lines().any(|line| line.starts_with("/remember "))
+    ));
     assert!(
         catalog
             .iter()
@@ -124,7 +129,7 @@ async fn shared_catalog_prompt_expansion_and_module_commands_keep_policy_cancel_
     assert!(
         matches!(output(command(&state, &server, "echo", "/echo payload").await), CommandOutput::Prompt {text} if text == "payload")
     );
-    for name in ["exit", "quit", "help"] {
+    for name in ["exit", "quit", "help", "remember"] {
         Arc::make_mut(&mut *server.config.write().await)
             .commands
             .insert(

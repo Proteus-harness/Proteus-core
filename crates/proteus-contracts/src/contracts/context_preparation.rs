@@ -201,11 +201,12 @@ pub trait ContextPreparation: Send + Sync {
     async fn prepare(&self, input: ContextPreparationInput) -> Result<ContextPreparationResult>;
 }
 
-pub(crate) fn compose_outputs(
+/// Compose into a disposable, owned event output. The caller discards it on error.
+pub(crate) fn compose_outputs_in_place(
     input: &ContextPreparationInput,
-    previous: &ContextPreparationOutput,
+    previous: &mut ContextPreparationOutput,
     candidate: &ContextPreparationOutput,
-) -> Result<ContextPreparationOutput> {
+) -> Result<()> {
     let mut previous_messages = std::collections::HashMap::with_capacity(previous.messages.len());
     for message in &previous.messages {
         previous_messages.entry(message.id).or_insert(message);
@@ -231,12 +232,6 @@ pub(crate) fn compose_outputs(
         }
     }
     super::compaction_validation::validate_material(material.iter().copied(), candidate)?;
-    let mut composed = if !candidate.changed && previous.changed {
-        previous.clone()
-    } else {
-        candidate.clone()
-    };
-    composed.changed |= previous.changed;
     let roots = previous
         .user_message_replacements
         .iter()
@@ -247,7 +242,7 @@ pub(crate) fn compose_outputs(
         .iter()
         .map(|message| message.id)
         .collect::<std::collections::HashSet<_>>();
-    composed.user_message_replacements = previous
+    let mut replacements: Vec<_> = previous
         .user_message_replacements
         .iter()
         .filter(|mapping| candidate_ids.contains(&mapping.replacement_message_id))
@@ -268,20 +263,22 @@ pub(crate) fn compose_outputs(
                     .then_some(replacement.source_message_id)
             });
         if let Some(source_message_id) = root {
-            composed.user_message_replacements.push(
-                crate::domain::CompactionUserMessageReplacement {
-                    source_message_id,
-                    replacement_message_id: replacement.replacement_message_id,
-                },
-            );
+            replacements.push(crate::domain::CompactionUserMessageReplacement {
+                source_message_id,
+                replacement_message_id: replacement.replacement_message_id,
+            });
         }
     }
-    if previous.changed {
-        composed.original_token_estimate =
-            previous.original_token_estimate.or(input.token_estimate);
+    let was_changed = previous.changed;
+    let original_estimate = previous.original_token_estimate;
+    if candidate.changed || !was_changed {
+        *previous = candidate.clone();
     }
-    super::validate_context_preparation_output(input, &composed)?;
-    Ok(composed)
+    previous.user_message_replacements = replacements;
+    if was_changed {
+        previous.original_token_estimate = original_estimate.or(input.token_estimate);
+    }
+    super::validate_context_preparation_output(input, previous)
 }
 
 #[cfg(test)]

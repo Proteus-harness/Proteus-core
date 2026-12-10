@@ -1,6 +1,6 @@
 use std::sync::{Arc, mpsc::TrySendError};
 
-use proteus_contracts::contracts::{
+use proteus_kernel_contracts::process_module::{
     PROCESS_MODULE_ACTIVITY_METHOD, PROCESS_MODULE_PROGRESS_METHOD,
 };
 use serde_json::Value;

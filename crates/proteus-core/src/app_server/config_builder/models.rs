@@ -37,6 +37,34 @@ pub(super) fn presets(config: &AppConfig) -> BTreeMap<String, ConfigBuilderModel
         .collect()
 }
 
+/// Compare the editable values against the loaded profile without building a
+/// second owned catalogue. Both maps iterate in sorted key order.
+pub(super) fn presets_match(
+    config: &AppConfig,
+    models: &BTreeMap<String, ConfigBuilderModelPreset>,
+) -> bool {
+    config.providers.len() == models.len()
+        && config
+            .providers
+            .iter()
+            .zip(models)
+            .all(|((alias, configured), (name, preset))| {
+                let ConfigBuilderModelPreset {
+                    provider,
+                    model,
+                    stream,
+                    reasoning,
+                    reasoning_efforts,
+                } = preset;
+                alias == name
+                    && &configured.provider == provider
+                    && &configured.model == model
+                    && &configured.stream == stream
+                    && &configured.reasoning == reasoning
+                    && &configured.reasoning_efforts == reasoning_efforts
+            })
+}
+
 pub(super) fn roles(config: &AppConfig) -> Vec<ConfigBuilderModelRole> {
     config
         .model_source
@@ -57,7 +85,6 @@ pub(super) fn proposal(
     models: Option<&BTreeMap<String, ConfigBuilderModelPreset>>,
     role_models: Option<&BTreeMap<String, Option<String>>>,
 ) -> Result<Option<ModelSourceEdits>> {
-    let current = presets(baseline);
     if selected.is_some() {
         anyhow::ensure!(
             choice_writable(baseline),
@@ -67,12 +94,15 @@ pub(super) fn proposal(
     if let Some(Some(name)) = selected {
         anyhow::ensure!(!name.trim().is_empty(), "model alias must not be empty");
         anyhow::ensure!(
-            models.unwrap_or(&current).contains_key(name),
+            models.map_or_else(
+                || baseline.providers.contains_key(name),
+                |models| { models.contains_key(name) }
+            ),
             "model alias {name:?} is not defined"
         );
     }
     let presets = models
-        .filter(|models| **models != current)
+        .filter(|models| !presets_match(baseline, models))
         .map(|models| {
             models
                 .iter()
@@ -128,4 +158,68 @@ pub(super) fn proposal(
         presets,
         roles,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_catalogue_comparison_matches_the_public_projection() {
+        let mut config = AppConfig::default();
+        config.providers.insert(
+            "local-alias".into(),
+            ProviderProfileConfig {
+                provider: "local-connection".into(),
+                model: "model".into(),
+                stream: true,
+                reasoning: crate::domain::ReasoningConfig::new(Some("large".into()), false)
+                    .with_budget_tokens(Some(122)),
+                reasoning_efforts: vec!["small".into(), "large".into()],
+            },
+        );
+        let expected = presets(&config);
+        assert!(presets_match(&config, &expected));
+        assert!(
+            proposal(&config, None, Some(&expected), None)
+                .unwrap()
+                .is_none()
+        );
+
+        // Same length is insufficient: keys and every editable field matter.
+        let mut renamed = expected.clone();
+        let original = renamed.remove("local-alias").unwrap();
+        renamed.insert("new-alias".into(), original);
+        assert!(!presets_match(&config, &renamed));
+        assert!(!presets_match(&config, &BTreeMap::new()));
+        let removed = Some("local-alias".to_owned());
+        assert!(proposal(&config, Some(&removed), None, None).is_ok());
+        assert!(proposal(&config, Some(&removed), Some(&renamed), None).is_err());
+        let added = Some("new-alias".to_owned());
+        assert!(proposal(&config, Some(&added), Some(&renamed), None).is_ok());
+        assert!(proposal(&config, Some(&added), None, None).is_err());
+
+        let edits: [fn(&mut ConfigBuilderModelPreset); 7] = [
+            |p| p.provider.push('-'),
+            |p| p.model.push('-'),
+            |p| p.stream = !p.stream,
+            |p| p.reasoning.effort = None,
+            |p| p.reasoning.summary = true,
+            |p| p.reasoning.budget_tokens = None,
+            |p| p.reasoning_efforts.reverse(),
+        ];
+        for edit in edits {
+            let mut changed = expected.clone();
+            edit(changed.get_mut("local-alias").unwrap());
+            assert_ne!(changed, expected);
+            assert!(!presets_match(&config, &changed));
+            assert!(
+                proposal(&config, None, Some(&changed), None)
+                    .unwrap()
+                    .unwrap()
+                    .presets
+                    .is_some()
+            );
+        }
+    }
 }

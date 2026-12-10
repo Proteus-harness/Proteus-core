@@ -1,7 +1,7 @@
 //! Serve verified startup rows while their disposable disk index is being written.
 use super::{
-    AppContextHistorySummary, AppTranscriptPage, DisplayRows, RemoteCacheSource,
-    RemoteSessionStore, SessionUsageSnapshot, cache::PAGE_ROWS,
+    AppContextHistorySummary, AppTranscriptPage, CachedTranscriptPage, DisplayRows,
+    RemoteCacheSource, RemoteSessionStore, SessionUsageSnapshot, cache::PAGE_ROWS,
 };
 use std::sync::Arc;
 use tokio::{
@@ -52,14 +52,14 @@ impl PublishingTranscript {
         }
     }
 
-    pub(super) fn page(&self, before: Option<usize>) -> Option<AppTranscriptPage> {
+    pub(super) fn page(&self, before: Option<usize>) -> CachedTranscriptPage {
         let total = self.rows.len();
         let end = before.unwrap_or(total);
         if end > total {
-            return None;
+            return CachedTranscriptPage::Outside;
         }
         let start = end.saturating_sub(PAGE_ROWS);
-        Some(AppTranscriptPage {
+        CachedTranscriptPage::Ready(AppTranscriptPage {
             revision: self.revision.clone(),
             start,
             total,

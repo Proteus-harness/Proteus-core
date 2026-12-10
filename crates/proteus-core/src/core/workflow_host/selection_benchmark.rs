@@ -14,7 +14,8 @@ use crate::{
     },
 };
 use async_trait::async_trait;
-use proteus_module_protocol::ProcessExportBinding;
+use proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES;
+use proteus_module_protocol::{ProcessComponentBinding, ProcessExportBinding};
 use serde_json::json;
 use std::{
     path::Path,
@@ -62,20 +63,19 @@ fn policy(workspace: &Path) -> Arc<CountedPolicy> {
         "exports":{"policy":{"perf.policy":{"timeout_ms":3000}}}
     }))
     .unwrap();
-    let launcher = ProcessComponentLauncher::new(
+    let binding = ProcessComponentBinding::new(
         "perf.policy",
-        config,
-        vec![
-            ProcessExportBinding::new(
-                "policy",
-                "perf.policy",
-                PROCESS_POLICY_CONTRACT_VERSION,
-                json!({}),
-            )
-            .unwrap(),
-        ],
+        [ProcessExportBinding::new(
+            "policy",
+            "perf.policy",
+            PROCESS_POLICY_CONTRACT_VERSION,
+            json!({}),
+        )
+        .unwrap()],
+        PROCESS_CONTRACT_AUTHORITIES,
     )
     .unwrap();
+    let launcher = ProcessComponentLauncher::new(config, binding).unwrap();
     Arc::new(CountedPolicy {
         inner: ProcessApprovalPolicy::new(
             launcher.export("policy", "perf.policy").unwrap(),
@@ -94,20 +94,19 @@ fn workflow(workspace: &Path, variant: &str) -> ProcessWorkflowAdapter {
         "exports":{"workflow":{"perf.selection":{"timeout_ms":30000}}}
     }))
     .unwrap();
-    let launcher = ProcessComponentLauncher::new(
+    let binding = ProcessComponentBinding::new(
         "perf.selection",
-        config,
-        vec![
-            ProcessExportBinding::new(
-                "workflow",
-                "perf.selection",
-                PROCESS_WORKFLOW_CONTRACT_VERSION,
-                json!({"variant":variant}),
-            )
-            .unwrap(),
-        ],
+        [ProcessExportBinding::new(
+            "workflow",
+            "perf.selection",
+            PROCESS_WORKFLOW_CONTRACT_VERSION,
+            json!({"variant":variant}),
+        )
+        .unwrap()],
+        PROCESS_CONTRACT_AUTHORITIES,
     )
     .unwrap();
+    let launcher = ProcessComponentLauncher::new(config, binding).unwrap();
     ProcessWorkflowAdapter::new(
         launcher.export("workflow", "perf.selection").unwrap(),
         workspace,

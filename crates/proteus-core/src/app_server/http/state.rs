@@ -2,10 +2,11 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex as StdMutex},
+    sync::{Arc, Mutex as StdMutex, OnceLock},
     time::Duration,
 };
 
+use bytes::Bytes;
 use tokio::sync::{Mutex, OwnedMutexGuard, broadcast};
 
 use crate::{core::AppConfig, path_gates::PathGates};
@@ -31,7 +32,7 @@ pub(super) struct HttpAppState {
     // Owners/waiters keep gates alive; the registry keeps only weak references.
     session_lifecycle: Arc<StdMutex<PathGates>>,
     pub(super) session_servers: Arc<Mutex<HashMap<PathBuf, AppServerHandle>>>,
-    activity_events: broadcast::Sender<Arc<AppServerEvent>>,
+    activity_events: broadcast::Sender<Arc<PublishedActivity>>,
     watched_sessions: Arc<StdMutex<HashSet<PathBuf>>>,
     pub(super) shutdown: broadcast::Sender<()>,
     pub(super) security: HttpSecurity,
@@ -92,7 +93,7 @@ impl HttpAppState {
         state
     }
 
-    pub(super) fn subscribe_activity(&self) -> broadcast::Receiver<Arc<AppServerEvent>> {
+    pub(super) fn subscribe_activity(&self) -> broadcast::Receiver<Arc<PublishedActivity>> {
         self.activity_events.subscribe()
     }
 
@@ -294,15 +295,31 @@ async fn read_session_activity(server: &AppServerHandle) -> AppSessionActivity {
         .await
 }
 
+/// One publication is shared by all SSE subscriptions. It needs no wire
+/// buffer unless a receiver actually polls it.
+pub(super) struct PublishedActivity {
+    event: AppServerEvent,
+    frame: OnceLock<Bytes>,
+}
+
+impl PublishedActivity {
+    pub(super) fn sse_frame(&self, encode: impl FnOnce(&AppServerEvent) -> Bytes) -> Bytes {
+        self.frame.get_or_init(|| encode(&self.event)).clone()
+    }
+}
+
 async fn publish_activity(
-    activity_events: &broadcast::Sender<Arc<AppServerEvent>>,
+    activity_events: &broadcast::Sender<Arc<PublishedActivity>>,
     server: &AppServerHandle,
     session_dir: PathBuf,
 ) {
     let activity = read_session_activity(server).await;
-    let _ = activity_events.send(Arc::new(AppServerEvent::SessionActivityUpdated {
-        session_dir,
-        activity,
+    let _ = activity_events.send(Arc::new(PublishedActivity {
+        event: AppServerEvent::SessionActivityUpdated {
+            session_dir,
+            activity,
+        },
+        frame: OnceLock::new(),
     }));
 }
 

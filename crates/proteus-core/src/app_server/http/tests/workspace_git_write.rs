@@ -295,7 +295,8 @@ fn workspace_git_commit_log_branches_and_checkout() {
         assert!(workspace_git::log_json(root, log_query(limit)).is_err());
     }
 
-    let branches = json(workspace_git::branches(root).unwrap());
+    let branches: Value =
+        serde_json::from_slice(&workspace_git::branches_json(root).unwrap()).unwrap();
     assert_eq!(branches["current"], "topic");
     let names: Vec<_> = branches["branches"]
         .as_array()

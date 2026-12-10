@@ -4,7 +4,7 @@ use crate::{
     contracts::{
         CancellationToken, ExecutionHooks, ExecutionRecorder, ExecutionScope, HookEvent,
         HookEventKind, HookHandler, HookInput, HookStep, HookStepOutcome, HookTrace,
-        apply_hook_response,
+        apply_hook_response, apply_hook_response_owned,
     },
     core::ModelService,
 };
@@ -17,12 +17,22 @@ const TURN_SETTLED_HOOK_BUDGET: Duration = Duration::from_secs(5);
 
 pub struct RuntimeHookChain {
     handlers: Vec<(String, Arc<dyn HookHandler>)>,
-    subscriptions: HookSubscriptions,
+    subscriptions: Option<Arc<HookSubscriptions>>,
     scope: ExecutionScope,
     recorder: Arc<dyn ExecutionRecorder>,
     model_service: Option<Arc<ModelService>>,
     operations: OnceLock<super::extension_operations::ExtensionOperations>,
 }
+impl HookSubscriptions {
+    pub(super) fn has_subscriber(
+        &self,
+        handlers: &[(String, Arc<dyn HookHandler>)],
+        kind: HookEventKind,
+    ) -> bool {
+        handlers.iter().any(|(id, _)| self.includes(id, kind))
+    }
+}
+
 impl RuntimeHookChain {
     pub fn new(
         handlers: Vec<(String, Arc<dyn HookHandler>)>,
@@ -32,17 +42,23 @@ impl RuntimeHookChain {
     ) -> Self {
         Self {
             handlers,
-            subscriptions: HookSubscriptions::default(),
+            subscriptions: None,
             scope,
             recorder,
             model_service,
             operations: OnceLock::new(),
         }
     }
-    pub(crate) fn with_subscriptions(mut self, subscriptions: HookSubscriptions) -> Self {
-        self.subscriptions = subscriptions;
+    pub(crate) fn with_subscriptions(mut self, subscriptions: Arc<HookSubscriptions>) -> Self {
+        self.subscriptions = Some(subscriptions);
         self
     }
+    fn receives(&self, id: &str, event: HookEventKind) -> bool {
+        self.subscriptions
+            .as_deref()
+            .is_none_or(|subscriptions| subscriptions.includes(id, event))
+    }
+
     pub(crate) fn bind_operations(
         &self,
         operations: super::extension_operations::ExtensionOperations,
@@ -59,14 +75,15 @@ impl ExecutionHooks for RuntimeHookChain {
         !self.handlers.is_empty()
     }
     fn is_active_for(&self, event: HookEventKind) -> bool {
-        self.handlers
-            .iter()
-            .any(|(id, _)| self.subscriptions.includes(id, event))
+        self.subscriptions.as_deref().map_or_else(
+            || !self.handlers.is_empty(),
+            |subscriptions| subscriptions.has_subscriber(&self.handlers, event),
+        )
     }
     fn needs_conversation(&self, event: HookEventKind) -> bool {
-        self.handlers.iter().any(|(id, handler)| {
-            self.subscriptions.includes(id, event) && handler.needs_conversation()
-        })
+        self.handlers
+            .iter()
+            .any(|(id, handler)| self.receives(id, event) && handler.needs_conversation())
     }
 
     async fn apply(&self, input: HookInput) -> Result<HookEvent> {
@@ -79,10 +96,7 @@ impl ExecutionHooks for RuntimeHookChain {
         if !self.is_active_for(kind) {
             return Ok(input.event);
         }
-        let notification = matches!(
-            &input.event,
-            HookEvent::TurnStarted { .. } | HookEvent::TurnSettled { .. }
-        );
+        let notification = kind.is_notification();
         let cleanup = matches!(&input.event, HookEvent::TurnSettled { .. });
         let cancellation = if cleanup {
             CancellationToken::new()
@@ -108,7 +122,7 @@ impl ExecutionHooks for RuntimeHookChain {
             output: None,
         };
         for (module_id, handler) in &self.handlers {
-            if !self.subscriptions.includes(module_id, kind) {
+            if !self.receives(module_id, kind) {
                 continue;
             }
             let event = accepted.as_ref().unwrap_or(&trace.input.event);
@@ -159,7 +173,7 @@ impl ExecutionHooks for RuntimeHookChain {
                 // A no-op contribution retains the accepted event. Model
                 // boundaries still run canonical request shaping below.
                 let unchanged = matches!(response, crate::contracts::HookResponse::Continue);
-                if unchanged && !matches!(event, HookEvent::BeforeModel { .. }) {
+                if unchanged && kind != HookEventKind::BeforeModel {
                     return Ok((response, None));
                 }
                 // Parts removed by an earlier contribution remain immutable at this boundary.
@@ -172,7 +186,16 @@ impl ExecutionHooks for RuntimeHookChain {
                 {
                     apply_hook_response(&trace.input.event, &response)?;
                 }
-                let next = match apply_hook_response(event, &response)? {
+                // A failed BeforeContext stops the chain; only the original input
+                // and the steps are recorded. Its accepted scratch can be moved.
+                let next = if kind == HookEventKind::BeforeContext
+                    && let Some(scratch) = accepted.take()
+                {
+                    apply_hook_response_owned(scratch, &response)?
+                } else {
+                    apply_hook_response(accepted.as_ref().unwrap_or(&trace.input.event), &response)?
+                };
+                let next = match next {
                     HookEvent::BeforeModel { origin, request } => HookEvent::BeforeModel {
                         origin,
                         request: self

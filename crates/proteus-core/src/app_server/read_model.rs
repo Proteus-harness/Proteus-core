@@ -17,9 +17,29 @@ pub(super) struct CompletedTranscript {
     pub messages: Vec<AppTranscriptMessage>,
     pub cursor: Option<AppTranscriptCursor>,
     pub provisional: bool,
+    // The catalogue preview belongs to this same source-checked display view.
+    // Keep it only when the resident rows omit its archived prefix.
+    pub(super) paged_catalog_preview: Option<Box<str>>,
 }
 
 impl CompletedTranscript {
+    pub(super) fn from_projection(
+        messages: Vec<AppTranscriptMessage>,
+        cursor: Option<AppTranscriptCursor>,
+        provisional: bool,
+        catalog_preview: Option<String>,
+    ) -> Self {
+        let paged_catalog_preview = catalog_preview
+            .filter(|_| !provisional && cursor.as_ref().is_some_and(|cursor| cursor.before > 0))
+            .map(String::into_boxed_str);
+        Self {
+            messages,
+            cursor,
+            provisional,
+            paged_catalog_preview,
+        }
+    }
+
     pub(super) fn archived_revision(&self) -> Option<&str> {
         self.cursor
             .as_ref()
@@ -34,6 +54,35 @@ impl From<Vec<AppTranscriptMessage>> for CompletedTranscript {
             messages,
             cursor: None,
             provisional: false,
+            paged_catalog_preview: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod catalog_preview_tests {
+    use super::*;
+
+    #[test]
+    fn only_complete_paged_projections_retain_the_catalog_preview() {
+        for (before, provisional, expected) in [
+            (Some(300), false, Some("first prompt")),
+            (Some(300), true, None),
+            (Some(0), false, None),
+            (None, false, None),
+        ] {
+            let cursor = before.map(|before| AppTranscriptCursor {
+                revision: "assembled view".into(),
+                before,
+                base: None,
+            });
+            let history = CompletedTranscript::from_projection(
+                Vec::new(),
+                cursor,
+                provisional,
+                Some("first prompt".into()),
+            );
+            assert_eq!(history.paged_catalog_preview.as_deref(), expected);
         }
     }
 }
@@ -79,7 +128,7 @@ pub(super) fn transcript_page(
     before: Option<usize>,
     expected: Option<&str>,
 ) -> anyhow::Result<proteus_contracts::app_protocol::AppTranscriptPage> {
-    if let Some(page) = store.saved_transcript_page(before, expected) {
+    if let Some(page) = store.read_saved_transcript_page(before, expected)? {
         return Ok(page);
     }
     let (revision, messages) = rebuild_transcript(store, expected)?;
@@ -173,10 +222,16 @@ pub(super) fn current_transcript(
 ) -> anyhow::Result<Vec<AppTranscriptMessage>> {
     match store.fresh_read_transcript() {
         Some(transcript) => Ok(transcript),
-        None => store
-            .project_sourced_transcript(None, |source| journal_transcript_from_source(source, None))
-            .map(|(_, transcript)| transcript),
+        None => rebuild_current_transcript(store),
     }
+}
+
+pub(super) fn rebuild_current_transcript(
+    store: &SessionStore,
+) -> anyhow::Result<Vec<AppTranscriptMessage>> {
+    store
+        .project_sourced_transcript(None, |source| journal_transcript_from_source(source, None))
+        .map(|(_, transcript)| transcript)
 }
 
 pub(super) fn project_committed_transcript(
@@ -190,11 +245,12 @@ pub(super) fn project_committed_transcript(
         )
     {
         crate::release_unused_allocator_pages();
-        return Ok(CompletedTranscript {
-            messages: view.transcript,
-            cursor: view.cursor,
-            provisional: false,
-        });
+        return Ok(CompletedTranscript::from_projection(
+            view.transcript,
+            view.cursor,
+            false,
+            view.summary.preview,
+        ));
     }
     project_completed_transcript(store)
 }
@@ -209,11 +265,12 @@ pub(super) fn project_completed_transcript(
             |source| journal_transcript_from_source(source, None),
             journal_transcript_append_from_source,
         )?;
-        Ok(CompletedTranscript {
-            messages: view.transcript,
-            cursor: view.cursor,
-            provisional: false,
-        })
+        Ok(CompletedTranscript::from_projection(
+            view.transcript,
+            view.cursor,
+            false,
+            view.summary.preview,
+        ))
     })();
     #[cfg(feature = "memory-diagnostics")]
     crate::memory_diagnostics::point("completed.full_model_dropped", &[]);
@@ -247,11 +304,12 @@ pub(super) fn refresh_in_background(
                 let view = store.project_validated_view(read, cfg!(unix), |source| {
                     journal_transcript_from_source(source, None)
                 })?;
-                Ok::<_, anyhow::Error>(CompletedTranscript {
-                    messages: view.transcript,
-                    cursor: view.cursor,
-                    provisional: false,
-                })
+                Ok::<_, anyhow::Error>(CompletedTranscript::from_projection(
+                    view.transcript,
+                    view.cursor,
+                    false,
+                    view.summary.preview,
+                ))
             })
             .await??;
             server.events.refresh_history(&baseline, transcript)?;

@@ -21,7 +21,7 @@ use timestamps::TranscriptTimestamps;
 
 use crate::{
     core::{
-        HistoryMutationKind, JournalEntry, JournalRecord, ModelResponseOutcome,
+        HistoryMutated, HistoryMutationKind, JournalEntry, JournalRecord, ModelResponseOutcome,
         ToolCallRecordPhase, TurnSettled, TurnSettlementStatus,
     },
     domain::{CallId, PartId, SessionId, ThreadId, ToolCallResolution, TurnId},
@@ -57,6 +57,10 @@ pub(crate) fn journal_transcript_messages(
     rows
 }
 
+fn resets_transcript(mutation: &HistoryMutated) -> bool {
+    mutation.mutation == HistoryMutationKind::Replace && mutation.compaction.is_none()
+}
+
 /// A visible, non-compaction Replace resets every mutable render/dedup field.
 /// Earlier rows cannot survive it, even when later facts reveal old responses.
 /// This is only a render frontier: validation, visibility, final results and
@@ -70,8 +74,7 @@ fn replay_start(records: &[JournalRecord], live_turn_id: Option<TurnId>) -> usiz
                 && matches!(
                     &record.entry,
                     JournalEntry::HistoryMutated(mutation)
-                        if mutation.mutation == HistoryMutationKind::Replace
-                            && mutation.compaction.is_none()
+                        if resets_transcript(mutation)
                 )
         })
         .unwrap_or(0)
@@ -162,9 +165,7 @@ impl TranscriptReplay {
         }
         match &record.entry {
             JournalEntry::HistoryMutated(mutation) => {
-                if mutation.mutation == HistoryMutationKind::Replace
-                    && mutation.compaction.is_none()
-                {
+                if resets_transcript(mutation) {
                     state.reset();
                 }
                 let hide_compactor_parts = mutation.mutation != HistoryMutationKind::Append
@@ -189,9 +190,12 @@ impl TranscriptReplay {
                 }
             }
             JournalEntry::ToolCallRecorded(tool)
-                if record.turn_id != live_turn_id
-                    && visibility.is_root_record(record.thread_id, record.turn_id)
-                    && visibility.displays_tool(record.turn_id, &tool.call.id) =>
+                if visibility.displays_tool_record(
+                    record.thread_id,
+                    record.turn_id,
+                    live_turn_id,
+                    &tool.call.id,
+                ) =>
             {
                 match &tool.phase {
                     ToolCallRecordPhase::Requested { owner } => state
@@ -202,25 +206,19 @@ impl TranscriptReplay {
                     ToolCallRecordPhase::ApprovalRequested { .. } => {}
                 }
             }
-            JournalEntry::ToolResultRecorded(tool)
-                if visibility.displays_final_result(
-                    record.thread_id,
-                    record.turn_id,
-                    live_turn_id,
-                    &tool.result.call_id,
-                ) =>
-            {
-                if state.seen_results.insert(tool.result.call_id.clone()) {
-                    state.append_tool_result(&tool.result);
-                }
-            }
-            JournalEntry::ToolEffectRecorded(tool)
-                if record.turn_id != live_turn_id
-                    && visibility.is_root_record(record.thread_id, record.turn_id)
-                    && !final_results.contains(&tool.result.call_id)
-                    && visibility.displays_tool(record.turn_id, &tool.result.call_id) =>
-            {
-                if state.seen_results.insert(tool.result.call_id.clone()) {
+            JournalEntry::ToolResultRecorded(tool) | JournalEntry::ToolEffectRecorded(tool) => {
+                let call_id = &tool.result.call_id;
+                let superseded = matches!(record.entry, JournalEntry::ToolEffectRecorded(_))
+                    && final_results.contains(call_id);
+                if !superseded
+                    && visibility.displays_tool_record(
+                        record.thread_id,
+                        record.turn_id,
+                        live_turn_id,
+                        call_id,
+                    )
+                    && state.seen_results.insert(call_id.clone())
+                {
                     state.append_tool_result(&tool.result);
                 }
             }
@@ -251,7 +249,7 @@ impl TranscriptReplay {
             if live_turn_id.is_some() && record.turn_id == live_turn_id {
                 return;
             }
-            if mutation.mutation == HistoryMutationKind::Replace && mutation.compaction.is_none() {
+            if resets_transcript(mutation) {
                 self.state.reset();
             }
             let hide_compactor_parts =
@@ -303,7 +301,7 @@ impl TranscriptReplay {
     ) {
         if self
             .visibility
-            .displays_final_result(thread_id, turn_id, live_turn_id, &result.call_id)
+            .displays_tool_record(thread_id, turn_id, live_turn_id, &result.call_id)
             && self.state.seen_results.insert(result.call_id.clone())
         {
             self.state.append_owned_tool_result(result);
@@ -419,7 +417,7 @@ impl TranscriptVisibility {
         is_root_record(&self.root_threads, thread_id, turn_id)
     }
 
-    fn displays_final_result(
+    fn displays_tool_record(
         &self,
         thread_id: Option<ThreadId>,
         turn_id: Option<TurnId>,

@@ -3,6 +3,9 @@ pub(crate) use proteus_contracts::{contracts, domain, model_standard};
 pub mod app_server;
 pub mod core;
 mod json_size;
+#[cfg(feature = "local-aggregate-lab")]
+#[doc(hidden)]
+pub mod local_aggregate_lab;
 #[cfg(feature = "memory-diagnostics")]
 pub(crate) mod memory_diagnostics;
 mod path_gates;

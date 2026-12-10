@@ -38,6 +38,95 @@ async fn quota_endpoint_requires_auth_and_distinguishes_unsupported() {
     server.shutdown().await;
 }
 
+#[test]
+fn pending_analysis_keeps_storage_without_a_live_session_owner() {
+    use crate::{
+        contracts::ExecutionAttribution,
+        core::{JournalEntry, TurnOpened},
+        domain::{AgentTask, new_execution_id, new_thread_id, new_turn_id},
+    };
+    use std::{future::Future, task::Poll};
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (state, server, root) = test_state().await;
+            let store = server.runtime.session_store().unwrap();
+            let turn = new_turn_id();
+            let attribution = ExecutionAttribution::for_turn(
+                new_execution_id(),
+                store.session_id(),
+                new_thread_id(),
+                turn,
+            );
+            store
+                .append_execution_journal_entry(
+                    attribution,
+                    JournalEntry::TurnOpened(TurnOpened {
+                        task: AgentTask::new("synthetic analysis", root.path().to_path_buf()),
+                        intent: None,
+                        base_history_revision: 0,
+                        module_epoch: 0,
+                        config_snapshot: json!({"profile_name":"test"}),
+                    }),
+                )
+                .await
+                .unwrap();
+            let journal = store.journal_path();
+            let before = std::fs::read(&journal).unwrap();
+            let uri = session_uri(&format!("/analysis?turn_id={turn}"), &server);
+            let session_dir = server.session_dir_path().unwrap();
+            let owner = Arc::downgrade(&server.inner);
+            let expected = route_request(state.clone(), authed_get_request(&uri))
+                .await
+                .unwrap();
+            assert_eq!(expected.status(), StatusCode::OK);
+            let expected = response_bytes(expected).await;
+            assert!(String::from_utf8_lossy(&expected).contains("synthetic analysis"));
+
+            let (ready, waiting) = tokio::sync::oneshot::channel();
+            let (release, held) = tokio::sync::oneshot::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = ready.send(());
+                let _ = held.blocking_recv();
+            });
+            tokio::time::timeout(Duration::from_secs(5), waiting)
+                .await
+                .expect("blocking worker starts")
+                .unwrap();
+            let mut read = std::pin::pin!(route_request(state.clone(), authed_get_request(&uri)));
+            assert!(
+                std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx)))
+                    .await
+                    .is_pending(),
+                "active route must wait for the journal worker"
+            );
+            drop(server);
+            drop(state.remove_session_server(&session_dir).await.unwrap());
+            let retained = owner.upgrade().is_some();
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+
+            let result = tokio::time::timeout(Duration::from_secs(5), read)
+                .await
+                .expect("admitted read completes")
+                .unwrap();
+            assert_eq!(result.status(), StatusCode::OK);
+            assert_eq!(response_bytes(result).await, expected);
+            let cold = route_request(state.clone(), authed_get_request(&uri))
+                .await
+                .unwrap();
+            assert_eq!(cold.status(), StatusCode::OK);
+            assert_eq!(response_bytes(cold).await, expected);
+            assert!(state.server_for_session_dir(&session_dir).await.is_none());
+            assert_eq!(std::fs::read(journal).unwrap(), before);
+            assert!(!retained, "pending analysis retained the removed session");
+        });
+}
+
 #[tokio::test]
 async fn route_inspect_topology_returns_json_and_mermaid() {
     let cwd = tempfile::tempdir().expect("cwd");

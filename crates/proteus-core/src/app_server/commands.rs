@@ -5,6 +5,9 @@ use proteus_contracts::app_protocol::commands::{
     CommandKind, CommandOutput, UserCommand, parse_command,
 };
 
+const REMEMBER_COMMAND: &str = "remember";
+pub(super) const REMEMBER_TOOL: &str = "remember_fact";
+
 const BUILTINS: &[(&str, &str, &str)] = &[
     ("help", "Показать доступные команды", ""),
     ("status", "Показать настройки текущей сессии", ""),
@@ -12,7 +15,7 @@ const BUILTINS: &[(&str, &str, &str)] = &[
     ("clear", "Очистить историю текущей сессии", ""),
     ("usage", "Показать расход токенов", ""),
     (
-        "remember",
+        REMEMBER_COMMAND,
         "Сохранить факт или предпочтение",
         "[fact|preference] TEXT",
     ),
@@ -26,6 +29,13 @@ const BUILTINS: &[(&str, &str, &str)] = &[
 
 impl AppServerHandle {
     pub async fn command_catalog(&self) -> Result<Vec<UserCommand>> {
+        let (commands, has_remember_tool) = self.validated_command_catalog().await?;
+        Ok(advertised_commands(commands, has_remember_tool))
+    }
+
+    // Validate all reserved names even when their optional service is absent.
+    // Availability here is discovery only; execution still uses normal policy.
+    async fn validated_command_catalog(&self) -> Result<(Vec<UserCommand>, bool)> {
         let mut commands = BUILTINS
             .iter()
             .map(|(name, description, arguments)| UserCommand {
@@ -36,7 +46,12 @@ impl AppServerHandle {
                 source: "host".into(),
             })
             .collect::<Vec<_>>();
-        for (command, tool) in self.runtime.user_commands().await {
+        let (tool_commands, has_remember_tool) = {
+            let snapshot = self.runtime.snapshot().await;
+            let tools = &snapshot.registry.tools;
+            (tools.user_commands(), tools.get(REMEMBER_TOOL).is_some())
+        };
+        for (command, tool) in tool_commands {
             commands.push(UserCommand {
                 name: command.name,
                 description: command.description,
@@ -72,12 +87,12 @@ impl AppServerHandle {
                 pair[0].name
             );
         }
-        Ok(commands)
+        Ok((commands, has_remember_tool))
     }
 
     pub async fn execute_command(&self, id: Option<String>, text: &str) -> Result<CommandOutput> {
         let (name, args) = parse_command(text)?;
-        let catalog = self.command_catalog().await?;
+        let (catalog, has_remember_tool) = self.validated_command_catalog().await?;
         let kind = catalog
             .iter()
             .find(|command| command.name == name)
@@ -85,7 +100,8 @@ impl AppServerHandle {
             .ok_or_else(|| anyhow!("unknown command: /{name}"))?;
         // Only /help renders the validated catalogue. Other actions may
         // await a module or provider with no further use for its descriptions.
-        let help_catalog = (name == "help").then_some(catalog);
+        let help_catalog =
+            (name == "help").then(|| advertised_commands(catalog, has_remember_tool));
         match kind {
             CommandKind::Prompt => {
                 let config = self.config.read().await;
@@ -129,7 +145,14 @@ impl AppServerHandle {
                 self.clear_history().await?;
                 "История очищена".into()
             }
-            "usage" => serde_json::to_string_pretty(&self.usage_snapshot().await?)?,
+            "usage" => match self.runtime.session_store() {
+                Some(store) => {
+                    store
+                        .project_usage(|usage| serde_json::to_string_pretty(usage.as_ref()))
+                        .await??
+                }
+                None => "null".to_owned(),
+            },
             "model" => {
                 if !args.is_empty() {
                     self.set_model_name(args.to_owned()).await?;
@@ -149,7 +172,7 @@ impl AppServerHandle {
                 }
                 serde_json::to_string_pretty(&self.config_summary().await)?
             }
-            "remember" => {
+            REMEMBER_COMMAND => {
                 ensure!(!args.is_empty(), "usage: /remember [fact|preference] TEXT");
                 let (kind, content) = match args.split_once(char::is_whitespace) {
                     Some((kind, rest)) if matches!(kind, "fact" | "preference") => {
@@ -167,6 +190,16 @@ impl AppServerHandle {
         };
         Ok(CommandOutput::Display { text })
     }
+}
+
+fn advertised_commands(
+    mut commands: Vec<UserCommand>,
+    has_remember_tool: bool,
+) -> Vec<UserCommand> {
+    if !has_remember_tool {
+        commands.retain(|command| command.name != REMEMBER_COMMAND);
+    }
+    commands
 }
 
 fn render_command_help(catalog: &[UserCommand]) -> String {

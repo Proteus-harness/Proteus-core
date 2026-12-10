@@ -10,6 +10,45 @@ use proteus_contracts::app_protocol::{
 use serde_json::json;
 use std::path::Path;
 
+#[test]
+fn behavior_setting_renders_captured_modes_in_id_order() {
+    let modes = std::collections::BTreeMap::from([
+        (
+            "quiet".into(),
+            BehaviorModeDefinition {
+                title: Some("Тихий 🦀".into()),
+                ..Default::default()
+            },
+        ),
+        ("inherit".into(), BehaviorModeDefinition::default()),
+    ]);
+    for (selected, expected) in [(None, DEFAULT), (Some("quiet".to_owned()), "quiet")] {
+        let setting = render_setting(&modes, selected);
+        assert_eq!(setting.id, "behavior_mode");
+        assert_eq!(setting.name, "Режим поведения");
+        assert_eq!(setting.category.as_deref(), Some("behavior"));
+        let SessionSettingControl::Select { value, options } = setting.control else {
+            panic!("behavior setting must be a select");
+        };
+        assert_eq!(value, expected);
+        let options = options
+            .iter()
+            .map(|choice| {
+                assert!(choice.description.is_none());
+                (choice.value.as_str(), choice.name.as_str())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            options,
+            [
+                (DEFAULT, "Из конфига"),
+                ("inherit", "inherit"),
+                ("quiet", "Тихий 🦀"),
+            ]
+        );
+    }
+}
+
 fn config() -> AppConfig {
     let mut config = crate::test_model::config();
     crate::test_model::add_direct_patch_tool(&mut config);

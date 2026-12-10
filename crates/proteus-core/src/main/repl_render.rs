@@ -73,6 +73,34 @@ pub(super) fn small_block(title: &str, lines: &[String]) -> String {
     rendered
 }
 
+/// Borrow complete UTF-8 chunks and mark the ones that flush and pause.
+pub(super) fn assistant_output_chunks(text: &str) -> impl Iterator<Item = (&str, bool)> {
+    // Counts beyond the largest threshold do not affect the display pace.
+    let char_count = text.chars().take(2_001).count();
+    let batch_size = if char_count > 2_000 {
+        32
+    } else if char_count > 800 {
+        16
+    } else {
+        8
+    };
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let boundary = rest
+            .char_indices()
+            .enumerate()
+            .find_map(|(count, (offset, ch))| {
+                (count + 1 == batch_size || ch == '\n').then_some(offset + ch.len_utf8())
+            });
+        let (chunk, tail) = rest.split_at(boundary.unwrap_or(rest.len()));
+        rest = tail;
+        Some((chunk, boundary.is_some()))
+    })
+}
+
 pub(super) fn initial_footer(config: &Value) -> Result<String> {
     let model = config_model_label(config)?.unwrap_or("not selected");
     Ok(format!(
@@ -162,6 +190,55 @@ fn short_id(id: &str) -> &str {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn assistant_chunks_keep_the_original_utf8_and_pause_boundaries() {
+        fn previous(text: &str) -> Vec<(String, bool)> {
+            let count = text.chars().count();
+            let batch = if count > 2_000 {
+                32
+            } else if count > 800 {
+                16
+            } else {
+                8
+            };
+            let mut chunks = Vec::new();
+            let mut buffer = String::new();
+            let mut buffered = 0;
+            for ch in text.chars() {
+                buffer.push(ch);
+                buffered += 1;
+                if buffered == batch || ch == '\n' {
+                    chunks.push((std::mem::take(&mut buffer), true));
+                    buffered = 0;
+                }
+            }
+            if !buffer.is_empty() {
+                chunks.push((buffer, false));
+            }
+            chunks
+        }
+
+        for count in [0, 1, 7, 8, 9, 16, 32, 799, 800, 801, 2_000, 2_001, 8_193] {
+            for pattern in ["a", "é界🦀\u{301}", "\n", "x\n🦀\r\n\0"] {
+                let text: String = pattern.chars().cycle().take(count).collect();
+                let actual = assistant_output_chunks(&text).collect::<Vec<_>>();
+                let expected = previous(&text);
+                assert!(
+                    actual.iter().copied().eq(expected
+                        .iter()
+                        .map(|(chunk, paced)| (chunk.as_str(), *paced))),
+                    "{count} {pattern:?}"
+                );
+                let mut offset = 0;
+                for (chunk, _) in actual {
+                    assert_eq!(chunk.as_ptr(), text.as_bytes()[offset..].as_ptr());
+                    offset += chunk.len();
+                }
+                assert_eq!(offset, text.len());
+            }
+        }
+    }
 
     #[test]
     fn context_footer_omits_percentage_without_an_authoritative_window() {

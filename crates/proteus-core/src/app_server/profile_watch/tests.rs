@@ -30,6 +30,122 @@ fn package_fingerprint_tracks_semantic_changes_and_keeps_only_digests() {
     assert_eq!(std::mem::size_of::<Fingerprint>(), 64);
 }
 
+// Do not use reference processes here: none of the selected slots needs one.
+async fn isolated_observation_fixture(
+    workspace: &Path,
+    path: &Path,
+) -> (AppServerHandle, String) {
+    let config = AppConfig {
+        active_provider: None,
+        ..AppConfig::default()
+    };
+    let source = toml::to_string(&config).unwrap();
+    std::fs::write(path, &source).unwrap();
+    let config = AppConfig::load(Some(path)).await.unwrap();
+    assert!(config.active_provider.is_none() && config.components.is_empty());
+    // Suppress the real interval watcher. The caller installs only a controlled one.
+    let handle = AgentAppServer::launch(config, workspace.to_path_buf(), None)
+        .await
+        .unwrap();
+    (handle, source)
+}
+
+#[tokio::test]
+async fn dropped_session_is_not_owned_by_pending_profile_observation() {
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path().join("config.toml");
+    let (handle, _) = isolated_observation_fixture(workspace.path(), &path).await;
+    let owner = std::sync::Arc::downgrade(&handle.inner);
+    let (polling, ticks) = Polling::controlled();
+    start_with_polling(&handle, path, polling).await;
+
+    let (entered, wait_entered) = tokio::sync::oneshot::channel();
+    let (release, wait_release) = tokio::sync::oneshot::channel();
+    let (done, wait_done) = tokio::sync::oneshot::channel();
+    let now = Instant::now();
+    let blocked = polling::Poll::controlled(now, false, done).with_before_observation(async move {
+        let _ = entered.send(());
+        let _ = wait_release.await;
+    });
+    assert!(ticks.send(blocked).is_ok());
+    tokio::time::timeout(Duration::from_secs(3), wait_entered)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(handle);
+    let retained_during_read = owner.upgrade().is_some();
+
+    // Queue a second tick while the first is suspended, then always release the
+    // first read, including on the baseline red path.
+    let (again, wait_again) = tokio::sync::oneshot::channel();
+    let (second_done, wait_second_done) = tokio::sync::oneshot::channel();
+    let second = polling::Poll::controlled(now + Duration::from_secs(4), false, second_done)
+        .with_before_observation(async move {
+            let _ = again.send(());
+        });
+    assert!(ticks.send(second).is_ok());
+    assert!(release.send(()).is_ok());
+
+    let first = tokio::time::timeout(Duration::from_secs(3), wait_done)
+        .await
+        .unwrap()
+        .unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(3), wait_second_done)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first.scanned && !first.refresh_attempted);
+    assert!(!second.scanned && !second.refresh_attempted);
+    assert!(wait_again.await.is_err(), "an ownerless watcher read again");
+    assert!(owner.upgrade().is_none());
+    assert!(!retained_during_read, "profile observation held the closed session");
+}
+
+#[tokio::test]
+async fn controlled_profile_observation_keeps_error_and_recovery_debounced() {
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path().join("config.toml");
+    let (handle, original) = isolated_observation_fixture(workspace.path(), &path).await;
+    let epoch = handle.runtime.module_epoch().await;
+    let mut events = handle.subscribe();
+    let (polling, ticks) = Polling::controlled();
+    start_with_polling(&handle, path.clone(), polling).await;
+    let mut now = Instant::now();
+
+    std::fs::write(&path, "unterminated = [").unwrap();
+    for index in 0..5 {
+        if index == 3 {
+            std::fs::write(&path, &original).unwrap();
+        }
+        let (done, wait_done) = tokio::sync::oneshot::channel();
+        assert!(ticks.send(polling::Poll::controlled(now, false, done)).is_ok());
+        now += Duration::from_secs(4);
+        let report = tokio::time::timeout(Duration::from_secs(3), wait_done)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(report.scanned && !report.refresh_attempted);
+        assert_eq!(handle.runtime.module_epoch().await, epoch);
+        assert_eq!(handle.profile_error.lock().await.is_some(), (1..=3).contains(&index));
+
+        let mut notifications = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            match event {
+                AppServerEvent::ProfileReloadStatus { error } => notifications.push(error.is_some()),
+                AppServerEvent::ModulesReloaded { .. } => panic!("passive read reloaded the runtime"),
+                _ => {}
+            }
+        }
+        match index {
+            1 => assert_eq!(notifications, [true]),
+            4 => assert_eq!(notifications, [false]),
+            _ => assert!(notifications.is_empty()),
+        }
+    }
+    drop(ticks);
+    handle.shutdown().await;
+}
+
 async fn next_reload(events: &mut tokio::sync::broadcast::Receiver<AppServerEvent>) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {

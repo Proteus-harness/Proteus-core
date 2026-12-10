@@ -29,23 +29,90 @@ fn sse_output_wraps_protocol_output_as_json_data() {
 #[tokio::test]
 async fn activity_subscribers_share_the_same_event_bytes() {
     let (state, server, _root) = test_state().await;
-    let mut first = state.subscribe_activity();
-    let mut second = state.subscribe_activity();
+    let mut receivers: Vec<_> = (0..8).map(|_| state.subscribe_activity()).collect();
     state.emit_session_activity_for_server(&server).await;
-    let first = first.try_recv().unwrap();
-    let second = second.try_recv().unwrap();
-    assert!(std::sync::Arc::ptr_eq(&first, &second));
-    assert!(
-        matches!(&*first, AppServerEvent::SessionActivityUpdated { session_dir, .. }
-        if Some(session_dir) == server.session_dir_path().as_ref())
-    );
-    assert_eq!(
-        super::super::sse::encode_sse_event(&first),
-        encode_sse_output(&StdioOutput::Event {
-            event: Box::new((*second).clone()),
+    let encodes = std::cell::Cell::new(0);
+    let encode = |event: &AppServerEvent| {
+        encodes.set(encodes.get() + 1);
+        super::super::sse::encode_sse_event(event)
+    };
+    let frames: Vec<_> = receivers
+        .iter_mut()
+        .map(|receiver| receiver.try_recv().unwrap().sse_frame(encode))
+        .collect();
+    let expected = encode_sse_output(&StdioOutput::Event {
+        event: Box::new(AppServerEvent::SessionActivityUpdated {
+            session_dir: server.session_dir_path().unwrap(),
+            activity: state.activity_for_server(&server).await,
         }),
-    );
+    });
+    assert_eq!(encodes.get(), 1);
+    for frame in &frames {
+        assert_eq!(frame, &expected);
+        assert_eq!(frame.as_ptr(), frames[0].as_ptr());
+    }
+
+    // Cache only this publication, not later events on the same channel.
+    state.emit_session_activity_for_server(&server).await;
+    let next = receivers[0].try_recv().unwrap().sse_frame(encode);
+    assert_eq!(encodes.get(), 2);
+    assert_eq!(next, expected);
+    assert_ne!(next.as_ptr(), frames[0].as_ptr());
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn parked_sse_body_does_not_retain_shutdown_session() {
+    fn event(data: &Bytes) -> Option<Box<AppServerEvent>> {
+        let payload = data.strip_prefix(b"event: output\ndata: ")?;
+        match serde_json::from_slice::<StdioOutput>(payload).unwrap() {
+            StdioOutput::Event { event } => Some(event),
+            StdioOutput::Response { error, .. } => panic!("unexpected SSE response: {error:?}"),
+        }
+    }
+
+    let (state, server, _root) = test_state().await;
+    let owner = Arc::downgrade(&server.inner);
+    let session_dir = server.session_dir_path().unwrap();
+    let request = authed_get_request(&session_uri("/events", &server));
+    let response = route_request(state.clone(), request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let connected = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert_eq!(connected.as_ref(), b": connected\n\n");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(frame) = body.frame().await {
+            let data = frame.unwrap().into_data().unwrap();
+            if event(&data)
+                .is_some_and(|event| matches!(*event, AppServerEvent::SessionSnapshot { .. }))
+            {
+                return;
+            }
+        }
+        panic!("missing initial session snapshot");
+    })
+    .await
+    .expect("initial SSE handshake completes");
+
+    // The stream is parked at a yield: a slow reader hasn't drained shutdown.
+    server.shutdown().await;
+    drop(server);
+    drop(state.remove_session_server(&session_dir).await.unwrap());
+    let retained = owner.upgrade().is_some();
+
+    let saw_shutdown = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut saw_shutdown = false;
+        while let Some(frame) = body.frame().await {
+            let data = frame.unwrap().into_data().unwrap();
+            saw_shutdown |=
+                event(&data).is_some_and(|event| matches!(*event, AppServerEvent::Shutdown));
+        }
+        saw_shutdown
+    })
+    .await
+    .expect("SSE reaches EOF after shutdown");
+    assert!(saw_shutdown, "retired stream must still deliver Shutdown");
+    assert!(!retained, "parked SSE retained the retired session");
 }
 
 #[cfg(unix)]

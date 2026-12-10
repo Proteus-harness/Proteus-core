@@ -327,6 +327,73 @@ impl ExecutionRecorder for RecordedHooks {
     }
 }
 
+#[tokio::test]
+async fn unchanged_context_hook_preserves_accepted_compaction_and_original_trace() {
+    use crate::{
+        contracts::{ContextPreparationInput, ContextPreparationOutput, HookHost},
+        model_standard::{CanonicalMessage, MessageRole},
+    };
+
+    struct Prepare(ContextPreparationOutput, ContextPreparationOutput);
+    #[async_trait]
+    impl HookHandler for Prepare {
+        async fn invoke(&self, input: HookInput, _: Arc<dyn HookHost>) -> Result<HookResponse> {
+            let HookEvent::BeforeContext { output, .. } = input.event else {
+                panic!("expected context preparation");
+            };
+            assert_eq!(output, self.0);
+            Ok(HookResponse::ContextPreparation {
+                output: self.1.clone(),
+            })
+        }
+    }
+
+    let last = CanonicalMessage::text(MessageRole::User, "next question");
+    let messages = vec![
+        CanonicalMessage::text(MessageRole::Assistant, "old answer"),
+        last.clone(),
+    ];
+    let original = ContextPreparationOutput::unchanged(messages.clone());
+    let compacted =
+        ContextPreparationOutput::changed(vec![last.clone()], Some("earlier answer".into()));
+    let unchanged = ContextPreparationOutput::unchanged(vec![last]);
+    let recorder = Arc::new(RecordedHooks::default());
+    let chain = RuntimeHookChain::new(
+        vec![
+            (
+                "compact".into(),
+                Arc::new(Prepare(original.clone(), compacted.clone())),
+            ),
+            (
+                "retain".into(),
+                Arc::new(Prepare(compacted.clone(), unchanged)),
+            ),
+        ],
+        ExecutionScope::fresh(CancellationToken::new()),
+        recorder.clone(),
+        None,
+    );
+    let event = HookEvent::BeforeContext {
+        input: ContextPreparationInput::new(messages, None),
+        output: original,
+        model_capabilities: None,
+        target: None,
+    };
+    let result = chain
+        .apply(bound_input(&chain, event.clone()))
+        .await
+        .unwrap();
+    let HookEvent::BeforeContext { output, .. } = &result else {
+        panic!()
+    };
+    assert_eq!(*output, compacted);
+    let traces = recorder.0.lock().unwrap();
+    assert_eq!(traces.len(), 1);
+    assert_eq!(traces[0].input.event, event);
+    assert_eq!(traces[0].steps.len(), 2);
+    assert_eq!(traces[0].output.as_ref(), Some(&result));
+}
+
 fn selection_event() -> HookEvent {
     use crate::{
         contracts::{ToolSelectionInput, ToolSelectionOutput, ToolSelectionRequest},
@@ -352,6 +419,27 @@ fn selection_event() -> HookEvent {
     }
 }
 
+#[test]
+fn settlement_interest_uses_only_selected_handlers_and_preserves_wildcards() {
+    let subscriptions: HookSubscriptions = serde_json::from_value(serde_json::json!({
+        "context": ["before_context"],
+        "settled": ["turn_settled"],
+        "off": []
+    }))
+    .unwrap();
+    for (names, expected) in [
+        (vec![], false),
+        (vec!["context", "off"], false),
+        (vec!["context", "settled"], true),
+        (vec!["wildcard"], true),
+    ] {
+        let names: Vec<_> = names.into_iter().map(|id| (id, false, false)).collect();
+        let (mut chain, _) = chain(&names, CancellationToken::new());
+        chain.subscriptions = Some(Arc::new(subscriptions.clone()));
+        assert_eq!(chain.is_active_for(HookEventKind::TurnSettled), expected);
+    }
+}
+
 #[tokio::test]
 async fn selection_without_subscribers_keeps_event_and_scope_without_journal_writes() {
     for configured in [false, true] {
@@ -361,10 +449,12 @@ async fn selection_without_subscribers_keeps_event_and_scope_without_journal_wri
             vec![]
         };
         let (mut chain, calls) = chain(&names, CancellationToken::new());
-        chain.subscriptions = serde_json::from_value(serde_json::json!({
-            "context_only": ["before_context"]
-        }))
-        .unwrap();
+        chain = chain.with_subscriptions(Arc::new(
+            serde_json::from_value(serde_json::json!({
+                "context_only": ["before_context"]
+            }))
+            .unwrap(),
+        ));
         let recorded = Arc::new(RecordedHooks::default());
         chain.recorder = recorded.clone();
         let event = selection_event();
@@ -414,4 +504,38 @@ async fn selection_without_subscribers_still_requires_a_live_weak_binding() {
     drop(chain);
     let error = weak.apply(input).await.unwrap_err();
     assert!(error.to_string().contains("binding has expired"));
+}
+
+#[tokio::test]
+async fn shared_subscriptions_keep_wildcard_empty_and_ordered_handlers_distinct() {
+    let subscriptions = Arc::new(
+        serde_json::from_value(serde_json::json!({
+            "disabled": [],
+            "limited": ["before_context"],
+            "selected": ["before_model"]
+        }))
+        .unwrap(),
+    );
+    let names = &[
+        ("unlisted", false, false),
+        ("disabled", false, false),
+        ("limited", false, false),
+        ("selected", false, false),
+    ];
+    let (first, first_calls) = chain(names, CancellationToken::new());
+    let first = first.with_subscriptions(Arc::clone(&subscriptions));
+    let (second, second_calls) = chain(names, CancellationToken::new());
+    let second = second.with_subscriptions(Arc::clone(&subscriptions));
+    assert!(Arc::ptr_eq(
+        first.subscriptions.as_ref().unwrap(),
+        second.subscriptions.as_ref().unwrap()
+    ));
+
+    for (chain, calls) in [(&first, first_calls), (&second, second_calls)] {
+        chain
+            .apply(bound_input(chain, model_event()))
+            .await
+            .unwrap();
+        assert_eq!(calls.lock().unwrap().as_slice(), ["unlisted", "selected"]);
+    }
 }

@@ -141,6 +141,70 @@ async fn workspace_reads_are_authenticated_session_scoped_and_bounded() {
     server.shutdown().await;
 }
 
+#[test]
+fn pending_workspace_list_does_not_keep_a_retired_session() {
+    use std::{future::Future, task::Poll};
+
+    // Drive the actual GET to its I/O wait without sleeping or modifying any
+    // files during the wait. No HTTP listener is started.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (state, server, root) = test_state().await;
+            std::fs::write(root.path().join("owner-fixture.txt"), "local fixture").unwrap();
+            let uri = session_uri("/workspace/list", &server);
+            let session_dir = server.session_dir_path().unwrap();
+            let owner = Arc::downgrade(&server.inner);
+            let baseline = route_request(state.clone(), authed_get_request(&uri))
+                .await
+                .unwrap();
+            assert_eq!(baseline.status(), StatusCode::OK);
+            let expected = response_bytes(baseline).await;
+            assert!(String::from_utf8_lossy(&expected).contains("owner-fixture.txt"));
+
+            let (started, occupying) = tokio::sync::oneshot::channel();
+            let (release, held) = tokio::sync::oneshot::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).ok();
+                held.blocking_recv().ok();
+            });
+            tokio::time::timeout(Duration::from_secs(5), occupying)
+                .await
+                .expect("blocking worker starts")
+                .unwrap();
+            let mut pending =
+                std::pin::pin!(route_request(state.clone(), authed_get_request(&uri),));
+            assert!(
+                std::future::poll_fn(|cx| Poll::Ready(pending.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+            drop(server);
+            drop(state.remove_session_server(&session_dir).await.unwrap());
+            let retained = owner.upgrade().is_some();
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+
+            let response = tokio::time::timeout(Duration::from_secs(5), pending)
+                .await
+                .expect("admitted read still completes")
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response_bytes(response).await, expected);
+            let later = route_request(state, authed_get_request(&uri))
+                .await
+                .unwrap();
+            assert_eq!(later.status(), StatusCode::BAD_REQUEST);
+            assert!(
+                !retained,
+                "pending workspace GET retained the retired session"
+            );
+        });
+}
+
 #[tokio::test]
 async fn workspace_wire_matches_legacy_json_projection() {
     use super::super::workspace as api;

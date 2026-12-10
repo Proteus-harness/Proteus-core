@@ -122,17 +122,12 @@ impl ModuleCatalog {
     }
 
     pub fn manifests(&self) -> Vec<ModuleManifest> {
-        let mut manifests: Vec<ModuleManifest> = self
-            .entries
-            .values()
-            .map(|entry| entry.manifest.clone())
-            .collect();
-        manifests.sort_by(|left, right| {
-            left.kind
-                .cmp(&right.kind)
-                .then_with(|| left.id.cmp(&right.id))
-        });
-        manifests
+        sorted_manifests(self.entries.values().map(|entry| entry.manifest.clone()))
+    }
+
+    /// Consume the catalog and return its manifests in the same listing order.
+    pub fn into_manifests(self) -> Vec<ModuleManifest> {
+        sorted_manifests(self.entries.into_values().map(|entry| entry.manifest))
     }
 
     pub fn entry_summaries(&self) -> Vec<ModuleCatalogEntrySummary> {
@@ -272,6 +267,16 @@ impl ModuleCatalog {
         };
         build(ctx)
     }
+}
+
+fn sorted_manifests(items: impl Iterator<Item = ModuleManifest>) -> Vec<ModuleManifest> {
+    let mut manifests: Vec<_> = items.collect();
+    manifests.sort_by(|left, right| {
+        left.kind
+            .cmp(&right.kind)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    manifests
 }
 
 fn factory_type_mismatch(slot: SlotId, id: &str) -> anyhow::Error {

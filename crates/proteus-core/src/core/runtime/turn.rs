@@ -13,7 +13,8 @@ use crate::{
 };
 
 use super::{
-    AgentRuntime, ExecutionAdmissionSnapshot, ReservedRunCompletion,
+    AgentRuntime, ReservedRunCompletion,
+    execution::ExecutionAdmission,
     history::prepare_owned_history_update,
     steering::{
         ReservedUserMessage, RootTurnSettlement, SteeringModel, UserMessageReservation,
@@ -232,12 +233,13 @@ impl AgentRuntime {
                 .await
                 .with_config_snapshot(self.services.approval.as_ref()),
         };
-        let execution_scope = ExecutionScope::fresh(cancellation.clone());
+        let admission = ExecutionAdmission::new(ExecutionScope::fresh(cancellation), snapshot);
+        let snapshot = admission.binding();
         self.ensure_session_started_with_model(|| snapshot.model_ref.clone())
             .await?;
         let turn_id = reserved.turn_id;
         let execution_attribution = ExecutionAttribution::for_turn(
-            execution_scope.execution_id,
+            admission.scope().execution_id,
             self.session.session_id,
             self.session.thread_id,
             turn_id,
@@ -246,7 +248,7 @@ impl AgentRuntime {
             std::mem::take(&mut reserved.text).into_boxed_str(),
             self.services.cwd.clone(),
         );
-        if cancellation.is_cancelled() {
+        if admission.scope().cancellation.is_cancelled() {
             return Err(TurnAbort::Canceled.into());
         }
         let config_snapshot = snapshot.config_snapshot.as_deref();
@@ -270,13 +272,7 @@ impl AgentRuntime {
             self.session.interrupted_turns.lock().await.clone()
         };
         let result = self
-            .run_opened_turn(
-                reserved,
-                execution_scope.clone(),
-                &snapshot,
-                task,
-                interrupted_turns,
-            )
+            .run_opened_turn(reserved, &admission, task, interrupted_turns)
             .await;
         let (status, output, error_text) = match &result {
             Ok(output) => (
@@ -286,19 +282,13 @@ impl AgentRuntime {
             ),
             Err(error) => {
                 let message = format!("{error:#}");
-                let status = turn_settlement_status(error, cancellation.is_cancelled());
+                let status =
+                    turn_settlement_status(error, admission.scope().cancellation.is_cancelled());
                 (status, None, Some(message))
             }
         };
-        self.notify_turn_settled(
-            &snapshot,
-            execution_scope,
-            execution_attribution,
-            status,
-            output,
-            error_text.as_deref(),
-        )
-        .await;
+        self.notify_turn_settled(&admission, turn_id, status, output, error_text.as_deref())
+            .await;
         if self.session.session_store.is_none()
             && status == crate::core::TurnSettlementStatus::Canceled
         {
@@ -358,13 +348,13 @@ impl AgentRuntime {
     async fn run_opened_turn(
         &self,
         reserved: ReservedUserMessage,
-        execution_scope: ExecutionScope,
-        snapshot: &ExecutionAdmissionSnapshot,
+        admission: &ExecutionAdmission,
         task: AgentTask,
         interrupted_turns: Vec<WorkflowHistoryInterruption>,
     ) -> Result<AgentOutput> {
         let turn_id = reserved.turn_id;
-        let cancellation = execution_scope.cancellation.clone();
+        let snapshot = admission.binding();
+        let cancellation = admission.scope().cancellation.clone();
         let user_message = reserved.message;
         let event_context = EventContext::new(
             self.session.session_id,
@@ -413,9 +403,7 @@ impl AgentRuntime {
                 )
                 .await?;
         }
-        let mut workflow_context = self
-            .bind_agent_workflow_context(execution_scope, snapshot, turn_id)
-            .await?;
+        let mut workflow_context = self.bind_agent_workflow_context(admission, turn_id).await?;
         self.notify_turn_started(&workflow_context, &task, &history)
             .await;
         workflow_context.queued_user_messages = self.session.steering.queued_count_handle();

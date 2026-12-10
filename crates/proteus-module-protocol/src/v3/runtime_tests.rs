@@ -13,6 +13,7 @@ use proteus_contracts::contracts::{
     PROCESS_MODEL_CONTRACT_VERSION, PROCESS_MODEL_DESCRIBE_METHOD, PROCESS_MODEL_QUOTA_METHOD,
     PROCESS_WORKFLOW_CONTRACT_VERSION, PROCESS_WORKFLOW_METHOD,
 };
+use proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES;
 use proteus_process_host::ProcessSpec;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -57,6 +58,7 @@ fn state(spec: ProcessSpec) -> Result<LoopState> {
             PROCESS_WORKFLOW_CONTRACT_VERSION,
             json!({}),
         )?],
+        PROCESS_CONTRACT_AUTHORITIES,
     )?;
     let options = ComponentBrokerOptions {
         handshake_timeout: Duration::from_secs(5),
@@ -91,7 +93,7 @@ fn request(
     (
         StartRequest {
             expected_generation: None,
-            target: state.binding.exports[0].export_ref(),
+            target: state.binding.exports()[0].export_ref(),
             method: PROCESS_WORKFLOW_METHOD.to_owned(),
             params,
             deadline: Instant::now() + Duration::from_secs(30),
@@ -390,6 +392,13 @@ fn accept_barrier(listener: &TcpListener) -> Result<TcpStream> {
 }
 
 fn feature_state(spec: ProcessSpec) -> Result<LoopState> {
+    feature_state_with_generation_two(spec, json!([]))
+}
+
+fn feature_state_with_generation_two(
+    spec: ProcessSpec,
+    generation_two: serde_json::Value,
+) -> Result<LoopState> {
     let mut state = state(spec)?;
     state.binding = ProcessComponentBinding::new(
         "feature-admission",
@@ -399,7 +408,7 @@ fn feature_state(spec: ProcessSpec) -> Result<LoopState> {
                 "changing",
                 PROCESS_MODEL_CONTRACT_VERSION,
                 json!({"features_by_generation": {
-                    "1": [MODEL_QUOTA_FEATURE], "2": [], "3": [MODEL_CATALOG_FEATURE]
+                    "1": [MODEL_QUOTA_FEATURE], "2": generation_two, "3": [MODEL_CATALOG_FEATURE]
                 }}),
             )?,
             ProcessExportBinding::new(
@@ -415,6 +424,7 @@ fn feature_state(spec: ProcessSpec) -> Result<LoopState> {
                 json!({}),
             )?,
         ],
+        PROCESS_CONTRACT_AUTHORITIES,
     )?;
     Ok(state)
 }
@@ -431,7 +441,7 @@ fn feature_request(
 ) {
     let (mut request, ack, terminal) =
         request(state, json!({"op": "echo", "value": method}), parent);
-    request.target = state.binding.exports[export].export_ref();
+    request.target = state.binding.exports()[export].export_ref();
     request.method = method.to_owned();
     (request, ack, terminal)
 }
@@ -586,9 +596,7 @@ fn missing_nested_feature_preserves_parent_and_cancel_then_rejects_stale_parent(
 
 #[test]
 fn invalid_restart_handshake_is_not_optional_feature_absence() -> Result<()> {
-    let mut state = feature_state(fixture())?;
-    state.binding.exports[0].module_config["features_by_generation"]["2"] =
-        json!(["unoffered.feature"]);
+    let mut state = feature_state_with_generation_two(fixture(), json!(["unoffered.feature"]))?;
     state.ensure_worker()?;
     state.reset_generation(ComponentFailure::Shutdown);
     let (request, ack, _) = feature_request(&state, 0, PROCESS_MODEL_QUOTA_METHOD, None);

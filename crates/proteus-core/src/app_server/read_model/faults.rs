@@ -17,6 +17,8 @@ use std::sync::{
 pub(crate) struct CacheFaults {
     mode: Arc<AtomicU8>,
     journal_reads: Arc<AtomicUsize>,
+    content_reads: Arc<AtomicUsize>,
+    corrupt_at: Arc<AtomicUsize>,
 }
 impl CacheFaults {
     pub(crate) fn set(&self, name: &str) {
@@ -34,6 +36,14 @@ impl CacheFaults {
     }
     pub(crate) fn journal_reads(&self) -> usize {
         self.journal_reads.load(Ordering::SeqCst)
+    }
+    pub(crate) fn content_reads(&self) -> usize {
+        self.content_reads.load(Ordering::SeqCst)
+    }
+    pub(crate) fn corrupt_nth_content_read(&self, nth: usize) {
+        assert!(nth > 0);
+        self.corrupt_at
+            .store(self.content_reads() + nth, Ordering::SeqCst);
     }
     pub(crate) fn wrap(&self, inner: StorageService) -> StorageService {
         Arc::new(FaultStorage {
@@ -60,6 +70,14 @@ impl FaultStorage {
                 | Request::ReadDisplayRecords { .. }
         ) {
             self.faults.journal_reads.fetch_add(1, Ordering::SeqCst);
+        }
+        if let Request::ReadCache { key, .. } = request
+            && key.starts_with("display-data-")
+        {
+            let index = self.faults.content_reads.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.faults.corrupt_at.load(Ordering::SeqCst) == index {
+                return Some(Response::Metadata { document: None });
+            }
         }
         match (self.faults.mode.load(Ordering::SeqCst), request) {
             (1 | 4, Request::ReadCache { .. }) => Some(Response::Metadata { document: None }),

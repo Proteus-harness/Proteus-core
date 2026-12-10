@@ -1,5 +1,5 @@
 //! HTTP endpoints `/workspace/*` of an explicitly addressed live session.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -31,56 +31,68 @@ pub(crate) async fn get(
     let body = match path {
         "/workspace/list" => {
             let relative = query_path(query)?;
-            in_session_root(server_for_query(state, query).await?, move |root| {
+            in_workspace_root(workspace_root_for_query(state, query).await?, move |root| {
                 super::list(root, relative)
             })
             .await?
         }
         "/workspace/file" => {
             let relative = query_path(query)?;
-            in_session_root(server_for_query(state, query).await?, move |root| {
+            in_workspace_root(workspace_root_for_query(state, query).await?, move |root| {
                 super::read(root, relative)
             })
             .await?
         }
         "/workspace/search" => {
             let text = search::query_text(query)?;
-            in_session_root(server_for_query(state, query).await?, move |root| {
+            in_workspace_root(workspace_root_for_query(state, query).await?, move |root| {
                 search::search(root, text)
             })
             .await?
         }
         "/workspace/diff" => {
             let relative = query_path(query)?;
-            in_session_root(server_for_query(state, query).await?, move |root| {
+            in_workspace_root(workspace_root_for_query(state, query).await?, move |root| {
                 git::diff(root, relative)
             })
             .await?
         }
         "/workspace/changes" => {
             let view = query_param(query, Some("view"))?;
-            let server = server_for_query(state, query).await?;
+            let root = workspace_root_for_query(state, query).await?;
             match view.as_deref() {
-                None => in_session_root(server, git::changes).await?,
-                Some("summary") => in_session_root(server, git::changes_summary).await?,
+                None => in_workspace_root(root, git::changes).await?,
+                Some("summary") => in_workspace_root(root, git::changes_summary).await?,
                 Some(_) => anyhow::bail!("unknown changes view"),
             }
         }
         "/workspace/changes/paths" => {
             query_param(query, None)?;
-            in_session_root(server_for_query(state, query).await?, git::changes_paths).await?
+            in_workspace_root(
+                workspace_root_for_query(state, query).await?,
+                git::changes_paths,
+            )
+            .await?
         }
         "/workspace/changes/refs" => {
             query_param(query, None)?;
-            in_session_root(server_for_query(state, query).await?, git::changes_refs).await?
+            in_workspace_root(
+                workspace_root_for_query(state, query).await?,
+                git::changes_refs,
+            )
+            .await?
         }
         "/workspace/branches" => {
             query_param(query, None)?;
-            in_session_root(server_for_query(state, query).await?, git::branches).await?
+            in_workspace_root_body(
+                workspace_root_for_query(state, query).await?,
+                git::branches_json,
+            )
+            .await?
         }
         "/workspace/log" => {
             let log = log_query(query)?;
-            in_session_root_body(server_for_query(state, query).await?, move |root| {
+            in_workspace_root_body(workspace_root_for_query(state, query).await?, move |root| {
                 git::log_json(root, log)
             })
             .await?
@@ -88,7 +100,7 @@ pub(crate) async fn get(
         "/workspace/commit" => {
             let [hash] = query_params(query, ["hash"])?;
             let hash = hash.context("hash is required")?;
-            in_session_root(server_for_query(state, query).await?, move |root| {
+            in_workspace_root(workspace_root_for_query(state, query).await?, move |root| {
                 git::commit_details(root, &hash)
             })
             .await?
@@ -97,7 +109,7 @@ pub(crate) async fn get(
             let [hash, path] = query_params(query, ["hash", "path"])?;
             let hash = hash.context("hash is required")?;
             let path = path.context("path is required")?;
-            in_session_root(server_for_query(state, query).await?, move |root| {
+            in_workspace_root(workspace_root_for_query(state, query).await?, move |root| {
                 git::commit_diff(root, &hash, path)
             })
             .await?
@@ -243,13 +255,31 @@ where
     in_session_root(server, move |root| work(root, body)).await
 }
 
-/// Runs blocking filesystem/Git work against the live session cwd.
+/// Bind an addressed read before handing it off to blocking I/O. The read
+/// needs the admitted cwd, not the rest of the live session or its workers.
+async fn workspace_root_for_query(state: &HttpAppState, query: Option<&str>) -> Result<PathBuf> {
+    let server = server_for_query(state, query).await?;
+    Ok(server.cwd_path().to_path_buf())
+}
+
+/// Mutation requests keep the live owner until work has settled, as before.
 async fn in_session_root<T, F>(server: crate::app_server::AppServerHandle, work: F) -> Result<Bytes>
 where
     T: Serialize,
     F: FnOnce(&Path) -> Result<T> + Send + 'static,
 {
-    in_session_root_body(server, move |root| {
+    let root = server.cwd_path().to_path_buf();
+    let result = in_workspace_root(root, work).await;
+    drop(server);
+    result
+}
+
+async fn in_workspace_root<T, F>(root: PathBuf, work: F) -> Result<Bytes>
+where
+    T: Serialize,
+    F: FnOnce(&Path) -> Result<T> + Send + 'static,
+{
+    in_workspace_root_body(root, move |root| {
         Ok(serde_json::to_vec(&work(root)?)?.into())
     })
     .await
@@ -257,13 +287,9 @@ where
 
 // Both the typed projections and the borrowed log projection finish encoding
 // inside the same blocking task before transferring final bytes to HTTP.
-async fn in_session_root_body<F>(
-    server: crate::app_server::AppServerHandle,
-    body: F,
-) -> Result<Bytes>
+async fn in_workspace_root_body<F>(root: PathBuf, body: F) -> Result<Bytes>
 where
     F: FnOnce(&Path) -> Result<Bytes> + Send + 'static,
 {
-    let root = server.cwd_path().to_path_buf();
     tokio::task::spawn_blocking(move || body(&root)).await?
 }

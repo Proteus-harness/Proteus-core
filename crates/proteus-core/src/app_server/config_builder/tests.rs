@@ -6,6 +6,38 @@ mod validation;
 use super::super::AgentAppServer;
 use super::*;
 
+#[cfg(unix)]
+#[test]
+fn config_builder_uses_the_original_profile_directory_for_target_metadata() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let root = tempfile::tempdir().unwrap();
+    for name in [b"profile".as_slice(), b"profile-\xff".as_slice()] {
+        let path = root.path().join(OsStr::from_bytes(name));
+        std::fs::create_dir(&path).unwrap();
+        let plan = AssemblyPlan::resolve(
+            AppConfig::default(),
+            Some(&path),
+            root.path().to_owned(),
+            &crate::core::ModuleCatalog::new(),
+        )
+        .unwrap();
+
+        let snapshot = config_builder_snapshot_from_plan(&plan, plan.config(), &[], &[]);
+        assert_eq!(snapshot.config_path, Some(path.display().to_string()));
+        assert_eq!(
+            snapshot.target_path,
+            Some(
+                path.join(crate::core::CONFIG_BUILDER_OVERLAY)
+                    .display()
+                    .to_string()
+            )
+        );
+        assert!(snapshot.writable);
+        assert!(!path.join(crate::core::CONFIG_BUILDER_OVERLAY).exists());
+    }
+}
+
 #[tokio::test]
 async fn directory_save_has_explicit_precedence_over_late_fragments() {
     let dir = tempfile::tempdir().unwrap();

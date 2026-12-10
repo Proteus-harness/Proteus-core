@@ -46,6 +46,21 @@ pub(crate) struct SessionReadModel<T = Vec<AppTranscriptMessage>> {
     pub(super) prefix: Option<PrefixIdentities>,
 }
 
+// A validated revision can prove a position invalid without permitting cache recovery.
+enum CachedTranscriptPage {
+    Ready(AppTranscriptPage),
+    Outside,
+}
+
+impl CachedTranscriptPage {
+    fn into_page(self) -> Option<AppTranscriptPage> {
+        match self {
+            Self::Ready(page) => Some(page),
+            Self::Outside => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct SessionReadView {
     pub summary: AppSessionSummary,
@@ -196,7 +211,10 @@ impl RemoteSessionStore {
                 usage,
                 permit,
             ));
-            let page = pending.page(None).expect("tail of validated transcript");
+            let page = pending
+                .page(None)
+                .into_page()
+                .expect("tail of validated transcript");
             *self.handles.publishing.lock().unwrap() = Some(pending.clone());
             let store = self.clone();
             runtime.spawn_blocking(move || {
@@ -266,6 +284,14 @@ impl RemoteSessionStore {
 
     pub(crate) fn fresh_read_transcript(&self) -> Option<Vec<AppTranscriptMessage>> {
         cache::load_transcript(self)
+    }
+
+    /// A projection is usable only if this returns Some after the final source check.
+    pub(crate) fn visit_fresh_transcript(
+        &self,
+        visit: impl FnMut(&AppTranscriptMessage),
+    ) -> Option<()> {
+        cache::visit_transcript(self, visit)
     }
 
     #[cfg(test)]
@@ -369,11 +395,34 @@ impl RemoteSessionStore {
         before: Option<usize>,
         revision: Option<&str>,
     ) -> Option<AppTranscriptPage> {
+        self.read_saved_transcript_page(before, revision)
+            .ok()
+            .flatten()
+    }
+
+    pub(crate) fn read_saved_transcript_page(
+        &self,
+        before: Option<usize>,
+        revision: Option<&str>,
+    ) -> Result<Option<AppTranscriptPage>> {
+        match self.lookup_saved_transcript_page(before, revision) {
+            Some(CachedTranscriptPage::Outside) => {
+                anyhow::bail!("history position is outside the requested revision")
+            }
+            page => Ok(page.and_then(CachedTranscriptPage::into_page)),
+        }
+    }
+
+    fn lookup_saved_transcript_page(
+        &self,
+        before: Option<usize>,
+        revision: Option<&str>,
+    ) -> Option<CachedTranscriptPage> {
         if let Some(pending) = self.publishing_transcript(revision) {
             let page = pending.page(before);
             if revision.is_some() || RemoteCacheSource::read(self)?.revision()? == pending.revision
             {
-                return page;
+                return Some(page);
             }
         }
         cache::transcript_page(self, before, revision, false)
@@ -381,7 +430,11 @@ impl RemoteSessionStore {
 
     pub(crate) fn saved_display_page(&self) -> Option<AppTranscriptPage> {
         cache::transcript_page(self, None, None, true)
-            .or_else(|| self.publishing_transcript(None)?.page(None))
+            .or_else(|| {
+                self.publishing_transcript(None)
+                    .map(|pending| pending.page(None))
+            })
+            .and_then(CachedTranscriptPage::into_page)
     }
 
     pub(crate) fn saved_transcript(&self, revision: &str) -> Option<Vec<AppTranscriptMessage>> {

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use proteus_contracts::standard_process_authority::current_process_contract_authority;
 use proteus_core::core::{AppConfig, ModuleCatalog};
-use proteus_module_protocol::current_process_contract_authority;
 
 #[path = "config_profiles/working.rs"]
 mod working;

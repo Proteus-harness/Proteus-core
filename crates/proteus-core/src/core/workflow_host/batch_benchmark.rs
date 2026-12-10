@@ -4,7 +4,8 @@ use crate::{
     contracts::PROCESS_POLICY_CONTRACT_VERSION,
     process_adapters::{ProcessApprovalPolicy, ProcessComponentConfig, ProcessComponentLauncher},
 };
-use proteus_module_protocol::ProcessExportBinding;
+use proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES;
+use proteus_module_protocol::{ProcessComponentBinding, ProcessExportBinding};
 use std::{
     path::Path,
     sync::atomic::{AtomicUsize, Ordering},
@@ -34,20 +35,19 @@ fn policy(workspace: &Path) -> Arc<RpcPolicy> {
         "exports":{"policy":{"perf.policy":{"timeout_ms":3000}}}
     }))
     .unwrap();
-    let launcher = ProcessComponentLauncher::new(
+    let binding = ProcessComponentBinding::new(
         "perf.policy",
-        config,
-        vec![
-            ProcessExportBinding::new(
-                "policy",
-                "perf.policy",
-                PROCESS_POLICY_CONTRACT_VERSION,
-                json!({}),
-            )
-            .unwrap(),
-        ],
+        [ProcessExportBinding::new(
+            "policy",
+            "perf.policy",
+            PROCESS_POLICY_CONTRACT_VERSION,
+            json!({}),
+        )
+        .unwrap()],
+        PROCESS_CONTRACT_AUTHORITIES,
     )
     .unwrap();
+    let launcher = ProcessComponentLauncher::new(config, binding).unwrap();
     Arc::new(RpcPolicy {
         inner: ProcessApprovalPolicy::new(
             launcher.export("policy", "perf.policy").unwrap(),

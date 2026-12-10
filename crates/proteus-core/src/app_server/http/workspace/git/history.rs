@@ -1,6 +1,7 @@
 use std::{num::ParseIntError, path::Path};
 
 use anyhow::{Context, Result, ensure};
+use bytes::Bytes;
 use serde::Serialize;
 
 use super::{super::MAX_ENTRIES, command::run, has_head, repository};
@@ -32,19 +33,19 @@ pub(crate) struct CommitSummary {
 }
 
 #[derive(Serialize)]
-pub(crate) struct Branches {
-    current: Option<String>,
-    branches: Vec<Branch>,
+struct Branches<'a> {
+    current: Option<&'a str>,
+    branches: Vec<Branch<'a>>,
     truncated: bool,
 }
 
 #[derive(Serialize)]
-struct Branch {
-    name: String,
-    upstream: Option<String>,
+struct Branch<'a> {
+    name: &'a str,
+    upstream: Option<&'a str>,
     last_commit_time: Option<i64>,
-    last_commit_summary: String,
-    author: String,
+    last_commit_summary: &'a str,
+    author: &'a str,
 }
 
 pub(super) fn head_commit(root: &Path) -> Result<Option<CommitSummary>> {
@@ -78,23 +79,17 @@ pub(super) fn commit_summary(root: &Path, revision: &str) -> Result<CommitSummar
     })
 }
 
-/// Local branches, most recently committed first.
-pub(crate) fn branches(root: &Path) -> Result<Branches> {
-    let mut result = Branches {
-        current: None,
-        branches: Vec::new(),
-        truncated: false,
-    };
+/// Local branches, most recently committed first. Encode directly from
+/// the captured Git fields, before releasing the buffers on the blocking worker.
+pub(crate) fn branches_json(root: &Path) -> Result<Bytes> {
     if !repository(root)? {
-        return Ok(result);
+        return encode_branches(None, false, "");
     }
     let head = run(root, &["symbolic-ref", "--quiet", "HEAD"])?;
-    if head.success {
-        result.current = String::from_utf8_lossy(&head.bytes)
-            .trim_end()
-            .strip_prefix("refs/heads/")
-            .map(str::to_owned);
-    }
+    let head = head.success.then(|| String::from_utf8_lossy(&head.bytes));
+    let current = head
+        .as_deref()
+        .and_then(|text| text.trim_end().strip_prefix("refs/heads/"));
     let count = format!("--count={}", MAX_ENTRIES + 1);
     let output = run(
         root,
@@ -111,8 +106,22 @@ pub(crate) fn branches(root: &Path) -> Result<Branches> {
         output.success || output.truncated,
         "cannot list Git branches"
     );
-    result.truncated = output.truncated;
-    let text = String::from_utf8_lossy(&output.bytes);
+    let mut text = match String::from_utf8(output.bytes) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    };
+    // These slices live until the reply is encoded; don't retain the spare
+    // capacity left by the bounded Git reader.
+    text.shrink_to_fit();
+    encode_branches(current, output.truncated, &text)
+}
+
+fn encode_branches(current: Option<&str>, truncated: bool, text: &str) -> Result<Bytes> {
+    let mut result = Branches {
+        current,
+        branches: Vec::new(),
+        truncated,
+    };
     // Ref names cannot contain newlines; a line cut at the cap is incomplete.
     let complete = text.rfind('\n').map_or("", |end| &text[..end]);
     for line in complete.split('\n').filter(|line| !line.is_empty()) {
@@ -132,12 +141,45 @@ pub(crate) fn branches(root: &Path) -> Result<Branches> {
             anyhow::bail!("invalid Git branch record");
         };
         result.branches.push(Branch {
-            name: name.to_owned(),
-            upstream: (!upstream.is_empty()).then(|| upstream.to_owned()),
+            name,
+            upstream: (!upstream.is_empty()).then_some(upstream),
             last_commit_time: parse_commit_time(time).ok(),
-            last_commit_summary: summary.to_owned(),
-            author: author.to_owned(),
+            last_commit_summary: summary,
+            author,
         });
     }
-    Ok(result)
+    Ok(serde_json::to_vec(&result)?.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn branch_wire_keeps_order_nulls_escaping_and_truncated_tail() {
+        let raw = String::from_utf8_lossy(
+            b"topic\x00origin/topic\x00-7\x00Author\x00subject \"\\\xff\nmain\x00\x00invalid\x00\x00\ncut",
+        );
+        let bytes = encode_branches(Some("topic"), true, &raw).unwrap();
+        assert_eq!(
+            bytes.as_ref(),
+            r#"{"current":"topic","branches":[{"name":"topic","upstream":"origin/topic","last_commit_time":-7,"last_commit_summary":"subject \"\\�","author":"Author"},{"name":"main","upstream":null,"last_commit_time":null,"last_commit_summary":"","author":""}],"truncated":true}"#.as_bytes()
+        );
+        assert_eq!(
+            encode_branches(None, false, "invalid complete record\n")
+                .unwrap_err()
+                .to_string(),
+            "invalid Git branch record"
+        );
+    }
+
+    #[test]
+    fn branch_limit_keeps_the_old_cut_before_an_extra_record() {
+        let mut raw = "name\0\0\0author\0subject\n".repeat(MAX_ENTRIES);
+        raw.push_str("invalid complete record past the entry budget\n");
+        let bytes = encode_branches(None, false, &raw).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["branches"].as_array().unwrap().len(), MAX_ENTRIES);
+        assert_eq!(value["truncated"], true);
+    }
 }

@@ -34,6 +34,8 @@ pub(super) async fn sse_response(
             return;
         }
         state.emit_session_activity_for_server(&server).await;
+        // The subscription keeps its publisher, not the session runtime.
+        drop(server);
 
         // /sessions can finish refreshing before this connection exists.
         // Reconcile that list once, including after reconnect. Later changes
@@ -74,7 +76,7 @@ pub(super) async fn sse_response(
                 event = activity_events.recv() => {
                     match event {
                         Ok(event) => {
-                            let bytes = encode_sse_event(&event);
+                            let bytes = event.sse_frame(encode_sse_event);
                             drop(event);
                             yield Ok(Frame::data(bytes));
                         }

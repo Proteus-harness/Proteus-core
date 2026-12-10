@@ -15,8 +15,8 @@ use tools::build_tools;
 
 use crate::{
     contracts::ToolSource,
-    core::{AssemblyPlan, ModuleEpoch},
-    domain::{PermissionMode, ToolSpec},
+    core::{AssemblyModelPlan, AssemblyPlan, ModuleEpoch},
+    domain::{ModelRef, PermissionMode, ToolSpec},
 };
 
 pub fn build_topology_snapshot(input: TopologyBuildInput<'_>) -> TopologySnapshot {
@@ -25,6 +25,7 @@ pub fn build_topology_snapshot(input: TopologyBuildInput<'_>) -> TopologySnapsho
         Cow::Borrowed(input.tools),
         input.module_epoch,
         input.permission_mode,
+        None,
         input.extra_warnings,
     )
 }
@@ -34,12 +35,14 @@ pub(super) fn build_owned_topology_snapshot(
     tools: Vec<(ToolSource, ToolSpec)>,
     module_epoch: ModuleEpoch,
     permission_mode: PermissionMode,
+    active_model: Option<ModelRef>,
 ) -> TopologySnapshot {
     build_snapshot(
         plan,
         Cow::Owned(tools),
         module_epoch,
         permission_mode,
+        active_model,
         Vec::new(),
     )
 }
@@ -49,14 +52,14 @@ fn build_snapshot(
     tools: Cow<'_, [(ToolSource, ToolSpec)]>,
     module_epoch: ModuleEpoch,
     permission_mode: PermissionMode,
+    active_model: Option<ModelRef>,
     extra_warnings: Vec<TopologyWarning>,
 ) -> TopologySnapshot {
     let config = plan.config();
-    let model = plan.model.as_ref().map(|model| ModelTopology {
-        provider: model.provider.clone(),
-        name: model.name.clone(),
-        stream: model.stream,
-    });
+    let model = plan
+        .model
+        .as_ref()
+        .map(|model| model_topology(model, active_model));
     let active_modules = plan.active_modules();
     let mut warnings = plan
         .checks
@@ -110,6 +113,19 @@ fn build_snapshot(
     }
 }
 
+fn model_topology(plan: &AssemblyModelPlan, active: Option<ModelRef>) -> ModelTopology {
+    // The session can pick another model on its already-bound provider.
+    // The plan still owns the provider slot and the configured stream mode.
+    let name = active
+        .filter(|model| model.provider == plan.provider)
+        .map_or_else(|| plan.name.clone(), |model| model.model);
+    ModelTopology {
+        provider: plan.provider.clone(),
+        name,
+        stream: plan.stream,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -121,6 +137,38 @@ mod tests {
         core::ModuleCatalogEntrySummary,
         domain::{ModuleKind, ModuleManifest},
     };
+
+    #[test]
+    fn model_topology_uses_the_session_name_only_for_the_bound_provider() {
+        for stream in [false, true] {
+            let plan = AssemblyModelPlan {
+                profile_id: "preset".into(),
+                provider: "bound".into(),
+                name: "configured-default".into(),
+                stream,
+            };
+            for (active, name) in [
+                (
+                    Some(ModelRef::new("bound", "session-choice")),
+                    "session-choice",
+                ),
+                (None, "configured-default"),
+                (
+                    Some(ModelRef::new("different", "unbound")),
+                    "configured-default",
+                ),
+            ] {
+                assert_eq!(
+                    model_topology(&plan, active),
+                    ModelTopology {
+                        provider: "bound".into(),
+                        name: name.into(),
+                        stream,
+                    },
+                );
+            }
+        }
+    }
 
     #[test]
     fn build_edges_connects_slots_modules_tools_and_registry() {

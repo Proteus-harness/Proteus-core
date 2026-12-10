@@ -3,7 +3,7 @@ use std::fmt::Write;
 use proteus_contracts::app_protocol::config::{ConfigSummary, ConfigTool};
 use serde_json::Value;
 
-use crate::{contracts::ToolRegistry, core::config_files};
+use crate::contracts::ToolRegistry;
 
 #[derive(Clone, Copy)]
 pub(super) enum CatalogScope {
@@ -132,8 +132,8 @@ impl super::AppServerHandle {
         let module_epoch = snapshot.epoch;
         let config = snapshot.assembly_plan.config();
         use super::model_selection::{
-            cached_inactive_model_options, inactive_model_options, local_model_options,
-            selection_summary,
+            cached_inactive_model_options, configured_inactive_model_groups,
+            inactive_model_options, local_model_options, selection_summary,
         };
         if matches!(catalog, CatalogScope::Local) {
             let snapshot = snapshot.clone();
@@ -182,12 +182,12 @@ impl super::AppServerHandle {
                     ),
                     None => {
                         catalog_pending = model_ref.is_some();
-                        (local, inactive)
+                        (local(), inactive)
                     }
                 }
             }
             CatalogScope::Active => {
-                let (_, inactive) = local_model_options(config, &model_ref, &reasoning);
+                let inactive = configured_inactive_model_groups(config, model_ref.as_ref());
                 let active = snapshot.registry.interactive_model_catalog().await;
                 (
                     selection_summary(config, &model_ref, &reasoning, active_catalog(active)),
@@ -224,7 +224,11 @@ impl super::AppServerHandle {
             selection.models.extend(inactive_options);
             selection.models
         };
-        let config_files = config_files(self.config_path.as_deref())
+        // Report the file list captured with the applied module epoch, not
+        // files currently present on disk but not yet loaded.
+        let config_files = snapshot
+            .assembly_plan
+            .config_files
             .iter()
             .map(|path| path.display().to_string())
             .collect::<Vec<_>>();

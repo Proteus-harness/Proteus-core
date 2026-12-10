@@ -2,6 +2,7 @@
 use std::{sync::Mutex, time::Duration};
 
 use anyhow::{Result, bail, ensure};
+use proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES;
 use proteus_module_sdk::{
     Export,
     contracts::contracts::{
@@ -93,6 +94,7 @@ fn broker(host_limit: usize, child_limit: usize) -> Result<ComponentBroker> {
             PROCESS_SESSION_STORAGE_CONTRACT_VERSION,
             json!({}),
         )?],
+        PROCESS_CONTRACT_AUTHORITIES,
     )?;
     let options = ComponentTransportConfig {
         max_frame_bytes: host_limit,

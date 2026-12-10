@@ -99,15 +99,26 @@ fn prompt_replay_human_and_json_reports_contain_key_fields() {
 
     let human =
         cli_prompt_replay::render_prompt_replay_report(&report, false).expect("human report");
-    assert!(human.contains("Prompt replay report"));
-    assert!(human.contains(&format!("Session: {}", report.source.session_id)));
-    assert!(human.contains(&format!("Execution: {}", report.source.execution_id)));
-    assert!(human.contains(&format!("Exchange: {}", report.source.exchange_id)));
-    assert!(human.contains("Recorded model: openai/gpt-recorded"));
-    assert!(human.contains("Replay outcome: response (finish_reason=tool_calls)"));
-    assert!(human.contains("Local tool calls: recorded=0, replay=1"));
-    assert!(human.contains("Replay local tool calls (not executed): read_file"));
-    assert!(human.contains("Duration: 42 ms"));
+    assert_eq!(
+        human,
+        format!(
+            "Prompt replay report\nSource: {}\nSession: {}\nExecution: {}\nExchange: {}\n\
+             Thread: {}\nTurn: {}\nRecorded model: openai/gpt-recorded\n\
+             Replay model: openai/gpt-recorded (adapter=openai.responses)\n\
+             Recorded outcome: response (finish_reason=stop)\n\
+             Replay outcome: response (finish_reason=tool_calls)\n\
+             Usage: recorded=input:100 output:20, replay=input:110 output:25\nText equal: no\n\
+             Local tool calls: recorded=0, replay=1\nHosted activities: recorded=0, replay=0\n\
+             Citations: recorded=0, replay=0\nDuration: 42 ms\n\
+             Replay local tool calls (not executed): read_file\nReplay text:\nreplayed",
+            report.source.journal_path.display(),
+            report.source.session_id,
+            report.source.execution_id,
+            report.source.exchange_id,
+            report.source.thread_id.unwrap(),
+            report.source.turn_id.unwrap(),
+        )
+    );
 
     let rendered_json =
         cli_prompt_replay::render_prompt_replay_report(&report, true).expect("JSON report");
@@ -121,4 +132,47 @@ fn prompt_replay_human_and_json_reports_contain_key_fields() {
     assert_eq!(value["replay_outcome"]["status"], "response");
     assert_eq!(value["local_tool_calls"]["replay"], 1);
     assert_eq!(value["duration_ms"], 42);
+
+    let mut detached = report;
+    detached.source.thread_id = None;
+    detached.source.turn_id = None;
+    detached.replay_outcome.status = PromptReplayOutcomeStatus::Error;
+    detached.replay_outcome.finish_reason = None;
+    detached.replay_outcome.error = Some("ошибка\nс деталями".into());
+    detached.replay_outcome.text = None;
+    detached.usage.replay = None;
+    detached.text_equal = None;
+    detached.request_hosted_tools = vec!["a".into(), "β".into()];
+    detached.local_tool_call_names.recorded = vec!["fixture_one".into(), "fixture_two".into()];
+
+    let baseline = cli_prompt_replay::render_prompt_replay_report(&detached, false).unwrap();
+    assert!(baseline.contains("\nThread: detached\nTurn: detached\n"));
+    assert!(baseline.contains("\nReplay outcome: error: ошибка\nс деталями\n"));
+    assert!(baseline.contains("replay=unavailable\nText equal: unavailable"));
+    assert!(baseline.ends_with(
+        "\nProvider-hosted tools in request: a, β (opt-in=disabled)\n\
+         Recorded local tool calls: fixture_one, fixture_two\n\
+         Replay local tool calls (not executed): read_file"
+    ));
+    detached.replay_outcome.text = Some(String::new());
+    assert_eq!(
+        cli_prompt_replay::render_prompt_replay_report(&detached, false).unwrap(),
+        baseline
+    );
+
+    let text = " 🦀\r\nОтвет\n".repeat(32_768);
+    detached.hosted_tools_allowed = true;
+    detached.text_equal = Some(true);
+    detached.replay_outcome.text = Some(text.clone());
+    let expected = baseline
+        .replace("\nText equal: unavailable", "\nText equal: yes")
+        .replace("(opt-in=disabled)", "(opt-in=enabled)");
+    let rendered = cli_prompt_replay::render_prompt_replay_report(&detached, false).unwrap();
+    assert_eq!(
+        rendered
+            .strip_prefix(&expected)
+            .unwrap()
+            .strip_prefix("\nReplay text:\n"),
+        Some(text.as_str())
+    );
 }

@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::fmt::{self, Display, Write as _};
 
-use crate::core::{SlotTopology, TopologySnapshot};
+use crate::core::{ModuleTopology, SlotTopology, TopologySnapshot};
 
 pub(super) fn ordered_slots(snapshot: &TopologySnapshot) -> Vec<&SlotTopology> {
     let mut slots = snapshot.slots.iter().collect::<Vec<_>>();
@@ -14,8 +14,15 @@ pub(super) fn active_module_source(
     slot_id: &str,
     module_id: &str,
 ) -> &'static str {
-    snapshot
-        .modules
+    active_module_source_in(&snapshot.modules, slot_id, module_id)
+}
+
+pub(super) fn active_module_source_in(
+    modules: &[ModuleTopology],
+    slot_id: &str,
+    module_id: &str,
+) -> &'static str {
+    modules
         .iter()
         .find(|module| module.slot == slot_id && module.id == module_id)
         .map(|module| module.source.kind())

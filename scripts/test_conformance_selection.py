@@ -27,7 +27,7 @@ class ConformanceSelection(unittest.TestCase):
         command, packages, reference, env = self.invoke(["full", "--", "--nocapture"])
         self.assertEqual(command, [
             "cargo", "test", "--locked", "--workspace", "--no-fail-fast",
-            "--features", "proteus-module-protocol/conformance-cli",
+            "--features", "proteus-module-sdk/conformance-cli",
             "--", "--nocapture",
         ])
         self.assertEqual((packages, reference), (1, 1))
@@ -39,7 +39,7 @@ class ConformanceSelection(unittest.TestCase):
         command, packages, reference, _ = self.invoke(["full", "--locked", "--", "--locked"])
         self.assertEqual(command, [
             "cargo", "test", "--workspace", "--no-fail-fast",
-            "--features", "proteus-module-protocol/conformance-cli",
+            "--features", "proteus-module-sdk/conformance-cli",
             "--locked", "--", "--locked",
         ])
         self.assertEqual((packages, reference), (1, 1))
@@ -505,7 +505,7 @@ class ConformanceSelection(unittest.TestCase):
         self.assertNotIn("PROTEUS_TEST_SESSION_STORAGE_MODULE", env)
 
     def test_explicit_cli_feature_is_forwarded_without_core_fixtures(self):
-        arguments = ["-p", "proteus-module-protocol", "--features", "conformance-cli"]
+        arguments = ["-p", "proteus-module-sdk", "--features", "conformance-cli"]
         command, packages, reference, env = self.invoke(arguments)
         self.assertEqual(command, ["cargo", "test", "--locked", *arguments])
         self.assertEqual((packages, reference), (0, 0))
@@ -517,7 +517,7 @@ class ConformanceSelection(unittest.TestCase):
                 command, packages, reference, env = self.invoke(["full", "--no-run", *flags])
                 self.assertEqual(command, [
                     "cargo", "test", "--locked", "--workspace", "--no-fail-fast",
-                    "--features", "proteus-module-protocol/conformance-cli", "--no-run", *flags,
+                    "--features", "proteus-module-sdk/conformance-cli", "--no-run", *flags,
                 ])
                 self.assertEqual((packages, reference), (0, 0))
                 self.assertFalse(any(key.startswith("PROTEUS_TEST_") for key in env))

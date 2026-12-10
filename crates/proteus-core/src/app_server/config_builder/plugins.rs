@@ -90,10 +90,29 @@ pub(super) fn builder_tools(
     let mut warnings = Vec::new();
     for (source, spec) in process_tool_specs {
         if let Some(registered) = tools.get(spec.name.as_str()) {
-            if registered.owner != source.process_owner() {
+            let incoming_owner = source.process_owner();
+            if registered.owner != incoming_owner {
+                let source_label = source.label();
+                // The concatenated display label can hide where one owner field ends.
+                let message = match (incoming_owner, registered.owner) {
+                    (Some(incoming), Some(current)) if source_label == registered.source => {
+                        format!(
+                            "Tool {} from process [component={:?}, module={:?}] conflicts with registered source process [component={:?}, module={:?}]; its pack cannot enable it.",
+                            spec.name,
+                            incoming.component_id,
+                            incoming.module_id,
+                            current.component_id,
+                            current.module_id,
+                        )
+                    }
+                    _ => format!(
+                        "Tool {} from {} conflicts with registered source {}; its pack cannot enable it.",
+                        spec.name, source_label, registered.source,
+                    ),
+                };
                 warnings.push(ConfigBuilderWarning {
                     severity: "warning".into(),
-                    message: format!("Tool {} from {} conflicts with registered source {}; its pack cannot enable it.", spec.name, source.label(), registered.source),
+                    message,
                 });
             }
             continue;
@@ -127,6 +146,7 @@ fn pack_members(tools: &[ConfigBuilderTool]) -> BTreeMap<(&str, &str), (Vec<&str
 pub(super) fn builder_plugins(
     config: &AppConfig,
     tools: &[ConfigBuilderTool],
+    active_model_provider: Option<&str>,
 ) -> Vec<ConfigBuilderPlugin> {
     // Build the index only if a configured component has a tool export.
     let mut members_by_pack = None;
@@ -153,11 +173,7 @@ pub(super) fn builder_plugins(
                             active
                         }
                         "hook" => config.modules.hooks.iter().any(|id| id == module_id),
-                        "model" => config
-                            .active_provider
-                            .as_ref()
-                            .and_then(|id| config.providers.get(id))
-                            .is_some_and(|profile| profile.provider == module_id),
+                        "model" => active_model_provider == Some(module_id),
                         "context_provider" => true, // All declared providers are admitted to the registry.
                         _ => config
                             .modules
@@ -168,10 +184,7 @@ pub(super) fn builder_plugins(
                         slot: slot.to_owned(),
                         id: module_id.to_owned(),
                         active,
-                        description: launch
-                            .description()
-                            .or_else(|| component.description())
-                            .map(str::to_owned),
+                        description: component.export_description(launch).map(str::to_owned),
                         config_schema: None,
                     }
                 })
@@ -192,6 +205,41 @@ pub(super) fn builder_plugins(
 mod tests {
     use super::*;
     use crate::contracts::ProcessToolOwner;
+
+    #[test]
+    fn conflicting_owners_with_the_same_source_label_are_distinguishable() {
+        let source = |component_id: &str, module_id: &str| ToolSource::Process {
+            owner: ProcessToolOwner {
+                component_id: component_id.to_owned(),
+                module_id: module_id.to_owned(),
+            },
+        };
+        let registered = source("team/shared", "text");
+        let candidate = source("team", "shared/text");
+        assert_eq!(registered.label(), candidate.label());
+        let spec = ToolSpec::new(
+            "fixture",
+            "inert metadata",
+            serde_json::json!({}),
+            crate::domain::ToolSafety::ReadOnly,
+        );
+        let (_, warnings) = builder_tools(
+            &[(registered, spec.clone())],
+            &[(candidate, spec)],
+            &["fixture".into()],
+        );
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0]
+                .message
+                .contains(r#"from process [component="team", module="shared/text"]"#)
+        );
+        assert!(
+            warnings[0]
+                .message
+                .contains(r#"registered source process [component="team/shared", module="text"]"#)
+        );
+    }
 
     #[test]
     fn packs_group_tools_by_full_owner_and_keep_empty_and_inactive_exports() {
@@ -231,6 +279,7 @@ mod tests {
                 tool("a", owner("alpha"), true, false),
                 tool("beta", owner("beta"), true, true),
             ],
+            None,
         );
         assert_eq!(plugins[0].id, "alpha");
         assert_eq!(plugins[0].tool_packs[0].id, "empty");

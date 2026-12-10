@@ -93,6 +93,100 @@ fn recording_model(
 }
 
 #[tokio::test]
+async fn presentation_keeps_only_turn_attribution_and_preserves_recorded_stream() {
+    struct UnusedConversation;
+    #[async_trait]
+    impl crate::contracts::ConversationReader for UnusedConversation {
+        async fn read(&self) -> Result<crate::contracts::ConversationSnapshot> {
+            panic!("presentation must not read conversation state");
+        }
+    }
+
+    for (turn_scoped, suppress) in [(false, false), (true, true), (true, false)] {
+        let sink = Arc::new(CollectingSink::default());
+        let recorder = Arc::new(CollectingExecutionRecorder::default());
+        let scope = ExecutionScope::fresh(CancellationToken::new());
+        let binding = if turn_scoped {
+            ModelExecutionBinding::for_turn(
+                scope,
+                Arc::new(EventEmitter::new(sink.clone())),
+                new_session_id(),
+                new_thread_id(),
+                new_turn_id(),
+                recorder.clone(),
+            )
+        } else {
+            ModelExecutionBinding::with_recorder(scope, recorder.clone())
+        };
+        let conversation = Arc::new(UnusedConversation);
+        let witness = Arc::downgrade(&conversation);
+        let answer = completed("да 🦀", MessagePhase::FinalAnswer);
+        let adapter = ProgressAdapter::new(vec![
+            ModelStreamEvent::TextDelta {
+                message_id: answer.id,
+                phase: answer.phase,
+                text: "да ".into(),
+            },
+            ModelStreamEvent::TextDelta {
+                message_id: answer.id,
+                phase: answer.phase,
+                text: "🦀".into(),
+            },
+            ModelStreamEvent::MessageCompleted {
+                message: answer.clone(),
+            },
+            ModelStreamEvent::Response {
+                response: CanonicalModelResponse::new(answer.clone(), vec![], FinishReason::Stop),
+            },
+        ]);
+        let model = BoundModel::new(
+            Arc::new(ModelService::new(Arc::new(adapter))),
+            binding.with_conversation(conversation),
+            0,
+        );
+        let request = request("failure-progress", "visible projection")
+            .with_metadata(serde_json::json!({"suppress_stream_deltas": suppress}));
+        let items = model.stream(request).await.unwrap();
+        drop(model);
+        assert!(
+            witness.upgrade().is_none(),
+            "the stream kept an unused conversation reader"
+        );
+        let items = items.collect::<Vec<_>>().await;
+        assert!(matches!(
+            &items[..],
+            [
+                Ok(ModelStreamEvent::TextDelta { text: first, .. }),
+                Ok(ModelStreamEvent::TextDelta { text: second, .. }),
+                Ok(ModelStreamEvent::MessageCompleted { message }),
+                Ok(ModelStreamEvent::Response { response }),
+            ] if first == "да " && second == "🦀" && message == &answer && response.messages == [answer.clone()]
+        ));
+        let facts = recorder.facts.lock().await;
+        assert!(facts.errors.is_empty());
+        assert_eq!(facts.requests.len(), 1);
+        assert_eq!(facts.responses.len(), 1);
+        assert_eq!(facts.requests[0].0, facts.responses[0].0);
+        assert_eq!(facts.responses[0].1.messages, [answer.clone()]);
+
+        let events = sink.events.lock().await;
+        if turn_scoped && !suppress {
+            assert!(matches!(
+                &events.iter().map(|envelope| &envelope.event).collect::<Vec<_>>()[..],
+                [
+                    Event::AssistantTextDelta { offset: 0, text: first, .. },
+                    Event::AssistantTextDelta { offset, text: second, .. },
+                    Event::AssistantMessageCompleted { message_id, text, .. },
+                ] if first == "да " && *offset == "да ".len() && second == "🦀"
+                  && *message_id == answer.id && text == "да 🦀"
+            ));
+        } else {
+            assert!(events.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
 async fn terminal_output_cannot_revise_or_omit_an_accepted_completed_item() {
     let accepted = completed("authoritative item", MessagePhase::Commentary);
     for changed in [false, true] {

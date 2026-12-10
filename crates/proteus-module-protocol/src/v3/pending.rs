@@ -95,7 +95,7 @@ pub(super) struct PendingCallback {
 pub(super) struct WorkerGeneration {
     pub transport: ProcessTransport<NewlineJsonFraming>,
     pub pid: u32,
-    pub manifest: proteus_contracts::contracts::ProcessComponentManifest,
+    pub manifest: proteus_kernel_contracts::process_module::ProcessComponentManifest,
 }
 
 pub(super) struct LoopState {
@@ -107,7 +107,7 @@ pub(super) struct LoopState {
     pub generation: u64,
     pub next_host_sequence: u64,
     pub worker: Option<WorkerGeneration>,
-    pub retired_manifest: Option<proteus_contracts::contracts::ProcessComponentManifest>,
+    pub retired_manifest: Option<proteus_kernel_contracts::process_module::ProcessComponentManifest>,
     pub pending: HashMap<String, PendingInvocation>,
     pub queued_roots: VecDeque<String>,
     pub callbacks: HashMap<String, PendingCallback>,

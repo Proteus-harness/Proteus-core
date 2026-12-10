@@ -1,4 +1,4 @@
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, future::Future, path::PathBuf, sync::Arc};
 
 use anyhow::Result;
 
@@ -36,7 +36,7 @@ pub struct RuntimeRegistry {
     components: Arc<[Arc<ProcessComponentLauncher>]>,
     model_exports: Arc<HashMap<String, ProcessExportConfig>>,
     pub hooks: Vec<(String, Arc<dyn crate::contracts::HookHandler>)>,
-    hook_subscriptions: super::config::HookSubscriptions,
+    hook_subscriptions: Arc<super::config::HookSubscriptions>,
     pub cwd: PathBuf,
     pub model_config: Option<crate::core::ModelConfig>,
     pub runtime_config: crate::core::RuntimeConfig,
@@ -69,11 +69,15 @@ impl RuntimeRegistry {
         ))
     }
 
+    pub(super) fn has_hook_subscriber(&self, kind: crate::contracts::HookEventKind) -> bool {
+        self.hook_subscriptions.has_subscriber(&self.hooks, kind)
+    }
+
     pub(crate) fn bind_hooks(
         &self,
         scope: crate::contracts::ExecutionScope,
         recorder: Arc<dyn crate::contracts::ExecutionRecorder>,
-    ) -> Arc<dyn crate::contracts::ExecutionHooks> {
+    ) -> Arc<crate::core::RuntimeHookChain> {
         Arc::new(
             crate::core::RuntimeHookChain::new(
                 self.hooks.clone(),
@@ -84,10 +88,17 @@ impl RuntimeRegistry {
             .with_subscriptions(self.hook_subscriptions.clone()),
         )
     }
-    pub(crate) async fn model_quota(&self) -> Result<Option<crate::contracts::ModelQuotaSnapshot>> {
-        match &self.model_service {
-            Some(model) => model.quota().await,
-            None => Ok(None),
+    /// Keep only the bound provider alive while reading account metadata.
+    pub(crate) fn model_quota(
+        &self,
+    ) -> impl Future<Output = Result<Option<crate::contracts::ModelQuotaSnapshot>>> + Send + use<>
+    {
+        let model = self.model_service.clone();
+        async move {
+            match model {
+                Some(model) => model.quota().await,
+                None => Ok(None),
+            }
         }
     }
 
@@ -373,7 +384,7 @@ impl RuntimeRegistry {
             model_exports: Arc::new(catalog.model_exports),
             session_storage,
             hooks,
-            hook_subscriptions: config.modules.hook_events.clone(),
+            hook_subscriptions: Arc::new(config.modules.hook_events.clone()),
             cwd: cwd.to_path_buf(),
             model_config,
             runtime_config: config.runtime.clone(),
@@ -417,15 +428,7 @@ impl RuntimeRegistry {
     ) -> Result<ExecutionContext> {
         let scope = model_binding.scope().clone();
         let attribution = model_binding.attribution();
-        let chain = Arc::new(
-            crate::core::RuntimeHookChain::new(
-                self.hooks.clone(),
-                scope.clone(),
-                model_binding.recorder(),
-                self.model_service.clone(),
-            )
-            .with_subscriptions(self.hook_subscriptions.clone()),
-        );
+        let chain = self.bind_hooks(scope.clone(), model_binding.recorder());
         let hooks: Arc<dyn crate::contracts::ExecutionHooks> = chain.clone();
         let weak_hooks: Arc<dyn crate::contracts::ExecutionHooks> = Arc::new(
             super::extension_operations::WeakExecutionHooks(Arc::downgrade(&hooks)),

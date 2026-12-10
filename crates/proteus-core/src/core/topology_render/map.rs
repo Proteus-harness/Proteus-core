@@ -3,10 +3,10 @@ use std::{
     fmt::Write as _,
 };
 
-use crate::core::{SlotTopology, ToolTopology, TopologyEdge, TopologySnapshot};
+use crate::core::{ModuleTopology, SlotTopology, ToolTopology, TopologyEdge, TopologySnapshot};
 
 use super::helpers::{
-    active_module_source, finish_plain_text, ordered_slots, plain_text, write_ordered_hooks,
+    active_module_source_in, finish_plain_text, ordered_slots, plain_text, write_ordered_hooks,
 };
 
 pub fn render_topology_map(snapshot: &TopologySnapshot) -> String {
@@ -35,11 +35,24 @@ pub(super) fn write_topology_map(
             .expect("writing to String cannot fail");
     }
 
+    // Core-built topology snapshots already group modules by slot. Public
+    // renderers also accept unsorted DTOs, which keep the original scan order.
+    let modules = snapshot.modules.as_slice();
+    let grouped = slots.len() > 1 && modules.is_sorted_by(|left, right| left.slot <= right.slot);
+    let for_slot = |slot: &str| {
+        if !grouped {
+            return modules;
+        }
+        let first = modules.partition_point(|module| module.slot.as_str() < slot);
+        let end = first + modules[first..].partition_point(|module| module.slot.as_str() == slot);
+        &modules[first..end]
+    };
+
     write_ordered_hooks(out, &snapshot.hooks);
     out.push_str("\nRuntime path\n");
     for slot in slots.iter().filter(|slot| slot.active_module.is_some()) {
         let active = slot.active_module.as_deref().unwrap_or("-");
-        let source = active_module_source(snapshot, &slot.id, active);
+        let source = active_module_source_in(for_slot(&slot.id), &slot.id, active);
         writeln!(
             out,
             "  config -> slot:{:<14} -> module:{:<24} [{}]",
@@ -50,24 +63,29 @@ pub(super) fn write_topology_map(
 
     out.push_str("\nSlot/module map\n");
     for slot in slots {
-        let active = slot.active_module.as_deref().unwrap_or("-");
-        let source = slot
-            .active_module
-            .as_deref()
-            .map(|active| active_module_source(snapshot, &slot.id, active))
+        let slot_modules = for_slot(&slot.id);
+        let active = slot.active_module.as_deref();
+        let source = active
+            .map(|active| active_module_source_in(slot_modules, &slot.id, active))
             .unwrap_or("-");
         let requirement = if slot.required {
             "required"
         } else {
             "optional"
         };
+        // Hooks are ordered, not a single selection in active_module.
+        let active_label = if slot.id == "hook" && !snapshot.hooks.is_empty() {
+            "see hooks (ordered)"
+        } else {
+            active.unwrap_or("-")
+        };
         write!(
             out,
             "  slot:{:<14} active={:<24} source={:<20} {}",
-            slot.id, active, source, requirement
+            slot.id, active_label, source, requirement
         )
         .expect("writing to String cannot fail");
-        write_module_alternatives(out, snapshot, &slot.id, active);
+        write_module_alternatives(out, slot_modules, &slot.id, active);
         out.push('\n');
     }
 
@@ -130,17 +148,17 @@ pub(super) fn write_topology_map(
 
 fn write_module_alternatives(
     out: &mut String,
-    snapshot: &TopologySnapshot,
+    modules: &[ModuleTopology],
     slot_id: &str,
-    active: &str,
+    active: Option<&str>,
 ) {
     const VISIBLE: usize = 4;
     let mut count = 0;
-    for module in snapshot
-        .modules
-        .iter()
-        .filter(|module| module.slot == slot_id && module.id != active)
-    {
+    for module in modules.iter().filter(|module| {
+        module.slot == slot_id
+            && Some(module.id.as_str()) != active
+            && !(slot_id == "hook" && module.active)
+    }) {
         if count < VISIBLE {
             out.push_str(if count == 0 { " | available: " } else { ", " });
             out.push_str(&module.id);
@@ -187,4 +205,85 @@ fn dangling_nodes(snapshot: &TopologySnapshot) -> Vec<String> {
         nodes.remove(&edge.to);
     }
     nodes.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::ModuleTopology;
+
+    #[test]
+    fn map_does_not_list_configured_hooks_as_inactive_alternatives() {
+        for hooks in [vec![], vec!["second"], vec!["second", "first"]] {
+            let mut snapshot = TopologySnapshot {
+                hooks: hooks.iter().copied().map(str::to_owned).collect(),
+                slots: vec![SlotTopology {
+                    id: "hook".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            snapshot.modules = ["first", "second", "unused"]
+                .into_iter()
+                .map(|id| ModuleTopology {
+                    id: id.into(),
+                    slot: "hook".into(),
+                    active: hooks.contains(&id),
+                    ..Default::default()
+                })
+                .collect();
+            let map = render_topology_map(&snapshot);
+            let row = map
+                .lines()
+                .find(|row| row.starts_with("  slot:hook"))
+                .unwrap();
+            if hooks.is_empty() {
+                assert!(row.contains("active=-"));
+            } else {
+                assert!(map.contains(&format!("hooks (ordered): {}\n", hooks.join(" -> "))));
+                assert!(row.contains("active=see hooks (ordered)"));
+            }
+            let (_, alternatives) = row.split_once(" | available: ").unwrap();
+            let expected = ["first", "second", "unused"]
+                .into_iter()
+                .filter(|id| !hooks.contains(id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            assert_eq!(alternatives, expected);
+        }
+    }
+
+    #[test]
+    fn literal_dash_keeps_its_provenance_and_is_offered_when_unselected() {
+        let mut snapshot = TopologySnapshot {
+            slots: vec![SlotTopology {
+                id: "workflow".into(),
+                ..Default::default()
+            }],
+            modules: vec![ModuleTopology {
+                id: "-".into(),
+                slot: "workflow".into(),
+                source: crate::core::ModuleSourceTopology::Process,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let map = render_topology_map(&snapshot);
+        assert!(
+            map.lines().any(|row| {
+                row.starts_with("  slot:workflow") && row.ends_with(" | available: -")
+            })
+        );
+
+        snapshot.slots[0].active_module = Some("-".into());
+        snapshot.modules[0].active = true;
+        let map = render_topology_map(&snapshot);
+        assert!(!map.contains(" | available: -"));
+        let runtime = super::super::runtime::render_topology_runtime_path(&snapshot);
+        assert!(
+            runtime
+                .lines()
+                .any(|row| { row.starts_with("  workflow") && row.contains("[process") })
+        );
+    }
 }

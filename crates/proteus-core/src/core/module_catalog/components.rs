@@ -1,7 +1,10 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use anyhow::{Result, bail};
-use proteus_module_protocol::{ProcessExportBinding, current_process_contract_authority};
+use proteus_contracts::standard_process_authority::{
+    PROCESS_CONTRACT_AUTHORITIES, current_process_contract_authority,
+};
+use proteus_module_protocol::{ProcessComponentBinding, ProcessExportBinding};
 
 use crate::{
     core::AppConfig,
@@ -34,15 +37,19 @@ impl ModuleCatalog {
                 )?);
             }
 
-            let launcher =
-                ProcessComponentLauncher::new(component_id, component.clone(), bindings)?;
-            for (slot_name, module_id, _) in component.exports() {
+            let binding =
+                ProcessComponentBinding::new(component_id, bindings, PROCESS_CONTRACT_AUTHORITIES)?;
+            let launcher = ProcessComponentLauncher::new(component.clone(), binding)?;
+            for (slot_name, module_id, launch) in component.exports() {
                 let export = launcher.export(slot_name, module_id)?;
-                let description = export.description().map(str::to_owned).or_else(|| {
-                    Some(format!(
-                        "Process component {component_id} export {slot_name}/{module_id}."
-                    ))
-                });
+                let description = component
+                    .export_description(launch)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        Some(format!(
+                            "Process component {component_id} export {slot_name}/{module_id}."
+                        ))
+                    });
                 self.register_process_export(export, description, config.runtime.model_timeout_ms)?;
             }
             self.components.push(launcher);

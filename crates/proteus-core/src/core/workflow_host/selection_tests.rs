@@ -184,7 +184,7 @@ async fn only_active_selection_hooks_read_agent_history() {
                     Arc::new(NoopExecutionRecorder),
                     None,
                 )
-                .with_subscriptions(subscriptions),
+                .with_subscriptions(Arc::new(subscriptions)),
             ));
         }
         let mut agent = AgentWorkflowContext::new(

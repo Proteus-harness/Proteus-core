@@ -1,4 +1,5 @@
 use std::{
+    fmt::Write as _,
     fs,
     path::{Path, PathBuf},
 };
@@ -51,7 +52,7 @@ pub(crate) enum InitProfile {
 }
 
 impl InitProfile {
-    fn config_name(self) -> &'static str {
+    fn preset_name(self) -> &'static str {
         match self {
             Self::Coding => "coding",
             Self::Codex => "codex",
@@ -198,8 +199,8 @@ pub(crate) fn run_init(profile: InitProfile, explicit_config: Option<&Path>) -> 
     }
 
     println!(
-        "Initialized {} profile: {}",
-        profile.config_name(),
+        "Initialized config from the {} preset: {}",
+        profile.preset_name(),
         destination.display()
     );
     if let Some(warning) = mixed_config_files_warning(&destination) {
@@ -255,18 +256,18 @@ pub(crate) fn mixed_config_files_warning(config_file: &Path) -> Option<String> {
         return None;
     }
     let siblings = sibling_config_files(config_file);
-    if siblings.is_empty() {
-        return None;
+    let (first, rest) = siblings.split_first()?;
+    let mut warning = format!("config dir also contains {}", first.display());
+    for path in rest {
+        write!(warning, ", {}", path.display()).expect("writing to a String cannot fail");
     }
-    Some(format!(
-        "config dir also contains {}. Proteus loads every .toml/.json file when given the directory; move old files away or pass --config {} to load only this file.",
-        siblings
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", "),
+    write!(
+        warning,
+        ". Proteus loads every .toml/.json file when given the directory; move old files away or pass --config {} to load only this file.",
         config_file.display()
-    ))
+    )
+    .expect("writing to a String cannot fail");
+    Some(warning)
 }
 
 fn sibling_config_files(config_file: &Path) -> Vec<PathBuf> {
@@ -280,7 +281,9 @@ fn sibling_config_files(config_file: &Path) -> Vec<PathBuf> {
         .flat_map(|entries| entries.flatten())
         .map(|entry| entry.path())
         .filter(|path| {
-            path.is_file() && is_config_file_path(path) && path.file_name() != config_name
+            // Ask the filesystem only about candidate names. is_file still
+            // follows symlinks, as it did before.
+            is_config_file_path(path) && path.file_name() != config_name && path.is_file()
         })
         .collect::<Vec<_>>();
     files.sort();

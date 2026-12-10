@@ -106,6 +106,12 @@ impl RemoteSessionStore {
     pub fn parent_session_id(&self) -> Option<SessionId> {
         self.descriptor.parent_session_id
     }
+    /// Last storage update known to this handle, from its open/create descriptor.
+    /// Reading the fallback session list row must not invent a new update time.
+    pub(crate) fn descriptor_updated_at_ms(&self) -> Option<u64> {
+        u64::try_from(self.descriptor.updated_at_ms).ok()
+    }
+
     pub fn workspace_path(&self) -> Result<PathBuf> {
         Ok(self.descriptor.workspace_path.clone())
     }

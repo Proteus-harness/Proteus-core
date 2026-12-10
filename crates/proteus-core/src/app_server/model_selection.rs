@@ -57,24 +57,29 @@ fn group_configured_models<'a>(
 
 pub(super) fn local_model_options<'a>(
     config: &'a AppConfig,
-    active: &Option<ModelRef>,
-    reasoning: &ReasoningConfig,
-) -> (SelectionSummary, ConfiguredModelGroups<'a>) {
+    active: &'a Option<ModelRef>,
+    reasoning: &'a ReasoningConfig,
+) -> (
+    impl FnOnce() -> SelectionSummary + 'a,
+    ConfiguredModelGroups<'a>,
+) {
     let mut groups = group_configured_models(configured_models(config));
-    let summary = match active {
-        Some(active) => configured_selection(
-            config,
+    let active_group = active.as_ref().map(|active| {
+        (
             active,
-            reasoning,
             groups.remove(active.provider.as_str()).unwrap_or_default(),
-        ),
+        )
+    });
+    // A cached or discovered catalog can replace these local model rows.
+    let local = move || match active_group {
+        Some((active, models)) => configured_selection(config, active, reasoning, models),
         None => SelectionSummary {
             models: Vec::new(),
             efforts: Vec::new(),
             error: None,
         },
     };
-    (summary, groups)
+    (local, groups)
 }
 
 /// Catalogs are grouped by the configured model route, not by model names:
@@ -85,10 +90,7 @@ pub(super) async fn inactive_model_options(
     active: Option<&ModelRef>,
     registry: &RuntimeRegistry,
 ) -> Vec<ModelOption> {
-    let groups = group_configured_models(
-        configured_models(config)
-            .filter(|(provider, _)| !active.is_some_and(|active| active.provider == *provider)),
-    );
+    let groups = configured_inactive_model_groups(config, active);
     let deadline = Instant::now() + INACTIVE_CATALOG_LIMIT;
     let lookup = |(provider, configured)| async move {
         if Instant::now() < deadline
@@ -195,8 +197,24 @@ fn configured_model_candidates(config: &AppConfig) -> impl Iterator<Item = (&str
 }
 
 fn configured_models(config: &AppConfig) -> impl Iterator<Item = (&str, &str)> {
+    distinct_configured_models(configured_model_candidates(config))
+}
+
+fn distinct_configured_models<'a>(
+    models: impl Iterator<Item = (&'a str, &'a str)>,
+) -> impl Iterator<Item = (&'a str, &'a str)> {
     let mut seen = BTreeSet::new();
-    configured_model_candidates(config).filter(move |&model| seen.insert(model))
+    models.filter(move |&model| seen.insert(model))
+}
+
+pub(super) fn configured_inactive_model_groups<'a>(
+    config: &'a AppConfig,
+    active: Option<&ModelRef>,
+) -> ConfiguredModelGroups<'a> {
+    // Exclude the active route before indexing duplicates or allocating a group.
+    let inactive = configured_model_candidates(config)
+        .filter(|(provider, _)| !active.is_some_and(|model| model.provider == *provider));
+    group_configured_models(distinct_configured_models(inactive))
 }
 
 fn configured_provider_models<'a>(
@@ -277,6 +295,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inactive_configured_groups_match_local_fallback_groups() {
+        let config: AppConfig = serde_json::from_value(serde_json::json!({
+            "active_provider": "z-selected",
+            "providers": {
+                "a-codex": {"provider": "codex", "model": "shared"},
+                "b-open": {"provider": "open", "model": "alternate"},
+                "c-alias": {"provider": "open", "model": "shared"},
+                "d-fake": {"provider": "fake", "model": "local"},
+                "z-selected": {"provider": "open", "model": "shared"}
+            }
+        }))
+        .unwrap();
+        let reasoning = ReasoningConfig::default();
+        for provider in [None, Some("open"), Some("codex"), Some("external")] {
+            let active = provider.map(|provider| ModelRef::new(provider, "live-only"));
+            let (_, expected) = local_model_options(&config, &active, &reasoning);
+            assert_eq!(
+                configured_inactive_model_groups(&config, active.as_ref()),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn configured_picker_prioritizes_selected_alias_without_duplicating_model() {
         let mut config: AppConfig = serde_json::from_value(serde_json::json!({
             "active_provider": "z",
@@ -322,6 +364,7 @@ mod tests {
         let active = Some(ModelRef::new("open", "live-only"));
         let reasoning = ReasoningConfig::default();
         let (local, inactive) = local_model_options(&config, &active, &reasoning);
+        let local = local();
         let inactive = cached_inactive_model_options(inactive, |_| None);
         let fallback = selection_summary(&config, &active, &reasoning, Ok(None));
 

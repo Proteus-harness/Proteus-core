@@ -4,6 +4,7 @@
 //! tool, policy, cancellation, or event semantics.
 
 mod model_stream;
+mod resource_fifo;
 
 use std::{future::Future, path::PathBuf};
 

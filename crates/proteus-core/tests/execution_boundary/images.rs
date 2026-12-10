@@ -8,7 +8,7 @@ use proteus_contracts::{
         MessageRole, ModelCapabilities,
     },
 };
-use proteus_core::core::TurnSettlementStatus;
+use proteus_core::core::{TurnSettlementStatus, configured_session_storage};
 
 const PNG: &[u8] = include_bytes!("../fixtures/pixel.png");
 
@@ -164,12 +164,24 @@ async fn text_only_model_rejects_image_before_provider_invocation() {
 }
 
 #[tokio::test]
-async fn codex_compaction_strips_working_images_but_keeps_original_journal_and_store() {
+async fn jsonl_compaction_keeps_original_image_through_cold_resume() {
+    verify_cold_compacted_image("jsonl").await;
+}
+
+#[tokio::test]
+async fn sqlite_compaction_keeps_original_image_through_cold_resume() {
+    verify_cold_compacted_image("sqlite").await;
+}
+
+async fn verify_cold_compacted_image(backend: &str) {
     let workspace = tempfile::tempdir().unwrap();
     let capture = workspace.path().join("compaction-requests.jsonl");
     let mut value = serde_json::to_value(config(true, &capture)).unwrap();
     value["modules"]["workflow"] = json!("coding.codex_loop");
     value["modules"]["hooks"] = json!(["codex_compact"]);
+    value["modules"]["session_storage"] = json!(backend);
+    value["components"]["test-session-storage"]["exports"]["session_storage"] =
+        json!({(backend): {}});
     value["components"]["workflow"]["exports"]["workflow"] = json!({"coding.codex_loop":{}});
     value["components"]["workflow"]["exports"]["hook"] = json!({"codex_compact":{}});
     value["module_config"]["hook"] = json!({"codex_compact":{"trigger_tokens":1}});
@@ -223,12 +235,9 @@ async fn codex_compaction_strips_working_images_but_keeps_original_journal_and_s
     assert_eq!(runtime.image_bytes(&image.id).unwrap().0, PNG);
     let session_dir = runtime.session_dir().unwrap().to_path_buf();
     drop(runtime);
-    let cold = SessionStore::open(
-        session_storage_fixture::storage(std::path::Path::new(".")),
-        session_dir.clone(),
-    )
-    .unwrap();
-    let journal = std::fs::read(cold.journal_path()).unwrap();
+    let storage = configured_session_storage(&config, workspace.path()).unwrap();
+    let cold = SessionStore::open(storage.clone(), session_dir.clone()).unwrap();
+    let journal = cold.journal_snapshot().unwrap();
     assert_eq!(cold.load_messages().unwrap(), working);
     let records = cold.load_records().unwrap();
     assert!(records.iter().any(|record| matches!(&record.entry,
@@ -247,7 +256,29 @@ async fn codex_compaction_strips_working_images_but_keeps_original_journal_and_s
         })
         .collect::<Vec<_>>();
     assert_eq!(image_counts, [1, 1, 1, 1, 0]);
-    assert_eq!(std::fs::read(cold.journal_path()).unwrap(), journal);
+    drop(cold);
+    drop(storage);
+
+    let resumed = AgentRuntime::builder(config.clone(), workspace.path().into())
+        .resume_from_session_dir(&session_dir, thread)
+        .unwrap()
+        .build_async()
+        .await
+        .unwrap();
+    assert_eq!(resumed.history().await.unwrap(), working);
+    let (bytes, mime) = resumed.image_bytes(&image.id).unwrap();
+    assert_eq!(bytes, PNG);
+    assert_eq!(mime, "image/png");
+    drop(resumed);
+
+    let storage = configured_session_storage(&config, workspace.path()).unwrap();
+    let after = SessionStore::open(storage, session_dir)
+        .unwrap()
+        .journal_snapshot()
+        .unwrap();
+    assert_eq!(after.session, journal.session);
+    assert_eq!(after.revision, journal.revision);
+    assert_eq!(after.content_sha256, journal.content_sha256);
 }
 
 fn assert_recorded_vision_exchanges(

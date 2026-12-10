@@ -165,11 +165,13 @@ fn append_hosted_tool_activity(
     activity: &HostedToolActivity,
     timestamp_ms: Option<i64>,
 ) {
-    let status = match activity.status() {
+    let hosted_status = activity.status();
+    let status = match hosted_status {
         HostedToolStatus::Completed => "done",
         HostedToolStatus::Failed => "failed",
         HostedToolStatus::InProgress | HostedToolStatus::Searching => "running",
-        HostedToolStatus::Unknown(_) => activity.status().as_str(),
+        // A provider status is not a local display status. Keep its raw
+        // value in metadata.activity, not in the card's status label.
         _ => "unknown",
     };
     let args = match activity {
@@ -184,6 +186,9 @@ fn append_hosted_tool_activity(
         }),
         _ => Value::Null,
     };
+    // Page actions carry requested URL/pattern even on failure. They become
+    // a successful result only when the provider confirms completion.
+    let completed = matches!(hosted_status, HostedToolStatus::Completed);
     let result = match activity {
         HostedToolActivity::WebSearch { action, .. } => match action {
             crate::domain::WebSearchAction::Search { queries, sources } => Some(format!(
@@ -193,8 +198,10 @@ fn append_hosted_tool_activity(
                 sources.len(),
                 if sources.len() == 1 { "" } else { "s" }
             )),
-            crate::domain::WebSearchAction::OpenPage { url } => Some(format!("opened {url}")),
-            crate::domain::WebSearchAction::FindInPage { url, pattern } => {
+            crate::domain::WebSearchAction::OpenPage { url } if completed => {
+                Some(format!("opened {url}"))
+            }
+            crate::domain::WebSearchAction::FindInPage { url, pattern } if completed => {
                 Some(format!("searched {url} for {pattern}"))
             }
             crate::domain::WebSearchAction::Unknown { name, .. } => {
@@ -669,6 +676,64 @@ mod tests {
                 unreachable!("fixture payload");
             };
             assert_eq!(text.len(), text.capacity());
+        }
+    }
+
+    #[test]
+    fn hosted_page_actions_report_a_result_only_after_completion() {
+        let url = "https://example.test/page";
+        let actions = [
+            (
+                WebSearchAction::OpenPage { url: url.into() },
+                "opened https://example.test/page",
+            ),
+            (
+                WebSearchAction::FindInPage {
+                    url: url.into(),
+                    pattern: "fixture".into(),
+                },
+                "searched https://example.test/page for fixture",
+            ),
+        ];
+        let statuses = [
+            (HostedToolStatus::Completed, "done", true),
+            (HostedToolStatus::Failed, "failed", false),
+            (HostedToolStatus::InProgress, "interrupted", false),
+            (HostedToolStatus::Searching, "interrupted", false),
+            (HostedToolStatus::Unknown("done".into()), "unknown", false),
+            (
+                HostedToolStatus::Unknown("approved".into()),
+                "unknown",
+                false,
+            ),
+            (
+                HostedToolStatus::Unknown("incomplete".into()),
+                "unknown",
+                false,
+            ),
+        ];
+        for (action, completed_text) in &actions {
+            for (status, expected_status, completed) in &statuses {
+                let activity = HostedToolActivity::WebSearch {
+                    id: "fixture-call".into(),
+                    status: status.clone(),
+                    action: action.clone(),
+                };
+                let mut transcript = TranscriptRows::default();
+                append_hosted_tool_activity(&mut transcript, &activity, None);
+                let rows = transcript.into_finalized_rows(|_| {});
+                let [row] = rows.as_slice() else {
+                    panic!("expected one tool row");
+                };
+                let tool = row.tool.as_ref().expect("web search card");
+                assert_eq!(tool.status, *expected_status);
+                assert_eq!(tool.result.as_deref(), completed.then_some(*completed_text));
+                assert_eq!(tool.args, serde_json::to_value(action).unwrap());
+                assert_eq!(
+                    tool.metadata,
+                    json!({"provider_hosted": true, "activity": activity, "citations": []}),
+                );
+            }
         }
     }
 

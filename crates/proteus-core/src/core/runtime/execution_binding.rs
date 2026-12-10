@@ -2,14 +2,14 @@ use std::sync::Arc;
 
 use crate::{
     contracts::{
-        AgentWorkflowContext, ExecutionRecorder, ExecutionScope, NoopExecutionRecorder,
-        NoopToolExecutionRecorder, ToolExecutionRecorder,
+        AgentWorkflowContext, ExecutionRecorder, NoopExecutionRecorder, NoopToolExecutionRecorder,
+        ToolExecutionRecorder,
     },
     core::{ModelExecutionBinding, SessionExecutionRecorder, SessionToolExecutionRecorder},
     domain::TurnId,
 };
 
-use super::{AgentRuntime, ExecutionAdmissionSnapshot};
+use super::{AgentRuntime, execution::ExecutionAdmission};
 
 impl AgentRuntime {
     /// Binds one admitted Turn to the generic execution mechanisms selected by
@@ -20,8 +20,7 @@ impl AgentRuntime {
     /// journal and presentation attribution.
     pub(super) async fn bind_agent_workflow_context(
         &self,
-        scope: ExecutionScope,
-        snapshot: &ExecutionAdmissionSnapshot,
+        admission: &ExecutionAdmission,
         turn_id: TurnId,
     ) -> anyhow::Result<AgentWorkflowContext> {
         if let Some(store) = &self.session.session_store {
@@ -31,7 +30,8 @@ impl AgentRuntime {
                 );
         }
         let model_context = self.session.model_context.lock().await.snapshot();
-        let execution_id = scope.execution_id;
+        let snapshot = admission.binding();
+        let execution_id = admission.scope().execution_id;
         let execution_recorder: Arc<dyn ExecutionRecorder> = match &self.session.session_store {
             Some(store) => Arc::new(SessionExecutionRecorder::for_turn(
                 store.clone(),
@@ -69,7 +69,7 @@ impl AgentRuntime {
             _ => None,
         };
         let model_binding = ModelExecutionBinding::for_turn(
-            scope,
+            admission.scope().clone(),
             self.services.events.clone(),
             self.session.session_id,
             self.session.thread_id,

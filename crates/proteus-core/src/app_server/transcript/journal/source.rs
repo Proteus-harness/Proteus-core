@@ -20,7 +20,7 @@ use crate::{
 
 use super::{
     AppTranscriptMessage, HistoryMutationKind, TranscriptProjectionState, TranscriptReplay,
-    TranscriptSubagentLink, TranscriptTimestamps, TranscriptVisibility,
+    TranscriptSubagentLink, TranscriptTimestamps, TranscriptVisibility, resets_transcript,
 };
 
 /// The caller must strictly validate the entire snapshot before invoking this
@@ -81,8 +81,7 @@ pub(super) fn transcript_from_scan(
             && matches!(
                 &record.entry,
                 JournalEntry::HistoryMutated(mutation)
-                    if mutation.mutation == HistoryMutationKind::Replace
-                        && mutation.compaction.is_none()
+                    if resets_transcript(mutation)
             )
         {
             start = record.session_seq;

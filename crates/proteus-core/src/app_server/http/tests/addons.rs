@@ -189,3 +189,94 @@ for line in sys.stdin:
     assert!(server.transcript().await.unwrap().is_empty());
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn pending_addons_catalog_does_not_retain_unrelated_profile_generation() {
+    let workspace = tempfile::tempdir().unwrap();
+    let marker = workspace.path().join("catalog-started");
+    let release = workspace.path().join("catalog-release");
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/process_blocked_skill_catalog.py");
+    let config: AppConfig = serde_json::from_value(json!({
+        "addons": {"disabled_skills": ["old-skill"]},
+        "components": {"catalog-fixture": {
+            "command": "python3",
+            "args": ["-B", fixture],
+            "exports": {"context_provider": {"skills-fixture": {}}}
+        }},
+        "module_config": {"context_provider": {"skills-fixture": {
+            "marker": &marker, "release": &release
+        }}}
+    }))
+    .unwrap();
+    let server = AgentAppServer::launch(config, workspace.path().to_owned(), None)
+        .await
+        .unwrap();
+    let (epoch, old_snapshot, old_inventory, old_provider) = {
+        let snapshot = server.runtime.snapshot().await;
+        (
+            snapshot.epoch,
+            Arc::downgrade(&snapshot),
+            Arc::downgrade(&snapshot.registry.tool_inventory),
+            Arc::downgrade(&snapshot.registry.context_providers[0].1),
+        )
+    };
+    let reader = {
+        let server = server.clone();
+        tokio::spawn(async move { server.addons_snapshot().await })
+    };
+    let wait = Duration::from_secs(10);
+    tokio::time::timeout(wait, async {
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("inert catalogue reaches the barrier");
+
+    let replacement: AppConfig = serde_json::from_value(json!({
+        "addons": {"disabled_skills": ["new-skill"]}
+    }))
+    .unwrap();
+    let reload = tokio::time::timeout(wait, async {
+        let assembly =
+            crate::app_server::prepare_assembly(replacement.into(), workspace.path(), None)
+                .await?;
+        server
+            .publish_profile(assembly, None, || async { Ok(()) })
+            .await
+    })
+    .await;
+    let still_pending = !reader.is_finished();
+    let old_snapshot_released = old_snapshot.upgrade().is_none();
+    let old_inventory_released = old_inventory.upgrade().is_none();
+    let old_provider_alive = old_provider.upgrade().is_some();
+
+    // Release the worker before making the lifetime assertions (including RED).
+    std::fs::write(&release, "").unwrap();
+    let old_response = tokio::time::timeout(wait, reader)
+        .await
+        .expect("catalogue returns after barrier opens")
+        .unwrap();
+    let report = reload.expect("profile publishes while catalogue waits").unwrap();
+    assert_eq!(report.old_epoch, epoch.as_u64());
+    assert_ne!(report.new_epoch, report.old_epoch);
+    assert!(still_pending && old_provider_alive);
+    assert!(old_snapshot_released, "old snapshot retained by catalogue");
+    assert!(old_inventory_released, "unrelated old tool inventory retained");
+    assert_eq!(old_response.settings.addons.disabled_skills, ["old-skill"]);
+    let [old] = old_response.catalogs.as_slice() else {
+        panic!("expected exactly one captured catalogue");
+    };
+    assert_eq!(old.provider, "skills-fixture");
+    assert!(old.error.is_none());
+    let catalog = old.catalog.as_ref().expect("captured provider still readable");
+    assert_eq!(catalog.skills.len(), 1);
+    assert_eq!(catalog.skills[0].id, "old-skill");
+    assert!(!catalog.skills[0].enabled);
+
+    let new_response = server.addons_snapshot().await;
+    assert_eq!(new_response.settings.addons.disabled_skills, ["new-skill"]);
+    assert!(new_response.catalogs.is_empty());
+    server.shutdown().await;
+}

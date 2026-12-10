@@ -127,12 +127,12 @@ fn rank<'a>(
         if fs::symlink_metadata(root.join(path)).is_err() {
             continue;
         }
-        let name = path.rsplit('/').next().unwrap_or(path).to_owned();
-        entries.push(WorkspaceEntry {
-            name,
-            path: path.to_owned(),
-            kind: if directory { "directory" } else { "file" },
-        });
+        let name_len = path.rsplit('/').next().unwrap_or(path).len();
+        entries.push(WorkspaceEntry::new(
+            path.to_owned(),
+            name_len,
+            if directory { "directory" } else { "file" },
+        ));
     }
     (entries, truncated || !scored.is_empty())
 }

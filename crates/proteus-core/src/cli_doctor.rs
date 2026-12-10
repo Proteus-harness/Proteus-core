@@ -30,10 +30,7 @@ pub(crate) async fn run_doctor(
             };
             findings.ok(format!("config ({source}): {}", path.display()));
         }
-        Some(path) => findings.warn(format!(
-            "config path does not exist, defaults will be used: {}",
-            path.display()
-        )),
+        Some(path) => findings.warn(format!("config path is unavailable: {}", path.display())),
         None => findings.warn("no config path could be resolved; defaults will be used"),
     }
 
@@ -95,7 +92,7 @@ pub(crate) async fn run_doctor(
     if plan.is_valid() {
         match super::build_tool_registry_for_listing(&plan, &catalog) {
             Ok(registry) => {
-                findings.ok(format!("tool registry: {} tools", registry.entries().len()));
+                findings.ok(format!("tool registry: {} tools", registry.iter().len()));
                 check_module_config_tool_references(&mut findings, &config, &registry);
             }
             Err(error) => findings.error(format!("tool registry failed: {error:#}")),
@@ -458,10 +455,21 @@ fn check_filesystem_paths(
     cwd: &Path,
     config_path: Option<&std::path::Path>,
 ) {
-    if cwd.is_dir() {
-        findings.ok(format!("workspace dir exists: {}", cwd.display()));
-    } else {
-        findings.error(format!("workspace dir is missing: {}", cwd.display()));
+    match cwd.metadata() {
+        Ok(metadata) if metadata.is_dir() => {
+            findings.ok(format!("workspace dir exists: {}", cwd.display()));
+        }
+        Ok(_) => findings.error(format!(
+            "workspace path is not a directory: {}",
+            cwd.display()
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            findings.error(format!("workspace dir is missing: {}", cwd.display()));
+        }
+        Err(error) => findings.error(format!(
+            "cannot inspect workspace path {}: {error}",
+            cwd.display()
+        )),
     }
 
     let event_log_path = event_log_path(&config.event_log.path, config_path, cwd);
@@ -552,6 +560,51 @@ impl DoctorFinding {
         Self {
             level,
             message: message.into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod filesystem_path_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_diagnostic_distinguishes_missing_and_unusable_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let missing = temp.path().join("missing");
+        let config = AppConfig::default();
+        let inspect = |cwd: &Path, level, message| {
+            let mut findings = DoctorFindings::default();
+            check_filesystem_paths(&mut findings, &config, cwd, None);
+            let finding = &findings.entries[0];
+            assert_eq!((finding.level, &finding.message), (level, &message));
+        };
+        inspect(
+            temp.path(),
+            "ok",
+            format!("workspace dir exists: {}", temp.path().display()),
+        );
+        inspect(
+            &missing,
+            "error",
+            format!("workspace dir is missing: {}", missing.display()),
+        );
+        inspect(
+            &file,
+            "error",
+            format!("workspace path is not a directory: {}", file.display()),
+        );
+        #[cfg(unix)]
+        {
+            let child = file.join("child");
+            let cause = child.metadata().unwrap_err();
+            inspect(
+                &child,
+                "error",
+                format!("cannot inspect workspace path {}: {cause}", child.display()),
+            );
         }
     }
 }

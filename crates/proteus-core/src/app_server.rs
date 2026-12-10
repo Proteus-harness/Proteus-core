@@ -262,7 +262,7 @@ impl AppServerHandle {
     ) -> Result<AppRememberResult> {
         let call = crate::domain::ToolCall::new(
             crate::domain::new_call_id(),
-            "remember_fact",
+            commands::REMEMBER_TOOL,
             serde_json::json!({"kind": kind, "content": content}),
         );
         let result = self.run_tool_call(id, call).await?;
@@ -507,7 +507,7 @@ impl AppServerHandle {
             Some(summary) => HistorySource::Summary(summary),
             None => HistorySource::Messages(self.runtime.history().await?),
         };
-        let event_log_path = self.context_event_log_path(&self.cwd).await;
+        let event_log_path = self.live_event_log_path.clone();
         let input = ContextMapInput {
             session_dir,
             session_id,
@@ -526,14 +526,11 @@ impl AppServerHandle {
         if self.context_history_is_provisional() {
             return Ok(None);
         }
-        let event_log_path = self.context_event_log_path(&self.cwd).await;
-        let session_dir = self.session_dir_path();
+        let event_log_path = self.live_event_log_path.clone();
         let session_id = self.runtime.session_id();
-        tokio::task::spawn_blocking(move || {
-            context_map::latest_usage(&event_log_path, Some(session_id), session_dir.as_deref())
-        })
-        .await
-        .map_err(|error| anyhow!("context usage task failed: {error}"))?
+        tokio::task::spawn_blocking(move || context_map::latest_usage(&event_log_path, session_id))
+            .await
+            .map_err(|error| anyhow!("context usage task failed: {error}"))?
     }
 
     fn context_history_is_provisional(&self) -> bool {
@@ -564,11 +561,6 @@ impl AppServerHandle {
         })
         .await
         .map_err(|error| anyhow!("context map task failed: {error}"))?
-    }
-
-    async fn context_event_log_path(&self, cwd: &Path) -> PathBuf {
-        let config = self.config.read().await;
-        crate::core::event_log_path(&config.event_log.path, self.config_path.as_deref(), cwd)
     }
 }
 
@@ -849,7 +841,7 @@ impl AgentAppServer {
         let runtime_events = Arc::new(RuntimeEventSink::default());
         let event_log_path = crate::core::event_log_path(&config.event_log.path, config_path, &cwd);
         let event_sink: Arc<dyn EventSink> = Arc::new(
-            JsonlEventStore::new(event_log_path)
+            JsonlEventStore::new(event_log_path.clone())
                 .with_live_events(config.event_log.persist_deltas, runtime_events.clone()),
         );
 
@@ -904,11 +896,12 @@ impl AgentAppServer {
                 model.summary.message_count,
                 new_thread_id(),
             );
-            Some(read_model::CompletedTranscript {
-                messages: model.transcript,
-                cursor: model.cursor,
-                provisional: matches!(display_restore, Some(crate::core::DisplayRestore::Preview)),
-            })
+            Some(read_model::CompletedTranscript::from_projection(
+                model.transcript,
+                model.cursor,
+                matches!(display_restore, Some(crate::core::DisplayRestore::Preview)),
+                model.summary.preview,
+            ))
         } else {
             None
         };
@@ -970,6 +963,7 @@ impl AgentAppServer {
                 config: RwLock::new(config),
                 config_path: config_path_snapshot,
                 cwd: cwd_snapshot,
+                live_event_log_path: event_log_path,
                 events,
                 display_refresh,
                 pending_approvals,

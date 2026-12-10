@@ -96,6 +96,76 @@ fn tool_index_writes_only_the_latest_accepted_call() {
 }
 
 #[test]
+fn saved_plan_index_repairs_old_unconfirmed_rows_without_scanning_the_journal() {
+    use proteus_contracts::app_protocol::{AppToolState, AppTranscriptTool};
+    use serde_json::json;
+
+    for confirmed in [None, Some(json!([])), Some(json!([{"step": "existing"}]))] {
+        let (backend, store) = Backend::store();
+        backend.append(7);
+        let mut model = SessionReadModel::from_validated(
+            &store,
+            RemoteValidatedRead::open(store.clone()).unwrap(),
+            full,
+        )
+        .unwrap();
+        let plan_row = |id: &str, status: &str, plan| AppTranscriptTool {
+            parent_call_id: None,
+            terminal: None,
+            call_id: id.into(),
+            name: "update_plan".into(),
+            args: json!({"plan": plan}),
+            effective_args: None,
+            status: status.into(),
+            result: None,
+            metadata: serde_json::Value::Null,
+        };
+        if let Some(plan) = &confirmed {
+            model.transcript[0].tool = Some(plan_row("confirmed", "done", plan.clone()));
+        }
+        for (row, status) in model.transcript[1..].iter_mut().zip([
+            "running",
+            "interrupted",
+            "failed",
+            "denied",
+            "completed",
+            "unknown",
+        ]) {
+            row.tool = Some(plan_row(status, status, json!([{"step": status}])));
+        }
+        let source = RemoteCacheSource::read(&store).unwrap();
+        store.save_read_model(&source, &model);
+        let check = |state: AppLatestToolState| {
+            assert_eq!(state.revision, source.revision().unwrap());
+            assert_eq!(
+                state.tool.as_ref().map(|tool| tool.call_id.as_str()),
+                confirmed.as_ref().map(|_| "confirmed")
+            );
+            assert_eq!(state.tool.map(|tool| tool.args["plan"].clone()), confirmed);
+        };
+        check(store.saved_tool_state("update_plan").unwrap());
+
+        let mut header = cache::header(&store).unwrap();
+        let interrupted = plan_row("legacy", "interrupted", json!([]));
+        let digest =
+            cache::write_content(&store, &source, &AppToolState::from(&interrupted)).unwrap();
+        header.tools.insert("update_plan".into(), digest.clone());
+        cache::publish(&store, &header).unwrap();
+        let reads = backend.0.lock().unwrap().record_reads;
+        check(store.saved_tool_state("update_plan").unwrap());
+
+        let repaired = cache::header(&store).unwrap();
+        assert_ne!(repaired.tools.get("update_plan"), Some(&digest));
+        assert_eq!(
+            repaired.tools.contains_key("update_plan"),
+            confirmed.is_some()
+        );
+        assert_eq!(repaired.transcript.rows, header.transcript.rows);
+        assert_eq!(backend.0.lock().unwrap().record_reads, reads);
+    }
+}
+
+#[test]
 fn acknowledged_turn_updates_saved_pages_without_reading_the_journal() {
     use crate::core::{JournalEntry, session_store::remote::snapshot::DisplayRecordWriter};
     use proteus_contracts::contracts::{StorageConversation, StorageResumeState};
