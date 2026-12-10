@@ -884,9 +884,12 @@ Sessions с idle age от 30 минут удаляет минутный janitor;
 session сохраняется до получения её вывода. Общий cap 16 сохраняет
 LRU-eviction с приоритетом завершённых sessions. Sessions с выполняющимся
 вызовом не вытесняются; если заняты все 16, новый запуск возвращает ошибку
-без создания процесса. Cancellation активного вызова
-убивает процесс и удаляет handle; для pipes и PTY в Unix завершается вся группа
-команды через SIGKILL, включая потомков и процессы, игнорирующие SIGHUP.
+без создания процесса. Cancellation исходного `exec_command` до выдачи session
+ID убивает процесс и удаляет handle. Cancellation ожидания `write_stdin`
+завершает только текущий poll: handle остаётся живым для следующего turn до
+выхода, Ctrl-C/Ctrl-D, Stop в терминале или idle-cleanup. Явное завершение
+сессии для pipes и PTY в Unix завершает всю группу команды через SIGKILL,
+включая потомков и процессы, игнорирующие SIGHUP.
 Граница сравнения с Codex описана в
 [codex-baseline.md](../development/codex-baseline.md).
 
