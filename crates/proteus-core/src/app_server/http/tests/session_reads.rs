@@ -425,6 +425,19 @@ async fn route_history_can_read_requested_cold_session_without_changing_live_reg
     assert_eq!(response_bytes(response).await.as_ref(), b"null");
     assert_eq!(faults.journal_reads(), reads);
 
+    for endpoint in ["/usage", "/usage/latest"] {
+        let uri = format!(
+            "{endpoint}?session_dir={}&source=cache",
+            saved_store.session_dir().display()
+        );
+        let response = route_request(state.clone(), authed_get_request(&uri))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response_bytes(response).await.as_ref(), b"null");
+        assert_eq!(faults.journal_reads(), reads);
+    }
+
     let response = route_request(
         state.clone(),
         authed_get_request(&format!(

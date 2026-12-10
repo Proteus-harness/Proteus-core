@@ -376,6 +376,23 @@ impl RemoteSessionStore {
         Ok(project(Cow::Owned(usage)))
     }
 
+    /// An automatic UI read may only use a projection already verified for
+    /// this source. A cache miss does not acquire a writer or scan the log.
+    pub(crate) async fn project_cached_usage<T: Send + 'static>(
+        &self,
+        project: impl FnOnce(Option<Cow<'_, SessionUsageSnapshot>>) -> T + Send + 'static,
+    ) -> Result<T> {
+        let store = self.clone();
+        Ok(
+            tokio::task::spawn_blocking(move || match store.fresh_read_usage() {
+                Some(FreshUsage::Publishing(usage)) => project(Some(Cow::Borrowed(&usage))),
+                Some(FreshUsage::Saved(usage)) => project(Some(Cow::Owned(usage))),
+                None => project(None),
+            })
+            .await?,
+        )
+    }
+
     fn fresh_read_usage(&self) -> Option<FreshUsage> {
         if let Some(pending) = self.current_publishing_transcript() {
             return Some(FreshUsage::Publishing(pending.usage.clone()));

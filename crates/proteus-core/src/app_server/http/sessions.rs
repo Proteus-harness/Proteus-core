@@ -280,15 +280,28 @@ pub(super) async fn usage_response(
     state: &HttpAppState,
     query: Option<&str>,
 ) -> Result<HttpResponse> {
-    project_usage_json(state, query, |usage| {
-        json_response(StatusCode::OK, &usage.as_deref())
-    })
+    let [source] = query_params(query, ["source"])?;
+    project_usage_json(
+        state,
+        query,
+        usage_cache_only(source.as_deref())?,
+        |usage| json_response(StatusCode::OK, &usage.as_deref()),
+    )
     .await
+}
+
+fn usage_cache_only(source: Option<&str>) -> Result<bool> {
+    match source {
+        None => Ok(false),
+        Some("cache") => Ok(true),
+        Some(_) => anyhow::bail!("unsupported usage source"),
+    }
 }
 
 async fn project_usage_json<T: Send + 'static>(
     state: &HttpAppState,
     query: Option<&str>,
+    cache_only: bool,
     project: impl FnOnce(Option<Cow<'_, crate::domain::SessionUsageSnapshot>>) -> T + Send + 'static,
 ) -> Result<T> {
     let session_dir = required_session_query(query)?;
@@ -298,7 +311,19 @@ async fn project_usage_json<T: Send + 'static>(
     let live = state.server_for_session_dir(&session_dir).await;
     let opened;
     let store = match &live {
-        Some(server) => server.runtime.session_store(),
+        Some(server) => {
+            if !cache_only
+                && server
+                    .display_refresh
+                    .as_ref()
+                    .is_some_and(|refresh| refresh.borrow().is_none())
+            {
+                // Recovery already projects usage. Wait before acquiring any
+                // writer lock or asking storage for another strict replay.
+                server.wait_for_display_refresh().await?;
+            }
+            server.runtime.session_store()
+        }
         None => {
             let storage = state.storage_service()?;
             opened = tokio::task::spawn_blocking(move || SessionStore::open(storage, session_dir))
@@ -308,6 +333,7 @@ async fn project_usage_json<T: Send + 'static>(
         }
     };
     match store {
+        Some(store) if cache_only => store.project_cached_usage(project).await,
         Some(store) => store.project_usage(move |usage| project(Some(usage))).await,
         None => Ok(project(None)),
     }
@@ -317,18 +343,23 @@ pub(super) async fn latest_usage_response(
     state: &HttpAppState,
     query: Option<&str>,
 ) -> Result<HttpResponse> {
-    let [provider, model] = query_params(query, ["provider", "model"])?;
+    let [provider, model, source] = query_params(query, ["provider", "model", "source"])?;
     anyhow::ensure!(
         provider.is_some() == model.is_some(),
         "provider and model must be supplied together"
     );
-    project_usage_json(state, query, move |usage| {
-        with_latest_usage(
-            usage.as_deref(),
-            provider.as_deref().zip(model.as_deref()),
-            |latest| json_response(StatusCode::OK, &latest),
-        )
-    })
+    project_usage_json(
+        state,
+        query,
+        usage_cache_only(source.as_deref())?,
+        move |usage| {
+            with_latest_usage(
+                usage.as_deref(),
+                provider.as_deref().zip(model.as_deref()),
+                |latest| json_response(StatusCode::OK, &latest),
+            )
+        },
+    )
     .await
 }
 
