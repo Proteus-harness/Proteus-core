@@ -219,3 +219,28 @@ async fn a_read_only_monolithic_source_needs_no_temporary_child_configs() {
     assert_eq!(child.tools.enabled, ["read_file"]);
     assert_eq!(std::fs::read_dir(fixture.path()).unwrap().count(), 1);
 }
+
+#[tokio::test]
+async fn detached_role_keeps_its_model_in_its_inline_config() {
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("agent.toml");
+    let mut value = source();
+    value["agent_control"]["roles"][0]["execution"] = json!("workflow");
+    write(&path, &value);
+
+    let parent = AppConfig::load(Some(&path)).await.unwrap();
+    let role = &parent.agent_control.roles[0];
+    assert!(role.model.is_none());
+    let child = AppConfig::load(Some(Path::new(&role.config)))
+        .await
+        .unwrap();
+    assert_eq!(child.active_model_config().unwrap().model, "child-model");
+
+    value["agent_control"]["roles"][0]["model"] = json!("parent");
+    write(&path, &value);
+    let error = AppConfig::load(Some(&path)).await.unwrap_err();
+    assert!(
+        format!("{error:#}")
+            .contains("detached workflow role must select its model in the child config")
+    );
+}

@@ -1,7 +1,7 @@
 //! Root-owned agent-control facade and its process lifecycle implementation.
 //!
-//! A child is always another complete Proteus process with its own config,
-//! runtime, model, tools and policy. External core consumers see only
+//! A child uses its role's configuration. A conversation peer runs its own
+//! Core process and a standalone role runs its selected Workflow. Consumers see
 //! [`AgentControlRuntime`]: process connection, pool, mailbox, pending state,
 //! per-invocation binding and model-facing tool facades remain private here.
 

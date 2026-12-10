@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::{
     contracts::{AgentIsolation, AgentProfile},
-    core::AgentProfileConfig,
+    core::{AgentProfileConfig, AgentProfileExecution},
 };
 
 pub(super) type ProcessRoleConfig = AgentProfileConfig;
@@ -43,6 +43,14 @@ pub(super) fn build_agent_profiles(roles: &[ProcessRoleConfig]) -> Result<Vec<Ag
         if role.config.trim().is_empty() {
             bail!("agent profile {} must set a child config", role.name);
         }
+        if role.execution == AgentProfileExecution::Workflow
+            && (!role.args.is_empty() || role.model.is_some())
+        {
+            bail!(
+                "detached workflow role {} must set its model in the child config and cannot use peer arguments",
+                role.name
+            );
+        }
         if profiles.iter().any(|existing| existing.name == role.name) {
             bail!("duplicate agent profile: {}", role.name);
         }
@@ -65,6 +73,7 @@ mod tests {
         ProcessRoleConfig {
             name: name.to_owned(),
             description: "Explorer".to_owned(),
+            execution: AgentProfileExecution::Session,
             config: config.to_owned(),
             model: None,
             args: Vec::new(),

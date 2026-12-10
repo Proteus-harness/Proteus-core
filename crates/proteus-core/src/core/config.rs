@@ -188,6 +188,8 @@ impl Default for AgentControlConfig {
 pub struct AgentProfileConfig {
     pub name: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "AgentProfileExecution::is_session")]
+    pub execution: AgentProfileExecution,
     /// Named child config, путь или нормализованная ссылка на inline-role.
     /// Source loader принимает также объект полного child AppConfig и заменяет
     /// его ссылкой на ту же секцию исходного файла перед десериализацией.
@@ -208,6 +210,20 @@ pub struct AgentProfileConfig {
     pub timeout_ms: Option<u64>,
     #[serde(default)]
     pub max_summary_bytes: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentProfileExecution {
+    #[default]
+    Session,
+    Workflow,
+}
+
+impl AgentProfileExecution {
+    fn is_session(&self) -> bool {
+        *self == Self::Session
+    }
 }
 
 impl AgentProfileConfig {

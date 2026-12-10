@@ -186,7 +186,12 @@ fn normalize(source: &mut Value, parent: Option<&ModelScope>) -> Result<ModelSco
         let role = role
             .as_object_mut()
             .context("agent role must be an object")?;
+        let detached_workflow = role.get("execution").and_then(Value::as_str) == Some("workflow");
         let choice = role.remove("model");
+        ensure!(
+            !detached_workflow || choice.as_ref().is_none_or(Value::is_null),
+            "detached workflow role must select its model in the child config"
+        );
         let role_explicit = choice.as_ref().is_some_and(|value| !value.is_null());
         let role_choice = match choice {
             Some(Value::String(name)) => Some(name),
@@ -211,7 +216,7 @@ fn normalize(source: &mut Value, parent: Option<&ModelScope>) -> Result<ModelSco
                     .insert("model".into(), Value::String(name.clone()));
             }
             let child_scope = normalize(child, Some(&scope))?;
-            if child_explicit || role_choice.is_some() {
+            if !detached_workflow && (child_explicit || role_choice.is_some()) {
                 role.insert(
                     "model".into(),
                     serde_json::to_value(child_scope.selected_model()?)?,

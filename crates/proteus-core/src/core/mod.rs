@@ -47,12 +47,13 @@ pub use assembly::{
 pub use bound_model::{BoundModel, ModelExecutionBinding};
 pub use bound_tools::{BoundTools, ToolExecutionBinding};
 pub use config::{
-    AgentControlConfig, AgentControlSurface, AgentProfileConfig, AppConfig, AppServerConfig,
-    BehaviorSourceMetadata, ConfiguredMcpServerConfig, EventLogConfig, InstructionSourceConfig,
-    ModelConfig, ModelSourceMetadata, ModulesConfig, PermissionsConfig, ProcessEnvironmentConfig,
-    ProfileConfig, PromptCommandConfig, ProviderProfileConfig, RuntimeConfig, SourceModelRole,
-    StandaloneOperationsConfig, StandaloneStorage, ToolsConfig, config_reference, config_selection,
-    expand_user_path, physical_config_path, selected_config_value_mut,
+    AgentControlConfig, AgentControlSurface, AgentProfileConfig, AgentProfileExecution, AppConfig,
+    AppServerConfig, BehaviorSourceMetadata, ConfiguredMcpServerConfig, EventLogConfig,
+    InstructionSourceConfig, ModelConfig, ModelSourceMetadata, ModulesConfig, PermissionsConfig,
+    ProcessEnvironmentConfig, ProfileConfig, PromptCommandConfig, ProviderProfileConfig,
+    RuntimeConfig, SourceModelRole, StandaloneOperationsConfig, StandaloneStorage, ToolsConfig,
+    config_reference, config_selection, expand_user_path, physical_config_path,
+    selected_config_value_mut,
 };
 pub(crate) use config::{ConfigInputs, ModelSourceEdits};
 pub use config_snapshot::{

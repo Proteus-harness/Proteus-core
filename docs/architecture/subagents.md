@@ -18,9 +18,9 @@ root Proteus
     `-- Proteus: review
 ```
 
-Слово `subagent` описывает отношение к root session, а не другой тип
-программы. Каждый участник остаётся полным Proteus со своим `AppConfig`,
-`AssemblyPlan`, `AgentRuntime`, session/journal, model, tools и policy.
+Разговорный subagent запускает полный Proteus со своим `AppConfig`,
+`AssemblyPlan`, `AgentRuntime`, журналом, моделью, инструментами и политикой.
+Для короткой задачи роль может вызывать выбранный Workflow без чата.
 
 На первом production-срезе root Proteus является координатором: хранит дерево
 участников, маршрутизирует сообщения и владеет lifecycle. Прямой mesh, где
@@ -209,6 +209,36 @@ source/target отклоняются до enqueue. `AgentControlMessage` хра�
 отдельно от transport handle, а text projection добавляет source attribution
 в model-visible user message. Authority при доставке не объединяется: peer
 продолжает исполнять tools только через собственные registry, policy и safety.
+
+## Роль Workflow Без Чата
+
+При `agent_control.surface = "task"` роль может явно выбрать самостоятельный
+запуск Workflow.
+
+```toml
+[[agent_control.roles]]
+name = "inspect"
+description = "Проверить собранные данные"
+execution = "workflow"
+config = "/path/to/inspect.toml"
+timeout_ms = 10000
+```
+
+Роль указывает Workflow в своём конфиге. Этот же конфиг определяет модель,
+доступные инструменты и policy. Каждый обычный вызов `task` получает новый
+`ExecutionId`, передаёт Workflow поручение без истории и наследует отмену
+родителя. Если у родителя или роли выбран `plan` или legacy `auto`, ребёнок
+получает `plan`. В остальных сочетаниях вызовы идут в режиме `normal` через
+policy роли и транспорт подтверждений родителя. Действуют таймаут роли,
+лимиты параллельных запусков и ограничения вывода.
+
+Результат остаётся в записи `ToolResultRecorded` родительского журнала вместе
+с `child_execution_id` и `parent_execution_id`. При холодном чтении результат
+доступен через родительский журнал. Для таких ролей пока отсутствует отдельный
+каталог выполнений по ID. У Workflow без чата отсутствуют собственная сессия
+и `task_id`. Для новой работы вызывайте `task` ещё раз. Параметры `task_id`,
+`model`, `effort` и аргументы запуска peer поддерживаются разговорной ролью
+`execution = "session"`, которая действует по умолчанию.
 
 ## Граница A2A
 

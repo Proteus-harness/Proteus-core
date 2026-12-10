@@ -21,6 +21,7 @@
 
 mod child;
 mod config;
+mod detached;
 mod messaging;
 mod model_selection;
 mod outcome;
@@ -52,7 +53,7 @@ use crate::{
         AgentControl, AgentControlHandle, AgentControlMessage, AgentControlRequest,
         AgentControlResult, AgentLifecycleStatus, AgentProfile, AgentWorkflowContext,
     },
-    core::{AgentControlConfig, ModelConfig},
+    core::{AgentControlConfig, AgentControlSurface, AgentProfileExecution, ModelConfig},
     domain::{Event, ThreadId, new_call_id, new_thread_id},
 };
 
@@ -113,6 +114,14 @@ impl ProcessAgentControl {
         coordinator: Option<TaskCoordinator>,
     ) -> Result<Self> {
         let remaining_depth = config::effective_depth_budget(parsed.max_depth)?;
+        anyhow::ensure!(
+            parsed.surface == AgentControlSurface::Task
+                || parsed
+                    .roles
+                    .iter()
+                    .all(|role| role.execution == AgentProfileExecution::Session),
+            "detached workflow roles require the task surface"
+        );
         let profiles = build_agent_profiles(&parsed.roles)?;
         let binary = match parsed.binary {
             Some(binary) => binary,
@@ -168,15 +177,7 @@ impl RunnerInner {
             .map_err(|_| anyhow!("agent-control process pool lock poisoned"))
     }
 
-    /// Резолвит роль, глубину и атомарно резервирует resume-цель до запуска:
-    /// все ошибки подготовки возвращаются из `spawn` напрямую, ещё до
-    /// `SubagentStarted`. Reserved child исключён из fresh reuse и eviction,
-    /// пока detached execution ждёт role permit.
-    fn prepare(
-        &self,
-        request: &AgentControlRequest,
-        ctx: &AgentWorkflowContext,
-    ) -> Result<PreparedProcess> {
+    fn admit_profile(&self, request: &AgentControlRequest) -> Result<AgentProfile> {
         if let Some(source) = request.metadata.get("source_call_id") {
             anyhow::ensure!(
                 source.as_str().is_some_and(|source| !source.is_empty()),
@@ -197,7 +198,17 @@ impl RunnerInner {
             self.remaining_depth > 0,
             "agent-control depth limit reached (remaining budget 0)"
         );
+        Ok(profile)
+    }
 
+    /// Reserve a resumable peer before publishing the start event. Reserved
+    /// peers cannot be reused or evicted while this task waits its role permit.
+    fn prepare(
+        &self,
+        request: &AgentControlRequest,
+        ctx: &AgentWorkflowContext,
+    ) -> Result<PreparedProcess> {
+        let profile = self.admit_profile(request)?;
         let model = self
             .models
             .resolve(&self.roles[&request.role].config, request, ctx)?;
@@ -523,6 +534,14 @@ impl AgentControl for ProcessAgentControl {
         request: AgentControlRequest,
         ctx: AgentWorkflowContext,
     ) -> Result<AgentControlHandle> {
+        if self
+            .inner
+            .roles
+            .get(&request.role)
+            .is_some_and(|role| role.config.execution == AgentProfileExecution::Workflow)
+        {
+            return self.spawn_detached_workflow(request, ctx).await;
+        }
         let prepared = self.inner.prepare(&request, &ctx)?;
         let mut reservation =
             reservation::SpawnReservation::new(self.inner.clone(), prepared.resume.clone());

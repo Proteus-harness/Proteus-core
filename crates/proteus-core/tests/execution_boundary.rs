@@ -1,3 +1,5 @@
+#[path = "execution_boundary/detached_child.rs"]
+mod detached_child;
 #[path = "execution_boundary/images.rs"]
 mod images;
 #[path = "support/model.rs"]
