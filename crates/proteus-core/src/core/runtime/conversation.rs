@@ -39,6 +39,14 @@ pub(super) struct TurnConversation {
 
 #[async_trait]
 impl ConversationReader for TurnConversation {
+    async fn revision(&self) -> Result<u64> {
+        let _history = self.history.lock().await;
+        match &self.store {
+            Some(store) => store.history_revision().await,
+            None => Ok(self.revision.load(std::sync::atomic::Ordering::SeqCst)),
+        }
+    }
+
     async fn read(&self) -> Result<ConversationSnapshot> {
         // Use checkpoint lock order: history before context.
         let messages = self.history.lock().await;

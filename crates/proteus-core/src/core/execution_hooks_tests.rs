@@ -473,14 +473,23 @@ async fn selection_without_subscribers_keeps_event_and_scope_without_journal_wri
 }
 
 #[tokio::test]
-async fn subscribed_unchanged_selection_still_records_the_complete_boundary() {
+async fn subscribed_unchanged_selection_records_only_in_full_trace_mode() {
     let (mut chain, calls) = chain(&[("selection", false, false)], CancellationToken::new());
     let recorded = Arc::new(RecordedHooks::default());
     chain.recorder = recorded.clone();
+    chain.full_trace = false;
     let event = selection_event();
-    let input = bound_input(&chain, event.clone());
+    let mut input = bound_input(&chain, event.clone());
+    input.conversation = Some(crate::contracts::ConversationSnapshot {
+        revision: 42,
+        messages: vec![],
+        model_context: vec![],
+    });
     assert_eq!(chain.apply(input.clone()).await.unwrap(), event);
     assert_eq!(*calls.lock().unwrap(), ["selection"]);
+    assert!(recorded.0.lock().unwrap().is_empty());
+    chain.full_trace = true;
+    assert_eq!(chain.apply(input.clone()).await.unwrap(), event);
     let recorded = recorded.0.lock().unwrap();
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].input, input);
@@ -492,6 +501,53 @@ async fn subscribed_unchanged_selection_still_records_the_complete_boundary() {
             response: HookResponse::Continue
         }
     ));
+}
+
+#[tokio::test]
+async fn context_diagnostics_are_applied_without_storing_the_conversation() {
+    struct Diagnostics;
+    #[async_trait]
+    impl HookHandler for Diagnostics {
+        async fn invoke(
+            &self,
+            input: HookInput,
+            _: Arc<dyn crate::contracts::HookHost>,
+        ) -> Result<HookResponse> {
+            let HookEvent::BeforeContext { mut output, .. } = input.event else {
+                panic!("expected context preparation");
+            };
+            output.token_estimate = Some(42);
+            Ok(HookResponse::ContextPreparationDiagnostics {
+                diagnostics: output.diagnostics(),
+            })
+        }
+    }
+    let recorder = Arc::new(RecordedHooks::default());
+    let mut chain = RuntimeHookChain::new(
+        vec![("measure".into(), Arc::new(Diagnostics))],
+        ExecutionScope::fresh(CancellationToken::new()),
+        recorder.clone(),
+        None,
+    );
+    chain.full_trace = false;
+    let messages = vec![crate::model_standard::CanonicalMessage::text(
+        crate::model_standard::MessageRole::User,
+        "recent context",
+    )];
+    let event = HookEvent::BeforeContext {
+        input: crate::contracts::ContextPreparationInput::new(messages.clone(), None),
+        model_capabilities: None,
+        output: crate::contracts::ContextPreparationOutput::unchanged(messages.clone()),
+        target: None,
+    };
+    let HookEvent::BeforeContext { output, .. } =
+        chain.apply(bound_input(&chain, event)).await.unwrap()
+    else {
+        panic!("expected context preparation");
+    };
+    assert_eq!(output.messages, messages);
+    assert_eq!(output.token_estimate, Some(42));
+    assert!(recorder.0.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

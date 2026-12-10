@@ -68,6 +68,11 @@ impl ConversationSnapshot {
 #[async_trait]
 pub trait ConversationReader: Send + Sync {
     async fn read(&self) -> Result<ConversationSnapshot>;
+
+    /// Version of the same history exposed by `read`, without requiring its messages.
+    async fn revision(&self) -> Result<u64> {
+        Ok(self.read().await?.revision)
+    }
 }
 
 #[cfg(test)]

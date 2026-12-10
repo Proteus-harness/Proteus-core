@@ -117,22 +117,20 @@ async fn assert_instruction_and_budget_hooks(filtered: bool) {
     for kind in [BeforeModel, AfterTool] {
         assert!(events.iter().any(|trace| trace.input.event.kind() == kind));
     }
-    for kind in [TurnStarted, BeforeTool, BeforeStop, TurnSettled] {
+    for kind in [BeforeTool, TurnSettled] {
         assert_eq!(
             events.iter().any(|trace| trace.input.event.kind() == kind),
             !filtered
         );
+    }
+    for kind in [TurnStarted, BeforeToolSelection, BeforeStop] {
+        assert!(events.iter().all(|trace| trace.input.event.kind() != kind));
     }
     if filtered {
         for trace in events {
             match trace.input.event.kind() {
                 BeforeModel => assert_eq!(trace.steps[0].module_id, "hook.instructions"),
                 AfterTool => assert_eq!(trace.steps[0].module_id, "hook.output_budget"),
-                BeforeToolSelection => {
-                    assert!(trace.steps.is_empty());
-                    assert!(trace.input.conversation.is_none());
-                    continue;
-                }
                 other => panic!("unexpected subscribed event: {other:?}"),
             }
             assert_eq!(trace.steps.len(), 1);

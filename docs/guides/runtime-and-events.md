@@ -398,17 +398,13 @@ Core вызывает её в восьми точках: `turn_started`, `before
 события. Core сохраняет подписки в снимке конфигурации хода, чтобы replay применял
 тот же порядок и состав обработчиков.
 
-`HookInput.conversation` — обязательный nullable read-only snapshot: у
-conversation-bound `before_model` и `before_context` он содержит canonical
-history, revision и context observations; `BeforeToolSelection` получает
-bound snapshot при наличии обработчиков этого события. Без получателей Core
-проверяет execution attribution и возвращает исходный `BeforeToolSelection` без
-чтения conversation, создания hook trace и storage commit. Если обработчик
-подписан, в trace сохраняются полный набор кандидатов и принятые решения.
-У остальных events и standalone операций — `null`. Hook response
-меняет только разрешённые поля event. Journal schema v21 записывает snapshot
-как часть trace; replay использует записанный transformed outcome как oracle,
-не вызывает handlers и не воспроизводит их package-owned storage effects.
+`HookInput.conversation` — nullable read-only snapshot с историей, ревизией и
+наблюдениями о контексте. Core читает его для `before_model`, `before_context`
+или `before_tool_selection`, когда подписанный обработчик запрашивает снимок.
+Для привязки подготовки к ревизии остальным обработчикам достаточно номера
+ревизии. По умолчанию журнал сохраняет решения и ошибки без дополнительного
+снимка. Для полной трассировки используйте `PROTEUS_HOOK_TRACE=full`. Чтение
+ранее записанных полных трасс поддерживается.
 
 `before_model` разрешает заменить только messages/instructions запроса, сохраняя
 model, tools, attribution и параметры. После каждого вклада проверяются

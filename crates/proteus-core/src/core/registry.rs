@@ -514,6 +514,7 @@ impl RuntimeRegistry {
                 cwd: self.cwd.clone(),
                 model_allowed: true,
                 tools_allowed: true,
+                started_child: Default::default(),
             });
         chain.bind_operations(
             operations

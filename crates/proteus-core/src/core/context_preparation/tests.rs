@@ -40,9 +40,14 @@ impl Model for DescribedModel {
 struct CaptureHook {
     inputs: Mutex<Vec<HookInput>>,
     tamper: bool,
+    skip_snapshot: bool,
 }
 #[async_trait]
 impl ExecutionHooks for CaptureHook {
+    fn needs_conversation(&self, _: HookEventKind) -> bool {
+        !self.skip_snapshot
+    }
+
     async fn apply(&self, input: HookInput) -> Result<HookEvent> {
         self.inputs.lock().unwrap().push(input.clone());
         let mut event = input.event;
@@ -57,6 +62,33 @@ impl ExecutionHooks for CaptureHook {
         }
         Ok(event)
     }
+}
+
+#[tokio::test]
+async fn preparation_without_snapshot_consumers_still_binds_the_history_revision() {
+    struct RevisionOnly;
+    #[async_trait]
+    impl ConversationReader for RevisionOnly {
+        async fn read(&self) -> Result<crate::contracts::ConversationSnapshot> {
+            panic!("preparation requested the full conversation")
+        }
+
+        async fn revision(&self) -> Result<u64> {
+            Ok(42)
+        }
+    }
+    let hooks = Arc::new(CaptureHook {
+        skip_snapshot: true,
+        ..Default::default()
+    });
+    let mut preparation = preparation(Arc::new(DescribedModel::default()), hooks.clone());
+    preparation.conversation = Some(Arc::new(RevisionOnly));
+    let result = preparation
+        .prepare(ContextPreparationInput::new(vec![], None))
+        .await
+        .unwrap();
+    assert_eq!(result.target.unwrap().revision, 42);
+    assert!(hooks.inputs.lock().unwrap()[0].conversation.is_none());
 }
 
 fn preparation(model: Arc<DescribedModel>, hooks: Arc<CaptureHook>) -> RuntimeContextPreparation {

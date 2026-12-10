@@ -111,13 +111,12 @@ async fn selection_hook_durable_cost() {
             let expected = serde_json::to_vec(&input.event).unwrap();
             let warm = chain.apply(input.clone()).await.unwrap();
             assert_eq!(serde_json::to_vec(&warm).unwrap(), expected);
-            // The probe runs unchanged against old and new implementations.
-            // The baseline writes one empty trace; the candidate writes none.
+            // Full tracing exercises the previous durable path on the same data.
             let records_per_call = store.load_records().unwrap().len();
-            assert!(records_per_call <= 1);
-            if mode == "subscribed" {
-                assert_eq!(records_per_call, 1);
-            }
+            assert_eq!(
+                records_per_call,
+                usize::from(mode == "subscribed" && chain.full_trace)
+            );
             for sample in 0..samples {
                 let before_invocations = invoked.load(Ordering::Relaxed);
                 let mut outputs = Vec::with_capacity(iterations);
@@ -153,7 +152,8 @@ async fn selection_hook_durable_cost() {
                 println!(
                     "SELECTION_HOOK_BENCH {}",
                     json!({
-                        "tools": size, "mode": mode, "sample": sample, "iterations": iterations,
+                        "tools": size, "mode": mode, "full_trace": chain.full_trace,
+                        "sample": sample, "iterations": iterations,
                         "nanoseconds": nanoseconds, "handler_invocations": handler_invocations,
                         "journal_records_added": iterations * records_per_call,
                         "journal_records_total": records.len(),

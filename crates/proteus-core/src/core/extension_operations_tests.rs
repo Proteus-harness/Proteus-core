@@ -295,6 +295,7 @@ fn bind(
         cwd: "/tmp".into(),
         model_allowed: true,
         tools_allowed: true,
+        started_child: Default::default(),
     });
     chain.bind_operations(ops.operations.as_ref().unwrap().clone());
     let root: Arc<dyn Model> = Arc::new(

@@ -218,9 +218,13 @@ block или замена args без изменения id/name/surface; пос
 фактический result сохраняется, ошибка hook завершается явно. Уведомления
 turn-start/turn-end best-effort. Cancellation и deadline адресуются отдельной
 invocation; state после reload/restart принадлежит реализации, host его
-автоматически не восстанавливает. Canonical journal записывает input,
-accepted responses/failures и output цепочки. Родительский trace связан с
-дочерними model/tool records через owner attribution.
+автоматически не восстанавливает. Canonical journal записывает решения,
+ошибки, проверки перед запуском инструмента, доставку `turn_settled` и вызовы
+с дочерними model/tool records. Родительская трасса связана с дочерними записями
+через owner attribution. `Continue` и диагностика подготовки без изменения
+сообщений и дочерних операций применяются в текущем ходе без записи всего
+входного контекста. `PROTEUS_HOOK_TRACE=full` включает полную запись вызовов
+и снимков, которые запрашивают обработчики.
 
 `before_stop` проверяет успешный кандидат root turn. `continue_turn` с
 непустой причиной запускает тот же workflow, сохраняя историю и идентичность

@@ -16,7 +16,10 @@ use async_trait::async_trait;
 use futures_util::future::Either;
 use std::{
     path::PathBuf,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[derive(Clone)]
@@ -33,6 +36,7 @@ pub(crate) struct InvocationOperations {
     pub cwd: PathBuf,
     pub model_allowed: bool,
     pub tools_allowed: bool,
+    pub started_child: AtomicBool,
 }
 impl InvocationOperations {
     async fn model(&self, request: CanonicalModelRequest) -> Result<CanonicalModelResponse> {
@@ -45,6 +49,7 @@ impl InvocationOperations {
             .as_ref()
             .and_then(|ops| ops.model.as_ref())
             .ok_or_else(|| anyhow!("no model is configured for this execution"))?;
+        self.started_child.store(true, Ordering::Relaxed);
         // Captured scope is restored here because broker callbacks run in spawned tasks.
         with_operation_scope(
             self.owner.clone(),
@@ -63,6 +68,7 @@ impl InvocationOperations {
             .operations
             .as_ref()
             .ok_or_else(|| anyhow!("tool callbacks are not bound"))?;
+        self.started_child.store(true, Ordering::Relaxed);
         with_operation_scope(
             self.owner.clone(),
             self.lineage.clone(),

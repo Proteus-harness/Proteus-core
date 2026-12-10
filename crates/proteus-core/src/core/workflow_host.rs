@@ -262,7 +262,7 @@ impl WorkflowHostRuntime {
         self.run_active(async {
             let conversation = if execution
                 .hooks
-                .is_active_for(HookEventKind::BeforeToolSelection)
+                .needs_conversation(HookEventKind::BeforeToolSelection)
                 && let Some(reader) = self
                     .ctx
                     .agent()

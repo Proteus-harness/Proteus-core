@@ -3,14 +3,14 @@ use super::{cancellation::cancel_and_settle, config::HookSubscriptions};
 use crate::{
     contracts::{
         CancellationToken, ExecutionHooks, ExecutionRecorder, ExecutionScope, HookEvent,
-        HookEventKind, HookHandler, HookInput, HookStep, HookStepOutcome, HookTrace,
+        HookEventKind, HookHandler, HookInput, HookResponse, HookStep, HookStepOutcome, HookTrace,
         apply_hook_response, apply_hook_response_owned,
     },
     core::ModelService,
 };
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, atomic::Ordering};
 use tokio::time::{Duration, Instant, sleep_until};
 
 const TURN_SETTLED_HOOK_BUDGET: Duration = Duration::from_secs(5);
@@ -22,6 +22,7 @@ pub struct RuntimeHookChain {
     recorder: Arc<dyn ExecutionRecorder>,
     model_service: Option<Arc<ModelService>>,
     operations: OnceLock<super::extension_operations::ExtensionOperations>,
+    full_trace: bool,
 }
 impl HookSubscriptions {
     pub(super) fn has_subscriber(
@@ -47,6 +48,7 @@ impl RuntimeHookChain {
             recorder,
             model_service,
             operations: OnceLock::new(),
+            full_trace: std::env::var_os("PROTEUS_HOOK_TRACE").is_some_and(|mode| mode == "full"),
         }
     }
     pub(crate) fn with_subscriptions(mut self, subscriptions: Arc<HookSubscriptions>) -> Self {
@@ -57,6 +59,15 @@ impl RuntimeHookChain {
         self.subscriptions
             .as_deref()
             .is_none_or(|subscriptions| subscriptions.includes(id, event))
+    }
+
+    async fn record_trace(&self, trace: &mut HookTrace) -> Result<()> {
+        if !self.full_trace {
+            // The conversation is auxiliary read-only input. Validation uses the
+            // boundary event and its accepted responses.
+            trace.input.conversation = None;
+        }
+        self.recorder.hook_recorded(trace).await
     }
 
     pub(crate) fn bind_operations(
@@ -115,6 +126,10 @@ impl ExecutionHooks for RuntimeHookChain {
         };
         tokio::pin!(stop);
         let mut accepted = None;
+        // Tool review participates in the persisted tool lifecycle, even if
+        // the original call was accepted. Settlement confirms cleanup delivery.
+        let mut record = self.full_trace
+            || matches!(kind, HookEventKind::BeforeTool | HookEventKind::TurnSettled);
         let mut trace = HookTrace {
             owner: super::model_call_scope::current_operation_owner(),
             input,
@@ -149,6 +164,7 @@ impl ExecutionHooks for RuntimeHookChain {
                         event,
                         HookEvent::BeforeTool { .. } | HookEvent::AfterTool { .. }
                     ),
+                started_child: Default::default(),
             });
             let outcome = if cancellation.is_cancelled() {
                 Err(anyhow!("hook execution canceled"))
@@ -157,7 +173,7 @@ impl ExecutionHooks for RuntimeHookChain {
                     crate::contracts::OperationOwner::Hook { invocation_id },
                     host.lineage.clone(),
                     host.cancellation.clone(),
-                    handler.invoke(invocation, host),
+                    handler.invoke(invocation, host.clone()),
                 );
                 tokio::pin!(invocation);
                 tokio::select! {
@@ -172,7 +188,7 @@ impl ExecutionHooks for RuntimeHookChain {
             let validated = outcome.and_then(|response| {
                 // A no-op contribution retains the accepted event. Model
                 // boundaries still run canonical request shaping below.
-                let unchanged = matches!(response, crate::contracts::HookResponse::Continue);
+                let unchanged = matches!(response, HookResponse::Continue);
                 if unchanged && kind != HookEventKind::BeforeModel {
                     return Ok((response, None));
                 }
@@ -208,8 +224,13 @@ impl ExecutionHooks for RuntimeHookChain {
                 };
                 Ok((response, Some(next)))
             });
+            record |= host.started_child.load(Ordering::Relaxed);
             match validated {
                 Ok((response, next)) => {
+                    record |= !matches!(
+                        response,
+                        HookResponse::Continue | HookResponse::ContextPreparationDiagnostics { .. }
+                    );
                     trace.steps.push(HookStep {
                         invocation_id,
                         module_id: module_id.clone(),
@@ -232,6 +253,7 @@ impl ExecutionHooks for RuntimeHookChain {
                     }
                 }
                 Err(error) => {
+                    record = true;
                     // Replay reproduces this complete canonical failure without rebuilding
                     // process/adapter error sources.
                     let model_failure = error
@@ -250,7 +272,7 @@ impl ExecutionHooks for RuntimeHookChain {
                         },
                     });
                     if !notification {
-                        self.recorder.hook_recorded(&trace).await?;
+                        self.record_trace(&mut trace).await?;
                         return Err(error);
                     }
                     if cleanup && cancellation.is_cancelled() {
@@ -259,8 +281,11 @@ impl ExecutionHooks for RuntimeHookChain {
                 }
             }
         }
+        if !record {
+            return Ok(accepted.unwrap_or(trace.input.event));
+        }
         trace.output = Some(accepted.unwrap_or_else(|| trace.input.event.clone()));
-        self.recorder.hook_recorded(&trace).await?;
+        self.record_trace(&mut trace).await?;
         Ok(trace.output.expect("completed hook trace has an output"))
     }
 }

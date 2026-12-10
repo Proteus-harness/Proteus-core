@@ -2,7 +2,7 @@
 use crate::contracts::{
     ContextPreparation, ContextPreparationInput, ContextPreparationOutput,
     ContextPreparationResult, ContextPreparationTarget, ConversationReader, ExecutionAttribution,
-    ExecutionContext, HookEvent, HookInput, validate_context_preparation_output,
+    ExecutionContext, HookEvent, HookEventKind, HookInput, validate_context_preparation_output,
 };
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
@@ -42,16 +42,24 @@ impl ContextPreparation for RuntimeContextPreparation {
             .zip(self.execution.model.as_ref())
             .map(|(request, model)| model.capabilities(&request.model))
             .transpose()?;
-        let conversation = match &self.conversation {
-            Some(reader) => Some(reader.read().await?),
-            None => None,
+        let (conversation, revision) = match &self.conversation {
+            Some(reader)
+                if self
+                    .execution
+                    .hooks
+                    .needs_conversation(HookEventKind::BeforeContext) =>
+            {
+                let snapshot = reader.read().await?;
+                let revision = snapshot.revision;
+                (Some(snapshot), Some(revision))
+            }
+            Some(reader) => (None, Some(reader.revision().await?)),
+            None => (None, None),
         };
-        let target = conversation
-            .as_ref()
-            .map(|snapshot| ContextPreparationTarget {
-                execution_id: self.execution.scope.execution_id,
-                revision: snapshot.revision,
-            });
+        let target = revision.map(|revision| ContextPreparationTarget {
+            execution_id: self.execution.scope.execution_id,
+            revision,
+        });
         let event = self
             .execution
             .hooks

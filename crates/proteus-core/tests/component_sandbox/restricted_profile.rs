@@ -23,6 +23,7 @@ async fn shipped_restricted_profile_runs_search_callbacks_and_persists_a_file_tu
     )?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut config = AppConfig::load(Some(&root.join("configs/fixtures/restricted.toml"))).await?;
+    assert!(config.modules.hooks.iter().any(|id| id == "codex_compact"));
     let fake = test_model::config();
     config
         .components
@@ -129,8 +130,6 @@ async fn shipped_restricted_profile_runs_search_callbacks_and_persists_a_file_tu
         contexts.contains("codex_context:search:rg"),
         "restricted search provider callback: {contexts}"
     );
-    assert!(projection.records.iter().any(|record| matches!(&record.entry,
-        JournalEntry::HookInvoked(trace) if trace.steps.iter().any(|step| step.module_id == "codex_compact"))), "missing codex_compact hook");
     let mut settled = projection
         .records
         .iter()
