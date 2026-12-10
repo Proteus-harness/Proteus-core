@@ -15,6 +15,7 @@ use crate::{
 };
 
 use super::super::workspace as git_workspace;
+use super::child_task_id;
 use git_workspace::CleanupOutcome;
 
 enum CleanupPolicy {
@@ -321,15 +322,6 @@ fn workspace_name(role: &str, call_id: &str) -> String {
     format!("{}-{}", sanitize(role), sanitize(call_id))
         .trim_start_matches(['.', '-'])
         .to_owned()
-}
-
-pub(super) fn child_task_id(result: &AgentControlResult) -> Option<String> {
-    result
-        .metadata
-        .get("resumable")
-        .and_then(Value::as_bool)
-        .filter(|resumable| *resumable)
-        .and_then(|_| result.child_thread_id.map(|id| id.to_string()))
 }
 
 fn retained_outcome(info: &WorkspaceInfo) -> CleanupOutcome {
