@@ -81,7 +81,10 @@ async fn assert_streamed_resume_history(cache: ResumeCache) {
     if cache == ResumeCache::Fresh {
         prime_cache().await;
     }
-    assert_eq!(store.saved_display_page().is_some(), cache != ResumeCache::Missing);
+    assert_eq!(
+        store.saved_display_page().is_some(),
+        cache != ResumeCache::Missing
+    );
     let before = std::fs::read(store.journal_path()).unwrap();
     let request = Request::post("/resume/stream")
         .header(AUTHORIZATION, "Bearer session-secret")
@@ -110,14 +113,15 @@ async fn assert_streamed_resume_history(cache: ResumeCache) {
         }
         finished => (None, finished),
     };
-    assert!(
-        matches!(finished,
+    assert!(matches!(finished,
         ResumeUpdate::Finished {
             response: StdioOutput::Response { ok: true, id: Some(id), .. }
-        } if id == "streamed-open")
-    );
+        } if id == "streamed-open"));
     assert!(body.frame().await.is_none());
-    let live = state.server_for_session_dir(store.session_dir()).await.unwrap();
+    let live = state
+        .server_for_session_dir(store.session_dir())
+        .await
+        .unwrap();
     let rows = live.transcript().await.unwrap();
     assert_eq!(rows.len(), total);
     assert_eq!(rows.last().unwrap().text, "cold streamed history");
@@ -569,6 +573,7 @@ async fn route_context_can_read_requested_cold_session_without_changing_live_reg
     let (shutdown, _) = broadcast::channel(1);
     let state = HttpAppState::new(server.clone(), shutdown, test_security()).await;
 
+    let journal = std::fs::read(saved_store.journal_path()).unwrap();
     std::fs::create_dir_all(log.parent().unwrap()).unwrap();
     let mut file = std::fs::OpenOptions::new()
         .create(true)
@@ -606,6 +611,7 @@ async fn route_context_can_read_requested_cold_session_without_changing_live_reg
     assert_eq!(usage["latest_usage"]["max_input_tokens"], 1000);
     #[cfg(unix)]
     assert!(saved_store.fresh_context_summary().is_none());
+    assert_eq!(journal, std::fs::read(saved_store.journal_path()).unwrap());
 
     let response = route_request(
         state.clone(),
@@ -631,7 +637,11 @@ async fn route_context_can_read_requested_cold_session_without_changing_live_reg
     // can use its summary without loading conversation or transcript rows.
     #[cfg(unix)]
     assert!(saved_store.fresh_context_summary().is_some());
-    let journal = std::fs::read(saved_store.journal_path()).unwrap();
+    assert_eq!(
+        journal,
+        std::fs::read(saved_store.journal_path()).unwrap(),
+        "first cold HTTP context read must not change the canonical journal"
+    );
     let via_handle = server
         .context_map_snapshot_for_session_dir(saved_store.session_dir().to_owned(), None)
         .await

@@ -262,7 +262,7 @@ impl AppServerHandle {
     ) -> Result<AppRememberResult> {
         let call = crate::domain::ToolCall::new(
             crate::domain::new_call_id(),
-            "remember_fact",
+            commands::REMEMBER_TOOL,
             serde_json::json!({"kind": kind, "content": content}),
         );
         let result = self.run_tool_call(id, call).await?;
