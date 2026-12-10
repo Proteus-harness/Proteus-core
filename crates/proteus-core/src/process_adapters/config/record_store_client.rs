@@ -83,7 +83,7 @@ impl RecordStoreClient {
         let mut launcher = ProcessComponentLauncher::new(config, binding)?;
         Arc::get_mut(&mut launcher)
             .expect("new launcher")
-            .record_store_control = private_control.then_some(format);
+            .private_store_control = private_control.then_some(format.worker_control());
         let config = launcher.export(SLOT, module_id)?;
         Ok(Self {
             client: ProcessExportClient::connect(SLOT, CONTRACT_VERSION, config, &root, 3000)?,

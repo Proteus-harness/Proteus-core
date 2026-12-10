@@ -27,6 +27,10 @@ const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 30_000;
 mod record_store_client;
 #[cfg(unix)]
 pub(crate) use record_store_client::RecordStoreClient;
+#[cfg(unix)]
+mod conversation_client;
+#[cfg(unix)]
+pub use conversation_client::ConversationClient;
 #[cfg(all(test, unix))]
 mod record_store_integration;
 
@@ -292,7 +296,7 @@ pub(crate) struct ProcessComponentLauncher {
     binding: ProcessComponentBinding,
     brokers: Mutex<HashMap<PathBuf, ComponentEntry>>,
     #[cfg(unix)]
-    record_store_control: Option<proteus_contracts::record_store::RecordStoreFormat>,
+    private_store_control: Option<&'static str>,
 }
 
 enum ComponentEntry {
@@ -346,7 +350,7 @@ impl ProcessComponentLauncher {
             binding,
             brokers: Mutex::new(HashMap::new()),
             #[cfg(unix)]
-            record_store_control: None,
+            private_store_control: None,
         }))
     }
 
@@ -400,8 +404,8 @@ impl ProcessComponentLauncher {
     fn start_broker(&self, workspace: &Path) -> Result<ComponentBroker> {
         let process = self.config.process_spec(workspace)?;
         #[cfg(unix)]
-        let process = if let Some(format) = self.record_store_control {
-            process.env(INTERNAL_WORKER_ENV, format.worker_control())
+        let process = if let Some(control) = self.private_store_control {
+            process.env(INTERNAL_WORKER_ENV, control)
         } else {
             process
         };

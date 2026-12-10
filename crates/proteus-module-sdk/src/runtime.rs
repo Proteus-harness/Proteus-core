@@ -38,6 +38,7 @@ const MAX_ACTIVE_INVOCATIONS: usize = 32;
 enum WorkerContract {
     Standard,
     RecordStore(record_store::RecordStoreFormat),
+    Conversation,
     #[cfg(feature = "local-aggregate-lab")]
     LocalAggregate,
 }
@@ -52,6 +53,11 @@ impl WorkerContract {
                 Some(&record_store::AUTHORITY)
             }
             Self::RecordStore(_) => None,
+            Self::Conversation => {
+                let authority = &record_store::conversation::AUTHORITY;
+                (slot == authority.slot && version == authority.contract_version)
+                    .then_some(authority)
+            }
             #[cfg(feature = "local-aggregate-lab")]
             Self::LocalAggregate => {
                 let authority = &proteus_contracts::aggregate_lab::AUTHORITY;
@@ -134,6 +140,28 @@ pub fn run_jsonl_execution_log(
 ) -> Result<()> {
     run_fixed_execution_log(
         record_store::RecordStoreFormat::JsonlExecutionLogV1,
+        factory,
+    )
+}
+
+/// Start the exact callback-free conversation writer selected by the host.
+#[doc(hidden)]
+pub fn run_conversation_store(
+    factory: impl Fn(ProcessComponentExportInitialize) -> Result<Box<dyn Export>>,
+) -> Result<()> {
+    let control = std::env::var_os(record_store::INTERNAL_WORKER_ENV);
+    anyhow::ensure!(
+        control.as_deref()
+            == Some(std::ffi::OsStr::new(
+                record_store::conversation::WORKER_CONTROL
+            )),
+        "conversation worker requires its exact private launch mode"
+    );
+    serve_worker(
+        std::io::BufReader::new(std::io::stdin()),
+        std::io::stdout(),
+        ComponentTransportConfig::from_environment()?,
+        WorkerContract::Conversation,
         factory,
     )
 }
@@ -609,6 +637,17 @@ fn validate_initialize(
                         .and_then(|v| record_store::RecordStoreFormat::deserialize(v).ok()) == Some(format)),
             "record store worker requires one exact callback-free export"
         );
+    }
+    if contract == WorkerContract::Conversation {
+        let [export] = &binding.exports[..] else {
+            bail!("conversation worker requires exactly one export");
+        };
+        anyhow::ensure!(
+            export.module_id == record_store::conversation::MODULE_ID
+                && export.host_features.is_empty(),
+            "conversation worker requires the exact callback-free export"
+        );
+        record_store::conversation::Launch::deserialize(&export.module_config)?.validate()?;
     }
     #[cfg(feature = "local-aggregate-lab")]
     if contract == WorkerContract::LocalAggregate {

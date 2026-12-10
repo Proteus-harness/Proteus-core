@@ -1,5 +1,7 @@
 //! Compiled host-only acceptance contract; not part of the standard slot catalog.
 #[doc(hidden)]
+pub mod conversation;
+#[doc(hidden)]
 pub mod execution_log;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;

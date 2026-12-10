@@ -20,6 +20,9 @@ pub use mcp::mcp_server_process_spec;
 
 pub(crate) use client::*;
 #[cfg(unix)]
+#[doc(hidden)]
+pub use config::ConversationClient;
+#[cfg(unix)]
 pub(crate) use config::RecordStoreClient;
 pub(crate) use config::{ProcessComponentLauncher, ProcessExportConfig};
 pub(crate) use context::*;

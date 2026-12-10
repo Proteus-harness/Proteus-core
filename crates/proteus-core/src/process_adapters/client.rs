@@ -242,6 +242,16 @@ impl ProcessExportClient {
         &self.module_id
     }
 
+    #[cfg(unix)]
+    pub(super) fn pinned_generation(&self) -> Result<u64> {
+        let snapshot = self.broker.snapshot()?;
+        anyhow::ensure!(
+            snapshot.pid.is_some(),
+            "process worker exited during admission"
+        );
+        Ok(snapshot.generation)
+    }
+
     pub(super) async fn invoke_for_generation<P: Serialize, R: DeserializeOwned>(
         &self,
         generation: u64,
