@@ -12,6 +12,24 @@ use crate::{
     process_adapters::{ProcessComponentLauncher, ProcessContextProvider, ProcessExportConfig},
 };
 
+/// The settings catalog describes tools; execution keeps the complete ToolSpec.
+#[derive(Debug, Clone)]
+pub(crate) struct ToolListing {
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) safety: crate::domain::ToolSafety,
+}
+
+impl From<crate::domain::ToolSpec> for ToolListing {
+    fn from(spec: crate::domain::ToolSpec) -> Self {
+        Self {
+            name: spec.name,
+            description: spec.description,
+            safety: spec.safety,
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ModuleCatalogEntrySummary {
     pub slot: String,

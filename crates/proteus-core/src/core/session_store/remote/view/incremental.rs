@@ -29,13 +29,12 @@ impl RemoteSessionStore {
         let source = RemoteCacheSource::from_cursor(cursor.clone());
         let baseline = read.take_prefix_history_fingerprints();
         let (mut snapshot, state) = read.into_parts();
-        if let (true, Some(previous), Some(baseline)) =
-            (prefix_matches, previous, baseline.as_deref())
+        if let (true, Some(previous), Some(baseline)) = (prefix_matches, previous, baseline)
             && baseline.len() == previous.conversation.rows
             && let Some(suffix) = append_renderer(
                 &mut snapshot,
                 previous.cursor.as_ref().expect("filtered cursor"),
-                baseline,
+                &baseline,
                 state.conversation.messages.len(),
             )?
             && state
@@ -45,6 +44,8 @@ impl RemoteSessionStore {
                 .checked_sub(previous.conversation.rows)
                 == Some(suffix.conversation_appended)
         {
+            #[cfg(feature = "memory-diagnostics")]
+            let transcript_appended = suffix.transcript.len();
             let publish = || {
                 // This decoded header is local to publication; fallback reloads
                 // the current HEAD instead of reusing the previous value.
@@ -54,7 +55,7 @@ impl RemoteSessionStore {
                 let previous_source = std::mem::replace(&mut next.source, source.clone());
                 let common_prefix = next.transcript.rows;
                 next.summary = cache::summary(self, &state.conversation.messages).ok()?;
-                next.prefix = display_prefix(&mut snapshot, &state.conversation.messages)
+                next.prefix = display_prefix(&mut snapshot, &state.conversation.messages, baseline)
                     .ok()
                     .and_then(|index| cache::write_prefix(self, &source, &index));
                 next.revision = state.conversation.revision.history_revision;
@@ -76,7 +77,11 @@ impl RemoteSessionStore {
                     common_prefix,
                 });
                 cache::update_tools(self, &source, &mut next.tools, &suffix.transcript)?;
+                // A failed publish or read-back renders the validated snapshot,
+                // not this suffix. Keep neither the rows nor two page indexes.
+                drop(suffix.transcript);
                 cache::publish(self, &next)?;
+                drop(next);
                 cache::load_published_view(self, &source)
             };
             if let Some(view) = publish() {
@@ -85,17 +90,16 @@ impl RemoteSessionStore {
                     "read_view.incremental.append_saved",
                     &[
                         ("conversation_appended", suffix.conversation_appended),
-                        ("transcript_appended", suffix.transcript.len()),
+                        ("transcript_appended", transcript_appended),
                     ],
                 );
                 return Ok(view);
             }
         }
-        drop(baseline);
         #[cfg(feature = "memory-diagnostics")]
         crate::memory_diagnostics::point("read_view.incremental.full_fallback", &[]);
         let transcript = full_renderer(&mut snapshot)?;
-        let prefix = display_prefix(&mut snapshot, &state.conversation.messages)?;
+        let prefix = display_prefix(&mut snapshot, &state.conversation.messages, Vec::new())?;
         let model = SessionReadModel {
             summary: cache::summary(self, &state.conversation.messages)?,
             conversation: ConversationSnapshot {
@@ -107,17 +111,24 @@ impl RemoteSessionStore {
             usage: state.usage,
             prefix: Some(prefix),
         };
-        if cache::save_model(self, &source, &model, Some(&cursor)).is_some()
-            && let Some(view) = cache::load_published_view(self, &source)
-        {
+        let saved = cache::save_model(self, &source, &model, Some(&cursor)).is_some();
+        let fallback = model.into_unpaged_view();
+        if saved && let Some(view) = cache::load_published_view(self, &source) {
             return Ok(view);
         }
-        // A failed/displaced cache is never substituted for this validated view.
-        Ok(SessionReadView {
-            summary: model.summary,
-            revision: model.conversation.revision,
-            transcript: model.transcript,
+        Ok(fallback)
+    }
+}
+
+impl SessionReadModel {
+    /// Keep the validated fallback, not its canonical history and cache indexes,
+    /// while reading the freshly published tail from storage.
+    fn into_unpaged_view(self) -> SessionReadView {
+        SessionReadView {
+            summary: self.summary,
+            revision: self.conversation.revision,
+            transcript: self.transcript,
             cursor: None,
-        })
+        }
     }
 }

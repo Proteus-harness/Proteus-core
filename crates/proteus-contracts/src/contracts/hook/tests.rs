@@ -250,16 +250,12 @@ fn model_context_cannot_rewrite_existing_canonical_part() {
     changed.parts[0].payload = crate::model_standard::ContentPart::Text {
         text: "rewritten".into(),
     };
-    assert!(
-        apply_hook_response(
-            &event,
-            &HookResponse::ModelContext {
-                messages: vec![changed],
-                instructions: vec![]
-            }
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("immutable part")
-    );
+    let response = HookResponse::ModelContext {
+        messages: vec![changed],
+        instructions: vec![],
+    };
+    let applied = apply_hook_response(&event, &response).unwrap_err();
+    assert!(applied.to_string().contains("immutable part"));
+    let checked = validate_hook_response_owned(event, &response).unwrap_err();
+    assert_eq!(checked.to_string(), applied.to_string());
 }

@@ -342,7 +342,7 @@ pub(super) fn decode_with_shared(
                     .trace
                     .pointer_mut(trace_path)
                     .expect("checked shared trace slot") =
-                    shared.expanded(path).expect("checked shared trace path");
+                    shared.expanded(path)?.expect("checked shared trace path");
             }
         }
         for reference in compact.references {
@@ -350,7 +350,7 @@ pub(super) fn decode_with_shared(
                 .trace
                 .pointer_mut(&reference.path)
                 .expect("checked target") = shared
-                .expanded(&format!("/messages/{}", reference.index))
+                .expanded(&format!("/messages/{}", reference.index))?
                 .unwrap_or_else(|| compact.messages[reference.index].clone());
         }
         let restored = restore_shared_fields(

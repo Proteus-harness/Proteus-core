@@ -56,6 +56,12 @@ impl JournalValidationState {
         {
             self.require_new_record_id(&record)?;
             self.validate_history_mutation(&record, mutation, Some(&record))?;
+            // Origins are needed for block validation, but never for indexing ids
+            // or for the observer, which receives only the canonical journal DTO.
+            let record = record.into_record();
+            let JournalEntry::HistoryMutated(mutation) = &record.entry else {
+                unreachable!("validated history mutation");
+            };
             let replace = mutation.mutation == HistoryMutationKind::Replace;
             if replace {
                 self.prepare_history_replacement(mutation)?;
@@ -70,7 +76,7 @@ impl JournalValidationState {
             }
             self.finish_history_mutation(&record, mutation);
             observe(&record);
-            let JournalEntry::HistoryMutated(mutation) = record.into_record().entry else {
+            let JournalEntry::HistoryMutated(mutation) = record.entry else {
                 unreachable!("validated history mutation");
             };
             if replace || self.history.is_empty() {
@@ -80,6 +86,7 @@ impl JournalValidationState {
             }
         } else {
             self.apply_with_blocks(&record, Some(&record))?;
+            let record = record.into_record();
             observe(&record);
         }
         *expected_seq = expected_seq.saturating_add(1);

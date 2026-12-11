@@ -228,12 +228,12 @@ impl RemoteSessionStore {
     }
 
     pub(crate) fn load_validated_records(&self) -> Result<Vec<JournalRecord>> {
-        let (snapshot, records) = self.snapshot_records()?;
+        // All canonical pages are owned; the worker no longer needs a pinned reader.
+        let records = self.load_records()?;
         proteus_session_semantics::JournalValidationState::validate_records(
             self.session_id(),
             &records,
         )?;
-        drop(snapshot);
         Ok(records)
     }
 
@@ -248,9 +248,11 @@ impl RemoteSessionStore {
         proteus_contracts::contracts::StorageSnapshot,
     )> {
         let (snapshot, records) = self.snapshot_records()?;
+        let descriptor = snapshot.descriptor().clone();
+        drop(snapshot);
         let projection =
             proteus_session_semantics::JournalProjection::build(self.session_id(), records)?;
-        Ok((projection, snapshot.descriptor().clone()))
+        Ok((projection, descriptor))
     }
 
     pub async fn append_history(

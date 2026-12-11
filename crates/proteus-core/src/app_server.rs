@@ -434,13 +434,13 @@ impl AppServerHandle {
         };
         #[cfg(unix)]
         if let Some((store, revision)) = self.archived_source(&parts.history)? {
+            // The named archive supplies the completed page. Keep only the live
+            // tail so a concurrent refresh can release the old page during I/O.
+            let tail = parts.into_rows_after(ARCHIVED_TRANSCRIPT_TAIL);
             let rows = tokio::task::spawn_blocking(move || {
                 read_model::transcript_at_revision(&store, &revision)
             })
             .await??;
-            // Release the captured view before encoding. Keep the short live
-            // tail separate so /history never grows the entire archived array.
-            let tail = parts.into_rows_after(ARCHIVED_TRANSCRIPT_TAIL);
             return Ok(FullTranscript::Archived { rows, tail });
         }
         Ok(FullTranscript::Resident(parts))

@@ -16,7 +16,8 @@ from typing import Callable
 
 MEMORY_KEYS = ("Rss", "Pss", "SwapPss", "Private_Clean", "Private_Dirty")
 PSS_TYPES = ("Pss_Anon", "Pss_File", "Pss_Shmem")
-ROLLUP_KEYS = MEMORY_KEYS + PSS_TYPES
+OPTIONAL_ROLLUP_KEYS = PSS_TYPES + ("Shared_Clean",)
+ROLLUP_KEYS = MEMORY_KEYS + OPTIONAL_ROLLUP_KEYS
 IO_KEYS = ("rchar", "wchar", "syscr", "syscw", "read_bytes", "write_bytes", "cancelled_write_bytes")
 COUNTERS = ("cpu_ticks", "minor_faults", "major_faults") + IO_KEYS
 # Keep executable identity for Extensions' retired-process check and preserve
@@ -221,6 +222,8 @@ class Tree:
         # members have no trustworthy memory row or observed per-role group.
         result["memory_unobserved_owned"] = unobserved_owned
         if unobserved_owned:
+            # This process was not classified, so no whole-tree clean-sharing sum is known.
+            result["shared_clean_kib"] = None
             result["memory_incomplete_pids"].extend(item["pid"] for item in unobserved_owned)
             result["memory_incomplete_pids"].sort()
         for key in self.peaks:
@@ -245,7 +248,7 @@ class Tree:
             # Older kernels may omit these fields. A partial sum would make
             # changed process coverage look like a change in resident memory.
             **{field.lower() + "_kib": total(field) if all(field in row for row in rows) else None
-               for field in PSS_TYPES},
+               for field in OPTIONAL_ROLLUP_KEYS},
             "memory_incomplete_pids": [row["pid"] for row in rows
                                        if any(row.get(field) is None for field in MEMORY_KEYS)],
         }

@@ -89,7 +89,15 @@ fn project(
             JournalEntry::ContextRequestRecorded(_) | JournalEntry::ContextResponseRecorded(_) => {
                 return false;
             }
-            JournalEntry::HistoryMutated(history) if history.compaction.is_none() => return false,
+            JournalEntry::HistoryMutated(history) => {
+                if !selected || history.compaction.is_none() {
+                    return false;
+                }
+                // The detail step consumes only the report and revision. Release
+                // the validated checkpoint's model history and bindings now.
+                history.messages = Vec::new();
+                history.tool_results = Vec::new();
+            }
             JournalEntry::TurnOpened(opened) => {
                 unsettled_indices.insert(turn_id, turns.len());
                 if missing_requested == Some(turn_id) {

@@ -62,6 +62,36 @@ pub(super) fn json(
     Ok(())
 }
 
+#[derive(PartialEq)]
+enum ModeField<'a> {
+    Text(&'a str),
+    List(&'a [String]),
+}
+
+fn mode_fields(
+    mode: &crate::domain::BehaviorModeDefinition,
+) -> [(&'static str, Option<ModeField<'_>>); 5] {
+    use ModeField::{List, Text};
+    // Adding a source field must also decide how the TOML editor treats it.
+    let crate::domain::BehaviorModeDefinition {
+        title,
+        instructions,
+        tools,
+        hooks,
+        permission_mode,
+    } = mode;
+    [
+        ("title", title.as_deref().map(Text)),
+        ("instructions", instructions.as_deref().map(Text)),
+        ("tools", tools.as_deref().map(List)),
+        ("hooks", hooks.as_deref().map(List)),
+        (
+            "permission_mode",
+            permission_mode.map(|mode| Text(mode.as_str())),
+        ),
+    ]
+}
+
 pub(super) fn toml(
     source: &mut toml_edit::DocumentMut,
     modes: &Definitions,
@@ -102,28 +132,26 @@ pub(super) fn toml(
             .get_mut(name)
             .and_then(toml_edit::Item::as_table_like_mut)
             .context("mode definition must be a table")?;
-        let before = old
-            .map(serde_json::to_value)
-            .transpose()?
-            .unwrap_or_else(|| serde_json::json!({}));
-        let after = serde_json::to_value(definition)?;
-        for key in ["title", "instructions", "tools", "hooks", "permission_mode"] {
-            if before.get(key) == after.get(key) {
+        let empty = Default::default();
+        for ((key, next), (_, before)) in mode_fields(definition)
+            .into_iter()
+            .zip(mode_fields(old.unwrap_or(&empty)))
+        {
+            if next == before {
                 continue;
             }
-            let Some(value) = after.get(key) else {
+            let Some(value) = next else {
                 table.remove(key);
                 continue;
             };
             let next = match value {
-                Value::String(value) => toml_edit::value(value.clone()),
-                Value::Array(values) => toml_edit::value(
-                    values
+                ModeField::Text(text) => toml_edit::value(text),
+                ModeField::List(items) => toml_edit::value(
+                    items
                         .iter()
-                        .map(|v| v.as_str().unwrap())
+                        .map(String::as_str)
                         .collect::<toml_edit::Array>(),
                 ),
-                _ => unreachable!("behavior definition fields are strings or string lists"),
             };
             super::persistence::assign_toml_field(table, key, next);
         }

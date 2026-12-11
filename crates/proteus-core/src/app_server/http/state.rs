@@ -32,9 +32,9 @@ pub(super) struct HttpAppState {
     // Only operations on the same session must wait for terminal settlement.
     // Owners/waiters keep gates alive; the registry keeps only weak references.
     session_lifecycle: Arc<StdMutex<PathGates>>,
-    pub(super) session_servers: Arc<Mutex<HashMap<PathBuf, AppServerHandle>>>,
+    pub(super) session_servers: Arc<Mutex<HashMap<Arc<Path>, AppServerHandle>>>,
     activity_events: broadcast::Sender<Arc<PublishedActivity>>,
-    watched_sessions: Arc<StdMutex<HashSet<PathBuf>>>,
+    watched_sessions: Arc<StdMutex<HashSet<Arc<Path>>>>,
     pub(super) shutdown: broadcast::Sender<()>,
     pub(super) security: HttpSecurity,
 }
@@ -76,7 +76,10 @@ impl HttpAppState {
         };
         let observers =
             crate::domain_observers::DomainObservers::from_config(&launch.config, &launch.cwd)?;
-        let key = launch.initial_session_dir.clone().map(session_key);
+        let key = launch
+            .initial_session_dir
+            .as_deref()
+            .map(|dir| Arc::<Path>::from(session_key_ref(dir).as_ref()));
         let mut session_servers = HashMap::new();
         if let Some(key) = &key {
             session_servers.insert(key.clone(), server.clone());
@@ -117,7 +120,7 @@ impl HttpAppState {
 
     pub(super) async fn remember_server(&self, server: AppServerHandle) {
         if let Some(session_dir) = server.session_dir_path() {
-            let key = session_key(session_dir.clone());
+            let key = Arc::<Path>::from(session_key(session_dir));
             self.session_servers
                 .lock()
                 .await
@@ -133,7 +136,7 @@ impl HttpAppState {
         let key = session_key(path.clone());
         {
             let servers = self.session_servers.lock().await;
-            if servers.contains_key(&key) {
+            if servers.contains_key(key.as_path()) {
                 return Ok(key);
             }
             // The journal locator is a compatibility alias, not a registry key.
@@ -143,7 +146,7 @@ impl HttpAppState {
                     .session_store()
                     .is_some_and(|store| session_key(store.journal_path()) == key)
                 {
-                    return Ok(dir.clone());
+                    return Ok(dir.to_path_buf());
                 }
             }
         }
@@ -168,8 +171,8 @@ impl HttpAppState {
         self.watched_sessions
             .lock()
             .expect("session watcher lock")
-            .remove(&key);
-        self.session_servers.lock().await.remove(&key)
+            .remove(key.as_path());
+        self.session_servers.lock().await.remove(key.as_path())
     }
 
     pub(super) async fn server_for_session_dir(
@@ -212,7 +215,7 @@ impl HttpAppState {
 
     // The watcher follows the registered key, not a new resolution of the
     // caller's locator. Activity and retirement use this same registry entry.
-    fn watch_server(&self, server: &AppServerHandle, session_dir: PathBuf) {
+    fn watch_server(&self, server: &AppServerHandle, session_dir: Arc<Path>) {
         {
             let mut watched = self
                 .watched_sessions
@@ -233,7 +236,7 @@ impl HttpAppState {
                 let registry = registry.upgrade()?;
                 let servers = registry.lock().await;
                 servers
-                    .get(&session_dir)
+                    .get(session_dir.as_ref())
                     .filter(|server| Arc::as_ptr(&server.inner) == watched.as_ptr())
                     .cloned()
             };
@@ -281,7 +284,7 @@ impl HttpAppState {
                             let Some(server) = registered_server().await else {
                                 break;
                             };
-                            publish_activity(&activity, &server, session_dir.clone()).await;
+                            publish_activity(&activity, &server, session_dir.to_path_buf()).await;
                         }
                         if stop {
                             break;

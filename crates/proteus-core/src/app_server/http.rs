@@ -197,9 +197,16 @@ where
         let mut response = if let Some(id) = path.strip_prefix("/executions/") {
             executions::get(&state, id).await
         } else {
-            reads::route_get(&state, &path, query.as_deref()).await
+            reads::route_get(&state, &path, query.as_deref(), request.headers()).await
         };
         add_cors_headers(&mut response, cors_origin.as_ref());
+        if path == "/workspace/commit" {
+            // Both forms vary; append after CORS has installed Vary: Origin.
+            response.headers_mut().append(
+                hyper::header::VARY,
+                hyper::header::HeaderValue::from_static("x-proteus-commit-view"),
+            );
+        }
         return Ok(response);
     }
 

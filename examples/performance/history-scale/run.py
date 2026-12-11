@@ -52,6 +52,9 @@ def arguments():
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--rounds", type=int, default=3, help="active AgentControl turns per peer")
     parser.add_argument("--idle-seconds", type=float, default=10)
+    parser.add_argument("--restart-head", choices=("observe", "require"),
+                        help="resume-idle only: record synthetic JSONL display HEAD before each launch; "
+                             "require an absent first HEAD and a source-bound published restart HEAD")
     parser.add_argument("--text-repeats", type=int, default=4)
     parser.add_argument("--seed-model-requests", type=int, default=0,
                         help="resume-idle only: typed auxiliary requests stored without adding display rows")
@@ -65,6 +68,8 @@ def arguments():
     parser.add_argument("--timeout", type=float, default=600)
     parser.add_argument("--max-pss-mib", type=int, default=6144)
     args = parser.parse_args()
+    if args.restart_head and args.mode != "resume-idle":
+        parser.error("--restart-head is only supported for read-only resume-idle")
     if args.link_fixtures and args.mode != "resume-idle":
         parser.error("--link-fixtures is allowed only for read-only resume-idle")
     if not (0 <= args.seed_model_requests <= 128 and 0 <= args.request_payload_kib <= 8192
@@ -98,6 +103,29 @@ def arguments():
     return args
 
 
+def measurement_source_hashes(mode):
+    # Hash the local code used to produce and verify this workload, not adjacent
+    # offline analyzers/tests. The binary identities are recorded separately.
+    names = ['run.py', 'fixtures.py', 'journal.py', 'verify.py', 'measurement.py',
+             'active.py', 'launcher.py', '../common/proc_sampler.py']
+    names += ['ui_probe.py', '../multi-agent/driver.rs'] if mode == 'agent-control' else ['resume_idle.py']
+    paths = sorted((HERE / name).resolve() for name in names)
+    return {str(path.relative_to(ROOT)): digest(path) for path in paths}
+
+
+def binary_generation(path):
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def verify_binary_generations(args, expected):
+    # A byte-identical replacement still has different mapped pages. An old
+    # executable can be reported by /proc as a deleted or renamed path.
+    for name, generation in expected.items():
+        if binary_generation(getattr(args, name)) != generation:
+            raise RuntimeError(f"measured executable changed during benchmark: {name}")
+
+
 def main():
     args = arguments()
     args.output.mkdir(parents=True, exist_ok=False)  # Never overwrite evidence.
@@ -115,10 +143,9 @@ def main():
     if args.memory_trace:
         args.env["PROTEUS_MEMORY_TRACE"] = str(args.output / "memory-trace.jsonl")
     names = ["binary", "module", "storage", "seeder"] + (["driver"] if args.mode == "agent-control" else [])
+    generations = {name: binary_generation(getattr(args, name)) for name in names}
     binaries = {name: dict(path=str(getattr(args, name)), sha256=digest(getattr(args, name))) for name in names}
-    sources = {str(path.relative_to(ROOT)): digest(path) for path in sorted(HERE.glob("*.py"))}
-    driver_source = HERE.parent / "multi-agent/driver.rs"
-    sources[str(driver_source.relative_to(ROOT))] = digest(driver_source)
+    sources = measurement_source_hashes(args.mode)
     configuration = {key: str(value) if isinstance(value, Path) else value
                      for key, value in vars(args).items() if key != "env"}
     write_json(args.output / "invocation.json", dict(arguments=configuration, binaries=binaries, sources=sources,
@@ -136,16 +163,26 @@ def main():
                           history_mode="compacted_tail" if args.model_history_rows is not None else "full",
                           peers=args.peers, repeat=repeat, mode=args.mode,
                           path=str(case), status="failed")
+            result["instrumentation"] = "memory-trace" if args.memory_trace else "untraced"
             try:
+                verify_binary_generations(args, generations)
                 manifest = prepare_case(args, fixtures, case, rows)
                 if args.mode == "agent-control" and args.model_history_rows is not None:
                     run_verifier(args, case, [sys.executable, str(HERE / "verify.py"), "preflight", str(case / "manifest.json"),
                                              str(case / "preflight.json")], "preflight")
+                trace_path = args.output / "memory-trace.jsonl"
+                if args.memory_trace:
+                    offset = trace_path.stat().st_size if trace_path.exists() else 0
                 measurement = run(args, case, manifest)
                 run_verifier(args, case, [sys.executable, str(HERE / "verify.py"), "case", str(case / "manifest.json"),
                                          args.mode, str(case / "verification.json")], "verification")
-                result.update(status="passed", measurement=measurement,
-                              verification=json.loads((case / "verification.json").read_text()))
+                result["verification"] = json.loads((case / "verification.json").read_text())
+                if args.memory_trace:
+                    from measurement import memory_trace_receipt
+                    ready = measurement["readiness"] if args.mode == "resume-idle" else None
+                    result["trace_receipt"] = memory_trace_receipt(trace_path, offset, case, ready)
+                verify_binary_generations(args, generations)
+                result.update(status="passed", measurement=measurement)
             except Exception as error:
                 case.mkdir(parents=True, exist_ok=True)
                 (case / "failure.log").write_text(traceback.format_exc())

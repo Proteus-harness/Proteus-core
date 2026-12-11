@@ -108,7 +108,7 @@ impl PreparedSession {
     pub(crate) fn into_startup_view(
         self,
         render: impl FnOnce(&mut RemoteJournalSnapshot) -> Result<DisplayRows>,
-        render_preview: impl FnOnce(&[JournalRecord]) -> Result<Vec<AppTranscriptMessage>>,
+        render_preview: impl FnOnce(Vec<JournalRecord>) -> Vec<AppTranscriptMessage>,
     ) -> Result<(RemoteSessionStore, SessionReadView, Option<DisplayRestore>)> {
         let (view, cached_source) = match self.history {
             PreparedHistory::Validated(read) => (
@@ -118,7 +118,7 @@ impl PreparedSession {
             PreparedHistory::Cached(source, view) => (view, Some(DisplayRestore::Cached(source))),
             PreparedHistory::Preview(records) => {
                 let (count, revision) = preview_history_hint(&records);
-                let transcript = render_preview(&records)?;
+                let transcript = render_preview(records);
                 let view = self.store.preview_view(count, revision, transcript)?;
                 (view, Some(DisplayRestore::Preview))
             }

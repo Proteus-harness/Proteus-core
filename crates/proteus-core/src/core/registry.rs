@@ -46,8 +46,8 @@ pub struct RuntimeRegistry {
     pub tools: ToolRegistry,
     tool_allowlist: Option<std::collections::BTreeSet<String>>,
     /// Description-only inventory, shared cheaply by snapshots of this generation.
-    pub(crate) tool_inventory: Arc<Vec<(crate::contracts::ToolSource, crate::domain::ToolSpec)>>,
-    pub(crate) process_tool_specs: Vec<(crate::contracts::ToolSource, crate::domain::ToolSpec)>,
+    pub(crate) tool_inventory: Arc<Vec<(crate::contracts::ToolSource, super::ToolListing)>>,
+    pub(crate) process_tool_specs: Vec<(crate::contracts::ToolSource, super::ToolListing)>,
     pub policy: Arc<dyn ApprovalPolicy>,
     pub agent_control: Option<Arc<dyn AgentControl>>,
     pub workflow: Arc<dyn Workflow>,
@@ -91,14 +91,23 @@ impl RuntimeRegistry {
     /// Keep only the bound provider alive while reading account metadata.
     pub(crate) fn model_quota(
         &self,
-    ) -> impl Future<Output = Result<Option<crate::contracts::ModelQuotaSnapshot>>> + Send + use<>
+    ) -> impl Future<Output = Result<(Option<crate::contracts::ModelQuotaSnapshot>, bool)>> + Send + use<>
     {
+        // Process factories and their exports share the same launcher. A pinned
+        // provider cannot revive an idle-retirable worker on this metadata path.
+        // Preserve the existing deadline policy for unknown/in-process adapters.
+        let rearm = self
+            .model_config
+            .as_ref()
+            .and_then(|model| self.model_exports.get(&model.provider))
+            .is_none_or(ProcessExportConfig::releases_when_idle);
         let model = self.model_service.clone();
         async move {
-            match model {
-                Some(model) => model.quota().await,
-                None => Ok(None),
-            }
+            let quota = match model {
+                Some(model) => model.quota().await?,
+                None => None,
+            };
+            Ok((quota, rearm))
         }
     }
 
@@ -153,7 +162,7 @@ impl RuntimeRegistry {
     pub(crate) fn cached_model_catalog(
         &self,
         provider: &str,
-    ) -> Option<Option<crate::contracts::ModelCatalog>> {
+    ) -> Option<Option<Arc<crate::contracts::ModelCatalog>>> {
         self.model_exports
             .get(provider)?
             .cached_model_catalog(&self.cwd)
@@ -174,6 +183,14 @@ impl RuntimeRegistry {
         &self,
         provider: &str,
     ) -> Option<crate::contracts::ModelCatalog> {
+        self.last_shared_model_catalog(provider)
+            .map(Arc::unwrap_or_clone)
+    }
+
+    pub(crate) fn last_shared_model_catalog(
+        &self,
+        provider: &str,
+    ) -> Option<Arc<crate::contracts::ModelCatalog>> {
         self.model_exports
             .get(provider)?
             .last_model_catalog(&self.cwd)
@@ -190,17 +207,17 @@ impl RuntimeRegistry {
         provider: &str,
         configured: bool,
         known: impl FnOnce(&crate::contracts::ModelCatalog) -> bool,
-    ) -> Result<Option<crate::contracts::ModelCatalog>> {
-        let catalog = self.last_model_catalog(provider);
+    ) -> Result<Option<Arc<crate::contracts::ModelCatalog>>> {
+        let catalog = self.last_shared_model_catalog(provider);
         // Configured models already have local capability checks. Discovery
         // can run independently of the first selection.
         if configured && catalog.is_none() {
             return Ok(None);
         }
-        if let Some(catalog) = catalog.filter(known) {
+        if let Some(catalog) = catalog.filter(|catalog| known(catalog)) {
             return Ok(Some(catalog));
         }
-        self.interactive_model_catalog().await
+        Ok(self.interactive_model_catalog().await?.map(Arc::new))
     }
 
     pub(crate) async fn release_idle_component_workers(&self) -> Result<usize> {
@@ -353,7 +370,11 @@ impl RuntimeRegistry {
             )?;
         }
 
-        let mut tool_inventory = tools.entries();
+        let mut tool_inventory: Vec<_> = tools
+            .entries()
+            .into_iter()
+            .map(|(source, spec)| (source, super::ToolListing::from(spec)))
+            .collect();
         use crate::contracts::ToolProvider;
         for provided in crate::tools::BuiltinToolProvider::new(vec![
             "request_user_input".into(),
@@ -366,7 +387,7 @@ impl RuntimeRegistry {
                 .iter()
                 .any(|(_, existing)| existing.name == spec.name)
             {
-                tool_inventory.push((provided.source, spec));
+                tool_inventory.push((provided.source, spec.into()));
             }
         }
         for (source, spec) in &surface.process_tool_specs {

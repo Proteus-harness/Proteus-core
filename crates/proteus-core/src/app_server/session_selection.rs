@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     core::{AgentRuntime, AppConfig, config_store_root},
-    digest_hex::{json_sha256_hex, sha256},
+    digest_hex::json_sha256_hex,
     domain::{ModelRef, ReasoningConfig},
 };
 
@@ -125,7 +125,7 @@ fn last_path(config: &AppConfig, path: &Path) -> Result<PathBuf> {
     // Exactly one value file per profile/provider alias. Route revisions affect
     // the binding stored inside, never create a growing file for each edit.
     profile_preference_path(
-        config,
+        &config.profile.name,
         path,
         "model-selections",
         config.active_provider.as_deref(),
@@ -133,15 +133,15 @@ fn last_path(config: &AppConfig, path: &Path) -> Result<PathBuf> {
 }
 
 pub(super) fn profile_preference_path(
-    config: &AppConfig,
+    profile_name: &str,
     path: &Path,
     directory: &str,
     provider_alias: Option<&str>,
 ) -> Result<PathBuf> {
-    let key = serde_json::to_vec(&(resolved_path(path)?, &config.profile.name, provider_alias))?;
+    let key = json_sha256_hex(&(resolved_path(path)?, profile_name, provider_alias))?;
     Ok(config_store_root(path)
         .join(directory)
-        .join(format!("{}.json", sha256(&key))))
+        .join(format!("{key}.json")))
 }
 
 pub(super) fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>> {

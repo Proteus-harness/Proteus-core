@@ -531,6 +531,10 @@ impl ProcessExportConfig {
             .expect("SHA-256 digest length"))
     }
 
+    pub(crate) fn releases_when_idle(&self) -> bool {
+        self.launcher.releases_when_idle()
+    }
+
     pub(crate) fn component_id(&self) -> &str {
         self.launcher.component_id()
     }

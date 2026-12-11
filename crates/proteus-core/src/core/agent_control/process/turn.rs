@@ -14,9 +14,9 @@ use super::{
 };
 use crate::{
     contracts::{
-        AgentLifecycleStatus, AgentTurnAttribution, AgentWorkflowContext, ApprovalRequest,
-        ApprovalTransport, EventEmitter, ExecutionAttribution, ExecutionScope, RequestOrigin,
-        ToolExecutionRecorder, UserInputResponse, UserInputTransport,
+        AgentControlRequest, AgentLifecycleStatus, AgentTurnAttribution, AgentWorkflowContext,
+        ApprovalRequest, ApprovalTransport, EventEmitter, ExecutionAttribution, ExecutionScope,
+        RequestOrigin, ToolExecutionRecorder, UserInputResponse, UserInputTransport,
     },
     domain::{AgentOutput, Event, EventContext, EventEnvelope, ThreadId},
 };
@@ -27,8 +27,32 @@ pub(super) enum TurnEnd {
     Interrupted(AgentLifecycleStatus),
 }
 
+/// The recorder can own the parent's full turn history. A peer needs a strong
+/// reference only until its source call and readable session have been linked.
+pub(super) struct SourceCallBinding {
+    call_id: String,
+    recorder: Arc<dyn ToolExecutionRecorder>,
+}
+
+impl SourceCallBinding {
+    pub(super) fn for_request(
+        request: &AgentControlRequest,
+        recorder: &Arc<dyn ToolExecutionRecorder>,
+    ) -> Option<Self> {
+        request
+            .metadata
+            .get("source_call_id")?
+            .as_str()
+            .map(|id| Self {
+                call_id: id.to_owned(),
+                recorder: Arc::clone(recorder),
+            })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct TurnTracker {
+    pub(super) source_binding: Option<SourceCallBinding>,
     pub(super) iterations: u32,
     /// Текст завершённых model-ответов и хвост текущего стрима — единственный
     /// источник partial summary при cancel/timeout.
@@ -136,7 +160,6 @@ pub(super) struct PeerTurnContext {
     events: Arc<EventEmitter>,
     approval: Arc<dyn ApprovalTransport>,
     user_input: Arc<dyn UserInputTransport>,
-    tool_recorder: Arc<dyn ToolExecutionRecorder>,
 }
 
 impl PeerTurnContext {
@@ -147,7 +170,6 @@ impl PeerTurnContext {
             events: ctx.events,
             approval: ctx.execution.approval,
             user_input: ctx.user_input,
-            tool_recorder: ctx.tool_recorder,
         }
     }
 
@@ -163,7 +185,6 @@ pub(super) struct ChildEventForwarder<'a> {
     pub(super) ctx: &'a PeerTurnContext,
     pub(super) child_thread_id: ThreadId,
     pub(super) role: String,
-    pub(super) source_call_id: Option<String>,
     pub(super) source_attribution: ExecutionAttribution,
 }
 
@@ -171,13 +192,13 @@ impl ChildEventForwarder<'_> {
     async fn bind_session(&self, child: &ChildProcess, tracker: &mut TurnTracker) -> Result<()> {
         if !tracker.session_bound {
             if let Some(session) = child.session() {
-                if let Some(source_call_id) = &self.source_call_id {
-                    self.ctx
-                        .tool_recorder
+                if let Some(source) = &tracker.source_binding {
+                    source
+                        .recorder
                         .subagent_session_bound(
                             self.source_attribution,
                             &crate::domain::SubagentSessionBinding {
-                                source_call_id: source_call_id.clone(),
+                                source_call_id: source.call_id.clone(),
                                 child_thread_id: self.child_thread_id,
                                 session_id: session.session_id,
                                 session_dir: session.session_dir.clone(),
@@ -196,6 +217,7 @@ impl ChildEventForwarder<'_> {
                     )
                     .await?;
                 tracker.session_bound = true;
+                tracker.source_binding = None;
             }
         }
         Ok(())
@@ -240,14 +262,13 @@ impl ChildEventForwarder<'_> {
         child: &ChildProcess,
         request: proteus_contracts::app_protocol::AppApprovalRequest,
     ) -> Option<StdioRequest> {
-        let approval_id = request.approval_id.clone();
-        let forwarded = ApprovalRequest::new(
-            request.call.clone(),
-            request.cwd.clone(),
-            request.reason.clone(),
-            request.tool_spec.clone(),
-        )
-        .with_origin(self.origin(child, request.origin));
+        // The parent transport owns the decision payload. The child-only
+        // presentation preview is not needed while waiting for a human reply.
+        let approval_id = request.approval_id;
+        let forwarded =
+            ApprovalRequest::new(request.call, request.cwd, request.reason, request.tool_spec)
+                .with_origin(self.origin(child, request.origin));
+        drop(request.preview);
         let response = tokio::select! {
             response = self.ctx.approval.request_approval(forwarded) => response,
             _ = self.ctx.scope.cancellation.cancelled() => return None,

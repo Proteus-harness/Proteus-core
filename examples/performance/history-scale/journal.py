@@ -61,6 +61,61 @@ def read_blob(session, stored):
     return json.loads(data)
 
 
+def compact_size(value):
+    # Synthetic fixture values use the same compact UTF-8 representation as the writer.
+    return len(json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode())
+
+
+def unpack_messages(session, kind, payload, expanded):
+    """Resolve the two packed locations used by the hook-free history-scale profile."""
+    limit = 64 * 1024 * 1024
+    if type(expanded) is not int or not 0 < expanded <= limit:
+        raise ValueError("invalid expanded canonical payload size")
+    if kind == "history_mutated":
+        parent = payload
+    elif kind == "model_request_recorded":
+        parent = payload["request"]
+    else:
+        raise ValueError(f"unsupported packed history-scale record: {kind}")
+    sequence = parent["messages"]
+    if not isinstance(sequence, dict) or sequence.keys() != {"head", "count", "json_bytes"}:
+        raise ValueError("invalid canonical message sequence descriptor")
+    key, remaining, size = sequence["head"], sequence["count"], sequence["json_bytes"]
+    if (type(size) is not int or not 0 < size <= limit
+            or type(remaining) is not int or not 16 <= remaining <= size // 2
+            or compact_size(payload) - compact_size(sequence) + size != expanded):
+        raise ValueError("canonical message sequence count/size mismatch")
+    groups, actual = [], 2  # brackets around the joined array
+    while remaining:
+        if not isinstance(key, str) or re.fullmatch(r"[0-9a-f]{64}", key) is None:
+            raise ValueError("invalid canonical message node reference")
+        node_path = session / "blobs" / "shared" / (key + ".bin")
+        if not node_path.resolve().is_relative_to(session):
+            raise ValueError("invalid canonical message node path")
+        length = node_path.stat().st_size
+        if length > limit:
+            raise ValueError("invalid canonical message node size/path")
+        with node_path.open("rb") as stream:
+            raw = stream.read(length + 1)
+        if len(raw) != length or hashlib.sha256(raw).hexdigest() != key:
+            raise ValueError("canonical message node hash mismatch")
+        node = json.loads(raw)
+        if (not isinstance(node, dict) or node.keys() - {"previous", "messages"}
+                or not isinstance(node.get("messages"), list)
+                or len(node["messages"]) != (remaining - 1) % 16 + 1):
+            raise ValueError("invalid canonical message node shape/count")
+        group = node["messages"]
+        actual += compact_size(group) - 2 + bool(groups)
+        if actual > size:
+            raise ValueError("canonical message sequence exceeds declared bytes")
+        groups.append(group)
+        remaining -= len(group)
+        key = node.get("previous")
+    if key is not None or actual != size:
+        raise ValueError("canonical message sequence length/bytes mismatch")
+    parent["messages"] = [message for group in reversed(groups) for message in group]
+
+
 def records(session):
     session = Path(session).resolve()
     previous = None
@@ -80,6 +135,8 @@ def records(session):
                 payload = read_blob(session, stored)
             else:
                 raise ValueError("unsupported canonical payload storage")
+            if record.get("message_sequence_bytes") is not None:
+                unpack_messages(session, record["kind"], payload, record["message_sequence_bytes"])
             yield record, payload
 
 

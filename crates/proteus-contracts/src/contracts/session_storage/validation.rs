@@ -409,13 +409,8 @@ impl SessionStorageRequest {
                     )?;
                 }
             }
-            (Self::WriteCache { value, .. }, SessionStorageResponse::CacheWritten { etag }) => {
-                if let Some(etag) = etag {
-                    ensure!(
-                        *etag == storage_value_etag(value)?,
-                        "storage cache ACK differs from the requested projection"
-                    );
-                }
+            (Self::WriteCache { value, .. }, response) => {
+                response.validate_cache_write_ack(|| storage_value_etag(value))?;
             }
             (Self::PutBlob { expected, .. }, SessionStorageResponse::Blob { blob, .. }) => {
                 ensure!(blob == expected, "storage returned another blob")
@@ -454,6 +449,26 @@ impl SessionStorageRequest {
                 SessionStorageResponse::Done,
             ) => {}
             _ => anyhow::bail!("storage response does not match the requested operation"),
+        }
+        Ok(())
+    }
+}
+
+impl SessionStorageResponse {
+    /// Check the response to a source-bound cache write against its canonical digest.
+    /// A stale source does not return an ETag and does not require one to be computed.
+    pub fn validate_cache_write_ack(
+        &self,
+        expected: impl FnOnce() -> Result<String>,
+    ) -> Result<()> {
+        let Self::CacheWritten { etag } = self else {
+            anyhow::bail!("storage response does not match the requested operation");
+        };
+        if let Some(etag) = etag {
+            ensure!(
+                *etag == expected()?,
+                "storage cache ACK differs from the requested projection"
+            );
         }
         Ok(())
     }

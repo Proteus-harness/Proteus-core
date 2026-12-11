@@ -45,7 +45,10 @@ workflow и context. Если `[tools]` уже существует, добав�
 
 ## Проверка Готового Executable
 
-Из корня Core соберите публичный conformance CLI один раз:
+Соберите conformance CLI из корня **Core той сборки, с которой будет работать модуль**.
+Ревизию Core для Desktop указывает поле `sources["Proteus-core"].commit` в
+`release-sources.json`. Это не обязательно та ревизия SDK, из которой
+собран сам модуль: её задаёт `rev` в `Cargo.toml` starter и фиксирует `Cargo.lock`.
 
 ```bash
 cargo build --locked -p proteus-module-sdk --features conformance-cli --bin proteus-component-conformance
@@ -60,5 +63,8 @@ python3 examples/modules/rust-tool/smoke.py \
 пути; соседний checkout Modules не нужен. Отмена, callback routing и
 reentrancy SDK проверяются `cargo test --locked -p proteus-module-sdk`.
 
-Как написать свою реализацию и где проходит публичная граница:
-[руководство SDK](https://github.com/Proteus-harness/Proteus-core/blob/main/docs/guides/rust-module-sdk.md).
+[Руководство SDK](../../../docs/guides/rust-module-sdk.md) описывает этот checkout Core.
+Если вы скопировали starter отдельно, откройте `docs/guides/rust-module-sdk.md`
+на ревизии Core из манифеста вашего релиза; для `--module` укажите путь
+к бинарнику вашей копии. Одинаковый номер alpha не гарантирует одинаковые
+Cargo features: например, `conformance-cli` нужна проверяющему CLI, а не модулю.

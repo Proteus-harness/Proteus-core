@@ -8,8 +8,7 @@ use proteus_contracts::app_protocol::config_builder::{
 
 use crate::{
     contracts::ToolSource,
-    core::{AppConfig, runtime_managed_tool},
-    domain::ToolSpec,
+    core::{AppConfig, ToolListing, runtime_managed_tool},
     tool_diagnostics::tool_safety_label,
 };
 
@@ -17,7 +16,7 @@ use super::{ConfigBuilderTool, ConfigBuilderWarning};
 
 struct PendingTool<'a> {
     source: &'a ToolSource,
-    spec: &'a ToolSpec,
+    spec: &'a ToolListing,
     enabled: bool,
     runtime_managed: bool,
 }
@@ -25,7 +24,7 @@ struct PendingTool<'a> {
 impl<'a> PendingTool<'a> {
     fn new(
         source: &'a ToolSource,
-        spec: &'a ToolSpec,
+        spec: &'a ToolListing,
         enabled: bool,
         runtime_managed: bool,
     ) -> Self {
@@ -52,8 +51,8 @@ impl<'a> PendingTool<'a> {
 }
 
 pub(super) fn builder_tools(
-    inventory: &[(ToolSource, ToolSpec)],
-    process_tool_specs: &[(ToolSource, ToolSpec)],
+    inventory: &[(ToolSource, ToolListing)],
+    process_tool_specs: &[(ToolSource, ToolListing)],
     enabled_tools: &[String],
 ) -> (Vec<ConfigBuilderTool>, Vec<ConfigBuilderWarning>) {
     // Most profiles are cheaper to scan. For large inventories, also give
@@ -218,15 +217,15 @@ mod tests {
         let registered = source("team/shared", "text");
         let candidate = source("team", "shared/text");
         assert_eq!(registered.label(), candidate.label());
-        let spec = ToolSpec::new(
+        let spec = crate::domain::ToolSpec::new(
             "fixture",
             "inert metadata",
             serde_json::json!({}),
             crate::domain::ToolSafety::ReadOnly,
         );
         let (_, warnings) = builder_tools(
-            &[(registered, spec.clone())],
-            &[(candidate, spec)],
+            &[(registered, spec.clone().into())],
+            &[(candidate, spec.into())],
             &["fixture".into()],
         );
         assert_eq!(warnings.len(), 1);

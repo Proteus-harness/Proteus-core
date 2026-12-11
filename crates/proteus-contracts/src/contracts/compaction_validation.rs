@@ -61,6 +61,20 @@ pub(super) fn validate_material<'a>(
             original_users.insert(message.id);
         }
     }
+    // For unchanged, equal material, source index cardinalities prove both
+    // output identities are unique. Collisions keep the detailed checks below,
+    // including their first-message/last-part error precedence.
+    if !output.changed
+        && original_messages.len() == output.messages.len()
+        && original_parts.len()
+            == output
+                .messages
+                .iter()
+                .map(|message| message.parts.len())
+                .sum::<usize>()
+    {
+        return Ok(());
+    }
     let mut output_part_ids = HashSet::with_capacity(output.messages.len());
     let mut output_ids = HashSet::with_capacity(output.messages.len());
     let mut compacted_users = HashSet::new();
@@ -148,6 +162,21 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("duplicated a canonical part identity")
+        );
+    }
+
+    #[test]
+    fn unchanged_shadowed_part_keeps_the_original_identity_error() {
+        let first = CanonicalMessage::text(MessageRole::User, "first");
+        let mut second = CanonicalMessage::text(MessageRole::User, "second");
+        second.parts[0].part_id = first.parts[0].part_id;
+        let input = ContextPreparationInput::new(vec![first, second], None);
+        let output = ContextPreparationOutput::unchanged(input.messages.clone());
+        assert_eq!(
+            validate_context_preparation_output(&input, &output)
+                .unwrap_err()
+                .to_string(),
+            "context preparation changed content under an existing part identity"
         );
     }
 

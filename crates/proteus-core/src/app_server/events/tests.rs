@@ -261,7 +261,7 @@ fn late_child_refresh_cannot_publish_a_new_active_turn_as_completed_history() {
             "still streaming",
         )]);
     events
-        .refresh_idle_history(&baseline, partial.into())
+        .refresh_idle_history(&Arc::downgrade(&baseline), partial.into())
         .unwrap();
     assert!(Arc::ptr_eq(&events.completed_history().unwrap(), &baseline));
     assert!(events.session_snapshot().unwrap().transcript.is_empty());
@@ -357,7 +357,7 @@ async fn subscription_snapshot_covers_buffered_events_and_recovers_after_overflo
 #[tokio::test]
 async fn reconnect_snapshot_replaces_live_progress_with_committed_transcript_once() {
     let (events, _) = test_event_channel(8);
-    let stale_refresh = events.completed_history().unwrap();
+    let stale_refresh = events.completed_history_identity().unwrap();
     let sink = RuntimeEventSink::default();
     assert!(sink.0.set(events.clone()).is_ok());
     let context = EventContext::new(
@@ -396,6 +396,10 @@ async fn reconnect_snapshot_replaces_live_progress_with_committed_transcript_onc
         )]);
     events.finish_progress(Ok(committed.into()));
     events.publish_snapshot().unwrap();
+    assert!(
+        stale_refresh.upgrade().is_none(),
+        "obsolete refresh retained its rows"
+    );
     events
         .refresh_history(&stale_refresh, Vec::new().into())
         .unwrap();

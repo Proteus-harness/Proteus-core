@@ -15,7 +15,11 @@ pub(super) fn build_tools(
     warnings: &mut Vec<TopologyWarning>,
 ) -> Vec<ToolTopology> {
     warnings.extend(
-        missing_enabled_tool_messages(config, &registered_tools).map(TopologyWarning::warn),
+        missing_enabled_tool_messages(
+            config,
+            registered_tools.iter().map(|(_, tool)| tool.name.as_str()),
+        )
+        .map(TopologyWarning::warn),
     );
     let mut tools = Vec::with_capacity(registered_tools.len());
     match registered_tools {
@@ -59,7 +63,7 @@ fn project_tool(config: &AppConfig, source: &ToolSource, spec: Cow<'_, ToolSpec>
 
 pub(crate) fn missing_enabled_tool_messages<'a>(
     config: &'a AppConfig,
-    tools: &'a [(ToolSource, ToolSpec)],
+    tool_names: impl Iterator<Item = &'a str>,
 ) -> impl Iterator<Item = String> + 'a {
     let enabled = config
         .tools
@@ -67,10 +71,7 @@ pub(crate) fn missing_enabled_tool_messages<'a>(
         .iter()
         .map(String::as_str)
         .collect::<BTreeSet<_>>();
-    let known = tools
-        .iter()
-        .map(|(_, spec)| spec.name.as_str())
-        .collect::<BTreeSet<_>>();
+    let known = tool_names.collect::<BTreeSet<_>>();
     enabled.into_iter().filter_map(move |name| {
         (!known.contains(name))
             .then(|| format!("tools.enabled contains {name}, but no registered tool provides it"))

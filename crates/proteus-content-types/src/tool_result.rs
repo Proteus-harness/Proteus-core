@@ -113,16 +113,41 @@ impl ToolResult {
             item => Cow::Owned(item.to_string()),
         });
         // Short structured results don't need a heap-backed scratch list.
-        // Longer results keep the exact-size join.
+        // Longer results join incrementally.
         match (items.next(), items.next(), items.next()) {
             (None, _, _) => self.empty_status().to_owned(),
             (Some(only), None, _) => only.into_owned().into_boxed_str().into_string(),
             (Some(first), Some(second), None) => [first, second].join("\n"),
-            (Some(first), Some(second), Some(third)) => [first, second, third]
-                .into_iter()
-                .chain(items)
-                .collect::<Vec<_>>()
-                .join("\n"),
+            (Some(first), Some(second), Some(third)) => {
+                // Text is already sized. Do not retain all formatted JSON/media pieces
+                // just to determine the capacity of the joined result.
+                let known = self
+                    .display_items()
+                    .map(|item| {
+                        1 + match item {
+                            ToolDisplayItem::Text(text) => text.len(),
+                            ToolDisplayItem::Json(serde_json::Value::String(text)) => {
+                                2 + text.len()
+                            }
+                            ToolDisplayItem::Media(kind, mime) => {
+                                "[ tool content: ]".len() + kind.len() + mime.len()
+                            }
+                            ToolDisplayItem::Json(_) => 0,
+                        }
+                    })
+                    .sum::<usize>()
+                    - 1;
+                let mut text =
+                    String::with_capacity(known.max(first.len() + second.len() + third.len() + 2));
+                for part in [first, second, third].into_iter().chain(items) {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(&part);
+                }
+                text.shrink_to_fit();
+                text
+            }
         }
     }
 

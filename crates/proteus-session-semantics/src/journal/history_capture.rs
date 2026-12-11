@@ -122,56 +122,53 @@ impl HistoryCapture {
                 calls: Vec::new(),
             });
         }
-        let mut message_ids = history
+        // Only reserved identities and calls from this checkpoint can affect its
+        // validation. Do not build an index of every message and part in the chat.
+        let mut message_ids: HashSet<_> = bindings.iter().map(|b| b.message_id).collect();
+        let mut part_ids: HashSet<_> = bindings.iter().map(|b| b.part_id).collect();
+        let mut pending: HashMap<_, _> = bindings
             .iter()
-            .map(|message| message.id)
-            .collect::<HashSet<_>>();
-        let mut part_ids = history
-            .iter()
-            .flat_map(|message| message.parts.iter().map(|part| part.part_id))
-            .collect::<HashSet<_>>();
-        let mut history_calls = HashMap::new();
-        let mut history_results = HashSet::new();
-        for part in history.iter().flat_map(|message| &message.parts) {
-            match &part.payload {
-                ContentPart::ToolCall { call } => {
-                    // Presence alone would hide ambiguous calls. Only the second
-                    // occurrence matters, so no count or payload copy is needed.
-                    history_calls
-                        .entry(call.id.as_str())
-                        .and_modify(|ambiguous| *ambiguous = true)
-                        .or_insert(false);
+            .map(|b| (b.call_id.as_str(), (0u8, false)))
+            .collect();
+        for message in history {
+            message_ids.remove(&message.id);
+            for part in &message.parts {
+                part_ids.remove(&part.part_id);
+                match &part.payload {
+                    ContentPart::ToolCall { call } => {
+                        if let Some((count, _)) = pending.get_mut(call.id.as_str()) {
+                            *count = count.saturating_add(1);
+                        }
+                    }
+                    ContentPart::ToolResult { result } => {
+                        if let Some((_, recorded)) = pending.get_mut(result.call_id.as_str()) {
+                            *recorded = true;
+                        }
+                    }
+                    _ => {}
                 }
-                ContentPart::ToolResult { result } => {
-                    history_results.insert(result.call_id.as_str());
-                }
-                _ => {}
             }
         }
-        let mut seen = HashSet::new();
         let mut calls = Vec::new();
         for binding in bindings {
             ensure!(
                 binding.execution_call.id == binding.call_id,
                 "checkpoint execution call id disagrees with history binding"
             );
+            let (count, recorded) = pending.remove(binding.call_id.as_str()).ok_or_else(|| {
+                anyhow::anyhow!("duplicate checkpoint tool binding {}", binding.call_id)
+            })?;
             ensure!(
-                seen.insert(binding.call_id.clone()),
-                "duplicate checkpoint tool binding {}",
-                binding.call_id
-            );
-            ensure!(
-                message_ids.insert(binding.message_id) && part_ids.insert(binding.part_id),
+                message_ids.remove(&binding.message_id) && part_ids.remove(&binding.part_id),
                 "checkpoint result identities are not unique"
             );
-            let ambiguous = history_calls.get(binding.call_id.as_str()).ok_or_else(|| {
-                anyhow::anyhow!("checkpoint binding {} has no history call", binding.call_id)
-            })?;
-            ensure!(!*ambiguous, "checkpoint binding has ambiguous history call");
             ensure!(
-                !history_results.contains(binding.call_id.as_str()),
-                "checkpoint binding already has a history result"
+                count != 0,
+                "checkpoint binding {} has no history call",
+                binding.call_id
             );
+            ensure!(count == 1, "checkpoint binding has ambiguous history call");
+            ensure!(!recorded, "checkpoint binding already has a history result");
             calls.push((binding.clone(), false));
         }
         Ok(Self {

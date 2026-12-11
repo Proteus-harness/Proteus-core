@@ -26,7 +26,14 @@ pub(super) fn options_response<B>(
 }
 
 pub(super) fn json_response<T: serde::Serialize>(status: StatusCode, body: &T) -> HttpResponse {
-    match serde_json::to_vec(body) {
+    encoded_json_response(status, serde_json::to_vec(body))
+}
+
+pub(super) fn encoded_json_response(
+    status: StatusCode,
+    body: serde_json::Result<Vec<u8>>,
+) -> HttpResponse {
+    match body {
         Ok(body) => response_with_body(status, "application/json", Bytes::from(body)),
         Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("{error:#}")),
     }

@@ -72,7 +72,6 @@ impl AgentRuntime {
             .history_revision
             .store(read.history_revision(), std::sync::atomic::Ordering::SeqCst);
         *self.session.history_turn.lock().await = read.last_history_turn();
-        *self.session.interrupted_turns.lock().await = read.interrupted_turns();
         // A refreshed display is still not a writer-authorized continuation.
         Ok(Some(read))
     }
@@ -96,7 +95,6 @@ impl AgentRuntime {
             std::sync::atomic::Ordering::SeqCst,
         );
         *self.session.history_turn.lock().await = state.last_history_turn;
-        *self.session.interrupted_turns.lock().await = state.interrupted_turns;
         #[cfg(feature = "memory-diagnostics")]
         crate::memory_diagnostics::point(
             "resume.compact_state_moved",

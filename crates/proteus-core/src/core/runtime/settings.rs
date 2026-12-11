@@ -73,6 +73,14 @@ impl AgentRuntime {
         )
     }
     pub async fn model_quota(&self) -> Result<Option<crate::contracts::ModelQuotaSnapshot>> {
+        self.model_quota_with_retirement()
+            .await
+            .map(|(quota, _)| quota)
+    }
+
+    pub(crate) async fn model_quota_with_retirement(
+        &self,
+    ) -> Result<(Option<crate::contracts::ModelQuotaSnapshot>, bool)> {
         let (epoch, quota) = {
             let snapshot = self.snapshot().await;
             (snapshot.epoch, snapshot.registry.model_quota())
@@ -191,6 +199,7 @@ impl AgentRuntime {
                 reasoning.budget_tokens = None;
             }
         }
+        drop(catalog);
         commit(
             snapshot.assembly_plan.shared_config(),
             model_ref.clone(),
@@ -315,7 +324,10 @@ impl AgentRuntime {
         let snapshot = admission.runtime;
         let catalog = match (admission.model_ref.as_ref(), effort.as_deref(), default_for) {
             (Some(active), Some(effort), Some(_)) => {
-                let Some(catalog) = snapshot.registry.last_model_catalog(&active.provider) else {
+                let Some(catalog) = snapshot
+                    .registry
+                    .last_shared_model_catalog(&active.provider)
+                else {
                     return Ok(());
                 };
                 if !catalog.models.iter().any(|entry| {
@@ -367,6 +379,7 @@ impl AgentRuntime {
                 model.id
             );
         }
+        drop(catalog);
         let default_reasoning = state.configured_reasoning();
         let mut reasoning = state.reasoning.clone();
         match effort.as_deref() {

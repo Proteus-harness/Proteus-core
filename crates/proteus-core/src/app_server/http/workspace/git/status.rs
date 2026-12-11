@@ -15,7 +15,7 @@ use super::{
 pub(crate) struct Changes {
     repository: bool,
     branch: Option<String>,
-    head: Option<CommitSummary>,
+    head: Option<StatusHead>,
     refs_revision: Option<String>,
     upstream: Option<String>,
     ahead: u64,
@@ -24,6 +24,16 @@ pub(crate) struct Changes {
     deleted: u64,
     entries: Vec<Change>,
     truncated: bool,
+}
+
+/// Full status alone knows the object ID from this scan. A legacy fallback
+/// can still describe HEAD, but must not attach a different scan's identity.
+#[derive(Serialize)]
+struct StatusHead {
+    #[serde(flatten)]
+    summary: CommitSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hash: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -165,8 +175,14 @@ pub(crate) fn changes(root: &Path) -> Result<Changes> {
         repository: true,
         refs_revision: Some(refs_revision),
         head: match (snapshot_head, head) {
-            (Some(oid), _) => Some(commit_summary(root, oid)?),
-            (None, Some(_)) => head_commit(root)?,
+            (Some(oid), _) => Some(StatusHead {
+                summary: commit_summary(root, oid)?,
+                hash: scan.head_oid.take(),
+            }),
+            (None, Some(_)) => head_commit(root)?.map(|summary| StatusHead {
+                summary,
+                hash: None,
+            }),
             (None, None) => None,
         },
         branch: scan.branch,
@@ -424,6 +440,18 @@ mod tests {
             .as_deref()
             .context("status must record HEAD")?;
         run(root, &["commit", "-qm", "second"])?.checked("commit")?;
+
+        let saved = serde_json::to_value(view.head)?;
+        assert_eq!(saved["hash"], captured);
+        assert_eq!(saved["summary"], "first");
+        let fresh = serde_json::to_value(changes(root)?.head)?;
+        assert_ne!(fresh["hash"], saved["hash"]);
+        assert_eq!(fresh["summary"], "second");
+        let unpinned = StatusHead {
+            summary: commit_summary(root, captured)?,
+            hash: None,
+        };
+        assert!(serde_json::to_value(unpinned)?.get("hash").is_none());
 
         stats::annotate(root, &mut scan.entries, Some(captured), scan.truncated)?;
         assert_eq!(scan.entries.len(), 1);

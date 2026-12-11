@@ -170,3 +170,73 @@ fn empty_and_single_hint_retention_do_not_allocate_a_history_index() {
     assert_eq!(many.parts, [row(last), row(first), row(last)]);
     assert!(measurements.iter().all(|result| result.calls == 0));
 }
+
+#[test]
+fn borrowed_input_estimate_uses_the_owned_wire_and_an_independent_identity_check() {
+    let mut owned = request();
+    let mut second = owned.parts[0].clone();
+    second.part_id = crate::domain::new_part_id();
+    if let ContentPart::Opaque { data, .. } = &mut second.payload {
+        *data = json!({"line": "行\n🦀", "items": [null, 0, true]});
+    }
+    let last = second.part_id;
+    owned.parts.push(second);
+
+    let validation = {
+        let selected = [&owned.parts[1], &owned.parts[0]];
+        let (view, validation) =
+            ModelInputEstimateRequest::validated_borrowed(&owned.model, &selected).unwrap();
+        let expected = ModelInputEstimateRequest {
+            model: owned.model.clone(),
+            parts: selected.into_iter().cloned().collect(),
+        };
+        let bytes = serde_json::to_vec(&view).unwrap();
+        assert_eq!(bytes, serde_json::to_vec(&expected).unwrap());
+        assert_eq!(
+            serde_json::from_slice::<ModelInputEstimateRequest>(&bytes).unwrap(),
+            expected
+        );
+        validation
+    };
+    drop(owned);
+    // Subsets, new order and zero-valued hints remain valid after releasing the view.
+    assert!(
+        validation
+            .validate_response(&ModelInputEstimate {
+                parts: vec![ModelPartTokenEstimate {
+                    part_id: last,
+                    tokens: 0
+                }],
+            })
+            .is_ok()
+    );
+}
+
+#[test]
+fn borrowed_input_estimate_preserves_empty_and_invalid_requests() {
+    let owned = request();
+    let (wire, validation) =
+        ModelInputEstimateRequest::validated_borrowed(&owned.model, &[]).unwrap();
+    assert_eq!(
+        serde_json::to_value(wire).unwrap(),
+        json!({"model": owned.model, "parts":[]})
+    );
+    assert!(
+        validation
+            .validate_response(&ModelInputEstimate::default())
+            .is_ok()
+    );
+    let text = CanonicalMessage::text(MessageRole::User, "not opaque");
+    for selected in [vec![&owned.parts[0], &owned.parts[0]], vec![&text.parts[0]]] {
+        let expected = ModelInputEstimateRequest {
+            model: owned.model.clone(),
+            parts: selected.iter().map(|&p| p.clone()).collect(),
+        };
+        // Serialize for the owned DTO remains independent of validation, as before.
+        assert!(serde_json::to_value(&expected).is_ok());
+        let borrow_error = ModelInputEstimateRequest::validated_borrowed(&owned.model, &selected)
+            .err()
+            .unwrap();
+        assert_eq!(borrow_error, expected.validate().unwrap_err());
+    }
+}

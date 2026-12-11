@@ -356,7 +356,9 @@ impl super::AppServerHandle {
                 if update.id == "reasoning_effort" && value == DEFAULT_EFFORT {
                     return self.set_reasoning_effort(None).await;
                 }
-                let catalog = snapshot.registry.last_model_catalog(&active.provider);
+                let catalog = snapshot
+                    .registry
+                    .last_shared_model_catalog(&active.provider);
                 if update.id == "model" {
                     let available = match &catalog {
                         Some(catalog) => catalog.models.iter().any(|entry| {
@@ -373,6 +375,7 @@ impl super::AppServerHandle {
                             }),
                     };
                     if available {
+                        drop(catalog);
                         return self
                             .update_selection(SelectionUpdate::Model {
                                 model: value.into(),

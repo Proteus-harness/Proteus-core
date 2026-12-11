@@ -97,14 +97,7 @@ pub(crate) async fn get(
             })
             .await?
         }
-        "/workspace/commit" => {
-            let [hash] = query_params(query, ["hash"])?;
-            let hash = hash.context("hash is required")?;
-            in_workspace_root(workspace_root_for_query(state, query).await?, move |root| {
-                git::commit_details(root, &hash)
-            })
-            .await?
-        }
+        "/workspace/commit" => with_commit(state, query, git::commit_details).await?,
         "/workspace/commit/diff" => {
             let [hash, path] = query_params(query, ["hash", "path"])?;
             let hash = hash.context("hash is required")?;
@@ -122,6 +115,38 @@ pub(crate) async fn get(
         }
     };
     Ok(response_with_body(StatusCode::OK, "application/json", body))
+}
+
+pub(in crate::app_server::http) fn wants_inspector(headers: &hyper::HeaderMap) -> bool {
+    let mut values = headers.get_all("x-proteus-commit-view").iter();
+    values
+        .next()
+        .is_some_and(|v| v.as_bytes() == b"inspector-v1")
+        && values.next().is_none()
+}
+
+pub(in crate::app_server::http) async fn commit_inspector(
+    state: &HttpAppState,
+    query: Option<&str>,
+) -> Result<HttpResponse> {
+    let body = with_commit(state, query, git::commit_inspector).await?;
+    Ok(response_with_body(StatusCode::OK, "application/json", body))
+}
+
+async fn with_commit<T: Serialize, F>(
+    state: &HttpAppState,
+    query: Option<&str>,
+    project: F,
+) -> Result<Bytes>
+where
+    F: FnOnce(&Path, &str) -> Result<T> + Send + 'static,
+{
+    let [hash] = query_params(query, ["hash"])?;
+    let hash = hash.context("hash is required")?;
+    in_workspace_root(workspace_root_for_query(state, query).await?, move |root| {
+        project(root, &hash)
+    })
+    .await
 }
 
 fn log_query(query: Option<&str>) -> Result<git::LogQuery> {

@@ -41,7 +41,8 @@ pub struct JournalValidationState {
     history_turn: Option<TurnId>,
     interrupted_turns: Arc<Vec<proteus_contracts::contracts::WorkflowHistoryInterruption>>,
     record_ids: SharedSet<RecordId>,
-    known_parts: SharedMap<PartId, part_identity::PartIdentity>,
+    // Keep the persistent map's sparse nodes small. Identity values never mutate.
+    known_parts: SharedMap<PartId, Arc<part_identity::PartIdentity>>,
     #[serde(skip)]
     shared_blocks: shared_blocks::SharedBlockChecks,
     opened_turns: SharedMap<TurnId, TurnLifecycle>,
@@ -134,7 +135,7 @@ impl JournalValidationState {
     }
 
     fn validate_part_id_stability(
-        known_parts: &mut SharedMap<PartId, part_identity::PartIdentity>,
+        known_parts: &mut SharedMap<PartId, Arc<part_identity::PartIdentity>>,
         messages: &[CanonicalMessage],
     ) -> Result<()> {
         for message in messages {
@@ -147,7 +148,10 @@ impl JournalValidationState {
                         );
                     }
                 } else {
-                    known_parts.insert(part.part_id, part_identity::PartIdentity::new(part));
+                    known_parts.insert(
+                        part.part_id,
+                        Arc::new(part_identity::PartIdentity::new(part)),
+                    );
                 }
             }
         }

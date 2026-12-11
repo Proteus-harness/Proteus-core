@@ -24,18 +24,23 @@ pub(crate) enum StagedRenderRecord {
 }
 
 const MAX_STAGING_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_EARLY_RELEASE_TAIL_BYTES: usize = 8 * 1024;
 const MAX_RETAINED_FINAL_SCAN_BYTES: usize = 4 * 1024 * 1024;
 // Bound speculative reserves and prefix witnesses to typical large stages.
 // Higher outliers retain incremental growth and the existing staging limit.
 const MAX_LARGE_STAGE_HINT_BYTES: u64 = 64 * 1024 * 1024;
 const PREFIX_WITNESS_CHUNK_BYTES: usize = 8 * 1024;
 
-fn single_record_reserve(count: usize, written: u64) -> usize {
-    if count == 1
-        && written > MAX_RETAINED_FINAL_SCAN_BYTES as u64
-        && written <= MAX_LARGE_STAGE_HINT_BYTES
-    {
+fn large_line_reserve(written: u64) -> usize {
+    if written > MAX_RETAINED_FINAL_SCAN_BYTES as u64 && written <= MAX_LARGE_STAGE_HINT_BYTES {
         written as usize
+    } else {
+        0
+    }
+}
+fn single_record_reserve(count: usize, written: u64) -> usize {
+    if count == 1 {
+        large_line_reserve(written)
     } else {
         0
     }
@@ -147,21 +152,46 @@ pub(crate) fn is_display_kind(kind: JournalKind) -> bool {
 pub(in crate::core::session_store::remote) struct DisplayRecordWriter {
     writer: Option<BufWriter<File>>,
     remaining: u64,
+    last_line_bytes: u64,
     count: usize,
     causal_stage: Option<CausalStage>,
     compact_text: bool,
     saw_large_line: bool,
 }
 
+// One content-free event for the failed stage; subsequent records use the ordinary reader.
+fn stage_failure(phase: &'static str, error: &io::Error, complete_records: usize) {
+    #[cfg(feature = "memory-diagnostics")]
+    {
+        let os_error = error
+            .raw_os_error()
+            .and_then(|code| usize::try_from(code).ok())
+            .unwrap_or(0);
+        crate::memory_diagnostics::point(
+            phase,
+            &[
+                ("complete_records", complete_records),
+                ("os_error", os_error),
+            ],
+        );
+    }
+    #[cfg(not(feature = "memory-diagnostics"))]
+    let _ = (phase, error, complete_records);
+}
+
 impl DisplayRecordWriter {
     pub(in crate::core::session_store::remote) fn new() -> Option<Self> {
+        let file = tempfile::tempfile()
+            .inspect_err(|error| stage_failure("display.stage.create_failed", error, 0))
+            .ok()?;
         Some(Self {
-            writer: Some(BufWriter::new(tempfile::tempfile().ok()?)),
+            writer: Some(BufWriter::new(file)),
             remaining: MAX_STAGING_BYTES,
             count: 0,
             causal_stage: None,
             compact_text: false,
             saw_large_line: false,
+            last_line_bytes: 0,
         })
     }
 
@@ -177,14 +207,16 @@ impl DisplayRecordWriter {
         }
         let before = self.remaining;
         let result = serde_json::to_writer(&mut *self, record)
-            .map_err(io::Error::other)
+            .map_err(io::Error::from)
             .and_then(|()| self.write_all(b"\n"));
-        if result.is_err() {
+        if let Err(error) = result {
+            stage_failure("display.stage.write_failed", &error, self.count);
             self.writer = None;
             self.causal_stage = None;
         } else {
             self.count += 1;
-            self.saw_large_line |= before - self.remaining > MAX_RETAINED_FINAL_SCAN_BYTES as u64;
+            self.last_line_bytes = before - self.remaining;
+            self.saw_large_line |= self.last_line_bytes > MAX_RETAINED_FINAL_SCAN_BYTES as u64;
             if let Some(stage) = &mut self.causal_stage {
                 // Never inspect compact-only properties for ordinary small
                 // or multi-record stages. This flag only permits trying the
@@ -207,7 +239,13 @@ impl DisplayRecordWriter {
         let written = MAX_STAGING_BYTES - self.remaining;
         let causal_roots = self.causal_stage.and_then(CausalStage::finish);
         Some(DisplayRecords {
-            file: self.writer?.into_inner().ok()?,
+            file: self
+                .writer?
+                .into_inner()
+                .inspect_err(|error| {
+                    stage_failure("display.stage.flush_failed", error.error(), self.count)
+                })
+                .ok()?,
             count: self.count,
             multi_prefix_bytes: if self.count > 1
                 && causal_roots.is_some()
@@ -221,6 +259,11 @@ impl DisplayRecordWriter {
             // The bounded writer counts actual accepted bytes, including LF.
             // A failed write or flush does not produce a stage.
             single_record_reserve: single_record_reserve(self.count, written),
+            final_multi_line_reserve: if self.count > 1 {
+                large_line_reserve(self.last_line_bytes)
+            } else {
+                0
+            },
             causal_roots,
             prefix_witness: None,
             compact_text: self.compact_text,
@@ -248,6 +291,7 @@ pub(crate) struct DisplayRecords {
     count: usize,
     multi_prefix_bytes: usize,
     single_record_reserve: usize,
+    final_multi_line_reserve: usize,
     causal_roots: Option<RootBindings>,
     prefix_witness: Option<PrefixWitness>,
     compact_text: bool,
@@ -276,10 +320,6 @@ impl DisplayRecords {
         self.count == 1
     }
 
-    pub(super) fn has_compact_text_hint(&self) -> bool {
-        self.count == 1 && self.compact_text && self.causal_roots.is_some()
-    }
-
     pub(super) fn take_causal_roots(&mut self) -> Option<RootBindings> {
         self.causal_roots.take()
     }
@@ -288,9 +328,9 @@ impl DisplayRecords {
         &mut self,
         mut consume: impl FnMut(JournalRecord) -> Result<()>,
     ) -> Result<()> {
-        self.scan_lines(|line, last, _| {
+        self.scan_lines(|line, release, _| {
             let record = serde_json::from_slice(line)?;
-            release_scan_line(line, last);
+            release_scan_line(line, release);
             consume(record)
         })
     }
@@ -303,10 +343,10 @@ impl DisplayRecords {
         if self.multi_prefix_bytes != 0 {
             let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
             let mut prefix = PrefixIdentities::default();
-            self.scan_lines(|line, last, _| {
+            self.scan_lines(|line, release, _| {
                 let record = serde_json::from_slice(line)?;
                 digest.update(line);
-                release_scan_line(line, last);
+                release_scan_line(line, release);
                 // Capture the typed identities before the renderer moves or
                 // filters payloads. Presentation is not an identity index.
                 prefix.visit(&record, false);
@@ -325,14 +365,14 @@ impl DisplayRecords {
 
         let compact_text = self.compact_text;
         let mut witness = None;
-        self.scan_lines(|line, last, index| {
+        self.scan_lines(|line, release, index| {
             if compact_text
                 && index == 0
                 && line.len() == expected_bytes
                 && let Some(append) = StagedTextAppend::decode(line)
             {
                 let sha256 = ring::digest::digest(&ring::digest::SHA256, line);
-                release_scan_line(line, last);
+                release_scan_line(line, release);
                 let prefix =
                     PrefixIdentities::from_staged_text(append.turn_id, append.identities());
                 consume(StagedRenderRecord::Text(append))?;
@@ -344,7 +384,7 @@ impl DisplayRecords {
             let record: JournalRecord = serde_json::from_slice(line)?;
             let sha256 = (index == 0 && line.len() == expected_bytes && prefix_candidate(&record))
                 .then(|| ring::digest::digest(&ring::digest::SHA256, line));
-            release_scan_line(line, last);
+            release_scan_line(line, release);
             if let Some(sha256) = sha256 {
                 let mut prefix = PrefixIdentities::default();
                 prefix.visit(&record, false);
@@ -387,20 +427,20 @@ impl DisplayRecords {
         // through the original scan with the witness and its decode order.
         let mut prefix = PrefixIdentities::default();
         let mut first = Some(witness);
-        self.scan_lines(|line, last, _| {
+        self.scan_lines(|line, release, _| {
             if let Some(witness) = first.take()
                 && line.len() == expected_bytes
                 && ring::digest::digest(&ring::digest::SHA256, line).as_ref()
                     == witness.sha256.as_ref()
             {
-                release_scan_line(line, last);
+                release_scan_line(line, release);
                 prefix = witness.prefix;
                 return Ok(());
             }
             // A different complete line still follows exactly the original
             // typed decode. Never turn a serde error into an EOF/count error.
             let record = serde_json::from_slice(line)?;
-            release_scan_line(line, last);
+            release_scan_line(line, release);
             prefix.visit_owned_prefix(record);
             Ok(())
         })?;
@@ -423,6 +463,9 @@ impl DisplayRecords {
         self.file.rewind()?;
         let mut reader = BufReader::new(&mut self.file);
         let mut count = 0usize;
+        // Eligible multi-record stages already know their exact accepted byte count.
+        // This is a scratch-lifetime hint only, never a read limit or EOF witness.
+        let mut stage_remaining = (self.multi_prefix_bytes != 0).then_some(self.multi_prefix_bytes);
         let mut line = Vec::new();
         if self.single_record_reserve != 0 {
             // A hint only: reserve failure keeps the ordinary incremental path.
@@ -433,9 +476,21 @@ impl DisplayRecords {
                 line.ends_with(b"\n"),
                 "incomplete transcript staging record"
             );
-            consume(&mut line, count.checked_add(1) == Some(self.count), count)?;
+            stage_remaining =
+                stage_remaining.and_then(|remaining| remaining.checked_sub(line.len()));
+            let release = count.checked_add(1) == Some(self.count)
+                || stage_remaining.is_some_and(|tail| tail <= MAX_EARLY_RELEASE_TAIL_BYTES);
+            consume(&mut line, release, count)?;
             count += 1;
             line.clear();
+            // A large last Replace commonly follows much smaller Appends. Wait
+            // until their consumers finish. This hint is never a read limit.
+            if self.final_multi_line_reserve != 0
+                && count == self.count - 1
+                && !reader.buffer().is_empty()
+            {
+                let _ = line.try_reserve_exact(self.final_multi_line_reserve);
+            }
         }
         anyhow::ensure!(
             count == self.count,
@@ -486,9 +541,9 @@ fn matches_prefix_bytes(
     }
 }
 
-fn release_scan_line(line: &mut Vec<u8>, last: bool) {
+fn release_scan_line(line: &mut Vec<u8>, release: bool) {
     // A memory hint only: the same loop continues to physical EOF and count.
-    if line.capacity() > MAX_RETAINED_FINAL_SCAN_BYTES && last {
+    if line.capacity() > MAX_RETAINED_FINAL_SCAN_BYTES && release {
         *line = Vec::new();
     }
 }

@@ -17,8 +17,8 @@ pub(super) enum StartupHistory {
 
 impl StartupHistory {
     pub(super) fn prepare(history: Vec<CanonicalMessage>, try_plain: bool) -> Self {
-        // This checks authoritative bytes independently of the hint about
-        // staged display. Check everything before moving any owner.
+        // Canonical history is independent of the display journal. Validate every
+        // donor before moving it; mixed histories keep their original owner.
         if !try_plain
             || !(4_096..=65_536).contains(&history.len())
             || !history.iter().all(PlainHistoryMessage::accepts)

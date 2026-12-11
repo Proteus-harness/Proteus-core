@@ -84,9 +84,18 @@ def run(args, case, manifest):
     metrics = Metrics(tree, case, args)
     all_processes, all_threads, handles = [], [], []
     readiness = {}
+    display_heads = {}
     failure = None
     try:
         for cycle in ("first", "restart"):
+            if args.restart_head:
+                from display_head import display_head, require_state
+                # Before the timer and before any backend of this generation is spawned.
+                receipts = [display_head(entry, manifest["workspace"])
+                            for entry in manifest["entries"].values()]
+                display_heads[cycle] = receipts
+                if args.restart_head == "require":
+                    require_state(cycle, receipts)
             metrics.mark(f"{cycle}_launch", cache="warm OS cache; restart retains derived files" if cycle == "restart" else "fresh copied fixture; OS cache uncontrolled")
             started = time.monotonic_ns()
             events = queue.Queue()
@@ -165,5 +174,7 @@ def run(args, case, manifest):
             metrics.close()
             result = save_partial(case, metrics, failure)
             result["readiness"] = readiness
+            if display_heads:
+                result["display_heads"] = display_heads
             (case / "measurement.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
     return result

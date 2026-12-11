@@ -85,7 +85,7 @@ impl AppConfig {
         let mut inputs = ConfigInputs::default();
         for include in includes {
             let included = load_config_path_value(
-                &resolve_config_include(base_dir, &include),
+                &resolve_config_include(base_dir, include),
                 &mut BTreeSet::new(),
                 &mut inputs,
             )?;
@@ -457,7 +457,7 @@ fn merge_config_file_value(
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut merged = Value::Object(Map::new());
     for include in includes {
-        let include_path = resolve_config_include(base_dir, &include);
+        let include_path = resolve_config_include(base_dir, include);
         let include_value = load_config_path_value(&include_path, stack, inputs)
             .with_context(|| format!("failed to include config {}", include_path.display()))?;
         merge_config_value(&mut merged, include_value);
@@ -486,8 +486,8 @@ fn take_config_includes(value: &mut Value) -> Result<Vec<PathBuf>> {
     }
 }
 
-fn resolve_config_include(base_dir: &Path, include: &Path) -> PathBuf {
-    let include = expand_user_path(include);
+fn resolve_config_include(base_dir: &Path, include: PathBuf) -> PathBuf {
+    let include = expand_user_path_with_home(include, env::var_os("HOME").as_deref());
     if include.is_absolute() {
         include
     } else {
@@ -604,12 +604,15 @@ pub fn expand_user_path(path: impl AsRef<Path>) -> PathBuf {
     expand_user_path_with_home(path.as_ref(), env::var_os("HOME").as_deref())
 }
 
-pub(super) fn expand_user_path_with_home(path: &Path, home: Option<&std::ffi::OsStr>) -> PathBuf {
-    let Some(path_str) = path.to_str() else {
-        return path.to_path_buf();
+pub(super) fn expand_user_path_with_home(
+    path: impl AsRef<Path> + Into<PathBuf>,
+    home: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    let Some(path_str) = path.as_ref().to_str() else {
+        return path.into();
     };
     let Some(home) = home else {
-        return path.to_path_buf();
+        return path.into();
     };
     if path_str == "~" || path_str == "$HOME" || path_str == "${HOME}" {
         return PathBuf::from(home);
@@ -623,5 +626,5 @@ pub(super) fn expand_user_path_with_home(path: &Path, home: Option<&std::ffi::Os
     if let Some(stripped) = path_str.strip_prefix("${HOME}/") {
         return PathBuf::from(home).join(stripped);
     }
-    path.to_path_buf()
+    path.into()
 }

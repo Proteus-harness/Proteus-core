@@ -289,10 +289,7 @@ impl AppConfig {
         &'a self,
         provider: &str,
     ) -> (Option<&'a serde_json::Value>, impl Serialize + 'a + use<'a>) {
-        let route = self
-            .module_config
-            .get("model")
-            .and_then(|routes| routes.get(provider));
+        let route = self.module_config_entry("model", provider);
         let components = self
             .components
             .iter()
@@ -306,15 +303,16 @@ impl AppConfig {
         (route, components)
     }
 
+    fn module_config_entry(&self, slot: &str, id: &str) -> Option<&serde_json::Value> {
+        self.module_config.get(slot)?.get(id)
+    }
+
     pub fn module_config_or<T>(&self, kind: ModuleKind, id: &str, fallback: T) -> Result<T>
     where
         T: DeserializeOwned,
     {
         let key = kind.as_str();
-        let Some(slot) = self.module_config.get(key) else {
-            return Ok(fallback);
-        };
-        let Some(value) = slot.get(id) else {
+        let Some(value) = self.module_config_entry(key, id) else {
             return Ok(fallback);
         };
         serde_json::from_value(value.clone())
@@ -322,25 +320,17 @@ impl AppConfig {
     }
 
     pub fn module_config_value(&self, kind: ModuleKind, id: &str) -> serde_json::Value {
-        let key = kind.as_str();
-        self.module_config
-            .get(key)
-            .and_then(|slot| slot.get(id))
+        self.module_config_entry(kind.as_str(), id)
             .cloned()
             .unwrap_or(serde_json::Value::Null)
     }
 
     pub fn process_export_config(&self, slot: &str, id: &str) -> Result<serde_json::Value> {
-        let value = self
-            .module_config
-            .get(slot)
-            .and_then(|modules| modules.get(id))
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!({}));
-        if !value.is_object() {
-            bail!("module_config.{slot}.{id} must be an object");
+        match self.module_config_entry(slot, id) {
+            None => Ok(serde_json::json!({})),
+            Some(value) if value.is_object() => Ok(value.clone()),
+            Some(_) => bail!("module_config.{slot}.{id} must be an object"),
         }
-        Ok(value)
     }
 
     /// Собирает contract-level `InstructionBlock` list из уже резолвленных

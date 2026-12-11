@@ -91,6 +91,43 @@ async fn activity_uses_the_registered_directory_for_equivalent_ordinary_paths() 
 }
 
 #[tokio::test]
+async fn failed_sse_start_releases_owners_before_the_reader_polls_eof() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = crate::test_model::config();
+    // A directory where an event-log file is expected produces a real I/O error.
+    config.event_log.path = root.path().join("not-a-log-file");
+    std::fs::create_dir(&config.event_log.path).unwrap();
+    let config_path = root.path().join("config.toml");
+    let server = AgentAppServer::launch(config, root.path().to_owned(), Some(&config_path))
+        .await
+        .unwrap();
+    let state = HttpAppState::new(server.clone(), broadcast::channel(1).0, test_security()).await;
+    let owner = Arc::downgrade(&server.inner);
+    let session_dir = server.session_dir_path().unwrap();
+    let mut body = super::super::sse::sse_response(state.clone(), server)
+        .await
+        .into_body();
+    let greeting = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert_eq!(greeting.as_ref(), b": connected\n\n");
+    let error = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    let payload = error.strip_prefix(b"event: output\ndata: ").unwrap();
+    assert!(matches!(
+        serde_json::from_slice::<StdioOutput>(payload).unwrap(),
+        StdioOutput::Response { ok: false, error: Some(reason), .. }
+            if reason.contains("failed to open event log")
+    ));
+    drop(state.remove_session_server(&session_dir).await.unwrap());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while owner.strong_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("unpolled terminal error must not own the retired session");
+    assert!(body.frame().await.is_none());
+}
+
+#[tokio::test]
 async fn parked_sse_body_does_not_retain_shutdown_session() {
     fn event(data: &Bytes) -> Option<Box<AppServerEvent>> {
         let payload = data.strip_prefix(b"event: output\ndata: ")?;
@@ -128,13 +165,21 @@ async fn parked_sse_body_does_not_retain_shutdown_session() {
     drop(server);
     drop(state.remove_session_server(&session_dir).await.unwrap());
     let retained = owner.upgrade().is_some();
+    let registry = Arc::downgrade(&state.session_servers);
+    drop(state);
 
     let saw_shutdown = tokio::time::timeout(Duration::from_secs(5), async {
         let mut saw_shutdown = false;
         while let Some(frame) = body.frame().await {
             let data = frame.unwrap().into_data().unwrap();
-            saw_shutdown |=
-                event(&data).is_some_and(|event| matches!(*event, AppServerEvent::Shutdown));
+            if event(&data).is_some_and(|event| matches!(*event, AppServerEvent::Shutdown)) {
+                saw_shutdown = true;
+                // Do not poll the body for EOF to make it release the registry.
+                // Let any activity watcher already holding a lookup finish.
+                while registry.strong_count() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
         }
         saw_shutdown
     })

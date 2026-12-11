@@ -5,17 +5,16 @@ use anyhow::{Result, bail};
 use crate::{
     contracts::{ToolRegistry, ToolSource, register_provider_tools},
     core::AppConfig,
-    domain::ToolSpec,
     tools::{BuiltinToolProvider, is_builtin_tool_name, register_mcp_tools},
 };
 
-use super::ModuleCatalog;
+use super::{ModuleCatalog, ToolListing};
 
 pub(crate) struct BuiltToolSurface {
     pub tools: ToolRegistry,
     pub mcp_servers: Vec<proteus_contracts::app_protocol::addons::AppMcpServerState>,
     /// Read-only discovery, including disabled tools. Never an execution registry.
-    pub process_tool_specs: Vec<(ToolSource, ToolSpec)>,
+    pub process_tool_specs: Vec<(ToolSource, ToolListing)>,
 }
 
 impl ModuleCatalog {
@@ -34,7 +33,7 @@ impl ModuleCatalog {
     pub(crate) fn discover_tool_specs(
         &self,
         cwd: &Path,
-    ) -> Result<(Vec<(ToolSource, ToolSpec)>, Vec<anyhow::Error>)> {
+    ) -> Result<(Vec<(ToolSource, ToolListing)>, Vec<anyhow::Error>)> {
         let discovery = crate::process_adapters::build_process_tools(
             &self.process_tools,
             cwd,
@@ -170,12 +169,17 @@ impl ModuleCatalog {
 
 pub(crate) fn process_specs(
     discovery: &crate::process_adapters::ProcessToolDiscovery,
-) -> Vec<(ToolSource, ToolSpec)> {
+) -> Vec<(ToolSource, ToolListing)> {
     let mut specs = discovery
         .tools
         .values()
         .flatten()
-        .map(|provided| (provided.source.clone(), provided.tool.spec()))
+        .map(|provided| {
+            (
+                provided.source.clone(),
+                ToolListing::from(provided.tool.spec()),
+            )
+        })
         .collect::<Vec<_>>();
     specs.sort_by(|(left_owner, left), (right_owner, right)| {
         left.name

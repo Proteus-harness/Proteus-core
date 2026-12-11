@@ -65,3 +65,32 @@ fn completed_tool_releases_effect_but_keeps_lifecycle_guards() {
             .contains("violates its call lifecycle")
     );
 }
+
+#[test]
+fn known_parts_read_and_write_the_existing_digest_and_exact_values() {
+    use proteus_contracts::model_standard::{ContentPart, MessageRole};
+
+    let text = CanonicalMessage::text(MessageRole::User, "body");
+    let mut exact = CanonicalMessage::text(MessageRole::Assistant, "draft");
+    exact.parts[0].payload = ContentPart::Patch {
+        patch: Patch::new("delta"),
+    };
+    let rows = [text, exact];
+    let mut index = SharedMap::default();
+    JournalValidationState::validate_part_id_stability(&mut index, &rows).unwrap();
+    let encoded = serde_json::to_value(&index).unwrap();
+    let old: SharedMap<PartId, part_identity::PartIdentity> =
+        serde_json::from_value(encoded).unwrap();
+    for row in &rows {
+        assert!(old[&row.parts[0].part_id].matches(&row.parts[0]));
+    }
+    let mut restored = serde_json::from_value(serde_json::to_value(&old).unwrap()).unwrap();
+    JournalValidationState::validate_part_id_stability(&mut restored, &rows).unwrap();
+    for row in &rows {
+        let mut conflict = row.clone();
+        conflict.parts[0].scope = PartScope::Trace;
+        assert!(
+            JournalValidationState::validate_part_id_stability(&mut restored, &[conflict]).is_err()
+        );
+    }
+}

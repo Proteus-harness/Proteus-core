@@ -131,8 +131,12 @@ impl PendingChildren {
     /// Claims the outcome already acquired by a waiter, even if cap pressure
     /// evicted its ready index entry. Cancellation before this point does not
     /// consume it; concurrent waiters still cannot both return the result.
-    pub(super) fn consume(&mut self, spawn_id: &str, outcome: &Arc<PendingOutcome>) -> Result<()> {
-        outcome.consume()?;
+    pub(super) fn consume(
+        &mut self,
+        spawn_id: &str,
+        outcome: &Arc<PendingOutcome>,
+    ) -> Result<AgentControlResult> {
+        let result = outcome.consume()?;
         if self
             .entries
             .get(spawn_id)
@@ -140,7 +144,7 @@ impl PendingChildren {
         {
             self.entries.remove(spawn_id);
         }
-        Ok(())
+        result.map_err(anyhow::Error::msg)
     }
 
     /// Process peers cannot append an undelivered local envelope to the
@@ -179,11 +183,13 @@ impl PendingChildren {
 
 impl PendingOutcome {
     fn is_ready(&self) -> bool {
-        self.state
+        let state = self
+            .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .result
-            .is_some()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A late waiter that already holds this outcome must still wake and
+        // receive "already consumed" even after the payload has moved.
+        state.consumed || state.result.is_some()
     }
 
     fn complete(&self, result: std::result::Result<AgentControlResult, String>) {
@@ -194,34 +200,29 @@ impl PendingOutcome {
         self.notify.notify_waiters();
     }
 
-    fn consume(&self) -> Result<()> {
+    fn consume(&self) -> Result<std::result::Result<AgentControlResult, String>> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.result.is_none() {
-            bail!("subagent result is not ready to consume");
-        }
         if state.consumed {
             bail!("subagent result was already consumed");
         }
+        let result = state
+            .result
+            .take()
+            .ok_or_else(|| anyhow!("subagent result is not ready to consume"))?;
         state.consumed = true;
-        Ok(())
+        Ok(result)
     }
 
-    pub(super) async fn wait(&self) -> Result<AgentControlResult> {
+    pub(super) async fn wait_ready(&self) {
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if let Some(result) = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .result
-                .clone()
-            {
-                return result.map_err(anyhow::Error::msg);
+            if self.is_ready() {
+                return;
             }
             notified.as_mut().await;
         }
@@ -248,10 +249,13 @@ mod tests {
             .expect("reserve");
         pending.attach("a", dummy_join());
         let outcome = pending.outcome("a").expect("outcome");
-        let result = outcome.wait().await.expect("result");
+        outcome.wait_ready().await;
+        outcome.wait_ready().await;
+        let result = pending.consume("a", &outcome).unwrap();
         assert_eq!(result.status, AgentLifecycleStatus::Completed);
-        let repeated = outcome.wait().await.expect("repeatable result");
-        assert_eq!(repeated.status, AgentLifecycleStatus::Completed);
+        // Readiness survives the claim, but no other waiter can take the value.
+        outcome.wait_ready().await;
+        assert!(pending.consume("a", &outcome).is_err());
     }
 
     #[tokio::test]
@@ -333,7 +337,7 @@ mod tests {
             .begin_cancel_and_close_mailbox("a")
             .expect("cancel during wait");
         assert!(token.is_cancelled());
-        let _ = outcome.wait().await;
+        outcome.wait_ready().await;
     }
 
     #[tokio::test]
@@ -343,10 +347,9 @@ mod tests {
             .reserve("a", CancellationToken::new(), mailbox(), None, 1, true)
             .unwrap();
         let outcome = pending.outcome("a").unwrap();
-        outcome.complete(Ok(AgentControlResult::new(
-            "finished",
-            AgentLifecycleStatus::Completed,
-        )));
+        let result = AgentControlResult::new("finished", AgentLifecycleStatus::Completed);
+        let summary_buffer = result.summary.as_ptr() as usize;
+        outcome.complete(Ok(result));
 
         // The monitor completed, but another admission runs before the waiter.
         pending
@@ -356,9 +359,10 @@ mod tests {
             pending.outcome("a").is_err(),
             "the old handle is no longer discoverable"
         );
-        let result = outcome.wait().await.unwrap();
-        pending.consume("a", &outcome).unwrap();
+        outcome.wait_ready().await;
+        let result = pending.consume("a", &outcome).unwrap();
         assert_eq!(result.summary, "finished");
+        assert_eq!(result.summary.as_ptr() as usize, summary_buffer);
         assert!(pending.outcome("b").is_ok());
         assert!(pending.consume("a", &outcome).is_err());
     }
@@ -373,10 +377,21 @@ mod tests {
         let second = pending.outcome("a").unwrap();
         assert!(pending.consume("a", &first).is_err(), "not terminal yet");
         first.complete(Err("child failed".to_owned()));
-        assert_eq!(first.wait().await.unwrap_err().to_string(), "child failed");
-        assert_eq!(second.wait().await.unwrap_err().to_string(), "child failed");
-        pending.consume("a", &first).unwrap();
-        assert!(pending.consume("a", &second).is_err());
+        second.wait_ready().await;
+        first.wait_ready().await;
+        assert_eq!(
+            pending.consume("a", &first).unwrap_err().to_string(),
+            "child failed"
+        );
+        assert!(
+            pending.outcome("a").is_err(),
+            "terminal error still consumes its registry slot"
+        );
+        second.wait_ready().await;
+        assert_eq!(
+            pending.consume("a", &second).unwrap_err().to_string(),
+            "subagent result was already consumed"
+        );
     }
 
     #[tokio::test]
@@ -399,8 +414,8 @@ mod tests {
             .unwrap();
         let replacement = pending.outcome("a").unwrap();
 
-        assert_eq!(old.wait().await.unwrap().summary, "old");
-        pending.consume("a", &old).unwrap();
+        old.wait_ready().await;
+        assert_eq!(pending.consume("a", &old).unwrap().summary, "old");
         assert!(Arc::ptr_eq(&pending.outcome("a").unwrap(), &replacement));
         assert!(!replacement.is_ready());
     }
@@ -413,7 +428,7 @@ mod tests {
             .unwrap();
         let outcome = pending.outcome("a").unwrap();
         {
-            let wait = outcome.wait();
+            let wait = outcome.wait_ready();
             tokio::pin!(wait);
             tokio::select! {
                 biased;
@@ -426,8 +441,8 @@ mod tests {
             AgentLifecycleStatus::Completed,
         )));
         let later = pending.outcome("a").unwrap();
-        assert_eq!(later.wait().await.unwrap().summary, "later");
-        pending.consume("a", &later).unwrap();
+        later.wait_ready().await;
+        assert_eq!(pending.consume("a", &later).unwrap().summary, "later");
         assert!(pending.outcome("a").is_err());
     }
 }

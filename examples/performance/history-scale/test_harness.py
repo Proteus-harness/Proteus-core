@@ -287,6 +287,25 @@ class PreservationTests(unittest.TestCase):
             manifest = prepare_case(args, fixtures, root / "case", 1)
             copied = Path(next(iter(manifest["entries"].values()))["session_dir"]) / "journal.jsonl"
             self.assertEqual(journal.stat().st_ino, copied.stat().st_ino)
+            # Even if a reusable seed was opened elsewhere, its derived read
+            # pages must not silently become the first launch's cache.
+            cache = ".storage-cache-" + "1" * 64 + ".json"
+            (source / cache).write_text("derived page")
+            (source / "blobs").mkdir()
+            durable = source / "blobs" / cache
+            durable.write_text("canonical content with a similar basename")
+            fixtures["sessions"][0]["canonical_files"]["blobs/"+cache] = digest(durable)
+            (source / ".storage-catalog-v1.json").write_text("storage state")
+            for links in (False, True):
+                args.link_fixtures = links
+                manifest = prepare_case(args, fixtures, root / f"empty-cache-{links}", 1)
+                target = Path(next(iter(manifest["entries"].values()))["session_dir"])
+                self.assertFalse((target / cache).exists(), "derived page copied into first launch")
+                self.assertEqual((source / cache).read_text(), "derived page")
+                self.assertEqual((target / ".storage-catalog-v1.json").read_text(), "storage state")
+                self.assertEqual((target / "blobs" / cache).read_bytes(), durable.read_bytes())
+                self.assertEqual((target / "journal.jsonl").read_bytes(), journal.read_bytes())
+                self.assertEqual((target / "journal.jsonl").samefile(journal), links)
             args.mode = "agent-control"
             with self.assertRaisesRegex(ValueError, "forbidden"):
                 prepare_case(args, fixtures, root / "active-case", 1)

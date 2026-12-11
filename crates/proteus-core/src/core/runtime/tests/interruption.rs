@@ -72,6 +72,12 @@ async fn in_memory_interruption_is_retired_after_compaction_retaining_its_anchor
                 .run("cancel".to_owned())
                 .await
                 .expect_err("canceled turn");
+            if persist {
+                // Rehydration still exposes the durable cancellation to the next
+                // workflow, without retaining a second, session-local ledger.
+                runtime.validate_cached_resume().await.unwrap();
+                assert!(runtime.session.interrupted_turns.lock().await.is_empty());
+            }
             runtime
                 .run(
                     if checkpoint {

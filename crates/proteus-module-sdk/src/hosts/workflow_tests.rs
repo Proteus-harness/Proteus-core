@@ -173,10 +173,19 @@ fn workflow_callback_failure_retains_typed_cause_and_completed_messages() {
         MessageRole::Assistant,
         "accepted progress",
     )]);
-    let error = proteus_module_protocol::ProcessModuleRpcError::new(-32000, "wrapped")
-        .with_data(serde_json::to_value(&failure).unwrap());
-    assert_eq!(
-        model_callback_error(error.into()),
-        ProcessModuleError::from_model_failure(failure)
-    );
+    let data = serde_json::to_value(&failure).unwrap();
+    let text = data["completed_messages"][0]["parts"][0]["payload"]["Text"]["text"]
+        .as_str()
+        .unwrap()
+        .as_ptr();
+    let error =
+        proteus_module_protocol::ProcessModuleRpcError::new(-32000, "wrapped").with_data(data);
+    let actual = model_callback_error(anyhow::Error::new(error).context("remote callback"));
+    assert_eq!(actual, ProcessModuleError::from_model_failure(failure));
+    let saved = actual.model_failure.unwrap();
+    let ContentPart::Text { text: completed } = &saved.completed_messages[0].parts[0].payload
+    else {
+        panic!("expected completed text")
+    };
+    assert_eq!(completed.as_ptr(), text);
 }

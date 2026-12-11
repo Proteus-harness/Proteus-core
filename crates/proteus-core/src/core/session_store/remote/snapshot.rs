@@ -86,12 +86,6 @@ impl RemoteJournalSnapshot {
         Some((records.take_causal_roots()?, records.is_single_record()))
     }
 
-    pub(super) fn has_compact_text_stage(&self) -> bool {
-        self.display_records
-            .as_ref()
-            .is_some_and(DisplayRecords::has_compact_text_hint)
-    }
-
     pub(crate) fn scan_display(
         &mut self,
         consume: impl FnMut(JournalRecord) -> Result<()>,
@@ -241,6 +235,8 @@ impl RemoteValidatedRead {
         if !store.service.supports_display_projection() {
             return Ok(None);
         }
+        #[cfg(feature = "memory-diagnostics")]
+        let trace = crate::memory_diagnostics::Scope::new("storage.display.projected_open");
         let request = Request::OpenDisplaySnapshot {
             session: store.descriptor.session.clone(),
         };
@@ -251,6 +247,14 @@ impl RemoteValidatedRead {
         let Some(projection) = projection else {
             return Ok(None);
         };
+        #[cfg(feature = "memory-diagnostics")]
+        trace.sample(
+            "storage.display.validated_response",
+            &[(
+                "canonical_rows",
+                projection.state.conversation.messages.len(),
+            )],
+        );
         let mut source = RemoteJournalSnapshot {
             store: store.clone(),
             snapshot: projection.snapshot,
@@ -258,11 +262,22 @@ impl RemoteValidatedRead {
             display_only: true,
         };
         if let Some(mut display) = DisplayRecordWriter::new_for_replay() {
+            #[cfg(feature = "memory-diagnostics")]
+            let mut first_record = true;
             source.scan_display(|record| {
+                #[cfg(feature = "memory-diagnostics")]
+                if std::mem::take(&mut first_record) {
+                    trace.sample("storage.display.first_record_live", &[]);
+                }
                 display.push(&record);
                 Ok(())
             })?;
             source.display_records = display.finish();
+            #[cfg(feature = "memory-diagnostics")]
+            trace.sample(
+                "storage.display.records_scanned",
+                &[("stage_ready", usize::from(source.display_records.is_some()))],
+            );
         }
         Ok(Some(Self {
             source,
@@ -307,6 +322,8 @@ impl RemoteValidatedRead {
         previous: Option<&RemoteJournalCursor>,
         mut display: Option<DisplayRecordWriter>,
     ) -> Result<(Self, bool)> {
+        #[cfg(feature = "memory-diagnostics")]
+        let trace = crate::memory_diagnostics::Scope::new("storage.snapshot.validate_records");
         let prefix_matches = match previous {
             Some(previous) => matches!(
                 store.request(Request::CompareSnapshots {
@@ -325,7 +342,13 @@ impl RemoteValidatedRead {
         let mut usage = proteus_session_semantics::UsageProjection::default();
         let mut context = proteus_session_semantics::ModelContextProjection::current_only();
         let mut next_seq = 1;
+        #[cfg(feature = "memory-diagnostics")]
+        let mut first_record = true;
         source.scan(|record| {
+            #[cfg(feature = "memory-diagnostics")]
+            if std::mem::take(&mut first_record) {
+                trace.sample("storage.snapshot.first_record_live", &[]);
+            }
             let record_seq = record.session_seq;
             validation.apply_sequenced_for_read(
                 store.session_id(),
@@ -353,6 +376,9 @@ impl RemoteValidatedRead {
             Ok(())
         })?;
         source.display_records = display.and_then(DisplayRecordWriter::finish);
+        #[cfg(feature = "memory-diagnostics")]
+        trace.sample("storage.snapshot.records_validated", &[]);
+
         ensure!(
             validation.history_revision() == source.snapshot.revision.history_revision,
             "storage snapshot history revision mismatch"
@@ -384,11 +410,6 @@ impl RemoteValidatedRead {
     }
     pub(crate) fn history_revision(&self) -> u64 {
         self.resume.conversation.revision.history_revision
-    }
-    pub(crate) fn interrupted_turns(
-        &self,
-    ) -> Vec<proteus_contracts::contracts::WorkflowHistoryInterruption> {
-        self.resume.interrupted_turns.clone()
     }
     pub(crate) fn last_history_turn(&self) -> Option<TurnId> {
         self.resume.last_history_turn

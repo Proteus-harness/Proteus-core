@@ -1,6 +1,7 @@
 """Typed fixture preparation and isolated per-run copies; never production data."""
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -171,6 +172,10 @@ def prepare_case(args, fixtures, case, rows):
                 if args.link_fixtures:
                     os.link(source_file, target_file)
                     return target_file
+            elif args.mode == "resume-idle" and re.fullmatch(r"\.storage-cache-[0-9a-f]{64}\.json", relative):
+                # Published worker read-cache files belong to the old session locator.
+                # Only skip root-level derived files in the fresh copy, not canonical blobs.
+                return
             # CoW when supported; byte-copy fallback preserves canonical source.
             subprocess.run(["cp", "--reflink=auto", "--sparse=always", "--preserve=mode,timestamps",
                             "--", source_file, target_file], check=True, capture_output=True)
@@ -184,6 +189,11 @@ def prepare_case(args, fixtures, case, rows):
                                    canonical_files=source["canonical_files"],
                                    session_id=seed["session_id"], tail=seed["tail"], rows=rows,
                                    model_history_rows=seed.get("model_history_rows", rows))
+        if getattr(args, "restart_head", None):
+            # The typed fixture has only history mutations plus optional request/response pairs.
+            mutations = seed["history_mutations"]
+            entries[str(config)]["seed_revision"] = dict(history_revision=mutations,
+                    session_seq=mutations + 2 * seed["stored_model_requests"])
     if len(entries) != args.peers or len({entry["session_id"] for entry in entries.values()}) != args.peers:
         raise ValueError("expected exactly one distinct seeded session per peer")
     parent = case / "parent-config" / "configs" / "parent.toml"

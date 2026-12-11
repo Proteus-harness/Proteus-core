@@ -385,3 +385,26 @@ async fn workspace_git_branches_report_last_commit() {
     assert_eq!(branch["author"], "Workspace fixture");
     server.shutdown().await;
 }
+
+#[test]
+fn commit_inspector_preserves_full_metadata_but_never_claims_a_loaded_patch() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    init(root);
+    fs::write(root.join("readme"), "first\n").unwrap();
+    commit_all(root, "root");
+    for empty in [false, true] {
+        if empty {
+            git(root, &["commit", "--allow-empty", "-qm", "empty"]);
+        }
+        let oid = git(root, &["rev-parse", "HEAD"]).trim().to_owned();
+        let mut full = json(workspace_git::commit_details(root, &oid).unwrap());
+        let inspector = json(workspace_git::commit_inspector(root, &oid[..9]).unwrap());
+        let full_fields = full.as_object_mut().unwrap();
+        let patch = full_fields.remove("patch").unwrap();
+        assert_eq!(patch.as_str().unwrap().is_empty(), empty);
+        assert_eq!(full_fields.remove("truncated"), Some(json!(false)));
+        assert_eq!(inspector, json!({ "commit_summary": full }));
+        assert_eq!(inspector["commit_summary"]["hash"], oid);
+    }
+}

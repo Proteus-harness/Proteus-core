@@ -88,7 +88,7 @@ impl<T> SessionReadModel<T> {
     ) -> Result<Self> {
         let (mut snapshot, state) = read.into_parts();
         let transcript = render(&mut snapshot)?;
-        let prefix = display_prefix(&mut snapshot, &state.conversation.messages)?;
+        let prefix = display_prefix(&mut snapshot, &state.conversation.messages, Vec::new())?;
         Ok(Self {
             summary: cache::summary(store, &state.conversation.messages)?,
             conversation: ConversationSnapshot {
@@ -166,10 +166,8 @@ impl RemoteSessionStore {
         let source = RemoteCacheSource::from_cursor(read.cursor());
         let (history, transcript, prefix, summary, revision, context, usage) = {
             let (mut snapshot, state) = read.into_parts();
-            let mut history = StartupHistory::prepare(
-                state.conversation.messages,
-                initial_open && paged && snapshot.has_compact_text_stage(),
-            );
+            let mut history =
+                StartupHistory::prepare(state.conversation.messages, initial_open && paged);
             #[cfg(feature = "memory-diagnostics")]
             trace.sample("startup.display.history_prepared", &[]);
             let transcript = render(&mut snapshot)?;
@@ -218,7 +216,17 @@ impl RemoteSessionStore {
             *self.handles.publishing.lock().unwrap() = Some(pending.clone());
             let store = self.clone();
             runtime.spawn_blocking(move || {
+                // The foreground scope ends when the initial page is ready, not
+                // when the background writer releases its projection.
+                #[cfg(feature = "memory-diagnostics")]
+                let trace =
+                    crate::memory_diagnostics::Scope::new("startup.display.background_publish");
                 let saved = projection.save(&store, &source, &pending.usage, &pending.rows);
+                #[cfg(feature = "memory-diagnostics")]
+                trace.sample(
+                    "startup.display.background_save_returned",
+                    &[("saved", usize::from(saved.is_some()))],
+                );
                 // If the cache filled up or the journal advanced, the old cursor
                 // still addresses its immutable rows for the life of the session.
                 if saved.is_some() {
@@ -241,6 +249,8 @@ impl RemoteSessionStore {
         #[cfg(feature = "memory-diagnostics")]
         trace.sample("startup.display.cache_publish.begin", &[]);
         let _ = projection.save(self, &source, &usage, &transcript);
+        // Reading the named page can decode the same request ledger again.
+        drop(usage);
         #[cfg(feature = "memory-diagnostics")]
         trace.sample("startup.display.cache_publish.finished", &[]);
         // A concurrent projection may have advanced HEAD. Only this immutable
@@ -408,17 +418,23 @@ impl RemoteSessionStore {
     }
 
     fn fresh_read_usage(&self) -> Option<FreshUsage> {
-        if let Some(pending) = self.current_publishing_transcript() {
-            return Some(FreshUsage::Publishing(pending.usage.clone()));
+        if let Some(usage) = self.current_publishing_metadata(|pending| pending.usage.clone()) {
+            return Some(FreshUsage::Publishing(usage));
         }
         Some(FreshUsage::Saved(cache::fresh_header(self)?.usage))
     }
 
     pub(crate) fn fresh_context_summary(&self) -> Option<AppContextHistorySummary> {
-        if let Some(pending) = self.current_publishing_transcript() {
-            return Some(pending.context_summary.clone());
+        if let Some(summary) =
+            self.current_publishing_metadata(|pending| pending.context_summary.clone())
+        {
+            return Some(summary);
         }
-        Some(cache::fresh_header(self)?.context_summary)
+        // Validate every usage entry as on append, but keep only the source
+        // and context counts across the live snapshot check.
+        let (source, summary) =
+            cache::header_for_append(self).map(|header| (header.source, header.context_summary))?;
+        (RemoteCacheSource::read(self)? == source).then_some(summary)
     }
 
     pub(crate) fn saved_transcript_page(
@@ -429,6 +445,16 @@ impl RemoteSessionStore {
         self.read_saved_transcript_page(before, revision)
             .ok()
             .flatten()
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn lock_display_repair(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.handles
+            .display_repair
+            .get_or_init(Default::default)
+            .clone()
+            .lock_owned()
+            .await
     }
 
     pub(crate) fn read_saved_transcript_page(
@@ -449,12 +475,11 @@ impl RemoteSessionStore {
         before: Option<usize>,
         revision: Option<&str>,
     ) -> Option<CachedTranscriptPage> {
-        if let Some(pending) = self.publishing_transcript(revision) {
-            let page = pending.page(before);
-            if revision.is_some() || RemoteCacheSource::read(self)?.revision()? == pending.revision
-            {
-                return Some(page);
-            }
+        if let Some(pending) = self.publishing_transcript(revision)
+            && (revision.is_some()
+                || PublishingTranscript::revision_is_current(self, &pending.revision)?)
+        {
+            return Some(pending.page(before));
         }
         cache::transcript_page(self, before, revision, false)
     }
@@ -501,11 +526,15 @@ impl RemoteSessionStore {
 fn display_prefix(
     snapshot: &mut RemoteJournalSnapshot,
     history: &[crate::model_standard::CanonicalMessage],
+    mut fingerprints: Vec<[u8; 32]>,
 ) -> Result<PrefixIdentities> {
     let mut prefix = snapshot.scan_display_prefix()?;
-    prefix.history = history
-        .iter()
-        .map(crate::core::history_message_sha256)
-        .collect::<Result<_>>()?;
+    // Reuse storage, never previous digest values. Even an accepted append
+    // is fingerprinted against the final canonical messages.
+    fingerprints.clear();
+    for message in history {
+        fingerprints.push(crate::core::history_message_sha256(message)?);
+    }
+    prefix.history = fingerprints;
     Ok(prefix)
 }

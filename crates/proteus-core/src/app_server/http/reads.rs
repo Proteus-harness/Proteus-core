@@ -8,7 +8,7 @@ use super::{
     responses::{error_response, json_response, text_response},
     sessions::{
         context_response, conversation_json, history_response, latest_usage_response,
-        server_for_query, session_summaries, usage_response,
+        server_for_query, session_summaries_response, usage_response,
     },
     sse::sse_response,
     state::HttpAppState,
@@ -22,8 +22,15 @@ pub(super) async fn route_get(
     state: &HttpAppState,
     path: &str,
     query: Option<&str>,
+    headers: &hyper::HeaderMap,
 ) -> HttpResponse {
-    match read(state, path, query).await {
+    let result =
+        if path == "/workspace/commit" && super::workspace::routes::wants_inspector(headers) {
+            super::workspace::routes::commit_inspector(state, query).await
+        } else {
+            read(state, path, query).await
+        };
+    match result {
         Ok(response) => response,
         Err(error) => error_response(
             if error.is::<crate::app_server::read_model::ToolStateNotReady>() {
@@ -55,7 +62,7 @@ async fn read(state: &HttpAppState, path: &str, query: Option<&str>) -> Result<H
             super::responses::response_with_body(StatusCode::OK, mime, bytes::Bytes::from(bytes))
         }
         "/bootstrap" => json_response(StatusCode::OK, &bootstrap(state).await),
-        "/sessions" => json_response(StatusCode::OK, &session_summaries(state, None).await?),
+        "/sessions" => session_summaries_response(state, None).await?,
         "/history" => history_response(state, query).await?,
         "/history/page" => json_response(
             StatusCode::OK,
@@ -124,10 +131,9 @@ async fn read(state: &HttpAppState, path: &str, query: Option<&str>) -> Result<H
                     Ok(quota) => json_response(StatusCode::OK, &quota),
                     Err(error) => error_response(StatusCode::BAD_GATEWAY, &format!("{error:#}")),
                 },
-                "/sessions/current" => json_response(
-                    StatusCode::OK,
-                    &session_summaries(state, Some(server.cwd_path().to_path_buf())).await?,
-                ),
+                "/sessions/current" => {
+                    session_summaries_response(state, Some(server.cwd_path().to_path_buf())).await?
+                }
                 "/inspect/plan" => {
                     let snapshot = server.runtime.snapshot().await;
                     json_response(StatusCode::OK, &snapshot.assembly_plan)

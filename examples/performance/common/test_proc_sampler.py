@@ -99,6 +99,43 @@ class SamplerTests(unittest.TestCase):
             self.assertEqual(sample["pss_kib"], 180)
             self.assertEqual(sample["groups"]["gui"]["pss_file_kib"], 5)
 
+    def test_clean_page_sharing_is_reported_without_changing_rss_or_coverage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            proc = Path(directory)
+            self.fake_process(proc, 100, 1, 100, 256, 256)
+            self.fake_process(proc, 101, 100, 200, 64, 64)
+            tree = Tree(100, proc=proc)
+
+            def clean(pid, size, pss, private, shared):
+                values = {"Rss": size, "Pss": pss, "SwapPss": 0,
+                          "Pss_Anon": 0, "Pss_File": pss, "Pss_Shmem": 0,
+                          "Private_Clean": private, "Private_Dirty": 0}
+                if shared is not None:
+                    values["Shared_Clean"] = shared
+                (proc / str(pid) / "smaps_rollup").write_text(
+                    "".join(f"{key}: {value} kB\n" for key, value in values.items()))
+
+            clean(100, 256, 256, 256, 0)
+            clean(101, 64, 64, 64, 0)
+            with Recorder(tree, proc / "samples.jsonl") as recorder:
+                before = recorder.sample()
+                clean(100, 256, 128, 0, 256)
+                after = recorder.sample()
+                clean(100, 256, 128, 0, None)  # Field unavailable, not zero.
+                missing = recorder.sample()
+            self.assertEqual((before["rss_kib"], after["rss_kib"]), (320, 320))
+            self.assertEqual((before["pss_file_kib"], after["pss_file_kib"]), (320, 192))
+            self.assertEqual((before["private_clean_kib"], after["private_clean_kib"]), (320, 64))
+            self.assertEqual((before["shared_clean_kib"], after["shared_clean_kib"]), (0, 256))
+            self.assertEqual(after["groups"]["backend"]["shared_clean_kib"], 0)
+            self.assertEqual(after["groups"]["gui"]["shared_clean_kib"], 256)
+            self.assertIsNone(missing["shared_clean_kib"])
+            self.assertIsNone(missing["groups"]["gui"]["shared_clean_kib"])
+            self.assertEqual(missing["groups"]["backend"]["shared_clean_kib"], 0)
+            self.assertEqual((missing["pss_kib"], missing["memory_incomplete_pids"]), (192, []))
+            persisted = [json.loads(line) for line in (proc / "samples.jsonl").read_text().splitlines()]
+            self.assertEqual([row["shared_clean_kib"] for row in persisted[:3]], [0, 256, None])
+
     def test_jsonl_markers_and_missing_memory(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temporary:
             proc = Path(temporary)
@@ -183,6 +220,8 @@ class SamplerTests(unittest.TestCase):
             self.fake_process(proc, 100, 1, 100, 100, 80)
             self.fake_process(proc, 101, 100, 200, 200, 100)
             tree = Tree(100, proc=proc)
+            with (proc / "100" / "smaps_rollup").open("a") as rollup:
+                rollup.write("Shared_Clean: 16 kB\n")
             observe = tree._observe
 
             def observe_after_pid_reuse(pid, start_ticks):
@@ -194,6 +233,8 @@ class SamplerTests(unittest.TestCase):
                 sample = tree.sample()
             self.assertEqual(sample["memory_unobserved_owned"], [{"pid": 101, "start_ticks": 200}])
             self.assertEqual(sample["memory_incomplete_pids"], [101])
+            self.assertIsNone(sample["shared_clean_kib"])
+            self.assertEqual(sample["groups"]["gui"]["shared_clean_kib"], 16)
             self.assertEqual(sample["rss_kib"], 100)
 
     def test_transient_io_failure_does_not_inflate_next_interval(self):

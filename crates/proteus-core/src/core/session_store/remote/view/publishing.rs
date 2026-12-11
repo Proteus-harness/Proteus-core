@@ -52,6 +52,11 @@ impl PublishingTranscript {
         }
     }
 
+    // An unavailable live stamp is not evidence that a different revision is current.
+    pub(super) fn revision_is_current(store: &RemoteSessionStore, revision: &str) -> Option<bool> {
+        Some(RemoteCacheSource::read(store)?.revision()? == revision)
+    }
+
     pub(super) fn page(&self, before: Option<usize>) -> CachedTranscriptPage {
         let total = self.rows.len();
         let Some(range) = crate::core::session_read_cache::transcript_page_range(total, before)
@@ -69,9 +74,17 @@ impl PublishingTranscript {
 }
 
 impl RemoteSessionStore {
-    pub(super) fn current_publishing_transcript(&self) -> Option<Arc<PublishingTranscript>> {
-        let pending = self.publishing_transcript(None)?;
-        (pending.revision == RemoteCacheSource::read(self)?.revision()?).then_some(pending)
+    /// Metadata readers need the verified revision and their own small result,
+    /// not the rendered rows or the publication permit during a storage RPC.
+    pub(super) fn current_publishing_metadata<T>(
+        &self,
+        project: impl FnOnce(&PublishingTranscript) -> T,
+    ) -> Option<T> {
+        let (revision, value) = {
+            let pending = self.publishing_transcript(None)?;
+            (pending.revision.clone(), project(&pending))
+        };
+        PublishingTranscript::revision_is_current(self, &revision)?.then_some(value)
     }
 
     pub(super) fn publishing_transcript(

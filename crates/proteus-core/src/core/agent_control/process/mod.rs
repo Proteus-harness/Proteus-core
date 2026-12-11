@@ -70,7 +70,7 @@ use outcome::status_label;
 use pool::{PooledChild, ProcessPool, ReleaseOutcome, ResumeReservation};
 #[cfg(test)]
 use turn::should_forward_child_event;
-use turn::{ChildEventForwarder, PeerTurnContext, TurnEnd, TurnTracker};
+use turn::{ChildEventForwarder, PeerTurnContext, SourceCallBinding, TurnEnd, TurnTracker};
 
 pub(super) struct ProcessAgentControl {
     inner: Arc<RunnerInner>,
@@ -100,6 +100,7 @@ struct RoleState {
 /// Результат подготовки запуска (до `SubagentStarted`): спека роли, thread
 /// ребёнка и resume-цель, если задан валидный `task_id`.
 struct PreparedProcess {
+    source_binding: Option<SourceCallBinding>,
     profile: AgentProfile,
     child_thread_id: ThreadId,
     resume: Option<ResumeReservation>,
@@ -235,6 +236,7 @@ impl RunnerInner {
             .map(|reservation| reservation.history.clone())
             .unwrap_or_else(HistoryRetention::new);
         Ok(PreparedProcess {
+            source_binding: SourceCallBinding::for_request(request, &ctx.tool_recorder),
             profile,
             child_thread_id,
             resume,
@@ -323,15 +325,20 @@ impl RunnerInner {
     /// detached tokio-таской; отменяется через выделенный child-токен.
     async fn execute(
         self: Arc<Self>,
-        profile: AgentProfile,
-        request: AgentControlRequest,
+        prepared: PreparedProcess,
+        cwd: PathBuf,
+        prompt: String,
         ctx: PeerTurnContext,
-        child_thread_id: ThreadId,
-        resume: Option<ResumeReservation>,
-        history: HistoryRetention,
-        model: Option<ModelConfig>,
         mailbox: Arc<ChildMailbox>,
     ) -> Result<AgentControlResult> {
+        let PreparedProcess {
+            profile,
+            child_thread_id,
+            resume,
+            history,
+            model,
+            source_binding,
+        } = prepared;
         let role = self
             .roles
             .get(&profile.name)
@@ -367,15 +374,11 @@ impl RunnerInner {
         };
 
         let mut tracker = TurnTracker::new(role.config.max_summary_bytes);
+        tracker.source_binding = source_binding;
         let forwarder = ChildEventForwarder {
             ctx: &ctx,
             child_thread_id,
             role: profile.name.clone(),
-            source_call_id: request
-                .metadata
-                .get("source_call_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
             source_attribution: crate::contracts::ExecutionAttribution::for_turn(
                 ctx.scope.execution_id,
                 ctx.parent.session_id,
@@ -388,7 +391,7 @@ impl RunnerInner {
             &profile.name,
             role,
             resume.as_ref(),
-            &request.task.cwd,
+            &cwd,
             ctx.parent.session_id,
         ) {
             Ok(leased) => leased,
@@ -414,7 +417,7 @@ impl RunnerInner {
         let body_result = self
             .run_leased_turn(
                 &profile,
-                &request,
+                prompt,
                 &forwarder,
                 &mut tracker,
                 &mut leased,
@@ -592,14 +595,13 @@ impl AgentControl for ProcessAgentControl {
                 prepared.history.clone(),
             );
         }
+        // Admission has consumed the parent task and metadata. Only its cwd and
+        // the child's own prompt cross into the detached turn.
         let join = tokio::spawn(self.inner.clone().execute(
-            prepared.profile,
-            request,
+            prepared,
+            request.task.cwd,
+            request.prompt,
             ctx,
-            prepared.child_thread_id,
-            prepared.resume,
-            prepared.history,
-            prepared.model,
             mailbox,
         ));
         self.inner.lock_pending()?.attach(&spawn_id, join);
@@ -609,11 +611,10 @@ impl AgentControl for ProcessAgentControl {
 
     async fn wait(&self, handle: &AgentControlHandle) -> Result<AgentControlResult> {
         let outcome = self.inner.lock_pending()?.outcome(&handle.spawn_id)?;
-        let result = outcome.wait().await;
+        outcome.wait_ready().await;
         self.inner
             .lock_pending()?
-            .consume(&handle.spawn_id, &outcome)?;
-        result
+            .consume(&handle.spawn_id, &outcome)
     }
 
     async fn cancel(&self, handle: &AgentControlHandle) -> Result<()> {

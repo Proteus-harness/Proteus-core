@@ -39,18 +39,21 @@ fn write_pages<T: Serialize>(
     let mut scratch = LeafScratch::default();
     let mut page = Vec::with_capacity(PAGE_ROWS);
     let mut bytes = 2usize;
-    let mut submit = |page: &[T], bytes: usize| {
+    let mut submit = |page: &mut Vec<T>, bytes: usize| {
         if section.pages.len() >= MAX_PAGES {
             return None;
         }
-        section.rows = section.rows.checked_add(page.len())?;
-        let value = serde_json::to_value(page).ok()?;
+        let rows = page.len();
+        section.rows = section.rows.checked_add(rows)?;
+        // Consume owned rows as their cache values are built; keep only the page's
+        // reusable slots, not its source payloads, through hashing and storage.
+        let mut values = Vec::with_capacity(rows);
+        for row in page.drain(..) {
+            values.push(serde_json::to_value(row).ok()?);
+        }
+        let value = serde_json::Value::Array(values);
         let hash = super::hash(&value)?;
-        section.pages.push(PageRef {
-            hash,
-            rows: page.len(),
-            bytes,
-        });
+        section.pages.push(PageRef { hash, rows, bytes });
         pending.push(
             store,
             source,
@@ -66,8 +69,7 @@ fn write_pages<T: Serialize>(
             && (page.len() == PAGE_ROWS
                 || bytes.saturating_add(row_bytes).saturating_add(1) > NORMAL_PAGE_BYTES)
         {
-            submit(&page, bytes)?;
-            page.clear();
+            submit(&mut page, bytes)?;
             bytes = 2;
         }
         bytes = bytes
@@ -79,7 +81,7 @@ fn write_pages<T: Serialize>(
         page.push(row);
     }
     if !page.is_empty() {
-        submit(&page, bytes)?;
+        submit(&mut page, bytes)?;
     }
     drop(scratch);
     pending.flush(store, source, section)

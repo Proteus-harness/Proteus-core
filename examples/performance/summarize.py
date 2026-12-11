@@ -53,6 +53,31 @@ def profile(report):
     return command[command.index('--profile') + 1] if '--profile' in command else report.get('profile')
 
 
+def read_samples(path):
+    with path.open() as stream:
+        for line in stream:
+            yield json.loads(line)
+
+
+def observe_settled_peak(peaks, item):
+    phase = item.get('phase', '')
+    if item.get('type') != 'sample' or not (phase == 'teardown' or
+            (phase.startswith('round_settled_') and phase[len('round_settled_'):].isdigit())):
+        return
+    groups = item.get('groups', {})
+    if (item.get('memory_incomplete_pids') != [] or not number(item.get('pss_kib'))
+            or not groups or not all(number(v.get('pss_kib')) for v in groups.values())
+            or sum(v['pss_kib'] for v in groups.values()) != item['pss_kib']):
+        peaks[phase] = None  # A partial scan can conceal the largest peak.
+        return
+    if phase not in peaks or (peaks[phase] is not None and item['pss_kib'] > peaks[phase]['pss_kib']):
+        peaks[phase] = {key: item.get(key) for key in
+                        ('sequence', 'pss_kib', 'private_kib', 'pss_anon_kib', 'pss_file_kib',
+                         'pss_shmem_kib', 'swap_pss_kib')}
+        peaks[phase]['groups'] = {name: group['pss_kib'] for name, group in groups.items()
+                                  if group['pss_kib'] or group.get('process_count')}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for kind in ('native', 'idle', 'active', 'build'):
@@ -64,7 +89,7 @@ def main():
     if args.output.exists():
         parser.error(f'output already exists: {args.output}')
     memory, readiness, builds = defaultdict(lambda: defaultdict(list)), defaultdict(lambda: defaultdict(list)), {}
-    failed, notices, sources = [], [], []
+    failed, notices, sources, settled = [], [], [], []
     loaded = {}
     for kind in ('native', 'idle', 'active', 'build'):
         for side in ('before', 'after'):
@@ -93,14 +118,34 @@ def main():
         rows = report.get('results' if kind == 'native' else 'runs', [report])
         if not rows:
             notices.append(f'{path}: завершённых кейсов нет.')
+        legacy_trace_label = 'режим трассировки не указан'
+        if kind in ('idle', 'active') and any('instrumentation' not in row for row in rows):
+            manifest_path = path.parent / 'invocation.json'
+            if manifest_path.is_file() and report.get('binaries'):
+                manifest = json.loads(manifest_path.read_text())
+                if manifest.get('binaries') == report['binaries']:
+                    requested = get(manifest, 'arguments', 'memory_trace')
+                    if requested is False:
+                        legacy_trace_label = 'без трассировки'
+                    elif requested is True:
+                        legacy_trace_label = 'трассировка запрошена, квитанции нет'
         for row in rows:
             messages = row.get('messages' if kind == 'native' else 'messages_per_session', 'н/д')
             peers = 1 if kind == 'native' else row.get('peers', 'н/д')
             scope = {'native': 'GUI', 'idle': 'HTTP backends', 'active': 'AgentControl'}[kind]
             scenario = f'{scope}: {messages} сообщений × {peers} сессий'
             model_rows = row.get('model_history_rows', report.get('model_history_rows'))
+            if kind == 'idle':
+                # The display count does not identify the retained model history.
+                # A compacted journal may even retain all its input rows.
+                mode = row.get('history_mode', report.get('history_mode')) or 'н/д'
+                count = model_rows if model_rows is not None else (messages if mode == 'full' else 'н/д')
+                scenario += f': model history {count} ({mode})'
             if kind == 'active' or (kind == 'native' and model_rows is not None):
                 scenario += f': model history {model_rows if model_rows is not None else messages}'
+            if kind in ("idle", "active"):
+                labels = {"untraced": "без трассировки", "memory-trace": "диагностическая трассировка"}
+                scenario += ": " + labels.get(row.get("instrumentation"), legacy_trace_label)
             measurement = row if kind == 'native' else row.get('measurement', {})
             wrong_mode = kind != 'native' and row.get('mode', report.get('mode')) != (
                 'resume-idle' if kind == 'idle' else 'agent-control')
@@ -152,14 +197,36 @@ def main():
                         memory_keys = ('rss_kib', 'pss_kib', 'swap_pss_kib', 'pss_swap_kib')
                         sample_keys = memory_keys + ('interval_cpu_percent_one_core', 'interval_seconds')
                         samples = []
-                        for line in samples_path.read_text().splitlines():
-                            item = json.loads(line)
+                        peaks = {}
+                        for item in read_samples(samples_path):
+                            observe_settled_peak(peaks, item)
                             eligible = phase_intervals.observe(item)
                             if item.get('type') == 'sample' and item.get('phase') == 'resident_idle':
                                 sample = {key: item[key] for key in sample_keys if key in item}
+                                sample['full_tree_complete'] = (item.get('memory_incomplete_pids') == []
+                                                                and item.get('memory_unobserved_owned', []) == [])
                                 sample['phase_interval_eligible'] = eligible
                                 samples.append(sample)
-                        if samples:
+                        expected = [f"round_settled_{event['data']['round']}" for event in events
+                                    if event.get('phase') == 'round_settled' and 'round' in event.get('data', {})]
+                        if any(event.get('phase') == 'teardown' for event in events):
+                            expected.append('teardown')
+                        for phase in dict.fromkeys([*expected, *peaks]):
+                            peak = peaks.get(phase)
+                            if peak is None:
+                                notices.append(f'{samples_path}, {phase}: нет полной серии выборок памяти дерева.')
+                                continue
+                            groups = ', '.join(f'{name}: {size / 1024:.2f}' for name, size in peak['groups'].items())
+                            settled.append([scenario, label, row.get('repeat', 'н/д'), phase, peak['sequence'],
+                                            *[cell([peak[key]], 1024) for key in (
+                                                'pss_kib', 'private_kib', 'pss_anon_kib', 'pss_file_kib',
+                                                'pss_shmem_kib', 'swap_pss_kib')], groups])
+                        incomplete = sum(not sample['full_tree_complete'] for sample in samples)
+                        if incomplete:
+                            notices.append(f'{samples_path}: неполное покрытие памяти полного дерева в resident_idle '
+                                           f'({incomplete}/{len(samples)} выборок); сводка с управляющим процессом '
+                                           'для этого повтора не показана. Оценка backend и модулей независима.')
+                        elif samples:
                             values = {key: statistics.median(item[key] for item in samples)
                                       for key in memory_keys}
                             intervals = [item for item in samples if item['phase_interval_eligible']]
@@ -172,6 +239,8 @@ def main():
                                 notices.append(f'{samples_path}: full-tree idle CPU использует '
                                                f'{len(intervals)}/{len(samples)} сэмплов с подтверждённым целым интервалом; '
                                                'границы и legacy samples без interval-start provenance исключены, память сохранена.')
+                    elif events:
+                        notices.append(f'{samples_path}: сырые выборки не найдены, пик дерева после хода не показан.')
                     for phase in ('parent_ready', 'all_models_entered', 'round_settled'):
                         elapsed = [event.get('elapsed_ms') for event in events if event.get('phase') == phase]
                         readiness[(scenario, phase + ' (первое событие), мс')][side].append(elapsed[0] if elapsed else None)
@@ -202,6 +271,15 @@ def main():
                     ('peak_rss', 1024), ('peak_pss_swap', 1024), ('cpu', 1))])
     lines += table(['Сценарий', 'Версия', 'n', 'RSS MiB', 'PSS MiB', 'SwapPss MiB', 'PSS+Swap MiB',
                     'Пик RSS MiB', 'Пик PSS+Swap MiB', 'CPU %'], memory_rows)
+    if settled:
+        lines += ['## Дерево AgentControl после хода', '',
+                  'Каждая строка — один повтор и одна выборка на наибольшем PSS дерева '
+                  'в наблюдаемой фазе после round_settled либо после drop владельца (teardown). '
+                  'Включён driver и все его потомки, не GUI. Фазы привязаны к моменту получения события. '
+                  'Это не пик внутри записи хода и не доказательство освобождения всех процессов. '
+                  'PSS по группам относится к той же выборке; private и составляющие PSS не складываются.', '']
+        lines += table(['Сценарий', 'Версия', 'Повтор', 'Фаза', 'Выборка', 'Пик PSS MiB', 'Private MiB',
+                        'PSS anon MiB', 'PSS file MiB', 'PSS shmem MiB', 'SwapPss MiB', 'PSS групп, MiB'], settled)
     lines += ['## Готовность', '', 'Внутренние GUI milestones отсчитываются от запуска native. '
               'window.create подтверждает создание окна; chat.transcript.render — выполнение рендера истории. '
               'Внешнее наблюдение включает задержку polling. HTTP ready означает доступность всех запущенных peers.', '']

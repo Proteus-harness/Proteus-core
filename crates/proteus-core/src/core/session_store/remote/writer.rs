@@ -66,6 +66,9 @@ pub(super) struct RemoteWriter {
 pub(super) struct SessionHandles {
     writer: Arc<tokio::sync::Mutex<RemoteWriter>>,
     pub(super) publishing: std::sync::Mutex<Option<Arc<view::PublishingTranscript>>>,
+    // No result lives here. Only competing cold HTTP display repairs use this lock.
+    #[cfg(unix)]
+    pub(super) display_repair: std::sync::OnceLock<Arc<tokio::sync::Mutex<()>>>,
 }
 
 pub(super) fn shared_handles(
@@ -94,6 +97,8 @@ pub(super) fn shared_handles(
             session.clone(),
         ))),
         publishing: Default::default(),
+        #[cfg(unix)]
+        display_repair: Default::default(),
     });
     writers.insert(key, Arc::downgrade(&writer));
     writer
@@ -326,6 +331,8 @@ impl RemoteWriter {
             unreachable!("request is always a commit");
         };
         commit.validate_acknowledgement(&ack)?;
+        // The validated ACK owns the record used by capture and publication.
+        drop(commit);
         let kind = ack.record.entry.kind();
         self.revision = ack.revision;
         if let Some(capture) = &mut self.display_capture

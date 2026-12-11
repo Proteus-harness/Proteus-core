@@ -499,3 +499,28 @@ fn display_candidates_are_workspace_bound_and_cannot_substitute_verified_summari
             .is_err()
     );
 }
+
+#[test]
+fn cache_write_ack_only_needs_the_digest_for_a_positive_write() {
+    for response in [
+        SessionStorageResponse::CacheWritten { etag: None },
+        SessionStorageResponse::Done,
+    ] {
+        let expected_ok = matches!(response, SessionStorageResponse::CacheWritten { .. });
+        let result = response.validate_cache_write_ack(|| panic!("no write to compare"));
+        assert_eq!(result.is_ok(), expected_ok);
+    }
+    let written = SessionStorageResponse::CacheWritten {
+        etag: Some("digest".into()),
+    };
+    assert!(
+        written
+            .validate_cache_write_ack(|| Ok("digest".into()))
+            .is_ok()
+    );
+    assert!(
+        written
+            .validate_cache_write_ack(|| Ok("other".into()))
+            .is_err()
+    );
+}

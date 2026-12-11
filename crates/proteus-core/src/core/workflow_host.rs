@@ -245,7 +245,7 @@ impl WorkflowHostRuntime {
         request: ToolSelectionRequest,
     ) -> Result<ToolSelectionSnapshot> {
         let candidates = self.visible_tools(request.cwd.clone()).await?;
-        let input = ToolSelectionInput::new(request, candidates.clone());
+        let input = ToolSelectionInput::new(request, candidates);
         let execution = self.ctx.execution();
         let attribution = self
             .ctx
@@ -278,7 +278,7 @@ impl WorkflowHostRuntime {
                 .apply(HookInput {
                     event: HookEvent::BeforeToolSelection {
                         input: input.clone(),
-                        output: ToolSelectionOutput::new(candidates.clone()),
+                        output: ToolSelectionOutput::new(input.candidates.clone()),
                     },
                     attribution,
                     cwd: input.request.cwd.clone(),
@@ -296,14 +296,14 @@ impl WorkflowHostRuntime {
                 accepted_input == input,
                 "tool selection changed bound input"
             );
-            output.validate_against(&candidates)?;
+            output.validate_against(&input.candidates)?;
             // These identities come from the same policy evaluation as the
             // hook input, never from hook metadata or a second catalog scan.
-            let candidates = candidates
-                .iter()
-                .map(|tool| ToolSelectionCandidate::new(tool.name.clone(), tool.safety.clone()))
-                .collect();
-            Ok(ToolSelectionSnapshot::new(output, candidates))
+            let mut identities = Vec::with_capacity(input.candidates.len());
+            for tool in input.candidates {
+                identities.push(ToolSelectionCandidate::new(tool.name, tool.safety));
+            }
+            Ok(ToolSelectionSnapshot::new(output, identities))
         })
         .await
     }

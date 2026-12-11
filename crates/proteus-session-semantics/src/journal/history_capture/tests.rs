@@ -53,7 +53,8 @@ fn history_lookup_retains_missing_ambiguous_and_result_checks() {
         capture_error(&history, std::slice::from_ref(&binding)),
         "checkpoint binding has ambiguous history call"
     );
-    let repeated = call_history(&[call.clone(), call.clone(), call]);
+    // More than one byte of duplicates must still report ambiguity.
+    let repeated = call_history(&vec![call; 257]);
     assert_eq!(
         capture_error(&repeated, std::slice::from_ref(&binding)),
         "checkpoint binding has ambiguous history call"

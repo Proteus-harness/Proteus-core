@@ -10,27 +10,51 @@ use crate::domain::{ModelRef, PartId};
 pub const INPUT_TOKEN_ESTIMATES_METADATA_KEY: &str = "model/input_token_estimates";
 pub const CONTEXT_TOKEN_ESTIMATE_SOURCE_METADATA_KEY: &str = "context/token_estimate_source";
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ModelInputEstimateRequest {
     pub model: ModelRef,
     pub parts: Vec<CanonicalPart>,
 }
 
+// Both senders describe the same wire structure. P is CanonicalPart for an
+// owned request and &CanonicalPart for a selection from borrowed history.
+#[derive(Serialize)]
+#[serde(rename = "ModelInputEstimateRequest")]
+struct EstimateRequestWire<'a, P> {
+    model: &'a ModelRef,
+    parts: &'a [P],
+}
+
+impl Serialize for ModelInputEstimateRequest {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        EstimateRequestWire {
+            model: &self.model,
+            parts: &self.parts,
+        }
+        .serialize(serializer)
+    }
+}
+
 impl ModelInputEstimateRequest {
+    /// Validate a selection from borrowed history without cloning opaque data.
+    /// Serialize the returned view before releasing the references. Only the
+    /// identity check needs to live until the provider sends its response.
+    pub fn validated_borrowed<'a>(
+        model: &'a ModelRef,
+        parts: &'a [&'a CanonicalPart],
+    ) -> Result<(impl Serialize + 'a, ModelInputEstimateValidation), String> {
+        let validation = ModelInputEstimateValidation::from_parts(parts.iter().copied())?;
+        Ok((EstimateRequestWire { model, parts }, validation))
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.validation_context().map(drop)
     }
 
     /// Snapshot only opaque part identities before moving the request to a provider.
     pub fn validation_context(&self) -> Result<ModelInputEstimateValidation, String> {
-        let mut ids = HashSet::new();
-        for part in &self.parts {
-            if !ids.insert(part.part_id) || !matches!(part.payload, ContentPart::Opaque { .. }) {
-                return Err("input estimate requires unique canonical opaque parts".into());
-            }
-        }
-        Ok(ModelInputEstimateValidation { ids })
+        ModelInputEstimateValidation::from_parts(&self.parts)
     }
 }
 
@@ -40,6 +64,16 @@ pub struct ModelInputEstimateValidation {
 }
 
 impl ModelInputEstimateValidation {
+    fn from_parts<'a>(parts: impl IntoIterator<Item = &'a CanonicalPart>) -> Result<Self, String> {
+        let mut ids = HashSet::new();
+        for part in parts {
+            if !ids.insert(part.part_id) || !matches!(part.payload, ContentPart::Opaque { .. }) {
+                return Err("input estimate requires unique canonical opaque parts".into());
+            }
+        }
+        Ok(Self { ids })
+    }
+
     pub fn validate_response(mut self, estimate: &ModelInputEstimate) -> Result<(), String> {
         for part in &estimate.parts {
             if !self.ids.remove(&part.part_id) {

@@ -104,7 +104,7 @@ impl AppEventPublisher {
                     }
                     refresh.pending = false;
                     let store = view.session_store();
-                    view.history.as_ref().ok().cloned().zip(store)
+                    view.history_identity().zip(store)
                 };
                 if let Some((baseline, store)) = source {
                     let result = tokio::task::spawn_blocking(move || {

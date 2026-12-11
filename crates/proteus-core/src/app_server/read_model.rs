@@ -106,7 +106,7 @@ pub(super) fn transcript_at_revision(
     if let Some(messages) = store.saved_transcript(revision) {
         return Ok(messages);
     }
-    Ok(rebuild_transcript(store, Some(revision))?.1)
+    Ok(rebuild_transcript(store, Some(revision), |rows| rows)?.1)
 }
 
 #[cfg(unix)]
@@ -120,11 +120,12 @@ pub(super) fn transcript_summary_at_revision(
     if let Some(summary) = store.saved_transcript_summary(revision) {
         return Ok(summary);
     }
-    let (_, rows) = rebuild_transcript(store, Some(revision))?;
-    let count = rows.len();
-    let mut preview = proteus_session_semantics::session_preview::TextPreview::default();
-    preview.observe_rows(super::transcript::preview_rows(&rows));
-    Ok((count, preview))
+    let (_, summary) = rebuild_transcript(store, Some(revision), |rows| {
+        let mut preview = proteus_session_semantics::session_preview::TextPreview::default();
+        preview.observe_rows(super::transcript::preview_rows(&rows));
+        (rows.len(), preview)
+    })?;
+    Ok(summary)
 }
 
 /// Read a bounded page, repairing a missing/corrupt index at most once.
@@ -137,17 +138,20 @@ pub(super) fn transcript_page(
     if let Some(page) = store.read_saved_transcript_page(before, expected)? {
         return Ok(page);
     }
-    let (revision, messages) = rebuild_transcript(store, expected)?;
-    let total = messages.len();
-    let range = crate::core::session_read_cache::transcript_page_range(total, before)
-        .ok_or_else(|| anyhow::anyhow!("history position is outside the requested revision"))?;
-    // Collecting the owned iterator directly can reuse the full archive allocation.
-    // Move only the requested rows into a separately sized response buffer.
-    let mut window = Vec::with_capacity(range.len());
-    window.extend(messages.into_iter().skip(range.start).take(range.len()));
+    let (revision, page) = rebuild_transcript(store, expected, |messages| {
+        let total = messages.len();
+        let range = crate::core::session_read_cache::transcript_page_range(total, before)?;
+        // Do not let the response reuse the full archive allocation.
+        let mut window = Vec::with_capacity(range.len());
+        window.extend(messages.into_iter().skip(range.start).take(range.len()));
+        Some((total, range.start, window))
+    })?;
+    // Preserve source errors ahead of a bad position, including on cache repair.
+    let (total, start, window) =
+        page.ok_or_else(|| anyhow::anyhow!("history position is outside the requested revision"))?;
     Ok(proteus_contracts::app_protocol::AppTranscriptPage {
         revision,
-        start: range.start,
+        start,
         total,
         messages: window,
         // Rebuilding cannot prove a relationship to a lost display projection.
@@ -156,10 +160,11 @@ pub(super) fn transcript_page(
 }
 
 #[cfg(unix)]
-fn rebuild_transcript(
+fn rebuild_transcript<T>(
     store: &SessionStore,
     expected: Option<&str>,
-) -> anyhow::Result<(String, Vec<AppTranscriptMessage>)> {
+    project: impl FnOnce(Vec<AppTranscriptMessage>) -> T,
+) -> anyhow::Result<(String, T)> {
     use crate::core::session_read_cache::SourceFingerprint;
 
     // Reject an unavailable named revision before rebuilding anything. An
@@ -175,11 +180,12 @@ fn rebuild_transcript(
     } else {
         None
     };
-    // The final source check needs the rendered transcript, not its validated
-    // canonical history and prefix index. Release those owners before worker I/O.
     let (source, transcript) = store.project_sourced_transcript(named.as_ref(), |snapshot| {
         journal_transcript_from_source(snapshot, None)
     })?;
+    // Only the requested result must survive the final storage round-trip.
+    // Nothing is returned unless the source still matches.
+    let result = project(transcript);
     anyhow::ensure!(
         SourceFingerprint::try_read(store)? == source,
         "history source changed during recovery; refresh the session snapshot"
@@ -189,7 +195,7 @@ fn rebuild_transcript(
         .ok_or_else(|| anyhow::anyhow!("history source revision is unavailable"))?;
     // Cache writes are best effort (e.g. disk full). The verified in-memory
     // result remains usable without retrying indefinitely or requiring a writer lease.
-    Ok((revision, transcript))
+    Ok((revision, result))
 }
 
 /// Read the current conversation without retaining the cached display transcript.
@@ -281,7 +287,7 @@ pub(super) fn refresh_in_background(
     ready: tokio::sync::watch::Sender<Option<Result<(), std::sync::Arc<str>>>>,
 ) {
     let server = server.clone();
-    let Some(baseline) = server.events.completed_history() else {
+    let Some(baseline) = server.events.completed_history_identity() else {
         return;
     };
     tokio::spawn(async move {

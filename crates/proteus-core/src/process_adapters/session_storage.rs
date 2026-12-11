@@ -93,8 +93,28 @@ impl SessionStorage for ProcessSessionStorage {
         self.execute_request(request).await
     }
 
-    fn execute_blocking(&self, request: SessionStorageRequest) -> Result<SessionStorageResponse> {
+    fn execute_blocking(
+        &self,
+        mut request: SessionStorageRequest,
+    ) -> Result<SessionStorageResponse> {
         request.validate()?;
+        if let SessionStorageRequest::WriteCache { value, .. } = &mut request {
+            // After validation, only a positive ACK needs the original value's digest.
+            let value = value.take();
+            let method = PROCESS_SESSION_STORAGE_EXECUTE_METHOD;
+            let client = self.client_for(&request);
+            let mut params = client.encode(method, &request)?;
+            let slot = params.get_mut("value").ok_or_else(|| {
+                anyhow::anyhow!("serialized storage cache write has no value field")
+            })?;
+            let etag = crate::contracts::storage_value_etag(&value)?;
+            *slot = value;
+            let response: SessionStorageResponse = client
+                .invoke_blocking_value(method, params)
+                .map_err(|error| storage_failure(error, &request))?;
+            response.validate_cache_write_ack(|| Ok(etag))?;
+            return Ok(response);
+        }
         let response = self
             .client_for(&request)
             .invoke_blocking(PROCESS_SESSION_STORAGE_EXECUTE_METHOD, &request)

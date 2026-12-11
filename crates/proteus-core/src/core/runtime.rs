@@ -161,6 +161,7 @@ struct SessionState {
     history_revision: Arc<std::sync::atomic::AtomicU64>,
     history_turn: Arc<Mutex<Option<crate::domain::TurnId>>>,
     model_context: Arc<Mutex<super::model_context::ModelContextState>>,
+    // Only sessions without durable storage read their interruption anchors here.
     interrupted_turns: Arc<Mutex<Vec<crate::contracts::WorkflowHistoryInterruption>>>,
     session_store: Option<SessionStore>,
     deferred_resume_validation: Mutex<bool>,
@@ -398,7 +399,6 @@ impl AgentRuntime {
                                 state.conversation.model_context,
                             );
                         *session.history_turn.lock().await = state.last_history_turn;
-                        *session.interrupted_turns.lock().await = state.interrupted_turns;
                         return Err(error);
                     }
                 }

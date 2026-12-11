@@ -65,7 +65,6 @@ fn resets_transcript(mutation: &HistoryMutated) -> bool {
 /// Earlier rows cannot survive it, even when later facts reveal old responses.
 /// This is only a render frontier: validation, visibility, final results and
 /// first-occurrence dates must still cover the entire committed projection.
-#[cfg(test)]
 fn replay_start(records: &[JournalRecord], live_turn_id: Option<TurnId>) -> usize {
     records
         .iter()
@@ -104,7 +103,6 @@ struct TranscriptSubagentLink {
 }
 
 impl TranscriptReplay {
-    #[cfg(test)]
     fn new(records: &[JournalRecord], start: usize) -> Self {
         let visibility = TranscriptVisibility::from_records(records, start);
         let state = TranscriptProjectionState {
@@ -342,7 +340,6 @@ struct TranscriptVisibility {
 }
 
 impl TranscriptVisibility {
-    #[cfg(test)]
     fn from_records(records: &[JournalRecord], replay_start: usize) -> Self {
         let mut root_threads = HashMap::new();
         let mut committed_parts = HashSet::new();

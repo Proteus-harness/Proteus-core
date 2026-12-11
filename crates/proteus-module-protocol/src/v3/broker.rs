@@ -84,7 +84,10 @@ pub(crate) enum ControlCommand {
     ReleaseAfterDiscovery {
         ack: mpsc::Sender<Result<bool, ComponentBrokerError>>,
     },
-    EnsureInitialized {
+    EnsureReady {
+        ack: mpsc::Sender<Result<(), String>>,
+    },
+    ReadManifest {
         allow_retired_metadata: bool,
         ack: mpsc::Sender<
             Result<proteus_kernel_contracts::process_module::ProcessComponentManifest, String>,
@@ -248,7 +251,7 @@ impl ComponentBroker {
     }
 
     pub fn ensure_initialized(&self) -> Result<()> {
-        self.manifest().map(|_| ())
+        self.initialization_request(|ack| ControlCommand::EnsureReady { ack })
     }
 
     /// Validated metadata of the current process generation; no invocation.
@@ -270,13 +273,20 @@ impl ComponentBroker {
         &self,
         allow_retired_metadata: bool,
     ) -> Result<proteus_kernel_contracts::process_module::ProcessComponentManifest> {
+        self.initialization_request(|ack| ControlCommand::ReadManifest {
+            allow_retired_metadata,
+            ack,
+        })
+    }
+
+    fn initialization_request<T>(
+        &self,
+        command: impl FnOnce(mpsc::Sender<Result<T, String>>) -> ControlCommand,
+    ) -> Result<T> {
         let (ack_tx, ack_rx) = mpsc::channel();
         self.inner
             .control_tx
-            .send(ControlCommand::EnsureInitialized {
-                allow_retired_metadata,
-                ack: ack_tx,
-            })
+            .send(command(ack_tx))
             .map_err(|_| anyhow::anyhow!("component broker is stopped"))?;
         ack_rx
             .recv_timeout(

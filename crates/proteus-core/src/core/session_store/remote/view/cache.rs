@@ -336,10 +336,12 @@ pub(super) fn header(store: &RemoteSessionStore) -> Option<Header> {
     CheckedHeader::read(store, HEAD).map(|checked| checked.0)
 }
 
-/// Append publishers replace the old report. Validate its rows without building
-/// a second ledger beside the current conversation and usage.
-pub(super) fn header_for_append(store: &RemoteSessionStore) -> Option<Header<()>> {
-    let mut value = read_value(store, HEAD)?;
+/// Append writers replace usage; display readers only need its validated identity.
+fn checked_header_without_ledger(
+    store: &RemoteSessionStore,
+    key: &str,
+) -> Option<CheckedHeader<SessionId>> {
+    let mut value = read_value(store, key)?;
     if let Some(Value::Array(rows)) = value
         .get_mut("usage")
         .and_then(|usage| usage.get_mut("requests"))
@@ -353,22 +355,33 @@ pub(super) fn header_for_append(store: &RemoteSessionStore) -> Option<Header<()>
         }
     }
     let header: Header = serde_json::from_value(value).ok()?;
-    matches(store, &header).then(|| header.with_usage(()))
+    if !matches(store, &header) {
+        return None;
+    }
+    let usage_id = header.usage.session_id;
+    Some(CheckedHeader(header.with_usage(usage_id)))
+}
+
+pub(super) fn header_for_append(store: &RemoteSessionStore) -> Option<Header<()>> {
+    Some(checked_header_without_ledger(store, HEAD)?.0.with_usage(()))
 }
 
 #[cfg(test)]
-pub(super) fn header_at_revision(store: &RemoteSessionStore, revision: &str) -> Option<Header> {
+pub(super) fn header_at_revision(
+    store: &RemoteSessionStore,
+    revision: &str,
+) -> Option<Header<SessionId>> {
     checked_header_at_revision(store, revision).map(|(checked, _)| checked.0)
 }
 
 fn checked_header_at_revision(
     store: &RemoteSessionStore,
     revision: &str,
-) -> Option<(CheckedHeader, String)> {
+) -> Option<(CheckedHeader<SessionId>, String)> {
     if revision.len() != 64 || !revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
-    let header = CheckedHeader::read(store, &format!("display-revision-{revision}"))?;
+    let header = checked_header_without_ledger(store, &format!("display-revision-{revision}"))?;
     let verified_revision = header.0.source.revision()?;
     (verified_revision == revision).then_some((header, verified_revision))
 }
@@ -411,15 +424,14 @@ pub(super) fn publish<U: Borrow<SessionUsageSnapshot> + Serialize>(
 
 fn load_cached<T>(
     store: &RemoteSessionStore,
-    read: impl FnOnce(&CheckedHeader<()>) -> Option<(T, usize)>,
+    read: impl FnOnce(&CheckedHeader<SessionId>) -> Option<(T, usize)>,
 ) -> Option<T> {
-    let CheckedHeader(header) = fresh_checked_header(store)?;
-    let usage_session_id = header.usage.session_id;
-    // Only the already checked usage identity participates in the final
-    // validation. Drop the report before reading conversation-sized pages.
-    let checked = CheckedHeader(header.with_usage(()));
+    let checked = checked_header_without_ledger(store, HEAD)?;
+    if RemoteCacheSource::read(store).as_ref() != Some(&checked.0.source) {
+        return None;
+    }
     let (value, message_count) = read(&checked)?;
-    confirm_cached_read(store, &checked.0, usage_session_id, message_count).then_some(value)
+    confirm_cached_read(store, &checked.0, checked.0.usage, message_count).then_some(value)
 }
 
 fn confirm_cached_read<U>(
@@ -585,7 +597,7 @@ pub(super) fn load_published_view(
     store: &RemoteSessionStore,
     expected: &RemoteCacheSource,
 ) -> Option<SessionReadView> {
-    let checked = CheckedHeader::read(store, HEAD)?;
+    let checked = checked_header_without_ledger(store, HEAD)?;
     if &checked.0.source != expected {
         return None;
     }
@@ -606,12 +618,12 @@ pub(super) fn load_startup_view(
 pub(super) fn read_saved_startup_view(
     store: &RemoteSessionStore,
 ) -> Option<(RemoteCacheSource, SessionReadView)> {
-    read_saved_view(store, CheckedHeader::read(store, HEAD)?)
+    read_saved_view(store, checked_header_without_ledger(store, HEAD)?)
 }
 
 fn read_saved_view(
     store: &RemoteSessionStore,
-    checked: CheckedHeader,
+    checked: CheckedHeader<SessionId>,
 ) -> Option<(RemoteCacheSource, SessionReadView)> {
     // The tail page needs only its validated section and the returned metadata.
     // Release usage, other section inventories and tools before worker I/O.
@@ -652,7 +664,7 @@ pub(super) fn transcript_page(
         let (header, revision) = checked_header_at_revision(store, revision)?;
         return page_from_header(store, header, before, Some(revision));
     }
-    let head = CheckedHeader::read(store, HEAD)?;
+    let head = checked_header_without_ledger(store, HEAD)?;
     if stale_display {
         return page_from_header(store, head, before, None);
     }
@@ -678,7 +690,7 @@ pub(super) fn transcript_page(
 
 fn page_from_header(
     store: &RemoteSessionStore,
-    checked: CheckedHeader,
+    checked: CheckedHeader<SessionId>,
     before: Option<usize>,
     verified_revision: Option<String>,
 ) -> Option<CachedTranscriptPage> {
@@ -751,7 +763,7 @@ pub(super) fn save_model_take_transcript(
         CacheConversation::Owned(conversation.messages),
         Cow::Owned(conversation.model_context),
         RowsRef::Full(&transcript),
-        prefix.as_ref().map(CachePrefix::Borrowed),
+        prefix.map(CachePrefix::Owned),
     );
     transcript
 }
@@ -890,8 +902,14 @@ impl<'a> CacheConversation<'a> {
                 SavedContextSummary::Borrowed(rows),
             ),
             Self::Owned(rows) => {
-                let section = write_transcript(store, source, &rows)?;
+                // Consume long histories page by page. For a short history,
+                // keep the small borrowed page buffer instead of staging full rows.
                 let summary = crate::core::summarize_context_history(&rows);
+                let section = if rows.len() <= PAGE_ROWS {
+                    write_transcript(store, source, &rows)
+                } else {
+                    write_transcript_iter(store, source, rows.into_iter())
+                }?;
                 (section, SavedContextSummary::Computed(summary))
             }
             Self::Startup(history, summary) => {
@@ -944,8 +962,9 @@ fn save_model_sections(
     ) {
         return None;
     }
-    // Only the prior source and transcript participate in prefix comparison.
-    let previous = header(store).map(|header| (header.source, header.transcript));
+    // As for an append, validate the old HEAD without retaining its model
+    // request ledger. Only its source and transcript establish the base.
+    let previous = header_for_append(store).map(|header| (header.source, header.transcript));
     let (conversation, context_summary) = messages.write(store, source)?;
     let transcript = match rows {
         RowsRef::Full(rows) => write_transcript(store, source, rows)?,
@@ -1010,12 +1029,14 @@ fn common_prefix<T: Serialize>(
         }
         let old_rows: Vec<Value> =
             read_section(store, old, common, common.checked_add(before.rows)?)?;
-        for old_row in &old_rows {
+        // The validated page is private to this comparison. Drop each old payload
+        // before converting the next row, especially on a late divergence.
+        for old_row in old_rows {
             let Some(new_row) = row(common) else {
                 return Some(common);
             };
             let new_row = serde_json::to_value(new_row).ok()?;
-            if !same_canonical_json(old_row, &new_row) && hash(old_row)? != hash(&new_row)? {
+            if !same_canonical_json(&old_row, &new_row) && hash(&old_row)? != hash(&new_row)? {
                 return Some(common);
             }
             common += 1;
@@ -1125,11 +1146,11 @@ pub(super) fn tool_state(store: &RemoteSessionStore, name: &str) -> Option<AppLa
                 .find(|tool| tool.name == name && accepted(&tool.name, &tool.status))
                 .map(AppToolState::from),
         };
-        if RemoteCacheSource::read(store)?.revision()? == pending.revision {
-            return Some(AppLatestToolState {
-                revision: pending.revision.clone(),
-                tool,
-            });
+        // Only the compact result and its revision are needed during the storage read.
+        let revision = pending.revision.clone();
+        drop(pending);
+        if RemoteCacheSource::read(store)?.revision()? == revision {
+            return Some(AppLatestToolState { revision, tool });
         }
     }
     let header = fresh_header(store)?;

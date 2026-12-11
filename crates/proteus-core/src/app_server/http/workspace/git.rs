@@ -25,7 +25,7 @@ pub(crate) use ignore::{IgnoreTarget, ignore};
 pub(crate) use log::{DEFAULT_LOG_ENTRIES, LogQuery, log_json};
 pub(crate) use remote::{fetch, pull, push};
 pub(crate) use revision::changes_refs;
-pub(crate) use show::{commit_details, commit_diff};
+pub(crate) use show::{commit_details, commit_diff, commit_inspector};
 pub(crate) use stash::{stash, stash_pop, uncommit};
 pub(crate) use status::{changes, changes_paths, changes_summary};
 pub(crate) use write::{CommitOptions, Selection, checkout, commit, discard, stage, unstage};

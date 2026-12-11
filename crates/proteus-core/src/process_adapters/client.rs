@@ -222,6 +222,14 @@ impl ProcessExportClient {
         R: DeserializeOwned,
     {
         let value = self.encode(method, params)?;
+        self.invoke_blocking_value(method, value)
+    }
+
+    pub(super) fn invoke_blocking_value<R: DeserializeOwned>(
+        &self,
+        method: &str,
+        value: Value,
+    ) -> Result<R> {
         let terminal = match current_parent(&self.broker) {
             Some(parent) => self.broker.invoke_nested_blocking(
                 &parent,
@@ -306,7 +314,7 @@ impl ProcessExportClient {
         }
     }
 
-    fn encode<P: Serialize>(&self, method: &str, params: &P) -> Result<Value> {
+    pub(super) fn encode<P: Serialize>(&self, method: &str, params: &P) -> Result<Value> {
         serde_json::to_value(params).with_context(|| {
             format!(
                 "process module {:?}: failed to serialize {method} request",

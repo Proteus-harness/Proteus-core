@@ -29,8 +29,10 @@ pub(super) async fn sse_response(
 
         // A fresh HTTP session emits SessionStarted with its first turn.
         if !server.fresh_http_session && let Err(error) = server.start_session().await {
-            let output = command_response(None, Err(error));
-            yield Ok(Frame::data(encode_sse_output(&output)));
+            let bytes = encode_sse_output(&command_response(None, Err(error)));
+            // A client parked at this terminal response needs only the frame.
+            drop((server, state, events, activity_events, catalog_updates));
+            yield Ok(Frame::data(bytes));
             return;
         }
         state.emit_session_activity_for_server(&server).await;
@@ -67,10 +69,17 @@ pub(super) async fn sse_response(
                             let should_stop = matches!(*event, AppServerEvent::Shutdown);
                             let bytes = encode_sse_event(&event);
                             drop(event);
-                            yield Ok(Frame::data(bytes));
                             if should_stop {
-                                break;
+                                // A paused final frame owns bytes only, not the retired
+                                // session projection or the process-wide session registry.
+                                drop(events);
+                                drop(activity_events);
+                                drop(catalog_updates);
+                                drop(state);
+                                yield Ok(Frame::data(bytes));
+                                return;
                             }
+                            yield Ok(Frame::data(bytes));
                         }
                         Err(_) => break,
                     }

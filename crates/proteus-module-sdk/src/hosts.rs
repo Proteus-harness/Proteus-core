@@ -278,9 +278,9 @@ impl HookModuleHost for HookHostBridge {
     }
 }
 
-fn model_callback_error(error: anyhow::Error) -> ProcessModuleError {
-    if let Some(rpc) = error.downcast_ref::<proteus_module_protocol::ProcessModuleRpcError>()
-        && let Some(data) = rpc.data.clone()
+fn model_callback_error(mut error: anyhow::Error) -> ProcessModuleError {
+    if let Some(rpc) = error.downcast_mut::<proteus_module_protocol::ProcessModuleRpcError>()
+        && let Some(data) = rpc.data.take()
     {
         return match serde_json::from_value::<proteus_contracts::model_standard::ModelFailure>(data)
         {

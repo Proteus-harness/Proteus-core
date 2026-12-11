@@ -109,6 +109,27 @@ class PhaseIntervalTests(unittest.TestCase):
             self.assertEqual(self.full_tree_row(text).split('|')[-2].strip(), '0.00')
             self.assertIn('1/2', text)
 
+    def test_full_tree_idle_requires_complete_memory_coverage(self):
+        for reason in ('controller_smaps', 'census_race', 'unknown'):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                case, measurement, events = self.scenario(root)
+                last = next(event for event in reversed(events)
+                            if event.get('type') == 'sample' and event['phase'] == 'resident_idle')
+                if reason == 'unknown':
+                    last.pop('memory_incomplete_pids')
+                elif reason == 'census_race':
+                    last['memory_unobserved_owned'] = [dict(pid=101, start_ticks=200)]
+                    last['memory_incomplete_pids'] = [101]
+                else:
+                    last['memory_incomplete_pids'] = [101]
+                (case/'samples.jsonl').write_text(''.join(json.dumps(item)+'\n' for item in events))
+                text = self.render(root, case, measurement)
+                self.assertNotIn('+ управляющий процесс', '\n'.join(line for line in text.splitlines() if line.startswith('|')))
+                self.assertIn('1/2', text)
+                self.assertIn('неполное покрытие памяти', text)
+                self.assertTrue(any(': resident_idle ' in line for line in text.splitlines() if line.startswith('|')))
+
     def test_explicit_old_phase_boundary_sample_preserves_attribution(self):
         with tempfile.TemporaryDirectory() as directory:
             _, measurement, _ = self.scenario(Path(directory), boundary_sample=True)

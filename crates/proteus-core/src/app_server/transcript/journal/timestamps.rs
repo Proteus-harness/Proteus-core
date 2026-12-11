@@ -63,7 +63,6 @@ impl TranscriptTimestamps {
     /// Restrict message/part keys to the replay suffix, but find their dates in
     /// the entire journal. Seed the same maps that will hold dates: no separate
     /// full-size wanted set or retained record payloads.
-    #[cfg(test)]
     pub(super) fn for_records(records: &[JournalRecord], start: usize) -> Self {
         if start == 0 {
             return Self::default().collect::<false>(records);
@@ -97,7 +96,6 @@ impl TranscriptTimestamps {
         }
     }
 
-    #[cfg(test)]
     fn collect<const SCOPED: bool>(mut self, records: &[JournalRecord]) -> Self {
         for record in records {
             self.collect_record::<SCOPED>(record);

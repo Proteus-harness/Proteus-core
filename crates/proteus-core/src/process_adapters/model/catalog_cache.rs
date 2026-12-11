@@ -80,10 +80,8 @@ impl ProcessExportConfig {
         find_connection(&self.model_catalog_key(workspace).ok()?)
     }
 
-    pub(crate) fn cached_model_catalog(&self, workspace: &Path) -> Option<CachedCatalog> {
-        self.catalog_entry(workspace)?
-            .fresh()
-            .map(|catalog| catalog.map(Arc::unwrap_or_clone))
+    pub(crate) fn cached_model_catalog(&self, workspace: &Path) -> Option<SharedCatalog> {
+        self.catalog_entry(workspace)?.fresh()
     }
 
     pub(crate) fn model_catalog_for_display(&self, workspace: &Path) -> Option<CachedCatalog> {
@@ -92,10 +90,8 @@ impl ProcessExportConfig {
             .map(|catalog| catalog.map(Arc::unwrap_or_clone))
     }
 
-    pub(crate) fn last_model_catalog(&self, workspace: &Path) -> Option<ModelCatalog> {
-        self.catalog_entry(workspace)?
-            .last()
-            .map(Arc::unwrap_or_clone)
+    pub(crate) fn last_model_catalog(&self, workspace: &Path) -> SharedCatalog {
+        self.catalog_entry(workspace)?.last()
     }
 
     /// Disk data is enough to display choices but never counts as fresh discovery.

@@ -370,16 +370,23 @@ fn render_causal(
 }
 
 /// Display only. The bounded storage tail does not establish a history cursor.
-pub(crate) fn journal_transcript_preview(
-    records: &[JournalRecord],
-) -> Result<Vec<AppTranscriptMessage>> {
-    let rows = from_records(records, None)?;
+pub(crate) fn journal_transcript_preview(records: Vec<JournalRecord>) -> Vec<AppTranscriptMessage> {
+    // ReadDisplayTail already checked record kinds and sequence. Unlike a
+    // streamed journal, this bounded tail is resident: borrow it for dates
+    // and visibility, then consume the payloads once on the final pass.
+    let start = super::replay_start(&records, None);
+    let mut replay = TranscriptReplay::new(&records, start);
+    for mut record in records.into_iter().skip(start) {
+        replay.render_final_record(&mut record, None);
+    }
+    let rows = replay.finish();
     let mut tail = Vec::with_capacity(rows.len().min(50));
     let skip = rows.len().saturating_sub(50);
     tail.extend(rows.into_iter().skip(skip));
-    Ok(tail)
+    tail
 }
 
+#[cfg(test)]
 pub(super) fn from_records(
     records: &[JournalRecord],
     live_turn_id: Option<TurnId>,
@@ -427,6 +434,20 @@ mod tests {
                 tool_results: vec![],
             }),
         }
+    }
+
+    #[test]
+    fn preview_moves_owned_text_but_retains_only_the_last_fifty_rows() {
+        let mut messages: Vec<_> = (0..50)
+            .map(|n| CanonicalMessage::text(MessageRole::User, n.to_string()))
+            .collect();
+        let payload = "x".repeat(4_096);
+        let original = payload.as_ptr();
+        messages.push(CanonicalMessage::text(MessageRole::Assistant, payload));
+        let rows = journal_transcript_preview(vec![history(HistoryMutationKind::Append, messages)]);
+        assert_eq!(rows.len(), 50);
+        assert_eq!(rows[0].text, "1");
+        assert_eq!(rows[49].text.as_ptr(), original);
     }
 
     #[test]

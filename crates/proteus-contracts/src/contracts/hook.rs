@@ -230,9 +230,20 @@ pub fn apply_hook_response(event: &HookEvent, response: &HookResponse) -> Result
 
 /// Apply and validate a response when the input event is already owned.
 /// A rejected response consumes the scratch event, never a caller's live state.
-pub fn apply_hook_response_owned(
+pub fn apply_hook_response_owned(event: HookEvent, response: &HookResponse) -> Result<HookEvent> {
+    apply_or_validate_hook_response(event, response, true)
+}
+
+/// Check a response against a disposable event without returning the composed event.
+/// Enforces the same rules as `apply_hook_response_owned`.
+pub fn validate_hook_response_owned(event: HookEvent, response: &HookResponse) -> Result<()> {
+    apply_or_validate_hook_response(event, response, false).map(drop)
+}
+
+fn apply_or_validate_hook_response(
     mut event: HookEvent,
     response: &HookResponse,
+    retain_model_context: bool,
 ) -> Result<HookEvent> {
     match (&mut event, response) {
         (_, HookResponse::Continue) => {}
@@ -277,8 +288,12 @@ pub fn apply_hook_response_owned(
             },
         ) => {
             validate_model_context(&request.messages, messages)?;
-            request.messages = messages.clone();
-            request.instructions = instructions.clone();
+            // The replacement is already owned by the response; copying it only
+            // serves callers that will actually use the composed request.
+            if retain_model_context {
+                request.messages = messages.clone();
+                request.instructions = instructions.clone();
+            }
         }
         (HookEvent::BeforeTool { call, spec, .. }, HookResponse::ToolArguments { args }) => {
             call.args = args.clone();

@@ -174,6 +174,8 @@ impl super::AgentRuntime {
             // The latest changed report was already removed from the iterator.
             let offered_compactions = usize::from(had_compactions) + changed.count();
             if recorded_compactions > offered_compactions {
+                // The journal has superseded this whole proposal.
+                drop(update);
                 refresh_committed_history(&mut history, committed_history)?;
                 ensure!(
                     preserve_completed_suffix,
@@ -191,6 +193,9 @@ impl super::AgentRuntime {
                 preserve_completed_suffix || history.len() == update.final_messages.len(),
                 "successful workflow omitted committed checkpoint progress"
             );
+            // The live history already contains this prefix. Keep only its owner
+            // during the optional store write and compaction bookkeeping.
+            drop(update);
             if let Some(store) = &self.session.session_store
                 && pending_compaction.is_some()
             {
@@ -258,35 +263,45 @@ impl super::AgentRuntime {
 /// their redacted disk representation. Changed checkpoint snapshots still win.
 pub(super) fn refresh_committed_history(
     history: &mut Vec<CanonicalMessage>,
-    durable: Vec<CanonicalMessage>,
+    mut durable: Vec<CanonicalMessage>,
 ) -> Result<()> {
+    let count = history.len();
+    if count != 0
+        && let Some((prefix, added)) = durable.split_at_checked(count)
+        && history
+            .iter()
+            .zip(prefix)
+            .all(|(raw, row)| raw.id == row.id)
+    {
+        let ids: HashSet<_> = history.iter().map(|row| row.id).collect();
+        if ids.len() == count && added.iter().all(|row| !ids.contains(&row.id)) {
+            drop(ids);
+            // With unique aligned IDs, only differing rows need replacement.
+            // Record their positions first: an error must not partially update live history.
+            let mut changed = Vec::new();
+            const BATCH: usize = 16;
+            for (batch, live) in history.chunks(BATCH).enumerate() {
+                let start = batch * BATCH;
+                let redacted = crate::core::session_journal::redacted_history(live)?;
+                changed.extend(redacted.iter().enumerate().filter_map(|(offset, row)| {
+                    let index = start + offset;
+                    (row != &prefix[index]).then_some(index)
+                }));
+            }
+            for index in changed {
+                std::mem::swap(&mut history[index], &mut durable[index]);
+            }
+            history.extend(durable.into_iter().skip(count));
+            return Ok(());
+        }
+    }
+    // Reorders and repeated identities retain the established last-live-row merge.
     let redacted = crate::core::session_journal::redacted_history(history)?;
     let originals = history
         .iter()
         .zip(&redacted)
         .map(|(raw, stored)| (raw.id, (raw, stored)))
         .collect::<std::collections::HashMap<_, _>>();
-    let count = history.len();
-    // An unchanged prefix already owns exactly the live rows the merge would
-    // clone. A repeated ID can select a different live row, even when its
-    // redacted form matches, so keep the general merge for those cases.
-    if count != 0
-        && originals.len() == count
-        && let Some(added) = durable.get(count..)
-        && history
-            .iter()
-            .zip(&redacted)
-            .zip(&durable)
-            .all(|((raw, stored), committed)| raw.id == stored.id && stored == committed)
-        && added.iter().all(|row| !originals.contains_key(&row.id))
-    {
-        if !added.is_empty() {
-            drop(originals);
-            drop(redacted);
-            history.extend(durable.into_iter().skip(count));
-        }
-        return Ok(());
-    }
     let merged = durable
         .into_iter()
         .map(|message| match originals.get(&message.id) {
@@ -370,6 +385,27 @@ mod tests {
         durable.push(durable[0].clone());
         refresh_committed_history(&mut history, durable).unwrap();
         assert_eq!(history, vec![live.clone(), live]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn later_redaction_error_does_not_apply_an_earlier_replacement() {
+        use crate::model_standard::ContentPart;
+        use std::os::unix::ffi::OsStringExt;
+
+        let mut history: Vec<_> = (0..40)
+            .map(|_| CanonicalMessage::text(MessageRole::Assistant, "live"))
+            .collect();
+        let mut durable = crate::core::session_journal::redacted_history(&history).unwrap();
+        durable[0].name = Some("checkpoint".into());
+        history.last_mut().unwrap().parts[0].payload = ContentPart::FileRef {
+            path: std::ffi::OsString::from_vec(vec![0xff]).into(),
+            content: None,
+        };
+        let original = history.clone();
+
+        assert!(refresh_committed_history(&mut history, durable).is_err());
+        assert_eq!(history, original);
     }
 
     fn changed_report() -> HistoryCompactionReport {

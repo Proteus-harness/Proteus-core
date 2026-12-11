@@ -136,6 +136,10 @@ impl SnapshotParts {
 }
 
 impl SessionView {
+    pub(super) fn history_identity(&self) -> Option<Weak<CompletedTranscript>> {
+        self.history.as_ref().ok().map(Arc::downgrade)
+    }
+
     pub(super) fn session_store(&self) -> Option<crate::core::SessionStore> {
         self.runtime
             .upgrade()
@@ -215,6 +219,17 @@ impl AppEventPublisher {
             .is_ok_and(|history| history.provisional)
     }
 
+    pub(in crate::app_server) fn completed_history_identity(
+        &self,
+    ) -> Option<Weak<CompletedTranscript>> {
+        self.0
+            .view
+            .lock()
+            .expect("session view lock")
+            .history_identity()
+    }
+
+    #[cfg(test)]
     pub(in crate::app_server) fn completed_history(&self) -> Option<Arc<CompletedTranscript>> {
         self.0
             .view
@@ -228,7 +243,7 @@ impl AppEventPublisher {
 
     pub(in crate::app_server) fn refresh_history(
         &self,
-        expected: &Arc<CompletedTranscript>,
+        expected: &Weak<CompletedTranscript>,
         history: CompletedTranscript,
     ) -> Result<()> {
         self.publish_refreshed_history(expected, history, false)
@@ -237,7 +252,7 @@ impl AppEventPublisher {
 
     pub(super) fn refresh_idle_history(
         &self,
-        expected: &Arc<CompletedTranscript>,
+        expected: &Weak<CompletedTranscript>,
         history: CompletedTranscript,
     ) -> Result<bool> {
         self.publish_refreshed_history(expected, history, true)
@@ -245,22 +260,25 @@ impl AppEventPublisher {
 
     fn publish_refreshed_history(
         &self,
-        expected: &Arc<CompletedTranscript>,
+        expected: &Weak<CompletedTranscript>,
         history: CompletedTranscript,
         idle_only: bool,
     ) -> Result<bool> {
-        {
-            let mut view = self.0.view.lock().expect("session view lock");
-            if (idle_only && view.run_is_active())
-                || !view
-                    .history
-                    .as_ref()
-                    .is_ok_and(|current| Arc::ptr_eq(current, expected))
-            {
-                return Ok(false);
-            }
-            view.history = Ok(Arc::new(history));
+        // A dead ticket cannot win. While we hold the lock the current rows
+        // are owned by the view, and the weak ticket prevents address reuse.
+        if expected.strong_count() == 0 {
+            return Ok(false);
         }
+        let view = self.0.view.lock().expect("session view lock");
+        if (idle_only && view.run_is_active())
+            || !view
+                .history
+                .as_ref()
+                .is_ok_and(|current| std::ptr::eq(Arc::as_ptr(current), expected.as_ptr()))
+        {
+            return Ok(false);
+        }
+        replace_history_and_unlock(view, Ok(history));
         self.publish_snapshot()?;
         Ok(true)
     }
@@ -351,6 +369,7 @@ impl AppEventPublisher {
                 .expect("session view lock")
                 .snapshot_parts()?;
             let previous_seq = parts.seq;
+            let rendered_history = Arc::downgrade(&parts.transcript.history);
             let mut snapshot = parts.into_snapshot();
             snapshot.seq = previous_seq.checked_add(1).expect("session sequence");
             // Render the snapshot before taking the event lock, then validate
@@ -359,7 +378,13 @@ impl AppEventPublisher {
                 snapshot: Box::new(snapshot),
             };
             let mut view = self.0.view.lock().expect("session view lock");
-            if view.seq != previous_seq {
+            // Refresh can install a different history before its notification advances seq.
+            // A weak ticket identifies this allocation without keeping obsolete rows alive.
+            if view.seq != previous_seq
+                || !view.history.as_ref().is_ok_and(|current| {
+                    std::ptr::eq(Arc::as_ptr(current), rendered_history.as_ptr())
+                })
+            {
                 continue;
             }
             view.seq = previous_seq + 1;

@@ -11,7 +11,7 @@ use crate::core::{
 use super::{
     HttpAppState, HttpResponse,
     query::{query_params, required_session_query},
-    responses::{error_response, json_response, response_with_body},
+    responses::{encoded_json_response, json_response},
     state::session_key_ref as canonical_session_key,
 };
 use crate::app_server::{
@@ -22,6 +22,17 @@ use proteus_contracts::{
     contracts::ModelCallOrigin,
     domain::{ModelRef, ModelRequestUsage, ModelUsageStatus},
 };
+
+pub(super) async fn session_summaries_response(
+    state: &HttpAppState,
+    workspace: Option<PathBuf>,
+) -> Result<HttpResponse> {
+    let summaries = session_summaries(state, workspace).await?;
+    Ok(encoded_json_response(
+        StatusCode::OK,
+        encode_rows(summaries),
+    ))
+}
 
 pub(super) async fn session_summaries(
     state: &HttpAppState,
@@ -130,25 +141,23 @@ pub(super) async fn history_response(
         .resolve_session_dir(canonicalize_session_dir_path(session_dir)?)
         .await?;
     if let Some(server) = state.server_for_session_dir(&session_dir).await {
-        return Ok(json_response(
+        return Ok(encoded_json_response(
             StatusCode::OK,
-            &server.read_transcript().await?,
+            server.read_transcript().await?.into_json(),
         ));
     }
 
     let storage = state.storage_service()?;
     tokio::task::spawn_blocking(move || {
         let store = SessionStore::open(storage, session_dir)?;
-        if let Some(body) = cached_history_body(&store) {
-            return Ok(match body {
-                Ok(body) => response_with_body(StatusCode::OK, "application/json", body.into()),
-                Err(error) => {
-                    error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("{error:#}"))
-                }
-            });
-        }
-        let rows = crate::app_server::read_model::rebuild_current_transcript(&store)?;
-        Ok(json_response(StatusCode::OK, &rows))
+        let body = match cached_history_body(&store) {
+            Some(body) => body,
+            None => {
+                let rows = crate::app_server::read_model::rebuild_current_transcript(&store)?;
+                encode_rows(rows)
+            }
+        };
+        Ok(encoded_json_response(StatusCode::OK, body))
     })
     .await
     .map_err(|error| anyhow!("cold history task failed: {error}"))?
@@ -172,19 +181,25 @@ fn cached_history_body(store: &SessionStore) -> Option<serde_json::Result<Vec<u8
     })
 }
 
-impl serde::Serialize for FullTranscript {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
+impl FullTranscript {
+    fn into_json(self) -> serde_json::Result<Vec<u8>> {
         match self {
-            // The view lock is already released. Encode captured rows directly.
-            Self::Resident(parts) => serializer.collect_seq(parts.rows()),
-            Self::Owned(rows) => serializer.collect_seq(rows),
+            // A resident view is shared; archived and rebuilt rows belong to this read.
+            Self::Resident(parts) => encode_rows(parts.rows()),
+            Self::Owned(rows) => encode_rows(rows),
             #[cfg(unix)]
-            Self::Archived { rows, tail } => serializer.collect_seq(rows.iter().chain(tail)),
+            Self::Archived { rows, tail } => encode_rows(rows.into_iter().chain(tail)),
         }
     }
+}
+
+fn encode_rows(
+    rows: impl IntoIterator<Item = impl serde::Serialize>,
+) -> serde_json::Result<Vec<u8>> {
+    let mut body = Vec::with_capacity(128);
+    // Drop each owned row once written; only a complete JSON response is observable.
+    serde_json::Serializer::new(&mut body).collect_seq(rows)?;
+    Ok(body)
 }
 
 pub(super) async fn context_response(
@@ -250,6 +265,28 @@ fn context_usage_response(latest_usage: Option<AppContextUsageSnapshot>) -> Http
     json_response(StatusCode::OK, &Usage { latest_usage })
 }
 
+// Distinct views share only the right to attempt a cold repair, never a result.
+enum DisplayLookup<T> {
+    Ready(T),
+    #[cfg(unix)]
+    Cold(SessionStore),
+}
+
+#[cfg(unix)]
+async fn repair_current_display<T: Send + 'static>(
+    store: SessionStore,
+    read: impl FnOnce(&SessionStore) -> Result<T> + Send + 'static,
+) -> std::result::Result<Result<T>, tokio::task::JoinError> {
+    let guard = store.lock_display_repair().await;
+    tokio::task::spawn_blocking(move || {
+        // A disconnected request can leave blocking work running. Keep ownership
+        // here. Each reader must recheck its own cache before attempting a rebuild.
+        let _guard = guard;
+        read(&store)
+    })
+    .await
+}
+
 pub(super) async fn conversation_json(
     state: &HttpAppState,
     query: Option<&str>,
@@ -264,15 +301,42 @@ pub(super) async fn conversation_json(
     }
 
     let storage = state.storage_service()?;
-    tokio::task::spawn_blocking(move || {
+    const TASK: &str = "cold conversation task failed";
+    let lookup = tokio::task::spawn_blocking(move || -> Result<_> {
         let store = SessionStore::open(storage, session_dir)?;
-        Ok(crate::app_server::conversation::project_view(
-            store.session_id(),
-            crate::app_server::read_model::current_conversation(&store)?,
-        ))
+        #[cfg(unix)]
+        {
+            Ok(match store.fresh_read_conversation() {
+                Some(snapshot) => DisplayLookup::Ready(
+                    crate::app_server::conversation::project_view(store.session_id(), snapshot),
+                ),
+                None => DisplayLookup::Cold(store),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(DisplayLookup::Ready(
+                crate::app_server::conversation::project_view(
+                    store.session_id(),
+                    crate::app_server::read_model::current_conversation(&store)?,
+                ),
+            ))
+        }
     })
     .await
-    .map_err(|error| anyhow!("cold conversation task failed: {error}"))?
+    .map_err(|error| anyhow!("{TASK}: {error}"))??;
+    match lookup {
+        DisplayLookup::Ready(view) => Ok(view),
+        #[cfg(unix)]
+        DisplayLookup::Cold(store) => repair_current_display(store, |store| {
+            Ok(crate::app_server::conversation::project_view(
+                store.session_id(),
+                crate::app_server::read_model::current_conversation(store)?,
+            ))
+        })
+        .await
+        .map_err(|error| anyhow!("{TASK}: {error}"))?,
+    }
 }
 
 pub(super) async fn usage_response(
@@ -445,11 +509,24 @@ pub(super) async fn history_page_json(
     let [before, revision] = query_params(query, ["before", "revision"])?;
     let before = before.map(|value| value.parse::<usize>()).transpose()?;
     let storage = state.storage_service()?;
-    tokio::task::spawn_blocking(move || {
+    let join_error = |error| anyhow!("history page task failed: {error}");
+    let lookup = tokio::task::spawn_blocking(move || -> Result<_> {
         let store = SessionStore::open(storage, dir)?;
         #[cfg(unix)]
         {
-            crate::app_server::read_model::transcript_page(&store, before, revision.as_deref())
+            if let Some(revision) = revision.as_deref() {
+                // Retained named revisions need not match the current journal.
+                return crate::app_server::read_model::transcript_page(
+                    &store,
+                    before,
+                    Some(revision),
+                )
+                .map(DisplayLookup::Ready);
+            }
+            Ok(match store.read_saved_transcript_page(before, None)? {
+                Some(page) => DisplayLookup::Ready(page),
+                None => DisplayLookup::Cold(store),
+            })
         }
         #[cfg(not(unix))]
         {
@@ -458,7 +535,16 @@ pub(super) async fn history_page_json(
         }
     })
     .await
-    .map_err(|error| anyhow!("history page task failed: {error}"))?
+    .map_err(join_error)??;
+    match lookup {
+        DisplayLookup::Ready(page) => Ok(page),
+        #[cfg(unix)]
+        DisplayLookup::Cold(store) => repair_current_display(store, move |store| {
+            crate::app_server::read_model::transcript_page(store, before, None)
+        })
+        .await
+        .map_err(join_error)?,
+    }
 }
 
 /// Read the prompt positions in a named projection without opening a runtime.

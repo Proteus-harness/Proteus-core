@@ -376,6 +376,7 @@ async fn cold_analysis_drops_unshown_context_and_history_but_reports_the_source_
     );
     let mut report = HistoryCompactionReport::unchanged(0, Some("recorded compaction".into()));
     report.changed = true;
+    report.output_messages = 1;
     let invocation_id = uuid::Uuid::new_v4();
     let entries = [
         JournalEntry::TurnOpened(TurnOpened {
@@ -389,7 +390,10 @@ async fn cold_analysis_drops_unshown_context_and_history_but_reports_the_source_
             previous_revision: 0,
             new_revision: 1,
             mutation: HistoryMutationKind::Replace,
-            messages: Vec::new(),
+            messages: vec![CanonicalMessage::text(
+                MessageRole::User,
+                "only-in-the-model-history",
+            )],
             compaction: Some(report.clone()),
             tool_results: Vec::new(),
         }),

@@ -13,7 +13,8 @@ use std::{
 
 #[derive(Clone)]
 pub struct SharedJournalBlock {
-    raw: Arc<[Value]>,
+    // Keep the original spelling/order for noncanonical or unusually large blocks.
+    raw: Option<Arc<[Value]>>,
     messages: Arc<[CanonicalMessage]>,
     json_bytes: usize,
     fingerprint: [u8; 32],
@@ -39,8 +40,18 @@ impl SharedJournalBlock {
             .as_ref()
             .try_into()
             .expect("SHA-256 size");
+        // A replay origin normally needs only its typed messages and fingerprint.
+        // A near-limit hook can ask for the exact original Value later. Prove
+        // equivalence one message at a time; never drop extra fields or reorder
+        // opaque maps. Keep the original path for large individual blocks so
+        // that this optional comparison does not copy a giant leaf.
+        let canonical = hash.bytes <= 128 * 1024
+            && raw.iter().zip(&messages).all(|(original, message)| {
+                serde_json::to_value(message)
+                    .is_ok_and(|serialized| same_wire_value(original, &serialized))
+            });
         Ok(Self {
-            raw: raw.into(),
+            raw: (!canonical).then(|| raw.into()),
             messages: messages.into(),
             json_bytes: hash.bytes,
             fingerprint,
@@ -57,6 +68,24 @@ impl SharedJournalBlock {
 
     pub fn fingerprint(&self) -> [u8; 32] {
         self.fingerprint
+    }
+}
+
+// Value::eq does not preserve insertion order in ordered-map builds, nor
+// the serialized spelling of a signed floating point zero.
+fn same_wire_value(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_wire_value(a, b))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|((ak, av), (bk, bv))| ak == bk && same_wire_value(av, bv))
+        }
+        (Value::Number(a), Value::Number(b)) => a.to_string() == b.to_string(),
+        _ => left == right,
     }
 }
 
@@ -255,16 +284,21 @@ impl SharedMessageFields {
         }
     }
 
-    pub(super) fn expanded(&self, path: &str) -> Option<Value> {
-        self.sequences.get(path).map(|sequence| {
-            Value::Array(
-                sequence
-                    .blocks
-                    .iter()
-                    .flat_map(|block| block.raw.iter().cloned())
-                    .collect(),
-            )
-        })
+    pub(super) fn expanded(&self, path: &str) -> serde_json::Result<Option<Value>> {
+        let Some(sequence) = self.sequences.get(path) else {
+            return Ok(None);
+        };
+        let mut output = Vec::new();
+        for block in &sequence.blocks {
+            if let Some(raw) = &block.raw {
+                output.extend(raw.iter().cloned());
+            } else {
+                for message in block.messages() {
+                    output.push(serde_json::to_value(message)?);
+                }
+            }
+        }
+        Ok(Some(Value::Array(output)))
     }
 }
 
@@ -280,6 +314,38 @@ mod tests {
         model_standard::MessageRole,
     };
     use serde_json::json;
+
+    #[test]
+    fn compact_replay_origin_expands_to_the_exact_stored_message() {
+        let canonical =
+            serde_json::to_value(CanonicalMessage::text(MessageRole::User, "é\n🦀")).unwrap();
+        let mut omitted = canonical.clone();
+        omitted.as_object_mut().unwrap().remove("name");
+        let big = serde_json::to_value(CanonicalMessage::text(
+            MessageRole::User,
+            "x".repeat(128 * 1024),
+        ))
+        .unwrap();
+        for (original, should_defer) in [(canonical, true), (omitted, false), (big, false)] {
+            let raw = vec![original];
+            let expected = serde_json::to_vec(&raw).unwrap();
+            let block = SharedJournalBlock::decode(raw).unwrap();
+            assert_eq!(block.raw.is_none(), should_defer);
+            let fields = SharedMessageFields {
+                sequences: HashMap::from([(
+                    "pool".into(),
+                    SharedJournalSequence::new(vec![block]),
+                )]),
+                origins: Vec::new(),
+            };
+            assert_eq!(
+                serde_json::to_vec(&fields.expanded("pool").unwrap().unwrap()).unwrap(),
+                expected
+            );
+            assert!(fields.expanded("absent").unwrap().is_none());
+        }
+        assert!(!same_wire_value(&json!(-0.0), &json!(0.0)));
+    }
 
     #[test]
     fn shared_hook_pool_preserves_the_canonical_trace_and_marks_its_message_slots() {

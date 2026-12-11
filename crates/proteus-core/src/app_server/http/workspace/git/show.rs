@@ -19,7 +19,7 @@ use super::{
 };
 
 #[derive(Serialize)]
-pub(crate) struct CommitDetails {
+struct CommitSummary {
     hash: String,
     short: String,
     summary: String,
@@ -31,8 +31,19 @@ pub(crate) struct CommitDetails {
     prefix: String,
     files: Vec<CommitFile>,
     files_truncated: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct CommitDetails {
+    #[serde(flatten)]
+    summary: CommitSummary,
     patch: String,
     truncated: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct CommitInspector {
+    commit_summary: CommitSummary,
 }
 
 #[derive(Serialize)]
@@ -49,6 +60,24 @@ const DIFF_FLAGS: [&str; 5] = ["diff", "-M", "--no-color", "--no-ext-diff", "--n
 /// Metadata and diff of a commit against its first parent (a root commit
 /// against the empty tree). Paths are relative to the repository root.
 pub(crate) fn commit_details(root: &Path, hash: &str) -> Result<CommitDetails> {
+    let (summary, (patch, truncated)) = read_commit(root, hash, aggregate_patch)?;
+    Ok(CommitDetails {
+        summary,
+        patch,
+        truncated,
+    })
+}
+
+pub(crate) fn commit_inspector(root: &Path, hash: &str) -> Result<CommitInspector> {
+    let (commit_summary, ()) = read_commit(root, hash, |_, _, _| Ok(()))?;
+    Ok(CommitInspector { commit_summary })
+}
+
+fn read_commit<P>(
+    root: &Path,
+    hash: &str,
+    project_patch: impl FnOnce(&Path, &str, &str) -> Result<P>,
+) -> Result<(CommitSummary, P)> {
     let (top, hash, parents) = resolve(root, hash, |parents| {
         parents.map(str::to_owned).collect::<Vec<_>>()
     })?;
@@ -96,28 +125,37 @@ pub(crate) fn commit_details(root: &Path, hash: &str) -> Result<CommitDetails> {
     body.shrink_to_fit();
     let base = diff_base(root, parents.first().map(String::as_str))?;
     let (files, files_truncated) = files(&top, &base, &hash)?;
+    let projected = project_patch(&top, &base, &hash)?;
+    Ok((
+        CommitSummary {
+            short,
+            summary,
+            body,
+            author,
+            email,
+            // Preserve diff/files error precedence over malformed timestamps.
+            time: time.context("invalid Git commit time")?,
+            prefix: prefix(root)?,
+            hash,
+            parents,
+            files,
+            files_truncated,
+        },
+        projected,
+    ))
+}
+
+fn aggregate_patch(top: &Path, base: &str, hash: &str) -> Result<(String, bool)> {
     let mut args = DIFF_FLAGS.to_vec();
-    args.extend([base.as_ref(), hash.as_str(), "--"]);
-    let patch = read(&top, &os(&args), MAX_BYTES)?.checked_or_truncated("diff")?;
+    args.extend([base, hash, "--"]);
+    let patch = read(top, &os(&args), MAX_BYTES)?.checked_or_truncated("diff")?;
     let mut bytes = patch.bytes;
     if patch.truncated {
         // Cut at a line boundary so clients never see half a line.
         bytes.truncate(bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1));
     }
-    Ok(CommitDetails {
-        short,
-        summary,
-        body,
-        author,
-        email,
-        // Preserve diff/files error precedence over malformed timestamps.
-        time: time.context("invalid Git commit time")?,
-        prefix: prefix(root)?,
-        hash,
-        parents,
-        files,
-        files_truncated,
-        patch: match String::from_utf8(bytes) {
+    Ok((
+        match String::from_utf8(bytes) {
             Ok(mut text) => {
                 // Move valid output, but don't retain the reader's spare
                 // capacity after truncating at the last complete line.
@@ -126,8 +164,8 @@ pub(crate) fn commit_details(root: &Path, hash: &str) -> Result<CommitDetails> {
             }
             Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
         },
-        truncated: patch.truncated,
-    })
+        patch.truncated,
+    ))
 }
 
 /// The diff of one repository-relative file in a commit, shaped like `/workspace/diff`.

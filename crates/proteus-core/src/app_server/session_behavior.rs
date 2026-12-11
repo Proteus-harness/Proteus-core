@@ -214,7 +214,7 @@ fn permission_preference_path(
         .as_deref()
         .map(|path| {
             super::session_selection::profile_preference_path(
-                baseline,
+                &baseline.profile.name,
                 path,
                 "permission-selections",
                 None,

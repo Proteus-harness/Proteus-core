@@ -331,8 +331,8 @@ fn attach_config_schemas(
 fn config_builder_snapshot_from_plan(
     plan: &AssemblyPlan,
     config: &AppConfig,
-    inventory: &[(crate::contracts::ToolSource, crate::domain::ToolSpec)],
-    process_tool_specs: &[(crate::contracts::ToolSource, crate::domain::ToolSpec)],
+    inventory: &[(crate::contracts::ToolSource, crate::core::ToolListing)],
+    process_tool_specs: &[(crate::contracts::ToolSource, crate::core::ToolListing)],
 ) -> ConfigBuilderSnapshot {
     let target_path = config_builder_target_path(plan.config_path.as_deref());
     let config_path = plan
@@ -413,11 +413,13 @@ fn config_builder_snapshot_from_plan(
                 message: check.message.clone(),
             })
             .chain(
-                missing_enabled_tool_messages(plan.config(), inventory).map(|message| {
-                    ConfigBuilderWarning {
-                        severity: "warning".into(),
-                        message,
-                    }
+                missing_enabled_tool_messages(
+                    plan.config(),
+                    inventory.iter().map(|(_, tool)| tool.name.as_str()),
+                )
+                .map(|message| ConfigBuilderWarning {
+                    severity: "warning".into(),
+                    message,
                 }),
             )
             .chain(tool_warnings)

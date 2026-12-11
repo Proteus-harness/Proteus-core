@@ -122,7 +122,16 @@ impl LoopState {
                 };
                 let _ = ack.send(result);
             }
-            ControlCommand::EnsureInitialized {
+            ControlCommand::EnsureReady { ack } => {
+                // Readiness still requires the live, validated generation.
+                // Metadata is copied only for callers that actually request it.
+                let result = self
+                    .ensure_worker()
+                    .map(|_| ())
+                    .map_err(|error| format!("{error:#}"));
+                let _ = ack.send(result);
+            }
+            ControlCommand::ReadManifest {
                 allow_retired_metadata,
                 ack,
             } => {

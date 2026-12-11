@@ -1,7 +1,9 @@
 """Sampling/control helpers shared by read-only and active history workloads."""
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import statistics
 import subprocess
@@ -25,6 +27,77 @@ def classifier(args):
         # The short Python exec adapter belongs to launch overhead, not Core.
         return "controller"
     return classify
+
+
+def memory_trace_receipt(path, offset, case, ready=None):
+    """Only bytes appended for this case count; never include trace strings in the receipt."""
+    owners = {}
+    with (case / "samples.jsonl").open() as samples:
+        for item in map(json.loads, samples):
+            if item["type"] != "sample":
+                continue
+            for row in item["processes"]:
+                if row["group"] == "backend":
+                    pid, start = row["pid"], row["start_ticks"]
+                    if owners.setdefault(pid, start) != start:
+                        raise ValueError("ambiguous reused backend PID in trace case")
+    if ready is not None:
+        expected = [(peer["pid"], peer["start_ticks"]) for cycle in ("first", "restart")
+                    for peer in ready[cycle]["peers"]]
+        if len(expected) != len(owners) or set(expected) != set(owners.items()):
+            raise ValueError("trace owners disagree with first/restart backend readiness")
+    if not path.is_file():
+        raise ValueError("requested memory trace missing; check Core memory-diagnostics feature")
+    fields = {"id", "scope_id", "parent_scope_id", "pid", "elapsed_us", "wall_time_ns",
+              "event", "phase", "rss_bytes", "vm_hwm_bytes", "glibc_allocator_totals_proxy", "counts"}
+    def uint(value):
+        return type(value) is int and value >= 0
+    def counters(value):
+        return isinstance(value, dict) and all(re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]*", k)
+                                               and uint(v) for k, v in value.items())
+    def unique(keys):
+        result = dict(keys)
+        if len(result) != len(keys):
+            raise ValueError("duplicate field in memory trace")
+        return result
+    seen, complete = set(), set()
+    records = 0
+    sha = hashlib.sha256()
+    with path.open("rb") as stream:
+        stream.seek(offset)
+        while raw := stream.readline(65537):
+            if len(raw) > 65536 or not raw.endswith(b"\n"):
+                raise ValueError("incomplete or oversized memory trace record")
+            try:
+                entry = json.loads(raw, object_pairs_hook=unique)
+            except (ValueError, UnicodeError):
+                raise ValueError("invalid memory trace JSON") from None
+            if (not isinstance(entry, dict) or entry.keys() != fields
+                    or not all(uint(entry[k]) for k in ("id", "pid", "elapsed_us", "wall_time_ns"))
+                    or not entry["wall_time_ns"]
+                    or not all(entry[k] is None or uint(entry[k])
+                               for k in ("scope_id", "parent_scope_id", "rss_bytes", "vm_hwm_bytes"))
+                    or entry["event"] not in ("begin", "sample", "end", "point")
+                    or not isinstance(entry["phase"], str)
+                    or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.]*", entry["phase"])
+                    or not counters(entry["counts"])):
+                raise ValueError("invalid content-free memory trace schema")
+            allocator = entry["glibc_allocator_totals_proxy"]
+            if allocator is not None and (not counters(allocator) or allocator.keys() !=
+                    {"arena_bytes", "uordblks_bytes", "fordblks_bytes", "hblkhd_bytes"}):
+                raise ValueError("invalid memory trace allocator counters")
+            if entry["pid"] not in owners:
+                raise ValueError("trace row belongs to an unmeasured backend")
+            seen.add(entry["pid"])
+            if entry["event"] == "point" and entry["phase"] == "startup.http.launch.ready":
+                complete.add(entry["pid"])
+            records += 1
+            sha.update(raw)
+        size = stream.tell() - offset
+    if not seen or seen != owners.keys() or (ready is not None and complete != seen):
+        raise ValueError("missing memory trace for one or more measured backends")
+    return dict(validated=True, offset_bytes=offset, bytes=size, sha256=sha.hexdigest(),
+                records=records, backends=len(seen))
 
 
 class Metrics:

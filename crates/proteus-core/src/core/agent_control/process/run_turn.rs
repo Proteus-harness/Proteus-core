@@ -6,7 +6,7 @@ use super::{
     turn::{ChildEventForwarder, TurnEnd, TurnTracker, drive_turn, finish_interrupted},
 };
 use crate::{
-    contracts::{AgentControlRequest, AgentLifecycleStatus, AgentProfile},
+    contracts::{AgentLifecycleStatus, AgentProfile},
     core::ModelConfig,
     domain::new_call_id,
 };
@@ -21,7 +21,7 @@ impl RunnerInner {
     pub(super) async fn run_leased_turn(
         &self,
         profile: &AgentProfile,
-        request: &AgentControlRequest,
+        prompt: String,
         forwarder: &ChildEventForwarder<'_>,
         tracker: &mut TurnTracker,
         leased: &mut PooledChild,
@@ -54,7 +54,7 @@ impl RunnerInner {
                     images: Vec::new(),
                     options: Default::default(),
                     id: Some(send_id.clone()),
-                    text: request.prompt.clone(),
+                    text: prompt,
                 })
                 .await?;
             tracker.active_send_id = Some(send_id.clone());

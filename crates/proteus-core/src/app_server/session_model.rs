@@ -202,7 +202,7 @@ async fn validate(
         );
     }
     let catalog = match admission {
-        Admission::Exact => registry.model_catalog().await?,
+        Admission::Exact => registry.model_catalog().await?.map(Arc::new),
         Admission::Picker => {
             let configured = baseline.providers.values().any(|profile| {
                 profile.provider == selected.model.provider && profile.model == selected.model.model
