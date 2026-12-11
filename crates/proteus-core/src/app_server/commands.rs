@@ -46,20 +46,22 @@ impl AppServerHandle {
                 source: "host".into(),
             })
             .collect::<Vec<_>>();
-        let (tool_commands, has_remember_tool) = {
+        let has_remember_tool = {
             let snapshot = self.runtime.snapshot().await;
             let tools = &snapshot.registry.tools;
-            (tools.user_commands(), tools.get(REMEMBER_TOOL).is_some())
+            commands.extend(
+                tools
+                    .iter_user_commands()
+                    .map(|(command, tool)| UserCommand {
+                        name: command.name,
+                        description: command.description,
+                        arguments: command.arguments,
+                        kind: CommandKind::Tool,
+                        source: format!("tool:{tool}"),
+                    }),
+            );
+            tools.get(REMEMBER_TOOL).is_some()
         };
-        for (command, tool) in tool_commands {
-            commands.push(UserCommand {
-                name: command.name,
-                description: command.description,
-                arguments: command.arguments,
-                kind: CommandKind::Tool,
-                source: format!("tool:{tool}"),
-            });
-        }
         let config = self.config.read().await;
         config.validate_commands()?;
         for (name, command) in &config.commands {
@@ -96,10 +98,17 @@ impl AppServerHandle {
         let kind = command_position(&catalog, name)
             .map(|i| catalog[i].kind)
             .ok_or_else(|| anyhow!("unknown command: /{name}"))?;
-        // Only /help renders the validated catalogue. Other actions may
-        // await a module or provider with no further use for its descriptions.
-        let help_catalog =
-            (name == "help").then(|| advertised_commands(catalog, has_remember_tool));
+        if matches!(name, "help" | "status" | "history" | "clear" | "usage") {
+            ensure!(args.is_empty(), "/{name} does not accept arguments");
+            if name == "help" {
+                let commands = advertised_commands(catalog, has_remember_tool);
+                return Ok(CommandOutput::Display {
+                    text: render_command_help(&commands),
+                });
+            }
+        }
+        // Only /help needs descriptions; unrelated actions may await a service.
+        drop(catalog);
         match kind {
             CommandKind::Prompt => {
                 let config = self.config.read().await;
@@ -130,13 +139,7 @@ impl AppServerHandle {
             }
             CommandKind::Service => {}
         }
-        if matches!(name, "help" | "status" | "history" | "clear" | "usage") {
-            ensure!(args.is_empty(), "/{name} does not accept arguments");
-        }
         let text = match name {
-            "help" => {
-                render_command_help(help_catalog.as_deref().expect("help catalogue retained"))
-            }
             "status" => serde_json::to_string_pretty(&self.config_summary().await)?,
             "history" => format!("messages: {}", self.history_summary().await.messages),
             "clear" => {

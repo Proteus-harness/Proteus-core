@@ -84,18 +84,13 @@ impl ModelExecutionBinding {
         recorder: Arc<dyn ExecutionRecorder>,
     ) -> Self {
         Self {
-            scope,
-            model_options: None,
-            conversation: None,
-            recorder,
-            tool_recorder: Arc::new(crate::contracts::NoopToolExecutionRecorder),
-            terminal_factory: None,
             turn: Some(ModelTurnAttribution {
                 events,
                 session_id,
                 thread_id,
                 turn_id,
             }),
+            ..Self::with_recorder(scope, recorder)
         }
     }
 

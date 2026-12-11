@@ -9,9 +9,14 @@ use serde_json::Value;
 const MARKER: &str = "#agent=";
 
 pub fn physical_config_path(path: &Path) -> PathBuf {
+    physical_source(path).to_path_buf()
+}
+
+// An inline selector is a suffix: reading the source never needs a new path.
+pub(super) fn physical_source(path: &Path) -> &Path {
     path.to_str()
         .and_then(|path| path.split_once(MARKER))
-        .map_or_else(|| path.to_path_buf(), |(file, _)| PathBuf::from(file))
+        .map_or(path, |(file, _)| Path::new(file))
 }
 
 pub fn config_selection(path: &Path) -> Result<Vec<String>> {
@@ -46,24 +51,39 @@ pub fn config_selection(path: &Path) -> Result<Vec<String>> {
 }
 
 pub fn config_reference(parent: &Path, role: &str) -> Result<PathBuf> {
-    if role.trim().is_empty() {
-        bail!("inline agent role name must not be empty");
+    with_config_selection(parent.to_owned(), [role])
+}
+
+/// Attach decoded roles after a caller resolves the physical source. An empty
+/// selection leaves even a non-UTF-8 path untouched.
+pub(crate) fn with_config_selection(
+    mut parent: PathBuf,
+    roles: impl IntoIterator<Item = impl AsRef<str>>,
+) -> Result<PathBuf> {
+    for (depth, role) in roles.into_iter().enumerate() {
+        let role = role.as_ref();
+        if role.trim().is_empty() {
+            bail!("inline agent role name must not be empty");
+        }
+        if depth == 0 {
+            // Valid pointer escapes have one spelling, so retain an existing
+            // pointer instead of decoding and re-encoding its roles each time.
+            let nested = !config_selection(&parent)?.is_empty();
+            let text = parent
+                .to_str()
+                .context("inline agent config source must have a UTF-8 path")?;
+            if text.is_empty() {
+                bail!("inline agent config reference must name its source file");
+            }
+            if !nested {
+                parent.as_mut_os_string().push(MARKER);
+            }
+        }
+        let path = parent.as_mut_os_string();
+        path.push("/");
+        path.push(role.replace('~', "~0").replace('/', "~1"));
     }
-    let mut selection = config_selection(parent)?;
-    selection.push(role.to_owned());
-    let file = physical_config_path(parent);
-    let file = file
-        .to_str()
-        .context("inline agent config source must have a UTF-8 path")?;
-    if file.is_empty() {
-        bail!("inline agent config reference must name its source file");
-    }
-    let pointer = selection
-        .iter()
-        .map(|name| name.replace('~', "~0").replace('/', "~1"))
-        .collect::<Vec<_>>()
-        .join("/");
-    Ok(PathBuf::from(format!("{file}{MARKER}/{pointer}")))
+    Ok(parent)
 }
 
 pub fn selected_config_value_mut<'a>(
@@ -71,24 +91,31 @@ pub fn selected_config_value_mut<'a>(
     selection: &[String],
 ) -> Result<&'a mut Value> {
     for name in selection {
-        let roles = source
-            .get_mut("agent_control")
-            .and_then(|control| control.get_mut("roles"))
-            .and_then(Value::as_array_mut)
-            .with_context(|| format!("inline agent role {name:?} was not found"))?;
-        let mut found = None;
-        for (index, role) in roles.iter().enumerate() {
-            if role.get("name").and_then(Value::as_str) == Some(name) {
-                if found.replace(index).is_some() {
-                    bail!("duplicate inline agent role {name:?}");
-                }
-            }
-        }
-        source = roles
-            [found.with_context(|| format!("inline agent role {name:?} was not found"))?]
-        .get_mut("config")
-        .filter(|config| config.is_object())
-        .with_context(|| format!("agent role {name:?} must contain an inline config object"))?;
+        source = inline_config_mut(selected_role_mut(source, name)?, name)?;
     }
     Ok(source)
+}
+
+pub(super) fn selected_role_mut<'a>(source: &'a mut Value, name: &str) -> Result<&'a mut Value> {
+    let roles = source
+        .get_mut("agent_control")
+        .and_then(|control| control.get_mut("roles"))
+        .and_then(Value::as_array_mut)
+        .with_context(|| format!("inline agent role {name:?} was not found"))?;
+    let mut matching = roles
+        .iter_mut()
+        .filter(|role| role.get("name").and_then(Value::as_str) == Some(name));
+    let role = matching
+        .next()
+        .with_context(|| format!("inline agent role {name:?} was not found"))?;
+    if matching.next().is_some() {
+        bail!("duplicate inline agent role {name:?}");
+    }
+    Ok(role)
+}
+
+pub(super) fn inline_config_mut<'a>(role: &'a mut Value, name: &str) -> Result<&'a mut Value> {
+    role.get_mut("config")
+        .filter(|config| config.is_object())
+        .with_context(|| format!("agent role {name:?} must contain an inline config object"))
 }

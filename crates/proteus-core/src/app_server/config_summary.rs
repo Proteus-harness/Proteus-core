@@ -102,6 +102,17 @@ fn registered_tool_summaries(tools: &ToolRegistry) -> Vec<ConfigTool> {
 }
 
 impl super::AppServerHandle {
+    /// Both command transports return the chosen model and the same updated summary.
+    pub(super) async fn set_model_with_summary(&self, model: String) -> anyhow::Result<Value> {
+        self.set_model_name(model.clone()).await?;
+        Ok([
+            ("model", Value::String(model)),
+            ("config", self.config_summary().await),
+        ]
+        .into_iter()
+        .collect())
+    }
+
     pub async fn config_summary(&self) -> Value {
         let summary =
             serde_json::to_value(self.config_summary_with_catalog(CatalogScope::All).await)
@@ -170,19 +181,19 @@ impl super::AppServerHandle {
             CatalogScope::Local | CatalogScope::Cached => {
                 let (local, inactive) = local_model_options(config, &model_ref, &reasoning);
                 let inactive = cached_inactive_model_options(inactive, last_catalog);
-                match model_ref
+                let display = model_ref
                     .as_ref()
-                    .and_then(|model| snapshot.registry.model_catalog_for_display(&model.provider))
-                {
-                    Some(active) => (
-                        selection_summary(config, &model_ref, &reasoning, Ok(active)),
-                        inactive,
-                    ),
-                    None => {
-                        catalog_pending = model_ref.is_some();
-                        (local(), inactive)
+                    .and_then(|model| snapshot.registry.model_catalog_for_display(&model.provider));
+                // A cached negative uses the same configured rows as a miss,
+                // but only a miss is pending discovery.
+                catalog_pending = model_ref.is_some() && display.is_none();
+                let active = match display.flatten() {
+                    Some(catalog) => {
+                        selection_summary(config, &model_ref, &reasoning, Ok(Some(catalog)))
                     }
-                }
+                    None => local(),
+                };
+                (active, inactive)
             }
             CatalogScope::Active => {
                 let inactive = configured_inactive_model_groups(config, model_ref.as_ref());

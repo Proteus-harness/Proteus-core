@@ -11,12 +11,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     core::{AgentRuntime, AppConfig, config_store_root},
-    digest_hex::sha256,
+    digest_hex::{json_sha256_hex, sha256},
     domain::{ModelRef, ReasoningConfig},
 };
 
 const FILE: &str = "model-selection.json";
-const MAX_BYTES: u64 = 16 * 1024;
+/// Shared budget for session preference readers and writers. Count compact JSON bytes.
+pub(super) const MAX_BYTES: u64 = 16 * 1024;
 
 /// The session remembers the effort of models it has switched away from.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -80,7 +81,7 @@ impl Selection {
 pub(super) fn resolved_path(path: &Path) -> Result<PathBuf> {
     let selection = crate::core::config_selection(path)?;
     let absolute = std::path::absolute(crate::core::physical_config_path(path))?;
-    let mut resolved = absolute
+    let resolved = absolute
         .ancestors()
         .find_map(|ancestor| {
             std::fs::canonicalize(ancestor)
@@ -88,10 +89,7 @@ pub(super) fn resolved_path(path: &Path) -> Result<PathBuf> {
                 .map(|root| root.join(absolute.strip_prefix(ancestor).expect("ancestor")))
         })
         .context("cannot resolve selection profile path")?;
-    for role in selection {
-        resolved = crate::core::config_reference(&resolved, &role)?;
-    }
-    Ok(resolved)
+    crate::core::with_config_selection(resolved, selection)
 }
 
 fn binding(config: &AppConfig, path: &Path) -> Result<Option<String>> {
@@ -106,7 +104,7 @@ fn binding_with_provider(config: &AppConfig, path: &Path) -> Result<Option<(Stri
     // provider-owned endpoint keys. An explicitly changed profile baseline or
     // adapter/route invalidates an older choice instead of undoing a reload.
     let (route, components) = config.model_route_identity(&model.provider);
-    let bytes = serde_json::to_vec(&(
+    let binding = json_sha256_hex(&(
         resolved_path(path)?,
         &config.profile.name,
         &config.active_provider,
@@ -114,7 +112,7 @@ fn binding_with_provider(config: &AppConfig, path: &Path) -> Result<Option<(Stri
         route,
         components,
     ))?;
-    Ok(Some((sha256(&bytes), model.provider)))
+    Ok(Some((binding, model.provider)))
 }
 
 /// Hot publication follows the same invalidation as cold preference restore.
@@ -182,20 +180,11 @@ pub(super) async fn read_session_with_etag<T: serde::de::DeserializeOwned>(
     };
     // Session preferences retain their small application-level limit even if
     // the selected storage supports larger generic metadata documents.
-    struct Bound(usize);
-    impl Write for Bound {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if bytes.len() > MAX_BYTES as usize - self.0 {
-                return Err(std::io::Error::other("selection exceeds its size limit"));
-            }
-            self.0 += bytes.len();
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    serde_json::to_writer(Bound(0), &document.value)?;
+    crate::json_size::bounded_encoded_len(
+        &document.value,
+        MAX_BYTES as usize,
+        "selection exceeds its size limit",
+    )?;
     Ok(Some((
         serde_json::from_value(document.value)?,
         document.etag,
@@ -447,7 +436,7 @@ impl super::AppServerHandle {
 
     pub(super) async fn persist_selection(
         &self,
-        config: AppConfig,
+        config: Arc<AppConfig>,
         model: ModelRef,
         reasoning: ReasoningConfig,
         remember_effort: bool,

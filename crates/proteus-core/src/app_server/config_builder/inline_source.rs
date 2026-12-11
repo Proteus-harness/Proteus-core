@@ -1,35 +1,49 @@
 //! Edits an inline role in its original document, preserving parent/sibling source.
 use super::*;
 
+fn role_list_mut(parent: &mut toml_edit::Item) -> Result<&mut toml_edit::Item> {
+    parent
+        .get_mut("agent_control")
+        .and_then(|control| control.get_mut("roles"))
+        .context("inline agent source must contain agent_control.roles")
+}
+
+fn matching_role_indices<'a>(
+    roles: &'a toml_edit::Item,
+    name: &'a str,
+) -> Result<impl Iterator<Item = usize> + 'a> {
+    let count = roles
+        .as_array_of_tables()
+        .map(|roles| roles.len())
+        .or_else(|| roles.as_array().map(|roles| roles.len()))
+        .context("agent_control.roles must be an array")?;
+    Ok((0..count).filter(move |&index| {
+        roles
+            .get(index)
+            .and_then(|role| role.get("name"))
+            .and_then(toml_edit::Item::as_str)
+            == Some(name)
+    }))
+}
+
 fn selected_item_mut<'a>(
     document: &'a mut toml_edit::DocumentMut,
     selection: &[String],
 ) -> Result<&'a mut toml_edit::Item> {
     let mut current = document.as_item_mut();
     for name in selection {
-        let roles = current
-            .get_mut("agent_control")
-            .and_then(|control| control.get_mut("roles"))
-            .context("inline agent source must contain agent_control.roles")?;
-        let count = roles
-            .as_array_of_tables()
-            .map(|roles| roles.len())
-            .or_else(|| roles.as_array().map(|roles| roles.len()))
-            .context("agent_control.roles must be an array")?;
-        let mut matching = (0..count).filter(|&index| {
-            roles
-                .get(index)
-                .and_then(|role| role.get("name"))
-                .and_then(toml_edit::Item::as_str)
-                == Some(name.as_str())
-        });
-        let index = matching
-            .next()
-            .with_context(|| format!("inline agent role is unavailable: {name}"))?;
-        anyhow::ensure!(
-            matching.next().is_none(),
-            "duplicate inline agent role: {name}"
-        );
+        let roles = role_list_mut(current)?;
+        let index = {
+            let mut matches = matching_role_indices(roles, name)?;
+            let index = matches
+                .next()
+                .with_context(|| format!("inline agent role is unavailable: {name}"))?;
+            anyhow::ensure!(
+                matches.next().is_none(),
+                "duplicate inline agent role: {name}"
+            );
+            index
+        };
         current = roles
             .get_mut(index)
             .and_then(|role| role.get_mut("config"))
@@ -52,23 +66,9 @@ pub(super) fn remove_selected_role_model(
         return Ok(());
     };
     let parent = selected_item_mut(document, parents)?;
-    let roles = parent
-        .get_mut("agent_control")
-        .and_then(|control| control.get_mut("roles"))
-        .context("inline agent source must contain agent_control.roles")?;
-    let count = roles
-        .as_array_of_tables()
-        .map(|roles| roles.len())
-        .or_else(|| roles.as_array().map(|roles| roles.len()))
-        .context("agent_control.roles must be an array")?;
-    let index = (0..count)
-        .find(|&index| {
-            roles
-                .get(index)
-                .and_then(|role| role.get("name"))
-                .and_then(toml_edit::Item::as_str)
-                == Some(name.as_str())
-        })
+    let roles = role_list_mut(parent)?;
+    let index = matching_role_indices(roles, name)?
+        .next()
         .context("inline agent role is unavailable")?;
     roles
         .get_mut(index)
@@ -78,12 +78,19 @@ pub(super) fn remove_selected_role_model(
     Ok(())
 }
 
-pub(super) fn selected_toml_document(
+pub(super) fn take_selected_toml_document(
     document: &mut toml_edit::DocumentMut,
     selection: &[String],
 ) -> Result<toml_edit::DocumentMut> {
-    let selected = selected_item_mut(document, selection)?
-        .clone()
+    let selected = selected_item_mut(document, selection)?;
+    // The parent is private until commit. Preserve only the table shape needed
+    // for restoring the edit; its contents now belong to the working document.
+    let placeholder = if selected.is_inline_table() {
+        toml_edit::value(toml_edit::InlineTable::new())
+    } else {
+        toml_edit::table()
+    };
+    let selected = std::mem::replace(selected, placeholder)
         .into_table()
         .map_err(|_| anyhow!("inline agent config must be a table"))?;
     Ok(selected.into())

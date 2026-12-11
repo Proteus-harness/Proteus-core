@@ -30,10 +30,7 @@ pub(super) async fn start_bridge(
     let identity = session_identity(server)?;
     loop {
         match bootstrap.try_recv() {
-            Ok(event)
-                if matches!(&*event.event, AppServerEvent::Runtime { envelope }
-                if matches!(envelope.event, crate::domain::Event::SessionStarted { .. })) =>
-            {
+            Ok(event) if is_session_start(&event.event) => {
                 output
                     .send(WriterOutput::SharedEvent(event.event))
                     .await
@@ -48,9 +45,7 @@ pub(super) async fn start_bridge(
     let output = output.clone();
     let bridge = tokio::spawn(async move {
         while let Ok(event) = events.recv_shared().await {
-            if matches!(event.as_ref(), AppServerEvent::Runtime { envelope }
-                if matches!(envelope.event, crate::domain::Event::SessionStarted { .. }))
-            {
+            if is_session_start(&event) {
                 continue;
             }
             let stop = matches!(event.as_ref(), AppServerEvent::Shutdown);
@@ -63,6 +58,12 @@ pub(super) async fn start_bridge(
         }
     });
     Ok((Some(bridge), identity))
+}
+
+// Bootstrap forwards this event; the ordinary stream must skip that same event.
+fn is_session_start(event: &AppServerEvent) -> bool {
+    matches!(event, AppServerEvent::Runtime { envelope }
+        if matches!(envelope.event, crate::domain::Event::SessionStarted { .. }))
 }
 
 fn session_identity(server: &AppServerHandle) -> Result<AppSubagentSession> {

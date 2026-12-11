@@ -187,18 +187,18 @@ impl ToolRegistry {
             .map(|registered| Arc::clone(&registered.entry.tool))
     }
 
+    /// Visit advertised commands without collecting them. The iteration order is unspecified.
+    pub fn iter_user_commands(&self) -> impl Iterator<Item = (super::ToolUserCommand, String)> {
+        self.iter().filter_map(|entry| {
+            entry
+                .tool
+                .user_command()
+                .map(|command| (command, entry.tool.spec().name))
+        })
+    }
+
     pub fn user_commands(&self) -> Vec<(super::ToolUserCommand, String)> {
-        let mut commands = self
-            .tools
-            .values()
-            .filter_map(|registered| {
-                let entry = &registered.entry;
-                entry
-                    .tool
-                    .user_command()
-                    .map(|command| (command, entry.tool.spec().name))
-            })
-            .collect::<Vec<_>>();
+        let mut commands = self.iter_user_commands().collect::<Vec<_>>();
         commands.sort_by(|a, b| a.0.name.cmp(&b.0.name));
         commands
     }

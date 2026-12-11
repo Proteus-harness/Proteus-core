@@ -5,33 +5,41 @@ use std::io::Write;
 use serde::Serialize;
 
 pub(crate) fn encoded_len(value: &impl Serialize, limit: usize) -> Option<usize> {
-    count(value, limit).ok()
+    bounded_encoded_len(value, limit, "encoded JSON exceeds byte budget").ok()
 }
 
 pub(crate) fn exact_encoded_len(value: &impl Serialize) -> serde_json::Result<usize> {
-    count(value, usize::MAX)
+    bounded_encoded_len(value, usize::MAX, "encoded JSON exceeds byte budget")
 }
 
-fn count(value: &impl Serialize, limit: usize) -> serde_json::Result<usize> {
+/// Preserve the caller's diagnostic on overflow and pass serializer errors through.
+pub(crate) fn bounded_encoded_len(
+    value: &impl Serialize,
+    limit: usize,
+    overflow: &'static str,
+) -> serde_json::Result<usize> {
     struct Counter {
-        used: usize,
-        limit: usize,
+        remaining: usize,
+        overflow: &'static str,
     }
     impl Write for Counter {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if bytes.len() > self.limit.saturating_sub(self.used) {
-                return Err(std::io::Error::other("encoded JSON exceeds byte budget"));
-            }
-            self.used += bytes.len();
+            self.remaining = self
+                .remaining
+                .checked_sub(bytes.len())
+                .ok_or_else(|| std::io::Error::other(self.overflow))?;
             Ok(bytes.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
-    let mut counter = Counter { used: 0, limit };
+    let mut counter = Counter {
+        remaining: limit,
+        overflow,
+    };
     serde_json::to_writer(&mut counter, value)?;
-    Ok(counter.used)
+    Ok(limit - counter.remaining)
 }
 
 #[cfg(test)]

@@ -22,12 +22,21 @@ pub(crate) use remote::{
     prepared::{DisplayRestore, PreparedSession, prepare_latest_workspace_session},
     snapshot::{DisplayRecords, StagedRenderRecord, StagedTextRow},
     view::{
-        CommittedDisplay, CompactTextRow, DisplayRows, PrefixIdentities, SessionTranscriptAppend,
-        transcript_role,
+        CommittedDisplay, CompactTextRow, DisplayRows, PrefixIdentities, SessionReadView,
+        SessionTranscriptAppend, transcript_role,
     },
 };
 pub use workspace_dir::{decode_workspace_path, encode_workspace_path};
 pub(crate) mod read_cache {
+    /// Visible history rows, independent of how the disposable cache packs its leaves.
+    pub(crate) fn transcript_page_range(
+        total: usize,
+        before: Option<usize>,
+    ) -> Option<std::ops::Range<usize>> {
+        let end = before.unwrap_or(total);
+        (end <= total).then(|| end.saturating_sub(50)..end)
+    }
+
     pub(crate) use super::remote::view::RemoteCacheSource as SourceFingerprint;
 }
 pub fn configured_session_storage(
@@ -38,11 +47,13 @@ pub fn configured_session_storage(
         .ok_or_else(|| anyhow!("no session storage module is selected"))
 }
 pub(crate) fn session_storage_binding(config: &AppConfig) -> Result<Option<serde_json::Value>> {
+    use serde_json::{Map, Value};
+
     let Some(id) = config.modules.session_storage.as_deref() else {
         return Ok(None);
     };
     let slot = "session_storage";
-    let components: Vec<_> = config
+    let components = config
         .components
         .iter()
         .filter(|(_, component)| {
@@ -50,13 +61,15 @@ pub(crate) fn session_storage_binding(config: &AppConfig) -> Result<Option<serde
                 .exports()
                 .any(|(kind, export, _)| kind == slot && export == id)
         })
-        .map(|(name, component)| Ok((name, serde_json::to_value(component.execution_identity())?)))
-        .collect::<Result<_>>()?;
-    Ok(Some(serde_json::json!({
-        "id": id,
-        "components": components,
-        "config": config.process_export_config(slot, id)?,
-    })))
+        .map(|(name, component)| serde_json::to_value((name, component.execution_identity())))
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    // These values already own their JSON trees. Move them into the binding
+    // instead of feeding the complete config and identity list through serde again.
+    Ok(Some(Value::Object(Map::from_iter([
+        ("id".into(), id.into()),
+        ("components".into(), Value::Array(components)),
+        ("config".into(), config.process_export_config(slot, id)?),
+    ]))))
 }
 pub fn list_session_summaries(
     service: StorageService,

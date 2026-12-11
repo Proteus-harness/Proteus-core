@@ -1,8 +1,48 @@
 //! Lowercase digest text used in model metadata and provider catalog filenames.
-use ring::digest::{SHA256, digest};
+use ring::digest::{Context as Digest, SHA256, digest};
+use std::io::{self, Write};
 
 pub(crate) fn sha256(bytes: &[u8]) -> String {
     encode(digest(&SHA256, bytes).as_ref())
+}
+
+// Feed long string fragments directly to SHA-256 and coalesce small JSON
+// tokens. Ordinary short documents use the same small initial buffer as to_vec.
+pub(crate) fn json_digest(value: &impl serde::Serialize) -> anyhow::Result<ring::digest::Digest> {
+    const CHUNK: usize = 4096;
+    struct Writer {
+        context: Digest,
+        pending: Vec<u8>,
+    }
+    impl Write for Writer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > CHUNK - self.pending.len() {
+                self.flush()?;
+            }
+            if bytes.len() >= CHUNK {
+                self.context.update(bytes);
+            } else {
+                self.pending.extend_from_slice(bytes);
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.context.update(&self.pending);
+            self.pending.clear();
+            Ok(())
+        }
+    }
+    let mut writer = Writer {
+        context: Digest::new(&SHA256),
+        pending: Vec::with_capacity(128),
+    };
+    serde_json::to_writer(&mut writer, value)?;
+    writer.flush()?;
+    Ok(writer.context.finish())
+}
+
+pub(crate) fn json_sha256_hex(value: &impl serde::Serialize) -> anyhow::Result<String> {
+    Ok(encode(json_digest(value)?.as_ref()))
 }
 
 pub(crate) fn encode(bytes: &[u8]) -> String {

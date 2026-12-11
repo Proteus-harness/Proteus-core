@@ -177,24 +177,28 @@ impl AssemblyPlan {
         })
     }
 
-    pub fn is_valid(&self) -> bool {
-        !self
-            .checks
-            .iter()
-            .any(|check| check.severity == AssemblyCheckSeverity::Error)
-    }
-
-    pub fn ensure_valid(&self) -> Result<()> {
-        let errors = self
-            .checks
+    fn blocking_messages(&self) -> impl Iterator<Item = &str> {
+        self.checks
             .iter()
             .filter(|check| check.severity == AssemblyCheckSeverity::Error)
             .map(|check| check.message.as_str())
-            .collect::<Vec<_>>();
-        if errors.is_empty() {
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.blocking_messages().next().is_none()
+    }
+
+    pub fn ensure_valid(&self) -> Result<()> {
+        let mut errors = self.blocking_messages();
+        let Some(first) = errors.next() else {
             return Ok(());
+        };
+        let mut message = format!("assembly plan is invalid: {first}");
+        for error in errors {
+            message.push_str("; ");
+            message.push_str(error);
         }
-        bail!("assembly plan is invalid: {}", errors.join("; "))
+        bail!(message)
     }
 
     pub fn config(&self) -> &AppConfig {
@@ -211,6 +215,10 @@ impl AssemblyPlan {
 
     pub fn catalog_entries(&self) -> &[ModuleCatalogEntrySummary] {
         &self.catalog_entries
+    }
+
+    pub(crate) fn has_catalog_module(&self, slot: &str, id: &str) -> bool {
+        known_catalog_entry(&self.catalog_entries, slot, id).is_some()
     }
 
     pub fn active_modules(&self) -> &BTreeMap<String, String> {

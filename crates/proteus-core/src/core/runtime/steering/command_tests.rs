@@ -40,26 +40,18 @@ async fn queue_edit_validates_size_without_changing_order_or_budget_on_failure()
             .await
             .unwrap(),
     );
-    assert!(
-        queue
-            .update_pending(third.message_id, Some("cc".into()))
-            .is_err()
-    );
-    assert!(
-        queue
-            .update_pending(first.message_id, Some(" ".into()))
-            .is_err()
-    );
+    assert!(queue.update_pending(third.message_id, Some("cc")).is_err());
+    assert!(queue.update_pending(first.message_id, Some(" ")).is_err());
     assert_eq!(
         snapshots.borrow().revision,
         3,
         "failed edits do not publish changes"
     );
     queue
-        .update_pending(first.message_id, Some("short".into()))
+        .update_pending(first.message_id, Some("short"))
         .unwrap();
     queue
-        .update_pending(third.message_id, Some("longer".into()))
+        .update_pending(third.message_id, Some("longer"))
         .unwrap();
     queue.update_pending(second.message_id, None).unwrap();
     assert_eq!(
@@ -94,7 +86,7 @@ async fn queue_edit_validates_size_without_changing_order_or_budget_on_failure()
     assert!(queue.update_pending(first.message_id, None).is_err());
     assert!(
         queue
-            .update_pending(first.message_id, Some("late".into()))
+            .update_pending(first.message_id, Some("late"))
             .is_err()
     );
 }

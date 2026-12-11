@@ -8,12 +8,8 @@ mod tests;
 impl SessionSteering {
     /// The same lock arbitrates editing/removal and delivery. Once popped, a
     /// message cannot be changed, recreated or mistaken for a pending one.
-    fn update_pending(
-        &self,
-        message_id: MessageId,
-        text: Option<String>,
-    ) -> Result<SteeringQueueReceipt> {
-        if let Some(text) = &text {
+    fn update_pending(&self, message_id: MessageId, text: Option<&str>) -> Result<(TurnId, usize)> {
+        if let Some(text) = text {
             validate_message(text)?;
         }
         let mut state = self.state.lock().expect("steering state lock");
@@ -34,7 +30,7 @@ impl SessionSteering {
             .ok_or_else(|| anyhow::anyhow!("queued message is no longer pending"))?;
         let active_turn_id = items[index].origin;
         let old_len = items[index].text.len();
-        let result_text = if let Some(text) = text {
+        if let Some(text) = text {
             let next_bytes = *queued_bytes - old_len + text.len();
             ensure!(
                 next_bytes <= MAX_QUEUED_BYTES,
@@ -51,25 +47,20 @@ impl SessionSteering {
                 .push(crate::model_standard::CanonicalPart::new(
                     crate::model_standard::PartProvenance::User,
                     crate::model_standard::PartScope::Conversation,
-                    crate::model_standard::ContentPart::Text { text: text.clone() },
+                    crate::model_standard::ContentPart::Text {
+                        text: text.to_owned(),
+                    },
                 ));
-            queued.text = text.clone();
+            queued.text = text.to_owned();
             *queued_bytes = next_bytes;
-            text
         } else {
-            let queued = items.remove(index).expect("pending index");
+            items.remove(index).expect("pending index");
             *queued_bytes -= old_len;
             self.queued_count
                 .store(state.queued.len(), Ordering::Release);
-            queued.text
-        };
+        }
         self.publish_queue_snapshot(&state);
-        Ok(SteeringQueueReceipt {
-            message_id,
-            text: result_text,
-            active_turn_id,
-            queued_count: state.queued.len(),
-        })
+        Ok((active_turn_id, state.queued.len()))
     }
 }
 
@@ -79,16 +70,16 @@ impl AgentRuntime {
         message_id: MessageId,
         text: String,
     ) -> Result<()> {
-        let receipt = self
+        let (turn_id, queued_count) = self
             .session
             .steering
-            .update_pending(message_id, Some(text))?;
+            .update_pending(message_id, Some(&text))?;
         self.emit_steering_queue_change(
-            receipt.active_turn_id,
+            turn_id,
             Event::SteeringEdited {
                 message_id,
-                text: receipt.text,
-                queued_count: receipt.queued_count,
+                text,
+                queued_count,
             },
         )
         .await;
@@ -96,12 +87,12 @@ impl AgentRuntime {
     }
 
     pub(crate) async fn delete_queued_user_message(&self, message_id: MessageId) -> Result<()> {
-        let receipt = self.session.steering.update_pending(message_id, None)?;
+        let (turn_id, queued_count) = self.session.steering.update_pending(message_id, None)?;
         self.emit_steering_queue_change(
-            receipt.active_turn_id,
+            turn_id,
             Event::SteeringRemoved {
                 message_id,
-                queued_count: receipt.queued_count,
+                queued_count,
             },
         )
         .await;

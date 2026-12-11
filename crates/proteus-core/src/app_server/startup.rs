@@ -37,15 +37,25 @@ pub(super) async fn launch_http_selected(
     fresh: bool,
     preferred: Option<PathBuf>,
 ) -> Result<(AppServerHandle, PathBuf)> {
-    let Some(path) = preferred.filter(|p| p.is_absolute() && resume.is_none() && !fresh) else {
-        let config = Arc::new(config);
-        let server = if fresh && resume.is_none() {
-            let storage = super::selected_storage(config.clone(), &cwd).await?;
+    let config = Arc::new(config);
+    let use_session_workspace = |server: AppServerHandle| {
+        let workspace = server.cwd.clone();
+        (server, workspace)
+    };
+    if resume.is_some() {
+        // Explicit choices never consult the Desktop hint or its fallback.
+        drop(preferred);
+        return launch_selected(config, cwd, config_path, resume, fresh)
+            .await
+            .map(use_session_workspace);
+    }
+
+    let preferred = preferred.filter(|p| !fresh && p.is_absolute());
+    let storage = super::selected_storage(config.clone(), &cwd).await?;
+    let Some(path) = preferred else {
+        let server = if fresh {
             AgentAppServer::launch_http_draft(config, cwd, config_path, storage, None).await?
-        } else if resume.is_some() {
-            launch_selected(config, cwd, config_path, resume, fresh).await?
         } else {
-            let storage = super::selected_storage(config.clone(), &cwd).await?;
             AgentAppServer::launch_or_resume_latest_with_storage(
                 config,
                 cwd,
@@ -55,14 +65,11 @@ pub(super) async fn launch_http_selected(
             )
             .await?
         };
-        let workspace = server.cwd.clone();
-        return Ok((server, workspace));
+        return Ok(use_session_workspace(server));
     };
 
-    let config = Arc::new(config);
-    let storage = super::selected_storage(config.clone(), &cwd)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("no session storage module is selected"))?;
+    let storage =
+        storage.ok_or_else(|| anyhow::anyhow!("no session storage module is selected"))?;
     #[cfg(feature = "memory-diagnostics")]
     crate::memory_diagnostics::point("startup.http.preferred.storage_ready", &[]);
     let attempt = async {

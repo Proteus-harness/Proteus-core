@@ -3,15 +3,42 @@ use super::*;
 use crate::core::{ModelSourceEdits, ProviderProfileConfig};
 pub(super) use persistence::{json_presets, json_roles, toml_presets, toml_roles};
 
+pub(super) struct RoleModelEdit<'a> {
+    name: &'a str,
+    model: Option<&'a str>,
+    child_choice: bool,
+}
+
+pub(super) fn changed_roles<'a>(
+    config: &'a AppConfig,
+    baseline: Option<&'a AppConfig>,
+) -> impl Iterator<Item = RoleModelEdit<'a>> {
+    config.model_source.roles.iter().filter_map(move |role| {
+        if !role.editable {
+            return None;
+        }
+        let previous = baseline?
+            .model_source
+            .roles
+            .iter()
+            .find(|old| old.name == role.name)?;
+        (previous.model != role.model).then_some(RoleModelEdit {
+            name: &role.name,
+            model: role.model.as_deref(),
+            child_choice: previous.child_choice,
+        })
+    })
+}
+
 /// Prefer exact source intent unless a typed caller deliberately changed the
 /// resolved selection after loading (the existing persistence helper contract).
-pub(super) fn source_choice(config: &AppConfig) -> Option<String> {
+pub(super) fn source_choice(config: &AppConfig) -> Option<&str> {
     if config.active_provider == config.model_source.resolved_choice {
         if let Some(choice) = &config.model_source.choice {
-            return choice.clone();
+            return choice.as_deref();
         }
     }
-    config.active_provider.clone()
+    config.active_provider.as_deref()
 }
 
 pub(super) fn choice_writable(config: &AppConfig) -> bool {
@@ -81,9 +108,9 @@ pub(super) fn roles(config: &AppConfig) -> Vec<ConfigBuilderModelRole> {
 
 pub(super) fn proposal(
     baseline: &AppConfig,
-    selected: Option<&Option<String>>,
-    models: Option<&BTreeMap<String, ConfigBuilderModelPreset>>,
-    role_models: Option<&BTreeMap<String, Option<String>>>,
+    selected: Option<Option<String>>,
+    models: Option<BTreeMap<String, ConfigBuilderModelPreset>>,
+    role_models: Option<BTreeMap<String, Option<String>>>,
 ) -> Result<Option<ModelSourceEdits>> {
     if selected.is_some() {
         anyhow::ensure!(
@@ -91,10 +118,10 @@ pub(super) fn proposal(
             "model selection is read-only in this source"
         );
     }
-    if let Some(Some(name)) = selected {
+    if let Some(Some(name)) = &selected {
         anyhow::ensure!(!name.trim().is_empty(), "model alias must not be empty");
         anyhow::ensure!(
-            models.map_or_else(
+            models.as_ref().map_or_else(
                 || baseline.providers.contains_key(name),
                 |models| { models.contains_key(name) }
             ),
@@ -105,7 +132,7 @@ pub(super) fn proposal(
         .filter(|models| !presets_match(baseline, models))
         .map(|models| {
             models
-                .iter()
+                .into_iter()
                 .map(|(name, preset)| {
                     anyhow::ensure!(!name.trim().is_empty(), "model aliases must not be empty");
                     anyhow::ensure!(
@@ -121,22 +148,20 @@ pub(super) fn proposal(
                         "model {name:?} has an empty effort"
                     );
                     Ok((
-                        name.clone(),
+                        name,
                         ProviderProfileConfig {
-                            provider: preset.provider.clone(),
-                            model: preset.model.clone(),
+                            provider: preset.provider,
+                            model: preset.model,
                             stream: preset.stream,
-                            reasoning: preset.reasoning.clone(),
-                            reasoning_efforts: preset.reasoning_efforts.clone(),
+                            reasoning: preset.reasoning,
+                            reasoning_efforts: preset.reasoning_efforts,
                         },
                     ))
                 })
                 .collect::<Result<BTreeMap<_, _>>>()
         })
         .transpose()?;
-    let selected = selected
-        .filter(|selected| **selected != source_choice(baseline))
-        .cloned();
+    let selected = selected.filter(|value| value.as_deref() != source_choice(baseline));
     let roles = role_models
         .into_iter()
         .flatten()
@@ -145,10 +170,9 @@ pub(super) fn proposal(
                 .model_source
                 .roles
                 .iter()
-                .find(|role| &role.name == *name)
-                .is_none_or(|role| &role.model != *value)
+                .find(|role| &role.name == name)
+                .is_none_or(|role| &role.model != value)
         })
-        .map(|(name, value)| (name.clone(), value.clone()))
         .collect::<BTreeMap<_, _>>();
     if presets.is_none() && selected.is_none() && roles.is_empty() {
         return Ok(None);
@@ -181,7 +205,7 @@ mod tests {
         let expected = presets(&config);
         assert!(presets_match(&config, &expected));
         assert!(
-            proposal(&config, None, Some(&expected), None)
+            proposal(&config, None, Some(expected.clone()), None)
                 .unwrap()
                 .is_none()
         );
@@ -193,11 +217,11 @@ mod tests {
         assert!(!presets_match(&config, &renamed));
         assert!(!presets_match(&config, &BTreeMap::new()));
         let removed = Some("local-alias".to_owned());
-        assert!(proposal(&config, Some(&removed), None, None).is_ok());
-        assert!(proposal(&config, Some(&removed), Some(&renamed), None).is_err());
+        assert!(proposal(&config, Some(removed.clone()), None, None).is_ok());
+        assert!(proposal(&config, Some(removed), Some(renamed.clone()), None).is_err());
         let added = Some("new-alias".to_owned());
-        assert!(proposal(&config, Some(&added), Some(&renamed), None).is_ok());
-        assert!(proposal(&config, Some(&added), None, None).is_err());
+        assert!(proposal(&config, Some(added.clone()), Some(renamed), None).is_ok());
+        assert!(proposal(&config, Some(added), None, None).is_err());
 
         let edits: [fn(&mut ConfigBuilderModelPreset); 7] = [
             |p| p.provider.push('-'),
@@ -214,7 +238,7 @@ mod tests {
             assert_ne!(changed, expected);
             assert!(!presets_match(&config, &changed));
             assert!(
-                proposal(&config, None, Some(&changed), None)
+                proposal(&config, None, Some(changed), None)
                     .unwrap()
                     .unwrap()
                     .presets

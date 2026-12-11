@@ -4,14 +4,43 @@ use proteus_session_semantics::session_preview::TextPreview;
 
 use crate::domain::{Event, EventEnvelope, ThreadId, ToolCall, ToolResult};
 
-use super::transcript::{AppTranscriptMessage, AppTranscriptSubagent, AppTranscriptTool};
+use super::transcript::{
+    AppTranscriptMessage, AppTranscriptSubagent, AppTranscriptTool, preview_rows, requested_tool,
+    tool_row,
+};
 
 mod text;
 
+// Idle sessions reuse ordinary turn storage, not the largest burst ever seen.
+// This bounds only the empty row array; it never limits a live transcript.
+const MAX_IDLE_TURN_ROW_BYTES: usize = 256 * 1024;
 const MAX_BACKGROUND_SUBAGENTS: usize = 64;
 const MAX_SUBAGENT_TOOLS: usize = 64;
 const MAX_SUBAGENT_TOOL_RESULT_BYTES: usize = 10_000;
 const MAX_BACKGROUND_TOOL_JSON_BYTES: usize = 8_000;
+
+#[derive(Clone)]
+struct SubmittedInput {
+    text: String,
+    images: Vec<crate::domain::ImageRef>,
+    timestamp_ms: Option<i64>,
+}
+
+impl SubmittedInput {
+    fn into_message(self, fallback_ms: Option<i64>) -> AppTranscriptMessage {
+        AppTranscriptMessage {
+            timestamp_ms: self.timestamp_ms.or(fallback_ms),
+            images: self.images,
+            message_id: None,
+            phase: None,
+            role: "user".to_owned(),
+            text: self.text,
+            tool: None,
+            subagent: None,
+            streaming: false,
+        }
+    }
+}
 
 /// Живой прогресс незавершённого хода: сегменты текста и tool-вызовы,
 /// накопленные из stream-событий. History получает сообщения хода только при
@@ -24,9 +53,7 @@ pub(super) struct TurnProgress {
     // A lower bound: late deltas can reactivate any old text row.
     first_possible_stream: Option<usize>,
     turn_id: Option<crate::domain::TurnId>,
-    submitted: Option<String>,
-    submitted_at: Option<i64>,
-    submitted_images: Vec<crate::domain::ImageRef>,
+    submitted: Option<SubmittedInput>,
     /// Collaboration-дети, запущенные через `spawn_agent`/`followup_task`,
     /// живут дольше родительского turn-а. Их карточки хранятся отдельно, чтобы
     /// TurnFinished/следующий TurnStarted не превращали поздние child events
@@ -47,14 +74,9 @@ impl TurnProgress {
             Event::TurnStarted { turn_id, .. } => {
                 self.clear_turn_rows();
                 self.turn_id = Some(*turn_id);
-                if let Some(text) = self.submitted.take() {
-                    self.messages.push(Self::user_message(
-                        text,
-                        self.submitted_at.take().or(Some(envelope.timestamp_ms)),
-                    ));
-                    if let Some(message) = self.messages.last_mut() {
-                        message.images = std::mem::take(&mut self.submitted_images);
-                    }
+                if let Some(input) = self.submitted.take() {
+                    self.messages
+                        .push(input.into_message(Some(envelope.timestamp_ms)));
                 }
                 self.turn_thread_id = Some(envelope.thread_id);
             }
@@ -63,10 +85,7 @@ impl TurnProgress {
                 phase,
                 text,
                 ..
-            } if self
-                .turn_thread_id
-                .is_none_or(|thread_id| thread_id == envelope.thread_id) =>
-            {
+            } if self.accepts_assistant_text_from(envelope.thread_id) => {
                 self.update_text(*message_id, *phase, text, false, envelope.timestamp_ms);
             }
             Event::AssistantTextDelta { .. } => {}
@@ -74,10 +93,7 @@ impl TurnProgress {
                 message_id,
                 phase,
                 text,
-            } if self
-                .turn_thread_id
-                .is_none_or(|id| id == envelope.thread_id) =>
-            {
+            } if self.accepts_assistant_text_from(envelope.thread_id) => {
                 self.update_text(*message_id, *phase, text, true, envelope.timestamp_ms);
             }
             Event::AssistantMessageCompleted { .. } => {}
@@ -85,16 +101,11 @@ impl TurnProgress {
                 message_id,
                 offset,
                 text,
-            } if self
-                .turn_thread_id
-                .is_none_or(|id| id == envelope.thread_id) =>
-            {
+            } if self.accepts_assistant_text_from(envelope.thread_id) => {
                 self.update_reasoning(*message_id, Some(*offset), text, envelope.timestamp_ms);
             }
             Event::AssistantReasoningMessageCompleted { message_id, text }
-                if self
-                    .turn_thread_id
-                    .is_none_or(|id| id == envelope.thread_id) =>
+                if self.accepts_assistant_text_from(envelope.thread_id) =>
             {
                 self.update_reasoning(*message_id, None, text, envelope.timestamp_ms);
             }
@@ -243,13 +254,19 @@ impl TurnProgress {
     pub(super) fn finish_parent_turn(&mut self) {
         self.finish_started_turn();
         self.submitted = None;
-        self.submitted_at = None;
-        self.submitted_images.clear();
     }
 
     pub(super) fn finish_started_turn(&mut self) {
         self.clear_turn_rows();
+        if self.messages.capacity() > MAX_IDLE_TURN_ROW_BYTES / size_of::<AppTranscriptMessage>() {
+            self.messages = Vec::new();
+        }
         self.turn_id = None;
+    }
+
+    // Before the first TurnStarted there is no selected thread to filter on.
+    fn accepts_assistant_text_from(&self, source: ThreadId) -> bool {
+        self.turn_thread_id.is_none_or(|current| current == source)
     }
 
     pub(super) fn thread_id(&self) -> Option<ThreadId> {
@@ -265,26 +282,15 @@ impl TurnProgress {
     }
 
     pub(super) fn submit_input(&mut self, text: String, images: Vec<crate::domain::ImageRef>) {
-        self.submitted = Some(text);
-        self.submitted_at = std::time::SystemTime::now()
+        let timestamp_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()
             .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok());
-        self.submitted_images = images;
-    }
-
-    fn user_message(text: String, timestamp_ms: Option<i64>) -> AppTranscriptMessage {
-        AppTranscriptMessage {
-            timestamp_ms,
-            images: Vec::new(),
-            message_id: None,
-            phase: None,
-            role: "user".to_owned(),
+        self.submitted = Some(SubmittedInput {
             text,
-            tool: None,
-            subagent: None,
-            streaming: false,
-        }
+            images,
+            timestamp_ms,
+        });
     }
 
     pub(super) fn snapshot_len(&self) -> usize {
@@ -295,15 +301,13 @@ impl TurnProgress {
 
     pub(super) fn summary_after(&self, skip: usize) -> (usize, TextPreview) {
         // This is snapshot()'s row order; a submitted prompt is a virtual row.
-        fn row_text(row: &AppTranscriptMessage) -> (bool, &str) {
-            (row.role == "user", &row.text)
-        }
-        let rows = self
-            .messages
-            .iter()
-            .map(row_text)
-            .chain(self.submitted.as_deref().map(|text| (true, text)))
-            .chain(self.background_subagents.iter().map(row_text));
+        let rows = preview_rows(&self.messages)
+            .chain(
+                self.submitted
+                    .iter()
+                    .map(|input| (true, input.text.as_str())),
+            )
+            .chain(preview_rows(&self.background_subagents));
         let mut preview = TextPreview::default();
         preview.observe_rows(rows.skip(skip));
         (self.snapshot_len().saturating_sub(skip), preview)
@@ -313,10 +317,8 @@ impl TurnProgress {
     pub(super) fn snapshot(&self) -> Vec<AppTranscriptMessage> {
         let mut messages = Vec::with_capacity(self.snapshot_len());
         messages.extend_from_slice(&self.messages);
-        if let Some(text) = &self.submitted {
-            let mut message = Self::user_message(text.clone(), self.submitted_at);
-            message.images = self.submitted_images.clone();
-            messages.push(message);
+        if let Some(input) = &self.submitted {
+            messages.push(input.clone().into_message(None));
         }
         messages.extend_from_slice(&self.background_subagents);
         messages
@@ -359,27 +361,10 @@ impl TurnProgress {
         }
 
         self.clear_streaming();
-        self.messages.push(AppTranscriptMessage {
-            timestamp_ms: Some(timestamp_ms),
-            images: Vec::new(),
-            message_id: None,
-            phase: None,
-            role: "system".to_owned(),
-            text: String::new(),
-            tool: Some(AppTranscriptTool {
-                parent_call_id: parent.map(str::to_owned),
-                terminal: None,
-                effective_args: None,
-                call_id: call.id.clone(),
-                name: call.name.clone(),
-                args: call.args.clone(),
-                status: "running".to_owned(),
-                result: None,
-                metadata: serde_json::Value::Null,
-            }),
-            subagent: None,
-            streaming: false,
-        });
+        self.messages.push(tool_row(
+            requested_tool(call, parent, call.args.clone()),
+            Some(timestamp_ms),
+        ));
     }
 
     // Only the owner can update a card. A missing child row (late or evicted)
@@ -514,21 +499,12 @@ fn append_subagent_tool(
                 .unwrap_or(0);
             subagent.tools.remove(index);
         }
-        subagent.tools.push(AppTranscriptTool {
-            parent_call_id: parent.map(str::to_owned),
-            terminal: None,
-            effective_args: None,
-            call_id: call.id.clone(),
-            name: call.name.clone(),
-            args: if compact {
-                compact_json(&call.args, MAX_BACKGROUND_TOOL_JSON_BYTES)
-            } else {
-                call.args.clone()
-            },
-            status: "running".to_owned(),
-            result: None,
-            metadata: serde_json::Value::Null,
-        });
+        let args = if compact {
+            compact_json(&call.args, MAX_BACKGROUND_TOOL_JSON_BYTES)
+        } else {
+            call.args.clone()
+        };
+        subagent.tools.push(requested_tool(call, parent, args));
     }
     true
 }

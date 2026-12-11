@@ -2,29 +2,27 @@
 use super::{ConfigInputs, Instant};
 use std::time::Duration;
 
-pub(super) struct Polling {
-    interval: tokio::time::Interval,
+pub(super) enum Polling {
+    Interval(tokio::time::Interval),
     #[cfg(test)]
-    requests: Option<tokio::sync::mpsc::UnboundedReceiver<Poll>>,
+    Controlled(tokio::sync::mpsc::UnboundedReceiver<Poll>),
 }
 
 impl Polling {
     pub(super) fn new() -> Self {
         let mut interval = tokio::time::interval(Duration::from_millis(300));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        Self {
-            interval,
-            #[cfg(test)]
-            requests: None,
-        }
+        Self::Interval(interval)
     }
 
     pub(super) async fn next(&mut self) -> Option<Poll> {
-        #[cfg(test)]
-        if let Some(requests) = &mut self.requests {
-            return requests.recv().await;
+        match self {
+            Self::Interval(interval) => {
+                interval.tick().await;
+            }
+            #[cfg(test)]
+            Self::Controlled(requests) => return requests.recv().await,
         }
-        self.interval.tick().await;
         Some(Poll {
             now: Instant::now(),
             #[cfg(test)]
@@ -41,9 +39,7 @@ impl Polling {
     #[cfg(test)]
     pub(super) fn controlled() -> (Self, tokio::sync::mpsc::UnboundedSender<Poll>) {
         let (sender, requests) = tokio::sync::mpsc::unbounded_channel();
-        let mut polling = Self::new();
-        polling.requests = Some(requests);
-        (polling, sender)
+        (Self::Controlled(requests), sender)
     }
 }
 

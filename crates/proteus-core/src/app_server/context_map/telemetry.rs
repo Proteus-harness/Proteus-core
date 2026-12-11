@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     fs::File,
     io::{BufRead, BufReader},
@@ -36,14 +37,12 @@ pub(super) fn read(
     session_dir: Option<&Path>,
 ) -> Result<Arc<Telemetry>> {
     let before = cache::SourceStamp::read(path);
-    // With a known UUID, matches_session never consults the directory hint.
-    // Keep path-only fallback reads distinct, but do not index one UUID twice.
-    let session_dir = if session_id.is_some() {
-        None
-    } else {
-        session_dir
+    let session = match (session_id, session_dir) {
+        (Some(id), _) => SessionFilter::Id(id),
+        (None, Some(path)) => SessionFilter::Directory(Cow::Borrowed(path)),
+        (None, None) => SessionFilter::Unspecified,
     };
-    let scope = (path, session_id, session_dir);
+    let scope = (path, &session);
     if let Some(source) = before.as_ref()
         && let Some(telemetry) = cache::get(scope, source)
     {
@@ -66,7 +65,7 @@ pub(super) fn read(
         .ok()
         .and_then(cache::SourceStamp::from_metadata);
     let telemetry = Arc::new(
-        parse(BufReader::new(file), session_id, session_dir)
+        parse(BufReader::new(file), &session)
             .with_context(|| format!("failed to read {}", path.display()))?,
     );
     // Never label a mixed/replaced read as belonging to a newer source version.
@@ -79,11 +78,7 @@ pub(super) fn read(
     Ok(telemetry)
 }
 
-fn parse(
-    mut reader: impl BufRead,
-    session_id: Option<SessionId>,
-    session_dir: Option<&Path>,
-) -> Result<Telemetry> {
+fn parse(mut reader: impl BufRead, session: &SessionFilter<'_>) -> Result<Telemetry> {
     let mut telemetry = Telemetry::default();
     let mut names = BTreeSet::new();
     let mut latest_usage = None;
@@ -92,7 +87,7 @@ fn parse(
     while reader.read_line(&mut line)? != 0 {
         if !line.trim().is_empty() {
             match serde_json::from_str::<EventEnvelope>(&line) {
-                Ok(envelope) if matches_session(&envelope, session_id, session_dir) => {
+                Ok(envelope) if session.matches(&envelope) => {
                     telemetry.apply(envelope, &mut names, &mut latest_usage);
                 }
                 Ok(_) => {}
@@ -112,23 +107,33 @@ fn parse(
     Ok(telemetry)
 }
 
-fn matches_session(
-    envelope: &EventEnvelope,
-    session_id: Option<SessionId>,
-    session_dir: Option<&Path>,
-) -> bool {
-    if let Some(session_id) = session_id {
-        return envelope.session_id == session_id;
+/// Parsing and cache lookup use the same selection. A directory hint is only
+/// meaningful without a UUID, and then matches SessionStarted itself.
+#[derive(PartialEq, Eq)]
+enum SessionFilter<'a> {
+    Id(SessionId),
+    Directory(Cow<'a, Path>),
+    Unspecified,
+}
+
+impl SessionFilter<'_> {
+    fn matches(&self, envelope: &EventEnvelope) -> bool {
+        match self {
+            Self::Id(id) => envelope.session_id == *id,
+            Self::Directory(dir) => matches!(
+                &envelope.event,
+                Event::SessionStarted { session_dir: Some(started), .. } if paths_equal(started, dir)
+            ),
+            Self::Unspecified => false,
+        }
     }
-    match (&envelope.event, session_dir) {
-        (
-            Event::SessionStarted {
-                session_dir: Some(started),
-                ..
-            },
-            Some(directory),
-        ) => paths_equal(started, directory),
-        _ => false,
+
+    fn owned(&self) -> SessionFilter<'static> {
+        match self {
+            Self::Id(id) => SessionFilter::Id(*id),
+            Self::Directory(dir) => SessionFilter::Directory(Cow::Owned(dir.to_path_buf())),
+            Self::Unspecified => SessionFilter::Unspecified,
+        }
     }
 }
 

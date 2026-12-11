@@ -22,7 +22,7 @@ pub(super) fn build_modules(
                 id: entry.id.clone(),
                 slot: entry.slot.clone(),
                 active,
-                source: module_source(entry),
+                source: entry.topology_source(),
                 version: entry.manifest.version.clone(),
                 api_version: entry.manifest.api_version.clone(),
                 capabilities: entry.manifest.capabilities.clone(),
@@ -57,12 +57,14 @@ pub(super) fn build_modules(
     modules
 }
 
-fn module_source(entry: &ModuleCatalogEntrySummary) -> ModuleSourceTopology {
-    match catalog_module_source(entry) {
-        AssemblyModuleSource::Builtin => ModuleSourceTopology::Builtin,
-        AssemblyModuleSource::Process => ModuleSourceTopology::Process,
-        AssemblyModuleSource::Config => ModuleSourceTopology::Config,
-        AssemblyModuleSource::Unknown => ModuleSourceTopology::Unknown,
+impl ModuleCatalogEntrySummary {
+    pub(crate) fn topology_source(&self) -> ModuleSourceTopology {
+        match catalog_module_source(self) {
+            AssemblyModuleSource::Builtin => ModuleSourceTopology::Builtin,
+            AssemblyModuleSource::Process => ModuleSourceTopology::Process,
+            AssemblyModuleSource::Config => ModuleSourceTopology::Config,
+            AssemblyModuleSource::Unknown => ModuleSourceTopology::Unknown,
+        }
     }
 }
 
@@ -79,7 +81,7 @@ mod tests {
             manifest: ModuleManifest::process("rg_search", ModuleKind::Tool, "v5", &["process"]),
         };
 
-        assert_eq!(module_source(&entry), ModuleSourceTopology::Process);
+        assert_eq!(entry.topology_source(), ModuleSourceTopology::Process);
     }
 
     #[test]

@@ -204,6 +204,19 @@ fn selectors_roundtrip_names_and_leave_non_reserved_hash_paths_ordinary() {
     );
 }
 
+#[test]
+fn rebasing_selected_roles_preserves_pointers_and_skips_empty_selections() {
+    let base = Path::new("profile#agent=/a~1b/~0");
+    let nested = super::with_config_selection(base.to_owned(), ["раз/два", "~"]).unwrap();
+    assert_eq!(nested.as_os_str(), "profile#agent=/a~1b/~0/раз~1два/~0");
+    let invalid = Path::new("profile#agent=invalid");
+    assert_eq!(
+        super::with_config_selection(invalid.to_owned(), [] as [&str; 0]).unwrap(),
+        invalid
+    );
+    assert!(super::with_config_selection(invalid.to_owned(), ["child"]).is_err());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_read_only_monolithic_source_needs_no_temporary_child_configs() {

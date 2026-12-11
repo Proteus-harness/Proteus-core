@@ -486,13 +486,8 @@ impl TranscriptProjectionState {
         {
             if let Some(text) = self.take_staged_text(part) {
                 let timestamp_ms = self.timestamps.message(message);
-                super::push_transcript_text(
-                    &mut self.transcript,
-                    super::transcript_role(&message.role),
-                    message,
-                    text,
-                    timestamp_ms,
-                );
+                self.transcript
+                    .push(super::content_row(message, text, timestamp_ms));
             }
         } else {
             self.append_message(message, hide_compactor_parts);

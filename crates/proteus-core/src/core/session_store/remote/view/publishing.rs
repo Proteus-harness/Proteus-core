@@ -1,7 +1,7 @@
 //! Serve verified startup rows while their disposable disk index is being written.
 use super::{
     AppContextHistorySummary, AppTranscriptPage, CachedTranscriptPage, DisplayRows,
-    RemoteCacheSource, RemoteSessionStore, SessionUsageSnapshot, cache::PAGE_ROWS,
+    RemoteCacheSource, RemoteSessionStore, SessionUsageSnapshot,
 };
 use std::sync::Arc;
 use tokio::{
@@ -54,16 +54,15 @@ impl PublishingTranscript {
 
     pub(super) fn page(&self, before: Option<usize>) -> CachedTranscriptPage {
         let total = self.rows.len();
-        let end = before.unwrap_or(total);
-        if end > total {
+        let Some(range) = crate::core::session_read_cache::transcript_page_range(total, before)
+        else {
             return CachedTranscriptPage::Outside;
-        }
-        let start = end.saturating_sub(PAGE_ROWS);
+        };
         CachedTranscriptPage::Ready(AppTranscriptPage {
             revision: self.revision.clone(),
-            start,
+            start: range.start,
             total,
-            messages: self.rows.copy_range(start..end),
+            messages: self.rows.copy_range(range),
             base: None,
         })
     }

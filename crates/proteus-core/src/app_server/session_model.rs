@@ -13,7 +13,6 @@ use crate::{
 };
 
 pub(super) const FILE: &str = "model-configuration.json";
-const MAX_BYTES: u64 = 16 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,13 +55,12 @@ impl std::error::Error for ModelAbsentFromCatalog {}
 
 fn binding(config: &AppConfig, model: &ModelRef) -> Result<String> {
     let (route, components) = config.model_route_identity(&model.provider);
-    let bytes = serde_json::to_vec(&(
+    crate::digest_hex::json_sha256_hex(&(
         &config.active_provider,
         config.selected_model_config()?,
         route,
         components,
-    ))?;
-    Ok(crate::digest_hex::sha256(&bytes))
+    ))
 }
 
 pub(super) async fn stored(server: &AppServerHandle, baseline: &AppConfig) -> Result<Stored> {
@@ -84,9 +82,9 @@ async fn persist(server: &AppServerHandle, selected: &Configuration) -> Result<(
     let Some(store) = server.runtime.session_store() else {
         return Ok(());
     };
-    let bytes = serde_json::to_vec(selected)?;
     ensure!(
-        bytes.len() as u64 <= MAX_BYTES,
+        crate::json_size::exact_encoded_len(selected)? as u64
+            <= super::session_selection::MAX_BYTES,
         "session model configuration exceeds its size limit"
     );
     store

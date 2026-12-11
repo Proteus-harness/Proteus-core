@@ -47,26 +47,21 @@ impl Projection {
                 ..
             } => {
                 let current = self.texts.entry(message_id).or_default();
-                let shared = matching_overlap(current, offset, &text).map_err(|error| {
+                let suffix = append_delta(current, offset, text).map_err(|error| {
                     super::internal(match error {
                         OverlapError::Gap => "assistant stream has a gap",
                         OverlapError::Conflict => "assistant stream changed already published text",
                     })
                 })?;
-                let suffix = append_delta(current, text, shared);
                 self.message_chunk(message_id, suffix)
             }
             Event::AssistantMessageCompleted {
                 message_id, text, ..
             } => {
                 let current = self.texts.entry(message_id).or_default();
-                let Some(suffix) = text.strip_prefix(current.as_str()) else {
-                    return Err(super::internal(
-                        "completed assistant message changed published text",
-                    ));
-                };
-                let suffix = suffix.to_owned();
-                *current = text;
+                let suffix = complete_text(current, text).ok_or_else(|| {
+                    super::internal("completed assistant message changed published text")
+                })?;
                 self.message_chunk(message_id, suffix)
             }
             Event::AssistantReasoningTextDelta {
@@ -153,22 +148,15 @@ impl Projection {
     ) -> Result<Option<SessionUpdate>> {
         let current = self.thoughts.entry(message_id).or_default();
         let suffix = if let Some(offset) = offset {
-            let overlap = matching_overlap(current, offset, &text).map_err(|error| {
+            append_delta(current, offset, text).map_err(|error| {
                 super::internal(match error {
                     OverlapError::Gap => "reasoning stream has a gap",
                     OverlapError::Conflict => "reasoning stream changed published text",
                 })
-            })?;
-            append_delta(current, text, overlap)
+            })?
         } else {
-            let Some(suffix) = text.strip_prefix(current.as_str()) else {
-                return Err(super::internal(
-                    "completed reasoning changed published text",
-                ));
-            };
-            let suffix = suffix.to_owned();
-            *current = text;
-            suffix
+            complete_text(current, text)
+                .ok_or_else(|| super::internal("completed reasoning changed published text"))?
         };
         Ok((!suffix.is_empty()).then(|| {
             SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(
@@ -216,16 +204,28 @@ fn finished_tool_output(result: crate::domain::ToolResult) -> Result<(String, se
     Ok((text, raw))
 }
 
-/// Append the verified new bytes and return just those bytes for the ACP update.
-fn append_delta(current: &mut String, text: String, shared: usize) -> String {
+/// Keep the complete prefix for later retries, not spare capacity from its producer.
+fn complete_text(current: &mut String, text: String) -> Option<String> {
+    let suffix = text.strip_prefix(current.as_str())?.to_owned();
+    *current = text.into_boxed_str().into_string();
+    Some(suffix)
+}
+
+/// Verify the source offset before changing the published prefix; emit only new bytes.
+fn append_delta(
+    current: &mut String,
+    offset: usize,
+    text: String,
+) -> std::result::Result<String, OverlapError> {
+    let shared = matching_overlap(current, offset, &text)?;
     let suffix = &text[shared..];
     current.push_str(suffix);
     // Do not keep an oversized input buffer alive for a small notification.
-    if shared == 0 && text.len() == text.capacity() {
+    Ok(if shared == 0 && text.len() == text.capacity() {
         text
     } else {
         suffix.to_owned()
-    }
+    })
 }
 
 pub(super) fn message(text: String) -> Option<SessionUpdate> {
@@ -242,16 +242,16 @@ fn verified_delta_reuses_only_a_tight_whole_chunk() {
     let mut current = String::new();
     let whole = Box::<str>::from("é").into_string();
     let ptr = whole.as_ptr();
-    let first = append_delta(&mut current, whole, 0);
+    let first = append_delta(&mut current, 0, whole).unwrap();
     assert_eq!(first.as_ptr(), ptr);
 
     let mut spare = String::with_capacity(1024);
     spare.push('界');
-    let next = append_delta(&mut current, spare, 0);
+    let next = append_delta(&mut current, "é".len(), spare).unwrap();
     assert_eq!(next, "界");
     assert!(next.capacity() < 1024);
 
-    let tail = append_delta(&mut current, "界!".to_owned(), "界".len());
+    let tail = append_delta(&mut current, "é".len(), "界!".to_owned()).unwrap();
     assert_eq!(tail, "!");
     assert_eq!(current, "é界!");
 }

@@ -1,8 +1,8 @@
 //! Source-owned behavior definitions. A saved catalogue never changes the current selection.
 use super::*;
-use crate::domain::BehaviorModeDefinition;
+use crate::domain::BehaviorModeDefinition as Mode;
 
-type Definitions = BTreeMap<String, BehaviorModeDefinition>;
+type Definitions = BTreeMap<String, Mode>;
 
 pub(super) fn proposal<'a>(
     config: &AppConfig,
@@ -27,19 +27,26 @@ pub(super) fn proposal<'a>(
     Ok(changed)
 }
 
-fn changed(config: &AppConfig, baseline: Option<&AppConfig>) -> bool {
-    baseline.is_none_or(|baseline| config.modes != baseline.modes)
+// Both formats preserve unchanged definitions and edit only named differences.
+fn changed_modes<'a>(
+    modes: &'a Definitions,
+    baseline: Option<&'a Definitions>,
+) -> impl Iterator<Item = (&'a String, &'a Mode, Option<&'a Mode>)> {
+    modes.iter().filter_map(move |(name, definition)| {
+        let old = baseline.and_then(|modes| modes.get(name));
+        (old != Some(definition)).then_some((name, definition, old))
+    })
 }
 
 pub(super) fn json(
     source: &mut serde_json::Map<String, Value>,
-    config: &AppConfig,
-    baseline: Option<&AppConfig>,
+    modes: &Definitions,
+    baseline: Option<&Definitions>,
 ) -> Result<()> {
-    if !changed(config, baseline) {
+    if baseline == Some(modes) {
         return Ok(());
     }
-    if config.modes.is_empty() {
+    if modes.is_empty() {
         source.remove("modes");
         return Ok(());
     }
@@ -48,24 +55,22 @@ pub(super) fn json(
         .or_insert_with(|| serde_json::json!({}))
         .as_object_mut()
         .context("modes must be an object")?;
-    entries.retain(|name, _| config.modes.contains_key(name));
-    for (name, definition) in &config.modes {
-        if baseline.and_then(|baseline| baseline.modes.get(name)) != Some(definition) {
-            entries.insert(name.clone(), serde_json::to_value(definition)?);
-        }
+    entries.retain(|name, _| modes.contains_key(name));
+    for (name, definition, _) in changed_modes(modes, baseline) {
+        entries.insert(name.clone(), serde_json::to_value(definition)?);
     }
     Ok(())
 }
 
 pub(super) fn toml(
     source: &mut toml_edit::DocumentMut,
-    config: &AppConfig,
-    baseline: Option<&AppConfig>,
+    modes: &Definitions,
+    baseline: Option<&Definitions>,
 ) -> Result<()> {
-    if !changed(config, baseline) {
+    if baseline == Some(modes) {
         return Ok(());
     }
-    if config.modes.is_empty() {
+    if modes.is_empty() {
         source.remove("modes");
         return Ok(());
     }
@@ -78,17 +83,13 @@ pub(super) fn toml(
         .context("modes must be a table")?;
     let removed = entries
         .iter()
-        .filter(|(id, _)| !config.modes.contains_key(*id))
+        .filter(|(id, _)| !modes.contains_key(*id))
         .map(|(id, _)| id.to_owned())
         .collect::<Vec<_>>();
     for id in removed {
         entries.remove(&id);
     }
-    for (name, definition) in &config.modes {
-        let old = baseline.and_then(|baseline| baseline.modes.get(name));
-        if old == Some(definition) {
-            continue;
-        }
+    for (name, definition, old) in changed_modes(modes, baseline) {
         if entries.get(name).is_none() {
             entries.insert(
                 name,
@@ -114,7 +115,7 @@ pub(super) fn toml(
                 table.remove(key);
                 continue;
             };
-            let mut next = match value {
+            let next = match value {
                 Value::String(value) => toml_edit::value(value.clone()),
                 Value::Array(values) => toml_edit::value(
                     values
@@ -124,13 +125,7 @@ pub(super) fn toml(
                 ),
                 _ => unreachable!("behavior definition fields are strings or string lists"),
             };
-            if let (Some(old), Some(next)) = (
-                table.get(key).and_then(toml_edit::Item::as_value),
-                next.as_value_mut(),
-            ) {
-                *next.decor_mut() = old.decor().clone();
-            }
-            table.insert(key, next);
+            super::persistence::assign_toml_field(table, key, next);
         }
     }
     Ok(())

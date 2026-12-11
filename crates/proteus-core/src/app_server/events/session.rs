@@ -2,6 +2,7 @@
 //! on. A subscription snapshot and its sequence are sampled under that same lock.
 use super::{AppEventPublisher, AppServerEvent};
 use crate::app_server::read_model::CompletedTranscript;
+use crate::app_server::transcript::preview_rows;
 use crate::app_server::{AppTranscriptMessage, TurnProgress};
 use crate::{
     contracts::EventSink,
@@ -110,11 +111,7 @@ impl TranscriptSummaryParts {
         (archive_count, mut preview): (usize, TextPreview),
     ) -> (usize, Option<String>) {
         let completed = &self.history.messages[self.skip.min(self.history.messages.len())..];
-        preview.observe_rows(
-            completed
-                .iter()
-                .map(|row| (row.role == "user", row.text.as_str())),
-        );
+        preview.observe_rows(preview_rows(completed));
         preview.append(self.progress_preview);
         (
             archive_count + completed.len() + self.progress_count,

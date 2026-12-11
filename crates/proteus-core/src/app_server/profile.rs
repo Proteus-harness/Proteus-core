@@ -2,7 +2,7 @@
 use super::{AppServerEvent, AppServerHandle, prepare_assembly};
 use crate::{
     core::{PreparedAssembly, RuntimeReloadReport, SessionConfigSnapshot},
-    domain::PermissionMode,
+    domain::{ModelRef, PermissionMode},
 };
 use anyhow::Result;
 
@@ -48,14 +48,6 @@ impl AppServerHandle {
             },
             super::session_model::Stored::Current(_) => false,
         };
-        let scoped_model = match &scoped {
-            super::session_model::Stored::Current(selected) => Some(selected.model.clone()),
-            _ => None,
-        };
-        let scoped_reasoning = match &scoped {
-            super::session_model::Stored::Current(selected) => Some(selected.reasoning.clone()),
-            _ => None,
-        };
         let assembly = match &scoped {
             super::session_model::Stored::Current(selected) => {
                 super::session_model::prepare_saved(self, assembly.plan().config(), selected)
@@ -66,26 +58,24 @@ impl AppServerHandle {
         let effective = assembly.plan().config();
         let old_model = previous.selected_model_config()?;
         let next_model = config.selected_model_config()?;
-        let provider_changed = config.active_provider != previous.active_provider;
-        let model_changed = provider_changed
-            || old_model.as_ref().map(|model| model.model_ref())
-                != next_model.as_ref().map(|model| model.model_ref());
-        let model_ref = if scoped_model.is_some() {
-            scoped_model
-        } else if model_changed || invalidated {
-            next_model.as_ref().map(|model| model.model_ref())
-        } else {
-            None
-        };
-        let reasoning_changed = provider_changed
-            || old_model.as_ref().map(|model| &model.reasoning)
-                != next_model.as_ref().map(|model| &model.reasoning);
-        let reasoning = if scoped_reasoning.is_some() {
-            scoped_reasoning
-        } else if reasoning_changed || invalidated {
-            next_model.as_ref().map(|model| model.reasoning.clone())
-        } else {
-            None
+        let (model_ref, reasoning) = match (scoped, next_model) {
+            (super::session_model::Stored::Current(selected), _) => {
+                (Some(selected.model), Some(selected.reasoning))
+            }
+            (_, Some(next)) => {
+                let reset = invalidated || config.active_provider != previous.active_provider;
+                let old = old_model.as_ref();
+                let model_changed = reset
+                    || old
+                        .is_none_or(|old| old.provider != next.provider || old.model != next.model);
+                let reasoning_changed =
+                    reset || old.is_none_or(|old| old.reasoning != next.reasoning);
+                (
+                    model_changed.then(|| ModelRef::new(next.provider, next.model)),
+                    reasoning_changed.then_some(next.reasoning),
+                )
+            }
+            (_, None) => (None, None),
         };
         let mode = if behavior_active || prior_behavior != Default::default() {
             Some(effective.permissions.mode)

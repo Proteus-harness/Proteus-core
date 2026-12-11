@@ -30,9 +30,9 @@ pub(crate) struct Changes {
 pub(super) struct Change {
     pub(super) path: String,
     pub(super) original: Option<String>,
-    pub(super) status: &'static str,
-    pub(super) staged: Option<&'static str>,
-    pub(super) unstaged: Option<&'static str>,
+    pub(super) status: ChangeStatus,
+    pub(super) staged: Option<ChangeStatus>,
+    pub(super) unstaged: Option<ChangeStatus>,
     pub(super) added: Option<u64>,
     pub(super) deleted: Option<u64>,
     revision: Option<String>,
@@ -42,12 +42,22 @@ pub(super) struct Change {
 
 impl Change {
     pub(super) fn untracked(&self) -> bool {
-        self.unstaged == Some(UNTRACKED)
+        self.unstaged == Some(ChangeStatus::Untracked)
     }
 }
 
-const UNTRACKED: &str = "untracked";
-const CONFLICT: &str = "conflict";
+// Stronger states win when the index and worktree disagree. Serialization
+// uses the existing wire labels; the parser never stores stringly typed states.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum ChangeStatus {
+    Modified,
+    Added,
+    Deleted,
+    Renamed,
+    Untracked,
+    Conflict,
+}
 
 /// Status of the given literal pathspecs, relative to the session cwd.
 pub(super) struct Scan<T = Change> {
@@ -110,7 +120,7 @@ pub(crate) struct ChangesPaths {
 #[derive(Serialize)]
 struct PathChange {
     path: String,
-    status: &'static str,
+    status: ChangeStatus,
 }
 
 /// Paths and decoration states only, without reading diff stats or revisions.
@@ -231,8 +241,8 @@ impl Index<'_> {
 struct StatusRow<'a> {
     path: &'a str,
     original: Option<&'a str>,
-    staged: Option<&'static str>,
-    unstaged: Option<&'static str>,
+    staged: Option<ChangeStatus>,
+    unstaged: Option<ChangeStatus>,
     index: Index<'a>,
 }
 
@@ -296,13 +306,13 @@ fn parse_status<T>(
                 let fields = status_fields::<11>(record)?;
                 let index =
                     Index::Unmerged(std::array::from_fn(|i| (fields[3 + i], fields[7 + i])));
-                (fields[10], None, Some(CONFLICT), Some(CONFLICT), index)
+                (fields[10], None, Some(ChangeStatus::Conflict), Some(ChangeStatus::Conflict), index)
             }
             Some(b'?') => {
                 let path = record
                     .strip_prefix("? ")
                     .context("invalid Git status record")?;
-                (path, None, None, Some(UNTRACKED), Index::Empty)
+                (path, None, None, Some(ChangeStatus::Untracked), Index::Empty)
             }
             _ => continue,
         };
@@ -361,29 +371,25 @@ impl<T> Scan<T> {
     }
 }
 
-fn states(xy: &str) -> Result<(Option<&'static str>, Option<&'static str>)> {
+fn states(xy: &str) -> Result<(Option<ChangeStatus>, Option<ChangeStatus>)> {
     let bytes = xy.as_bytes();
     ensure!(bytes.len() == 2, "invalid Git status code");
     Ok((state(bytes[0]), state(bytes[1])))
 }
 
-fn state(code: u8) -> Option<&'static str> {
+fn state(code: u8) -> Option<ChangeStatus> {
     match code {
         b'.' => None,
-        b'A' | b'C' => Some("added"),
-        b'D' => Some("deleted"),
-        b'R' => Some("renamed"),
-        b'U' => Some(CONFLICT),
-        _ => Some("modified"),
+        b'A' | b'C' => Some(ChangeStatus::Added),
+        b'D' => Some(ChangeStatus::Deleted),
+        b'R' => Some(ChangeStatus::Renamed),
+        b'U' => Some(ChangeStatus::Conflict),
+        _ => Some(ChangeStatus::Modified),
     }
 }
 
-fn combined(staged: Option<&'static str>, unstaged: Option<&'static str>) -> &'static str {
-    let sides = [staged, unstaged];
-    ["conflict", UNTRACKED, "renamed", "deleted", "added"]
-        .into_iter()
-        .find(|status| sides.contains(&Some(status)))
-        .unwrap_or("modified")
+fn combined(staged: Option<ChangeStatus>, unstaged: Option<ChangeStatus>) -> ChangeStatus {
+    staged.max(unstaged).unwrap_or(ChangeStatus::Modified)
 }
 
 #[cfg(test)]

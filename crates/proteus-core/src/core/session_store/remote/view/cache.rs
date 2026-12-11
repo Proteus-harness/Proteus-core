@@ -689,12 +689,11 @@ fn page_from_header(
         (header.transcript, header.source, header.base)
     };
     let total = section.rows;
-    let end = before.unwrap_or(total);
-    if end > total {
+    let Some(range) = crate::core::session_read_cache::transcript_page_range(total, before) else {
         return Some(CachedTranscriptPage::Outside);
-    }
-    let start = end.saturating_sub(PAGE_ROWS);
-    let messages = CheckedSection(&section).read_range(store, start, end)?;
+    };
+    let start = range.start;
+    let messages = CheckedSection(&section).read_range(store, start, range.end)?;
     Some(CachedTranscriptPage::Ready(AppTranscriptPage {
         revision: verified_revision.or_else(|| source.revision())?,
         start,

@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use crate::core::{ToolTopology, TopologySnapshot};
 
 use super::helpers::{
-    active_module_source, finish_plain_text, mermaid_label, plain_text, write_ordered_hooks,
+    finish_plain_text, mermaid_label, plain_text, selected_module, write_ordered_hooks,
 };
 
 pub fn render_topology_runtime_path(snapshot: &TopologySnapshot) -> String {
@@ -183,11 +183,7 @@ fn render_runtime_slot(snapshot: &TopologySnapshot, slot_id: &str, label: &str, 
     let Some(slot) = snapshot.slots.iter().find(|slot| slot.id == slot_id) else {
         return;
     };
-    let (active, source) = slot
-        .active_module
-        .as_deref()
-        .map(|active| (active, active_module_source(snapshot, slot_id, active)))
-        .unwrap_or(("-", "-"));
+    let (active, source) = selected_module(slot, &snapshot.modules).unwrap_or(("-", "-"));
     writeln!(
         out,
         "  {:<15} -> {:<24} [{:<20}] {}",
@@ -206,11 +202,8 @@ fn runtime_mermaid_slot_label(snapshot: &TopologySnapshot, slot_id: &str) -> Str
         return format!("hook<br/>{chain}");
     }
     let (active, source) = match snapshot.slots.iter().find(|slot| slot.id == slot_id) {
-        Some(slot) => match slot.active_module.as_deref() {
-            Some(active) => (active, active_module_source(snapshot, slot_id, active)),
-            None if !slot.required => ("not configured", "-"),
-            None => ("missing", "-"),
-        },
+        Some(slot) => selected_module(slot, &snapshot.modules)
+            .unwrap_or((if slot.required { "missing" } else { "not configured" }, "-")),
         None => ("missing", "-"),
     };
     format!("{slot_id}<br/>{active}<br/>{source}")

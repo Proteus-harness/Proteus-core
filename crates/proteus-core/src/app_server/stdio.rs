@@ -366,16 +366,8 @@ pub async fn run_stdio_app_server(
                 send_stdio_response(&output_tx, id, result).await;
             }
             StdioRequest::SetModel { model, .. } => {
-                let result = server.set_model_name(model.clone()).await;
-                send_stdio_response(
-                    &output_tx,
-                    id,
-                    match result {
-                        Ok(()) => Ok(Some(serde_json::json!({ "model": model, "config": server.config_summary().await }))),
-                        Err(error) => Err(error),
-                    },
-                )
-                .await;
+                let result = server.set_model_with_summary(model).await.map(Some);
+                send_stdio_response(&output_tx, id, result).await;
             }
             StdioRequest::SetReasoningEffort { effort, .. } => {
                 let result = server.set_reasoning_effort(effort.clone()).await;

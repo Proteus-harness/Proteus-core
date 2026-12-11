@@ -7,7 +7,7 @@ use crate::core::{ModuleTopology, SlotTopology, ToolTopology, TopologyEdge, Topo
 
 use super::helpers::{
     active_module_source_in, finish_plain_text, module_candidates, ordered_slots, plain_text,
-    write_ordered_hooks,
+    selected_module, write_ordered_hooks,
 };
 
 pub fn render_topology_map(snapshot: &TopologySnapshot) -> String {
@@ -56,12 +56,9 @@ pub(super) fn write_topology_map<'a>(
     out.push_str("\nSlot/module map\n");
     for slot in slots {
         let slot_modules = for_slot(&slot.id);
-        let active = slot.active_module.as_deref();
-        let source = active
-            .map(|active| {
-                active_module_source_in(slot_modules, &slot.id, active).unwrap_or("unknown")
-            })
-            .unwrap_or("-");
+        let selected = selected_module(slot, slot_modules);
+        let active = selected.map(|(id, _)| id);
+        let source = selected.map_or("-", |(_, source)| source);
         let requirement = if slot.required {
             "required"
         } else {
@@ -114,13 +111,13 @@ pub(super) fn write_topology_map<'a>(
     if dangling.is_empty() {
         out.push_str("  (none)\n");
     } else {
-        let (visible, omitted) = dangling.split_at(dangling.len().min(24));
-        for node in visible {
+        const VISIBLE: usize = 24;
+        let omitted = dangling.len().saturating_sub(VISIBLE);
+        for node in dangling.into_iter().take(VISIBLE) {
             writeln!(out, "  - {node}").expect("writing to String cannot fail");
         }
-        if !omitted.is_empty() {
-            writeln!(out, "  ... and {} more", omitted.len())
-                .expect("writing to String cannot fail");
+        if omitted != 0 {
+            writeln!(out, "  ... and {omitted} more").expect("writing to String cannot fail");
         }
     }
 
@@ -173,15 +170,15 @@ fn tool_state(tool: &ToolTopology) -> &'static str {
     }
 }
 
-fn edge_counts(edges: &[TopologyEdge]) -> Vec<(&str, usize)> {
+fn edge_counts(edges: &[TopologyEdge]) -> BTreeMap<&str, usize> {
     let mut counts = BTreeMap::new();
     for edge in edges {
         *counts.entry(edge.kind.as_str()).or_default() += 1;
     }
-    counts.into_iter().collect()
+    counts
 }
 
-fn dangling_nodes(snapshot: &TopologySnapshot) -> Vec<String> {
+fn dangling_nodes(snapshot: &TopologySnapshot) -> BTreeSet<String> {
     let mut nodes = BTreeSet::new();
     nodes.insert("config".to_owned());
     nodes.insert("tools".to_owned());
@@ -198,7 +195,7 @@ fn dangling_nodes(snapshot: &TopologySnapshot) -> Vec<String> {
         nodes.remove(&edge.from);
         nodes.remove(&edge.to);
     }
-    nodes.into_iter().collect()
+    nodes
 }
 
 #[cfg(test)]

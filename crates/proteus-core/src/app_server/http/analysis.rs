@@ -157,7 +157,8 @@ fn prompt_preview(text: &mut String, selected: bool) -> String {
 fn turn_details(records: Vec<JournalRecord>, turn_id: TurnId) -> Result<AppTurnAnalysis> {
     let mut detail = None;
     let mut steps: Vec<AppAnalysisStep> = Vec::new();
-    let mut models = HashMap::new();
+    // Validated journals cannot continue a model exchange after its terminal response.
+    let mut pending_models = HashMap::new();
     let mut tools = HashMap::new();
     for record in records {
         let new_step = |data| AppAnalysisStep {
@@ -190,7 +191,7 @@ fn turn_details(records: Vec<JournalRecord>, turn_id: TurnId) -> Result<AppTurnA
                 steps.push(step);
             }
             JournalEntry::ModelRequestRecorded(model) => {
-                models.insert(model.exchange_id, steps.len());
+                pending_models.insert(model.exchange_id, steps.len());
                 steps.push(new_step(AppAnalysisStepData::Model {
                     exchange_id: model.exchange_id,
                     origin: model.origin,
@@ -201,14 +202,14 @@ fn turn_details(records: Vec<JournalRecord>, turn_id: TurnId) -> Result<AppTurnA
                 }));
             }
             JournalEntry::ModelMessageRecorded(message) => {
-                if let Some(&index) = models.get(&message.exchange_id)
+                if let Some(&index) = pending_models.get(&message.exchange_id)
                     && let AppAnalysisStepData::Model { messages, .. } = &mut steps[index].data
                 {
                     messages.push(message.message);
                 }
             }
             JournalEntry::ModelResponseRecorded(model) => {
-                if let Some(&index) = models.get(&model.exchange_id) {
+                if let Some(index) = pending_models.remove(&model.exchange_id) {
                     let step = &mut steps[index];
                     step.finished_at_ms = Some(record.timestamp_ms);
                     if let AppAnalysisStepData::Model {

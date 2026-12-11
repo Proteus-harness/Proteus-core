@@ -49,14 +49,10 @@ impl AgentRuntime {
 
 fn command_tool(tools: &ToolRegistry, name: &str) -> Option<String> {
     let mut selected = None;
-    for entry in tools.iter() {
-        if let Some(command) = entry.tool.user_command() {
-            // Keep the same live spec calls, including those after the match.
-            // The old stable sort kept the first matching registry entry.
-            let tool = entry.tool.spec().name;
-            if selected.is_none() && command.name == name {
-                selected = Some(tool);
-            }
+    // Consume the full stream to preserve live user_command/spec calls, including after a match.
+    for (command, tool) in tools.iter_user_commands() {
+        if selected.is_none() && command.name == name {
+            selected = Some(tool);
         }
     }
     selected

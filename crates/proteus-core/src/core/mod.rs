@@ -55,7 +55,7 @@ pub use config::{
     config_reference, config_selection, expand_user_path, physical_config_path,
     selected_config_value_mut,
 };
-pub(crate) use config::{ConfigInputs, ModelSourceEdits};
+pub(crate) use config::{ConfigInputs, ModelSourceEdits, with_config_selection};
 pub use config_snapshot::{
     CONFIG_SNAPSHOT_FILE, SessionConfigModules, SessionConfigSnapshot, SessionConfigTool,
 };
@@ -93,9 +93,9 @@ pub(crate) use session_store::read_cache as session_read_cache;
 pub(crate) use session_store::subscribe_catalog_updates;
 pub(crate) use session_store::{
     CommittedDisplay, CompactTextRow, DisplayRecords, DisplayRestore, DisplayRows,
-    PrefixIdentities, PreparedSession, SessionTranscriptAppend, StagedRenderRecord, StagedTextRow,
-    delete_stored_session, prepare_latest_workspace_session, session_storage_binding,
-    transcript_role,
+    PrefixIdentities, PreparedSession, SessionReadView, SessionTranscriptAppend,
+    StagedRenderRecord, StagedTextRow, delete_stored_session, prepare_latest_workspace_session,
+    session_storage_binding, transcript_role,
 };
 pub use session_store::{
     SessionStore, StorageService, canonicalize_session_dir_path, configured_session_storage,

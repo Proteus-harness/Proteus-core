@@ -26,7 +26,6 @@ pub(super) struct ContextMapInput {
     pub activity: Option<AppSessionActivity>,
     pub history: HistorySource,
     pub event_log_path: PathBuf,
-    pub diagnostics: Vec<String>,
 }
 
 /// The caller keeps its own session path resolution and access policy.
@@ -55,7 +54,6 @@ pub(super) fn stored_snapshot(
         activity,
         history: HistorySource::Summary(summary),
         event_log_path: log,
-        diagnostics: Vec::new(),
     })
 }
 
@@ -96,19 +94,12 @@ pub(super) fn build_context_map_snapshot(input: ContextMapInput) -> Result<AppCo
         latest_context,
         latest_usage,
         latest_compaction,
-        diagnostics: log_diagnostics,
+        mut diagnostics,
     } = std::sync::Arc::unwrap_or_clone(telemetry::read(
         &input.event_log_path,
         input.session_id,
         input.session_dir.as_deref(),
     )?);
-    let mut diagnostics = if input.diagnostics.is_empty() {
-        log_diagnostics
-    } else {
-        let mut diagnostics = input.diagnostics;
-        diagnostics.extend(log_diagnostics);
-        diagnostics
-    };
     if latest_usage.is_none() {
         // Other context diagnostics may still be available without a usage sample.
         diagnostics.push("token usage telemetry unavailable".to_owned());

@@ -1,7 +1,7 @@
 //! Source-level model names resolve once, before inline role selection.
 //! Only the model catalogue and model exports are shared; no child tool or
 //! permission configuration is inherited from its parent.
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value};
@@ -9,14 +9,14 @@ use serde_json::{Map, Value};
 use super::{ModelConfig, ProviderProfileConfig};
 
 #[derive(Default)]
-struct ModelScope {
-    presets: BTreeMap<String, ProviderProfileConfig>,
+struct ModelScope<'a> {
+    presets: Cow<'a, BTreeMap<String, ProviderProfileConfig>>,
     selected: Option<String>,
     components: Map<String, Value>,
     settings: Map<String, Value>,
 }
 
-impl ModelScope {
+impl ModelScope<'_> {
     fn selected_model(&self) -> Result<Option<ModelConfig>> {
         self.selected
             .as_ref()
@@ -90,7 +90,7 @@ fn explicit_selection(value: &Value) -> bool {
             .is_some_and(|value| !value.is_null())
 }
 
-fn normalize(source: &mut Value, parent: Option<&ModelScope>) -> Result<ModelScope> {
+fn normalize<'a>(source: &mut Value, parent: Option<&'a ModelScope<'_>>) -> Result<ModelScope<'a>> {
     let object = source.as_object_mut().context("config must be an object")?;
     let explicit = object.get("model").is_some_and(|value| !value.is_null())
         || object
@@ -107,7 +107,7 @@ fn normalize(source: &mut Value, parent: Option<&ModelScope>) -> Result<ModelSco
     let legacy_independent = object.contains_key("providers") && explicit;
     let mut scope = ModelScope::default();
     if let Some(parent) = parent.filter(|_| !legacy_independent) {
-        scope.presets = parent.presets.clone();
+        scope.presets = Cow::Borrowed(parent.presets.as_ref());
         scope.selected = parent.selected.clone();
     }
     let local = if let Some(models) = object.remove("models") {
@@ -122,7 +122,12 @@ fn normalize(source: &mut Value, parent: Option<&ModelScope>) -> Result<ModelSco
     } else {
         BTreeMap::new()
     };
-    scope.presets.extend(local);
+    if scope.presets.is_empty() {
+        scope.presets = Cow::Owned(local);
+    } else if !local.is_empty() {
+        // An inheriting child needs its own map only when it adds or shadows an alias.
+        scope.presets.to_mut().extend(local);
+    }
     if let Some(model) = object.remove("model").filter(|model| !model.is_null()) {
         let name = model.as_str().context("model must be an alias string")?;
         ensure!(!name.trim().is_empty(), "model alias must not be empty");

@@ -7,9 +7,10 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
 
+use super::reference::physical_source;
 use super::{
     AppConfig, ConfigInputs, config_reference, config_selection, physical_config_path,
-    selected_config_value_mut,
+    selected_config_value_mut, with_config_selection,
 };
 
 mod connection_removal;
@@ -25,22 +26,22 @@ impl AppConfig {
     ) -> Result<Self> {
         if let Some(path) = path {
             let path = expand_user_path(path);
-            let path = physical_config_path(&path);
-            inputs.observe(&path);
-            if let Some(name) = config_name_ref(&path) {
-                for candidate in named_config_candidates(name, default_config_dir().as_deref()) {
-                    inputs.observe(&candidate);
-                }
+            let path = physical_source(&path);
+            inputs.observe(path);
+            if let Some(name) = config_name_ref(path)
+                && let Some(dir) = default_config_dir()
+            {
+                inputs.observe(&named_config_path(name, &dir));
             }
         }
         let config_path = Self::resolve_config_path(path).await?;
         if let Some(path) = &config_path {
-            inputs.observe(&physical_config_path(path));
+            inputs.observe(physical_source(path));
         }
         let should_load = match (path, config_path.as_deref()) {
             (None, Some(path)) => {
                 !config_selection(path)?.is_empty()
-                    || tokio::fs::try_exists(physical_config_path(path)).await?
+                    || tokio::fs::try_exists(physical_source(path)).await?
             }
             (_, Some(_)) => true,
             (_, None) => false,
@@ -124,9 +125,8 @@ impl AppConfig {
             return None;
         }
         config_name_ref(path).map(|name| {
-            default_config_dir()
-                .map(|dir| dir.join(named_config_file(name)))
-                .unwrap_or_else(|| PathBuf::from(named_config_file(name)))
+            let dir = default_config_dir();
+            named_config_path(name, dir.as_deref().unwrap_or_else(|| Path::new("")))
         })
     }
 
@@ -173,8 +173,8 @@ impl AppConfig {
                 .ok()
                 .map(|value| {
                     let mut view = super::model_settings::source_view(value);
-                    if let Some(modes) = value.get("modes") {
-                        view["modes"] = modes.clone();
+                    if let Some(modes) = value.get_mut("modes") {
+                        view["modes"] = modes.take();
                     }
                     view
                 })
@@ -191,10 +191,10 @@ impl AppConfig {
             let mut probe = value.clone();
             super::models::normalize_model_sources(&mut probe)?;
             let probe = selected_config_value_mut(&mut probe, &selection)?;
-            let available = serde_json::from_value(
+            let available: BTreeMap<String, super::ProviderProfileConfig> = serde_json::from_value(
                 probe
-                    .get("providers")
-                    .cloned()
+                    .get_mut("providers")
+                    .map(Value::take)
                     .unwrap_or_else(|| serde_json::json!({})),
             )?;
             if edits.selected.is_some() {
@@ -204,7 +204,7 @@ impl AppConfig {
             let ownership = super::ModelSourceMetadata::capture(
                 source,
                 local.as_ref(),
-                &available,
+                available.keys(),
                 metadata.is_file(),
             );
             ownership.apply(source, edits)?;
@@ -214,17 +214,14 @@ impl AppConfig {
         }
         if let Some(modes) = modes {
             let source = selected_config_value_mut(&mut value, &selection)?;
-            let existing = source
-                .get("modes")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!({}));
-            let probe = AppConfig {
-                modes: serde_json::from_value(existing)?,
-                ..AppConfig::default()
-            };
+            let existing = super::behavior_modes::source_modes(source)?;
             anyhow::ensure!(
-                super::BehaviorSourceMetadata::capture(local.as_ref(), &probe, metadata.is_file())
-                    .writable,
+                super::BehaviorSourceMetadata::capture(
+                    local.as_ref(),
+                    &existing,
+                    metadata.is_file()
+                )
+                .writable,
                 "behavior modes are inherited; edit their owning source"
             );
             source["modes"] = serde_json::to_value(modes)?;
@@ -242,11 +239,9 @@ impl AppConfig {
         if !selection.is_empty() {
             value = selected_config_value_mut(&mut value, &selection)?.take();
         }
-        let mut source = std::path::absolute(&physical)
+        let source = std::path::absolute(&physical)
             .context("failed to make inline agent source path absolute")?;
-        for role in &selection {
-            source = config_reference(&source, role)?;
-        }
+        let source = with_config_selection(source, &selection)?;
         normalize_inline_configs(&mut value, &source, metadata.is_file(), inputs).await?;
         let mut config: Self = serde_json::from_value(value).with_context(|| {
             format!(
@@ -257,11 +252,14 @@ impl AppConfig {
         config.model_source = super::ModelSourceMetadata::capture(
             &source_models,
             local.as_ref(),
-            &config.providers,
+            config.providers.keys(),
             metadata.is_file(),
         );
-        config.behavior_source =
-            super::BehaviorSourceMetadata::capture(local.as_ref(), &config, metadata.is_file());
+        config.behavior_source = super::BehaviorSourceMetadata::capture(
+            local.as_ref(),
+            &config.modes,
+            metadata.is_file(),
+        );
         config.model_source.choice = Some(source_choice);
         config.model_source.resolved_choice = config.active_provider.clone();
         config.model_source.choice_writable = choice_writable;
@@ -281,14 +279,15 @@ impl AppConfig {
         config_path: Option<&Path>,
         inputs: &mut ConfigInputs,
     ) -> Result<Self> {
+        if self.instructions.is_empty() {
+            return Ok(self);
+        }
         let base_dir = config_path.map(|path| {
-            let path = physical_config_path(path);
+            let path = physical_source(path);
             if path.is_dir() {
                 path
             } else {
-                path.parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .to_path_buf()
+                path.parent().unwrap_or_else(|| Path::new("."))
             }
         });
         for entry in &mut self.instructions {
@@ -302,7 +301,7 @@ impl AppConfig {
                 (None, Some(file)) => {
                     let mut path = expand_user_path(file);
                     if path.is_relative()
-                        && let Some(base_dir) = &base_dir
+                        && let Some(base_dir) = base_dir
                     {
                         path = base_dir.join(path);
                     }
@@ -397,25 +396,32 @@ fn load_config_dir_value(
     stack: &mut BTreeSet<PathBuf>,
     inputs: &mut ConfigInputs,
 ) -> Result<Value> {
-    let mut entries = std::fs::read_dir(path)
+    let entries = std::fs::read_dir(path)
         .with_context(|| format!("failed to read config dir {}", path.display()))?;
     let mut files = Vec::new();
-    for entry in entries.by_ref() {
+    let mut overlay = None;
+    for entry in entries {
         let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_file() && is_config_file(&entry.path()) {
-            files.push(entry.path());
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let file = entry.path();
+        if super::files::has_config_extension(&file) {
+            if file.ends_with(super::CONFIG_BUILDER_OVERLAY) {
+                overlay = Some(file);
+            } else {
+                files.push(file);
+            }
         }
     }
     files.sort();
 
     let mut merged = Value::Object(Map::new());
-    let overlay = path.join(super::CONFIG_BUILDER_OVERLAY);
-    for file in files.iter().filter(|file| **file != overlay) {
-        let value = load_config_path_value(file, stack, inputs)?;
+    for file in files {
+        let value = load_config_path_value(&file, stack, inputs)?;
         merge_config_value(&mut merged, value);
     }
-    if files.contains(&overlay) {
+    if let Some(overlay) = overlay {
         let value = load_config_path_value(&overlay, stack, inputs)?;
         // Builder selections replace these complete managed objects, including
         // removal of optional slots and active_provider. Other fields still merge.
@@ -523,52 +529,35 @@ async fn resolve_explicit_config_path(path: &Path) -> Result<PathBuf> {
     let path = expand_user_path(path);
     let selection = config_selection(&path)?;
     let physical = physical_config_path(&path);
-    let mut resolved = match config_name_ref(&physical) {
+    let resolved = match config_name_ref(&physical) {
         Some(name) => {
             let config_dir = default_config_dir();
             resolve_config_name_path(name, config_dir.as_deref()).await?
         }
         None => physical,
     };
-    for role in selection {
-        resolved = config_reference(&resolved, &role)?;
-    }
-    Ok(resolved)
+    with_config_selection(resolved, selection)
 }
 
 pub(super) async fn resolve_config_name_path(
     name: &str,
     config_dir: Option<&Path>,
 ) -> Result<PathBuf> {
-    let candidates = named_config_candidates(name, config_dir);
-    if candidates.is_empty() {
+    let Some(dir) = config_dir else {
         bail!("config name '{name}' was not found; no config candidates were available");
+    };
+    let path = named_config_path(name, dir);
+    if tokio::fs::try_exists(&path).await? {
+        return Ok(path);
     }
-
-    for candidate in &candidates {
-        if tokio::fs::try_exists(candidate).await? {
-            return Ok(candidate.clone());
-        }
-    }
-
     bail!(
         "config name '{name}' was not found; looked for {}",
-        candidates
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
+        path.display()
     )
 }
 
-pub(super) fn named_config_candidates(name: &str, config_dir: Option<&Path>) -> Vec<PathBuf> {
-    config_dir
-        .map(|dir| vec![dir.join(named_config_file(name))])
-        .unwrap_or_default()
-}
-
-fn named_config_file(name: &str) -> String {
-    format!("{name}.config.toml")
+fn named_config_path(name: &str, dir: &Path) -> PathBuf {
+    dir.join(format!("{name}.config.toml"))
 }
 
 pub(super) fn config_name_ref(path: &Path) -> Option<&str> {
@@ -580,13 +569,6 @@ pub(super) fn config_name_ref(path: &Path) -> Option<&str> {
         return None;
     }
     Some(name)
-}
-
-fn is_config_file(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|extension| extension.to_str()),
-        Some("toml" | "json")
-    )
 }
 
 fn load_config_value(path: &Path) -> Result<Value> {

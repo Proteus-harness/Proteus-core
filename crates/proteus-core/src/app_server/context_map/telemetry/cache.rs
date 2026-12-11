@@ -5,8 +5,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-use super::Telemetry;
-use crate::domain::SessionId;
+use super::{SessionFilter, Telemetry};
 
 const MAX_LOGS: usize = 16;
 const MAX_ENTRIES: usize = 128;
@@ -14,25 +13,23 @@ const MAX_ENTRIES: usize = 128;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ENTRY_BYTES: usize = 1024 * 1024;
 
-type Scope<'a> = (&'a Path, Option<SessionId>, Option<&'a Path>);
+type Scope<'a> = (&'a Path, &'a SessionFilter<'a>);
 
 struct Key {
     path: PathBuf,
-    session_id: Option<SessionId>,
-    session_dir: Option<PathBuf>,
+    session: SessionFilter<'static>,
 }
 
 impl Key {
-    fn new((path, session_id, session_dir): Scope<'_>) -> Self {
+    fn new((path, session): Scope<'_>) -> Self {
         Self {
             path: path.to_path_buf(),
-            session_id,
-            session_dir: session_dir.map(Path::to_path_buf),
+            session: session.owned(),
         }
     }
 
     fn scope(&self) -> Scope<'_> {
-        (&self.path, self.session_id, self.session_dir.as_deref())
+        (&self.path, &self.session)
     }
 }
 
@@ -129,12 +126,12 @@ pub(super) fn insert(scope: Scope<'_>, source: SourceStamp, telemetry: Arc<Telem
     let mut cache = cache().lock().unwrap_or_else(|poison| poison.into_inner());
     let mut known_log = false;
     if let Some(index) = cache.entries.iter().position(|entry| {
-        let (path, session_id, session_dir) = entry.key.scope();
+        let (path, session) = entry.key.scope();
         if path != scope.0 {
             return false;
         }
         known_log = true;
-        session_id == scope.1 && session_dir == scope.2
+        session == scope.1
     }) {
         let old = cache.entries.remove(index).unwrap();
         cache.bytes -= old.bytes;

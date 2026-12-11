@@ -32,6 +32,16 @@ pub(crate) use write::{CommitOptions, Selection, checkout, commit, discard, stag
 
 use command::{os, read, run};
 
+/// Text kept alive by borrowed fields until a display response is encoded.
+fn compact_display_text(bytes: Vec<u8>) -> String {
+    let mut text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    };
+    text.shrink_to_fit();
+    text
+}
+
 fn repository(root: &Path) -> Result<bool> {
     let result = run(root, &["rev-parse", "--is-inside-work-tree"])?;
     Ok(result.success && result.bytes == b"true\n")

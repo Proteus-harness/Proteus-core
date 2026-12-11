@@ -33,6 +33,7 @@ pub(crate) use inputs::ConfigInputs;
 
 pub use crate::domain::{ConfiguredMcpServerConfig, ProcessEnvironmentConfig};
 pub use loading::expand_user_path;
+pub(crate) use reference::with_config_selection;
 pub use reference::{
     config_reference, config_selection, physical_config_path, selected_config_value_mut,
 };

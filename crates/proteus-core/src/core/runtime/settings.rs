@@ -102,7 +102,7 @@ impl AgentRuntime {
         commit: F,
     ) -> Result<()>
     where
-        F: FnOnce(AppConfig, ModelRef, ReasoningConfig) -> Fut,
+        F: FnOnce(Arc<AppConfig>, ModelRef, ReasoningConfig) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
         let _guard = self.services.reload_lock.lock().await;
@@ -123,12 +123,14 @@ impl AgentRuntime {
             .providers
             .values()
             .find(|profile| profile.provider == model_ref.provider && profile.model == model);
+        // A cache hit must be selectable by the same rule as a refreshed row.
+        let matches_selection = |entry: &crate::contracts::ModelCatalogEntry| {
+            entry.id == model && (expected_provider.is_none() || !entry.hidden || current)
+        };
         let catalog = snapshot
             .registry
             .model_catalog_for_choice(&model_ref.provider, configured.is_some(), |catalog| {
-                catalog.models.iter().any(|entry| {
-                    entry.id == model && (expected_provider.is_none() || !entry.hidden || current)
-                })
+                catalog.models.iter().any(matches_selection)
             })
             .await?;
         if expected_provider.is_some() && catalog.is_none() {
@@ -143,10 +145,7 @@ impl AgentRuntime {
                 catalog
                     .models
                     .iter()
-                    .find(|entry| {
-                        entry.id == model
-                            && (expected_provider.is_none() || !entry.hidden || current)
-                    })
+                    .find(|entry| matches_selection(entry))
                     .ok_or_else(|| {
                         anyhow::anyhow!("model {model:?} is absent from the provider catalog")
                     })
@@ -192,7 +191,12 @@ impl AgentRuntime {
                 reasoning.budget_tokens = None;
             }
         }
-        commit(config.clone(), model_ref.clone(), reasoning.clone()).await?;
+        commit(
+            snapshot.assembly_plan.shared_config(),
+            model_ref.clone(),
+            reasoning.clone(),
+        )
+        .await?;
         let mut state = self.services.execution_state.write().await;
         drop(snapshot);
         state.model_ref = Some(model_ref);
@@ -236,7 +240,7 @@ impl AgentRuntime {
         commit: F,
     ) -> Result<()>
     where
-        F: FnOnce(AppConfig, ModelRef, ReasoningConfig) -> Fut,
+        F: FnOnce(Arc<AppConfig>, ModelRef, ReasoningConfig) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
         let _guard = self.services.reload_lock.lock().await;
@@ -255,7 +259,7 @@ impl AgentRuntime {
             reasoning.budget_tokens = None;
         }
         let model = state.model_ref.clone();
-        let config = state.runtime.assembly_plan.config().clone();
+        let config = state.runtime.assembly_plan.shared_config();
         drop(state);
         if let Some(model) = model {
             commit(config, model, reasoning.clone()).await?;
@@ -275,7 +279,7 @@ impl AgentRuntime {
         commit: F,
     ) -> Result<()>
     where
-        F: FnOnce(AppConfig, ModelRef, ReasoningConfig) -> Fut,
+        F: FnOnce(Arc<AppConfig>, ModelRef, ReasoningConfig) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
         self.apply_reasoning_effort(effort, None, commit).await
@@ -298,7 +302,7 @@ impl AgentRuntime {
         commit: F,
     ) -> Result<()>
     where
-        F: FnOnce(AppConfig, ModelRef, ReasoningConfig) -> Fut,
+        F: FnOnce(Arc<AppConfig>, ModelRef, ReasoningConfig) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
         let _guard = self.services.reload_lock.lock().await;
@@ -388,7 +392,7 @@ impl AgentRuntime {
         let model = state.model_ref.clone();
         let config = default_for
             .is_none()
-            .then(|| state.runtime.assembly_plan.config().clone());
+            .then(|| state.runtime.assembly_plan.shared_config());
         drop(state);
         if let (Some(config), Some(model)) = (config, model) {
             commit(config, model, reasoning.clone()).await?;

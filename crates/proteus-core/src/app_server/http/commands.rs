@@ -126,15 +126,7 @@ async fn execute_session_request(
             )
             .await
             .map(|()| Some(json!({ "mode": mode }))),
-        StdioRequest::SetModel { model, .. } => {
-            let server = server.clone();
-            match server.set_model_name(model.clone()).await {
-                Ok(()) => Ok(Some(
-                    json!({ "model": model, "config": server.config_summary().await }),
-                )),
-                Err(error) => Err(error),
-            }
-        }
+        StdioRequest::SetModel { model, .. } => server.set_model_with_summary(model).await.map(Some),
         StdioRequest::SetReasoningEffort { effort, .. } => server
             .set_reasoning_effort(effort.clone())
             .await

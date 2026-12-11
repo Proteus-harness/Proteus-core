@@ -26,12 +26,13 @@ pub(super) fn module_candidates<'a>(
     }
 }
 
-pub(super) fn active_module_source(
-    snapshot: &TopologySnapshot,
-    slot_id: &str,
-    module_id: &str,
-) -> &'static str {
-    active_module_source_in(&snapshot.modules, slot_id, module_id).unwrap_or("unknown")
+pub(super) fn selected_module<'a>(
+    slot: &'a SlotTopology,
+    modules: &[ModuleTopology],
+) -> Option<(&'a str, &'static str)> {
+    let id = slot.active_module.as_deref()?;
+    let source = active_module_source_in(modules, &slot.id, id).unwrap_or("unknown");
+    Some((id, source))
 }
 
 pub(super) fn active_module_source_in(

@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     contracts::ConversationSnapshot,
-    core::{SessionStore, summarize_context_history},
+    core::{SessionReadView, SessionStore, summarize_context_history},
 };
 
 use proteus_contracts::app_protocol::{
@@ -23,18 +23,17 @@ pub(super) struct CompletedTranscript {
 }
 
 impl CompletedTranscript {
-    pub(super) fn from_projection(
-        messages: Vec<AppTranscriptMessage>,
-        cursor: Option<AppTranscriptCursor>,
-        provisional: bool,
-        catalog_preview: Option<String>,
-    ) -> Self {
-        let paged_catalog_preview = catalog_preview
-            .filter(|_| !provisional && cursor.as_ref().is_some_and(|cursor| cursor.before > 0))
+    pub(super) fn from_projection(view: SessionReadView, provisional: bool) -> Self {
+        let paged_catalog_preview = view
+            .summary
+            .preview
+            .filter(|_| {
+                !provisional && view.cursor.as_ref().is_some_and(|cursor| cursor.before > 0)
+            })
             .map(String::into_boxed_str);
         Self {
-            messages,
-            cursor,
+            messages: view.transcript,
+            cursor: view.cursor,
             provisional,
             paged_catalog_preview,
         }
@@ -77,10 +76,20 @@ mod catalog_preview_tests {
                 base: None,
             });
             let history = CompletedTranscript::from_projection(
-                Vec::new(),
-                cursor,
+                SessionReadView {
+                    summary: proteus_contracts::app_protocol::AppSessionSummary::new(
+                        "session".into(),
+                        crate::domain::SessionId::from_u128(1),
+                        "workspace".into(),
+                        0,
+                        None,
+                        Some("first prompt".into()),
+                    ),
+                    revision: 1,
+                    transcript: Vec::new(),
+                    cursor,
+                },
                 provisional,
-                Some("first prompt".into()),
             );
             assert_eq!(history.paged_catalog_preview.as_deref(), expected);
         }
@@ -114,10 +123,7 @@ pub(super) fn transcript_summary_at_revision(
     let (_, rows) = rebuild_transcript(store, Some(revision))?;
     let count = rows.len();
     let mut preview = proteus_session_semantics::session_preview::TextPreview::default();
-    preview.observe_rows(
-        rows.iter()
-            .map(|row| (row.role == "user", row.text.as_str())),
-    );
+    preview.observe_rows(super::transcript::preview_rows(&rows));
     Ok((count, preview))
 }
 
@@ -133,19 +139,15 @@ pub(super) fn transcript_page(
     }
     let (revision, messages) = rebuild_transcript(store, expected)?;
     let total = messages.len();
-    let end = before.unwrap_or(total);
-    anyhow::ensure!(
-        end <= total,
-        "history position is outside the requested revision"
-    );
-    let start = end.saturating_sub(50);
+    let range = crate::core::session_read_cache::transcript_page_range(total, before)
+        .ok_or_else(|| anyhow::anyhow!("history position is outside the requested revision"))?;
     // Collecting the owned iterator directly can reuse the full archive allocation.
     // Move only the requested rows into a separately sized response buffer.
-    let mut window = Vec::with_capacity(end - start);
-    window.extend(messages.into_iter().skip(start).take(end - start));
+    let mut window = Vec::with_capacity(range.len());
+    window.extend(messages.into_iter().skip(range.start).take(range.len()));
     Ok(proteus_contracts::app_protocol::AppTranscriptPage {
         revision,
-        start,
+        start: range.start,
         total,
         messages: window,
         // Rebuilding cannot prove a relationship to a lost display projection.
@@ -192,28 +194,28 @@ fn rebuild_transcript(
 
 /// Read the current conversation without retaining the cached display transcript.
 pub(super) fn current_conversation(store: &SessionStore) -> anyhow::Result<ConversationSnapshot> {
-    with_current_conversation(store, |conversation, _| conversation)
+    read_conversation_and_summary(store).map(|(conversation, _)| conversation)
 }
 
 pub(super) fn current_context_summary(
     store: &SessionStore,
 ) -> anyhow::Result<AppContextHistorySummary> {
-    with_current_conversation(store, |conversation, published_context| {
-        // A complete projection already wrote the counts for these exact rows.
-        published_context.unwrap_or_else(|| summarize_context_history(&conversation.messages))
-    })
+    let (conversation, published_context) = read_conversation_and_summary(store)?;
+    // A complete projection already wrote the counts for these exact rows.
+    Ok(published_context.unwrap_or_else(|| summarize_context_history(&conversation.messages)))
 }
 
-fn with_current_conversation<T>(
+// Return the two owned sections. On a rebuild, unrelated display rows and
+// usage can be released before the caller scans the conversation.
+fn read_conversation_and_summary(
     store: &SessionStore,
-    consume: impl FnOnce(ConversationSnapshot, Option<AppContextHistorySummary>) -> T,
-) -> anyhow::Result<T> {
+) -> anyhow::Result<(ConversationSnapshot, Option<AppContextHistorySummary>)> {
     if let Some(conversation) = store.fresh_read_conversation() {
-        return Ok(consume(conversation, None));
+        return Ok((conversation, None));
     }
     let (_, model, published_context) = store
         .project_sourced_read_model(None, |source| journal_transcript_from_source(source, None))?;
-    Ok(consume(model.conversation, published_context))
+    Ok((model.conversation, published_context))
 }
 
 /// Read the current full transcript without retaining unrelated cached sections.
@@ -245,12 +247,7 @@ pub(super) fn project_committed_transcript(
         )
     {
         crate::release_unused_allocator_pages();
-        return Ok(CompletedTranscript::from_projection(
-            view.transcript,
-            view.cursor,
-            false,
-            view.summary.preview,
-        ));
+        return Ok(CompletedTranscript::from_projection(view, false));
     }
     project_completed_transcript(store)
 }
@@ -265,12 +262,7 @@ pub(super) fn project_completed_transcript(
             |source| journal_transcript_from_source(source, None),
             journal_transcript_append_from_source,
         )?;
-        Ok(CompletedTranscript::from_projection(
-            view.transcript,
-            view.cursor,
-            false,
-            view.summary.preview,
-        ))
+        Ok(CompletedTranscript::from_projection(view, false))
     })();
     #[cfg(feature = "memory-diagnostics")]
     crate::memory_diagnostics::point("completed.full_model_dropped", &[]);
@@ -304,12 +296,7 @@ pub(super) fn refresh_in_background(
                 let view = store.project_validated_view(read, cfg!(unix), |source| {
                     journal_transcript_from_source(source, None)
                 })?;
-                Ok::<_, anyhow::Error>(CompletedTranscript::from_projection(
-                    view.transcript,
-                    view.cursor,
-                    false,
-                    view.summary.preview,
-                ))
+                Ok::<_, anyhow::Error>(CompletedTranscript::from_projection(view, false))
             })
             .await??;
             server.events.refresh_history(&baseline, transcript)?;

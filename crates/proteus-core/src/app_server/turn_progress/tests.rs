@@ -40,6 +40,27 @@ fn delta(text: &str) -> Event {
 }
 
 #[test]
+fn finished_turn_keeps_ordinary_row_storage_but_releases_an_outlier() {
+    let limit = MAX_IDLE_TURN_ROW_BYTES / size_of::<AppTranscriptMessage>();
+    for capacity in [0, 4, limit, limit + 1] {
+        let mut progress = TurnProgress {
+            messages: Vec::with_capacity(capacity),
+            ..Default::default()
+        };
+        if capacity != 0 {
+            apply(&mut progress, delta("row"));
+        }
+        let before = progress.messages.capacity();
+        progress.finish_started_turn();
+        assert!(progress.messages.is_empty());
+        assert_eq!(
+            progress.messages.capacity(),
+            if before > limit { 0 } else { before }
+        );
+    }
+}
+
+#[test]
 fn compaction_progress_only_shows_changes_in_the_active_root_turn() {
     let mut progress = TurnProgress::default();
     let session = new_session_id();

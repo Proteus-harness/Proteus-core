@@ -25,8 +25,7 @@ use serde_json::Value;
 
 use crate::{
     core::{
-        AppConfig, AssemblyModuleSource, AssemblyPlan, ModuleCatalogEntrySummary, ModulesConfig,
-        catalog_module_source,
+        AppConfig, AssemblyPlan, ModuleCatalogEntrySummary, ModuleSourceTopology, ModulesConfig,
         core_slots::{CoreSlotSelection, core_slot_descriptor_by_id},
         missing_enabled_tool_messages,
     },
@@ -140,16 +139,29 @@ impl AppServerHandle {
         &self,
         request: proteus_contracts::app_protocol::http::SetConfigBuilderRequest,
     ) -> Result<ConfigBuilderSnapshot> {
+        let server = self.clone();
+        self.save_profile_then(request, async move { server.config_builder_snapshot().await })
+            .await
+    }
+
+    // Only the caller knows which response it will return. Poll its projection
+    // after the save, under the same path lock as before.
+    pub(super) async fn save_profile_then<T: Send + 'static>(
+        &self,
+        request: proteus_contracts::app_protocol::http::SetConfigBuilderRequest,
+        projected: impl Future<Output = T> + Send + 'static,
+    ) -> Result<T> {
         let this = self.clone();
-        tokio::spawn(async move { this.set_config_builder_owned(request).await })
+        tokio::spawn(async move { this.set_config_builder_owned(request, projected).await })
             .await
             .context("config save task failed")?
     }
 
-    async fn set_config_builder_owned(
+    async fn set_config_builder_owned<T>(
         &self,
         request: proteus_contracts::app_protocol::http::SetConfigBuilderRequest,
-    ) -> Result<ConfigBuilderSnapshot> {
+        projected: impl Future<Output = T>,
+    ) -> Result<T> {
         let proteus_contracts::app_protocol::http::SetConfigBuilderRequest {
             modules,
             hooks,
@@ -172,8 +184,7 @@ impl AppServerHandle {
             .ok_or_else(|| anyhow!("config path is not available; cannot persist config"))?;
         let path_lock = transaction::path_lock(config_path)?;
         let _path_guard = path_lock.lock_owned().await;
-        let current_plan = self.runtime.assembly_plan().await;
-        validate_config_builder_modules(&modules, current_plan.catalog_entries())?;
+        validate_config_builder_modules(&modules, &self.runtime.snapshot().await.assembly_plan)?;
 
         let mut next_config =
             if tokio::fs::try_exists(crate::core::physical_config_path(config_path)).await? {
@@ -191,12 +202,7 @@ impl AppServerHandle {
                 "model catalogue changed; refresh settings before saving"
             );
         }
-        let model_edits = models::proposal(
-            &next_config,
-            model.as_ref(),
-            models.as_ref(),
-            role_models.as_ref(),
-        )?;
+        let model_edits = models::proposal(&next_config, model, models, role_models)?;
         let mode_edits =
             behaviors::proposal(&next_config, modes.as_ref(), expected_modes.as_ref())?;
         if model_edits.is_some() || mode_edits.is_some() {
@@ -277,7 +283,7 @@ impl AppServerHandle {
         })
         .await?;
 
-        Ok(self.config_builder_snapshot().await)
+        Ok(projected.await)
     }
 }
 
@@ -364,14 +370,11 @@ fn config_builder_snapshot_from_plan(
         .map(|preset| preset.provider.as_str());
     let plugins = plugins::builder_plugins(config, &tools, active_model_provider);
     ConfigBuilderSnapshot {
-        addon_settings: proteus_contracts::app_protocol::addons::AppAddonsUpdate {
-            addons: config.addons.clone(),
-            mcp_servers: config.tools.mcp_servers.clone(),
-        },
+        addon_settings: super::addons::settings(config),
         config_path,
         writable: target_path.is_some(),
         target_path: target_path.map(|path| path.display().to_string()),
-        model: models::source_choice(config),
+        model: models::source_choice(config).map(str::to_owned),
         model_writable: models::choice_writable(config),
         models: models::presets(config),
         models_writable: config.model_source.catalogue_writable,
@@ -446,7 +449,7 @@ fn config_builder_modules(
                 id: id.clone(),
                 slot: slot.into(),
                 active: active(id),
-                source: "unknown".into(),
+                source: ModuleSourceTopology::Unknown.kind().to_owned(),
                 version: String::new(),
                 api_version: String::new(),
                 capabilities: Vec::new(),
@@ -464,13 +467,7 @@ fn config_builder_module(entry: &ModuleCatalogEntrySummary, active: bool) -> Con
         id: entry.id.clone(),
         slot: entry.slot.clone(),
         active,
-        source: match catalog_module_source(entry) {
-            AssemblyModuleSource::Builtin => "builtin",
-            AssemblyModuleSource::Process => "process",
-            AssemblyModuleSource::Config => "config",
-            AssemblyModuleSource::Unknown => "unknown",
-        }
-        .to_owned(),
+        source: entry.topology_source().kind().to_owned(),
         version: entry.manifest.version.clone(),
         api_version: entry.manifest.api_version.clone(),
         capabilities: entry.manifest.capabilities.clone(),
@@ -488,19 +485,15 @@ fn permission_mode_str(mode: PermissionMode) -> String {
     mode.as_str().to_owned()
 }
 
-pub(super) fn validate_config_builder_modules(
+fn validate_config_builder_modules(
     modules: &BTreeMap<String, String>,
-    catalog_entries: &[ModuleCatalogEntrySummary],
+    plan: &AssemblyPlan,
 ) -> Result<()> {
-    let known = catalog_entries
-        .iter()
-        .map(|entry| (entry.slot.as_str(), entry.id.as_str()))
-        .collect::<BTreeSet<_>>();
     for (slot, module_id) in modules {
         if !is_config_builder_module_slot(slot) {
             anyhow::bail!("unsupported config builder slot: {slot}");
         }
-        if !known.contains(&(slot.as_str(), module_id.as_str())) {
+        if !plan.has_catalog_module(slot, module_id) {
             anyhow::bail!("module is not registered for slot {slot}: {module_id}");
         }
     }

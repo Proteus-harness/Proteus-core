@@ -7,20 +7,22 @@ pub struct BehaviorSourceMetadata {
     pub writable: bool,
 }
 
+type ModeCatalogue = BTreeMap<String, crate::domain::BehaviorModeDefinition>;
+
+/// Both the editable source and the merged source use the same missing-key default.
+pub(super) fn source_modes(source: &Value) -> serde_json::Result<ModeCatalogue> {
+    match source.get("modes") {
+        Some(value) => ModeCatalogue::deserialize(value),
+        None => Ok(ModeCatalogue::new()),
+    }
+}
+
 impl BehaviorSourceMetadata {
-    pub(super) fn capture(local: Option<&Value>, config: &AppConfig, file: bool) -> Self {
+    pub(super) fn capture(local: Option<&Value>, modes: &ModeCatalogue, file: bool) -> Self {
         let writable = file
             && local.is_some_and(|source| {
                 source.get("include").is_none()
-                    && serde_json::from_value::<
-                        BTreeMap<String, crate::domain::BehaviorModeDefinition>,
-                    >(
-                        source
-                            .get("modes")
-                            .cloned()
-                            .unwrap_or_else(|| serde_json::json!({})),
-                    )
-                    .is_ok_and(|modes| modes == config.modes)
+                    && source_modes(source).is_ok_and(|local_modes| &local_modes == modes)
             });
         Self { writable }
     }

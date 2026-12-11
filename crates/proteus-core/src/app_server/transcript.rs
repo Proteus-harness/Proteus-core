@@ -20,6 +20,11 @@ pub use proteus_contracts::app_protocol::{
     AppTranscriptMessage, AppTranscriptSubagent, AppTranscriptTool,
 };
 
+pub(super) fn preview_rows(rows: &[AppTranscriptMessage]) -> impl Iterator<Item = (bool, &str)> {
+    rows.iter()
+        .map(|row| (row.role == "user", row.text.as_str()))
+}
+
 #[cfg(test)]
 pub(super) fn transcript_messages(messages: &[CanonicalMessage]) -> Vec<AppTranscriptMessage> {
     let mut transcript = TranscriptRows::default();
@@ -40,13 +45,7 @@ pub(super) fn transcript_messages_owned(
         {
             if !text.trim_start().is_empty() {
                 let text = std::mem::take(text);
-                push_transcript_text(
-                    &mut transcript,
-                    transcript_role(&message.role),
-                    &message,
-                    text,
-                    None,
-                );
+                transcript.push(content_row(&message, text, None));
             }
             continue;
         }
@@ -67,7 +66,6 @@ fn append_transcript_parts<'a>(
     call_timestamp_ms: impl Fn(&str) -> Option<i64>,
 ) {
     let tool_date = |id: &str| call_timestamp_ms(id).or(timestamp_ms);
-    let role = transcript_role(&message.role);
     let mut text_parts = PendingText::default();
     let mut images = Vec::new();
     for part in parts {
@@ -82,15 +80,15 @@ fn append_transcript_parts<'a>(
                 text_parts.push(text.as_str());
             }
             ContentPart::ToolCall { call } => {
-                flush_transcript_text(transcript, role, message, &mut text_parts, timestamp_ms);
+                flush_transcript_text(transcript, message, &mut text_parts, timestamp_ms);
                 append_transcript_tool_call(transcript, call, tool_date(&call.id));
             }
             ContentPart::ToolResult { result } => {
-                flush_transcript_text(transcript, role, message, &mut text_parts, timestamp_ms);
+                flush_transcript_text(transcript, message, &mut text_parts, timestamp_ms);
                 append_transcript_tool_result(transcript, result, tool_date(&result.call_id));
             }
             ContentPart::HostedToolActivity { activity } => {
-                flush_transcript_text(transcript, role, message, &mut text_parts, timestamp_ms);
+                flush_transcript_text(transcript, message, &mut text_parts, timestamp_ms);
                 append_hosted_tool_activity(transcript, activity, tool_date(activity.id()));
             }
             ContentPart::Citation { citation } => {
@@ -99,25 +97,16 @@ fn append_transcript_parts<'a>(
             _ => {}
         }
     }
-    flush_transcript_text(transcript, role, message, &mut text_parts, timestamp_ms);
+    flush_transcript_text(transcript, message, &mut text_parts, timestamp_ms);
     if !images.is_empty() {
-        if let Some(item) = transcript
-            .rows
-            .last_mut()
-            .filter(|item| item.message_id == Some(message.id) && item.role == role)
-        {
+        if let Some(item) = transcript.rows.last_mut().filter(|item| {
+            item.message_id == Some(message.id) && item.role == transcript_role(&message.role)
+        }) {
             item.images = images;
         } else {
             transcript.push(AppTranscriptMessage {
-                timestamp_ms,
-                message_id: Some(message.id),
-                phase: message.phase,
-                role: role.to_owned(),
-                text: String::new(),
                 images,
-                tool: None,
-                subagent: None,
-                streaming: false,
+                ..content_row(message, String::new(), timestamp_ms)
             });
         }
     }
@@ -137,27 +126,42 @@ fn append_delegated_tool_call(
     timestamp_ms: Option<i64>,
     parent_call_id: Option<&str>,
 ) {
-    transcript.push(AppTranscriptMessage {
+    transcript.push(tool_row(
+        requested_tool(call, parent_call_id, call.args.clone()),
+        timestamp_ms,
+    ));
+}
+
+pub(super) fn requested_tool(
+    call: &ToolCall,
+    parent_call_id: Option<&str>,
+    args: Value,
+) -> AppTranscriptTool {
+    AppTranscriptTool {
+        parent_call_id: parent_call_id.map(str::to_owned),
+        terminal: None,
+        effective_args: None,
+        call_id: call.id.clone(),
+        name: call.name.clone(),
+        args,
+        status: "running".to_owned(),
+        result: None,
+        metadata: Value::Null,
+    }
+}
+
+pub(super) fn tool_row(tool: AppTranscriptTool, timestamp_ms: Option<i64>) -> AppTranscriptMessage {
+    AppTranscriptMessage {
         timestamp_ms,
         images: Vec::new(),
         message_id: None,
         phase: None,
         role: "system".to_owned(),
         text: String::new(),
-        tool: Some(AppTranscriptTool {
-            parent_call_id: parent_call_id.map(str::to_owned),
-            terminal: None,
-            effective_args: None,
-            call_id: call.id.clone(),
-            name: call.name.clone(),
-            args: call.args.clone(),
-            status: "running".to_owned(),
-            result: None,
-            metadata: Value::Null,
-        }),
+        tool: Some(tool),
         subagent: None,
         streaming: false,
-    });
+    }
 }
 
 fn append_hosted_tool_activity(
@@ -220,14 +224,8 @@ fn append_hosted_tool_activity(
         )),
         _ => None,
     };
-    transcript.push(AppTranscriptMessage {
-        timestamp_ms,
-        images: Vec::new(),
-        message_id: None,
-        phase: None,
-        role: "system".to_owned(),
-        text: String::new(),
-        tool: Some(AppTranscriptTool {
+    transcript.push(tool_row(
+        AppTranscriptTool {
             parent_call_id: None,
             terminal: None,
             effective_args: None,
@@ -241,10 +239,9 @@ fn append_hosted_tool_activity(
                 "activity": activity,
                 "citations": [],
             }),
-        }),
-        subagent: None,
-        streaming: false,
-    });
+        },
+        timestamp_ms,
+    ));
 }
 
 fn append_citation_metadata(transcript: &mut TranscriptRows, citation: &Citation) {
@@ -305,7 +302,6 @@ impl<'a> PendingText<'a> {
 
 fn flush_transcript_text(
     transcript: &mut TranscriptRows,
-    role: &str,
     message: &CanonicalMessage,
     text_parts: &mut PendingText<'_>,
     timestamp_ms: Option<i64>,
@@ -313,27 +309,25 @@ fn flush_transcript_text(
     let Some(text) = text_parts.take_joined() else {
         return;
     };
-    push_transcript_text(transcript, role, message, text, timestamp_ms);
+    transcript.push(content_row(message, text, timestamp_ms));
 }
 
-fn push_transcript_text(
-    transcript: &mut TranscriptRows,
-    role: &str,
+fn content_row(
     message: &CanonicalMessage,
     text: String,
     timestamp_ms: Option<i64>,
-) {
-    transcript.push(AppTranscriptMessage {
+) -> AppTranscriptMessage {
+    AppTranscriptMessage {
         timestamp_ms,
         images: Vec::new(),
         message_id: Some(message.id),
         phase: message.phase,
-        role: role.to_owned(),
+        role: transcript_role(&message.role).to_owned(),
         text,
         tool: None,
         subagent: None,
         streaming: false,
-    });
+    }
 }
 
 fn append_transcript_tool_result(
@@ -412,14 +406,8 @@ fn apply_transcript_tool_result(
         return;
     }
 
-    transcript.push(AppTranscriptMessage {
-        timestamp_ms,
-        images: Vec::new(),
-        message_id: None,
-        phase: None,
-        role: "system".to_owned(),
-        text: String::new(),
-        tool: Some(AppTranscriptTool {
+    transcript.push(tool_row(
+        AppTranscriptTool {
             parent_call_id: None,
             terminal,
             effective_args: None,
@@ -429,10 +417,9 @@ fn apply_transcript_tool_result(
             status,
             result: Some(result_text),
             metadata,
-        }),
-        subagent: None,
-        streaming: false,
-    });
+        },
+        timestamp_ms,
+    ));
 }
 
 #[cfg(test)]

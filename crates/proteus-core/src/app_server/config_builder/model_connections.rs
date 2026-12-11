@@ -25,33 +25,27 @@ pub(super) fn remove(
             "model connection {id:?} is used by model presets {}",
             users.join(", ")
         );
-        let owners: Vec<_> = config
+        let mut owners = config
             .components
             .iter()
-            .filter(|(_, component)| {
-                component
-                    .exports()
-                    .any(|(slot, export, _)| slot == "model" && export == id)
-            })
-            .map(|(name, _)| name.clone())
-            .collect();
-        anyhow::ensure!(
-            owners.len() == 1,
-            "model connection {id:?} is unavailable or ambiguous"
-        );
+            .filter_map(|(name, component)| component.export("model", id).map(|_| name));
+        let owner = match (owners.next(), owners.next()) {
+            (Some(owner), None) => owner,
+            _ => anyhow::bail!("model connection {id:?} is unavailable or ambiguous"),
+        };
         let target =
             config_builder_target_path(Some(source)).context("config source is unavailable")?;
         AppConfig::ensure_local_model_connection(&target, id)?;
-        let owner = &owners[0];
-        let component = config.components.get_mut(owner).expect("owner checked");
+        let owner = owner.clone();
+        let component = config.components.get_mut(&owner).expect("owner checked");
         component.remove_export("model", id);
         if component.exports().next().is_none() {
-            config.components.remove(owner);
+            config.components.remove(&owner);
         }
         if let Some(settings) = config.module_config.get_mut("model") {
             settings.remove(id);
         }
-        touched.insert(owner.clone());
+        touched.insert(owner);
     }
     Ok(touched)
 }

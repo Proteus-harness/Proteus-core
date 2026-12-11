@@ -283,7 +283,7 @@ impl ProcessComponentConfig {
         )
     }
 
-    fn export(&self, slot: &str, module_id: &str) -> Option<&ProcessExportLaunchConfig> {
+    pub(crate) fn export(&self, slot: &str, module_id: &str) -> Option<&ProcessExportLaunchConfig> {
         self.exports.get(slot)?.get(module_id)
     }
 }

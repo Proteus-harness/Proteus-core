@@ -20,7 +20,7 @@ use crate::app_server::{
 use proteus_contracts::{
     app_protocol::{AppTranscriptPage, AppTranscriptTurns},
     contracts::ModelCallOrigin,
-    domain::{ModelRef, ModelUsageStatus, SessionUsageSnapshot},
+    domain::{ModelRef, ModelRequestUsage, ModelUsageStatus},
 };
 
 pub(super) async fn session_summaries(
@@ -355,11 +355,11 @@ pub(super) async fn latest_usage_response(
         query,
         usage_cache_only(source.as_deref())?,
         move |usage| {
-            with_latest_usage(
-                usage.as_deref(),
-                provider.as_deref().zip(model.as_deref()),
-                |latest| json_response(StatusCode::OK, &latest),
-            )
+            let model = provider.as_deref().zip(model.as_deref());
+            let latest = usage
+                .as_deref()
+                .map(|usage| latest_usage(&usage.requests, model));
+            json_response(StatusCode::OK, &latest)
         },
     )
     .await
@@ -367,7 +367,16 @@ pub(super) async fn latest_usage_response(
 
 #[derive(serde::Serialize)]
 struct LatestUsage<'a> {
-    requests: &'a [LatestUsageRow<'a>],
+    // The wire contract is an empty or singleton array, never null here.
+    #[serde(serialize_with = "serialize_latest_requests")]
+    requests: Option<LatestUsageRow<'a>>,
+}
+
+fn serialize_latest_requests<S: Serializer>(
+    row: &Option<LatestUsageRow<'_>>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(row.as_slice(), serializer)
 }
 
 // Match the original insertion order (serde_json/preserve_order is enabled
@@ -387,20 +396,16 @@ struct LatestOutputUsage {
     output_tokens: u32,
 }
 
-fn with_latest_usage<T>(
-    snapshot: Option<&SessionUsageSnapshot>,
+fn latest_usage<'a>(
+    requests: &'a [ModelRequestUsage],
     model: Option<(&str, &str)>,
-    project: impl FnOnce(Option<LatestUsage<'_>>) -> T,
-) -> T {
-    let Some(snapshot) = snapshot else {
-        return project(None);
-    };
+) -> LatestUsage<'a> {
     // Walk from the end so the last row wins ties. Earlier rows can still
     // finish later; only check their model when their timestamp can win.
-    let mut rows = snapshot.requests.iter().rev().filter(|row| {
+    let mut rows = requests.iter().rev().filter(|row| {
         row.origin == ModelCallOrigin::Direct && row.status == ModelUsageStatus::Completed
     });
-    let matches_model = |row: &crate::domain::ModelRequestUsage| {
+    let matches_model = |row: &ModelRequestUsage| {
         model.is_none_or(|key| key == (row.model.provider.as_str(), row.model.model.as_str()))
     };
     let newest = rows
@@ -425,10 +430,7 @@ fn with_latest_usage<T>(
         }),
     });
 
-    // Encode the empty or one-row array without a Vec or copied model strings.
-    project(Some(LatestUsage {
-        requests: row.as_slice(),
-    }))
+    LatestUsage { requests: row }
 }
 
 pub(super) async fn history_page_json(
@@ -588,9 +590,7 @@ mod latest_usage_tests {
         snapshot: Option<&SessionUsageSnapshot>,
         model: Option<(&str, &str)>,
     ) -> serde_json::Value {
-        with_latest_usage(snapshot, model, |latest| {
-            serde_json::to_value(latest).unwrap()
-        })
+        serde_json::to_value(snapshot.map(|s| latest_usage(&s.requests, model))).unwrap()
     }
 
     #[test]
@@ -644,9 +644,11 @@ mod latest_usage_tests {
                 "started_at_ms":4,"finished_at_ms":4,"usage":null
             }]})
         );
-        let body = with_latest_usage(Some(&snapshot), Some(("fixture", "model")), |latest| {
-            serde_json::to_string(&latest).unwrap()
-        });
+        let body = serde_json::to_string(&latest_usage(
+            &snapshot.requests,
+            Some(("fixture", "model")),
+        ))
+        .unwrap();
         assert_eq!(
             body,
             r#"{"requests":[{"model":{"provider":"fixture","model":"model"},"origin":"direct","status":"completed","started_at_ms":4,"finished_at_ms":4,"usage":null}]}"#
@@ -663,15 +665,12 @@ mod latest_usage_tests {
 
         for source in [Cow::Borrowed(&snapshot), Cow::Owned(snapshot.clone())] {
             let chosen = &source.requests[1].model;
-            with_latest_usage(
-                Some(source.as_ref()),
-                Some(("fixture", "model")),
-                |latest| {
-                    let latest = latest.unwrap();
-                    assert!(std::ptr::eq(latest.requests[0].model, chosen));
-                    assert_eq!(serde_json::to_string(&latest).unwrap(), body);
-                },
-            );
+            let latest = latest_usage(&source.requests, Some(("fixture", "model")));
+            assert!(std::ptr::eq(
+                latest.requests.as_ref().unwrap().model,
+                chosen
+            ));
+            assert_eq!(serde_json::to_string(&latest).unwrap(), body);
         }
     }
 }

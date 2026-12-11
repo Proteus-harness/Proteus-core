@@ -2,6 +2,13 @@ use super::AppServerHandle;
 use anyhow::Result;
 use proteus_contracts::app_protocol::{addons::*, http::SetConfigBuilderRequest};
 
+pub(super) fn settings(config: &crate::core::AppConfig) -> AppAddonsUpdate {
+    AppAddonsUpdate {
+        addons: config.addons.clone(),
+        mcp_servers: config.tools.mcp_servers.clone(),
+    }
+}
+
 impl AppServerHandle {
     pub async fn addons_snapshot(&self) -> AppAddonsSnapshot {
         // Capture one generation without retaining its unrelated registry state
@@ -9,12 +16,8 @@ impl AppServerHandle {
         let (settings, mcp_servers, plugins, providers, cwd) = {
             let snapshot = self.runtime.snapshot().await;
             let registry = &snapshot.registry;
-            let config = snapshot.assembly_plan.config();
             (
-                AppAddonsUpdate {
-                    addons: config.addons.clone(),
-                    mcp_servers: config.tools.mcp_servers.clone(),
-                },
+                settings(snapshot.assembly_plan.config()),
                 registry.mcp_servers.clone(),
                 registry.plugins.clone(),
                 registry.context_providers.clone(),
@@ -44,10 +47,13 @@ impl AppServerHandle {
     }
 
     pub async fn set_addons(&self, update: AppAddonsUpdate) -> Result<AppAddonsSnapshot> {
-        self.set_profile_config(SetConfigBuilderRequest {
-            addon_settings: Some(update),
-            ..Default::default()
-        })
+        self.save_profile_then(
+            SetConfigBuilderRequest {
+                addon_settings: Some(update),
+                ..Default::default()
+            },
+            std::future::ready(()),
+        )
         .await?;
         Ok(self.addons_snapshot().await)
     }

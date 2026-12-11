@@ -18,13 +18,9 @@ use crate::{
 
 use proteus_contracts::app_protocol::{AppServerEvent, AppUserInputRequestId};
 
-pub(super) struct PendingUserInputEntry {
-    /// Канал к watcher-таске; отправка ответа сюда разрешает запрос.
-    resolve: oneshot::Sender<UserInputResponse>,
-}
-
+/// Канал к watcher-таске каждого ещё не разрешённого вопроса.
 pub(super) type PendingUserInputResponders =
-    Arc<Mutex<HashMap<AppUserInputRequestId, PendingUserInputEntry>>>;
+    Arc<Mutex<HashMap<AppUserInputRequestId, oneshot::Sender<UserInputResponse>>>>;
 
 /// Принимает user inputs из `ChannelUserInputTransport`, присваивает id и
 /// монотонный `seq` (attribution — `origin` — уже проставлен orchestrator-ом)
@@ -62,12 +58,7 @@ pub(super) async fn register_pending_user_input(
     let request_id = request.request_id.clone();
     let (resolve_tx, resolve_rx) = oneshot::channel();
     let mut pending = pending_user_inputs.lock().await;
-    pending.insert(
-        request_id.clone(),
-        PendingUserInputEntry {
-            resolve: resolve_tx,
-        },
-    );
+    pending.insert(request_id.clone(), resolve_tx);
     let delivered = events
         .send_required(AppServerEvent::UserInputRequested {
             request: Box::new(request),
@@ -121,15 +112,14 @@ pub(super) async fn resolve_pending_user_input(
     response: UserInputResponse,
 ) -> Result<()> {
     let mut pending = pending_user_inputs.lock().await;
-    let entry = pending
+    let resolve = pending
         .remove(request_id)
         .ok_or_else(|| anyhow!("unknown user input request id: {request_id}"))?;
     let _ = events.send(AppServerEvent::UserInputResolved {
         request_id: request_id.to_owned(),
     });
     drop(pending);
-    entry
-        .resolve
+    resolve
         .send(response)
         .map_err(|_| anyhow!("user input response channel dropped"))?;
     Ok(())
@@ -142,9 +132,9 @@ pub(super) async fn resolve_pending_user_inputs_empty(
 ) {
     let mut guard = pending_user_inputs.lock().await;
     let pending = std::mem::take(&mut *guard);
-    for (request_id, entry) in pending {
+    for (request_id, resolve) in pending {
         let _ = events.send(AppServerEvent::UserInputResolved { request_id });
-        let _ = entry.resolve.send(UserInputResponse::empty());
+        let _ = resolve.send(UserInputResponse::empty());
     }
 }
 

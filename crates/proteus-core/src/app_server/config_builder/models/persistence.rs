@@ -1,29 +1,11 @@
 //! Preserve unrelated model tables, field decorations and exact role references.
 use super::*;
 
-fn changed_roles<'a>(
-    config: &'a AppConfig,
-    baseline: Option<&'a AppConfig>,
-) -> impl Iterator<Item = (&'a crate::core::SourceModelRole, bool)> {
-    config.model_source.roles.iter().filter_map(move |role| {
-        let previous = baseline.and_then(|baseline| {
-            baseline
-                .model_source
-                .roles
-                .iter()
-                .find(|old| old.name == role.name)
-        });
-        (role.editable && previous.is_some_and(|old| old.model != role.model))
-            .then(|| (role, previous.unwrap().child_choice))
-    })
-}
-
-pub(in crate::app_server::config_builder) fn toml_roles(
+pub(in crate::app_server::config_builder) fn toml_roles<'a>(
     document: &mut toml_edit::DocumentMut,
-    config: &AppConfig,
-    baseline: Option<&AppConfig>,
+    edits: impl Iterator<Item = RoleModelEdit<'a>>,
 ) -> Result<()> {
-    for (role, child_choice) in changed_roles(config, baseline) {
+    for edit in edits {
         let entries = document
             .get_mut("agent_control")
             .and_then(|v| v.get_mut("roles"))
@@ -39,11 +21,11 @@ pub(in crate::app_server::config_builder) fn toml_roles(
                     .get(i)
                     .and_then(|v| v.get("name"))
                     .and_then(toml_edit::Item::as_str)
-                    == Some(role.name.as_str())
+                    == Some(edit.name)
             })
             .context("agent role source is unavailable")?;
         let entry = entries.get_mut(index).unwrap();
-        let target = if child_choice {
+        let target = if edit.child_choice {
             entry
                 .get_mut("config")
                 .context("inline config source is unavailable")?
@@ -54,9 +36,9 @@ pub(in crate::app_server::config_builder) fn toml_roles(
             .as_table_like_mut()
             .context("agent role must be an object")?;
         target.remove("active_provider");
-        match &role.model {
+        match edit.model {
             Some(alias) => {
-                target.insert("model", toml_edit::value(alias.clone()));
+                target.insert("model", toml_edit::value(alias));
             }
             None => {
                 target.remove("model");
@@ -66,23 +48,22 @@ pub(in crate::app_server::config_builder) fn toml_roles(
     Ok(())
 }
 
-pub(in crate::app_server::config_builder) fn json_roles(
+pub(in crate::app_server::config_builder) fn json_roles<'a>(
     source: &mut serde_json::Map<String, Value>,
-    config: &AppConfig,
-    baseline: Option<&AppConfig>,
+    edits: impl Iterator<Item = RoleModelEdit<'a>>,
 ) -> Result<()> {
-    for (role, child_choice) in changed_roles(config, baseline) {
+    for edit in edits {
         let entry = source
             .get_mut("agent_control")
             .and_then(|v| v.get_mut("roles"))
             .and_then(Value::as_array_mut)
             .and_then(|entries| {
-                entries.iter_mut().find(|entry| {
-                    entry.get("name").and_then(Value::as_str) == Some(role.name.as_str())
-                })
+                entries
+                    .iter_mut()
+                    .find(|entry| entry.get("name").and_then(Value::as_str) == Some(edit.name))
             })
             .context("agent role source is unavailable")?;
-        let target = if child_choice {
+        let target = if edit.child_choice {
             entry
                 .get_mut("config")
                 .context("inline config source is unavailable")?
@@ -93,9 +74,9 @@ pub(in crate::app_server::config_builder) fn json_roles(
             .as_object_mut()
             .context("agent role must be an object")?;
         target.remove("active_provider");
-        match &role.model {
+        match edit.model {
             Some(alias) => {
-                target.insert("model".into(), Value::String(alias.clone()));
+                target.insert("model".into(), Value::String(alias.to_owned()));
             }
             None => {
                 target.remove("model");
@@ -105,23 +86,41 @@ pub(in crate::app_server::config_builder) fn json_roles(
     Ok(())
 }
 
-fn assign(table: &mut dyn toml_edit::TableLike, key: &str, mut next: toml_edit::Item) {
-    if let (Some(old), Some(next)) = (
-        table.get(key).and_then(toml_edit::Item::as_value),
-        next.as_value_mut(),
-    ) {
-        *next.decor_mut() = old.decor().clone();
-    }
-    table.insert(key, next);
-}
-
 fn assign_optional(table: &mut dyn toml_edit::TableLike, key: &str, item: Option<toml_edit::Item>) {
     match item {
-        Some(item) => assign(table, key, item),
+        Some(item) => super::super::persistence::assign_toml_field(table, key, item),
         None => {
             table.remove(key);
         }
     }
+}
+
+// Select changed top-level fields once; the source writers only encode them.
+enum PresetValue<'a> {
+    Text(&'a str),
+    Flag(bool),
+    Choices(&'a [String]),
+}
+
+fn changed_preset_fields<'a>(
+    old: Option<&ProviderProfileConfig>,
+    preset: &'a ProviderProfileConfig,
+) -> impl Iterator<Item = (&'static str, PresetValue<'a>)> {
+    [
+        old.is_none_or(|old| old.provider != preset.provider)
+            .then_some(("provider", PresetValue::Text(&preset.provider))),
+        old.is_none_or(|old| old.model != preset.model)
+            .then_some(("model", PresetValue::Text(&preset.model))),
+        old.is_none_or(|old| old.stream != preset.stream)
+            .then_some(("stream", PresetValue::Flag(preset.stream))),
+        old.is_none_or(|old| old.reasoning_efforts != preset.reasoning_efforts)
+            .then_some((
+                "reasoning_efforts",
+                PresetValue::Choices(&preset.reasoning_efforts),
+            )),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 pub(in crate::app_server::config_builder) fn toml_presets(
@@ -162,37 +161,18 @@ pub(in crate::app_server::config_builder) fn toml_presets(
             .get_mut(name)
             .and_then(toml_edit::Item::as_table_like_mut)
             .context("model preset must be a table")?;
-        for (key, changed, item) in [
-            (
-                "provider",
-                old.is_none_or(|old| old.provider != preset.provider),
-                toml_edit::value(preset.provider.clone()),
-            ),
-            (
-                "model",
-                old.is_none_or(|old| old.model != preset.model),
-                toml_edit::value(preset.model.clone()),
-            ),
-            (
-                "stream",
-                old.is_none_or(|old| old.stream != preset.stream),
-                toml_edit::value(preset.stream),
-            ),
-            (
-                "reasoning_efforts",
-                old.is_none_or(|old| old.reasoning_efforts != preset.reasoning_efforts),
-                toml_edit::value(
-                    preset
-                        .reasoning_efforts
+        for (key, field) in changed_preset_fields(old, preset) {
+            let item = match field {
+                PresetValue::Text(value) => toml_edit::value(value),
+                PresetValue::Flag(value) => toml_edit::value(value),
+                PresetValue::Choices(values) => toml_edit::value(
+                    values
                         .iter()
-                        .cloned()
+                        .map(String::as_str)
                         .collect::<toml_edit::Array>(),
                 ),
-            ),
-        ] {
-            if changed {
-                assign(table, key, item);
-            }
+            };
+            super::super::persistence::assign_toml_field(table, key, item);
         }
         let flat = ["effort", "summary", "budget_tokens"]
             .iter()
@@ -272,31 +252,13 @@ pub(in crate::app_server::config_builder) fn json_presets(
             .get_mut(name)
             .and_then(Value::as_object_mut)
             .context("model preset must be an object")?;
-        for (key, changed, value) in [
-            (
-                "provider",
-                old.is_none_or(|old| old.provider != preset.provider),
-                Value::String(preset.provider.clone()),
-            ),
-            (
-                "model",
-                old.is_none_or(|old| old.model != preset.model),
-                Value::String(preset.model.clone()),
-            ),
-            (
-                "stream",
-                old.is_none_or(|old| old.stream != preset.stream),
-                Value::Bool(preset.stream),
-            ),
-            (
-                "reasoning_efforts",
-                old.is_none_or(|old| old.reasoning_efforts != preset.reasoning_efforts),
-                serde_json::to_value(&preset.reasoning_efforts)?,
-            ),
-        ] {
-            if changed {
-                fields.insert(key.into(), value);
-            }
+        for (key, field) in changed_preset_fields(old, preset) {
+            let value = match field {
+                PresetValue::Text(value) => Value::String(value.to_owned()),
+                PresetValue::Flag(value) => Value::Bool(value),
+                PresetValue::Choices(values) => serde_json::to_value(values)?,
+            };
+            fields.insert(key.into(), value);
         }
         let flat = ["effort", "summary", "budget_tokens"]
             .iter()

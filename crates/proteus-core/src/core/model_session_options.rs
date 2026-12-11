@@ -10,10 +10,10 @@ const KEY: &str = "provider-options.json";
 const MAX_BYTES: usize = 16 * 1024;
 
 #[derive(Default, Serialize, Deserialize)]
-pub(crate) struct Values(Vec<(ModelRef, BTreeMap<String, String>)>);
+struct Values(Vec<(ModelRef, BTreeMap<String, String>)>);
 
 impl Values {
-    pub(crate) fn effective(
+    fn effective(
         &self,
         model: &ModelRef,
         schema: &[ModelSessionOption],
@@ -44,8 +44,18 @@ impl Values {
     }
 }
 
-pub(crate) async fn read(store: &super::SessionStore) -> Result<Values> {
-    Ok(read_version(store).await?.0)
+/// Resolve only the options this provider advertises for this model. An
+/// empty schema has no session preference to read, even if storage is unavailable.
+pub(crate) async fn effective(
+    store: &super::SessionStore,
+    model: &ModelRef,
+    schema: &[ModelSessionOption],
+) -> Result<Option<BTreeMap<String, String>>> {
+    if schema.is_empty() {
+        return Ok(None);
+    }
+    let (values, _) = read_version(store).await?;
+    Ok(Some(values.effective(model, schema)))
 }
 
 async fn read_version(store: &super::SessionStore) -> Result<(Values, Option<String>)> {

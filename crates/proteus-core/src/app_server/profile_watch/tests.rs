@@ -497,3 +497,29 @@ async fn inline_role_watches_physical_source_and_ui_save_keeps_parent_and_siblin
     assert!(!selected.exists());
     server.shutdown().await;
 }
+
+#[test]
+fn controlled_poll_source_does_not_need_a_timer_driver() {
+    // Construct the manual source before entering any runtime.
+    let (mut source, requests) = Polling::controlled();
+    let now = Instant::now();
+    let (done, report) = tokio::sync::oneshot::channel();
+    assert!(
+        requests
+            .send(polling::Poll::controlled(now, false, done))
+            .is_ok()
+    );
+    drop(requests);
+
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut poll = source.next().await.unwrap();
+            assert_eq!(poll.now, now);
+            poll.record_scan();
+            drop(poll);
+            assert!(report.await.unwrap().scanned);
+            assert!(source.next().await.is_none());
+        });
+}

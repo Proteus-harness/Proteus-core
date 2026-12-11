@@ -1,4 +1,5 @@
 use super::*;
+use crate::app_server::session_selection::MAX_BYTES;
 use crate::{
     app_server::AgentAppServer,
     domain::{BehaviorModeDefinition, ModelRef, ReasoningConfig, ToolCall},
@@ -649,6 +650,7 @@ async fn legacy_client_can_set_auto_without_it_becoming_a_default_choice() {
 
 #[test]
 fn metadata_value_matches_old_encoding_at_the_byte_limit() {
+    let max_bytes = usize::try_from(MAX_BYTES).unwrap();
     for selection in [
         Selection::default(),
         Selection {
@@ -665,15 +667,15 @@ fn metadata_value_matches_old_encoding_at_the_byte_limit() {
             })
             .unwrap()
         };
-        let binding = format!("{binding}{}", "x".repeat(MAX_BYTES - old(binding).len()));
+        let binding = format!("{binding}{}", "x".repeat(max_bytes - old(binding).len()));
         let bytes = old(&binding);
-        assert_eq!(bytes.len(), MAX_BYTES);
+        assert_eq!(bytes.len(), max_bytes);
         assert_eq!(
             selection_value(binding.clone(), &selection).unwrap(),
             serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
         );
         let oversized = format!("{binding}x");
-        assert_eq!(old(&oversized).len(), MAX_BYTES + 1);
+        assert_eq!(old(&oversized).len(), max_bytes + 1);
         assert_eq!(
             selection_value(oversized, &selection)
                 .unwrap_err()

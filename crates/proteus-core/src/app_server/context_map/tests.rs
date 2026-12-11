@@ -43,7 +43,6 @@ fn input(path: &Path, session: SessionId) -> ContextMapInput {
             "current history",
         )]),
         event_log_path: path.into(),
-        diagnostics: vec!["caller diagnostic".into()],
     }
 }
 
@@ -179,14 +178,13 @@ fn telemetry_cache_reuses_ready_state_but_keeps_caller_history_and_activity_curr
         CanonicalMessage::text(MessageRole::User, "current history"),
         CanonicalMessage::text(MessageRole::Assistant, "new history"),
     ]));
-    changed.diagnostics = vec!["different caller".into()];
     let changed = build_context_map_snapshot(changed).unwrap();
     assert_eq!(changed.history.messages, 2);
     assert_eq!(initial.history.messages, 1);
     assert_eq!(changed.activity.unwrap().pending_approvals, 2);
     assert_eq!(changed.latest_usage, initial.latest_usage);
-    assert_eq!(changed.diagnostics[0], "different caller");
-    assert_eq!(initial.diagnostics[0], "caller diagnostic");
+    assert_eq!(initial.diagnostics, first.diagnostics);
+    assert_eq!(changed.diagnostics, initial.diagnostics);
 }
 
 #[test]

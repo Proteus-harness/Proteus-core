@@ -11,12 +11,24 @@ use crate::domain::{
 };
 use anyhow::{Context, Result, bail};
 use proteus_contracts::app_protocol::addons::AppAgentPluginState;
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 pub(crate) struct ResolvedAddons {
     pub skills: SkillRuntimeSettings,
     pub servers: Vec<ConfiguredMcpServerConfig>,
     pub plugins: Vec<AppAgentPluginState>,
+}
+
+fn plugin_path(configured: &Path, cwd: &Path) -> PathBuf {
+    let path = crate::core::expand_user_path(configured);
+    if path.is_absolute() {
+        path
+    } else {
+        cwd.join(path)
+    }
 }
 
 /// Read only fixed package metadata, with the same containment as loading.
@@ -26,12 +38,7 @@ pub(crate) fn fingerprint_documents<'a>(
     cwd: &'a Path,
 ) -> impl Iterator<Item = Vec<serde_json::Value>> + 'a {
     config.plugins.iter().map(move |plugin| {
-        let path = crate::core::expand_user_path(&plugin.path);
-        let path = if path.is_absolute() {
-            path
-        } else {
-            cwd.join(path)
-        };
+        let path = plugin_path(&plugin.path, cwd);
         match path.canonicalize() {
             Ok(root) => ["plugin.json", "mcp.json"]
                 .iter()
@@ -61,14 +68,9 @@ pub(crate) fn resolve(config: &AddonConfig, cwd: &Path) -> ResolvedAddons {
     };
     let mut names = BTreeSet::new();
     for plugin in &config.plugins {
-        let path = crate::core::expand_user_path(&plugin.path);
-        let path = if path.is_absolute() {
-            path
-        } else {
-            cwd.join(path)
-        };
+        let path = plugin_path(&plugin.path, cwd);
         let mut state = AppAgentPluginState {
-            path: path.clone(),
+            path,
             name: None,
             version: None,
             description: None,
@@ -77,7 +79,10 @@ pub(crate) fn resolve(config: &AddonConfig, cwd: &Path) -> ResolvedAddons {
             error: None,
         };
         let loaded = (|| -> Result<_> {
-            let root = path.canonicalize().context("plugin root is unavailable")?;
+            let root = state
+                .path
+                .canonicalize()
+                .context("plugin root is unavailable")?;
             if plugin
                 .data_key
                 .as_ref()
@@ -90,8 +95,6 @@ pub(crate) fn resolve(config: &AddonConfig, cwd: &Path) -> ResolvedAddons {
             if !names.insert(manifest.name.clone()) {
                 bail!("duplicate Agent Plugin name: {}", manifest.name);
             }
-            state.path = root.clone();
-            state.name = Some(manifest.name.clone());
             state.version = manifest.version;
             state.description = manifest.description;
             Ok((root, manifest.name))
@@ -172,6 +175,8 @@ pub(crate) fn resolve(config: &AddonConfig, cwd: &Path) -> ResolvedAddons {
                         }
                     }
                 }
+                state.path = root;
+                state.name = Some(name);
             }
         }
         result.plugins.push(state);

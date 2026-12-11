@@ -510,7 +510,6 @@ impl AppServerHandle {
             activity,
             history,
             event_log_path,
-            diagnostics: Vec::new(),
         };
         tokio::task::spawn_blocking(move || context_map::build_context_map_snapshot(input))
             .await
@@ -886,10 +885,8 @@ impl AgentAppServer {
                 new_thread_id(),
             );
             Some(read_model::CompletedTranscript::from_projection(
-                model.transcript,
-                model.cursor,
+                model,
                 matches!(display_restore, Some(crate::core::DisplayRestore::Preview)),
-                model.summary.preview,
             ))
         } else {
             None

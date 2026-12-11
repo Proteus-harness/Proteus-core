@@ -7,7 +7,7 @@ use proteus_contracts::app_protocol::config_builder::{
 };
 
 use crate::{
-    contracts::{ProcessToolOwner, ToolSource},
+    contracts::ToolSource,
     core::{AppConfig, runtime_managed_tool},
     domain::ToolSpec,
     tool_diagnostics::tool_safety_label,
@@ -16,8 +16,7 @@ use crate::{
 use super::{ConfigBuilderTool, ConfigBuilderWarning};
 
 struct PendingTool<'a> {
-    source: String,
-    owner: Option<&'a ProcessToolOwner>,
+    source: &'a ToolSource,
     spec: &'a ToolSpec,
     enabled: bool,
     runtime_managed: bool,
@@ -31,8 +30,7 @@ impl<'a> PendingTool<'a> {
         runtime_managed: bool,
     ) -> Self {
         Self {
-            source: source.label(),
-            owner: source.process_owner(),
+            source,
             spec,
             enabled,
             runtime_managed,
@@ -42,8 +40,8 @@ impl<'a> PendingTool<'a> {
     fn into_row(self) -> ConfigBuilderTool {
         ConfigBuilderTool {
             name: self.spec.name.clone(),
-            source: self.source,
-            owner: self.owner.cloned(),
+            source: self.source.label(),
+            owner: self.source.process_owner().cloned(),
             safety: tool_safety_label(&self.spec.safety).to_owned(),
             description: self.spec.description.clone(),
             enabled: self.enabled,
@@ -98,11 +96,13 @@ pub(super) fn builder_tools(
         };
         let registered = occupied.get();
         let incoming_owner = source.process_owner();
-        if registered.owner != incoming_owner {
+        let current_owner = registered.source.process_owner();
+        if current_owner != incoming_owner {
+            let current_label = registered.source.label();
             let source_label = source.label();
             // The concatenated display label can hide where one owner field ends.
-            let message = match (incoming_owner, registered.owner) {
-                (Some(incoming), Some(current)) if source_label == registered.source => {
+            let message = match (incoming_owner, current_owner) {
+                (Some(incoming), Some(current)) if source_label == current_label => {
                     format!(
                         "Tool {} from process [component={:?}, module={:?}] conflicts with registered source process [component={:?}, module={:?}]; its pack cannot enable it.",
                         spec.name,
@@ -114,7 +114,7 @@ pub(super) fn builder_tools(
                 }
                 _ => format!(
                     "Tool {} from {} conflicts with registered source {}; its pack cannot enable it.",
-                    spec.name, source_label, registered.source,
+                    spec.name, source_label, current_label,
                 ),
             };
             warnings.push(ConfigBuilderWarning {

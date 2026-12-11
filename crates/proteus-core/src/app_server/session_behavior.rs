@@ -12,7 +12,6 @@ use crate::{
 };
 
 const FILE: &str = "behavior-selection.json";
-const MAX_BYTES: usize = 16 * 1024;
 pub(super) const DEFAULT: &str = "_default";
 
 pub(super) enum PermissionUpdate {
@@ -133,7 +132,8 @@ fn selection_value(binding: String, selected: &Selection) -> Result<serde_json::
         selection: selected,
     };
     ensure!(
-        crate::json_size::encoded_len(&stored, MAX_BYTES).is_some(),
+        crate::json_size::encoded_len(&stored, super::session_selection::MAX_BYTES as usize)
+            .is_some(),
         "behavior selection exceeds its size limit"
     );
     Ok(serde_json::to_value(stored)?)

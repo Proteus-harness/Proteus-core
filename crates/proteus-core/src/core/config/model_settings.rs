@@ -2,6 +2,7 @@
 //! from their resolved values. Runtime configurations retain no source document.
 use super::*;
 use serde_json::{Map, Value};
+use std::collections::btree_map::Keys;
 
 #[derive(Debug, Clone, Default)]
 pub struct ModelSourceMetadata {
@@ -36,33 +37,41 @@ fn catalogue(source: &Value) -> Option<&Map<String, Value>> {
         .and_then(Value::as_object)
 }
 
+fn owns_catalogue<P>(source: &Value, aliases: Keys<'_, String, P>) -> bool {
+    if source.get("include").is_some() {
+        return false;
+    }
+    let Some(entries) = catalogue(source) else {
+        return aliases.len() == 0;
+    };
+    if entries.len() != aliases.len() {
+        return false;
+    }
+    entries
+        .iter()
+        .zip(aliases)
+        .all(|((name, entry), expected)| {
+            // Sorted maps agree in lockstep. In insertion-ordered JSON a key may
+            // occur at another position; every resolved alias must still be local.
+            (name == expected || entries.contains_key(expected))
+                && ["provider", "model"].into_iter().all(|key| {
+                    entry
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|value| !value.trim().is_empty())
+                })
+        })
+}
+
 impl ModelSourceMetadata {
-    pub(super) fn capture(
+    pub(super) fn capture<P>(
         merged: &Value,
         local: Option<&Value>,
-        available: &BTreeMap<String, ProviderProfileConfig>,
+        aliases: Keys<'_, String, P>,
         file: bool,
     ) -> Self {
-        let mut local_names = local
-            .and_then(catalogue)
-            .map(|v| v.keys().collect::<Vec<_>>())
-            .unwrap_or_default();
-        local_names.sort();
-        let complete_local = local.is_some_and(|source| source.get("include").is_none())
-            && local.and_then(catalogue).is_none_or(|entries| {
-                entries.values().all(|entry| {
-                    ["provider", "model"].iter().all(|key| {
-                        entry
-                            .get(*key)
-                            .and_then(Value::as_str)
-                            .is_some_and(|value| !value.trim().is_empty())
-                    })
-                })
-            });
-        let catalogue_writable = file
-            && complete_local
-            && local_names.len() == available.len()
-            && local_names.into_iter().eq(available.keys());
+        let catalogue_writable =
+            file && local.is_some_and(|source| owns_catalogue(source, aliases));
         let local_roles = local
             .and_then(|v| v.pointer("/agent_control/roles"))
             .and_then(Value::as_array);
@@ -225,9 +234,8 @@ fn source_roles(source: &Value) -> Option<&[Value]> {
         .map(Vec::as_slice)
 }
 
-/// Only the fields needed to retain ownership and exact aliases survive load.
-/// Never retain or duplicate unrelated component settings/instructions here.
-pub(super) fn source_view(source: &Value) -> Value {
+/// Project fields of one profile without descending into its roles.
+fn profile_fields(source: &Value) -> Map<String, Value> {
     let mut view = Map::new();
     for key in ["model", "active_provider", "include"] {
         if let Some(value) = source.get(key) {
@@ -255,6 +263,13 @@ pub(super) fn source_view(source: &Value) -> Value {
             );
         }
     }
+    view
+}
+
+/// The editor describes the selected profile's direct roles. Opening a child
+/// selects it from the original source before building its own editor view.
+pub(super) fn source_view(source: &Value) -> Value {
+    let mut view = profile_fields(source);
     if let Some(roles) = source_roles(source) {
         let roles = roles
             .iter()
@@ -267,7 +282,7 @@ pub(super) fn source_view(source: &Value) -> Value {
                 }
                 if let Some(child) = role.get("config") {
                     let child = if child.is_object() {
-                        source_view(child)
+                        Value::Object(profile_fields(child))
                     } else {
                         Value::Null
                     };
@@ -290,28 +305,48 @@ pub(super) fn source_choice(
     source: &mut Value,
     selection: &[String],
 ) -> Result<(Option<String>, bool)> {
-    let selected = super::selected_config_value_mut(source, selection)?;
-    let choice = selected
-        .get("model")
-        .or_else(|| selected.get("active_provider"))
-        .filter(|value| !value.is_null());
-    if let Some(choice) = choice {
-        return Ok((choice.as_str().map(str::to_owned), choice.is_string()));
-    }
-    let Some((name, parents)) = selection.split_last() else {
-        return Ok((None, true));
+    let declared = |profile: &Value| {
+        profile
+            .get("model")
+            .or_else(|| profile.get("active_provider"))
+            .and_then(describe)
     };
-    let parent = super::selected_config_value_mut(source, parents)?;
-    let choice = source_roles(parent)
-        .and_then(|roles| {
-            roles
-                .iter()
-                .find(|role| role.get("name").and_then(Value::as_str) == Some(name.as_str()))
-        })
-        .and_then(|role| role.get("model"))
-        .filter(|value| !value.is_null());
-    Ok((
-        choice.and_then(Value::as_str).map(str::to_owned),
-        choice.is_none_or(Value::is_string),
-    ))
+    fn describe(value: &Value) -> Option<(Option<String>, bool)> {
+        (!value.is_null()).then(|| (value.as_str().map(str::to_owned), value.is_string()))
+    }
+
+    let choice = if let Some((name, parents)) = selection.split_last() {
+        let parent = super::selected_config_value_mut(source, parents)?;
+        let role = super::reference::selected_role_mut(parent, name)?;
+        declared(super::reference::inline_config_mut(role, name)?)
+            .or_else(|| role.get("model").and_then(describe))
+    } else {
+        declared(source)
+    };
+    Ok(choice.unwrap_or((None, true)))
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    #[test]
+    fn projecting_a_child_is_separate_from_projecting_its_parent() {
+        let mut source = serde_json::json!({"agent_control": {"roles": [
+            {"name": "child", "config": {"model": "one", "agent_control": {"roles": [
+                {"name": "leaf", "config": {"model": "two"}}
+            ]}}}
+        ]}});
+        let root = source_view(&source);
+        let child = &root["agent_control"]["roles"][0]["config"];
+        assert_eq!(child["model"], "one");
+        assert!(child.get("agent_control").is_none());
+
+        let child = selected_config_value_mut(&mut source, &["child".into()]).unwrap();
+        let selected = source_view(child);
+        assert_eq!(
+            selected["agent_control"]["roles"][0]["config"]["model"],
+            "two"
+        );
+    }
 }

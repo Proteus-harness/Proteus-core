@@ -19,20 +19,33 @@ struct RecordedAt {
     timestamp_ms: i64,
 }
 
+// A single-record hint is not a date: only a validated text append can
+// certify one timestamp for every message. Any later record consumes the proof.
+#[derive(Default)]
+enum StagedDate {
+    #[default]
+    Indexed,
+    SingleRecordHint,
+    UniformText(i64),
+}
+
 #[derive(Default)]
 pub(super) struct TranscriptTimestamps {
     messages: HashMap<MessageId, RecordedAt>,
     parts: HashMap<PartId, RecordedAt>,
     // Call dates keep the first timestamp; only message and part dates need sequences.
     calls: HashMap<CallId, i64>,
-    single_staged_record: bool,
-    uniform_message_date: Option<i64>,
+    staged_date: StagedDate,
 }
 
 impl TranscriptTimestamps {
     pub(super) fn staged(single_record: bool) -> Self {
         Self {
-            single_staged_record: single_record,
+            staged_date: if single_record {
+                StagedDate::SingleRecordHint
+            } else {
+                StagedDate::Indexed
+            },
             ..Self::default()
         }
     }
@@ -103,9 +116,10 @@ impl TranscriptTimestamps {
         };
         // Keep the normal sequence check above. The staged count is only a
         // hint; scan still reads to EOF and validates the actual count.
-        self.uniform_message_date = None;
-        if std::mem::take(&mut self.single_staged_record)
-            && let JournalEntry::HistoryMutated(mutation) = &record.entry
+        if matches!(
+            std::mem::take(&mut self.staged_date),
+            StagedDate::SingleRecordHint
+        ) && let JournalEntry::HistoryMutated(mutation) = &record.entry
             && mutation.mutation == HistoryMutationKind::Append
             && mutation.compaction.is_none()
             && mutation.tool_results.is_empty()
@@ -115,7 +129,7 @@ impl TranscriptTimestamps {
                 .flat_map(|message| &message.parts)
                 .all(|part| matches!(part.payload, ContentPart::Text { .. }))
         {
-            self.uniform_message_date = Some(at.timestamp_ms);
+            self.staged_date = StagedDate::UniformText(at.timestamp_ms);
             return;
         }
         match &record.entry {
@@ -164,18 +178,20 @@ impl TranscriptTimestamps {
     pub(super) fn record_staged_text_append(&mut self, timestamp_ms: i64) {
         // The narrow record checks nonzero sequence and the single-Append
         // shape before calling us. Consume the same single-record hint.
-        debug_assert!(self.single_staged_record);
-        self.single_staged_record = false;
-        self.uniform_message_date = Some(timestamp_ms);
+        debug_assert!(matches!(self.staged_date, StagedDate::SingleRecordHint));
+        self.staged_date = StagedDate::UniformText(timestamp_ms);
     }
 
     /// This is the single staged text-only Append proof, not just equal dates.
     pub(super) fn certified_text_append_date(&self) -> Option<i64> {
-        self.uniform_message_date
+        match self.staged_date {
+            StagedDate::UniformText(date) => Some(date),
+            _ => None,
+        }
     }
 
     pub(super) fn message(&self, message: &CanonicalMessage) -> Option<i64> {
-        if let Some(date) = self.uniform_message_date {
+        if let Some(date) = self.certified_text_append_date() {
             return Some(date);
         }
         self.messages

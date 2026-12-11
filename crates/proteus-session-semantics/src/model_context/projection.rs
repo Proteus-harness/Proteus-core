@@ -45,6 +45,16 @@ impl ModelContextProjection {
             .map(|(_, observations)| observations.clone())
     }
 
+    /// Model requests and their outcomes must belong to the same root turn lineage.
+    fn is_root_exchange(&self, record: &JournalRecord) -> bool {
+        let (Some(turn), Some(thread), Some(execution)) =
+            (record.turn_id, record.thread_id, record.execution_id)
+        else {
+            return false;
+        };
+        self.root_executions.get(&turn) == Some(&(thread, execution))
+    }
+
     /// Called only after journal validation and durable commit, or during replay.
     pub fn apply(&mut self, record: &JournalRecord) {
         match &record.entry {
@@ -71,25 +81,11 @@ impl ModelContextProjection {
                     self.context = ModelContextState::default();
                 }
             }
-            JournalEntry::ModelRequestRecorded(request)
-                if record
-                    .turn_id
-                    .and_then(|turn| self.root_executions.get(&turn).copied())
-                    .is_some_and(|owner| {
-                        Some(owner) == record.thread_id.zip(record.execution_id)
-                    }) =>
-            {
+            JournalEntry::ModelRequestRecorded(request) if self.is_root_exchange(record) => {
                 self.context
                     .request(request.exchange_id, request.origin, &request.request);
             }
-            JournalEntry::ModelResponseRecorded(response)
-                if record
-                    .turn_id
-                    .and_then(|turn| self.root_executions.get(&turn).copied())
-                    .is_some_and(|owner| {
-                        Some(owner) == record.thread_id.zip(record.execution_id)
-                    }) =>
-            {
+            JournalEntry::ModelResponseRecorded(response) if self.is_root_exchange(record) => {
                 match &response.outcome {
                     ModelResponseOutcome::Response { response: model } => {
                         self.context.response(response.exchange_id, model);

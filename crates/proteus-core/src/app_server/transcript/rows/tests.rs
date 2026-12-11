@@ -198,7 +198,7 @@ fn late_reasoning_inherits_unknown_answer_date_without_redating_either_row() {
     let first = CanonicalMessage::text(MessageRole::Assistant, "undated");
     append_transcript_message(&mut rows, &first);
     let second = CanonicalMessage::text(MessageRole::Assistant, "dated");
-    push_transcript_text(&mut rows, "assistant", &second, "dated".into(), Some(200));
+    rows.push(content_row(&second, "dated".into(), Some(200)));
     rows.append_reasoning(first.id, "late", Some(300));
     assert_eq!(
         rows.rows

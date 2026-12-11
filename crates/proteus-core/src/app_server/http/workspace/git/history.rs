@@ -114,13 +114,7 @@ fn encode_branches(current: Option<&str>, truncated: bool, mut bytes: Vec<u8>) -
     // before decoding: even lossy text from that suffix cannot be displayed.
     let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
     bytes.truncate(end);
-    let mut text = match String::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
-    };
-    // These slices live until the reply is encoded; don't retain the spare
-    // capacity left by the bounded Git reader.
-    text.shrink_to_fit();
+    let text = super::compact_display_text(bytes);
     let mut result = Branches {
         current,
         branches: Vec::new(),

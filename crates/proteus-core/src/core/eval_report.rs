@@ -50,8 +50,7 @@ struct EvalAccumulator<'a> {
     turns_started: usize,
     turns_finished: usize,
     settled_failures: usize,
-    first_timestamp_ms: Option<i64>,
-    last_timestamp_ms: Option<i64>,
+    timestamp_bounds_ms: Option<(i64, i64)>,
     model_calls: usize,
     tool_calls: usize,
     tool_failures: usize,
@@ -94,14 +93,10 @@ impl<'a> EvalAccumulator<'a> {
     // at most one settlement of that previously opened root turn.
     fn record_validated(&mut self, record: &'a JournalRecord) -> Result<()> {
         self.records += 1;
-        self.first_timestamp_ms = Some(
-            self.first_timestamp_ms
-                .map_or(record.timestamp_ms, |seen| seen.min(record.timestamp_ms)),
-        );
-        self.last_timestamp_ms = Some(
-            self.last_timestamp_ms
-                .map_or(record.timestamp_ms, |seen| seen.max(record.timestamp_ms)),
-        );
+        let time = record.timestamp_ms;
+        let (first, last) = self.timestamp_bounds_ms.get_or_insert((time, time));
+        *first = (*first).min(time);
+        *last = (*last).max(time);
 
         match &record.entry {
             JournalEntry::ContextRequestRecorded(_) | JournalEntry::ContextResponseRecorded(_) => {}
@@ -182,10 +177,9 @@ impl<'a> EvalAccumulator<'a> {
             self.failure_reason = Some(format!("{unfinished} unfinished turn(s)"));
         }
 
-        let duration_ms = match (self.first_timestamp_ms, self.last_timestamp_ms) {
-            (Some(first), Some(last)) if last >= first => Some((last - first) as u64),
-            _ => None,
-        };
+        let duration_ms = self
+            .timestamp_bounds_ms
+            .map(|(first, last)| last.abs_diff(first));
 
         EvalReport {
             journal_path,
@@ -272,6 +266,16 @@ mod tests {
             MessageRole, TokenUsage,
         },
     };
+
+    #[test]
+    fn duration_spans_the_full_signed_timestamp_range() {
+        let report = EvalAccumulator {
+            timestamp_bounds_ms: Some((i64::MIN, i64::MAX)),
+            ..EvalAccumulator::default()
+        }
+        .finish(PathBuf::new());
+        assert_eq!(report.duration_ms, Some(u64::MAX));
+    }
 
     #[tokio::test]
     async fn report_uses_canonical_journal_records() {

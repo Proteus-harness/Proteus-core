@@ -5,7 +5,7 @@ use proteus_contracts::app_protocol::settings::{
     SessionSetting, SessionSettingChoice, SessionSettingControl, SessionSettingUpdate,
 };
 
-use super::model_selection::{ModelOption, SelectionSummary, selection_summary};
+use super::model_selection::{SelectionSummary, selection_summary};
 use super::session_selection::SelectionUpdate;
 use crate::core::{RuntimeRegistry, SessionStore};
 use crate::domain::{ModelRef, PermissionMode, ReasoningConfig};
@@ -74,28 +74,30 @@ pub(super) fn render(
     reasoning: &ReasoningConfig,
     summary: &SelectionSummary,
 ) -> Vec<SessionSetting> {
+    let active_name = active.as_ref().map(|model| model.model.as_str());
     render_selection(
         mode,
-        active,
-        reasoning,
+        active_name,
+        reasoning.effort.as_deref(),
         summary
             .models
             .iter()
-            .filter(|model| model_visible(model, active))
+            .filter(|model| model_visible(&model.name, model.hidden, active_name))
             .map(|model| choice(&model.name, &model.label, model.description.clone())),
         &summary.efforts,
         summary.error.is_some(),
     )
 }
 
-fn model_visible(model: &ModelOption, active: &Option<ModelRef>) -> bool {
-    !model.hidden || Some(model.name.as_str()) == active.as_ref().map(|model| model.model.as_str())
+// A hidden model stays selectable only while it is the active model.
+fn model_visible(name: &str, hidden: bool, active_name: Option<&str>) -> bool {
+    !hidden || Some(name) == active_name
 }
 
 fn render_selection(
     mode: PermissionMode,
-    active: &Option<ModelRef>,
-    reasoning: &ReasoningConfig,
+    active_name: Option<&str>,
+    effort: Option<&str>,
     models: impl Iterator<Item = SessionSettingChoice>,
     effort_options: &[String],
     catalog_failed: bool,
@@ -137,7 +139,7 @@ fn render_selection(
             "model",
             "Model",
             "model",
-            active.as_ref().map(|m| m.model.clone()).unwrap_or_default(),
+            active_name.unwrap_or_default().to_owned(),
             choices,
         ));
     }
@@ -157,9 +159,7 @@ fn render_selection(
             "reasoning_effort",
             "Reasoning",
             "thought_level",
-            reasoning
-                .effort
-                .as_deref()
+            effort
                 .map(|effort| format!("effort:{effort}"))
                 .unwrap_or_else(|| DEFAULT_EFFORT.into()),
             efforts,
@@ -222,11 +222,11 @@ async fn provider_settings(
         return Ok(Vec::new());
     };
     let options = registry.model_session_options(model)?;
-    if options.is_empty() {
+    let Some(mut chosen) =
+        crate::core::model_session_options::effective(store, model, &options).await?
+    else {
         return Ok(Vec::new());
-    }
-    let stored = crate::core::model_session_options::read(store).await?;
-    let mut chosen = stored.effective(model, &options);
+    };
     Ok(options
         .into_iter()
         .map(|option| {
@@ -271,14 +271,15 @@ impl super::AppServerHandle {
             &reasoning,
             catalog,
         );
+        let active_name = active.as_ref().map(|model| model.model.as_str());
         let settings = render_selection(
             mode,
-            &active,
-            &reasoning,
+            active_name,
+            reasoning.effort.as_deref(),
             summary
                 .models
                 .into_iter()
-                .filter(|model| model_visible(model, &active))
+                .filter(|model| model_visible(&model.name, model.hidden, active_name))
                 .map(|model| choice(model.name, model.label, model.description)),
             &summary.efforts,
             summary.error.is_some(),
@@ -359,7 +360,8 @@ impl super::AppServerHandle {
                 if update.id == "model" {
                     let available = match &catalog {
                         Some(catalog) => catalog.models.iter().any(|entry| {
-                            entry.id == value && (!entry.hidden || entry.id == active.model)
+                            entry.id == value
+                                && model_visible(&entry.id, entry.hidden, Some(&active.model))
                         }),
                         None => snapshot
                             .assembly_plan

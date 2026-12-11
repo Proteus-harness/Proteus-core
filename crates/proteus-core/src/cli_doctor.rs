@@ -62,12 +62,7 @@ pub(crate) async fn run_doctor(
         }
     };
 
-    let plan = match AssemblyPlan::resolve(
-        config.clone(),
-        effective_config,
-        cwd.to_path_buf(),
-        &catalog,
-    ) {
+    let plan = match AssemblyPlan::resolve(config, effective_config, cwd.to_path_buf(), &catalog) {
         Ok(plan) => plan,
         Err(error) => {
             findings.error(format!("assembly plan: {error:#}"));
@@ -76,14 +71,15 @@ pub(crate) async fn run_doctor(
         }
     };
 
+    let config = plan.config();
     check_assembly_plan(&mut findings, &plan);
-    check_model_config(&mut findings, &config);
-    check_external_commands(&mut findings, &config, cwd);
-    check_runtime_limits(&mut findings, &config);
-    check_filesystem_paths(&mut findings, &config, cwd, effective_config);
+    check_model_config(&mut findings, config);
+    check_external_commands(&mut findings, config, cwd);
+    check_runtime_limits(&mut findings, config);
+    check_filesystem_paths(&mut findings, config, cwd, effective_config);
     session_storage::check_session_storage(
         &mut findings,
-        &config,
+        config,
         effective_config,
         cwd,
         session_scope,
@@ -93,7 +89,7 @@ pub(crate) async fn run_doctor(
         match super::build_tool_registry_for_listing(&plan, &catalog) {
             Ok(registry) => {
                 findings.ok(format!("tool registry: {} tools", registry.iter().len()));
-                check_module_config_tool_references(&mut findings, &config, &registry);
+                check_module_config_tool_references(&mut findings, config, &registry);
             }
             Err(error) => findings.error(format!("tool registry failed: {error:#}")),
         }

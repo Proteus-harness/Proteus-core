@@ -1,5 +1,20 @@
 use super::*;
 
+// The previous value is about to be replaced; move its formatting rather than copying it.
+pub(super) fn assign_toml_field(
+    table: &mut dyn toml_edit::TableLike,
+    key: &str,
+    mut next: toml_edit::Item,
+) {
+    if let (Some(old), Some(next)) = (
+        table.get_mut(key).and_then(toml_edit::Item::as_value_mut),
+        next.as_value_mut(),
+    ) {
+        *next.decor_mut() = std::mem::take(old.decor_mut());
+    }
+    table.insert(key, next);
+}
+
 async fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     use tokio::io::AsyncWriteExt;
     let temporary = path.with_file_name(format!(
@@ -34,7 +49,7 @@ pub(in crate::app_server) fn config_builder_target_path(
     let path = config_path?;
     let selection = crate::core::config_selection(path).ok()?;
     let physical = crate::core::physical_config_path(path);
-    let mut target = if physical.is_dir() {
+    let target = if physical.is_dir() {
         if !selection.is_empty() {
             return None;
         }
@@ -42,10 +57,7 @@ pub(in crate::app_server) fn config_builder_target_path(
     } else {
         std::fs::canonicalize(&physical).unwrap_or(physical)
     };
-    for role in selection {
-        target = crate::core::config_reference(&target, &role).ok()?;
-    }
-    Some(target)
+    crate::core::with_config_selection(target, selection).ok()
 }
 
 #[derive(serde::Serialize)]
@@ -69,11 +81,11 @@ fn module_config_toml_document(
 }
 
 /// Initial source must retain file references, not their resolved runtime text.
-fn initial_profile_source(config: &AppConfig) -> AppConfig {
-    let mut source = config.clone();
-    for entry in &mut source.instructions {
-        if entry.file.is_some() {
-            entry.text = None;
+fn initial_profile_source(config: &AppConfig) -> std::borrow::Cow<'_, AppConfig> {
+    let mut source = std::borrow::Cow::Borrowed(config);
+    for (index, entry) in config.instructions.iter().enumerate() {
+        if entry.file.is_some() && entry.text.is_some() {
+            source.to_mut().instructions[index].text = None;
         }
     }
     source
@@ -116,7 +128,7 @@ pub(super) async fn persist_config_builder_with_components(
     };
     let mut outer = None;
     if !selection.is_empty() {
-        let selected = super::inline_source::selected_toml_document(&mut doc, &selection)?;
+        let selected = super::inline_source::take_selected_toml_document(&mut doc, &selection)?;
         outer = Some(doc);
         doc = selected;
     }
@@ -138,8 +150,11 @@ pub(super) async fn persist_config_builder_with_components(
         !selection.is_empty(),
         AppConfig::inherited_model_choice_key(path)?,
     )?;
-    super::models::toml_roles(&mut doc, config, baseline.as_ref())?;
-    super::behaviors::toml(&mut doc, config, baseline.as_ref())?;
+    super::models::toml_roles(
+        &mut doc,
+        super::models::changed_roles(config, baseline.as_ref()),
+    )?;
+    super::behaviors::toml(&mut doc, &config.modes, baseline.as_ref().map(|b| &b.modes))?;
     if doc
         .get("permissions")
         .is_none_or(|item| !item.is_table_like())
@@ -334,8 +349,11 @@ async fn persist_json_profile(
         !selection.is_empty(),
         AppConfig::inherited_model_choice_key(path)?,
     )?;
-    super::models::json_roles(root, config, baseline.as_ref())?;
-    super::behaviors::json(root, config, baseline.as_ref())?;
+    super::models::json_roles(
+        root,
+        super::models::changed_roles(config, baseline.as_ref()),
+    )?;
+    super::behaviors::json(root, &config.modes, baseline.as_ref().map(|b| &b.modes))?;
     let preserve_model_settings =
         !selection.is_empty() && model_settings_unchanged(config, baseline.as_ref());
     let local_model_settings = preserve_model_settings
@@ -434,51 +452,85 @@ fn model_source_changed(config: &AppConfig, baseline: Option<&AppConfig>) -> (bo
     )
 }
 
+// JSON and TOML encode the same source-selection rules. Keep the writers
+// responsible for syntax, not for choosing between current and legacy keys.
+struct ModelSourceKeys<'a> {
+    remove_legacy: bool,
+    presets: Option<&'static str>,
+    choice: Option<&'a str>,
+}
+
+fn model_source_keys<'a>(
+    inherited: Option<&'a str>,
+    choice: Option<&str>,
+    has: impl Fn(&str) -> bool,
+    (choice_changed, presets_changed): (bool, bool),
+    inline: bool,
+) -> Result<ModelSourceKeys<'a>> {
+    if let Some(key) = inherited {
+        // An additive include wrapper can change its choice, but cannot
+        // remove a parent's choice or replace its catalogue.
+        anyhow::ensure!(
+            !presets_changed,
+            "edit the included model catalogue at its owning source"
+        );
+        anyhow::ensure!(
+            !choice_changed || choice.is_some(),
+            "cannot remove an inherited model selection from an additive include wrapper"
+        );
+        return Ok(ModelSourceKeys {
+            remove_legacy: false,
+            presets: None,
+            choice: choice_changed.then_some(key),
+        });
+    }
+    let has_model = has("model");
+    let has_choice = has_model || has("active_provider");
+    let has_providers = has("providers");
+    let named = has_model
+        || has("models")
+        || (!has_choice && !has_providers && (choice_changed || presets_changed));
+    let (presets_key, choice_key) = if named {
+        ("models", "model")
+    } else {
+        ("providers", "active_provider")
+    };
+    Ok(ModelSourceKeys {
+        remove_legacy: named,
+        presets: (presets_changed || (named && has_providers)).then_some(presets_key),
+        // An unrelated inline save must not pin its inherited model.
+        choice: (has_choice || choice_changed || !inline).then_some(choice_key),
+    })
+}
+
 fn persist_toml_model_source(
     document: &mut toml_edit::DocumentMut,
     config: &AppConfig,
     baseline: Option<&AppConfig>,
-    (choice_changed, presets_changed): (bool, bool),
+    changes: (bool, bool),
     inline: bool,
     inherited_choice: Option<&str>,
 ) -> Result<()> {
     let choice = super::models::source_choice(config);
-    if let Some(key) = inherited_choice {
-        validate_inherited_model_edit(config, choice_changed, presets_changed)?;
-        if choice_changed {
-            document[key] = toml_edit::value(choice.as_ref().unwrap().clone());
-        }
-        return Ok(());
-    }
-    let named = document.get("models").is_some() || document.get("model").is_some();
-    let had_providers = document.get("providers").is_some();
-    // Unrelated edits must not turn the loader's inherited bootstrap choice
-    // into a permanently pinned child model.
-    let source_has_choice =
-        document.get("model").is_some() || document.get("active_provider").is_some();
-    if named || (!source_has_choice && !had_providers && (choice_changed || presets_changed)) {
+    let keys = model_source_keys(
+        inherited_choice,
+        choice,
+        |key| document.get(key).is_some(),
+        changes,
+        inline,
+    )?;
+    if keys.remove_legacy {
         document.remove("active_provider");
         document.remove("providers");
-        if presets_changed || had_providers {
-            super::models::toml_presets(document, "models", config, baseline)?;
-        }
-        if source_has_choice || choice_changed || !inline {
-            if let Some(name) = &choice {
-                document["model"] = toml_edit::value(name.clone());
-            } else {
-                document.remove("model");
-            }
-        }
-    } else {
-        if presets_changed {
-            super::models::toml_presets(document, "providers", config, baseline)?;
-        }
-        if source_has_choice || choice_changed || !inline {
-            if let Some(name) = &choice {
-                document["active_provider"] = toml_edit::value(name.clone());
-            } else {
-                document.remove("active_provider");
-            }
+    }
+    if let Some(key) = keys.presets {
+        super::models::toml_presets(document, key, config, baseline)?;
+    }
+    if let Some(key) = keys.choice {
+        if let Some(name) = choice {
+            document[key] = toml_edit::value(name);
+        } else {
+            document.remove(key);
         }
     }
     Ok(())
@@ -488,64 +540,31 @@ fn persist_json_model_source(
     source: &mut serde_json::Map<String, Value>,
     config: &AppConfig,
     baseline: Option<&AppConfig>,
-    (choice_changed, presets_changed): (bool, bool),
+    changes: (bool, bool),
     inline: bool,
     inherited_choice: Option<&str>,
 ) -> Result<()> {
     let choice = super::models::source_choice(config);
-    if let Some(key) = inherited_choice {
-        validate_inherited_model_edit(config, choice_changed, presets_changed)?;
-        if choice_changed {
-            source.insert(key.into(), Value::String(choice.as_ref().unwrap().clone()));
-        }
-        return Ok(());
-    }
-    let source_has_choice = source.contains_key("model") || source.contains_key("active_provider");
-    let named = source.contains_key("models") || source.contains_key("model");
-    let had_providers = source.contains_key("providers");
-    if named || (!source_has_choice && !had_providers && (choice_changed || presets_changed)) {
+    let keys = model_source_keys(
+        inherited_choice,
+        choice,
+        |key| source.contains_key(key),
+        changes,
+        inline,
+    )?;
+    if keys.remove_legacy {
         source.remove("active_provider");
         source.remove("providers");
-        if presets_changed || had_providers {
-            super::models::json_presets(source, "models", config, baseline)?;
-        }
-        if source_has_choice || choice_changed || !inline {
-            if let Some(name) = &choice {
-                source.insert("model".into(), Value::String(name.clone()));
-            } else {
-                source.remove("model");
-            }
-        }
-    } else {
-        if presets_changed {
-            super::models::json_presets(source, "providers", config, baseline)?;
-        }
-        if source_has_choice || choice_changed || !inline {
-            if let Some(name) = &choice {
-                source.insert("active_provider".into(), Value::String(name.clone()));
-            } else {
-                source.remove("active_provider");
-            }
+    }
+    if let Some(key) = keys.presets {
+        super::models::json_presets(source, key, config, baseline)?;
+    }
+    if let Some(key) = keys.choice {
+        if let Some(name) = choice {
+            source.insert(key.into(), Value::String(name.to_owned()));
+        } else {
+            source.remove(key);
         }
     }
-    Ok(())
-}
-
-// An additive wrapper cannot delete an inherited selection or safely replace a
-// catalogue's representation. Reject these edits before any atomic_write rather
-// than publish source which normalizes differently (or cannot be reloaded).
-fn validate_inherited_model_edit(
-    config: &AppConfig,
-    choice_changed: bool,
-    presets_changed: bool,
-) -> Result<()> {
-    anyhow::ensure!(
-        !presets_changed,
-        "edit the included model catalogue at its owning source"
-    );
-    anyhow::ensure!(
-        !choice_changed || super::models::source_choice(config).is_some(),
-        "cannot remove an inherited model selection from an additive include wrapper"
-    );
     Ok(())
 }

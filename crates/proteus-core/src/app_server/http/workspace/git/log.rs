@@ -97,13 +97,7 @@ pub(crate) fn log_json(root: &Path, query: LogQuery) -> Result<Bytes> {
     let output = run(root, &args)?.checked_or_truncated("log")?;
     // Stopped at the output cap: whatever was not read is still to come.
     result.has_more = output.truncated;
-    let mut text = match String::from_utf8(output.bytes) {
-        Ok(text) => text,
-        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
-    };
-    // The borrowed fields keep this buffer alive through encoding, so release
-    // any spare capacity from Git's bounded read first.
-    text.shrink_to_fit();
+    let text = super::compact_display_text(output.bytes);
     for [hash, short, parents, author, email, time, refs, summary] in log_records(&text) {
         if result.entries.len() == query.limit {
             result.has_more = true;

@@ -120,29 +120,27 @@ pub(super) async fn inactive_model_options(
     }
     // Restore configured provider order, not the order of individual model rows.
     completed.sort_unstable_by_key(|(provider, _, _)| *provider);
-    let mut options = Vec::new();
-    for result in completed {
-        match result {
-            (provider, _, Some(catalog)) => {
-                options.extend(discovered_options(provider, catalog));
-            }
-            (provider, configured, None) => options.extend(
-                configured
-                    .into_iter()
-                    .map(|model| configured_option(provider, model)),
-            ),
-        }
-    }
-    options
+    resolved_inactive_options(completed)
 }
 
 pub(super) fn cached_inactive_model_options(
     groups: ConfiguredModelGroups<'_>,
     mut last_catalog: impl FnMut(&str) -> Option<ModelCatalog>,
 ) -> Vec<ModelOption> {
+    resolved_inactive_options(
+        groups
+            .into_iter()
+            .map(|(provider, models)| (provider, models, last_catalog(provider))),
+    )
+}
+
+// An empty catalog is authoritative. Only an absent catalog falls back to configured models.
+fn resolved_inactive_options<'a>(
+    groups: impl IntoIterator<Item = (&'a str, Vec<&'a str>, Option<ModelCatalog>)>,
+) -> Vec<ModelOption> {
     let mut options = Vec::new();
-    for (provider, models) in groups {
-        match last_catalog(provider) {
+    for (provider, models, catalog) in groups {
+        match catalog {
             Some(catalog) => options.extend(discovered_options(provider, catalog)),
             None => options.extend(
                 models
