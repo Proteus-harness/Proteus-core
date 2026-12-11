@@ -65,13 +65,13 @@ env_allowlist = ["HOME", "XDG_DATA_HOME", "PATH", "OPENCODE_API_KEY", "HTTP_PROX
 
 [tools]
 enabled = ["read", "bash", "edit", "write"]
+mcp_servers = []
 
 [tools.owners]
 read = { component_id = "pi-runtime", module_id = "pi_tools" }
 bash = { component_id = "pi-runtime", module_id = "pi_tools" }
 edit = { component_id = "pi-runtime", module_id = "pi_tools" }
 write = { component_id = "pi-runtime", module_id = "pi_tools" }
-mcp_servers = []
 
 [permissions]
 mode = "normal"

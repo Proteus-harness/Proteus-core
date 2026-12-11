@@ -261,7 +261,9 @@ fn workspace_git_commit_log_branches_and_checkout() {
     let first = json(workspace_git::commit(root, "  first\n", CommitOptions::default()).unwrap());
     assert_eq!(first["commit"]["summary"], "first");
     assert_eq!(first["changes"]["entries"], json!([]));
-    assert_eq!(first["changes"]["head"], first["commit"]);
+    let mut expected_head = first["commit"].clone();
+    expected_head["hash"] = json!(git(root, &["rev-parse", "HEAD"]).trim());
+    assert_eq!(first["changes"]["head"], expected_head);
     let amended = json(
         workspace_git::commit(
             root,

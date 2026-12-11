@@ -49,6 +49,7 @@ env_allowlist = ["HOME", "XDG_DATA_HOME", "PATH", "OPENCODE_API_KEY", "HTTP_PROX
 
 [tools]
 enabled = ["read", "write", "edit", "patch", "shell", "glob", "grep"]
+mcp_servers = []
 
 [tools.owners]
 read = { component_id = "opencode-runtime", module_id = "opencode_tools" }
@@ -58,7 +59,6 @@ patch = { component_id = "opencode-runtime", module_id = "opencode_tools" }
 shell = { component_id = "opencode-runtime", module_id = "opencode_tools" }
 glob = { component_id = "opencode-runtime", module_id = "opencode_tools" }
 grep = { component_id = "opencode-runtime", module_id = "opencode_tools" }
-mcp_servers = []
 
 [permissions]
 mode = "normal"

@@ -263,6 +263,15 @@ async fn unsupported_methods_content_and_modes_fail_without_inference() {
         )
         .await;
     assert_eq!(client.response(6).await.0["error"]["code"], -32602);
+    assert!(
+        proteus_core::core::list_workspace_session_summaries(
+            session_storage_fixture::storage(std::path::Path::new(".")),
+            client.dir.path(),
+            &client.cwd
+        )
+        .unwrap()
+        .is_empty()
+    );
     client
         .request(
             7,
@@ -274,15 +283,8 @@ async fn unsupported_methods_content_and_modes_fail_without_inference() {
     assert!(response.get("result").is_some());
     assert_eq!(updates[0]["params"]["update"]["currentModeId"], "plan");
     client.close().await;
-    assert!(
-        proteus_core::core::list_workspace_session_summaries(
-            session_storage_fixture::storage(std::path::Path::new(".")),
-            client.dir.path(),
-            &client.cwd
-        )
-        .unwrap()
-        .is_empty()
-    );
+    // The valid mode override persists session metadata without starting a turn.
+    assert!(client.store(&session).load_records().unwrap().is_empty());
 }
 
 #[tokio::test]
