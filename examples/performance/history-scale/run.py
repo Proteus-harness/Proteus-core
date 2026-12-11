@@ -108,7 +108,8 @@ def measurement_source_hashes(mode):
     # offline analyzers/tests. The binary identities are recorded separately.
     names = ['run.py', 'fixtures.py', 'journal.py', 'verify.py', 'measurement.py',
              'active.py', 'launcher.py', '../common/proc_sampler.py']
-    names += ['ui_probe.py', '../multi-agent/driver.rs'] if mode == 'agent-control' else ['resume_idle.py']
+    names += (['ui_probe.py', '../multi-agent/driver.rs'] if mode == 'agent-control'
+              else ['resume_idle.py', 'display_head.py'])
     paths = sorted((HERE / name).resolve() for name in names)
     return {str(path.relative_to(ROOT)): digest(path) for path in paths}
 

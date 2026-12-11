@@ -188,6 +188,7 @@ def prepare_case(args, fixtures, case, rows):
                                    source_seed=str(source["seed_summary"]),
                                    canonical_files=source["canonical_files"],
                                    session_id=seed["session_id"], tail=seed["tail"], rows=rows,
+                                   seed_compacted=seed.get("seed_compaction") is not None,
                                    model_history_rows=seed.get("model_history_rows", rows))
         if getattr(args, "restart_head", None):
             # The typed fixture has only history mutations plus optional request/response pairs.

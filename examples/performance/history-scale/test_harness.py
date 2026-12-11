@@ -333,6 +333,25 @@ class PreservationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_snapshot(current, entry)
 
+    def test_compacted_snapshot_checks_the_notice_and_the_preceding_page_tail(self):
+        messages = [dict(message_id=f"message-{i}", text=f"row {i}") for i in range(100)]
+        entry = dict(session_id="seed", rows=100, seed_compacted=True, tail=messages[-50:])
+        notice = dict(role="system", text="Контекст автоматически сжат", message_id=None)
+        for count in (49, 100):
+            page = [*messages[-count:], notice]
+            snapshot = dict(session_id="seed", transcript=page, history=dict(before=100-count))
+            self.assertEqual(check_snapshot(snapshot, entry)["total_messages"], 101)
+            for wrong in (dict(notice, role="user"), dict(notice, message_id="fake"), dict(notice, text="")):
+                page[-1] = wrong
+                with self.assertRaises(ValueError):
+                    check_snapshot(snapshot, entry)
+            page[-1] = notice
+            page[-2] = dict(page[-2], message_id="wrong")
+            with self.assertRaises(ValueError):
+                check_snapshot(snapshot, entry)
+        with self.assertRaises(ValueError):
+            check_snapshot(dict(session_id="seed", transcript=messages), entry)
+
     def test_seed_preservation_active_requests_and_negative_controls(self):
         with tempfile.TemporaryDirectory() as temporary:
             session = Path(temporary)

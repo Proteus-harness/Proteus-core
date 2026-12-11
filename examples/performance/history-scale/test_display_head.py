@@ -50,6 +50,18 @@ class DisplayHeadTests(unittest.TestCase):
         self.assertNotIn("secret",json.dumps(receipt))
         self.assertNotIn(self.tmp.name,json.dumps(receipt))
 
+    def test_compacted_head_checks_model_and_transcript_lengths_independently(self):
+        self.entry.update(seed_compacted=True, model_history_rows=10)
+        self.value["summary"]["message_count"] = 10
+        self.value["conversation"]["rows"] = 10
+        self.value["transcript"]["rows"] = 13
+        self.save()
+        self.assertEqual(self.read()["status"], "published_head")
+        for section, field in (("summary", "message_count"), ("conversation", "rows"), ("transcript", "rows")):
+            with self.subTest(section=section), patch.dict(self.value[section], {field: 12}):
+                self.save()
+                self.assertEqual(self.read()["status"], "unverified")
+
     def test_validly_retagged_wrong_seed_source_revision_or_shape_rejected(self):
         self.save()
         for obj,key,wrong in ((self.doc["source"],"content_sha256","b"*64),

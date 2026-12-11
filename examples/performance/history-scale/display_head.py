@@ -37,6 +37,9 @@ def display_head(entry, workspace):
         revision = source["revision"]
         key = json.loads(source["session"]["key"], object_pairs_hook=_unique)
         summary = value["summary"]
+        compacted = entry.get("seed_compacted", False)
+        model_rows = entry["model_history_rows"] if compacted else entry["rows"]
+        transcript_rows = entry["rows"] + int(compacted)
         if (source["session"]["session_id"] != entry["session_id"] or key.get("version") != 1
                 or key["path"] != entry["session_dir"] or key["workspace"] != workspace
                 or key["parent_session_id"] is not None
@@ -47,8 +50,9 @@ def display_head(entry, workspace):
                 or type(value["revision"]) is not int or value["revision"] != revision["history_revision"]
                 or summary["session_id"] != entry["session_id"] or summary["session_dir"] != key["path"]
                 or summary["workspace_path"] != workspace or summary.get("parent_session_id") is not None
-                or any(type(n) is not int or n != entry["rows"] for n in
-                       (summary["message_count"], value["conversation"]["rows"], value["transcript"]["rows"]))
+                or any(type(n) is not int or n != model_rows for n in
+                       (summary["message_count"], value["conversation"]["rows"]))
+                or type(value["transcript"]["rows"]) is not int or value["transcript"]["rows"] != transcript_rows
                 or value["usage"]["session_id"] != entry["session_id"]):
             return receipt
         encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()

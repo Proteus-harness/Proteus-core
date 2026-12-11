@@ -23,6 +23,7 @@ class SourceReceiptTests(unittest.TestCase):
             with patch.object(run, 'HERE', here), patch.object(run, 'ROOT', root):
                 base = run.measurement_source_hashes('resume-idle')
                 self.assertEqual(base[key], run.digest(sampler))
+                self.assertIn('examples/performance/history-scale/display_head.py', base)
                 for name in ('test_source_receipt.py', 'clone_read.py', 'idle_timeline.py'):
                     (here/name).write_text('unrelated change')
                 self.assertEqual(run.measurement_source_hashes('resume-idle'), base)
