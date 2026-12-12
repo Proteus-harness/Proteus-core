@@ -180,3 +180,6 @@ async fn cancel_during_coordination_does_not_dispatch_a_child() {
     );
     assert!(!root.path().join("workspace/child-order").exists());
 }
+
+#[path = "agent_coordination/detached.rs"]
+mod detached;

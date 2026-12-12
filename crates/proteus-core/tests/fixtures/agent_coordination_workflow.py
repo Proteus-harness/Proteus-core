@@ -1,6 +1,7 @@
 """Ordinary process Workflow batch and child overlap probe."""
 
 import json
+import os
 import sys
 import time
 import uuid
@@ -47,7 +48,7 @@ def child(task):
 def parent(context, task):
     calls = [
         {
-            "id": label,
+            "id": str(uuid.uuid4()),
             "name": "task",
             "args": {"agent_type": "probe", "description": "test child", "prompt": label},
             "surface": "function",
@@ -56,13 +57,30 @@ def parent(context, task):
         for label in ("first", "second")
     ]
     results = context.host_call("host.tools.execute_batch", {"task": task, "calls": calls})
-    return json.dumps([[result["call_id"], result["ok"], result["output"]] for result in results])
+    labels = {call["id"]: call["args"]["prompt"] for call in calls}
+    return json.dumps([[labels[result["call_id"]], result["ok"],
+                        result["output"] if result["ok"] else result["error"]] for result in results])
 
 
 def invoke(context, method, params):
     if method != "run":
         raise ProtocolError("unexpected method")
     task = params["task"]
+    if fixture_role == "detached":
+        runtime = params["runtime"]
+        if runtime["conversation"] is not None or params["history"]:
+            raise ProtocolError("detached child received a conversation")
+        workspace = Path(task["cwd"])
+        execution_id = str(uuid.UUID(runtime["execution_id"]))
+        with (workspace / "child-executions").open("a", encoding="utf-8") as output:
+            output.write(json.dumps([task["text"], execution_id]) + "\n")
+        if task["text"] == "first" and (workspace / "lose-first-reply").exists():
+            (workspace / "lose-first-reply").unlink()
+            os._exit(24)
+        return {"status": "success", "result": {
+            "output": {"text": child(task), "metadata": None}, "new_messages": [],
+            "history_replacement": None, "compactions": [],
+        }}
     text = child(task) if fixture_role == "child" else parent(context, task)
     output = {"text": text, "metadata": None}
     context.host_call("host.events.emit", {"event": {"TurnFinished": {"output": output}}})

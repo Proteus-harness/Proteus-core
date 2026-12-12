@@ -298,6 +298,27 @@ Core проверяет пригодность ролей до вызова мо
 Проверка прав каждого инструмента, лимиты выполняемых задач и порядок
 результатов принадлежат Core.
 
+Пакет [small-batches](https://github.com/Proteus-harness/Proteus-modules/tree/main/agent_coordination/small-batches)
+предоставляет экспорт `agent_coordination/small_batches`. Выберите
+`coordinator = "small_batches"` в `[agent_control]`. В группе до четырёх
+допущенных задач он сохраняет параллельный запуск, более крупные группы
+выполняются последовательно. Порог `max_parallel_batch` в
+`[module_config.agent_coordination.small_batches]` принимает значения от 1 до 64.
+
+Потеря ответа координатора приводит к последовательному запуску текущей
+группы. В следующей группе брокер может заново запустить процесс.
+При обрыве уже запущенного дочернего Workflow родитель получает сообщение
+о неподтверждённом выполнении. Его действия могут сохраниться, поэтому
+автоматического повтора нет. Завершённые соседние задачи сохраняют свои
+результаты. Новое задание получает собственный ID. Роль с
+`execution = "workflow"` работает без отдельного чата и не возобновляется
+по прежнему `task_id`.
+
+[Проверка смены пакета](../../crates/proteus-core/tests/agent_coordination/detached.rs)
+запускается с `PROTEUS_TEST_COORDINATOR_MODULE`, указывающим на собранный
+`proteus-small-batches-module`, командой
+`./scripts/test.py -p proteus-core --test agent_coordination -- --include-ignored`.
+
 ## AssemblyPlan И Живая Карта
 
 `AssemblyPlan` фиксирует model-facing `agent_control.surface`, но AgentControl
