@@ -5,6 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use proteus_module_protocol::UnaryProcessContract;
 use serde_json::{Map, Value};
 
 use super::reference::physical_source;
@@ -20,9 +21,26 @@ impl AppConfig {
         Self::load_observed(path, &mut ConfigInputs::default()).await
     }
 
+    /// Load typed implementation settings using additional host-provided
+    /// contracts. Pass the same list to ModuleCatalog::from_config_with_unary_families.
+    pub async fn load_with_unary_families(
+        path: Option<&Path>,
+        families: &[&'static UnaryProcessContract],
+    ) -> Result<Self> {
+        Self::load_observed_with_unary_families(path, &mut ConfigInputs::default(), families).await
+    }
+
     pub(crate) async fn load_observed(
         path: Option<&Path>,
         inputs: &mut ConfigInputs,
+    ) -> Result<Self> {
+        Self::load_observed_with_unary_families(path, inputs, &[]).await
+    }
+
+    async fn load_observed_with_unary_families(
+        path: Option<&Path>,
+        inputs: &mut ConfigInputs,
+        families: &[&'static UnaryProcessContract],
     ) -> Result<Self> {
         if let Some(path) = path {
             let path = expand_user_path(path);
@@ -47,7 +65,14 @@ impl AppConfig {
             (_, None) => false,
         };
         let config = if should_load {
-            Self::load_path(config_path.as_ref().expect("config path"), inputs).await?
+            Self::load_path_settings(
+                config_path.as_ref().expect("config path"),
+                inputs,
+                None,
+                None,
+                families,
+            )
+            .await?
         } else {
             Self::default()
         };
@@ -130,10 +155,6 @@ impl AppConfig {
         })
     }
 
-    async fn load_path(path: &Path, inputs: &mut ConfigInputs) -> Result<Self> {
-        Self::load_path_settings(path, inputs, None, None).await
-    }
-
     /// Validate a model proposal through the same source normalizer as loading,
     /// without writing a temporary file or publishing runtime state.
     pub(crate) async fn load_with_settings_edits(
@@ -145,7 +166,7 @@ impl AppConfig {
             .await?
             .context("config path is unavailable")?;
         let mut inputs = ConfigInputs::default();
-        Self::load_path_settings(&resolved, &mut inputs, edits, modes)
+        Self::load_path_settings(&resolved, &mut inputs, edits, modes, &[])
             .await?
             .with_resolved_instructions(Some(&resolved), &mut inputs)
             .await
@@ -156,6 +177,7 @@ impl AppConfig {
         inputs: &mut ConfigInputs,
         edits: Option<&super::ModelSourceEdits>,
         modes: Option<&BTreeMap<String, crate::domain::BehaviorModeDefinition>>,
+        families: &[&'static UnaryProcessContract],
     ) -> Result<Self> {
         let selection = config_selection(path)?;
         let physical = physical_config_path(path);
@@ -242,7 +264,7 @@ impl AppConfig {
         let source = std::path::absolute(&physical)
             .context("failed to make inline agent source path absolute")?;
         let source = with_config_selection(source, &selection)?;
-        normalize_inline_configs(&mut value, &source, metadata.is_file(), inputs).await?;
+        normalize_inline_configs(&mut value, &source, metadata.is_file(), inputs, families).await?;
         let mut config: Self = serde_json::from_value(value).with_context(|| {
             format!(
                 "failed to build config from {source_kind} {}",
@@ -263,7 +285,7 @@ impl AppConfig {
         config.model_source.choice = Some(source_choice);
         config.model_source.resolved_choice = config.active_provider.clone();
         config.model_source.choice_writable = choice_writable;
-        config.validate_semantics()?;
+        config.validate_with_unary_families(families)?;
         Ok(config)
     }
 
@@ -325,6 +347,7 @@ async fn normalize_inline_configs(
     source: &Path,
     file_source: bool,
     inputs: &mut ConfigInputs,
+    families: &[&'static UnaryProcessContract],
 ) -> Result<()> {
     let Some(roles) = value
         .get_mut("agent_control")
@@ -350,11 +373,14 @@ async fn normalize_inline_configs(
             bail!("inline agent configs require a single config file");
         }
         let reference = config_reference(source, &name)?;
-        Box::pin(normalize_inline_configs(child, &reference, true, inputs)).await?;
+        Box::pin(normalize_inline_configs(
+            child, &reference, true, inputs, families,
+        ))
+        .await?;
         let config: AppConfig = serde_json::from_value(child.take())
             .with_context(|| format!("invalid inline config for agent role {name:?}"))?;
         config
-            .validate_semantics()
+            .validate_with_unary_families(families)
             .with_context(|| format!("invalid inline config for agent role {name:?}"))?;
         config
             .with_resolved_instructions(Some(&reference), inputs)

@@ -38,7 +38,7 @@ mod record_store_integration;
 ///
 /// Export identities are nested as `exports.<slot>.<module_id>` so config
 /// includes merge them as objects instead of replacing one descriptor array.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessComponentConfig {
     command: String,
@@ -71,7 +71,7 @@ pub struct ProcessComponentConfig {
 
 /// Per-export launch controls. Contract identity comes from the containing map
 /// keys; opaque implementation config remains in `module_config.<slot>.<id>`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessExportLaunchConfig {
     #[serde(default)]
@@ -426,6 +426,14 @@ impl ProcessComponentLauncher {
         self.binding.component_id()
     }
 
+    /// Project already-admitted metadata without starting a broker.
+    pub(crate) fn binding_for(
+        &self,
+        config: &ProcessComponentConfig,
+    ) -> Option<&ProcessComponentBinding> {
+        (&self.config == config).then_some(&self.binding)
+    }
+
     pub(crate) fn releases_when_idle(&self) -> bool {
         self.config.release_when_idle
     }
@@ -512,7 +520,18 @@ pub(crate) struct ProcessExportConfig {
 }
 
 impl ProcessExportConfig {
-    pub(super) fn model_catalog_key(&self, workspace: &Path) -> Result<[u8; 32]> {
+    pub(crate) fn binding_for(
+        &self,
+        config: &ProcessComponentConfig,
+    ) -> Option<&ProcessComponentBinding> {
+        self.launcher.binding_for(config)
+    }
+
+    pub(crate) fn authority(&self) -> Result<proteus_module_protocol::ProcessContractAuthority> {
+        self.launcher.binding.authority(&self.binding.export_ref())
+    }
+
+    pub(crate) fn execution_key(&self, workspace: &Path) -> Result<[u8; 32]> {
         let launch = &self.launcher.config;
         let spec = launch.process_spec(workspace)?;
         let bytes = serde_json::to_vec(&(

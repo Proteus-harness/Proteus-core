@@ -185,6 +185,7 @@ async fn registry_compaction_callbacks_use_configured_hooks_without_a_strong_ref
     let model_ref = config.model_ref();
     let registry = RuntimeRegistry {
         components: Arc::default(),
+        unary: Arc::default(),
         model_exports: Arc::default(),
         hook_subscriptions: Default::default(),
         hooks: vec![

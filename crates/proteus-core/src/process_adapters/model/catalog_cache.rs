@@ -77,7 +77,7 @@ impl ConnectionCatalog {
 
 impl ProcessExportConfig {
     fn catalog_entry(&self, workspace: &Path) -> Option<Entry> {
-        find_connection(&self.model_catalog_key(workspace).ok()?)
+        find_connection(&self.execution_key(workspace).ok()?)
     }
 
     pub(crate) fn cached_model_catalog(&self, workspace: &Path) -> Option<SharedCatalog> {
@@ -96,7 +96,7 @@ impl ProcessExportConfig {
 
     /// Disk data is enough to display choices but never counts as fresh discovery.
     pub(crate) fn preload_model_catalog(&self, workspace: &Path) {
-        let Ok(key) = self.model_catalog_key(workspace) else {
+        let Ok(key) = self.execution_key(workspace) else {
             return;
         };
         let Some(path) = snapshot_path(&key) else {
@@ -151,7 +151,7 @@ impl ProcessExportConfig {
         budget: Duration,
         refresh: bool,
     ) -> Result<CachedCatalog> {
-        let Ok(key) = self.model_catalog_key(workspace) else {
+        let Ok(key) = self.execution_key(workspace) else {
             return self
                 .fetch_model_catalog(workspace, timeout_ms, budget)
                 .await;

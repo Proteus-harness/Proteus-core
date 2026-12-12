@@ -115,10 +115,18 @@ impl AgentRuntimeBuilder {
         session_dir: impl Into<PathBuf>,
         thread_id: ThreadId,
     ) -> Result<Self> {
-        let storage = self.storage.clone().map_or_else(
-            || crate::core::configured_session_storage(&self.config, &self.cwd),
-            Ok,
-        )?;
+        let storage = match (
+            &self.storage,
+            &self.module_catalog,
+            self.config.modules.session_storage.as_deref(),
+        ) {
+            (Some(storage), _, _) => storage.clone(),
+            (None, Some(catalog), Some(id)) => {
+                catalog.build_bootstrap_storage(id, &self.config, &self.cwd)?
+            }
+            // The stock resolver rejects a missing selection before building any catalog.
+            (None, _, _) => crate::core::configured_session_storage(&self.config, &self.cwd)?,
+        };
         let session_store = SessionStore::open(storage, session_dir.into())?;
         Ok(self.resume_from_session_store(session_store, thread_id))
     }

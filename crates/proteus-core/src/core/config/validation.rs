@@ -1,5 +1,6 @@
 //! Source-independent profile rules shared by loading and edited configs.
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
+use proteus_module_protocol::{ProcessContractAuthority, UnaryProcessContract};
 
 use crate::core::core_slots::{CoreSlotSelection, core_slot_descriptor_by_id};
 
@@ -10,8 +11,25 @@ impl AppConfig {
     /// instructions. Loaded file instructions already carry both file and text;
     /// their source-shape checks belong to the loader, not this shared pass.
     pub(crate) fn validate_semantics(&self) -> Result<()> {
+        self.validate_with_unary_families(&[])
+    }
+
+    pub(crate) fn validate_with_unary_families(
+        &self,
+        families: &[&'static UnaryProcessContract],
+    ) -> Result<()> {
         self.selected_model_config()?;
-        self.validate_module_config_slots()?;
+        let authorities = crate::core::unary::authorities(self, families)?;
+        self.validate_module_config_slots(&authorities)?;
+        if let Some(settings) = &self.app_server.standalone_operations {
+            ensure!(
+                !settings.root.as_os_str().is_empty(),
+                "standalone operation root is empty"
+            );
+            if let Some(id) = settings.aggregate.component() {
+                self.require_unary_export(crate::standalone_operations::AGGREGATE_SLOT, id)?;
+            }
+        }
         self.modules.validate_hooks()?;
         self.validate_observers()?;
         if let Some(id) = &self.agent_control.coordinator
@@ -76,7 +94,19 @@ impl AppConfig {
         Ok(())
     }
 
-    fn validate_module_config_slots(&self) -> Result<()> {
+    fn require_unary_export(&self, slot: &str, id: &str) -> Result<()> {
+        ensure!(
+            !id.trim().is_empty()
+                && self
+                    .components
+                    .values()
+                    .any(|component| component.export(slot, id).is_some()),
+            "unknown unary export {slot}/{id}"
+        );
+        Ok(())
+    }
+
+    fn validate_module_config_slots(&self, authorities: &[ProcessContractAuthority]) -> Result<()> {
         for slot in self.module_config.keys() {
             if matches!(
                 slot.as_str(),
@@ -87,6 +117,17 @@ impl AppConfig {
                     | proteus_contracts::contracts::agent_coordination::SLOT
                     | proteus_contracts::contracts::domain_observer::DOMAIN_OBSERVER_SLOT
             ) {
+                continue;
+            }
+            if proteus_contracts::standard_process_authority::current_process_contract_authority(
+                slot,
+            )
+            .is_none()
+                && authorities.iter().any(|entry| entry.slot == slot)
+            {
+                for id in self.module_config[slot].keys() {
+                    self.require_unary_export(slot, id)?;
+                }
                 continue;
             }
             match core_slot_descriptor_by_id(slot) {

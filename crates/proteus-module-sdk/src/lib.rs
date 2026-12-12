@@ -11,6 +11,7 @@
 mod runtime;
 mod transport;
 
+pub mod aggregate;
 pub mod hosts;
 pub mod session_storage;
 pub mod tool;

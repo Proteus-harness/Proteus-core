@@ -1,6 +1,9 @@
 use std::{collections::HashMap, path::Path, sync::Arc};
 
 use anyhow::Result;
+use proteus_contracts::standard_process_authority::{
+    ProcessContractAuthority, current_process_contract_authority,
+};
 
 mod components;
 mod tools;
@@ -96,10 +99,25 @@ pub struct ModuleCatalog {
     entries: HashMap<(SlotId, String), ModuleEntry>,
     process_tools: Vec<ProcessExportConfig>,
     process_context_providers: Vec<ProcessExportConfig>,
+    pub(crate) unary: super::unary::UnaryExports,
     pub(crate) domain_observers: HashMap<String, ProcessExportConfig>,
     pub(crate) agent_coordinators: HashMap<String, ProcessExportConfig>,
     pub(crate) components: Vec<Arc<ProcessComponentLauncher>>,
     pub(crate) model_exports: HashMap<String, ProcessExportConfig>,
+}
+
+pub(super) fn standard_export_authority(
+    component_id: &str,
+    slot: &str,
+    module_id: &str,
+) -> Result<ProcessContractAuthority> {
+    current_process_contract_authority(slot)
+        .copied()
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "component {component_id:?} export {slot}/{module_id} targets an unsupported component slot"
+            )
+        })
 }
 
 impl ModuleCatalog {
@@ -108,6 +126,7 @@ impl ModuleCatalog {
             entries: HashMap::new(),
             process_tools: Vec::new(),
             process_context_providers: Vec::new(),
+            unary: Default::default(),
             domain_observers: HashMap::new(),
             agent_coordinators: HashMap::new(),
             components: Vec::new(),
@@ -131,8 +150,17 @@ impl ModuleCatalog {
     }
 
     pub fn from_config(config: &AppConfig) -> Result<Self> {
+        Self::from_config_with_unary_families(config, &[])
+    }
+
+    /// Extend a trusted Rust composition root. A profile cannot register
+    /// contracts, change an existing slot or opt into private worker modes.
+    pub fn from_config_with_unary_families(
+        config: &AppConfig,
+        families: &[&'static proteus_module_protocol::UnaryProcessContract],
+    ) -> Result<Self> {
         let mut catalog = Self::new();
-        catalog.register_process_components(config)?;
+        catalog.register_process_components(config, families)?;
         Ok(catalog)
     }
 
@@ -247,13 +275,24 @@ impl ModuleCatalog {
         let Some(id) = config.modules.session_storage.as_deref() else {
             return Ok(None);
         };
-        let catalog = Self::from_config(config)?;
+        Self::from_config(config)?
+            .build_bootstrap_storage(id, config, cwd)
+            .map(Some)
+    }
+
+    /// This only instantiates the selected store from this catalog's admitted declarations.
+    pub(super) fn build_bootstrap_storage(
+        &self,
+        id: &str,
+        config: &AppConfig,
+        cwd: &Path,
+    ) -> Result<Arc<dyn SessionStorage>> {
         let ctx = ModuleBuildContext {
             config,
             cwd,
             context_providers: &[],
         };
-        catalog.build_session_storage(id, &ctx).map(Some)
+        self.build_session_storage(id, &ctx)
     }
 
     pub fn build_session_storage(

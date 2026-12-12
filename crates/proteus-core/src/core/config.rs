@@ -604,9 +604,34 @@ pub struct StandaloneOperationsConfig {
     pub store_worker: Option<PathBuf>,
     #[serde(default)]
     pub storage: StandaloneStorage,
+    /// The selected built-in compute implementation or a typed process export.
+    #[serde(default, skip_serializing_if = "StandaloneAggregate::is_default")]
+    pub aggregate: StandaloneAggregate,
     /// Explicit ordered subscriptions by exact domain point and export ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub observers: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StandaloneAggregate {
+    #[default]
+    Fold,
+    Sorted,
+    Component(String),
+}
+
+impl StandaloneAggregate {
+    fn is_default(&self) -> bool {
+        matches!(self, Self::Fold)
+    }
+
+    pub(crate) fn component(&self) -> Option<&str> {
+        match self {
+            Self::Component(id) => Some(id),
+            Self::Fold | Self::Sorted => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]

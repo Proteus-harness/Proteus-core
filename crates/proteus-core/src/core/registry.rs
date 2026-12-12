@@ -34,6 +34,7 @@ mod tool_terminal_tests;
 pub struct RuntimeRegistry {
     // Immutable per registry generation, also retained by schema discovery tasks.
     components: Arc<[Arc<ProcessComponentLauncher>]>,
+    pub(super) unary: Arc<super::unary::UnaryExports>,
     model_exports: Arc<HashMap<String, ProcessExportConfig>>,
     pub hooks: Vec<(String, Arc<dyn crate::contracts::HookHandler>)>,
     hook_subscriptions: Arc<super::config::HookSubscriptions>,
@@ -442,6 +443,7 @@ impl RuntimeRegistry {
         }
         Ok(Self {
             components: catalog.components.into(),
+            unary: Arc::new(catalog.unary),
             model_exports: Arc::new(catalog.model_exports),
             session_storage,
             hooks,

@@ -1,4 +1,17 @@
+use proteus_module_protocol::{UnaryProcessContract, UnaryProcessFamily};
+use proteus_module_sdk::aggregate::Aggregate;
 use std::path::Path;
+
+pub(crate) const AGGREGATE_SLOT: &str = Aggregate::CONTRACT.authority().slot;
+
+/// Built-in application domains opt into only their own trusted contracts.
+pub(crate) fn families(config: &AppConfig) -> &'static [&'static UnaryProcessContract] {
+    if config.app_server.standalone_operations.is_some() {
+        &[Aggregate::CONTRACT]
+    } else {
+        &[]
+    }
+}
 
 use proteus_contracts::{
     aggregate_lab::AggregateCompleted,

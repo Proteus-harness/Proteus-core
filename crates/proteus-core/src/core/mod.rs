@@ -33,6 +33,8 @@ mod tool_terminal_binding;
 mod topology;
 pub(crate) use topology::{missing_enabled_tool_messages, runtime_managed_tool};
 mod topology_render;
+mod unary;
+pub use unary::UnaryProcessClient;
 mod user_input;
 pub(crate) mod workflow_host;
 
@@ -51,9 +53,9 @@ pub use config::{
     AppServerConfig, BehaviorSourceMetadata, ConfiguredMcpServerConfig, EventLogConfig,
     InstructionSourceConfig, ModelConfig, ModelSourceMetadata, ModulesConfig, PermissionsConfig,
     ProcessEnvironmentConfig, ProfileConfig, PromptCommandConfig, ProviderProfileConfig,
-    RuntimeConfig, SourceModelRole, StandaloneOperationsConfig, StandaloneStorage, ToolsConfig,
-    config_reference, config_selection, expand_user_path, physical_config_path,
-    selected_config_value_mut,
+    RuntimeConfig, SourceModelRole, StandaloneAggregate, StandaloneOperationsConfig,
+    StandaloneStorage, ToolsConfig, config_reference, config_selection, expand_user_path,
+    physical_config_path, selected_config_value_mut,
 };
 pub(crate) use config::{ConfigInputs, ModelSourceEdits, with_config_selection};
 pub use config_snapshot::{

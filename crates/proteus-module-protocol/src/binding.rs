@@ -147,7 +147,9 @@ impl ProcessComponentBinding {
         &self.exports
     }
 
-    pub(crate) fn admitted_exports(
+    /// The host-admitted metadata for each export, in binding order and
+    /// independent of worker startup or handshake acknowledgements.
+    pub fn admitted_exports(
         &self,
     ) -> impl Iterator<Item = (&ProcessExportBinding, ProcessContractAuthority)> {
         self.exports.iter().zip(self.authorities.iter().copied())

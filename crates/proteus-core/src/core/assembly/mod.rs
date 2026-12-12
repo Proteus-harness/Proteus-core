@@ -5,20 +5,18 @@ use std::{
 };
 
 use anyhow::{Result, bail};
-use proteus_contracts::{
-    contracts::{
-        agent_coordination::SLOT as AGENT_COORDINATION_SLOT, domain_observer::DOMAIN_OBSERVER_SLOT,
-    },
-    standard_process_authority::current_process_contract_authority,
+use proteus_contracts::contracts::{
+    agent_coordination::SLOT as AGENT_COORDINATION_SLOT, domain_observer::DOMAIN_OBSERVER_SLOT,
 };
 
 use crate::{
     core::{
         AppConfig, ModuleCatalog, ModuleCatalogEntrySummary, RuntimeRegistry, config_files,
-        core_slots::CORE_SLOT_DESCRIPTORS,
+        core_slots::CORE_SLOT_DESCRIPTORS, module_catalog::standard_export_authority,
     },
     domain::ModuleKind,
 };
+use proteus_module_protocol::ProcessContractAuthority;
 
 mod render;
 mod types;
@@ -141,7 +139,7 @@ impl AssemblyPlan {
         }
 
         let components = {
-            let (components, owners) = build_components(&config, &active_modules)?;
+            let (components, owners) = build_components(&config, &active_modules, catalog)?;
             for slot in &mut slots {
                 slot.component_id = owners.get(slot.id.as_str()).map(|&owner| owner.to_owned());
             }
@@ -310,69 +308,113 @@ fn known_catalog_entry<'a>(
 fn build_components<'a>(
     config: &'a AppConfig,
     active_modules: &BTreeMap<String, String>,
+    catalog: &ModuleCatalog,
 ) -> Result<(Vec<AssemblyComponentPlan>, BTreeMap<&'a str, &'a str>)> {
     let mut owners = BTreeMap::new();
     let components = config
         .components
         .iter()
         .map(|(component_id, component)| {
-            let exports = component
-                .exports()
-                .map(|(slot, module_id, _)| {
-                    let authority = current_process_contract_authority(slot).ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "component {component_id:?} export {slot}/{module_id} targets an unsupported component slot"
-                        )
-                    })?;
-                    let use_state = if active_modules
-                        .get(slot)
-                        .is_some_and(|selected| selected == module_id)
-                    {
-                        // Match the slot owner view: the last configured export wins.
-                        owners.insert(slot, component_id.as_str());
-                        AssemblyExportUse::Selected
-                    } else if slot == "hook" {
-                        if config.modules.hooks.iter().any(|id| id == module_id) {
-                            AssemblyExportUse::Included
-                        } else { AssemblyExportUse::Available }
-                    } else if slot == AGENT_COORDINATION_SLOT
-                        && config.agent_control.coordinator.as_deref() == Some(module_id)
-                    {
-                        AssemblyExportUse::Selected
-                    } else if slot == DOMAIN_OBSERVER_SLOT {
-                        if config.app_server.standalone_operations.as_ref().is_some_and(|settings| {
-                            settings.observers.values().any(|listeners| listeners.iter().any(|id| id == module_id))
-                        }) {
-                            AssemblyExportUse::Included
-                        } else {
-                            AssemblyExportUse::Available
-                        }
-                    } else if authority.composition
-                        == crate::contracts::ProcessModuleComposition::OrderedMany
+            // Catalog launchers retain BTreeMap component order. A caller
+            // may supply a different catalog for a declaration-only plan.
+            let binding = catalog
+                .components
+                .binary_search_by(|launcher| launcher.component_id().cmp(component_id))
+                .ok()
+                .and_then(|index| catalog.components[index].binding_for(component))
+                .or_else(|| catalog.unary.binding_for(component_id, component));
+            let mut project = |slot: &str, module_id: &str, authority: ProcessContractAuthority| {
+                let use_state = if active_modules
+                    .get(slot)
+                    .is_some_and(|selected| selected == module_id)
+                {
+                    // Match the slot owner view: the last configured export wins.
+                    owners.insert(authority.slot, component_id.as_str());
+                    AssemblyExportUse::Selected
+                } else if slot == "hook" {
+                    if config.modules.hooks.iter().any(|id| id == module_id) {
+                        AssemblyExportUse::Included
+                    } else {
+                        AssemblyExportUse::Available
+                    }
+                } else if slot == crate::standalone_operations::AGGREGATE_SLOT
+                    && config
+                        .app_server
+                        .standalone_operations
+                        .as_ref()
+                        .and_then(|settings| settings.aggregate.component())
+                        == Some(module_id)
+                {
+                    AssemblyExportUse::Selected
+                } else if slot == AGENT_COORDINATION_SLOT
+                    && config.agent_control.coordinator.as_deref() == Some(module_id)
+                {
+                    AssemblyExportUse::Selected
+                } else if slot == DOMAIN_OBSERVER_SLOT {
+                    if config
+                        .app_server
+                        .standalone_operations
+                        .as_ref()
+                        .is_some_and(|settings| {
+                            settings
+                                .observers
+                                .values()
+                                .any(|listeners| listeners.iter().any(|id| id == module_id))
+                        })
                     {
                         AssemblyExportUse::Included
                     } else {
                         AssemblyExportUse::Available
-                    };
-                    Ok(AssemblyExportPlan {
-                        slot: slot.to_owned(),
-                        module_id: module_id.to_owned(),
-                        contract_version: authority.contract_version.to_owned(),
-                        composition: authority.composition,
-                        use_state,
-                        module_methods: authority
-                            .module_methods
-                            .iter()
-                            .map(|method| (*method).to_owned())
-                            .collect(),
-                        host_methods: authority
-                            .host_methods
-                            .iter()
-                            .map(|method| (*method).to_owned())
-                            .collect(),
+                    }
+                } else if authority.composition
+                    == crate::contracts::ProcessModuleComposition::OrderedMany
+                {
+                    AssemblyExportUse::Included
+                } else {
+                    AssemblyExportUse::Available
+                };
+                AssemblyExportPlan {
+                    slot: slot.to_owned(),
+                    module_id: module_id.to_owned(),
+                    contract_version: authority.contract_version.to_owned(),
+                    composition: authority.composition,
+                    use_state,
+                    module_methods: authority
+                        .module_methods
+                        .iter()
+                        .map(|method| (*method).to_owned())
+                        .collect(),
+                    host_methods: authority
+                        .host_methods
+                        .iter()
+                        .map(|method| (*method).to_owned())
+                        .collect(),
+                }
+            };
+            let exports = if let Some(binding) = binding {
+                let mut exports: Vec<_> = binding
+                    .admitted_exports()
+                    .map(|(export, authority)| project(&export.slot, &export.module_id, authority))
+                    .collect();
+                // Caller-supplied bindings need not preserve the source
+                // config's (slot, module ID) order.
+                if !exports.is_sorted_by(|left, right| {
+                    (&left.slot, &left.module_id) <= (&right.slot, &right.module_id)
+                }) {
+                    exports.sort_unstable_by(|left, right| {
+                        (&left.slot, &left.module_id).cmp(&(&right.slot, &right.module_id))
+                    });
+                }
+                exports
+            } else {
+                component
+                    .exports()
+                    .map(|(slot, module_id, _)| {
+                        let authority = standard_export_authority(component_id, slot, module_id)?;
+                        Ok(project(slot, module_id, authority))
                     })
-                })
-                .collect::<Result<Vec<_>>>()?;
+                    .collect::<Result<Vec<_>>>()?
+            };
             Ok(AssemblyComponentPlan {
                 id: component_id.clone(),
                 command: component.command().to_owned(),

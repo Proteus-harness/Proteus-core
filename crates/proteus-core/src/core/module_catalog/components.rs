@@ -4,9 +4,7 @@ use anyhow::{Result, bail};
 use proteus_contracts::contracts::{
     agent_coordination::SLOT as AGENT_COORDINATION_SLOT, domain_observer::DOMAIN_OBSERVER_SLOT,
 };
-use proteus_contracts::standard_process_authority::{
-    PROCESS_CONTRACT_AUTHORITIES, current_process_contract_authority,
-};
+use proteus_contracts::standard_process_authority::current_process_contract_authority;
 use proteus_module_protocol::{ProcessComponentBinding, ProcessExportBinding};
 
 use crate::{
@@ -21,13 +19,18 @@ use crate::{
 use super::{ModuleCatalog, ModuleFactory};
 
 impl ModuleCatalog {
-    pub(super) fn register_process_components(&mut self, config: &AppConfig) -> Result<()> {
+    pub(super) fn register_process_components(
+        &mut self,
+        config: &AppConfig,
+        families: &[&'static proteus_module_protocol::UnaryProcessContract],
+    ) -> Result<()> {
         validate_component_shapes(config)?;
+        let authorities = crate::core::unary::authorities(config, families)?;
 
         for (component_id, component) in &config.components {
             let mut bindings = Vec::new();
             for (slot_name, module_id, _) in component.exports() {
-                let authority = current_process_contract_authority(slot_name).ok_or_else(|| {
+                let authority = authorities.iter().find(|entry| entry.slot == slot_name).ok_or_else(|| {
                     anyhow::anyhow!(
                         "component {component_id:?} export {slot_name}/{module_id} targets an unsupported component slot"
                     )
@@ -40,8 +43,22 @@ impl ModuleCatalog {
                 )?);
             }
 
-            let binding =
-                ProcessComponentBinding::new(component_id, bindings, PROCESS_CONTRACT_AUTHORITIES)?;
+            let binding = ProcessComponentBinding::new(component_id, bindings, &authorities)?;
+            let unary_slot = binding.admitted_exports().find_map(|(_, authority)| {
+                current_process_contract_authority(authority.slot)
+                    .is_none()
+                    .then_some(authority.slot)
+            });
+            if let Some(unary_slot) = unary_slot {
+                let [export] = binding.exports() else {
+                    bail!("unary family {unary_slot} requires a dedicated single export");
+                };
+                let module_id = export.module_id.clone();
+                let launcher = ProcessComponentLauncher::new(component.clone(), binding)?;
+                self.unary
+                    .insert(unary_slot, launcher.export(unary_slot, &module_id)?);
+                continue;
+            }
             let observer = component
                 .exports()
                 .all(|(slot, _, _)| slot == DOMAIN_OBSERVER_SLOT);

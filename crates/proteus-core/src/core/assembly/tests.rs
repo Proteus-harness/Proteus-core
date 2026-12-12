@@ -127,6 +127,92 @@ fn plan_resolves_exact_component_export_without_starting_it() {
 }
 
 #[test]
+fn plan_projects_only_matching_bindings_in_config_order() {
+    use proteus_module_protocol::{
+        ProcessComponentBinding, ProcessContractAuthority, ProcessExportBinding,
+    };
+
+    use crate::{contracts::ProcessModuleComposition, process_adapters::ProcessComponentLauncher};
+
+    const AUTHORITY: ProcessContractAuthority = ProcessContractAuthority {
+        slot: "context",
+        contract_version: "v999",
+        composition: ProcessModuleComposition::SelectOne,
+        module_methods: &["fixture.context"],
+        module_method_features: &[],
+        host_methods: &[],
+        host_features: &[],
+        required_features: &[],
+    };
+    let mut config = process_search_config("deliberately-missing-binding-worker");
+    let component = config.components.get_mut("search-worker").unwrap();
+    let mut launch = serde_json::to_value(&*component).unwrap();
+    launch["exports"]["context"]["z-backup-search"] = json!({});
+    *component = serde_json::from_value(launch).unwrap();
+    let binding = ProcessComponentBinding::new(
+        "search-worker",
+        [
+            ProcessExportBinding::new("context", "z-backup-search", "v999", json!({})).unwrap(),
+            ProcessExportBinding::new("context", "external-search", "v999", json!({})).unwrap(),
+        ],
+        &[AUTHORITY],
+    )
+    .unwrap();
+    let launcher = ProcessComponentLauncher::new(component.clone(), binding).unwrap();
+    let mut catalog = ModuleCatalog::new();
+    catalog.components.push(launcher);
+    let plan = AssemblyPlan::resolve(config.clone(), None, PathBuf::from("."), &catalog).unwrap();
+    let export = &plan.components[0].exports[0];
+    assert_eq!(export.module_id, "external-search");
+    assert_eq!(plan.components[0].exports[1].module_id, "z-backup-search");
+    assert_eq!(export.contract_version, "v999");
+    assert_eq!(export.module_methods, ["fixture.context"]);
+    assert!(export.host_methods.is_empty());
+
+    // Keep the same component ID, command, and export ID, but switch the launch
+    // configuration. A declaration-only plan must not report the stale binding.
+    let mut launch = serde_json::to_value(&config.components["search-worker"]).unwrap();
+    launch["env"]["PRIVATE_PLAN_TEST"] = json!("changed");
+    config.components.insert(
+        "search-worker".into(),
+        serde_json::from_value(launch).unwrap(),
+    );
+    let plan = AssemblyPlan::resolve(config, None, PathBuf::from("."), &catalog).unwrap();
+    let export = &plan.components[0].exports[0];
+    assert_eq!(export.module_id, "external-search");
+    assert_eq!(plan.components[0].exports[1].module_id, "z-backup-search");
+    assert_eq!(export.contract_version, "v3");
+    assert_eq!(
+        export.host_methods,
+        [crate::contracts::CONTEXT_HOST_PROVIDER_METHOD]
+    );
+}
+
+#[test]
+fn declaration_only_plan_does_not_admit_a_new_family_from_config() {
+    let mut config = AppConfig::default();
+    config.components.insert(
+        "unadmitted".into(),
+        serde_json::from_value(json!({
+            "command": "deliberately-missing-unadmitted-worker",
+            "exports": {"calculations": {"fixture": {}}}
+        }))
+        .unwrap(),
+    );
+    let admission = ModuleCatalog::from_config(&config).err().unwrap();
+    let declaration =
+        AssemblyPlan::resolve(config, None, PathBuf::from("."), &ModuleCatalog::new())
+            .err()
+            .unwrap();
+    assert_eq!(admission.to_string(), declaration.to_string());
+    assert!(
+        declaration
+            .to_string()
+            .contains("export calculations/fixture targets an unsupported component slot")
+    );
+}
+
+#[test]
 fn missing_selection_blocks_prepared_assembly_before_module_build() {
     let mut config = crate::test_model::config();
     config.modules.context = Some("missing-context".to_owned());
