@@ -8,7 +8,7 @@ async fn pending_queue_refresh_reaches_new_and_existing_subscribers() {
     let id = crate::domain::new_message_id();
     queue.send_replace(QueuedMessagesSnapshot {
         revision: 1,
-        messages: vec![(id, "queued".into(), 2)],
+        messages: vec![(id, Arc::new("queued".into()), 2)],
         retained: vec![],
     });
 
@@ -33,7 +33,7 @@ async fn pending_queue_refresh_reaches_new_and_existing_subscribers() {
     queue.send_replace(QueuedMessagesSnapshot {
         revision: 2,
         messages: Vec::new(),
-        retained: vec![(id, "queued".into(), 2)],
+        retained: vec![(id, Arc::new("queued".into()), 2)],
     });
     // No snapshot read: the background task must still publish the new state.
     tokio::time::timeout(std::time::Duration::from_secs(1), first.changed())

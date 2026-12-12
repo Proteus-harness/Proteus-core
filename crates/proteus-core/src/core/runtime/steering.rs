@@ -101,7 +101,8 @@ impl From<CanonicalMessage> for PreparedUserMessage {
 #[derive(Debug, Clone)]
 struct QueuedUserMessage {
     message: CanonicalMessage,
-    text: String,
+    // Queue and watch share the text. Keep a String so delivery can reclaim it.
+    text: Arc<String>,
     origin: TurnId,
 }
 
@@ -221,7 +222,7 @@ impl SessionSteering {
         state.queued_bytes += text.len();
         state.queued.push_back(QueuedUserMessage {
             message,
-            text: text.clone(),
+            text: Arc::new(text.clone()),
             origin: active_turn_id,
         });
         let queued_count = state.queued.len();
@@ -254,7 +255,7 @@ impl SessionSteering {
         let mut reserved = reserve_root(
             &mut state,
             queued.message.clone(),
-            queued.text.clone(),
+            queued.text.as_str().to_owned(),
             options,
         );
         reserved.delivery = Some(SteeringDeliveryKind::FollowUp);
@@ -307,7 +308,7 @@ impl SessionSteering {
         let mut followup = reserve_root(
             &mut state,
             queued.message.clone(),
-            queued.text.clone(),
+            queued.text.as_str().to_owned(),
             Default::default(),
         );
         followup.delivery = Some(SteeringDeliveryKind::FollowUp);
@@ -367,7 +368,7 @@ impl SessionSteering {
             .expect("steering state lock")
             .queued
             .iter()
-            .map(|queued| (queued.message.id, queued.text.clone()))
+            .map(|queued| (queued.message.id, queued.text.as_str().to_owned()))
             .collect()
     }
 
@@ -564,7 +565,7 @@ impl SteeringModel {
                     EventContext::new(self.session_id, self.thread_id, Some(self.turn_id)),
                     Event::SteeringDelivered {
                         message_id,
-                        text,
+                        text: Arc::unwrap_or_clone(text),
                         images,
                         kind: SteeringDeliveryKind::Steering,
                         queued_count: self.queue.queued_count.load(Ordering::Acquire),

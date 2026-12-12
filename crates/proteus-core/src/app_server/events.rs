@@ -429,7 +429,7 @@ impl AppEventPublisher {
             .chain(queue.retained.iter().map(|row| (row, true)))
             .map(|((id, text, image_count), retained)| AppQueuedUserMessage {
                 message_id: *id,
-                text: text.clone(),
+                text: text.as_str().to_owned(),
                 image_count: *image_count,
                 retained,
             })

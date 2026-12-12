@@ -1,17 +1,20 @@
 //! Последнее состояние очереди публикуется под её mutation lock. Watch
 //! сохраняет его даже без читателей и не зависит от доставки runtime events.
 
+use std::sync::Arc;
 use tokio::sync::watch;
 
 use super::{QueuedUserMessage, SessionSteering, SteeringQueueState};
 use crate::domain::MessageId;
 use crate::model_standard::ContentPart;
 
+type SnapshotRow = (MessageId, Arc<String>, usize);
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct QueuedMessagesSnapshot {
     pub(crate) revision: u64,
-    pub(crate) messages: Vec<(MessageId, String, usize)>,
-    pub(crate) retained: Vec<(MessageId, String, usize)>,
+    pub(crate) messages: Vec<SnapshotRow>,
+    pub(crate) retained: Vec<SnapshotRow>,
 }
 
 impl SessionSteering {
@@ -34,12 +37,12 @@ impl SessionSteering {
     }
 }
 
-fn snapshot_row(queued: &QueuedUserMessage) -> (MessageId, String, usize) {
+fn snapshot_row(queued: &QueuedUserMessage) -> SnapshotRow {
     let image_count = queued
         .message
         .parts
         .iter()
         .filter(|part| matches!(part.payload, ContentPart::Image { .. }))
         .count();
-    (queued.message.id, queued.text.clone(), image_count)
+    (queued.message.id, Arc::clone(&queued.text), image_count)
 }

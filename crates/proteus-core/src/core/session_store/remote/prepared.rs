@@ -95,6 +95,20 @@ impl PreparedSession {
         }
     }
 
+    fn into_nonempty(self) -> Result<Option<Self>> {
+        if self.message_count() > 0 {
+            return Ok(Some(self));
+        }
+        if !matches!(self.history, PreparedHistory::Preview(_)) {
+            return Ok(None);
+        }
+        // A bounded tail may omit even the newest mutation. Confirm emptiness
+        // before skipping this candidate and keep the validated read for startup.
+        drop(self.history);
+        let validated = Self::validate_display(self.store)?;
+        Ok((validated.message_count() > 0).then_some(validated))
+    }
+
     #[cfg(test)]
     pub(crate) fn into_display_view(
         self,
@@ -192,9 +206,11 @@ pub(crate) fn prepare_latest_workspace_session(
     candidates.shrink_to_fit();
     order_startup_candidates(&mut candidates);
     for StartupCandidate { path, .. } in candidates {
-        match PreparedSession::open(service.clone(), path.clone(), preview) {
-            Ok(prepared) if prepared.message_count() > 0 => return Ok(Some(prepared)),
-            Ok(_) => {}
+        match PreparedSession::open(service.clone(), path.clone(), preview)
+            .and_then(PreparedSession::into_nonempty)
+        {
+            Ok(Some(prepared)) => return Ok(Some(prepared)),
+            Ok(None) => {}
             Err(error) => eprintln!(
                 "warning: cannot prepare session {}: {error:#}",
                 path.display()

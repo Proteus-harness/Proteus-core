@@ -335,6 +335,41 @@ async fn launch_or_resume_latest_uses_last_non_empty_workspace_session() {
 }
 
 #[tokio::test]
+async fn latest_http_confirms_empty_preview_before_skipping_a_session() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(
+        crate::test_support::storage(workspace.path()),
+        root.path(),
+        workspace.path(),
+        new_session_id(),
+    )
+    .unwrap();
+    let thread = new_thread_id();
+    // One canonical mutation larger than the display tail's byte budget.
+    let rows: Vec<_> = (0..512)
+        .map(|_| CanonicalMessage::text(MessageRole::User, "x".repeat(8192)))
+        .collect();
+    store.append_history(thread, None, &rows).await.unwrap();
+    let latest = || {
+        crate::core::prepare_latest_workspace_session(
+            store.storage_service(),
+            root.path(),
+            workspace.path(),
+            true,
+        )
+        .unwrap()
+    };
+    let prepared = latest().expect("missing preview is not an empty chat");
+    assert_eq!(prepared.session_dir(), store.session_dir());
+    assert_eq!(prepared.message_count(), rows.len());
+    drop(prepared);
+
+    store.clear_history(thread).await.unwrap();
+    assert!(latest().is_none());
+}
+
+#[tokio::test]
 async fn http_resume_exposes_preview_while_strict_history_is_blocked() {
     use crate::contracts::{
         SessionStorage, SessionStorageRequest as Request, SessionStorageResponse as Response,

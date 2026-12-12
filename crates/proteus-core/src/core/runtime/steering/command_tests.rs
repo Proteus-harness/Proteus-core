@@ -47,9 +47,16 @@ async fn queue_edit_validates_size_without_changing_order_or_budget_on_failure()
         3,
         "failed edits do not publish changes"
     );
+    let prior = snapshots.borrow().clone();
     queue
         .update_pending(first.message_id, Some("short"))
         .unwrap();
+    {
+        let current = snapshots.borrow();
+        assert_eq!(prior.messages[0].1.len(), MAX_MESSAGE_BYTES);
+        assert_eq!(current.messages[0].1.as_str(), "short");
+        assert!(Arc::ptr_eq(&prior.messages[1].1, &current.messages[1].1));
+    }
     queue
         .update_pending(third.message_id, Some("longer"))
         .unwrap();
@@ -65,8 +72,8 @@ async fn queue_edit_validates_size_without_changing_order_or_budget_on_failure()
     assert_eq!(
         snapshots.borrow().messages,
         vec![
-            (first.message_id, "short".into(), 0),
-            (third.message_id, "longer".into(), 1)
+            (first.message_id, Arc::new("short".into()), 0),
+            (third.message_id, Arc::new("longer".into()), 1)
         ]
     );
     assert!(queue.state.lock().unwrap().queued[1].message.parts.iter().any(|part| matches!(&part.payload, crate::model_standard::ContentPart::Image { image: kept } if kept == &image)));
@@ -77,11 +84,11 @@ async fn queue_edit_validates_size_without_changing_order_or_budget_on_failure()
         .unwrap()
         .unwrap();
     assert_eq!(delivered.message.id, first.message_id);
-    assert_eq!(delivered.text, "short");
+    assert_eq!(delivered.text.as_str(), "short");
     assert_eq!(snapshots.borrow().revision, 7);
     assert_eq!(
         snapshots.borrow().messages,
-        vec![(third.message_id, "longer".into(), 1)]
+        vec![(third.message_id, Arc::new("longer".into()), 1)]
     );
     assert!(queue.update_pending(first.message_id, None).is_err());
     assert!(

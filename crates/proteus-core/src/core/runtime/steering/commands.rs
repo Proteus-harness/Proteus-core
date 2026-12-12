@@ -51,7 +51,10 @@ impl SessionSteering {
                         text: text.to_owned(),
                     },
                 ));
-            queued.text = text.to_owned();
+            // Equal edits do not publish a new revision. Keep sharing its text.
+            if queued.text.as_str() != text {
+                queued.text = Arc::new(text.to_owned());
+            }
             *queued_bytes = next_bytes;
         } else {
             items.remove(index).expect("pending index");
