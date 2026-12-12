@@ -76,6 +76,35 @@ async fn default_profile_enables_code_mode_through_the_tool_catalog() {
 }
 
 #[tokio::test]
+async fn project_profiles_expose_local_web_fetch_without_preapproving_network_access() {
+    for profile in ["config.toml", "opencode-go.config.toml"] {
+        let config = AppConfig::load(Some(&workspace_root().join("configs").join(profile)))
+            .await
+            .unwrap();
+        assert!(config.tools.enabled.iter().any(|name| name == "web_fetch"));
+        assert_eq!(config.components["web-fetch"].exports().count(), 1);
+        let policy = config
+            .process_export_config("policy", "codex_policy")
+            .unwrap();
+        assert!(
+            policy["ask_before"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|name| name == "web_fetch")
+        );
+        assert!(
+            !policy["allow"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|name| name == "web_fetch")
+        );
+        ModuleCatalog::from_config(&config).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn explicit_subscription_codex_profile_uses_public_templates_and_freeform_patch() {
     let config = AppConfig::load(Some(
         &workspace_root().join("configs/codex-subscription.config.toml"),

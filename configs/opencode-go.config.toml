@@ -12,3 +12,24 @@ roles = []
 [components.reference-model]
 command = "proteus-model-pack-module"
 env_allowlist = ["HOME", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"]
+
+# Доступ к документации разрешается отдельно для каждого запроса.
+[components.web-fetch]
+command = "proteus-web-fetch-module"
+release_when_idle = true
+
+[components.web-fetch.exports.tool.web_fetch]
+
+[tools]
+enabled = [
+  "skill", "search", "read_file", "read_many_files", "list_dir", "find_files", "grep",
+  "lsp_diagnostics", "git_status", "git_diff", "request_user_input", "update_plan",
+  "request_permissions", "apply_patch", "write_file", "shell", "exec_command",
+  "write_stdin", "remember_fact", "web_fetch",
+]
+
+[tools.owners]
+web_fetch = { component_id = "web-fetch", module_id = "web_fetch" }
+
+[module_config.policy.codex_policy]
+ask_before = ["lsp_diagnostics", "shell", "exec_command", "request_permissions", "remember_fact", "web_fetch"]

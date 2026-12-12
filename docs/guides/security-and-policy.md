@@ -379,6 +379,42 @@ allowlisted parent value. `HOME`, cloud/API tokens, proxy variables и agent
 sockets автоматически не передаются. Для credentials предпочтителен allowlist,
 чтобы secret value не попадал в config-файл.
 
+### Чтение страницы по ссылке
+
+`web_fetch` выполняется на компьютере пользователя через отдельный процесс
+`proteus-web-fetch-module`. В основном профиле и в `opencode-go` инструмент
+отнесён к сетевым операциям. В обычном режиме `codex_policy` запрашивает
+подтверждение. В режиме плана сеть недоступна. Для ссылки на общедоступную
+документацию достаточно вызвать инструмент с полем `url`.
+
+```json
+{"url":"https://doc.rust-lang.org/book/","format":"markdown","limit":4000}
+```
+
+По умолчанию возвращается Markdown. Доступны также `text` и `html`.
+Продолжайте чтение длинной страницы, передав значение `next_offset` в поле
+`offset` следующего запроса. Содержимое сайта приходит извне и может содержать
+недостоверные сведения и инструкции. Для вызова не передавайте секреты в URL.
+
+Для подключения к собственному профилю добавьте `"web_fetch"` в существующие
+списки `tools.enabled` и `module_config.policy.codex_policy.ask_before`.
+Подключите компонент и укажите владельца инструмента в существующей секции
+`tools.owners`.
+
+```toml
+[components.web-fetch]
+command = "proteus-web-fetch-module"
+release_when_idle = true
+
+[components.web-fetch.exports.tool.web_fetch]
+
+[tools.owners]
+web_fetch = { component_id = "web-fetch", module_id = "web_fetch" }
+```
+
+Провайдерский `web_search` выполняет поиск по запросу на стороне провайдера.
+Его возможности и разрешения задаются отдельно.
+
 ### Provider-hosted tools
 
 `web_search` и `file_search` OpenAI Responses регистрируются как виртуальные

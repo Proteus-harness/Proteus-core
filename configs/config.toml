@@ -59,7 +59,7 @@ providers = ["project_instructions", "skills", "environment"]
 [module_config.policy.codex_policy]
 allow = ["skill", "search", "read_file", "read_many_files", "list_dir", "find_files", "grep", "git_status", "git_diff", "request_user_input", "update_plan"]
 allow_sandboxed = []
-ask_before = ["apply_patch", "write_file", "write_stdin", "lsp_diagnostics", "shell", "exec_command", "request_permissions", "remember_fact"]
+ask_before = ["web_fetch", "apply_patch", "write_file", "write_stdin", "lsp_diagnostics", "shell", "exec_command", "request_permissions", "remember_fact"]
 
 [components.reference-workflow]
 command = "proteus-coding-workflow-module"
@@ -102,6 +102,12 @@ release_when_idle = true
 env_allowlist = ["HOME", "PROTEUS_HOME"]
 
 [components.file-tools.exports.tool.file_tools]
+
+[components.web-fetch]
+command = "proteus-web-fetch-module"
+release_when_idle = true
+
+[components.web-fetch.exports.tool.web_fetch]
 
 [components.git-tools]
 command = "proteus-git-tools-module"
@@ -191,10 +197,11 @@ enabled = [
   "exec_command", "write_stdin", "apply_patch",
   "update_plan", "request_user_input", "code_mode",
   "read_file", "read_many_files", "list_dir", "find_files", "grep", "search",
-  "git_status", "git_diff",
+  "git_status", "git_diff", "web_fetch",
 ]
 
 [tools.owners]
+web_fetch = { component_id = "web-fetch", module_id = "web_fetch" }
 exec_command = { component_id = "shell-tool", module_id = "shell_tools" }
 write_stdin = { component_id = "shell-tool", module_id = "shell_tools" }
 apply_patch = { component_id = "codex-patch", module_id = "codex_patch" }
