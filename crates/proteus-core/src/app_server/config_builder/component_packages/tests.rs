@@ -217,6 +217,23 @@ async fn component_packages_transaction_updates_aliases_persists_new_exports_and
     update
         .replace
         .push(replacement("test-model", old.to_str().unwrap()));
+    // A second window selects the original alias before the first publishes.
+    // Its own snapshot still points at A when the shared profile contains B.
+    let other = AgentAppServer::launch(initial.clone(), home.path().into(), Some(&profiles))
+        .await
+        .unwrap();
+    let selected = other
+        .config_builder_snapshot()
+        .await
+        .plugins
+        .into_iter()
+        .find(|plugin| plugin.id == "test-model")
+        .unwrap();
+    assert_eq!(selected.command, old.to_str().unwrap());
+    let mut stale = package(old.to_str().unwrap());
+    stale
+        .replace
+        .push(replacement(&selected.id, &selected.command));
     let mut extra = package(old.to_str().unwrap());
     extra.id = "new-tool-package".into();
     extra.icon = Some("/package/assets/logo.svg".into());
@@ -236,6 +253,27 @@ async fn component_packages_transaction_updates_aliases_persists_new_exports_and
                 .iter()
                 .any(|export| export.slot == "tool" && export.id == "direct_patch")
     }));
+    let overlay = config_builder_target_path(Some(&profiles)).unwrap();
+    let published = std::fs::read(&overlay).unwrap();
+    let error = other
+        .set_profile_config(SetConfigBuilderRequest {
+            component_packages: vec![stale],
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("component command changed since package selection"));
+    assert_eq!(std::fs::read(&overlay).unwrap(), published);
+    other.shutdown().await;
+    assert!(
+        server
+            .config_builder_snapshot()
+            .await
+            .plugins
+            .iter()
+            .any(|plugin| plugin.id == "test-model"
+                && plugin.command == executable.to_str().unwrap())
+    );
     let loaded = AppConfig::load(Some(&profiles)).await.unwrap();
     assert_eq!(
         loaded.components["new-tool-package"].icon(),
@@ -281,6 +319,75 @@ async fn component_packages_transaction_updates_aliases_persists_new_exports_and
             .any(|plugin| plugin.id == "new-tool-package")
     );
     restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn component_package_save_failure_keeps_active_binding_and_allows_retry() {
+    let home = tempfile::tempdir().unwrap();
+    let profiles = home.path().join("profiles");
+    std::fs::create_dir(&profiles).unwrap();
+    let source = profiles.join("z-source.toml");
+    let source_bytes = toml::to_string_pretty(&crate::test_model::config()).unwrap();
+    std::fs::write(&source, &source_bytes).unwrap();
+    let overlay = config_builder_target_path(Some(&profiles)).unwrap();
+
+    // The profile loader skips directories, but the real config writer must
+    // read this overlay file after preparing the candidate assembly.
+    std::fs::create_dir(&overlay).unwrap();
+    let initial = AppConfig::load(Some(&profiles)).await.unwrap();
+    let old = PathBuf::from(initial.components["test-model"].command());
+    let installed = home.path().join("version-b");
+    std::fs::create_dir(&installed).unwrap();
+    let new = installed.join(old.file_name().unwrap());
+    let bytes = std::fs::copy(&old, &new).unwrap();
+
+    let server = AgentAppServer::launch(initial, home.path().into(), Some(&profiles))
+        .await
+        .unwrap();
+    let (before, _, _, _) = server.runtime.configuration_view().await;
+    let epoch = before.epoch;
+    let mut update = package(new.to_str().unwrap());
+    update
+        .replace
+        .push(replacement("test-model", old.to_str().unwrap()));
+    let request = SetConfigBuilderRequest {
+        component_packages: vec![update],
+        ..Default::default()
+    };
+    let error = server
+        .set_profile_config(request.clone())
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains(&format!("failed to read config {}", overlay.display())));
+    let (after, _, _, _) = server.runtime.configuration_view().await;
+    assert!(Arc::ptr_eq(&before, &after));
+    assert_eq!(
+        server.config.read().await.components["test-model"].command(),
+        old.to_str().unwrap()
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), source_bytes.as_bytes());
+    assert_eq!(std::fs::read_dir(&overlay).unwrap().count(), 0);
+    for executable in [&old, &new] {
+        assert_eq!(std::fs::metadata(executable).unwrap().len(), bytes);
+    }
+    drop(before);
+    drop(after);
+
+    // Removing only the write obstruction makes the exact same request usable.
+    std::fs::remove_dir(&overlay).unwrap();
+    server.set_profile_config(request).await.unwrap();
+    let (active, _, _, _) = server.runtime.configuration_view().await;
+    assert!(active.epoch > epoch);
+    assert_eq!(
+        active.assembly_plan.config().components["test-model"].command(),
+        new.to_str().unwrap()
+    );
+    assert_eq!(
+        AppConfig::load(Some(&profiles)).await.unwrap().components["test-model"].command(),
+        new.to_str().unwrap()
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), source_bytes.as_bytes());
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -438,5 +545,124 @@ async fn independent_registrations_from_stale_windows_preserve_both_connection_s
     let disk = AppConfig::load(Some(&source)).await.unwrap();
     assert_eq!(disk.module_config, result.module_config);
     other.shutdown().await;
+    server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn component_package_retained_snapshot_restarts_its_original_export_after_replacement() {
+    use crate::{
+        contracts::{ExecutionAttribution, ToolContext},
+        core::RuntimeRegistry,
+        domain::{ToolCall, new_call_id, new_execution_id},
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    async fn assert_marker(registry: &RuntimeRegistry, cwd: &Path, expected: &str) {
+        let call = ToolCall::new(new_call_id(), "search", json!({"query": "needle"}));
+        let result = registry
+            .tools
+            .get("search")
+            .expect("selected search export")
+            .invoke(
+                &call,
+                ToolContext::new(
+                    cwd.to_path_buf(),
+                    ExecutionAttribution::detached(new_execution_id()),
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(result.ok, "{result:?}");
+        assert_eq!(result.call_id, call.id);
+        assert_eq!(result.output, expected);
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = home.path().join("config.json");
+    let script = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/process_search.sh"),
+    )
+    .unwrap();
+    let worker = |version: &str, marker: &str| {
+        let dir = home.path().join(version);
+        std::fs::create_dir(&dir).unwrap();
+        let executable = dir.join("worker");
+        let source = script.replace("hit from $module_id", marker);
+        assert_ne!(source, script);
+        std::fs::write(&executable, source).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        executable
+    };
+    let old = worker("version-a", "search from A");
+    let new = worker("version-b", "search from B");
+    let mut initial = crate::test_model::config();
+    initial.tools.enabled.push("search".into());
+    initial.components.insert(
+        "package-probe".into(),
+        serde_json::from_value(json!({
+            "command": old,
+            "args": ["static", "package_search", "package-probe"],
+            "release_when_idle": true,
+            "exports": {"tool": {"package_search": {}}},
+        }))
+        .unwrap(),
+    );
+    std::fs::write(&profile, serde_json::to_vec_pretty(&initial).unwrap()).unwrap();
+    let server = AgentAppServer::launch(initial, home.path().into(), Some(&profile))
+        .await
+        .unwrap();
+    let (retained, _, _, _) = server.runtime.configuration_view().await;
+
+    let install = ComponentPackageInstall {
+        id: "probe-version-b".into(),
+        command: vec![new.to_str().unwrap().into()],
+        icon: None,
+        env_allowlist: Vec::new(),
+        initial_config: BTreeMap::new(),
+        exports: BTreeMap::from([("tool".into(), vec!["package_search".into()])]),
+        replace: vec![replacement("package-probe", old.to_str().unwrap())],
+    };
+    server
+        .set_profile_config(SetConfigBuilderRequest {
+            component_packages: vec![install],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let (current, _, _, _) = server.runtime.configuration_view().await;
+    assert!(current.epoch > retained.epoch);
+    for (view, file) in [(&retained, &old), (&current, &new)] {
+        assert_eq!(
+            view.assembly_plan.config().components["package-probe"].command(),
+            file.to_str().unwrap(),
+        );
+    }
+
+    // Discovery parks this opt-in tool. The first use of the old snapshot
+    // happens after publication, when it must launch its own old executable.
+    assert_eq!(
+        retained
+            .registry
+            .release_idle_component_workers()
+            .await
+            .unwrap(),
+        0
+    );
+    assert_marker(&retained.registry, home.path(), "search from A").await;
+    assert_marker(&current.registry, home.path(), "search from B").await;
+
+    assert_eq!(
+        retained
+            .registry
+            .release_idle_component_workers()
+            .await
+            .unwrap(),
+        1
+    );
+    assert_marker(&retained.registry, home.path(), "search from A").await;
+    drop(retained);
+    assert_marker(&current.registry, home.path(), "search from B").await;
+    drop(current);
     server.shutdown().await;
 }
