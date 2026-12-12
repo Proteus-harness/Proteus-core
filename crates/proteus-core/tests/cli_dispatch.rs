@@ -9,6 +9,8 @@ fn malformed_commands_fail_before_config_loading_or_inference() {
         vec!["server", "stdio", "--new-session"],
         vec!["server"],
         vec!["server", "web"],
+        vec!["tui", "extra"],
+        vec!["tui", "--config", "wrong-position"],
         vec!["server", "acp", "extra"],
         vec!["server", "http", "--new-session"],
         vec!["modules"],
@@ -112,5 +114,34 @@ fn module_list_moves_manifests_without_running_any_component() {
         .collect();
     assert_eq!(rows, [("model", "zeta"), ("model", "α"), ("context", "α")]);
     assert!(stdout.contains("model description • первая"));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn tui_help_and_redirected_streams_never_load_profile_or_start_inference() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("broken.toml");
+    std::fs::write(&config, "invalid = [").unwrap();
+    for args in [
+        vec!["--help"],
+        vec!["tui", "--help"],
+        vec!["tui", "-h"],
+        vec!["tui"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_proteus"))
+            .arg("--config")
+            .arg(&config)
+            .args(&args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        if args == ["tui"] {
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("интерактивный терминал"));
+        } else {
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("tui"));
+        }
+    }
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }

@@ -32,7 +32,8 @@
   `coding.plan_execute_review` и Python example.
 - AgentControl для полных local Proteus peers: lifecycle, bounded mailbox,
   messaging, follow-up и адресная отмена.
-- CLI/REPL и HTTP/SSE/stdio app-server. Основной пользовательский клиент —
+- CLI/REPL, [полноэкранный терминальный чат](../guides/terminal.md) и
+  HTTP/SSE/stdio app-server. Основной пользовательский клиент —
   нативное приложение Proteus на GPUI в `Proteus-desktop`.
 - ACP v1 stdio agent для редакторов: независимые sessions, streamed responses,
   tools/approval, отмена, селекторы модели/reasoning/прав, план выполнения

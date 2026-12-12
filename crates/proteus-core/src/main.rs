@@ -25,6 +25,7 @@ mod cli_commands;
 mod cli_doctor;
 mod cli_init;
 mod cli_prompt_replay;
+mod cli_tui;
 mod process_memory;
 mod tool_diagnostics;
 
@@ -61,7 +62,8 @@ use std::path::Path;
     author,
     version,
     long_version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("PROTEUS_BUILD_COMMIT"), ")"),
-    about = "CLI-first Proteus skeleton"
+    about = "Proteus",
+    after_help = "Полноэкранный терминальный клиент — proteus [OPTIONS] tui. Справка — proteus tui --help."
 )]
 struct Cli {
     #[arg(long)]
@@ -132,6 +134,20 @@ async fn run_cli() -> Result<()> {
     let cli = Cli::parse();
     let command = parse_cli_command(&cli.task)?;
     validate_parent_session(&cli, &command)?;
+    if matches!(command, CliCommand::TuiHelp) {
+        println!("{}", cli_tui::HELP);
+        return Ok(());
+    }
+    if matches!(command, CliCommand::Tui) {
+        anyhow::ensure!(
+            !cli.interactive,
+            "usage: proteus [options] tui (без --interactive)"
+        );
+        anyhow::ensure!(
+            io::stdin().is_terminal() && io::stdout().is_terminal(),
+            "proteus tui требует интерактивный терминал для stdin и stdout"
+        );
+    }
     if let CliCommand::Init(profile) = command {
         return run_init(profile, cli.config.as_deref());
     }
@@ -199,6 +215,25 @@ async fn run_cli() -> Result<()> {
         let registry = build_tool_registry_for_listing(&plan, &catalog)?;
         println!("{}", render_tool_list(&registry));
         return Ok(());
+    }
+    if matches!(command, CliCommand::Tui) {
+        return cli_tui::run(
+            config_path.as_deref(),
+            &cwd,
+            cli.resume_session.as_deref(),
+            config.permissions.mode,
+        )
+        .await;
+    }
+    if matches!(command, CliCommand::ManagedHttp) {
+        return cli_tui::serve(
+            config,
+            cwd,
+            config_path,
+            cli.resume_session,
+            cli.new_session,
+        )
+        .await;
     }
     if matches!(command, CliCommand::ServerAcp) {
         if cli.resume_session.is_some() || cli.new_session || cli.interactive {

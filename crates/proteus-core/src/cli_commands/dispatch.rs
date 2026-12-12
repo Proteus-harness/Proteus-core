@@ -11,6 +11,9 @@ pub(crate) enum CliCommand<'a> {
     InspectPlan(InspectPlanFormat),
     InspectTopology(InspectTopologyFormat),
     Doctor(SessionScope),
+    Tui,
+    TuiHelp,
+    ManagedHttp,
     ServerStdio,
     ServerAcp,
     ServerHttp(HttpServerConfig),
@@ -43,6 +46,14 @@ pub(crate) fn parse_cli_command(task: &[String]) -> Result<CliCommand<'_>> {
             [flag] if flag == "--all-sessions" => Some(CliCommand::Doctor(SessionScope::All)),
             _ => bail!("usage: proteus [options] doctor [--all-sessions]"),
         },
+        Some("tui") => match &task[1..] {
+            [] => Some(CliCommand::Tui),
+            [flag] if matches!(flag.as_str(), "-h" | "--help") => Some(CliCommand::TuiHelp),
+            _ => bail!("{}", crate::cli_tui::HELP),
+        },
+        Some("server") if task == ["server", "http", "--managed-stdio"] => {
+            Some(CliCommand::ManagedHttp)
+        }
         Some("server") if is_app_server_stdio_command(task) => Some(CliCommand::ServerStdio),
         Some("server") if task == ["server", "acp"] => Some(CliCommand::ServerAcp),
         Some("server") => {

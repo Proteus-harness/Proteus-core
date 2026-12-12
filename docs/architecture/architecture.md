@@ -12,7 +12,9 @@ Core вызывает реализацию через контракт слот�
 
 ## Слои
 
-Desktop подключается к app-server по HTTP/SSE, CLI и соседние агенты — по stdio.
+Desktop и [полноэкранный терминал](../guides/terminal.md) подключаются к
+app-server по HTTP/SSE. Разовые команды, построчный REPL и соседние агенты
+используют stdio.
 `AgentRuntime` фиксирует конфигурацию и создаёт область исполнения для каждого запроса.
 
 | Операция | Путь исполнения |
@@ -21,7 +23,7 @@ Desktop подключается к app-server по HTTP/SSE, CLI и сосед�
 | Прямой вызов инструмента | `AgentRuntime::execute_tool` → `BoundTools` → реестр, политика и подтверждение |
 | Обращение к процессному модулю | Адаптер слота → `ComponentBroker` → конкретный export процесса |
 
-- UI и CLI создают запросы, но не реализуют agent loop. Product CLI/REPL
+- UI и CLI создают запросы, но не реализуют agent loop. Построчный CLI
   запускает локальный `server stdio` и выполняет turns, approvals, typed user
   input, history reset и `/remember` через canonical
   `StdioRequest`/`StdioOutput`; прямого product entrypoint в `AgentRuntime`
@@ -64,6 +66,7 @@ crates/
   proteus-module-protocol/ handshake, проверка переданных хостом прав, JSON-RPC session
   proteus-process-host/    bounded duplex stdio + lifecycle без знания slots
   proteus-core/            runtime, wiring, adapters, CLI, app-server
+  proteus-tui/             полноэкранный клиент HTTP/SSE на Ratatui и Crossterm
 configs/                   packaged profiles
 examples/                  configs, external modules, MCP smoke
 ```

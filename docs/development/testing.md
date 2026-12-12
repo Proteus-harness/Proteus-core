@@ -377,6 +377,7 @@ projection_clone_benchmark -- --ignored --nocapture` измеряет подго
 | TOML/JSON, includes, profiles | `proteus-core --test config_profiles`, `core::config`, `core::assembly` |
 | Выбор context implementation | `proteus-reference-module --test context_profile_swap` |
 | CLI dispatch до загрузки config | `proteus-core --test cli_dispatch` |
+| Полноэкранный терминал, HTTP/SSE, очередь и восстановление TTY | [Проверка TUI](#проверка-tui) |
 | MCP discovery/result mapping/cancel/restart | `proteus-core --test mcp_client` |
 | ACP prompt/approval/cancel, model/mode selectors | `proteus-core --test acp_server`, `--lib app_server::acp` |
 | HTTP адресация, очереди, SSE и cold reads | `proteus-core --lib app_server::http` |
@@ -458,3 +459,24 @@ request/tool result проверяется через canonical journal; чте�
 nullable request и detached attribution. Failed/unchanged preparation также
 сохраняет hook trace и owner/parent tree дочерних операций без требования changed checkpoint. Объём production gate
 для новой общей границы остаётся full workspace плюс `module_swap`.
+
+## Проверка TUI
+
+Из корня Core выполните
+
+```sh
+./scripts/test.py -p proteus-tui
+./scripts/test.py -p proteus-core --test cli_dispatch
+python3 scripts/test_tui.py --proteus "${CARGO_TARGET_DIR:-target}/debug/proteus" \
+  --modules /path/to/Proteus/bin
+```
+
+Для последней команды нужны Linux, Python 3, `tmux` и собранные модули
+`proteus-session-storage-module`, `proteus-context-pack-module` и
+`proteus-coding-workflow-module` в указанном каталоге. Сценарий создаёт
+отдельные HOME, профиль, проект и сокет tmux. В реальном PTY проверяются
+поток модели-фикстуры на Python, отмена, вопросы и разрешения, очередь,
+выбор модели, повторное открытие чата, догрузка истории и восстановление
+`stty` при выходе, ошибке запуска и SIGTERM. В конце тем же бинарником
+проверяются разовая задача и построчный REPL. Учётные записи, сеть провайдера и графическая сессия
+не нужны.

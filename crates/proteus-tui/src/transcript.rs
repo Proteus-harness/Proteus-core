@@ -1,0 +1,306 @@
+//! Apply only the root thread's display deltas. A session snapshot always
+//! replaces provisional rows. The server, not the TUI, owns durable history.
+use proteus_contracts::{
+    app_protocol::{
+        AppSessionSnapshot, AppTranscriptCursor, AppTranscriptMessage as Row, AppTranscriptPage,
+        AppTranscriptSubagent, AppTranscriptTool,
+    },
+    domain::{Event, EventEnvelope, MessageId, SessionId, ThreadId},
+};
+
+#[derive(Default)]
+pub(crate) struct Transcript {
+    pub rows: Vec<Row>,
+    pub cursor: Option<AppTranscriptCursor>,
+    pub usage: Option<(u32, Option<u32>)>,
+    pub activity: Option<&'static str>,
+    session: Option<SessionId>,
+    root: Option<ThreadId>,
+    loaded: usize,
+}
+
+fn row(role: &str, text: String) -> Row {
+    Row {
+        message_id: None,
+        timestamp_ms: None,
+        phase: None,
+        role: role.into(),
+        text,
+        images: Vec::new(),
+        tool: None,
+        subagent: None,
+        streaming: false,
+        turn_metrics: None,
+    }
+}
+
+impl Transcript {
+    pub fn replace(&mut self, snapshot: AppSessionSnapshot) {
+        if self.session == Some(snapshot.session_id)
+            && let (Some(cursor), Some(next)) = (&self.cursor, &snapshot.history)
+            && cursor.revision == next.revision
+            && cursor.before + self.loaded == next.before
+        {
+            self.rows.truncate(self.loaded);
+            self.rows.extend(snapshot.transcript);
+        } else {
+            self.loaded = 0;
+            self.rows = snapshot.transcript;
+            self.cursor = snapshot.history;
+        }
+        self.session = Some(snapshot.session_id);
+        self.root = snapshot.root_thread_id;
+        self.activity = None;
+    }
+
+    pub fn has_answer(&self) -> bool {
+        self.rows
+            .iter()
+            .rev()
+            .take_while(|row| row.role != "user")
+            .any(|row| row.role == "assistant" && !row.text.trim().is_empty())
+    }
+
+    pub fn prepend(&mut self, cursor: &AppTranscriptCursor, mut page: AppTranscriptPage) {
+        // An in-flight page can arrive after settlement published a different
+        // history revision. Never splice those revisions together.
+        if let Some(active) = self.cursor.as_mut()
+            && active == cursor
+        {
+            active.before = page.start;
+            self.loaded += page.messages.len();
+            page.messages.append(&mut self.rows);
+            self.rows = page.messages;
+        }
+    }
+
+    pub fn user(&mut self, text: String, images: Vec<proteus_contracts::domain::ImageRef>) {
+        let mut message = row("user", text);
+        message.images = images;
+        self.rows.push(message);
+    }
+
+    pub fn apply(&mut self, envelope: EventEnvelope) {
+        if self.session != Some(envelope.session_id) {
+            return;
+        }
+        if matches!(envelope.event, Event::TurnStarted { .. }) {
+            self.root.get_or_insert(envelope.thread_id);
+        }
+        if self.root != Some(envelope.thread_id) {
+            return;
+        }
+        self.activity = match &envelope.event {
+            Event::TurnStarted { .. } => Some("Подготовка"),
+            Event::ModelRequestPrepared { .. } => Some("Ожидаю модель"),
+            Event::AssistantTextDelta { .. } => Some("Ответ"),
+            Event::AssistantReasoningTextDelta { .. } | Event::AssistantReasoningDelta { .. } => {
+                Some("Рассуждение")
+            }
+            Event::ToolCallRequested { .. } => Some("Вызов инструмента"),
+            Event::ToolFinished { .. } => Some("Обработка результата"),
+            Event::HistoryCompactionStarted { .. } => Some("Сжатие контекста"),
+            Event::TurnFinished { .. } => Some("Сохранение"),
+            _ => self.activity,
+        };
+        match envelope.event {
+            Event::SubagentStarted {
+                role,
+                description,
+                child_thread_id,
+            } => {
+                let mut item = row("system", String::new());
+                item.subagent = Some(AppTranscriptSubagent {
+                    role,
+                    description,
+                    child_thread_id: child_thread_id.to_string(),
+                    session: None,
+                    status: "running".into(),
+                    iterations: None,
+                    tools: vec![],
+                });
+                self.rows.push(item);
+            }
+            Event::SubagentFinished {
+                status,
+                child_thread_id,
+                iterations,
+                ..
+            } => {
+                let id = child_thread_id.to_string();
+                if let Some(agent) = self
+                    .rows
+                    .iter_mut()
+                    .rev()
+                    .filter_map(|r| r.subagent.as_mut())
+                    .find(|agent| agent.child_thread_id == id)
+                {
+                    agent.status = status;
+                    agent.iterations = Some(iterations);
+                }
+            }
+            Event::AssistantTextDelta {
+                message_id,
+                text,
+                offset,
+                ..
+            } => self.text("assistant", message_id, Some(offset), text),
+            Event::AssistantMessageCompleted {
+                message_id, text, ..
+            } => self.text("assistant", message_id, None, text),
+            Event::AssistantReasoningTextDelta {
+                message_id,
+                text,
+                offset,
+            } => self.text("reasoning", message_id, Some(offset), text),
+            Event::AssistantReasoningMessageCompleted { message_id, text } => {
+                self.text("reasoning", message_id, None, text)
+            }
+            Event::SteeringDelivered { text, images, .. } => self.user(text, images),
+            Event::ToolCallRequested {
+                call,
+                parent_call_id,
+            } => {
+                let mut item = row("tool", String::new());
+                item.tool = Some(AppTranscriptTool {
+                    call_id: call.id.to_string(),
+                    name: call.name,
+                    args: call.args,
+                    effective_args: None,
+                    status: "running".into(),
+                    parent_call_id,
+                    terminal: None,
+                    result: None,
+                    metadata: Default::default(),
+                });
+                self.rows.push(item);
+            }
+            Event::ToolCallResolved { call } => {
+                if let Some(tool) = self.tool(&call.id) {
+                    tool.effective_args = Some(call.args);
+                }
+            }
+            Event::ToolFinished { result } => {
+                if let Some(tool) = self.tool(&result.call_id) {
+                    tool.status = if result.ok { "done" } else { "failed" }.into();
+                    tool.result = Some(result.error.unwrap_or(result.output));
+                }
+            }
+            Event::HistoryCompactionCompleted { report } => {
+                self.rows
+                    .extend(Row::compaction_notice(&report, Some(envelope.timestamp_ms)));
+            }
+            Event::TokenUsageUpdated { usage } => {
+                self.usage = Some((usage.estimated_input_tokens, usage.max_input_tokens));
+            }
+            _ => {}
+        }
+    }
+
+    fn tool(&mut self, id: &str) -> Option<&mut AppTranscriptTool> {
+        self.rows
+            .iter_mut()
+            .rev()
+            .filter_map(|row| row.tool.as_mut())
+            .find(|tool| tool.call_id == id)
+    }
+
+    fn text(&mut self, role: &str, id: MessageId, offset: Option<usize>, text: String) {
+        let item = match self
+            .rows
+            .iter_mut()
+            .rev()
+            .find(|row| row.message_id == Some(id) && row.role == role)
+        {
+            Some(item) => item,
+            None => {
+                if offset.is_some_and(|n| n != 0) {
+                    return;
+                }
+                let mut item = row(role, String::new());
+                item.message_id = Some(id);
+                self.rows.push(item);
+                self.rows.last_mut().expect("just inserted")
+            }
+        };
+        if let Some(offset) = offset {
+            // Deltas carry byte offsets, even for multi-byte UTF-8. A gap or
+            // conflict must await the authoritative completed item or snapshot.
+            let Some(existing) = item.text.get(offset..) else {
+                return;
+            };
+            let common = existing.len().min(text.len());
+            if common < text.len() && existing.as_bytes()[..common] == text.as_bytes()[..common] {
+                item.text.push_str(&text[common..]);
+                item.streaming = true;
+            }
+        } else {
+            item.text = text;
+            item.streaming = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proteus_contracts::domain::{EventContext, new_message_id, new_session_id, new_thread_id};
+
+    #[test]
+    fn offsets_channels_and_thread_identity_survive_replayed_events() {
+        let mut chat = Transcript::default();
+        let id = new_message_id();
+        chat.text("assistant", id, Some(0), "Пр".into());
+        chat.text("assistant", id, Some(2), "ривет".into());
+        chat.text("assistant", id, Some(0), "Привет".into());
+        chat.text("assistant", id, Some(1), "ignored".into());
+        chat.text("assistant", id, Some(99), "gap".into());
+        chat.text("reasoning", id, Some(0), "отдельно".into());
+        let session = new_session_id();
+        chat.session = Some(session);
+        chat.root = Some(new_thread_id());
+        let child = EventContext::new(session, new_thread_id(), None);
+        chat.apply(EventEnvelope::new(
+            child,
+            0,
+            Event::AssistantMessageCompleted {
+                message_id: id,
+                phase: None,
+                text: "child".into(),
+            },
+        ));
+        assert_eq!(chat.rows[0].text, "Привет");
+        assert!(chat.rows[0].streaming);
+        assert_eq!(chat.rows[1].text, "отдельно");
+        chat.text("assistant", id, None, "Итог".into());
+        assert_eq!(chat.rows.len(), 2);
+        assert_eq!(chat.rows[0].text, "Итог");
+        assert!(!chat.rows[0].streaming);
+    }
+
+    #[test]
+    fn older_pages_require_the_same_revision_and_offset() {
+        let cursor = AppTranscriptCursor {
+            revision: "v1".into(),
+            before: 1,
+            base: None,
+        };
+        let mut chat = Transcript {
+            cursor: Some(cursor.clone()),
+            ..Default::default()
+        };
+        chat.user("new".into(), vec![]);
+        let page = AppTranscriptPage {
+            revision: "v1".into(),
+            start: 0,
+            total: 2,
+            messages: vec![row("user", "old".into())],
+            base: None,
+        };
+        chat.prepend(&cursor, page.clone());
+        chat.prepend(&cursor, page);
+        assert_eq!(chat.rows.len(), 2);
+        assert_eq!(chat.rows[0].text, "old");
+        assert_eq!(chat.cursor.unwrap().before, 0);
+    }
+}

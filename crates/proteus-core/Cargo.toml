@@ -20,6 +20,7 @@ local-aggregate-lab-pinned-fixtures = ["local-aggregate-lab"]
 memory-diagnostics = []
 
 [dependencies]
+proteus-tui = { path = "../proteus-tui" }
 proteus-module-sdk = { path = "../proteus-module-sdk", default-features = false, features = ["local-aggregate-lab"] }
 proteus-kernel = { path = "../proteus-kernel" }
 base64 = "0.22"

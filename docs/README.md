@@ -8,6 +8,7 @@
 | Задача | Документ |
 |---|---|
 | Установить и запустить Proteus | [Главный README](../README.md), [запуск на другой машине](guides/second-pc-bootstrap.md) |
+| Работать с чатами из терминала | [Клиент `proteus tui`](guides/terminal.md) |
 | Собрать и использовать приложение | [Приложение и расширения клиента](https://github.com/Proteus-harness/Proteus-desktop/blob/main/README.md) |
 | Написать или обновить расширение приложения | [Пакеты](https://github.com/Proteus-harness/Proteus-desktop-extensions/blob/main/README.md), [протокол расширений](https://github.com/Proteus-harness/Proteus-desktop-extensions/blob/main/PROTOCOL.md) |
 | Настроить профиль, модель и инструменты | [Конфигурация](guides/configuration.md) |
