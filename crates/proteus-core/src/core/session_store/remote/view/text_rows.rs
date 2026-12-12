@@ -95,6 +95,7 @@ impl CompactTextRow {
 
     fn into_full(self, timestamp_ms: i64) -> AppTranscriptMessage {
         AppTranscriptMessage {
+            turn_metrics: None,
             message_id: Some(self.message_id),
             timestamp_ms: Some(timestamp_ms),
             phase: self.phase,

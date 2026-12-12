@@ -30,6 +30,7 @@ pub(crate) fn journal_transcript_append_from_source(
     previous: &JournalReadCursor,
     baseline: &[[u8; 32]],
     final_history_len: usize,
+    requests: &[crate::domain::ModelRequestUsage],
 ) -> Result<Option<SessionTranscriptAppend>> {
     let Some(conversation_appended) = independent_append(
         |visit| source.scan_display(visit),
@@ -51,6 +52,7 @@ pub(crate) fn journal_transcript_append_from_source(
             Ok(())
         },
         None,
+        requests,
     )?;
     Ok(Some(SessionTranscriptAppend {
         transcript,
@@ -89,12 +91,14 @@ pub(crate) fn journal_transcript_append_committed(
     prefix: &mut PrefixIdentities,
     baseline: &[[u8; 32]],
     final_history_len: usize,
+    requests: &[crate::domain::ModelRequestUsage],
 ) -> Result<Option<SessionTranscriptAppend>> {
     append_committed_from_scan(
         |visit| records.scan(visit),
         prefix,
         baseline,
         final_history_len,
+        requests,
     )
 }
 
@@ -103,6 +107,7 @@ fn append_committed_from_scan(
     prefix: &mut PrefixIdentities,
     baseline: &[[u8; 32]],
     final_history_len: usize,
+    requests: &[crate::domain::ModelRequestUsage],
 ) -> Result<Option<SessionTranscriptAppend>> {
     let Some(conversation_appended) = final_history_len.checked_sub(baseline.len()) else {
         return Ok(None);
@@ -133,6 +138,7 @@ fn append_committed_from_scan(
             })
         },
         None,
+        requests,
     )?;
     Ok(Some(SessionTranscriptAppend {
         transcript,

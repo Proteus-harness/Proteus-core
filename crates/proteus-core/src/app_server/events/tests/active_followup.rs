@@ -201,8 +201,32 @@ async fn active_followup_reopen_preserves_completed_prefix_cursor_and_partial_on
                 .unwrap(),
             SendDispatch::Queued(_)
         ));
+        let mut connected = server.subscribe_session();
+        bounded(connected.recv()).await.unwrap();
+        assert!(matches!(
+            bounded(connected.recv()).await.unwrap(),
+            AppServerEvent::SessionSnapshot { .. }
+        ));
         workflow.release_first.notify_one();
         bounded(workflow.second_started.notified()).await;
+        let committed = bounded(async {
+            loop {
+                if let AppServerEvent::SessionSnapshot { snapshot } =
+                    connected.recv().await.unwrap()
+                {
+                    break snapshot;
+                }
+            }
+        })
+        .await;
+        assert_eq!(
+            &rows(&committed)[..2],
+            &[
+                ("user", "Первый запрос", false),
+                ("assistant", "Первый ответ", false)
+            ]
+        );
+        assert!(committed.execution.active.is_some());
         let during = reopen_snapshot(&server).await;
         assert_eq!(
             rows(&during),
@@ -273,8 +297,8 @@ async fn active_followup_reopen_preserves_completed_prefix_cursor_and_partial_on
                 SessionStore::open(crate::test_support::storage(std::path::Path::new(".")), dir)
                     .unwrap();
             let cold = store
-                .project_read_model(|source| {
-                    crate::app_server::journal_transcript_from_source(source, None)
+                .project_read_model(|source, requests| {
+                    crate::app_server::journal_transcript_from_source(source, None, requests)
                 })
                 .unwrap();
             assert_eq!(

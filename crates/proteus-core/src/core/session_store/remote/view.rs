@@ -8,7 +8,7 @@ use proteus_contracts::{
         AppTranscriptMessage, AppTranscriptPage, AppTranscriptTurns,
     },
     contracts::ConversationSnapshot,
-    domain::{SessionId, SessionUsageSnapshot},
+    domain::{ModelRequestUsage, SessionId, SessionUsageSnapshot},
 };
 use serde::{Deserialize, Serialize};
 
@@ -84,10 +84,10 @@ impl<T> SessionReadModel<T> {
     pub(crate) fn from_validated(
         store: &RemoteSessionStore,
         read: RemoteValidatedRead,
-        render: impl FnOnce(&mut RemoteJournalSnapshot) -> Result<T>,
+        render: impl FnOnce(&mut RemoteJournalSnapshot, &[ModelRequestUsage]) -> Result<T>,
     ) -> Result<Self> {
         let (mut snapshot, state) = read.into_parts();
-        let transcript = render(&mut snapshot)?;
+        let transcript = render(&mut snapshot, &state.usage.requests)?;
         let prefix = display_prefix(&mut snapshot, &state.conversation.messages, Vec::new())?;
         Ok(Self {
             summary: cache::summary(store, &state.conversation.messages)?,
@@ -147,10 +147,13 @@ impl RemoteSessionStore {
         &self,
         read: RemoteValidatedRead,
         paged: bool,
-        render: impl FnOnce(&mut RemoteJournalSnapshot) -> Result<Vec<AppTranscriptMessage>>,
+        render: impl FnOnce(
+            &mut RemoteJournalSnapshot,
+            &[ModelRequestUsage],
+        ) -> Result<Vec<AppTranscriptMessage>>,
     ) -> Result<SessionReadView> {
-        self.project_startup_view(read, paged, false, |snapshot| {
-            render(snapshot).map(DisplayRows::Full)
+        self.project_startup_view(read, paged, false, |snapshot, requests| {
+            render(snapshot, requests).map(DisplayRows::Full)
         })
     }
 
@@ -159,7 +162,7 @@ impl RemoteSessionStore {
         read: RemoteValidatedRead,
         paged: bool,
         initial_open: bool,
-        render: impl FnOnce(&mut RemoteJournalSnapshot) -> Result<DisplayRows>,
+        render: impl FnOnce(&mut RemoteJournalSnapshot, &[ModelRequestUsage]) -> Result<DisplayRows>,
     ) -> Result<SessionReadView> {
         #[cfg(feature = "memory-diagnostics")]
         let trace = crate::memory_diagnostics::Scope::new("startup.display.cold");
@@ -171,7 +174,7 @@ impl RemoteSessionStore {
             let mut history = StartupHistory::prepare(state.conversation.messages, paged);
             #[cfg(feature = "memory-diagnostics")]
             trace.sample("startup.display.history_prepared", &[]);
-            let transcript = render(&mut snapshot)?;
+            let transcript = render(&mut snapshot, &state.usage.requests)?;
             #[cfg(feature = "memory-diagnostics")]
             trace.sample("startup.display.transcript_rendered", &[]);
             let mut prefix = snapshot.scan_display_prefix()?;
@@ -308,7 +311,10 @@ impl RemoteSessionStore {
     #[cfg(test)]
     pub(crate) fn project_read_model(
         &self,
-        render: impl FnOnce(&mut RemoteJournalSnapshot) -> Result<Vec<AppTranscriptMessage>>,
+        render: impl FnOnce(
+            &mut RemoteJournalSnapshot,
+            &[ModelRequestUsage],
+        ) -> Result<Vec<AppTranscriptMessage>>,
     ) -> Result<SessionReadModel> {
         self.project_sourced_read_model(None, render)
             .map(|(_, model, _)| model)
@@ -319,7 +325,10 @@ impl RemoteSessionStore {
     pub(crate) fn project_sourced_transcript(
         &self,
         expected: Option<&RemoteCacheSource>,
-        render: impl FnOnce(&mut RemoteJournalSnapshot) -> Result<Vec<AppTranscriptMessage>>,
+        render: impl FnOnce(
+            &mut RemoteJournalSnapshot,
+            &[ModelRequestUsage],
+        ) -> Result<Vec<AppTranscriptMessage>>,
     ) -> Result<(RemoteCacheSource, Vec<AppTranscriptMessage>)> {
         let (source, model) = self.prepare_sourced_read_model(expected, render)?;
         let (view, _) = cache::save_owned_view(self, &source, model, None);
@@ -332,7 +341,10 @@ impl RemoteSessionStore {
     pub(crate) fn project_sourced_read_model(
         &self,
         expected: Option<&RemoteCacheSource>,
-        render: impl FnOnce(&mut RemoteJournalSnapshot) -> Result<Vec<AppTranscriptMessage>>,
+        render: impl FnOnce(
+            &mut RemoteJournalSnapshot,
+            &[ModelRequestUsage],
+        ) -> Result<Vec<AppTranscriptMessage>>,
     ) -> Result<(
         RemoteCacheSource,
         SessionReadModel,
@@ -346,7 +358,10 @@ impl RemoteSessionStore {
     fn prepare_sourced_read_model(
         &self,
         expected: Option<&RemoteCacheSource>,
-        render: impl FnOnce(&mut RemoteJournalSnapshot) -> Result<Vec<AppTranscriptMessage>>,
+        render: impl FnOnce(
+            &mut RemoteJournalSnapshot,
+            &[ModelRequestUsage],
+        ) -> Result<Vec<AppTranscriptMessage>>,
     ) -> Result<(RemoteCacheSource, SessionReadModel)> {
         let read = RemoteValidatedRead::open_for_display(self.clone())?;
         let source = RemoteCacheSource::from_cursor(read.cursor());

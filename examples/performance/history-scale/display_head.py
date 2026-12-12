@@ -44,7 +44,7 @@ def display_head(entry, workspace):
                 or key["path"] != entry["session_dir"] or key["workspace"] != workspace
                 or key["parent_session_id"] is not None
                 or source["content_sha256"] != entry["canonical_files"]["journal.jsonl"]
-                or source != value["source"]["snapshot"] or value["format"] != 2
+                or source != value["source"]["snapshot"] or value["format"] != 3
                 or revision != entry["seed_revision"]
                 or not all(type(v) is int for v in revision.values())
                 or type(value["revision"]) is not int or value["revision"] != revision["history_revision"]

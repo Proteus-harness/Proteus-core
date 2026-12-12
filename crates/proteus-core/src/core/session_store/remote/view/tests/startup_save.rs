@@ -88,7 +88,7 @@ fn invalid_render_never_enters_startup_save() {
     backend.append(80);
     let read = RemoteValidatedRead::open(store.clone()).unwrap();
     let err = store
-        .project_validated_view(read, true, |_| anyhow::bail!("render sentinel"))
+        .project_validated_view(read, true, |_, _| anyhow::bail!("render sentinel"))
         .unwrap_err();
     assert_eq!(err.to_string(), "render sentinel");
     let state = backend.0.lock().unwrap();

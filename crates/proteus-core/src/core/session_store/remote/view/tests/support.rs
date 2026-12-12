@@ -12,7 +12,7 @@ use proteus_contracts::{
         SessionStorageResponse as Response, StorageMetadataDocument, StorageRevision,
         StorageSessionDescriptor, StorageSnapshot,
     },
-    domain::{new_record_id, new_session_id, new_thread_id},
+    domain::{ModelRequestUsage, new_record_id, new_session_id, new_thread_id},
     model_standard::{CanonicalMessage, MessageRole},
     storage::journal::{
         HistoryMutated, HistoryMutationKind, JOURNAL_SCHEMA_VERSION, JournalEntry, JournalRecord,
@@ -209,6 +209,7 @@ impl SessionStorage for Backend {
 
 pub(super) fn row(message: &CanonicalMessage, timestamp_ms: i64) -> AppTranscriptMessage {
     AppTranscriptMessage {
+        turn_metrics: None,
         message_id: Some(message.id),
         timestamp_ms: Some(timestamp_ms),
         phase: None,
@@ -231,7 +232,10 @@ pub(super) fn row(message: &CanonicalMessage, timestamp_ms: i64) -> AppTranscrip
     }
 }
 
-pub(super) fn full(source: &mut RemoteJournalSnapshot) -> Result<Vec<AppTranscriptMessage>> {
+pub(super) fn full(
+    source: &mut RemoteJournalSnapshot,
+    _: &[ModelRequestUsage],
+) -> Result<Vec<AppTranscriptMessage>> {
     let mut rows = vec![];
     source.scan(|record| {
         if let JournalEntry::HistoryMutated(mutation) = record.entry {
@@ -252,6 +256,7 @@ pub(super) fn append(
     previous: &RemoteJournalCursor,
     baseline: &[[u8; 32]],
     final_len: usize,
+    _: &[ModelRequestUsage],
 ) -> Result<Option<SessionTranscriptAppend>> {
     let mut transcript = vec![];
     let mut added = 0usize;

@@ -46,8 +46,8 @@ fn cold_display_reuses_the_validated_records_without_another_storage_traversal()
         backend.append(1);
     }
     let model = store
-        .project_read_model(|source| {
-            crate::app_server::journal_transcript_from_source(source, None)
+        .project_read_model(|source, requests| {
+            crate::app_server::journal_transcript_from_source(source, None, requests)
         })
         .unwrap();
     assert_eq!(model.transcript.len(), 80);
@@ -236,7 +236,7 @@ fn remote_display_append_reuses_prefix_pages_and_matches_full_projection() {
     backend.append(1);
     let view = store
         .project_read_view(
-            |_| panic!("an independent append must use its suffix"),
+            |_, _| panic!("an independent append must use its suffix"),
             append,
         )
         .unwrap();
@@ -693,8 +693,8 @@ fn named_read_reuses_only_a_revision_verified_against_the_header() {
 fn named_turns_cover_unloaded_pages_and_reuse_the_compact_index() {
     let (backend, store) = Backend::store();
     let positions = [0, 11, 25, 37, 52, 69, 72, 91, 110];
-    let render = |source: &mut RemoteJournalSnapshot| {
-        let mut rows = full(source)?;
+    let render = |source: &mut RemoteJournalSnapshot, requests: &[ModelRequestUsage]| {
+        let mut rows = full(source, requests)?;
         for (ix, row) in rows.iter_mut().enumerate() {
             row.role = if positions.contains(&ix) || ix == 121 {
                 "user"

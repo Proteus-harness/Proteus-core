@@ -175,8 +175,8 @@ async fn session_summaries_join_durable_activity_and_scope_drafts() {
         .await
         .unwrap();
     store
-        .project_read_model(|source| {
-            crate::app_server::journal_transcript_from_source(source, None)
+        .project_read_model(|source, requests| {
+            crate::app_server::journal_transcript_from_source(source, None, requests)
         })
         .unwrap();
     let run = CancellationToken::new();
@@ -193,8 +193,8 @@ async fn session_summaries_join_durable_activity_and_scope_drafts() {
     )
     .await
     .unwrap();
-    cold.project_read_model(|source| {
-        crate::app_server::journal_transcript_from_source(source, None)
+    cold.project_read_model(|source, requests| {
+        crate::app_server::journal_transcript_from_source(source, None, requests)
     })
     .unwrap();
 
@@ -308,8 +308,8 @@ async fn sessions_route_lists_uncached_and_stale_candidates_without_replay() {
         .await
         .unwrap();
     cached
-        .project_read_model(|source| {
-            crate::app_server::journal_transcript_from_source(source, None)
+        .project_read_model(|source, requests| {
+            crate::app_server::journal_transcript_from_source(source, None, requests)
         })
         .unwrap();
     cached

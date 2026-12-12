@@ -62,8 +62,8 @@ async fn latest_tool_state_http_validates_query_and_distinguishes_not_ready_from
     assert_eq!(response.status(), StatusCode::CONFLICT);
     assert!(!store.session_dir().join(".read-view.sqlite").exists());
     store
-        .project_read_model(|source| {
-            crate::app_server::journal_transcript_from_source(source, None)
+        .project_read_model(|source, requests| {
+            crate::app_server::journal_transcript_from_source(source, None, requests)
         })
         .unwrap();
     let response = route_request(state.clone(), authed_get_request(&query))

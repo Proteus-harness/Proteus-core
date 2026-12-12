@@ -24,6 +24,7 @@ impl RemoteSessionStore {
             &mut PrefixIdentities,
             &[[u8; 32]],
             usize,
+            &[ModelRequestUsage],
         ) -> Result<Option<SessionTranscriptAppend>>,
     ) -> Option<SessionReadView> {
         let CommittedDisplay {
@@ -57,7 +58,14 @@ impl RemoteSessionStore {
         {
             return None;
         }
-        let added = render_append(&mut records, &mut prefix, &baseline, history.len()).ok()??;
+        let added = render_append(
+            &mut records,
+            &mut prefix,
+            &baseline,
+            history.len(),
+            &state.usage.requests,
+        )
+        .ok()??;
         // The staged journal file is no longer an input to cache publication.
         drop(records);
         if history.len().checked_sub(count)? != added.conversation_appended {

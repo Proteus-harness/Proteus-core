@@ -14,7 +14,7 @@ use crate::{
         CompactTextRow, DisplayRows, JournalEntry, JournalReadSnapshot, JournalRecord,
         ModelResponseOutcome, StagedRenderRecord, StagedTextRow, ToolCallRecordPhase,
     },
-    domain::{SubagentSessionBinding, TurnId},
+    domain::{ModelRequestUsage, SubagentSessionBinding, TurnId},
     model_standard::ContentPart,
 };
 
@@ -28,20 +28,23 @@ use super::{
 pub(crate) fn journal_transcript_from_source(
     source: &mut JournalReadSnapshot,
     live_turn_id: Option<TurnId>,
+    requests: &[ModelRequestUsage],
 ) -> Result<Vec<AppTranscriptMessage>> {
-    render_source(source, live_turn_id, false).map(DisplayRows::into_full)
+    render_source(source, live_turn_id, false, requests).map(DisplayRows::into_full)
 }
 
 pub(crate) fn journal_transcript_for_startup(
     source: &mut JournalReadSnapshot,
+    requests: &[ModelRequestUsage],
 ) -> Result<DisplayRows> {
-    render_source(source, None, true)
+    render_source(source, None, true, requests)
 }
 
 fn render_source(
     source: &mut JournalReadSnapshot,
     live_turn_id: Option<TurnId>,
     allow_compact: bool,
+    requests: &[ModelRequestUsage],
 ) -> Result<DisplayRows> {
     if let Some((root_threads, single_record)) = source.take_staged_causal_roots() {
         return render_causal(
@@ -60,14 +63,17 @@ fn render_source(
                 certified_text_responses: true,
                 ..Default::default()
             },
+            requests,
         );
     }
-    transcript_from_scan(|visit| source.scan_display(visit), live_turn_id).map(DisplayRows::Full)
+    transcript_from_scan(|visit| source.scan_display(visit), live_turn_id, requests)
+        .map(DisplayRows::Full)
 }
 
 pub(super) fn transcript_from_scan(
     mut scan: impl FnMut(&mut dyn FnMut(JournalRecord) -> Result<()>) -> Result<()>,
     live_turn_id: Option<TurnId>,
+    requests: &[ModelRequestUsage],
 ) -> Result<Vec<AppTranscriptMessage>> {
     let mut start = 0;
     let mut causal_history = true;
@@ -146,6 +152,7 @@ pub(super) fn transcript_from_scan(
     // occurrence as a separate pass, even if the wall clock steps backwards.
     if causal_history && start == 0 {
         let mut replay = TranscriptReplay {
+            metrics: super::metrics::TurnUsage::new(requests),
             state: TranscriptProjectionState::default(),
             visibility,
             final_results,
@@ -238,6 +245,7 @@ pub(super) fn transcript_from_scan(
     drop((committed_parts, workflow_root_calls));
 
     let mut replay = TranscriptReplay {
+        metrics: super::metrics::TurnUsage::new(requests),
         state: TranscriptProjectionState {
             timestamps,
             ..Default::default()
@@ -255,14 +263,16 @@ pub(super) fn transcript_from_scan(
     Ok(replay.finish())
 }
 
-fn render_causal(
+pub(super) fn render_causal(
     scan: &mut impl FnMut(&mut dyn FnMut(StagedRenderRecord) -> Result<()>) -> Result<()>,
     live_turn_id: Option<TurnId>,
     single_record: bool,
     allow_compact: bool,
     visibility: TranscriptVisibility,
+    requests: &[ModelRequestUsage],
 ) -> Result<DisplayRows> {
     let mut replay = TranscriptReplay {
+        metrics: super::metrics::TurnUsage::new(requests),
         state: TranscriptProjectionState {
             timestamps: TranscriptTimestamps::staged(single_record),
             ..Default::default()
@@ -311,7 +321,8 @@ fn render_causal(
             }
         };
         replay.state.timestamps.collect_record::<false>(&record);
-        if let JournalEntry::HistoryMutated(mutation) = &mut record.entry
+        if single_record
+            && let JournalEntry::HistoryMutated(mutation) = &mut record.entry
             && mutation.mutation == HistoryMutationKind::Append
         {
             if !(live_turn_id.is_some() && record.turn_id == live_turn_id) {
@@ -445,6 +456,7 @@ pub(super) fn from_records(
             Ok(())
         },
         live_turn_id,
+        &[],
     )
 }
 
@@ -538,6 +550,7 @@ mod tests {
                         Ok(())
                     },
                     None,
+                    &[],
                 )
                 .unwrap_err();
                 assert_eq!(passes, failing_pass);
@@ -557,6 +570,7 @@ mod tests {
                 Ok(())
             },
             None,
+            &[],
         )
         .unwrap();
         let reference =

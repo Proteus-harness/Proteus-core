@@ -71,6 +71,7 @@ impl TurnProgress {
             self.note_streaming(self.messages.len());
         }
         self.messages.push(AppTranscriptMessage {
+            turn_metrics: None,
             timestamp_ms: Some(timestamp_ms),
             images: Vec::new(),
             message_id: Some(message_id),
@@ -143,6 +144,7 @@ impl TurnProgress {
         self.messages.insert(
             index,
             AppTranscriptMessage {
+                turn_metrics: None,
                 timestamp_ms: Some(timestamp_ms),
                 images: Vec::new(),
                 message_id: Some(message_id),

@@ -77,6 +77,7 @@ fn append_records(
             Ok(())
         },
         None,
+        &[],
     )?;
     Ok(Some(SessionTranscriptAppend {
         transcript,

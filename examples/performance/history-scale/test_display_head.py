@@ -22,7 +22,7 @@ class DisplayHeadTests(unittest.TestCase):
         self.key = dict(version=1,path=session,workspace=self.work,parent_session_id=None)
         source = dict(session=dict(session_id="fixture", key=json.dumps(self.key)),
                       revision=self.rev.copy(), snapshot_id="snapshot", content_sha256=self.sha)
-        self.value = dict(format=2, source={"snapshot": source.copy()},revision=3, summary=dict(session_id="fixture",
+        self.value = dict(format=3, source={"snapshot": source.copy()},revision=3, summary=dict(session_id="fixture",
                           session_dir=session, workspace_path=self.work,message_count=12, preview="secret synthetic"),
                           usage=dict(session_id="fixture"),conversation={"rows":12}, transcript={"rows":12})
         self.doc = dict(source=source, value=self.value)
@@ -67,7 +67,7 @@ class DisplayHeadTests(unittest.TestCase):
         for obj,key,wrong in ((self.doc["source"],"content_sha256","b"*64),
                               (self.doc["source"]["session"],"key",json.dumps(dict(self.key,path="elsewhere"))),
                               (self.doc["source"],"revision",dict(history_revision=2,session_seq=5)),
-                              (self.value["source"],"snapshot",{}),(self.value,"format",1),
+                              (self.value["source"],"snapshot",{}),(self.value,"format",2),
                               (self.value["summary"],"message_count",13),(self.value["transcript"],"rows",True)):
             with self.subTest(key=key):
                 old=obj[key]

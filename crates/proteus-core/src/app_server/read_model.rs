@@ -180,9 +180,10 @@ fn rebuild_transcript<T>(
     } else {
         None
     };
-    let (source, transcript) = store.project_sourced_transcript(named.as_ref(), |snapshot| {
-        journal_transcript_from_source(snapshot, None)
-    })?;
+    let (source, transcript) = store
+        .project_sourced_transcript(named.as_ref(), |snapshot, requests| {
+            journal_transcript_from_source(snapshot, None, requests)
+        })?;
     // Only the requested result must survive the final storage round-trip.
     // Nothing is returned unless the source still matches.
     let result = project(transcript);
@@ -220,7 +221,9 @@ fn read_conversation_and_summary(
         return Ok((conversation, None));
     }
     let (_, model, published_context) = store
-        .project_sourced_read_model(None, |source| journal_transcript_from_source(source, None))?;
+        .project_sourced_read_model(None, |source, requests| {
+            journal_transcript_from_source(source, None, requests)
+        })?;
     Ok((model.conversation, published_context))
 }
 
@@ -238,7 +241,9 @@ pub(super) fn rebuild_current_transcript(
     store: &SessionStore,
 ) -> anyhow::Result<Vec<AppTranscriptMessage>> {
     store
-        .project_sourced_transcript(None, |source| journal_transcript_from_source(source, None))
+        .project_sourced_transcript(None, |source, requests| {
+            journal_transcript_from_source(source, None, requests)
+        })
         .map(|(_, transcript)| transcript)
 }
 
@@ -265,7 +270,7 @@ pub(super) fn project_completed_transcript(
     // completed page. Uncertain dependencies use the full verified projector.
     let result = (|| {
         let view = store.project_read_view(
-            |source| journal_transcript_from_source(source, None),
+            |source, requests| journal_transcript_from_source(source, None, requests),
             journal_transcript_append_from_source,
         )?;
         Ok(CompletedTranscript::from_projection(view, false))

@@ -121,6 +121,7 @@ fn committed_checkpoints_index_original_facts_in_the_render_scan() {
         &mut prefix,
         &baseline,
         final_history.len(),
+        &[],
     )
     .unwrap()
     .expect("repeated new IDs in the same turn are independent of the old prefix");
@@ -164,6 +165,7 @@ fn committed_scan_error_after_overlap_still_precedes_fallback() {
         &mut prefix,
         &baseline,
         4,
+        &[],
     )
     .unwrap_err();
     assert_eq!(error.to_string(), "transcript staging record count changed");

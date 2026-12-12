@@ -6,12 +6,16 @@ use proteus_contracts::app_protocol::AppTranscriptBase;
 impl RemoteSessionStore {
     pub(crate) fn project_read_view(
         &self,
-        mut full_renderer: impl FnMut(&mut RemoteJournalSnapshot) -> Result<Vec<AppTranscriptMessage>>,
+        mut full_renderer: impl FnMut(
+            &mut RemoteJournalSnapshot,
+            &[ModelRequestUsage],
+        ) -> Result<Vec<AppTranscriptMessage>>,
         mut append_renderer: impl FnMut(
             &mut RemoteJournalSnapshot,
             &RemoteJournalCursor,
             &[[u8; 32]],
             usize,
+            &[ModelRequestUsage],
         ) -> Result<Option<SessionTranscriptAppend>>,
     ) -> Result<SessionReadView> {
         if let Some(read) = RemoteValidatedRead::open_projected_display(self)? {
@@ -36,6 +40,7 @@ impl RemoteSessionStore {
                 previous.cursor.as_ref().expect("filtered cursor"),
                 &baseline,
                 state.conversation.messages.len(),
+                &state.usage.requests,
             )?
             && state
                 .conversation
@@ -98,7 +103,7 @@ impl RemoteSessionStore {
         }
         #[cfg(feature = "memory-diagnostics")]
         crate::memory_diagnostics::point("read_view.incremental.full_fallback", &[]);
-        let transcript = full_renderer(&mut snapshot)?;
+        let transcript = full_renderer(&mut snapshot, &state.usage.requests)?;
         let prefix = display_prefix(&mut snapshot, &state.conversation.messages, Vec::new())?;
         let model = SessionReadModel {
             summary: cache::summary(self, &state.conversation.messages)?,

@@ -105,6 +105,7 @@ fn append_transcript_parts<'a>(
             item.images = images;
         } else {
             transcript.push(AppTranscriptMessage {
+                turn_metrics: None,
                 images,
                 ..content_row(message, String::new(), timestamp_ms)
             });
@@ -152,6 +153,7 @@ pub(super) fn requested_tool(
 
 pub(super) fn tool_row(tool: AppTranscriptTool, timestamp_ms: Option<i64>) -> AppTranscriptMessage {
     AppTranscriptMessage {
+        turn_metrics: None,
         timestamp_ms,
         images: Vec::new(),
         message_id: None,
@@ -318,6 +320,7 @@ fn content_row(
     timestamp_ms: Option<i64>,
 ) -> AppTranscriptMessage {
     AppTranscriptMessage {
+        turn_metrics: None,
         timestamp_ms,
         images: Vec::new(),
         message_id: Some(message.id),

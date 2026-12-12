@@ -22,8 +22,8 @@ use super::*;
 use crate::core::session_store::remote::snapshot::RemoteJournalCursor;
 pub(super) use proteus_session_semantics::session_preview::canonical as session_preview;
 
-// Rebuild older projections: their tool rows omitted the canonical caller.
-const FORMAT: u32 = 2;
+// Rebuild older projections so completed turns display model usage from the journal.
+const FORMAT: u32 = 3;
 pub(super) const PAGE_ROWS: usize = 50;
 const HEAD: &str = "display-view-v2-head";
 const PREFIX: &str = "display-view-v2-prefix";
@@ -162,9 +162,9 @@ impl RemoteSessionStore {
 
         // The sidebar fields are unchanged across these formats. Transcript
         // readers still require the current header and its current sections.
-        [(HEAD, FORMAT), (LEGACY_CATALOG_HEAD, 1)]
+        [(HEAD, 2..=FORMAT), (LEGACY_CATALOG_HEAD, 1..=1)]
             .into_iter()
-            .find_map(|(key, expected_format)| {
+            .find_map(|(key, supported_formats)| {
                 let Response::Metadata {
                     document: Some(document),
                 } = service
@@ -182,7 +182,7 @@ impl RemoteSessionStore {
                     source,
                     summary,
                 } = serde_json::from_value(document.value).ok()?;
-                (format == expected_format
+                (supported_formats.contains(&format)
                     && source.snapshot.session == descriptor.session
                     && summary.session_id == descriptor.session.session_id
                     && summary.parent_session_id == descriptor.parent_session_id

@@ -1,0 +1,314 @@
+use super::*;
+use crate::{
+    contracts::OperationOwner,
+    core::{DisplayRecords, StagedRenderRecord, is_display_kind},
+    domain::{ExecutionId, SessionId},
+    model_standard::TokenUsage,
+};
+use proteus_contracts::app_protocol::AppTurnMetrics;
+use proteus_session_semantics::UsageProjection;
+
+use super::super::source::{render_causal, transcript_from_scan};
+
+struct JournalFixture {
+    session: SessionId,
+    root: ThreadId,
+    turn: TurnId,
+    execution: ExecutionId,
+    revision: u64,
+    records: Vec<JournalRecord>,
+}
+
+impl JournalFixture {
+    fn new() -> Self {
+        Self {
+            session: new_session_id(),
+            root: new_thread_id(),
+            turn: new_turn_id(),
+            execution: new_execution_id(),
+            revision: 0,
+            records: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, thread: ThreadId, at: i64, entry: JournalEntry) {
+        let execution = match &entry {
+            JournalEntry::HistoryMutated(_) | JournalEntry::TurnSettled(_) => None,
+            _ => Some(self.execution),
+        };
+        let mut item = record(
+            self.session,
+            execution,
+            thread,
+            self.turn,
+            self.records.len() as u64 + 1,
+            entry,
+        );
+        item.timestamp_ms = at;
+        self.records.push(item);
+    }
+
+    fn open(&mut self, at: i64, prompt: &str) {
+        self.turn = new_turn_id();
+        self.execution = new_execution_id();
+        self.push(
+            self.root,
+            at,
+            JournalEntry::TurnOpened(TurnOpened {
+                intent: None,
+                task: AgentTask::new(prompt, "/workspace".into()),
+                base_history_revision: self.revision,
+                module_epoch: 0,
+                config_snapshot: json!({}),
+            }),
+        );
+        self.append(at, CanonicalMessage::text(MessageRole::User, prompt));
+    }
+
+    fn append(&mut self, at: i64, message: CanonicalMessage) {
+        let previous_revision = self.revision;
+        self.revision += 1;
+        self.push(
+            self.root,
+            at,
+            JournalEntry::HistoryMutated(HistoryMutated {
+                previous_revision,
+                new_revision: self.revision,
+                tool_results: Vec::new(),
+                mutation: HistoryMutationKind::Append,
+                messages: vec![message],
+                compaction: None,
+            }),
+        );
+    }
+
+    fn exchange(
+        &mut self,
+        thread: ThreadId,
+        origin: ModelCallOrigin,
+        model: &ModelRef,
+        time: (i64, i64),
+        output_tokens: Option<u32>,
+        text: &str,
+    ) -> CanonicalMessage {
+        let exchange_id = new_exchange_id();
+        self.push(
+            thread,
+            time.0,
+            JournalEntry::ModelRequestRecorded(ModelRequestRecorded {
+                exchange_id,
+                origin,
+                owner: OperationOwner::Workflow,
+                request: CanonicalModelRequest::new(model.clone(), vec![]),
+            }),
+        );
+        let message = CanonicalMessage::text(MessageRole::Assistant, text);
+        let mut response = CanonicalModelResponse::new(message.clone(), vec![], FinishReason::Stop);
+        response.usage = output_tokens.map(|tokens| TokenUsage::new(100, tokens));
+        self.push(
+            thread,
+            time.1,
+            JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
+                exchange_id,
+                outcome: ModelResponseOutcome::Response { response },
+            }),
+        );
+        message
+    }
+
+    fn settle(&mut self, at: i64) {
+        self.push(
+            self.root,
+            at,
+            JournalEntry::TurnSettled(TurnSettled {
+                status: TurnSettlementStatus::Success,
+                output: None,
+                error: None,
+            }),
+        );
+    }
+
+    fn render(&self, compare_staged: bool) -> Vec<AppTranscriptMessage> {
+        let projection = JournalProjection::build(self.session, self.records.clone()).unwrap();
+        let mut usage = UsageProjection::default();
+        for record in &projection.records {
+            usage.apply(record);
+        }
+        let usage = usage.into_snapshot(self.session);
+        let display: Vec<_> = projection
+            .records
+            .into_iter()
+            .filter(|record| is_display_kind(record.entry.kind()))
+            .collect();
+        let (mut staged, roots) = DisplayRecords::stage_for_test(&display);
+        let rows = transcript_from_scan(|visit| staged.scan(visit), None, &usage.requests).unwrap();
+        if compare_staged {
+            let causal = render_causal(
+                &mut |visit| staged.scan(|record| visit(StagedRenderRecord::Journal(record))),
+                None,
+                false,
+                true,
+                TranscriptVisibility {
+                    root_threads: roots.expect("committed text responses admit the causal stage"),
+                    certified_text_responses: true,
+                    ..Default::default()
+                },
+                &usage.requests,
+            )
+            .unwrap()
+            .into_full();
+            assert_eq!(
+                serde_json::to_value(&causal).unwrap(),
+                serde_json::to_value(&rows).unwrap()
+            );
+        }
+        rows
+    }
+}
+
+#[test]
+fn settled_root_turn_metrics_use_its_direct_exchanges_from_the_journal_ledger() {
+    use ModelCallOrigin::{Auxiliary, Direct};
+
+    let mut fixture = JournalFixture::new();
+    let prior = ModelRef::new("fixture", "prior");
+    let next = ModelRef::new("fixture", "next");
+    let excluded = ModelRef::new("fixture", "excluded");
+    fixture.open(1, "first prompt");
+    let draft = fixture.exchange(fixture.root, Direct, &prior, (100, 300), Some(12), "draft");
+    fixture.append(301, draft);
+    fixture.exchange(
+        fixture.root,
+        Auxiliary,
+        &excluded,
+        (500, 600),
+        Some(900),
+        "auxiliary",
+    );
+    fixture.exchange(
+        new_thread_id(),
+        Direct,
+        &excluded,
+        (700, 900),
+        Some(800),
+        "child",
+    );
+    let answer = fixture.exchange(
+        fixture.root,
+        Direct,
+        &prior,
+        (1000, 1800),
+        Some(18),
+        "first answer",
+    );
+    fixture.append(1801, answer);
+    let unfinished = fixture.render(false);
+    assert_eq!(unfinished.last().unwrap().text, "first answer");
+    assert!(unfinished.iter().all(|row| row.turn_metrics.is_none()));
+    fixture.settle(3000);
+
+    fixture.open(4000, "second prompt");
+    let answer = fixture.exchange(
+        fixture.root,
+        Direct,
+        &next,
+        (4100, 4200),
+        None,
+        "second answer",
+    );
+    fixture.append(4201, answer);
+    fixture.settle(4300);
+
+    let rows = fixture.render(false);
+    let footers: Vec<_> = rows
+        .iter()
+        .filter_map(|row| {
+            row.turn_metrics
+                .as_deref()
+                .map(|metrics| (row.text.as_str(), metrics.clone()))
+        })
+        .collect();
+    assert_eq!(
+        footers,
+        [
+            (
+                "first answer",
+                AppTurnMetrics {
+                    models: vec![prior],
+                    output_tokens: Some(30),
+                    elapsed_ms: Some(1000),
+                }
+            ),
+            (
+                "second answer",
+                AppTurnMetrics {
+                    models: vec![next],
+                    output_tokens: None,
+                    elapsed_ms: None,
+                }
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_late_steering_user_does_not_steal_the_completed_answer_metrics() {
+    let mut fixture = JournalFixture::new();
+    fixture.open(1, "initial");
+    let model = ModelRef::new("fixture", "steered");
+    let response = fixture.exchange(
+        fixture.root,
+        ModelCallOrigin::Direct,
+        &model,
+        (10, 100),
+        Some(5),
+        "final answer",
+    );
+    fixture.append(110, CanonicalMessage::text(MessageRole::User, "steering"));
+    fixture.append(120, response);
+    fixture.settle(130);
+    let rows = fixture.render(true);
+    let metrics: Vec<_> = rows
+        .iter()
+        .filter_map(|row| {
+            row.turn_metrics
+                .as_ref()
+                .map(|info| (row.text.as_str(), info.output_tokens))
+        })
+        .collect();
+    assert_eq!(metrics, [("final answer", Some(5))]);
+}
+
+#[test]
+fn staged_causal_metrics_follow_the_last_committed_row() {
+    let mut fixture = JournalFixture::new();
+    fixture.open(1, "prompt");
+    let model = ModelRef::new("fixture", "model");
+    let response = fixture.exchange(
+        fixture.root,
+        ModelCallOrigin::Direct,
+        &model,
+        (10, 210),
+        Some(15),
+        "provider response",
+    );
+    fixture.append(220, response);
+    fixture.append(
+        230,
+        CanonicalMessage::text(MessageRole::Assistant, "final history row"),
+    );
+    fixture.settle(240);
+
+    let rows = fixture.render(true);
+    let (last, prior) = rows.split_last().unwrap();
+    assert!(prior.iter().all(|row| row.turn_metrics.is_none()));
+    assert_eq!(last.text, "final history row");
+    assert_eq!(
+        last.turn_metrics.as_deref(),
+        Some(&AppTurnMetrics {
+            models: vec![model],
+            output_tokens: Some(15),
+            elapsed_ms: Some(200),
+        })
+    );
+}

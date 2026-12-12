@@ -129,6 +129,7 @@ impl TranscriptRows {
             .get(index)
             .map_or(timestamp_ms, |answer| answer.timestamp_ms);
         let row = AppTranscriptMessage {
+            turn_metrics: None,
             message_id: Some(message_id),
             timestamp_ms,
             phase: None,

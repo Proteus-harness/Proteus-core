@@ -5,6 +5,7 @@ use anyhow::{Result, bail};
 use proteus_contracts::{
     app_protocol::AppTranscriptMessage,
     contracts::{SessionStorageRequest, SessionStorageResponse},
+    domain::ModelRequestUsage,
     storage::journal::{HistoryMutationKind, JournalEntry, JournalRecord},
 };
 
@@ -97,17 +98,20 @@ impl PreparedSession {
     #[cfg(test)]
     pub(crate) fn into_display_view(
         self,
-        render: impl FnOnce(&mut RemoteJournalSnapshot) -> Result<Vec<AppTranscriptMessage>>,
+        render: impl FnOnce(
+            &mut RemoteJournalSnapshot,
+            &[ModelRequestUsage],
+        ) -> Result<Vec<AppTranscriptMessage>>,
     ) -> Result<(RemoteSessionStore, SessionReadView, Option<DisplayRestore>)> {
         self.into_startup_view(
-            |snapshot| render(snapshot).map(DisplayRows::Full),
+            |snapshot, requests| render(snapshot, requests).map(DisplayRows::Full),
             |_| unreachable!("strict preparation uses no preview"),
         )
     }
 
     pub(crate) fn into_startup_view(
         self,
-        render: impl FnOnce(&mut RemoteJournalSnapshot) -> Result<DisplayRows>,
+        render: impl FnOnce(&mut RemoteJournalSnapshot, &[ModelRequestUsage]) -> Result<DisplayRows>,
         render_preview: impl FnOnce(Vec<JournalRecord>) -> Vec<AppTranscriptMessage>,
     ) -> Result<(RemoteSessionStore, SessionReadView, Option<DisplayRestore>)> {
         let (view, cached_source) = match self.history {

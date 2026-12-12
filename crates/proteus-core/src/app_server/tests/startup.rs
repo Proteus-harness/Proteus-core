@@ -162,7 +162,7 @@ async fn clear_persists_empty_view_but_external_append_makes_it_a_resume_candida
     let (_, view, cached_source) =
         crate::core::PreparedSession::from_dir(store.storage_service(), store.session_dir().into())
             .unwrap()
-            .into_display_view(|_| panic!("clear must persist the empty view"))
+            .into_display_view(|_, _| panic!("clear must persist the empty view"))
             .unwrap();
     assert!(cached_source.is_some());
     assert_eq!(view.summary.message_count, 0);
@@ -199,7 +199,9 @@ async fn clear_persists_empty_view_but_external_append_makes_it_a_resume_candida
     .unwrap();
     assert_eq!(prepared.session_dir(), store.session_dir());
     let (_, view, _) = prepared
-        .into_display_view(|source| journal_transcript_from_source(source, None))
+        .into_display_view(|source, requests| {
+            journal_transcript_from_source(source, None, requests)
+        })
         .unwrap();
     assert_eq!(view.summary.message_count, 1);
     let reopened = AgentAppServer::launch_or_resume_latest_with_storage(

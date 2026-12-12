@@ -38,6 +38,15 @@ pub struct AppTranscriptBase {
     pub common_prefix: usize,
 }
 
+/// Direct, completed model calls of a settled root turn. Both totals are
+/// absent if any successful call lacks provider usage or a valid duration.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AppTurnMetrics {
+    pub models: Vec<crate::domain::ModelRef>,
+    pub output_tokens: Option<u64>,
+    pub elapsed_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AppTranscriptMessage {
     pub message_id: Option<crate::domain::MessageId>,
@@ -55,6 +64,9 @@ pub struct AppTranscriptMessage {
     /// Текст ещё стримится: сообщение — живой прогресс незавершённого хода
     /// (см. turn_progress), клиент продолжает дописывать в него дельты.
     pub streaming: bool,
+    /// Present on the last display row of a settled turn only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_metrics: Option<Box<AppTurnMetrics>>,
 }
 
 impl AppTranscriptMessage {
@@ -78,6 +90,7 @@ impl AppTranscriptMessage {
             tool: None,
             subagent: None,
             streaming: false,
+            turn_metrics: None,
         })
     }
 }

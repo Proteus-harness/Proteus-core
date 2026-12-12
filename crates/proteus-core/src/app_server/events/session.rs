@@ -489,12 +489,19 @@ impl EventSink for RuntimeEventSink {
                 Some(runtime) => Some(crate::app_server::completed_transcript(runtime).await?),
                 None => None,
             };
-            let _ = events.send_with_history(
+            let followup = history.is_some();
+            let delivered = events.send_with_history(
                 AppServerEvent::Runtime {
                     envelope: Box::new(envelope),
                 },
                 history,
             );
+            // TurnStarted replaces progress, but it carries no committed
+            // rows. Give already connected readers the same timestamps and
+            // model totals as a fresh subscriber before the next delta.
+            if followup && delivered.is_ok() {
+                events.publish_snapshot()?;
+            }
             if child_bound {
                 events.refresh_idle_child_binding();
             }

@@ -34,7 +34,9 @@ async fn fixture(
         store.clear_history(thread).await.unwrap();
     }
     store
-        .project_read_model(|source| journal_transcript_from_source(source, None))
+        .project_read_model(|source, requests| {
+            journal_transcript_from_source(source, None, requests)
+        })
         .unwrap();
     let page = store.saved_transcript_page(None, None).unwrap();
     (root, workspace, store, page, faults)

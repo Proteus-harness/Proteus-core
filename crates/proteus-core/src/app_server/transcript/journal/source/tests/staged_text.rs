@@ -95,6 +95,7 @@ fn staged_text_witnesses_preserve_early_rows_and_hidden_root_live_commits() {
             certified_text_responses: true,
             ..Default::default()
         },
+        &[],
     )
     .unwrap()
     .into_full();
@@ -137,7 +138,7 @@ fn missing_or_overlapping_witness_falls_back_even_for_a_duplicate_exchange() {
         let (mut staged, roots) = DisplayRecords::stage_for_test(&items);
         assert!(roots.is_none());
         // Ordinary visibility is by exchange: B's commit can also reveal A.
-        let rows = transcript_from_scan(|visit| staged.scan(visit), None).unwrap();
+        let rows = transcript_from_scan(|visit| staged.scan(visit), None, &[]).unwrap();
         assert_eq!(
             rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
             ["unwitnessed until later", "witnessed"]
@@ -237,6 +238,7 @@ fn staged_mixed_append_still_matches_full_order_and_dates() {
             certified_text_responses: true,
             ..Default::default()
         },
+        &[],
     )
     .unwrap()
     .into_full();

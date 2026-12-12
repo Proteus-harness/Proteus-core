@@ -18,6 +18,7 @@ pub(crate) use append::{
 
 mod timestamps;
 use timestamps::TranscriptTimestamps;
+mod metrics;
 
 use crate::{
     core::{
@@ -89,7 +90,8 @@ fn replay_transcript(
         .render(projection.records[start..].iter(), live_turn_id)
 }
 
-struct TranscriptReplay {
+struct TranscriptReplay<'a> {
+    metrics: metrics::TurnUsage<'a>,
     state: TranscriptProjectionState,
     visibility: TranscriptVisibility,
     final_results: HashSet<CallId>,
@@ -102,7 +104,7 @@ struct TranscriptSubagentLink {
     session_dir: std::path::PathBuf,
 }
 
-impl TranscriptReplay {
+impl TranscriptReplay<'_> {
     fn new(records: &[JournalRecord], start: usize) -> Self {
         let visibility = TranscriptVisibility::from_records(records, start);
         let state = TranscriptProjectionState {
@@ -117,6 +119,7 @@ impl TranscriptReplay {
             })
             .collect::<HashSet<_>>();
         Self {
+            metrics: Default::default(),
             state,
             visibility,
             final_results,
@@ -231,6 +234,18 @@ impl TranscriptReplay {
     }
 
     fn render_final_record(&mut self, record: &mut JournalRecord, live_turn_id: Option<TurnId>) {
+        let before = self.state.transcript.rows.len();
+        self.render_payload(record, live_turn_id);
+        if let Some(turn) = record.turn_id
+            && Some(turn) != live_turn_id
+            && self.visibility.is_root_record(record.thread_id, Some(turn))
+        {
+            self.metrics
+                .observe(turn, &record.entry, before, &mut self.state.transcript.rows);
+        }
+    }
+
+    fn render_payload(&mut self, record: &mut JournalRecord, live_turn_id: Option<TurnId>) {
         if let JournalEntry::ToolEffectRecorded(tool) = &mut record.entry {
             // Only the fallback effect, never one superseded by a final result.
             if !self.final_results.contains(&tool.result.call_id) {
@@ -631,6 +646,7 @@ impl TranscriptProjectionState {
             .filter(|error| !error.is_empty())
             .unwrap_or(fallback);
         self.transcript.push(AppTranscriptMessage {
+            turn_metrics: None,
             timestamp_ms: Some(timestamp_ms),
             images: Vec::new(),
             message_id: None,

@@ -296,8 +296,8 @@ async fn paged_snapshot_full_history_and_revision_checked_pages_agree() {
         for read in ["full", "page", "summary"] {
             faults.set("none");
             store
-                .project_read_model(|source| {
-                    crate::app_server::journal_transcript_from_source(source, None)
+                .project_read_model(|source, requests| {
+                    crate::app_server::journal_transcript_from_source(source, None, requests)
                 })
                 .unwrap();
             faults.set(damage);

@@ -157,6 +157,7 @@ fn turn_lifecycles_replay_in_two_passes_until_a_visible_hard_reset() {
                     projection.records.iter().cloned().try_for_each(visit)
                 },
                 live,
+                &[],
             )
             .unwrap();
             assert_eq!(

@@ -29,6 +29,7 @@ struct SubmittedInput {
 impl SubmittedInput {
     fn into_message(self, fallback_ms: Option<i64>) -> AppTranscriptMessage {
         AppTranscriptMessage {
+            turn_metrics: None,
             timestamp_ms: self.timestamp_ms.or(fallback_ms),
             images: self.images,
             message_id: None,
@@ -129,6 +130,7 @@ impl TurnProgress {
                 ..
             } => {
                 self.messages.push(AppTranscriptMessage {
+                    turn_metrics: None,
                     timestamp_ms: Some(envelope.timestamp_ms),
                     images: images.clone(),
                     message_id: Some(*message_id),
@@ -178,6 +180,7 @@ impl TurnProgress {
                 child_thread_id,
             } => {
                 let message = || AppTranscriptMessage {
+                    turn_metrics: None,
                     timestamp_ms: Some(envelope.timestamp_ms),
                     images: Vec::new(),
                     message_id: None,
