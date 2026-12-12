@@ -169,7 +169,10 @@ fn message(sid: &str, index: usize, row: &AppTranscriptMessage, model: &Value) -
             info["tokens"] = tokens(0, output)
         }
         if let Some(duration) = metrics.elapsed_ms {
-            info["time"]["completed"] = json!(at.saturating_add(duration));
+            // The response is already timestamped when recorded. Provider time
+            // is summed over model calls, excluding tool execution and waits.
+            // It is a rate denominator, never an offset from the final row.
+            info["metadata"]["proteus"]["modelElapsedMs"] = json!(duration);
         }
     }
     info
@@ -202,9 +205,36 @@ mod tests {
         assert_eq!(top["data"].as_array().unwrap().len(), 1);
         assert_eq!(top["cursor"]["next"], "db_2");
         assert_eq!(earlier["data"][0]["type"], "idle");
-        assert_eq!(earlier["data"][0]["time"]["created"], 123);
+        assert_eq!(earlier["data"][0]["time"]["created"], 101);
+        assert_eq!(earlier["data"][1]["time"]["completed"], 101);
+        assert_eq!(
+            earlier["data"][1]["metadata"]["proteus"]["modelElapsedMs"],
+            22
+        );
+        assert_eq!(earlier["data"][1]["tokens"]["output"], 10);
         assert_eq!(earlier["data"][1]["type"], "assistant");
         assert_eq!(earlier["cursor"]["next"], "db_1");
+    }
+
+    #[test]
+    fn model_duration_neither_invents_a_date_nor_completes_a_stream() {
+        let mut rows = Transcript::default();
+        rows.user("partial".into(), vec![]);
+        let row = &mut rows.rows[0];
+        row.role = "assistant".into();
+        row.timestamp_ms = None;
+        row.turn_metrics = Some(Box::new(proteus_contracts::app_protocol::AppTurnMetrics {
+            models: vec![],
+            output_tokens: Some(24),
+            elapsed_ms: Some(800),
+        }));
+        let settled = message("a", 0, row, &Value::Null);
+        assert_eq!(settled["time"]["completed"], 0);
+        assert_eq!(settled["metadata"]["proteus"]["modelElapsedMs"], 800);
+        row.streaming = true;
+        let partial = message("a", 0, row, &Value::Null);
+        assert!(partial["time"].get("completed").is_none());
+        assert!(partial.get("finish").is_none());
     }
 
     #[test]
