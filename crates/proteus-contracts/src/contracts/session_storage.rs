@@ -50,9 +50,11 @@ impl std::fmt::Display for SessionStorageFailure {
 
 impl std::error::Error for SessionStorageFailure {}
 
+mod retention;
 #[cfg(test)]
 mod tests;
 mod validation;
+pub use retention::*;
 mod value_hash;
 pub use value_hash::{storage_value_etag, storage_value_etag_with_len};
 
@@ -342,6 +344,10 @@ pub enum SessionStorageRequest {
         expected_etag: Option<String>,
         value: Option<serde_json::Value>,
     },
+    /// Optional, read-only inventory. No caller chooses a filesystem path.
+    InspectAttachmentRetention {
+        session: SessionLocator,
+    },
     PutBlob {
         lease: StorageWriterLease,
         operation_id: Uuid,
@@ -434,6 +440,9 @@ pub enum SessionStorageResponse {
     CacheWritten {
         etag: Option<String>,
     },
+    AttachmentRetention {
+        report: AttachmentRetention,
+    },
     Blob {
         blob: StorageBlobRef,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -512,6 +521,10 @@ pub trait SessionStorage: Send + Sync {
     }
 
     fn supports_display_tail(&self) -> bool {
+        false
+    }
+
+    fn supports_attachment_retention(&self) -> bool {
         false
     }
 

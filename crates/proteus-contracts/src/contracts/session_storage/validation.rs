@@ -396,6 +396,10 @@ impl SessionStorageRequest {
             (Self::WriteCache { value, .. }, response) => {
                 response.validate_cache_write_ack(|| storage_value_etag(value))?;
             }
+            (
+                Self::InspectAttachmentRetention { session },
+                SessionStorageResponse::AttachmentRetention { report },
+            ) => report.validate_for(session)?,
             (Self::PutBlob { expected, .. }, SessionStorageResponse::Blob { blob, .. }) => {
                 ensure!(blob == expected, "storage returned another blob")
             }

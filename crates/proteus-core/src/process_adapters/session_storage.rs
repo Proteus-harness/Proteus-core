@@ -6,9 +6,9 @@ use async_trait::async_trait;
 
 use crate::contracts::{
     PROCESS_SESSION_STORAGE_CONTRACT_VERSION, PROCESS_SESSION_STORAGE_EXECUTE_METHOD,
-    SESSION_STORAGE_DELETE_CLOSED_FEATURE, SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE,
-    SESSION_STORAGE_DISPLAY_TAIL_FEATURE, SessionStorage, SessionStorageFailure,
-    SessionStorageRequest, SessionStorageResponse,
+    SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE, SESSION_STORAGE_DELETE_CLOSED_FEATURE,
+    SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE, SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
+    SessionStorage, SessionStorageFailure, SessionStorageRequest, SessionStorageResponse,
 };
 
 use super::{
@@ -77,6 +77,11 @@ impl SessionStorage for ProcessSessionStorage {
             .supports_feature(SESSION_STORAGE_DISPLAY_TAIL_FEATURE)
     }
 
+    fn supports_attachment_retention(&self) -> bool {
+        self.client
+            .supports_feature(SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE)
+    }
+
     fn supports_delete_closed(&self) -> bool {
         self.client
             .supports_feature(SESSION_STORAGE_DELETE_CLOSED_FEATURE)
@@ -135,6 +140,7 @@ fn recovery_operation(request: &SessionStorageRequest) -> Option<&'static str> {
         Commit { .. } => "commit",
         OpenSnapshot { .. } => "open_snapshot",
         OpenDisplaySnapshot { .. } => "open_display_snapshot",
+        InspectAttachmentRetention { .. } => "inspect_attachment_retention",
         List { .. } => "list",
         _ => return None,
     })

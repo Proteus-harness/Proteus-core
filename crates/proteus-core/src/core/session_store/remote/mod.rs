@@ -144,6 +144,28 @@ impl RemoteSessionStore {
         self.service.clone()
     }
 
+    /// A failed, stale or unsupported inspection is never a negative answer
+    /// about an attachment. No caller receives a path or deletion capability.
+    pub async fn attachment_retention(&self) -> crate::contracts::AttachmentRetention {
+        use crate::contracts::{AttachmentRetention, RetentionHold};
+        let hold = |reason| AttachmentRetention::RetainAll { reason };
+        if !self.service.supports_attachment_retention() {
+            return hold(RetentionHold::Unsupported);
+        }
+        let request = Request::InspectAttachmentRetention {
+            session: self.descriptor.session.clone(),
+        };
+        match self.service.execute_borrowed(&request).await {
+            Ok(Response::AttachmentRetention { report })
+                if report.validate_for(&self.descriptor.session).is_ok() =>
+            {
+                report
+            }
+            Ok(_) => hold(RetentionHold::Unverified),
+            Err(_) => hold(RetentionHold::Unavailable),
+        }
+    }
+
     pub fn journal_snapshot(&self) -> Result<proteus_contracts::contracts::StorageSnapshot> {
         Ok(self.snapshot()?.descriptor().clone())
     }

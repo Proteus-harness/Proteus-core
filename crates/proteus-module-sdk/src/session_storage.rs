@@ -3,8 +3,9 @@ use anyhow::{Result, bail};
 use proteus_contracts::contracts::{
     PROCESS_SESSION_STORAGE_CONTRACT_VERSION, PROCESS_SESSION_STORAGE_EXECUTE_METHOD,
     ProcessComponentExportInitialize, ProcessComponentExportManifest, ProcessModuleComposition,
-    SESSION_STORAGE_DELETE_CLOSED_FEATURE, SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE,
-    SESSION_STORAGE_DISPLAY_TAIL_FEATURE, SessionStorageRequest, SessionStorageResponse,
+    SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE, SESSION_STORAGE_DELETE_CLOSED_FEATURE,
+    SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE, SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
+    SessionStorageRequest, SessionStorageResponse,
 };
 use serde_json::Value;
 
@@ -19,6 +20,10 @@ pub trait SessionStorageModule: Send + Sync {
     }
 
     fn supports_display_tail(&self) -> bool {
+        false
+    }
+
+    fn supports_attachment_retention(&self) -> bool {
         false
     }
 
@@ -54,6 +59,9 @@ impl<T: SessionStorageModule> SessionStorageExport<T> {
             }
             SESSION_STORAGE_DISPLAY_TAIL_FEATURE => self.storage.supports_display_tail(),
             SESSION_STORAGE_DELETE_CLOSED_FEATURE => self.storage.supports_delete_closed(),
+            SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE => {
+                self.storage.supports_attachment_retention()
+            }
             _ => false,
         };
         supported
@@ -76,6 +84,7 @@ impl<T: SessionStorageModule> Export for SessionStorageExport<T> {
                 SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE,
                 SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
                 SESSION_STORAGE_DELETE_CLOSED_FEATURE,
+                SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE,
             ]
             .into_iter()
             .filter(|feature| self.negotiated(feature))
@@ -107,6 +116,13 @@ impl<T: SessionStorageModule> Export for SessionStorageExport<T> {
             && !self.negotiated(SESSION_STORAGE_DELETE_CLOSED_FEATURE)
         {
             bail!("session storage closed deletion was not negotiated");
+        }
+        if matches!(
+            request,
+            SessionStorageRequest::InspectAttachmentRetention { .. }
+        ) && !self.negotiated(SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE)
+        {
+            bail!("session storage attachment retention was not negotiated");
         }
         request.validate()?;
         let read_blob = matches!(

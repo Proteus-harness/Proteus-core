@@ -94,6 +94,7 @@ pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
             crate::contracts::SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE,
             crate::contracts::SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
             crate::contracts::SESSION_STORAGE_DELETE_CLOSED_FEATURE,
+            crate::contracts::SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE,
         ],
         required_features: NO_PROTOCOL_FEATURES,
     },
@@ -286,6 +287,7 @@ mod tests {
                 crate::contracts::SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE,
                 crate::contracts::SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
                 crate::contracts::SESSION_STORAGE_DELETE_CLOSED_FEATURE,
+                crate::contracts::SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE,
             ]
         );
         assert!(authority.required_features.is_empty());

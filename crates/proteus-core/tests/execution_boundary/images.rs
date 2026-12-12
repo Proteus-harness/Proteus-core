@@ -1,7 +1,9 @@
 use super::*;
 use proteus_contracts::storage::journal::ModelResponseOutcome;
 use proteus_contracts::{
-    contracts::ProcessModelDescriptor,
+    contracts::{
+        AttachmentOwner, AttachmentRetention, AttachmentRoot, ProcessModelDescriptor, RetentionHold,
+    },
     domain::{ImageAttachment, UserMessageInput, new_session_id, new_thread_id},
     model_standard::{
         CanonicalMessage, CanonicalModelRequest, CanonicalModelResponse, ContentPart, FinishReason,
@@ -165,15 +167,32 @@ async fn text_only_model_rejects_image_before_provider_invocation() {
 
 #[tokio::test]
 async fn jsonl_compaction_keeps_original_image_through_cold_resume() {
-    verify_cold_compacted_image("jsonl").await;
+    verify_cold_compacted_image("jsonl", StorageProfile::Ordinary).await;
 }
 
 #[tokio::test]
 async fn sqlite_compaction_keeps_original_image_through_cold_resume() {
-    verify_cold_compacted_image("sqlite").await;
+    verify_cold_compacted_image("sqlite", StorageProfile::Ordinary).await;
 }
 
-async fn verify_cold_compacted_image(backend: &str) {
+#[derive(Clone, Copy)]
+enum StorageProfile {
+    Ordinary,
+    Previous,
+    Conversation,
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires PROTEUS_TEST_LEGACY_SESSION_STORAGE_MODULE and the current Conversation module"]
+async fn attachment_retention_negotiates_old_and_conversation_processes() {
+    for backend in ["jsonl", "sqlite"] {
+        verify_cold_compacted_image(backend, StorageProfile::Previous).await;
+        verify_cold_compacted_image(backend, StorageProfile::Conversation).await;
+    }
+}
+
+async fn verify_cold_compacted_image(backend: &str, profile: StorageProfile) {
     let workspace = tempfile::tempdir().unwrap();
     let capture = workspace.path().join("compaction-requests.jsonl");
     let mut value = serde_json::to_value(config(true, &capture)).unwrap();
@@ -185,6 +204,19 @@ async fn verify_cold_compacted_image(backend: &str) {
     value["components"]["workflow"]["exports"]["workflow"] = json!({"coding.codex_loop":{}});
     value["components"]["workflow"]["exports"]["hook"] = json!({"codex_compact":{}});
     value["module_config"]["hook"] = json!({"codex_compact":{"trigger_tokens":1}});
+    let upgraded = matches!(profile, StorageProfile::Previous)
+        .then(|| serde_json::from_value::<AppConfig>(value.clone()).unwrap());
+    match profile {
+        StorageProfile::Ordinary => {}
+        StorageProfile::Previous => {
+            value["components"]["test-session-storage"]["command"] =
+                json!(std::env::var("PROTEUS_TEST_LEGACY_SESSION_STORAGE_MODULE").unwrap());
+        }
+        StorageProfile::Conversation => {
+            value["module_config"]["session_storage"] =
+                json!({(backend):{"new_conversations":true}});
+        }
+    }
     let config: AppConfig = serde_json::from_value(value).unwrap();
     let thread = new_thread_id();
     let config_path = workspace.path().join("config.toml");
@@ -235,9 +267,67 @@ async fn verify_cold_compacted_image(backend: &str) {
     assert_eq!(runtime.image_bytes(&image.id).unwrap().0, PNG);
     let session_dir = runtime.session_dir().unwrap().to_path_buf();
     drop(runtime);
-    let storage = configured_session_storage(&config, workspace.path()).unwrap();
+    if upgraded.is_some() {
+        let previous = configured_session_storage(&config, workspace.path()).unwrap();
+        assert!(!previous.supports_attachment_retention());
+        let old = SessionStore::open(previous, session_dir.clone()).unwrap();
+        assert_eq!(
+            old.attachment_retention().await,
+            AttachmentRetention::RetainAll {
+                reason: RetentionHold::Unsupported
+            }
+        );
+        assert_eq!(old.load_messages().unwrap(), working);
+    }
+    // Inspect sessions created by a previous worker with the new one. The
+    // original worker must still be able to resume the very same chat below.
+    let storage =
+        configured_session_storage(upgraded.as_ref().unwrap_or(&config), workspace.path()).unwrap();
     let cold = SessionStore::open(storage.clone(), session_dir.clone()).unwrap();
+    let retention = cold.attachment_retention().await;
     let journal = cold.journal_snapshot().unwrap();
+    if !matches!(profile, StorageProfile::Ordinary) {
+        assert!(storage.supports_attachment_retention());
+    }
+    if storage.supports_attachment_retention() {
+        let AttachmentRetention::Inspected {
+            session,
+            revision,
+            owner,
+            images,
+        } = &retention
+        else {
+            panic!("{retention:?}")
+        };
+        assert_eq!(session, &journal.session);
+        assert_eq!(*revision, journal.revision);
+        assert_eq!(
+            *owner,
+            if matches!(profile, StorageProfile::Conversation) {
+                AttachmentOwner::Conversation
+            } else {
+                AttachmentOwner::Session
+            }
+        );
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].image.sha256, image.id);
+        assert_eq!(images[0].image.bytes, PNG.len() as u64);
+        assert_eq!(
+            images[0].roots,
+            [
+                AttachmentRoot::HistoryRecord,
+                AttachmentRoot::ModelRequest,
+                AttachmentRoot::UploadReceipt
+            ]
+        );
+    } else {
+        assert_eq!(
+            retention,
+            AttachmentRetention::RetainAll {
+                reason: RetentionHold::Unsupported
+            }
+        );
+    }
     assert_eq!(cold.load_messages().unwrap(), working);
     let records = cold.load_records().unwrap();
     assert!(records.iter().any(|record| matches!(&record.entry,
