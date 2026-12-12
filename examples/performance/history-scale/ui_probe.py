@@ -76,6 +76,8 @@ def probe(binary, config, workspace, session, seed, output, *, exact=False, time
                 summary = dict(session_id=snapshot["session_id"], display_rows=total,
                                seeded_display_rows=seed["rows"], model_history_rows=seed.get("model_history_rows", seed["rows"]),
                                visible_snapshot_rows=len(snapshot["transcript"]))
+            # Keep the checked summary, not the SSE bytes and decoded transcript, across page reads.
+            del response, line, record, event, snapshot
             def page(**extra):
                 with urlopen(origin + "/history/page?" + urlencode(dict(query, **extra)),
                              timeout=min(30, max(1, deadline - time.monotonic()))) as response:
@@ -83,11 +85,13 @@ def probe(binary, config, workspace, session, seed, output, *, exact=False, time
             current = page()
             if current["total"] != total:
                 raise ValueError("cold snapshot and display page totals differ")
-            seed_tail = page(before=seed["rows"], revision=current["revision"])
+            revision = current["revision"]
+            del current
+            seed_tail = page(before=seed["rows"], revision=revision)
             check_page(seed_tail, seed["tail"], total)
             saved = dict(summary=summary, seed_tail=seed_tail)
             if seed.get("head"):
-                first = page(before=len(seed["head"]), revision=current["revision"])
+                first = page(before=len(seed["head"]), revision=revision)
                 check_page(first, seed["head"], total)
                 saved["seed_head"] = first
             output.write_text(json.dumps(saved, ensure_ascii=False, indent=2) + "\n")

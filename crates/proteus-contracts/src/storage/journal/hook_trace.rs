@@ -205,22 +205,32 @@ pub(super) fn to_value(trace: &HookTrace) -> serde_json::Result<Value> {
         value.pointer_mut(target).expect("matched input").take();
     }
     let mut groups: HashMap<Vec<u8>, Vec<String>> = HashMap::new();
-    for path in message_paths(&value) {
-        let Some(array) = value.pointer(&path).filter(|value| value.is_array()) else {
-            continue;
-        };
-        let bytes = serde_json::to_vec(array)?;
-        if bytes.len() < MIN_SHARED_BYTES {
-            continue;
-        }
-        let key = digest(&SHA256, &bytes).as_ref().to_vec();
-        let paths = groups.entry(key).or_default();
-        // Exact equality keeps the transformation lossless even on a digest collision.
-        if paths
-            .first()
-            .is_none_or(|first| value.pointer(first) == Some(array))
-        {
-            paths.push(path);
+    // A pool needs two nonempty arrays. Don't serialize and hash an
+    // entire history when it is the only possible source.
+    let mut arrays = message_paths(&value)
+        .into_iter()
+        .filter_map(|path| {
+            let array = value.pointer(&path)?;
+            (!array.as_array()?.is_empty()).then_some((path, array))
+        })
+        .peekable();
+    if let Some(first) = arrays.next()
+        && arrays.peek().is_some()
+    {
+        for (path, array) in std::iter::once(first).chain(arrays) {
+            let bytes = serde_json::to_vec(array)?;
+            if bytes.len() < MIN_SHARED_BYTES {
+                continue;
+            }
+            let key = digest(&SHA256, &bytes).as_ref().to_vec();
+            let paths = groups.entry(key).or_default();
+            // Exact equality keeps the transformation lossless even on a digest collision.
+            if paths
+                .first()
+                .is_none_or(|first| value.pointer(first) == Some(array))
+            {
+                paths.push(path);
+            }
         }
     }
     let mut messages = Vec::new();

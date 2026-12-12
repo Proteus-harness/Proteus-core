@@ -310,8 +310,10 @@ pub fn validate_hook_response_owned(event: HookEvent, response: &HookResponse) -
 fn apply_or_validate_hook_response(
     mut event: HookEvent,
     response: &HookResponse,
-    retain_model_context: bool,
+    retain_output: bool,
 ) -> Result<HookEvent> {
+    // In validation mode, only copy replacements that are
+    // needed for further checks (context composition and tool arguments).
     match (&mut event, response) {
         (_, HookResponse::Continue) => {}
         (
@@ -319,7 +321,9 @@ fn apply_or_validate_hook_response(
             HookResponse::ToolSelection { output: candidate },
         ) => {
             validate_tool_selection(input, output, candidate)?;
-            *output = candidate.clone();
+            if retain_output {
+                *output = candidate.clone();
+            }
         }
         (
             HookEvent::BeforeContext { input, output, .. },
@@ -344,7 +348,9 @@ fn apply_or_validate_hook_response(
             HookEvent::BeforeModel { request, .. },
             HookResponse::ModelInstructions { instructions },
         ) => {
-            request.instructions = instructions.clone();
+            if retain_output {
+                request.instructions = instructions.clone();
+            }
         }
         (
             HookEvent::BeforeModel { request, .. },
@@ -354,9 +360,7 @@ fn apply_or_validate_hook_response(
             },
         ) => {
             validate_model_context(&request.messages, messages)?;
-            // The replacement is already owned by the response; copying it only
-            // serves callers that will actually use the composed request.
-            if retain_model_context {
+            if retain_output {
                 request.messages = messages.clone();
                 request.instructions = instructions.clone();
             }
@@ -373,15 +377,21 @@ fn apply_or_validate_hook_response(
         (HookEvent::BeforeStop { continuation, .. }, HookResponse::ContinueTurn { reason })
             if !reason.trim().is_empty() =>
         {
-            *continuation = Some(reason.clone());
+            if retain_output {
+                *continuation = Some(reason.clone());
+            }
         }
         (HookEvent::BeforeTool { blocked, .. }, HookResponse::BlockTool { reason })
             if !reason.trim().is_empty() =>
         {
-            *blocked = Some(reason.clone());
+            if retain_output {
+                *blocked = Some(reason.clone());
+            }
         }
         (HookEvent::AfterTool { result, .. }, HookResponse::ToolOutput { output }) => {
-            result.output = output.clone()
+            if retain_output {
+                result.output = output.clone();
+            }
         }
         _ => bail!("hook response is not allowed for this event, or block reason is blank"),
     }
@@ -406,22 +416,29 @@ fn validate_model_context(
     messages: &[CanonicalMessage],
 ) -> Result<()> {
     use std::collections::{HashMap, HashSet};
+    if messages.is_empty() {
+        return Ok(());
+    }
     let original_parts = original
         .iter()
         .flat_map(|m| &m.parts)
         .map(|p| (p.part_id, p))
         .collect::<HashMap<_, _>>();
-    let original_messages = original
+    let mut original_messages = original
         .iter()
-        .map(|m| (m.id, m))
+        .map(|m| (m.id, Some(m)))
         .collect::<HashMap<_, _>>();
-    let mut message_ids = HashSet::new();
-    let mut parts = HashMap::new();
+    // Existing message slots double as seen flags. Index only identities
+    // introduced by this response separately from the original context.
+    let mut new_message_ids = HashSet::new();
+    let mut new_parts = HashMap::new();
     for message in messages {
-        if !message_ids.insert(message.id) {
-            bail!("hook model context has duplicate message id {}", message.id);
-        }
-        if let Some(previous) = original_messages.get(&message.id) {
+        let previous = match original_messages.get_mut(&message.id).map(Option::take) {
+            Some(Some(previous)) => Some(previous),
+            None if new_message_ids.insert(message.id) => None,
+            _ => bail!("hook model context has duplicate message id {}", message.id),
+        };
+        if let Some(previous) = previous {
             if message.role != previous.role
                 || message.phase != previous.phase
                 || message.name != previous.name
@@ -439,8 +456,7 @@ fn validate_model_context(
                 if *previous != part {
                     bail!("hook model context changes immutable part {}", part.part_id);
                 }
-            }
-            if let Some(previous) = parts.insert(part.part_id, part) {
+            } else if let Some(previous) = new_parts.insert(part.part_id, part) {
                 if previous != part {
                     bail!(
                         "hook model context has conflicting part id {}",

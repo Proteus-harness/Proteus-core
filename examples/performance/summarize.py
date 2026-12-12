@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare existing performance reports; no builds or measured processes are started."""
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 import json
 import math
 from pathlib import Path
@@ -105,6 +105,7 @@ def main():
     build_profiles = {profile(report) for (kind, _, _), report in loaded.items() if kind == 'build'}
     if len(build_profiles) > 1:
         parser.error(f'build profiles differ: {build_profiles}; compare fast/release separately')
+    idle_sources = Counter(side for kind, side, _ in loaded if kind == 'idle')
     for (kind, side, path), report in loaded.items():
         label = 'до' if side == 'before' else 'после'
         if report.get('status') == 'running':
@@ -141,6 +142,14 @@ def main():
                 mode = row.get('history_mode', report.get('history_mode')) or 'н/д'
                 count = model_rows if model_rows is not None else (messages if mode == 'full' else 'н/д')
                 scenario += f': model history {count} ({mode})'
+                # Equal row counts need not imply equal journals. Even zero-payload
+                # requests repeat the active history; don't group by total bytes.
+                text = row.get('text_repeats', 'н/д')
+                requests = row.get('seed_model_requests', 'н/д')
+                extra = row.get('request_payload_kib', 'н/д')
+                scenario += f': текст ×{text}, запросов {requests}, добавка {extra} КиБ/запрос'
+                if idle_sources[side] > 1 and 'н/д' in (text, requests, extra):
+                    scenario += f': отдельный отчёт {path}'
             if kind == 'active' or (kind == 'native' and model_rows is not None):
                 scenario += f': model history {model_rows if model_rows is not None else messages}'
             if kind in ("idle", "active"):

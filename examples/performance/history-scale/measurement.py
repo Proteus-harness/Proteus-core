@@ -101,6 +101,8 @@ def memory_trace_receipt(path, offset, case, ready=None):
 
 
 class Metrics:
+    _PHASE_MEMORY = ("rss_kib", "pss_kib", "pss_swap_kib", "swap_pss_kib", "private_kib")
+
     def __init__(self, tree, case, args):
         self.tree, self.args = tree, args
         self.log = Recorder(tree, case / "samples.jsonl")
@@ -126,9 +128,14 @@ class Metrics:
         unobserved = [item for item in event["memory_unobserved_owned"]
                       if (item["pid"], item["start_ticks"]) != controller]
         if not unobserved:
-            self.small.append(dict(phase=event["phase"], monotonic_ns=event["monotonic_ns"],
-                                   interval_seconds=event["interval_seconds"],
-                                   phase_interval_eligible=event["phase_interval_eligible"], **subject))
+            # Full observations stay in samples.jsonl and the return value.
+            # Retain only the fields used by summary() across the whole run.
+            sample = {field: subject[field] for field in self._PHASE_MEMORY}
+            sample.update(phase=event["phase"], interval_seconds=event["interval_seconds"],
+                          phase_interval_eligible=event["phase_interval_eligible"],
+                          cpu_percent_one_core=subject["cpu_percent_one_core"],
+                          interval_counters=subject["interval_counters"])
+            self.small.append(sample)
         if subject["pss_swap_kib"] > self.args.max_pss_mib * 1024:
             raise MemoryError(f"subject PSS+SwapPss exceeded {self.args.max_pss_mib} MiB")
         if subject["memory_incomplete_pids"]:
@@ -152,7 +159,7 @@ class Metrics:
         for phase in sorted({sample["phase"] for sample in self.small}):
             samples = [sample for sample in self.small if sample["phase"] == phase]
             phases[phase] = dict(samples=len(samples))
-            for key in ("rss_kib", "pss_kib", "pss_swap_kib", "swap_pss_kib", "private_kib"):
+            for key in self._PHASE_MEMORY:
                 values = [sample[key] for sample in samples]
                 phases[phase][key] = dict(median=statistics.median(values), peak=max(values))
             intervals = [sample for sample in samples if sample.get("phase_interval_eligible") is True]

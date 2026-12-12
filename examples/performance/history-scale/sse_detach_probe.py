@@ -26,7 +26,47 @@ def require(ok, why):
         raise ValueError(why)
 
 
-def probe(bins, home):
+def compare_history_pages(rpc, entry, current):
+    """Compare bounded GETs at one checked revision, outside all sampled phases."""
+    path = "/history/page?session_dir=" + quote(entry["session_dir"], safe="")
+    revision = current["revision"]
+    require(isinstance(revision, str) and revision, "missing display revision")
+    require(type(current["start"]) is int and type(current["total"]) is int
+            and isinstance(current["messages"], list), "invalid default history page")
+    path += "&revision=" + quote(revision, safe="")
+
+    def same_rows(left, right):
+        # Python equality alone would accept a boolean in place of a number.
+        return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
+
+    def read(before, limit):
+        status, page = rpc("GET", f"{path}&before={before}&limit={limit}")
+        require(status == 200, f"history window before={before} limit={limit}: HTTP {status}")
+        start = max(0, before - limit)
+        require(page["revision"] == revision and type(page["total"]) is int
+                and page["total"] == entry["rows"] and type(page["start"]) is int
+                and page["start"] == start and isinstance(page["messages"], list)
+                and len(page["messages"]) == before - start,
+                "history window revision, count or cursor differs")
+        return page["messages"]
+
+    # The Desktop cursor can leave fewer than 100 rows in these small fixtures.
+    # Also exercise a full window and an exhausted cursor explicitly.
+    windows = []
+    for before in (entry["rows"], current["start"], 0):
+        wide = read(before, 100)
+        newer = read(before, 50)
+        older = read(before - 50, 50) if before > 50 else []
+        require(same_rows(wide, older + newer), "history window contents differ across limits")
+        require([row["message_id"] for row in wide] == entry["ids"][max(0, before - 100):before],
+                "history window order differs from the journal")
+        if before == entry["rows"]:
+            require(same_rows(newer, current["messages"]), "explicit limit=50 differs from the default")
+        windows.append(dict(before=before, returned=len(wide), calls_100=1, calls_50=1 + int(before > 50)))
+    return dict(default_rows=len(current["messages"]), windows=windows)
+
+
+def probe(bins, home, *, compare_pages=False):
     config, work = home/"profile", home/"workspace"
     (config/"configs").mkdir(parents=True)
     work.mkdir()
@@ -99,7 +139,7 @@ def probe(bins, home):
                 return r.status,json.loads(r.read())
             finally:
                 c.close()
-        streams, cursor_state = {}, []
+        streams, cursor_state, snapshot_rows = {}, [], []
         def attach(stack,entry):
             c=HTTPConnection(origin.hostname,origin.port,timeout=10)
             stack.callback(c.close)
@@ -128,6 +168,8 @@ def probe(bins, home):
                         else:
                             check_snapshot(snap,entry)
                             cursor_state.append("matched")
+                        if compare_pages:
+                            snapshot_rows.append(len(rows))
                         return c,stream
             raise TimeoutError("snapshot deadline")
         with ExitStack() as anchors:
@@ -153,12 +195,19 @@ def probe(bins, home):
             with ExitStack() as check:
                 attach(check,a)
         # Strict uncached/cached history/page checks are intentionally outside the PSS phases.
+        defaults = []
         for entry in entries:
             status,page=rpc("GET","/history/page?session_dir="+quote(entry["session_dir"],safe=""))
             require(status==200 and bool(page["revision"]) and page["total"]==entry["rows"]
                     and page["start"]==entry["rows"]-len(entry["tail"])
                     and [{k:m[k] for k in ("message_id","text")} for m in page["messages"]]==entry["tail"],
                     "strict page revision, count, cursor or tail differs")
+            if compare_pages:
+                defaults.append((entry, page))
+        if compare_pages:
+            result.update(snapshot_rows=snapshot_rows, history_page_comparisons=[
+                compare_history_pages(rpc, entry, page) for entry, page in defaults
+            ])
         result.update(snapshot_states=cursor_state,strict_pages=2,distinct_streams=len(set(streams.values())))
         require(result["distinct_streams"]==2,"A and B share a stream identity")
         status,_=rpc("POST","/shutdown",{})
@@ -183,7 +232,9 @@ if __name__=="__main__":
     for key in ("core","storage","reference","seeder"):
         cli.add_argument("--"+key,type=Path,required=True)
     bins={k:v.resolve(strict=True) for k,v in vars(cli.parse_args()).items()}
+    compare = os.environ.get("PROTEUS_BENCH_COMPARE_HISTORY_PAGES", "0")
+    require(compare in ("0", "1"), "PROTEUS_BENCH_COMPARE_HISTORY_PAGES must be 0 or 1")
     with tempfile.TemporaryDirectory(prefix="history-sse-") as tmp:
-        report=probe(bins,Path(tmp))
+        report=probe(bins,Path(tmp),compare_pages=compare == "1")
     report["binary_sha256"]={k:digest(p) for k,p in bins.items()}
     print(json.dumps(report,indent=2))

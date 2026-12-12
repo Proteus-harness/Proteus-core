@@ -79,13 +79,17 @@ pub fn validate_model_response_structure(response: &CanonicalModelResponse) -> R
         return Err("model response messages must use assistant role".to_owned());
     }
 
-    if response
-        .messages
-        .iter()
-        .flat_map(|message| &message.parts)
-        .any(|part| matches!(part.payload, ContentPart::ToolResult { .. }))
-    {
-        return Err("model response messages cannot contain a tool result".to_owned());
+    // Count during the mandatory result check so length errors still precede
+    // duplicate IDs and mismatches, without collecting a second list of calls.
+    let mut call_count = 0;
+    for part in response.messages.iter().flat_map(|message| &message.parts) {
+        match &part.payload {
+            ContentPart::ToolResult { .. } => {
+                return Err("model response messages cannot contain a tool result".to_owned());
+            }
+            ContentPart::ToolCall { .. } => call_count += 1,
+            _ => {}
+        }
     }
 
     match response.finish_reason {
@@ -110,36 +114,36 @@ pub fn validate_model_response_structure(response: &CanonicalModelResponse) -> R
         }
     }
 
-    let message_tool_calls = response
-        .messages
-        .iter()
-        .flat_map(|message| message.parts.iter())
-        .filter_map(|part| match &part.payload {
-            ContentPart::ToolCall { call } => Some(call),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    if message_tool_calls.len() != response.tool_calls.len() {
+    if call_count != response.tool_calls.len() {
         return Err(format!(
             "model response tool_calls length {} does not match assistant messages tool_call parts {}",
             response.tool_calls.len(),
-            message_tool_calls.len()
+            call_count
         ));
     }
 
-    let mut seen_call_ids = HashSet::new();
-    for (index, (message_call, response_call)) in message_tool_calls
+    let message_tool_calls = response
+        .messages
         .iter()
-        .zip(response.tool_calls.iter())
+        .flat_map(|message| &message.parts)
+        .filter_map(|part| match &part.payload {
+            ContentPart::ToolCall { call } => Some(call),
+            _ => None,
+        });
+    let mut seen_call_ids = HashSet::new();
+    for (index, (response_call, message_call)) in response
+        .tool_calls
+        .iter()
+        .zip(message_tool_calls)
         .enumerate()
     {
-        if !seen_call_ids.insert(response_call.id.clone()) {
+        if call_count > 1 && !seen_call_ids.insert(&response_call.id) {
             return Err(format!(
                 "model response duplicated tool call id '{}'",
                 response_call.id
             ));
         }
-        if *message_call != response_call {
+        if message_call != response_call {
             return Err(format!(
                 "model response tool call at index {index} does not match assistant message part"
             ));
@@ -573,5 +577,39 @@ mod tests {
         let error = validate_model_response_structure(&response)
             .expect_err("model response must retain at least one output message");
         assert!(error.contains("at least one message"));
+    }
+
+    #[test]
+    fn response_calls_keep_cross_message_order_and_length_error_priority() {
+        let a = ToolCall::new(new_call_id(), "a", json!({}));
+        let b = ToolCall::new(new_call_id(), "b", json!({}));
+        let mut response = CanonicalModelResponse::from_messages(
+            vec![
+                CanonicalMessage::new(
+                    MessageRole::Assistant,
+                    vec![ContentPart::ToolCall { call: a.clone() }],
+                ),
+                CanonicalMessage::text(MessageRole::Assistant, "next"),
+                CanonicalMessage::new(
+                    MessageRole::Assistant,
+                    vec![ContentPart::ToolCall { call: b.clone() }],
+                ),
+            ],
+            vec![a, b],
+            FinishReason::ToolCalls,
+        );
+        validate_model_response_structure(&response).unwrap();
+        response.tool_calls.swap(0, 1);
+        assert!(
+            validate_model_response_structure(&response)
+                .unwrap_err()
+                .contains("at index 0")
+        );
+        response.tool_calls.pop();
+        assert!(
+            validate_model_response_structure(&response)
+                .unwrap_err()
+                .contains("length 1 does not match assistant messages tool_call parts 2")
+        );
     }
 }

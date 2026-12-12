@@ -91,7 +91,7 @@ def unpack_messages(session, kind, payload, expanded):
             or type(remaining) is not int or not 16 <= remaining <= size // 2
             or compact_size(payload) - compact_size(sequence) + size != expanded):
         raise ValueError("canonical message sequence count/size mismatch")
-    groups, actual = [], 2  # brackets around the joined array
+    messages, actual = [], 2  # brackets around the joined array
     while remaining:
         if not isinstance(key, str) or re.fullmatch(r"[0-9a-f]{64}", key) is None:
             raise ValueError("invalid canonical message node reference")
@@ -112,15 +112,17 @@ def unpack_messages(session, kind, payload, expanded):
                 or len(node["messages"]) != (remaining - 1) % 16 + 1):
             raise ValueError("invalid canonical message node shape/count")
         group = node["messages"]
-        actual += compact_size(group) - 2 + bool(groups)
+        actual += compact_size(group) - 2 + bool(messages)
         if actual > size:
             raise ValueError("canonical message sequence exceeds declared bytes")
-        groups.append(group)
+        # Nodes arrive newest first. Keep one flat list instead of retaining every block.
+        messages.extend(reversed(group))
         remaining -= len(group)
         key = node.get("previous")
     if key is not None or actual != size:
         raise ValueError("canonical message sequence length/bytes mismatch")
-    parent["messages"] = [message for group in reversed(groups) for message in group]
+    messages.reverse()
+    parent["messages"] = messages
 
 
 def records(session):

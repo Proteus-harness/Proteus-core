@@ -166,6 +166,9 @@ def main():
                           peers=args.peers, repeat=repeat, mode=args.mode,
                           path=str(case), status="failed")
             result["instrumentation"] = "memory-trace" if args.memory_trace else "untraced"
+            if args.mode == "resume-idle":
+                result.update(text_repeats=args.text_repeats, seed_model_requests=args.seed_model_requests,
+                              request_payload_kib=args.request_payload_kib)
             try:
                 verify_binary_generations(args, generations)
                 manifest = prepare_case(args, fixtures, case, rows)

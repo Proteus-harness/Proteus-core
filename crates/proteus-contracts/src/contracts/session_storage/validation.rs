@@ -189,40 +189,24 @@ impl SessionStorageRequest {
                 );
             }
             (Self::List { workspace_path, .. }, SessionStorageResponse::Sessions { sessions }) => {
-                let mut identities = std::collections::HashSet::new();
-                for session in sessions {
-                    validate_descriptor(&session.descriptor)?;
-                    ensure!(
-                        identities.insert(&session.descriptor.session),
-                        "storage catalog contains duplicate sessions"
-                    );
-                    if let Some(workspace) = workspace_path {
-                        ensure!(
-                            session.descriptor.workspace_path == *workspace,
-                            "storage catalog returned another workspace"
-                        );
-                    }
-                }
+                validate_catalog(
+                    sessions,
+                    |entry| &entry.descriptor,
+                    workspace_path.as_deref(),
+                    "storage catalog contains duplicate sessions",
+                    "storage catalog returned another workspace",
+                )?
             }
             (
                 Self::ListCandidates { workspace_path, .. },
                 SessionStorageResponse::Candidates { sessions },
-            ) => {
-                let mut identities = std::collections::HashSet::new();
-                for descriptor in sessions {
-                    validate_descriptor(descriptor)?;
-                    ensure!(
-                        identities.insert(&descriptor.session),
-                        "storage candidates contain duplicate sessions"
-                    );
-                    if let Some(workspace) = workspace_path {
-                        ensure!(
-                            descriptor.workspace_path == *workspace,
-                            "storage candidate belongs to another workspace"
-                        );
-                    }
-                }
-            }
+            ) => validate_catalog(
+                sessions,
+                |entry| entry,
+                workspace_path.as_deref(),
+                "storage candidates contain duplicate sessions",
+                "storage candidate belongs to another workspace",
+            )?,
             (Self::AcquireWriter { session }, SessionStorageResponse::Writer { lease, .. }) => {
                 ensure!(
                     lease.session == *session,
@@ -472,6 +456,39 @@ impl SessionStorageResponse {
         }
         Ok(())
     }
+}
+
+fn validate_catalog<T>(
+    rows: &[T],
+    descriptor: impl Fn(&T) -> &StorageSessionDescriptor,
+    workspace: Option<&std::path::Path>,
+    duplicate: &'static str,
+    wrong_workspace: &'static str,
+) -> Result<()> {
+    // Keep tiny catalogs allocation-free. For longer decoded responses,
+    // bound the initial reservation even if the remaining rows are invalid.
+    const SMALL: usize = 8;
+    let mut identities = std::collections::HashSet::new();
+    for (i, row) in rows.iter().enumerate() {
+        let current = descriptor(row);
+        validate_descriptor(current)?;
+        let unique = if i < SMALL {
+            !rows[..i]
+                .iter()
+                .any(|prior| descriptor(prior).session == current.session)
+        } else {
+            if i == SMALL {
+                identities.reserve(rows.len().min(128));
+                identities.extend(rows[..i].iter().map(|prior| &descriptor(prior).session));
+            }
+            identities.insert(&current.session)
+        };
+        ensure!(unique, duplicate);
+        if let Some(workspace) = workspace {
+            ensure!(current.workspace_path == workspace, wrong_workspace);
+        }
+    }
+    Ok(())
 }
 
 fn validate_descriptor(descriptor: &StorageSessionDescriptor) -> Result<()> {

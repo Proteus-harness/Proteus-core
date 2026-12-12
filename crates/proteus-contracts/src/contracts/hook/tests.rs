@@ -53,6 +53,12 @@ fn tool_selection_chain_only_narrows_and_preserves_full_specs() {
     validate_hook_response(&event, &restore).unwrap();
     let rejected = apply_hook_response(&narrowed, &restore).unwrap_err();
     assert_eq!(
+        validate_hook_response_owned(narrowed.clone(), &restore)
+            .unwrap_err()
+            .to_string(),
+        rejected.to_string()
+    );
+    assert_eq!(
         validate_hook_response(&narrowed, &restore)
             .unwrap_err()
             .to_string(),
@@ -137,6 +143,31 @@ fn tool_selection_chain_only_narrows_and_preserves_full_specs() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn checking_a_selection_does_not_copy_the_selected_schema() {
+    use super::super::{ToolSelectionInput, ToolSelectionOutput, ToolSelectionRequest};
+    use crate::domain::ToolSafety;
+    let schema_text = "x".repeat(16 * 1024);
+    let output = ToolSelectionOutput::new(vec![ToolSpec::new(
+        "read",
+        "Read",
+        serde_json::json!({"description": schema_text}),
+        ToolSafety::ReadOnly,
+    )]);
+    let event = HookEvent::BeforeToolSelection {
+        input: ToolSelectionInput::new(
+            ToolSelectionRequest::new(AgentTask::new("probe", PathBuf::from("."))),
+            output.tools.clone(),
+        ),
+        output: output.clone(),
+    };
+    let response = HookResponse::ToolSelection { output };
+    let (checked, allocated) =
+        crate::test_alloc::measure(|| validate_hook_response_owned(event, &response));
+    checked.unwrap();
+    assert!(allocated.bytes < schema_text.len());
 }
 
 #[test]
@@ -310,4 +341,30 @@ fn model_context_cannot_rewrite_existing_canonical_part() {
     assert_eq!(borrowed.to_string(), applied.to_string());
     let checked = validate_hook_response_owned(event, &response).unwrap_err();
     assert_eq!(checked.to_string(), applied.to_string());
+}
+
+#[test]
+fn model_context_distinguishes_reused_parts_from_repeated_messages() {
+    use crate::model_standard::{ContentPart, MessageRole};
+    let existing = CanonicalMessage::text(MessageRole::User, "known");
+    let added = CanonicalMessage::text(MessageRole::User, "new");
+    let original = std::slice::from_ref(&existing);
+    for message in [&existing, &added] {
+        let mut other = CanonicalMessage::from_parts(MessageRole::User, message.parts.clone());
+        validate_model_context(original, &[message.clone(), other.clone()]).unwrap();
+        other.parts[0].payload = ContentPart::Text {
+            text: "different".into(),
+        };
+        let error =
+            validate_model_context(original, &[message.clone(), other.clone()]).unwrap_err();
+        let reason = if message.id == existing.id {
+            "immutable part"
+        } else {
+            "conflicting part id"
+        };
+        assert!(error.to_string().contains(reason));
+        other.id = message.id;
+        let error = validate_model_context(original, &[message.clone(), other]).unwrap_err();
+        assert!(error.to_string().contains("duplicate message id"));
+    }
 }

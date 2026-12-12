@@ -207,68 +207,79 @@ pub(crate) fn compose_outputs_in_place(
     previous: &mut ContextPreparationOutput,
     candidate: &ContextPreparationOutput,
 ) -> Result<()> {
-    let mut previous_messages = std::collections::HashMap::with_capacity(previous.messages.len());
-    for message in &previous.messages {
-        previous_messages.entry(message.id).or_insert(message);
+    // Only candidate IDs need full messages. Equal ID sequences also
+    // prove that there are no missing originals, even with duplicates.
+    let short = candidate.messages.len() <= previous.messages.len() / 4;
+    let short_aligned = short
+        && input.messages.len() == previous.messages.len()
+        && input
+            .messages
+            .iter()
+            .map(|m| m.id)
+            .eq(previous.messages.iter().map(|m| m.id));
+    let mut previous_messages = std::collections::HashMap::new();
+    if short {
+        previous_messages.extend(candidate.messages.iter().map(|m| (m.id, None)));
+        for message in &previous.messages {
+            if let Some(first) = previous_messages.get_mut(&message.id) {
+                first.get_or_insert(message);
+            }
+        }
+    } else {
+        previous_messages.reserve(previous.messages.len());
+        for message in &previous.messages {
+            previous_messages.entry(message.id).or_insert(Some(message));
+        }
     }
     for message in &candidate.messages {
-        if let Some(old) = previous_messages.get(&message.id) {
+        if let Some(Some(old)) = previous_messages.get(&message.id) {
             anyhow::ensure!(
                 *old == message,
                 "context preparation changes a preceding hook message identity"
             );
         }
     }
-    let mut material: Vec<_> = previous.messages.iter().collect();
-    if candidate.changed {
-        let mut known = previous_messages
-            .keys()
-            .copied()
+    // The preceding slice is already ordered. Only the missing original
+    // messages need extra slots, in first occurrence order.
+    fn missing_originals(
+        input: &ContextPreparationInput,
+        present: impl Fn(&crate::domain::MessageId) -> bool,
+    ) -> Vec<&CanonicalMessage> {
+        let mut seen = std::collections::HashSet::new();
+        input
+            .messages
+            .iter()
+            .filter(|m| !present(&m.id) && seen.insert(&m.id))
+            .collect()
+    }
+    let missing = if !candidate.changed || short_aligned || input.messages.is_empty() {
+        drop(previous_messages);
+        Vec::new()
+    } else if short {
+        // Candidate IDs cannot prove membership of unrelated originals.
+        // Release their lookups before indexing the preceding IDs alone.
+        drop(previous_messages);
+        let previous_ids = previous
+            .messages
+            .iter()
+            .map(|m| m.id)
             .collect::<std::collections::HashSet<_>>();
-        for message in &input.messages {
-            if known.insert(message.id) {
-                material.push(message);
-            }
-        }
-    }
-    super::compaction_validation::validate_material(material.iter().copied(), candidate)?;
-    let roots = previous
-        .user_message_replacements
-        .iter()
-        .map(|mapping| (mapping.replacement_message_id, mapping.source_message_id))
-        .collect::<std::collections::HashMap<_, _>>();
-    let candidate_ids = candidate
-        .messages
-        .iter()
-        .map(|message| message.id)
-        .collect::<std::collections::HashSet<_>>();
-    let mut replacements: Vec<_> = previous
-        .user_message_replacements
-        .iter()
-        .filter(|mapping| candidate_ids.contains(&mapping.replacement_message_id))
-        .cloned()
-        .collect();
-    let original_ids = input
-        .messages
-        .iter()
-        .map(|message| message.id)
-        .collect::<std::collections::HashSet<_>>();
-    for replacement in &candidate.user_message_replacements {
-        let root = roots
-            .get(&replacement.source_message_id)
-            .copied()
-            .or_else(|| {
-                original_ids
-                    .contains(&replacement.source_message_id)
-                    .then_some(replacement.source_message_id)
-            });
-        if let Some(source_message_id) = root {
-            replacements.push(crate::domain::CompactionUserMessageReplacement {
-                source_message_id,
-                replacement_message_id: replacement.replacement_message_id,
-            });
-        }
-    }
+        missing_originals(input, |id| previous_ids.contains(id))
+    } else {
+        let rows = missing_originals(input, |id| previous_messages.contains_key(id));
+        drop(previous_messages);
+        rows
+    };
+    super::compaction_validation::validate_material(
+        previous.messages.iter().chain(missing.iter().copied()),
+        candidate,
+    )?;
+    drop(missing);
+    // validate_material just proved each replacement source occurs in the
+    // preceding rows or missing originals. If aligned, each ID is in input;
+    // roots from earlier hooks still take precedence.
+    let input_to_check = (!short_aligned).then_some(input);
+    let replacements = compose_replacements(input_to_check, previous, candidate);
     let was_changed = previous.changed;
     let original_estimate = previous.original_token_estimate;
     if candidate.changed || !was_changed {
@@ -279,6 +290,85 @@ pub(crate) fn compose_outputs_in_place(
         previous.original_token_estimate = original_estimate.or(input.token_estimate);
     }
     super::validate_context_preparation_output(input, previous)
+}
+
+fn compose_replacements(
+    input_to_check: Option<&ContextPreparationInput>,
+    previous: &ContextPreparationOutput,
+    candidate: &ContextPreparationOutput,
+) -> Vec<CompactionUserMessageReplacement> {
+    use crate::domain::MessageId;
+    use std::collections::HashSet;
+
+    enum SourceIndex {
+        Proven,
+        Missing(HashSet<MessageId>),
+        Present(HashSet<MessageId>),
+    }
+
+    let mut replacements = Vec::new();
+    if !previous.user_message_replacements.is_empty() {
+        let candidate_ids = candidate
+            .messages
+            .iter()
+            .map(|message| message.id)
+            .collect::<HashSet<_>>();
+        replacements = previous
+            .user_message_replacements
+            .iter()
+            .filter(|mapping| candidate_ids.contains(&mapping.replacement_message_id))
+            .cloned()
+            .collect();
+    }
+    if candidate.user_message_replacements.is_empty() {
+        return replacements;
+    }
+    let roots = previous
+        .user_message_replacements
+        .iter()
+        .map(|mapping| (mapping.replacement_message_id, mapping.source_message_id))
+        .collect::<std::collections::HashMap<_, _>>();
+    // Only candidate sources are queried. Index the smaller side:
+    // store either all originals or the sources absent from the input.
+    let sources = match input_to_check {
+        None => SourceIndex::Proven,
+        Some(input) if candidate.user_message_replacements.len() < input.messages.len() => {
+            let mut missing = candidate
+                .user_message_replacements
+                .iter()
+                .map(|m| m.source_message_id)
+                .collect::<HashSet<_>>();
+            for message in &input.messages {
+                missing.remove(&message.id);
+                if missing.is_empty() {
+                    break;
+                }
+            }
+            SourceIndex::Missing(missing)
+        }
+        Some(input) => SourceIndex::Present(input.messages.iter().map(|m| m.id).collect()),
+    };
+    let is_original = |id: MessageId| match &sources {
+        SourceIndex::Proven => true,
+        SourceIndex::Missing(ids) => !ids.contains(&id),
+        SourceIndex::Present(ids) => ids.contains(&id),
+    };
+    for replacement in &candidate.user_message_replacements {
+        let root = roots
+            .get(&replacement.source_message_id)
+            .copied()
+            .or_else(|| {
+                is_original(replacement.source_message_id).then_some(replacement.source_message_id)
+            });
+        if let Some(source_message_id) = root {
+            replacements.push(CompactionUserMessageReplacement {
+                source_message_id,
+                replacement_message_id: replacement.replacement_message_id,
+            });
+        }
+    }
+
+    replacements
 }
 
 #[cfg(test)]
@@ -396,6 +486,91 @@ mod tests {
         assert_eq!(accepted, event);
         let value = json!({"action":"context_preparation", "output":ContextPreparationOutput::unchanged(input.messages),"target":target});
         assert!(serde_json::from_value::<HookResponse>(value).is_err());
+    }
+
+    #[test]
+    fn short_hook_keeps_the_first_preceding_message_with_a_repeated_id() {
+        let a = CanonicalMessage::text(MessageRole::User, "first");
+        let mut b = CanonicalMessage::text(MessageRole::User, "last");
+        b.id = a.id;
+        let original = ContextPreparationInput::new(vec![a.clone(); 4], None);
+        let mut previous = ContextPreparationOutput::unchanged(original.messages.clone());
+        previous.messages[3] = b.clone();
+        let candidate = ContextPreparationOutput::changed(vec![b], None);
+        assert_eq!(
+            compose_outputs_in_place(&original, &mut previous, &candidate)
+                .unwrap_err()
+                .to_string(),
+            "context preparation changes a preceding hook message identity"
+        );
+        let candidate = ContextPreparationOutput::changed(vec![a], None);
+        compose_outputs_in_place(&original, &mut previous, &candidate).unwrap();
+    }
+
+    #[test]
+    fn short_unaligned_hook_restores_only_first_missing_original() {
+        let first = CanonicalMessage::text(MessageRole::User, "first");
+        let mut last = CanonicalMessage::text(MessageRole::User, "last");
+        last.id = first.id;
+        let original = ContextPreparationInput::new(vec![first.clone(), last.clone()], None);
+        let mut previous = ContextPreparationOutput::changed(
+            (0..4)
+                .map(|_| CanonicalMessage::text(MessageRole::User, "earlier hook"))
+                .collect(),
+            None,
+        );
+        let candidate = ContextPreparationOutput::changed(vec![last], None);
+        assert_eq!(
+            compose_outputs_in_place(&original, &mut previous, &candidate)
+                .unwrap_err()
+                .to_string(),
+            "compaction changed content under an existing message identity"
+        );
+        let candidate = ContextPreparationOutput::changed(vec![first], None);
+        compose_outputs_in_place(&original, &mut previous, &candidate).unwrap();
+    }
+
+    #[test]
+    fn short_hook_does_not_promote_a_previous_only_source_to_root() {
+        use crate::model_standard::PartProvenance;
+        let original = ContextPreparationInput::new(
+            (0..4)
+                .map(|_| CanonicalMessage::text(MessageRole::User, "source"))
+                .collect(),
+            None,
+        );
+        let mut previous = ContextPreparationOutput::changed(original.messages.clone(), None);
+        let mut summary = CanonicalMessage::text(MessageRole::User, "summary");
+        summary.parts[0].provenance = PartProvenance::Compactor;
+        let mut candidate = ContextPreparationOutput::changed(vec![summary.clone()], None);
+        candidate
+            .user_message_replacements
+            .push(CompactionUserMessageReplacement {
+                source_message_id: previous.messages[3].id,
+                replacement_message_id: summary.id,
+            });
+        let mut aligned = previous.clone();
+        compose_outputs_in_place(&original, &mut aligned, &candidate).unwrap();
+        assert_eq!(
+            aligned.user_message_replacements,
+            candidate.user_message_replacements
+        );
+
+        previous.messages[3] = CanonicalMessage::text(MessageRole::User, "previous only");
+        candidate.user_message_replacements[0].source_message_id = previous.messages[3].id;
+        // Retain the direct source even when an unrelated source is
+        // missing. Presence is independent of the input order.
+        let mut other = CanonicalMessage::text(MessageRole::User, "second");
+        other.parts[0].provenance = PartProvenance::Compactor;
+        let direct = CompactionUserMessageReplacement {
+            source_message_id: original.messages[2].id,
+            replacement_message_id: other.id,
+        };
+        candidate.messages.push(other);
+        candidate.user_message_replacements.push(direct.clone());
+
+        compose_outputs_in_place(&original, &mut previous, &candidate).unwrap();
+        assert_eq!(previous.user_message_replacements, [direct]);
     }
 
     #[test]

@@ -107,3 +107,25 @@ fn small_and_subset_selections_keep_the_same_authority_rules() {
         "tool selection changed or invented registered tool 'tool_00000'"
     );
 }
+
+#[test]
+fn selected_name_is_consumed_even_if_the_catalog_contains_multiple_definitions() {
+    for size in [63, 64] {
+        let mut catalog = candidates(size);
+        let mut alternative = catalog[0].clone();
+        alternative.description.push('!');
+        catalog.push(alternative.clone());
+        let mut tools = catalog[..size].to_vec();
+        tools[1] = alternative;
+        let mut output = ToolSelectionOutput::new(tools);
+        assert_eq!(
+            output.validate_against(&catalog).unwrap_err().to_string(),
+            "duplicate selected tool: tool_00000"
+        );
+        output.tools[1].name = "absent".into();
+        assert_eq!(
+            output.validate_against(&catalog).unwrap_err().to_string(),
+            "tool selection changed or invented registered tool 'absent'"
+        );
+    }
+}

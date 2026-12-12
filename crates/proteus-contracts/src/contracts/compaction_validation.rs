@@ -39,17 +39,52 @@ pub(super) fn validate_material<'a>(
         "unchanged compaction must preserve messages and cannot declare replacements"
     );
     let original_count = original.size_hint().0;
-    let mut original_messages = HashMap::with_capacity(original_count);
-    let mut original_parts = HashMap::with_capacity(original_count);
+    // A short summary may refer to only a handful of source identities.
+    // Reuse the duplicate-check sets as interest filters, including both
+    // ends of every mapping (even if a target is absent from the output).
+    let sparse = output.changed
+        && output.messages.len() <= original_count / 4
+        && output.user_message_replacements.len() <= original_count / 4
+        && output.messages.iter().map(|m| m.parts.len()).sum::<usize>() <= original_count / 4;
+    let mut output_part_ids = HashSet::new();
+    let mut output_ids = HashSet::new();
+    if sparse {
+        output_ids.reserve(output.messages.len());
+        output_part_ids.reserve(output.messages.len());
+        for message in &output.messages {
+            output_ids.insert(message.id);
+            output_part_ids.extend(message.parts.iter().map(|part| part.part_id));
+        }
+        for mapping in &output.user_message_replacements {
+            output_ids.insert(mapping.source_message_id);
+            output_ids.insert(mapping.replacement_message_id);
+        }
+    }
+    let mut original_messages = HashMap::with_capacity(if sparse {
+        output_ids.len()
+    } else {
+        original_count
+    });
+    let mut original_parts = HashMap::with_capacity(if sparse {
+        output_part_ids.len()
+    } else {
+        original_count
+    });
     let mut original_users = HashSet::new();
     let user_derivations = !output.user_message_replacements.is_empty();
     for message in original {
         // Match the previous first-message/last-part lookup behavior even for
         // malformed source material; output identities are still unique.
-        original_messages.entry(message.id).or_insert(message);
+        // A retained part may have moved to a different message.
         for part in &message.parts {
-            original_parts.insert(part.part_id, part);
+            if !sparse || output_part_ids.contains(&part.part_id) {
+                original_parts.insert(part.part_id, part);
+            }
         }
+        if sparse && !output_ids.contains(&message.id) {
+            continue;
+        }
+        original_messages.entry(message.id).or_insert(message);
         if user_derivations
             && message.role == MessageRole::User
             && !message.parts.is_empty()
@@ -75,8 +110,10 @@ pub(super) fn validate_material<'a>(
     {
         return Ok(());
     }
-    let mut output_part_ids = HashSet::with_capacity(output.messages.len());
-    let mut output_ids = HashSet::with_capacity(output.messages.len());
+    output_ids.clear();
+    output_part_ids.clear();
+    output_ids.reserve(output.messages.len());
+    output_part_ids.reserve(output.messages.len());
     let mut compacted_users = HashSet::new();
     for message in &output.messages {
         ensure!(
@@ -177,6 +214,38 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
             "context preparation changed content under an existing part identity"
+        );
+    }
+
+    #[test]
+    fn short_output_checks_parts_and_mapping_targets_in_discarded_messages() {
+        let row = || CanonicalMessage::text(MessageRole::User, "source");
+        let mut history: Vec<_> = (0..16).map(|_| row()).collect();
+        let mut moved = row();
+        moved.parts = history[0].parts.clone();
+        history[15].parts[0].part_id = moved.parts[0].part_id;
+        history[15].parts[0].scope = PartScope::Request;
+        let input = ContextPreparationInput::new(history, None);
+        let mut output = ContextPreparationOutput::changed(vec![moved], None);
+        assert_eq!(
+            validate_context_preparation_output(&input, &output)
+                .unwrap_err()
+                .to_string(),
+            "context preparation changed content under an existing part identity"
+        );
+
+        output.messages[0] = row();
+        output
+            .user_message_replacements
+            .push(CompactionUserMessageReplacement {
+                source_message_id: input.messages[0].id,
+                replacement_message_id: input.messages[1].id,
+            });
+        assert_eq!(
+            validate_context_preparation_output(&input, &output)
+                .unwrap_err()
+                .to_string(),
+            "compaction replacement must have a fresh message identity"
         );
     }
 

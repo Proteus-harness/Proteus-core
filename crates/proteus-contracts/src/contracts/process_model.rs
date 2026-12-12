@@ -56,17 +56,29 @@ impl ModelCatalog {
             if model.id.trim().is_empty() || !ids.insert(&model.id) {
                 return Err("model catalog contains an empty or duplicate model id".into());
             }
-            let mut efforts = std::collections::HashSet::new();
-            for effort in &model.reasoning_efforts {
-                if effort.trim().is_empty() || !efforts.insert(effort) {
-                    return Err("model catalog contains an empty or duplicate effort".into());
-                }
+            // Avoid a separate index per model for short effort lists. Keep
+            // expected linear validation for unbounded provider-defined lists.
+            let efforts = &model.reasoning_efforts;
+            let short = efforts.len() <= 8;
+            let mut seen = std::collections::HashSet::new();
+            let valid = efforts.iter().enumerate().all(|(index, effort)| {
+                !effort.trim().is_empty()
+                    && if short {
+                        !efforts[..index].contains(effort)
+                    } else {
+                        seen.insert(effort)
+                    }
+            });
+            if !valid {
+                return Err("model catalog contains an empty or duplicate effort".into());
             }
-            if model
-                .default_reasoning_effort
-                .as_ref()
-                .is_some_and(|v| !efforts.contains(v))
-            {
+            if model.default_reasoning_effort.as_ref().is_some_and(|v| {
+                if short {
+                    !efforts.contains(v)
+                } else {
+                    !seen.contains(v)
+                }
+            }) {
                 return Err("model catalog default effort is not supported".into());
             }
         }
@@ -223,6 +235,38 @@ mod tests {
             );
             value["extra"] = serde_json::json!(true);
             assert!(serde_json::from_value::<ProcessModelOutput>(value).is_err());
+        }
+    }
+
+    #[test]
+    fn catalog_efforts_are_unique_per_model_and_match_the_default_exactly() {
+        for count in [0, 1, 8, 9, 64] {
+            let mut model = ModelCatalogEntry {
+                id: "model".into(),
+                display_name: "Model".into(),
+                description: None,
+                hidden: false,
+                reasoning_efforts: (0..count).map(|n| n.to_string()).collect(),
+                default_reasoning_effort: None,
+            };
+            model.default_reasoning_effort = model.reasoning_efforts.last().cloned();
+            let mut catalog = ModelCatalog {
+                models: vec![model.clone(), model],
+            };
+            catalog.models[1].id.push('2');
+            catalog.validate().unwrap();
+            catalog.models[1].default_reasoning_effort = Some(" 0 ".into());
+            assert_eq!(
+                catalog.validate().unwrap_err(),
+                "model catalog default effort is not supported"
+            );
+            catalog.models[1]
+                .reasoning_efforts
+                .extend(["x".into(), "x".into()]);
+            assert_eq!(
+                catalog.validate().unwrap_err(),
+                "model catalog contains an empty or duplicate effort"
+            );
         }
     }
 }
