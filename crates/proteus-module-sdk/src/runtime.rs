@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    marker::PhantomData,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -12,12 +13,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use proteus_contracts::contracts::{
     PROCESS_COMPONENT_INITIALIZE_METHOD, PROCESS_COMPONENT_PROTOCOL_VERSION,
     PROCESS_MODULE_CANCEL_METHOD, PROCESS_MODULE_CANCELLED_CODE, ProcessComponentExportInitialize,
-    ProcessComponentInitialize, ProcessComponentInvocation, ProcessComponentManifest,
-    ProcessInvocationLineage, ProcessModuleCancel,
+    ProcessComponentExportManifest, ProcessComponentInitialize, ProcessComponentInvocation,
+    ProcessComponentManifest, ProcessInvocationLineage, ProcessModuleCancel,
 };
 use proteus_contracts::{record_store, standard_process_authority::process_contract_authority};
 use proteus_module_protocol::{
-    ProcessContractAuthority, ProcessModuleRpcError,
+    ProcessContractAuthority, ProcessModuleRpcError, UnaryProcessFamily,
     v3::{
         ComponentFrame, ComponentTransportConfig, WireDirection, parse_component_frame,
         parse_wire_id,
@@ -39,6 +40,7 @@ enum WorkerContract {
     Standard,
     RecordStore(record_store::RecordStoreFormat),
     Conversation,
+    Unary(&'static ProcessContractAuthority),
     #[cfg(feature = "local-aggregate-lab")]
     LocalAggregate,
 }
@@ -53,6 +55,9 @@ impl WorkerContract {
                 Some(&record_store::AUTHORITY)
             }
             Self::RecordStore(_) => None,
+            Self::Unary(authority) => (slot == authority.slot
+                && version == authority.contract_version)
+                .then_some(authority),
             Self::Conversation => {
                 let authority = &record_store::conversation::AUTHORITY;
                 (slot == authority.slot && version == authority.contract_version)
@@ -104,6 +109,65 @@ pub fn run(
         ComponentTransportConfig::from_environment()?,
         factory,
     )
+}
+
+/// Serve one explicitly selected, callback-free unary family over stdin/stdout.
+///
+/// The factory must accept only supported module IDs and configurations. The SDK
+/// supplies the manifest and passes only the typed request to the handler. Shared
+/// handlers may run concurrently. Cancellation still governs the terminal reply,
+/// but the handler is not notified of cancellation while computing.
+pub fn run_unary_family<F, H>(
+    factory: impl Fn(&ProcessComponentExportInitialize) -> Result<H>,
+) -> Result<()>
+where
+    F: UnaryProcessFamily + 'static,
+    H: Fn(F::Request) -> Result<F::Response> + Send + Sync + 'static,
+{
+    serve_worker(
+        std::io::BufReader::new(std::io::stdin()),
+        std::io::stdout(),
+        ComponentTransportConfig::from_environment()?,
+        WorkerContract::Unary(F::CONTRACT.authority()),
+        move |binding| -> Result<Box<dyn Export>> {
+            let handle = factory(&binding)?;
+            Ok(Box::new(UnaryExport::<F, H> {
+                manifest: ProcessComponentExportManifest {
+                    slot: binding.slot,
+                    module_id: binding.module_id,
+                    contract_version: binding.contract_version,
+                    composition: binding.composition,
+                    module_features: Vec::new(),
+                    config_schema: None,
+                },
+                handle,
+                family: PhantomData,
+            }))
+        },
+    )
+}
+
+struct UnaryExport<F, H> {
+    manifest: ProcessComponentExportManifest,
+    handle: H,
+    family: PhantomData<fn() -> F>,
+}
+
+impl<F, H> Export for UnaryExport<F, H>
+where
+    F: UnaryProcessFamily,
+    H: Fn(F::Request) -> Result<F::Response> + Send + Sync,
+{
+    fn manifest(&self) -> ProcessComponentExportManifest {
+        self.manifest.clone()
+    }
+
+    fn invoke(&self, _method: &str, params: Value, _host: &HostBridge) -> Result<Value> {
+        // ModuleExports::dispatch already admits only the single family method.
+        let request = serde_json::from_value(params).context("invalid unary family request")?;
+        let response = (self.handle)(request)?;
+        serde_json::to_value(response).context("invalid unary family response")
+    }
 }
 
 /// Fixed host-only storage worker entry; never selected by the SDK's default run.
@@ -629,6 +693,12 @@ fn validate_initialize(
     if binding.exports.is_empty() {
         bail!("process component must declare exports");
     }
+    if matches!(contract, WorkerContract::Unary(_)) {
+        anyhow::ensure!(
+            matches!(&binding.exports[..], [export] if export.host_features.is_empty()),
+            "unary family worker requires one export without host features"
+        );
+    }
     if let WorkerContract::RecordStore(format) = contract {
         anyhow::ensure!(
             matches!(&binding.exports[..], [export]
@@ -713,6 +783,56 @@ fn validate_initialize(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod unary_family_tests {
+    use super::*;
+    use proteus_contracts::contracts::ProcessModuleComposition;
+    use proteus_module_protocol::UnaryProcessContract;
+    use serde_json::json;
+
+    #[test]
+    fn unary_family_admits_only_one_exact_callback_free_binding() {
+        static CONTRACT: UnaryProcessContract =
+            UnaryProcessContract::new("test_unary", "v1", &["evaluate"]);
+        let worker = WorkerContract::Unary(CONTRACT.authority());
+        let export = ProcessComponentExportInitialize::new(
+            "test_unary",
+            "fixture",
+            "v1",
+            ProcessModuleComposition::SelectOne,
+            json!({}),
+            Vec::<String>::new(),
+        );
+        let bind = |e| ProcessComponentInitialize::new("fixture", [e]);
+        assert!(validate_initialize(&bind(export.clone()), worker).is_ok());
+        assert!(validate_initialize(&bind(export.clone()), WorkerContract::Standard).is_err());
+        for other in [
+            ProcessComponentExportInitialize {
+                slot: "model".into(),
+                ..export.clone()
+            },
+            ProcessComponentExportInitialize {
+                contract_version: "v2".into(),
+                ..export.clone()
+            },
+            ProcessComponentExportInitialize {
+                composition: ProcessModuleComposition::OrderedMany,
+                ..export.clone()
+            },
+            ProcessComponentExportInitialize {
+                host_features: vec!["extra".into()],
+                ..export.clone()
+            },
+        ] {
+            assert!(validate_initialize(&bind(other), worker).is_err());
+        }
+        let mut sibling = export.clone();
+        sibling.module_id = "other".into();
+        let multiple = ProcessComponentInitialize::new("fixture", [export, sibling]);
+        assert!(validate_initialize(&multiple, worker).is_err());
+    }
 }
 
 #[cfg(test)]

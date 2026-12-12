@@ -10,6 +10,7 @@ local-aggregate-lab = []
 proteus-content-types = { path = "../proteus-content-types" }
 proteus-kernel = { path = "../proteus-kernel" }
 proteus-kernel-contracts = { path = "../proteus-kernel-contracts" }
+proteus-model-contracts = { path = "../proteus-model-contracts" }
 anyhow = "1"
 base64 = "0.22"
 async-trait = "0.1"

@@ -9,8 +9,10 @@ mod binding;
 #[cfg(feature = "host")]
 mod handshake;
 mod message;
+mod unary;
 pub mod v3;
 
 pub use binding::*;
 pub use message::*;
 pub use proteus_kernel_contracts::process_authority::ProcessContractAuthority;
+pub use unary::{UnaryProcessContract, UnaryProcessFamily};

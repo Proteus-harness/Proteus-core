@@ -20,7 +20,7 @@ pub use proteus_module_protocol as protocol;
 #[cfg(feature = "local-aggregate-lab")]
 #[doc(hidden)]
 pub use runtime::run_local_aggregate;
-pub use runtime::{run, serve, serve_with_transport};
+pub use runtime::{run, run_unary_family, serve, serve_with_transport};
 #[doc(hidden)]
 pub use runtime::{
     run_conversation_store, run_jsonl_execution_log, run_jsonl_record_store, run_record_store,

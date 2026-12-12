@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     domain::{
         CacheHints, ModelLimits, ModelRef, ReasoningConfig, ResponseFormat, SamplingConfig,
-        ToolChoice, ToolSpec,
+        ToolChoice, ToolSpec, ToolSurface,
     },
     model_standard::CanonicalMessage,
 };
@@ -41,6 +41,17 @@ pub struct CanonicalModelRequest {
     pub metadata: serde_json::Value,
 }
 
+/// Borrowed declaration for model renderers. This is not a wire DTO and does
+/// not convey execution metadata or grant authority. Other consumers may
+/// still need the original tool spec for workflow or provider metadata.
+#[non_exhaustive]
+pub struct ToolDefinitionRef<'a> {
+    pub name: &'a str,
+    pub description: &'a str,
+    pub input_schema: &'a serde_json::Value,
+    pub surface: &'a ToolSurface,
+}
+
 impl CanonicalModelRequest {
     /// Минимальный конструктор с defaults. Остальные поля через `with_*`.
     pub fn new(model: ModelRef, messages: Vec<CanonicalMessage>) -> Self {
@@ -74,6 +85,17 @@ impl CanonicalModelRequest {
         self.tools = tools;
         self
     }
+    /// Model-rendering declarations in request order, without cloning tool
+    /// specifications or changing the request sent across process boundaries.
+    pub fn tool_definitions(&self) -> impl ExactSizeIterator<Item = ToolDefinitionRef<'_>> + Clone {
+        self.tools.iter().map(|spec| ToolDefinitionRef {
+            name: &spec.name,
+            description: &spec.description,
+            input_schema: &spec.input_schema,
+            surface: &spec.surface,
+        })
+    }
+
     pub fn with_tool_choice(mut self, tool_choice: ToolChoice) -> Self {
         self.tool_choice = tool_choice;
         self
@@ -140,7 +162,62 @@ pub enum InstructionKind {
 mod tests {
     use super::*;
     use crate::contracts::WorkflowCompleteModelRequest;
-    use crate::model_standard::MessageRole;
+    use crate::{domain::ToolSafety, model_standard::MessageRole};
+
+    #[test]
+    fn model_rendering_definitions_borrow_in_order_and_leave_v14_tool_specs_intact() {
+        let request =
+            CanonicalModelRequest::new(ModelRef::new("fake", "test"), vec![]).with_tools(vec![
+                ToolSpec::new(
+                    "ordinary",
+                    "First",
+                    serde_json::json!({"type": "object"}),
+                    ToolSafety::ReadOnly,
+                )
+                .with_timeout(87)
+                .with_parallel_tool_calls(true)
+                .with_metadata(serde_json::json!({"pi/prompt_snippet": "retained"})),
+                ToolSpec::new(
+                    "grammar",
+                    "Second",
+                    serde_json::Value::Null,
+                    ToolSafety::ReadOnly,
+                )
+                .with_surface(ToolSurface::freeform_lark("start: \"text\"")),
+            ]);
+
+        let definitions = request.tool_definitions();
+        assert_eq!(definitions.len(), request.tools.len());
+        assert_eq!(
+            definitions
+                .clone()
+                .map(|tool| tool.name)
+                .collect::<Vec<_>>(),
+            ["ordinary", "grammar"],
+        );
+        for (definition, spec) in definitions.zip(&request.tools) {
+            assert!(std::ptr::eq(definition.name, spec.name.as_str()));
+            assert!(std::ptr::eq(
+                definition.description,
+                spec.description.as_str()
+            ));
+            assert!(std::ptr::eq(definition.input_schema, &spec.input_schema));
+            assert!(std::ptr::eq(definition.surface, &spec.surface));
+        }
+
+        let encoded = serde_json::to_value(&request).unwrap();
+        assert_eq!(encoded["tools"][0]["safety"], "ReadOnly");
+        assert_eq!(encoded["tools"][0]["timeout_ms"], 87);
+        assert_eq!(encoded["tools"][0]["supports_parallel_tool_calls"], true);
+        assert_eq!(
+            encoded["tools"][0]["metadata"]["pi/prompt_snippet"],
+            "retained"
+        );
+        assert_eq!(
+            serde_json::from_value::<CanonicalModelRequest>(encoded).unwrap(),
+            request
+        );
+    }
 
     #[test]
     fn ordinary_operation_is_the_canonical_default_and_unknown_operations_fail() {

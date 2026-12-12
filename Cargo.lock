@@ -1487,6 +1487,7 @@ dependencies = [
  "proteus-content-types",
  "proteus-kernel",
  "proteus-kernel-contracts",
+ "proteus-model-contracts",
  "ring",
  "rustix",
  "serde",
@@ -1546,6 +1547,13 @@ dependencies = [
  "serde",
  "serde_json",
  "uuid",
+]
+
+[[package]]
+name = "proteus-model-contracts"
+version = "0.1.0-alpha.2"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

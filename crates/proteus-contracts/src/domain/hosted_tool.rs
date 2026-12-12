@@ -1,23 +1,5 @@
+pub use proteus_model_contracts::HostedToolKind;
 use serde::{Deserialize, Serialize};
-
-/// Provider-neutral identity of a tool executed inside a model-provider
-/// request rather than by the local [`crate::contracts::Tool`] runtime.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum HostedToolKind {
-    WebSearch,
-    FileSearch,
-}
-
-impl HostedToolKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::WebSearch => "web_search",
-            Self::FileSearch => "file_search",
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

@@ -7,6 +7,7 @@ members = [
     "crates/proteus-kernel",
     "crates/proteus-session-semantics",
     "crates/proteus-core",
+    "crates/proteus-model-contracts",
     "crates/proteus-module-protocol",
     "crates/proteus-module-sdk",
     "crates/proteus-process-host",
