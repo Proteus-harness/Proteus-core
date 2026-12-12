@@ -258,6 +258,76 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn retained_runtime_snapshot_invokes_the_original_typed_family_after_reload() -> Result<()>
+    {
+        use crate::core::{AgentRuntime, PreparedAssembly};
+        use proteus_kernel::CancellationToken;
+        let root = tempfile::tempdir()?;
+        let worker = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unary_span.py");
+        let prepare = |generation: &str| -> Result<_> {
+            let config: AppConfig = serde_json::from_value(json!({
+                "components": { "calculator": {
+                    "command": "python3", "args": [&worker],
+                    "exports": { "span": { "linear": {} } }
+                } },
+                "module_config": { "span": { "linear": { "generation": generation } } }
+            }))?;
+            let catalog =
+                ModuleCatalog::from_config_with_unary_families(&config, &[Span::CONTRACT])?;
+            Ok((config, catalog))
+        };
+        let (config, catalog) = prepare("A")?;
+        let runtime = AgentRuntime::builder(config, root.path().into())
+            .with_module_catalog(catalog)
+            .build_async()
+            .await?;
+        let old = runtime.snapshot().await;
+        let scope = ExecutionScope::fresh(CancellationToken::new());
+        let a = old
+            .registry
+            .bind_unary_family::<Span>("linear", 3000, &scope)
+            .await?;
+        assert_eq!(a.call(vec![6, -9, 12], &scope).await?, [-9, 12]);
+
+        let next = |version| -> Result<PreparedAssembly> {
+            let (config, catalog) = prepare(version)?;
+            PreparedAssembly::from_catalog(config, root.path().into(), None, catalog)
+        };
+        runtime.reload_assembly(next("B")?, None).await?;
+        let failed = runtime
+            .reload_assembly_with_commit(
+                next("never-published")?,
+                None,
+                None,
+                None,
+                None,
+                || async { anyhow::bail!("synthetic publication failure") },
+            )
+            .await;
+        assert!(failed.is_err());
+        let current = runtime.snapshot().await;
+        let b = current
+            .registry
+            .bind_unary_family::<Span>("linear", 3000, &scope)
+            .await?;
+        assert_eq!(b.call(vec![-3, 4], &scope).await?, [-3, 4]);
+        let cancelled = scope.child_cancellation_scope();
+        cancelled.cancellation.cancel();
+        assert!(b.call(vec![1, 2], &cancelled).await.is_err());
+        let retained = old
+            .registry
+            .bind_unary_family::<Span>("linear", 3000, &scope)
+            .await?;
+        assert_eq!(retained.call(vec![-11, 1], &scope).await?, [-11, 1]);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("span-calls"))?,
+            "A\nB\nA\n"
+        );
+        assert!(!root.path().join("sessions").exists());
+        Ok(())
+    }
+
     #[test]
     fn reserved_duplicate_and_shared_unary_slots_are_not_admitted() {
         static ALIAS: UnaryProcessContract = UnaryProcessContract::new("tool", "v1", &["span"]);
