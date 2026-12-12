@@ -373,7 +373,7 @@ async fn supervised_saved_chat_skips_unrelated_live_handle_and_keeps_launch_work
         (Some(dirs[1].clone()), &dirs[1], 1),
         (Some(missing), &dirs[0], 2),
     ] {
-        let (server, default_workspace) = crate::app_server::startup::launch_http_selected(
+        let (server, default_workspace, launch) = crate::app_server::startup::launch_http_selected(
             crate::test_model::config(),
             a.path().to_owned(),
             Some(&config_path),
@@ -385,10 +385,15 @@ async fn supervised_saved_chat_skips_unrelated_live_handle_and_keeps_launch_work
         .unwrap();
         assert_eq!(server.session_dir_path().as_ref(), Some(initial));
         let (shutdown, _) = broadcast::channel(1);
-        let state =
-            HttpAppState::new_for_workspace(server, default_workspace, shutdown, test_security())
-                .await
-                .unwrap();
+        let state = HttpAppState::new_for_workspace(
+            server,
+            default_workspace,
+            launch,
+            shutdown,
+            test_security(),
+        )
+        .await
+        .unwrap();
         // Real handler path used by Desktop, including reuse for its second /resume.
         let opened =
             command_value(post_at(&state, "/resume", json!({"session_dir":dirs[1]})).await);

@@ -83,6 +83,29 @@ pub struct SetReasoningEnabledRequest {
     pub session_dir: PathBuf,
 }
 
+/// HTTP supervisor settings for the creation of new chats. This is separate
+/// from editable, hot-reloaded profile values and from any chat's owner.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageLaunchSnapshot {
+    pub module_id: String,
+    pub current_new_conversations: bool,
+    pub next_new_conversations: bool,
+    /// A previous selection belongs to a different storage binding and is ignored.
+    pub stale: bool,
+    /// Opaque compare-and-swap token, including the lifetime of this supervisor.
+    pub revision: String,
+}
+
+/// The only editable value is the preference for the next HTTP agent launch.
+/// Sending the current effective value cancels a pending change.
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetStorageLaunchRequest {
+    pub expected_revision: String,
+    pub new_conversations: bool,
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetConfigBuilderRequest {

@@ -1189,6 +1189,17 @@ store; stdio остаётся привязанным к одной session пр�
   [model contract](../architecture/process-module-architecture.md#model-streaming).
 - `GET /config/builder` - snapshot selectable modules/tools, provider connections и именованных моделей и
   текущих значений Config Builder;
+- `GET /config/storage-launch?session_dir=<path>` возвращает формат новых
+  чатов для работающего HTTP-агента и следующего запуска
+  (`module_id`, `current_new_conversations`, `next_new_conversations`,
+  `stale`, `revision`). При `stale=true` сохранённое намерение относится
+  к другой привязке хранилища и игнорируется.
+- `POST /config/storage-launch?session_dir=<path>` принимает только
+  `expected_revision` из ответа GET и логическое поле `new_conversations`.
+  Текущее значение отменяет ожидающее изменение. Успех возвращает новый
+  снимок. При HTTP 409 следует перечитать состояние и дать пользователю
+  повторно сделать выбор. Запрос не меняет активные чаты или содержимое
+  профиля и не перезапускает агент. См. [настройку новых чатов](configuration.md#формат-новых-чатов-в-desktop).
 - `GET /inspect/plan` - безопасная JSON projection точного `AssemblyPlan`
   текущего module epoch;
 - `GET /inspect/topology` - JSON `TopologySnapshot` для diagnostics UI;

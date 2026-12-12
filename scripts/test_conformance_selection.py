@@ -110,7 +110,7 @@ class ConformanceSelection(unittest.TestCase):
                 self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
 
     def test_storage_only_targets_keep_storage_and_omit_reference(self):
-        for target in ("session_writer_lock", "session_ownership_slice"):
+        for target in ("session_writer_lock", "session_ownership_slice", "storage_launch"):
             for flags in (["--test", target], [f"--test={target}"]):
                 with (self.subTest(target=target, flags=flags),
                       patch.object(runner, "resolve", return_value=Path("/fixture/modules")) as resolve,

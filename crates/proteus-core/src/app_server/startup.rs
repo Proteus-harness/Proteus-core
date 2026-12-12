@@ -3,7 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use super::{AgentAppServer, AppServerHandle};
+use super::{AgentAppServer, AppServerHandle, storage_launch::StorageLaunch};
 use crate::core::AppConfig;
 use anyhow::Result;
 
@@ -36,22 +36,34 @@ pub(super) async fn launch_http_selected(
     resume: Option<PathBuf>,
     fresh: bool,
     preferred: Option<PathBuf>,
-) -> Result<(AppServerHandle, PathBuf)> {
+) -> Result<(AppServerHandle, PathBuf, Option<Arc<StorageLaunch>>)> {
+    anyhow::ensure!(
+        !(fresh && resume.is_some()),
+        "fresh session conflicts with explicit resume"
+    );
     let config = Arc::new(config);
+    let (storage, launch) = StorageLaunch::start(config.clone(), &cwd, config_path).await?;
     let use_session_workspace = |server: AppServerHandle| {
         let workspace = server.cwd.clone();
-        (server, workspace)
+        (server, workspace, launch.clone())
     };
-    if resume.is_some() {
+    if let Some(path) = resume {
         // Explicit choices never consult the Desktop hint or its fallback.
         drop(preferred);
-        return launch_selected(config, cwd, config_path, resume, fresh)
-            .await
-            .map(use_session_workspace);
+        let storage =
+            storage.ok_or_else(|| anyhow::anyhow!("no session storage module is selected"))?;
+        return AgentAppServer::launch_resumed_with_storage(
+            config,
+            cwd,
+            config_path,
+            path,
+            storage,
+        )
+        .await
+        .map(use_session_workspace);
     }
 
     let preferred = preferred.filter(|p| !fresh && p.is_absolute());
-    let storage = super::selected_storage(config.clone(), &cwd).await?;
     let Some(path) = preferred else {
         let server = if fresh {
             AgentAppServer::launch_http_draft(config, cwd, config_path, storage, None).await?
@@ -111,7 +123,7 @@ pub(super) async fn launch_http_selected(
             .await?
         }
     };
-    Ok((server, cwd))
+    Ok((server, cwd, launch))
 }
 
 #[cfg(test)]

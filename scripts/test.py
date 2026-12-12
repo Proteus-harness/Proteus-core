@@ -152,7 +152,7 @@ def main(args):
     )
     selected_tests = core_test_targets(args) if core and not full else ()
     selected_test = selected_tests[0] if len(selected_tests) == 1 else None
-    storage_tests = {"session_ownership_slice", "session_writer_lock"}
+    storage_tests = {"session_ownership_slice", "session_writer_lock", "storage_launch"}
     storage_pair = (
         len(selected_tests) == 2 and storage_tests.issuperset(selected_tests)
         and "PROTEUS_TEST_MODULE_BINARIES" not in env

@@ -88,6 +88,7 @@ async fn read(state: &HttpAppState, path: &str, query: Option<&str>) -> Result<H
         path if path.starts_with("/workspace/") => {
             super::workspace::routes::get(state, path, query).await?
         }
+        "/config/storage-launch" => super::storage_launch_settings(state, query, None).await,
         "/events"
         | "/config"
         | "/config/local"

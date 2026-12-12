@@ -13,7 +13,7 @@ use proteus_contracts::app_protocol::http::{
     EditQueuedMessageRequest, NewSessionRequest, ResendRetainedMessageRequest,
     ResumeSessionRequest, SendRequest, SetConfigBuilderRequest, SetModelRequest,
     SetPermissionModeRequest, SetReasoningEffortRequest, SetReasoningEnabledRequest,
-    SetSessionSettingRequest, UserInputRequest,
+    SetSessionSettingRequest, SetStorageLaunchRequest, UserInputRequest,
 };
 use serde::de::DeserializeOwned;
 #[cfg(test)]
@@ -110,7 +110,7 @@ pub async fn run_http_app_server(
         } else {
             None
         };
-        let (server, default_workspace) = super::startup::launch_http_selected(
+        let (server, default_workspace, launch) = super::startup::launch_http_selected(
             config,
             cwd,
             config_path.as_deref(),
@@ -123,7 +123,8 @@ pub async fn run_http_app_server(
             server.session_dir_path().is_some(),
             "HTTP app-server could not create a persistent session with the configured storage module"
         );
-        HttpAppState::new_for_workspace(server, default_workspace, shutdown, security).await?
+        HttpAppState::new_for_workspace(server, default_workspace, launch, shutdown, security)
+            .await?
     };
     let listener = TcpListener::bind(http_config.bind).await?;
     #[cfg(feature = "memory-diagnostics")]
@@ -167,6 +168,33 @@ pub async fn run_http_app_server(
         }
     }
     Ok(())
+}
+
+async fn storage_launch_settings(
+    state: &HttpAppState,
+    query: Option<&str>,
+    command: Option<SetStorageLaunchRequest>,
+) -> HttpResponse {
+    let result = async {
+        let _server = sessions::server_for_query(state, query).await?;
+        let launch = &state.launch;
+        let (Some(settings), Some(path)) = (
+            launch.storage_launch.as_ref(),
+            launch.config_path.as_deref(),
+        ) else {
+            anyhow::bail!("storage launch settings require a saved profile");
+        };
+        settings.settings(path, &launch.cwd, command).await
+    }
+    .await;
+    match result {
+        Ok(Some(snapshot)) => json_response(StatusCode::OK, &snapshot),
+        Ok(None) => error_response(
+            StatusCode::CONFLICT,
+            "storage preference changed; refresh before saving",
+        ),
+        Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
+    }
 }
 
 fn should_log_http_connection_error(error: &hyper::Error) -> bool {
@@ -476,6 +504,14 @@ where
             .await;
             match result {
                 Ok(snapshot) => json_response(StatusCode::OK, &snapshot),
+                Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
+            }
+        }
+        (Method::POST, "/config/storage-launch") => {
+            match read_json::<SetStorageLaunchRequest, _>(request).await {
+                Ok(command) => {
+                    storage_launch_settings(&state, query.as_deref(), Some(command)).await
+                }
                 Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
             }
         }

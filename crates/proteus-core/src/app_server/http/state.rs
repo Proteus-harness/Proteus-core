@@ -12,6 +12,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard, broadcast};
 use crate::{core::AppConfig, path_gates::PathGates};
 
 use super::super::profile_watch::operations::Operations;
+use super::super::storage_launch::StorageLaunch;
 use super::{AppServerEvent, AppServerHandle, AppSessionActivity, security::HttpSecurity};
 
 const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -19,6 +20,7 @@ const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Clone)]
 pub(super) struct HttpLaunchContext {
     pub(super) config: Arc<AppConfig>,
+    pub(super) storage_launch: Option<Arc<StorageLaunch>>,
     pub(super) cwd: PathBuf,
     pub(super) config_path: Option<PathBuf>,
     pub(super) profile_was_present: bool,
@@ -55,7 +57,7 @@ impl HttpAppState {
         security: HttpSecurity,
     ) -> Self {
         let workspace = server.cwd.clone();
-        Self::new_for_workspace(server, workspace, shutdown, security)
+        Self::new_for_workspace(server, workspace, None, shutdown, security)
             .await
             .unwrap()
     }
@@ -63,11 +65,13 @@ impl HttpAppState {
     pub(super) async fn new_for_workspace(
         server: AppServerHandle,
         cwd: PathBuf,
+        storage_launch: Option<Arc<StorageLaunch>>,
         shutdown: broadcast::Sender<()>,
         security: HttpSecurity,
     ) -> anyhow::Result<Self> {
         let launch = HttpLaunchContext {
             config: server.config.read().await.clone(),
+            storage_launch,
             cwd,
             config_path: server.config_path.clone(),
             profile_was_present: server
@@ -89,6 +93,7 @@ impl HttpAppState {
     ) -> anyhow::Result<Self> {
         let launch = HttpLaunchContext {
             config: Arc::new(config),
+            storage_launch: None,
             cwd,
             profile_was_present: config_path.as_ref().is_some_and(|path| path.exists()),
             config_path,

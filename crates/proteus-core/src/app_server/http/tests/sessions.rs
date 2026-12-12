@@ -803,7 +803,7 @@ async fn fresh_desktop_chats_use_the_last_permission_choice_for_their_profile() 
     }
     drop(state);
     let config_path = config_dir.path().join("config.toml");
-    let (restarted, _) = crate::app_server::startup::launch_http_selected(
+    let (restarted, _, _) = crate::app_server::startup::launch_http_selected(
         crate::test_model::config(),
         config_dir.path().to_path_buf(),
         Some(&config_path),
