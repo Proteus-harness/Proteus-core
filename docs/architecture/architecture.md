@@ -66,10 +66,15 @@ crates/
   proteus-module-protocol/ handshake, проверка переданных хостом прав, JSON-RPC session
   proteus-process-host/    bounded duplex stdio + lifecycle без знания slots
   proteus-core/            runtime, wiring, adapters, CLI, app-server
-  proteus-tui/             полноэкранный клиент HTTP/SSE на Ratatui и Crossterm
+  proteus-tui/             запуск нативного клиента и адаптер его HTTP/SSE-запросов к Core
 configs/                   packaged profiles
 examples/                  configs, external modules, MCP smoke
 ```
+
+Интерфейс терминала живёт в отдельном репозитории
+[Proteus-tui](https://github.com/Proteus-harness/Proteus-tui/tree/proteus).
+Бинарник `proteus-tui` рисует экран и обрабатывает ввод. Библиотека с тем же именем
+в Core запускает этот процесс и сопоставляет его запросы с API локального app-server.
 
 Реализации вынесены в отдельный Proteus-modules и расположены по слотам;
 это source organization, а не runtime trust tier.

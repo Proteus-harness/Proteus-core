@@ -84,6 +84,7 @@ Go preset `cheap`, сохраняя собственные workflow/tools/prompt
 | **Proteus-core** (этот) | Ядро, публичные контракты, запуск модулей и HTTP/SSE-сервер для Desktop |
 | [Proteus-modules](https://github.com/Proteus-harness/Proteus-modules) | Реализации по слотам и reference executable |
 | [Proteus-desktop](https://github.com/Proteus-harness/Proteus-desktop) | Приложение GPUI и общие правила клиента |
+| [Proteus-tui](https://github.com/Proteus-harness/Proteus-tui/tree/proteus) | Терминальный интерфейс OpenCode на Rust и OpenTUI для Proteus Core |
 | [Proteus-desktop-extensions](https://github.com/Proteus-harness/Proteus-desktop-extensions) | Поставляемые по умолчанию процессные расширения приложения |
 
 Для установки `proteus` из исходников нужны Rust, Git и Python 3.
@@ -142,8 +143,11 @@ proteus --config codex-subscription "Расскажи о структуре эт
 Профили и prompts из `configs/` устанавливаются вместе с `proteus`.
 Пользовательские настройки и авторизация остаются в прежних местах.
 Для полноэкранного чата запустите **`proteus tui`** или `proteus --config codex tui`.
-`F1` открывает справку, `Ctrl+O` — историю проекта, `Ctrl+L` — выбор модели,
-`Ctrl+Q` завершает работу. [Клавиши и управление очередью](docs/guides/terminal.md).
+Команда использует нативный клиент `proteus-tui` из Linux-поставки. При отдельной
+сборке укажите его путь через `PROTEUS_TUI_CLIENT`.
+`proteus tui -c` продолжает последний чат проекта. Внутри чата `Ctrl+P` открывает
+команды, `Ctrl+X`, затем `L` — историю, `Ctrl+X`, затем `M` — модели.
+[Установка клиента, клавиши и очередь](docs/guides/terminal.md).
 `proteus` без запроса сохраняет построчный интерактивный режим.
 При разовом запросе полученный ответ печатается перед остановкой локального
 app-server; ошибка его завершения сохраняет ответ в stdout и ненулевой exit code.
@@ -225,7 +229,7 @@ Core, а разрешённые операции определяются кон
 После установки:
 
 В построчном REPL и приложении `/help` показывает общий каталог команд.
-В полноэкранном терминале он доступен через `Ctrl+P` или `/commands`. В него
+В полноэкранном терминале нажмите `Ctrl+P` или наберите `/`. В каталог Core
 входят `/status`, `/history`, `/clear`, `/usage`, `/model`, `/mode`, команды
 модулей и профиля. В приложении `/` открывает
 подсказки; `//текст` отправляет буквальный `/текст` агенту.

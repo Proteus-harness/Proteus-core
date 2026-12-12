@@ -491,16 +491,31 @@ python3 scripts/test_remember.py --proteus "${CARGO_TARGET_DIR:-target}/debug/pr
 ```sh
 ./scripts/test.py -p proteus-tui
 ./scripts/test.py -p proteus-core --test cli_dispatch
-python3 scripts/test_tui.py --proteus "${CARGO_TARGET_DIR:-target}/debug/proteus" \
-  --modules /path/to/Proteus/bin
+python3 scripts/test_tui.py --bin-dir /path/to/Proteus/bin
 ```
 
-Для последней команды нужны Linux, Python 3, `tmux` и собранные модули
+Для проверки отдельных сборок замените последнюю команду следующей.
+
+```sh
+python3 scripts/test_tui.py --proteus "${CARGO_TARGET_DIR:-target}/debug/proteus" \
+  --modules /path/to/Proteus/bin --client /path/to/proteus-tui
+```
+
+Для PTY-проверки нужны Linux, Python 3, `tmux`, `proteus`, нативный
+[`proteus-tui`](../guides/terminal.md) и собранные модули
 `proteus-session-storage-module`, `proteus-context-pack-module` и
-`proteus-coding-workflow-module` в указанном каталоге. Сценарий создаёт
-отдельные HOME, профиль, проект и сокет tmux. В реальном PTY проверяются
-поток модели-фикстуры на Python, отмена, вопросы и разрешения, очередь,
-выбор модели, повторное открытие чата, догрузка истории и восстановление
-`stty` при выходе, ошибке запуска и SIGTERM. В конце тем же бинарником
-проверяются разовая задача и построчный REPL. Учётные записи, сеть провайдера и графическая сессия
-не нужны.
+`proteus-coding-workflow-module`. Режим `--bin-dir` использует комплект из
+одного каталога и игнорирует внешний `PROTEUS_TUI_CLIENT`. При раздельной
+проверке можно задать эту переменную вместо `--client`.
+
+Сценарий создаёт временные HOME, профили, проекты и сокеты tmux. В настоящем
+PTY проверяются ввод и изменение размера окна, поток тестовой модели на Python,
+явный отказ и разрешение одного вызова, выбор ответа, очередь, отмена,
+модель и значение `reasoning.effort` в запросе к ней. Тест различает
+уточнение и отложенную задачу после отмены. В двух проектах одного профиля
+он проверяет переключатель «Все проекты» и каталог исполнения команды.
+Повторный запуск проверяет продолжение по идентификатору, по папке и через
+`-c`, навигацию по длинной истории и восстановление `stty` при выходе,
+ошибке и SIGTERM.
+Тем же бинарником проверяются разовая задача и построчный REPL. Достаточно
+локальной связи через loopback, учётные записи и графическая сессия не нужны.
