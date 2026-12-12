@@ -14,6 +14,8 @@ pub struct Live {
     channel: Option<String>,
     text: String,
     ordinal: usize,
+    /// The terminal event identifies the child, not its caller.
+    parents: std::collections::HashMap<String, String>,
     pub usage: Option<Value>,
 }
 
@@ -90,7 +92,10 @@ impl Live {
             Event::AssistantReasoningMessageCompleted { text, .. } => {
                 self.text(out, model, "reasoning", None, text)
             }
-            Event::ToolCallRequested { call, .. } => {
+            Event::ToolCallRequested {
+                call,
+                parent_call_id,
+            } => {
                 self.end_text(out);
                 let step = self.step(out, model);
                 let input = history::tool_input(&call.args);
@@ -107,11 +112,22 @@ impl Live {
                     "session.tool.called",
                     json!({"assistantMessageID":step,"id":id,"input":input,"executed":true}),
                 );
+                if let Some(parent) = parent_call_id {
+                    out.emit(
+                        "session.tool.progress",
+                        json!({"assistantMessageID":step, "id":id,
+                        "metadata":history::parent_metadata(parent)}),
+                    );
+                    self.parents.insert(id, parent.clone());
+                }
             }
             Event::ToolFinished { result } => {
                 let step = self.step(out, model);
                 let content = json!([{"type":"text","text":printable(&result.output)}]);
                 let mut body = json!({"assistantMessageID":step,"id":result.call_id.to_string(),"content":content,"executed":true});
+                if let Some(parent) = self.parents.remove(&result.call_id) {
+                    body["metadata"] = history::parent_metadata(&parent);
+                }
                 if result.ok {
                     out.emit("session.tool.success", body);
                 } else {
@@ -151,5 +167,67 @@ impl Live {
             );
         }
         self.ordinal = 0;
+        self.parents.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proteus_contracts::domain::{ToolCall, ToolResult};
+
+    #[test]
+    fn interleaved_results_keep_their_own_parent_during_delivery() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(32);
+        let out = Output {
+            id: "demo".into(),
+            location: Value::Null,
+            tx,
+            sequence: Default::default(),
+        };
+        let mut live = Live::default();
+        for (child, parent) in [("a", Some("left")), ("root", None), ("b", Some("right"))] {
+            live.apply(
+                &out,
+                &Value::Null,
+                &Event::ToolCallRequested {
+                    call: ToolCall::new(child, "read_file", json!({"path":"notes"})),
+                    parent_call_id: parent.map(str::to_owned),
+                },
+            );
+        }
+        for result in [
+            ToolResult::error("b".into(), "missing"),
+            ToolResult::ok("root".into(), "unrelated"),
+            ToolResult::ok("a".into(), "ok"),
+        ] {
+            live.apply(&out, &Value::Null, &Event::ToolFinished { result });
+        }
+        let mut observed = Vec::new();
+        while let Ok(bytes) = rx.try_recv() {
+            let item: Value =
+                serde_json::from_slice(bytes.strip_prefix(b"data: ").unwrap()).unwrap();
+            if matches!(
+                item["type"].as_str(),
+                Some("session.tool.progress" | "session.tool.success" | "session.tool.failed")
+            ) {
+                let data = &item["data"];
+                observed.push((
+                    data["id"].as_str().unwrap().to_owned(),
+                    data["metadata"]["proteus"]["parentCallId"].clone(),
+                ));
+            }
+        }
+        assert_eq!(
+            observed,
+            vec![
+                ("a".into(), json!("left")),
+                ("b".into(), json!("right")),
+                ("b".into(), json!("right")),
+                ("root".into(), Value::Null),
+                ("a".into(), json!("left"))
+            ]
+        );
+        assert!(live.parents.is_empty());
     }
 }

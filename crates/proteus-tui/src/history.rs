@@ -112,11 +112,15 @@ pub fn tool_input(input: &Value) -> Value {
     }
 }
 
+pub(crate) fn parent_metadata(parent: &str) -> Value {
+    json!({"proteus":{"parentCallId":parent}})
+}
+
 fn tool(row: &AppTranscriptTool, at: u64) -> Value {
     let args = tool_input(row.effective_args.as_ref().unwrap_or(&row.args));
     let result = printable(row.result.as_deref().unwrap_or_default());
     let mut time = json!({"created":at,"ran":at});
-    let state = match row.status.as_str() {
+    let mut state = match row.status.as_str() {
         "running" | "approved" | "waiting_approval" => {
             json!({"status":"running","input":args,"metadata":{}})
         }
@@ -129,6 +133,9 @@ fn tool(row: &AppTranscriptTool, at: u64) -> Value {
             json!({"status":"error","input":args,"error":error(if result.is_empty(){&row.status}else{&result})})
         }
     };
+    if let Some(parent) = &row.parent_call_id {
+        state["metadata"] = parent_metadata(parent);
+    }
     json!({"type":"tool","id":row.call_id,"name":row.name,"state":state,"time":time})
 }
 
@@ -181,6 +188,32 @@ fn message(sid: &str, index: usize, row: &AppTranscriptMessage, model: &Value) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nested_tools_keep_the_parent_separate_from_their_recorded_arguments() {
+        let mut row = AppTranscriptTool {
+            name: "read_file".into(),
+            call_id: "inner".into(),
+            parent_call_id: Some("outer".into()),
+            terminal: None,
+            args: json!({"path":"src/main.rs"}),
+            effective_args: None,
+            status: String::new(),
+            result: None,
+            metadata: Value::Null,
+        };
+        for status in ["running", "done", "failed"] {
+            row.status = status.into();
+            let part = tool(&row, 4);
+            assert_eq!(
+                part["state"]["metadata"]["proteus"]["parentCallId"],
+                "outer"
+            );
+            assert_eq!(part["state"]["input"], row.args);
+        }
+        row.parent_call_id = None;
+        assert!(tool(&row, 4)["state"]["metadata"].is_null());
+    }
+
     #[test]
     fn settled_turn_marker_stays_with_its_source_page() {
         let mut rows = Transcript::default();
