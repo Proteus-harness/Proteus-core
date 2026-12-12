@@ -190,6 +190,8 @@ fn rebase_preserves_partial_ack_and_reordered_pending_bindings() {
     let (_, rebased) = capture
         .rebase(&current, &proposed, &pending, false)
         .unwrap();
+    // Room for two carried results, not a second copy of the prefix.
+    assert_eq!(rebased.capacity(), rebased.len());
     assert_eq!(&rebased[..proposed.len()], &proposed);
     assert_eq!(
         &rebased[proposed.len()..],

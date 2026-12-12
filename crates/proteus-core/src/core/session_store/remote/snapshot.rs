@@ -220,18 +220,40 @@ pub(crate) struct RemoteValidatedRead {
     resume: StorageResumeState,
     prefix_history_fingerprints: Option<Vec<[u8; 32]>>,
 }
+
+enum DisplayPurpose {
+    Render,
+    LatestCandidate,
+}
+
 impl RemoteValidatedRead {
     pub(crate) fn open(store: RemoteSessionStore) -> Result<Self> {
         Self::validate(store, None, None).map(|(read, _)| read)
     }
     pub(crate) fn open_for_display(store: RemoteSessionStore) -> Result<Self> {
-        if let Some(read) = Self::open_projected_display(&store)? {
+        Self::display_read(store, DisplayPurpose::Render)
+    }
+
+    pub(super) fn open_for_latest_candidate(store: RemoteSessionStore) -> Result<Option<Self>> {
+        let read = Self::display_read(store, DisplayPurpose::LatestCandidate)?;
+        Ok((!read.history().is_empty()).then_some(read))
+    }
+
+    fn display_read(store: RemoteSessionStore, purpose: DisplayPurpose) -> Result<Self> {
+        if let Some(read) = Self::projected_display(&store, purpose)? {
             return Ok(read);
         }
         Self::validate(store, None, DisplayRecordWriter::new_for_replay()).map(|(read, _)| read)
     }
 
     pub(super) fn open_projected_display(store: &RemoteSessionStore) -> Result<Option<Self>> {
+        Self::projected_display(store, DisplayPurpose::Render)
+    }
+
+    fn projected_display(
+        store: &RemoteSessionStore,
+        purpose: DisplayPurpose,
+    ) -> Result<Option<Self>> {
         if !store.service.supports_display_projection() {
             return Ok(None);
         }
@@ -261,7 +283,11 @@ impl RemoteValidatedRead {
             display_records: None,
             display_only: true,
         };
-        if let Some(mut display) = DisplayRecordWriter::new_for_replay() {
+        // Only auto-selection discards an empty, validated conversation.
+        // An explicitly opened chat may still have displayable events.
+        let discard = matches!(purpose, DisplayPurpose::LatestCandidate)
+            && projection.state.conversation.messages.is_empty();
+        if !discard && let Some(mut display) = DisplayRecordWriter::new_for_replay() {
             #[cfg(feature = "memory-diagnostics")]
             let mut first_record = true;
             source.scan_display(|record| {

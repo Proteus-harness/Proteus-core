@@ -30,25 +30,48 @@ impl<'a> TurnUsage<'a> {
         }
     }
 
-    // Full replay normally consumes calls from the front. A committed
-    // suffix can start at the other end of a long ledger. Index only calls
-    // passed over, so each entry is visited at most once in either case.
-    fn request(&mut self, turn: TurnId, id: ExchangeId) -> Option<&'a ModelRequestUsage> {
+    // A root response can follow skipped child calls at either end of the
+    // ledger. Probe for its unique exchange from both ends, then index only
+    // the shorter skipped range. Each probe pair costs one consumed row;
+    // a missing exchange drains the remainder once, as before.
+    fn request(&mut self, id: ExchangeId) -> Option<&'a ModelRequestUsage> {
+        // The validated ledger has unique IDs. Neither edge can also be
+        // deferred, so ordered replay and a one-call suffix need no hash.
+        if let Some((request, rest)) = self.unread.split_first()
+            && request.exchange_id == id
+        {
+            self.unread = rest;
+            return Some(request);
+        }
+        if let Some((request, rest)) = self.unread.split_last()
+            && request.exchange_id == id
+        {
+            self.unread = rest;
+            return Some(request);
+        }
         if let Some(request) = self.deferred.remove(&id) {
             return Some(request);
         }
-        // Skip over concurrent child calls within a turn from the same
-        // side. Otherwise one child would index the rest of a long chat.
-        while let Some(front) = self.unread.first() {
-            let (request, rest) = if front.turn_id == Some(turn) {
-                self.unread.split_first()?
-            } else {
-                self.unread.split_last()?
-            };
-            self.unread = rest;
-            if request.exchange_id == id {
-                return Some(request);
+        let unread = std::mem::take(&mut self.unread);
+        for front in 1..unread.len().div_ceil(2) {
+            if unread[front].exchange_id == id {
+                self.unread = &unread[front + 1..];
+                self.defer(&unread[..front]);
+                return Some(&unread[front]);
             }
+            let back = unread.len() - 1 - front;
+            if unread[back].exchange_id == id {
+                self.unread = &unread[..back];
+                self.defer(&unread[back + 1..]);
+                return Some(&unread[back]);
+            }
+        }
+        self.defer(unread);
+        None
+    }
+
+    fn defer(&mut self, skipped: &'a [ModelRequestUsage]) {
+        for request in skipped {
             if request.origin == ModelCallOrigin::Direct
                 && request.status == ModelUsageStatus::Completed
                 && request.turn_id.is_some()
@@ -56,7 +79,6 @@ impl<'a> TurnUsage<'a> {
                 self.deferred.insert(request.exchange_id, request);
             }
         }
-        None
     }
 
     /// Called only for the verified root thread, on the final rendering pass.
@@ -78,7 +100,7 @@ impl<'a> TurnUsage<'a> {
             self.turns.clear();
         }
         if let JournalEntry::ModelResponseRecorded(response) = entry
-            && let Some(request) = self.request(turn, response.exchange_id)
+            && let Some(request) = self.request(response.exchange_id)
             && request.turn_id == Some(turn)
             && request.origin == ModelCallOrigin::Direct
             && request.status == ModelUsageStatus::Completed

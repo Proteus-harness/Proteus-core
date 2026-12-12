@@ -105,8 +105,13 @@ impl PreparedSession {
         // A bounded tail may omit even the newest mutation. Confirm emptiness
         // before skipping this candidate and keep the validated read for startup.
         drop(self.history);
-        let validated = Self::validate_display(self.store)?;
-        Ok((validated.message_count() > 0).then_some(validated))
+        let store = self.store;
+        Ok(
+            RemoteValidatedRead::open_for_latest_candidate(store.clone())?.map(|read| Self {
+                store,
+                history: PreparedHistory::Validated(read),
+            }),
+        )
     }
 
     #[cfg(test)]

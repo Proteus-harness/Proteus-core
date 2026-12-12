@@ -124,9 +124,11 @@ pub async fn replay_prompt(
             session_dir.display()
         )
     })?;
-    let projection = store.load_projection()?;
-    let exchange = select_exchange(&projection.records, options.exchange_id)?;
-    let request_hosted_tools = hosted_tool_names(&exchange.request);
+    // Consume the validated projection before waiting on the adapter. Only the
+    // selected request goes to the model; the report needs its identity and outcome.
+    let (request, exchange) =
+        select_exchange(store.load_projection()?.records, options.exchange_id)?;
+    let request_hosted_tools = hosted_tool_names(&request);
     if !request_hosted_tools.is_empty() && !options.allow_hosted_tools {
         bail!(
             "model exchange {} includes provider-hosted tools [{}]; prompt replay is disabled by default because the provider may perform external side effects; rerun with --allow-hosted-tools to send the saved canonical request unchanged",
@@ -136,9 +138,8 @@ pub async fn replay_prompt(
     }
 
     let replay_adapter = model.id().into_owned();
-    let replay_model = exchange.request.model.clone();
     let started = Instant::now();
-    let replay_outcome = match invoke_model(model, exchange.request.clone()).await {
+    let replay_outcome = match invoke_model(model, request).await {
         Ok(response) => ModelResponseOutcome::Response { response },
         Err(error) => ModelResponseOutcome::Error {
             failure: crate::model_standard::ModelFailure::from_error(&error),
@@ -150,7 +151,6 @@ pub async fn replay_prompt(
         store.journal_path(),
         store.session_id(),
         exchange,
-        replay_model,
         replay_adapter,
         replay_outcome,
         request_hosted_tools,
@@ -164,7 +164,7 @@ struct RecordedExchange {
     execution_id: ExecutionId,
     thread_id: Option<ThreadId>,
     turn_id: Option<TurnId>,
-    request: CanonicalModelRequest,
+    model: ModelRef,
     outcome: ModelResponseOutcome,
 }
 
@@ -177,13 +177,13 @@ struct PendingExchange {
 }
 
 fn select_exchange(
-    records: &[crate::core::JournalRecord],
+    records: Vec<crate::core::JournalRecord>,
     requested_id: Option<ExchangeId>,
-) -> Result<RecordedExchange> {
+) -> Result<(CanonicalModelRequest, RecordedExchange)> {
     let mut requests = Vec::new();
     let mut outcomes = HashMap::new();
     for record in records {
-        match &record.entry {
+        match record.entry {
             JournalEntry::ModelRequestRecorded(recorded) => {
                 let execution_id = record.execution_id.ok_or_else(|| {
                     anyhow!(
@@ -196,11 +196,11 @@ fn select_exchange(
                     execution_id,
                     thread_id: record.thread_id,
                     turn_id: record.turn_id,
-                    request: recorded.request.clone(),
+                    request: recorded.request,
                 });
             }
             JournalEntry::ModelResponseRecorded(recorded) => {
-                outcomes.insert(recorded.exchange_id, recorded.outcome.clone());
+                outcomes.insert(recorded.exchange_id, recorded.outcome);
             }
             _ => {}
         }
@@ -209,24 +209,24 @@ fn select_exchange(
     if requests.is_empty() {
         bail!("canonical session journal contains no model exchanges");
     }
-    let available = available_exchange_ids(&requests, &outcomes);
-    let selected = match requested_id {
+    let available = || available_exchange_ids(&requests, &outcomes);
+    let index = match requested_id {
         Some(exchange_id) => requests
-            .into_iter()
-            .find(|exchange| exchange.exchange_id == exchange_id)
+            .iter()
+            .position(|exchange| exchange.exchange_id == exchange_id)
             .ok_or_else(|| {
                 anyhow!(
-                    "model exchange {exchange_id} was not found; available exchange IDs: {available}"
+                    "model exchange {exchange_id} was not found; available exchange IDs: {}",
+                    available()
                 )
             })?,
-        None if requests.len() == 1 => requests
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow!("canonical session journal contains no model exchanges"))?,
+        None if requests.len() == 1 => 0,
         None => bail!(
-            "canonical session journal contains multiple model exchanges; pass --exchange-id <id>; available exchange IDs: {available}"
+            "canonical session journal contains multiple model exchanges; pass --exchange-id <id>; available exchange IDs: {}",
+            available()
         ),
     };
+    let selected = requests.swap_remove(index);
     let outcome = outcomes.remove(&selected.exchange_id).ok_or_else(|| {
         anyhow!(
             "model exchange {} is incomplete: model_request_recorded has no model_response_recorded",
@@ -234,14 +234,15 @@ fn select_exchange(
         )
     })?;
 
-    Ok(RecordedExchange {
+    let exchange = RecordedExchange {
         exchange_id: selected.exchange_id,
         execution_id: selected.execution_id,
         thread_id: selected.thread_id,
         turn_id: selected.turn_id,
-        request: selected.request,
+        model: selected.request.model.clone(),
         outcome,
-    })
+    };
+    Ok((selected.request, exchange))
 }
 
 fn available_exchange_ids(
@@ -289,7 +290,6 @@ fn build_report(
     journal_path: PathBuf,
     session_id: SessionId,
     exchange: RecordedExchange,
-    replay_model: ModelRef,
     replay_adapter: String,
     replay_outcome: ModelResponseOutcome,
     request_hosted_tools: Vec<String>,
@@ -319,8 +319,8 @@ fn build_report(
             turn_id: exchange.turn_id,
             exchange_id: exchange.exchange_id,
         },
-        recorded_model: exchange.request.model,
-        replay_model,
+        recorded_model: exchange.model.clone(),
+        replay_model: exchange.model,
         replay_adapter,
         recorded_outcome: outcome_summary(&exchange.outcome, recorded_text),
         replay_outcome: outcome_summary(&replay_outcome, replay_text),

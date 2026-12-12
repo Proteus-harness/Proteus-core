@@ -370,6 +370,71 @@ async fn latest_http_confirms_empty_preview_before_skipping_a_session() {
 }
 
 #[tokio::test]
+async fn latest_http_releases_a_verified_empty_chat_without_reading_its_display_pages() {
+    use crate::contracts::{
+        SessionStorage, SessionStorageRequest as Request, SessionStorageResponse as Response,
+    };
+    use std::sync::Mutex;
+
+    struct Observed {
+        inner: crate::core::StorageService,
+        reads: Mutex<Vec<&'static str>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionStorage for Observed {
+        fn supports_display_tail(&self) -> bool {
+            true
+        }
+
+        fn supports_display_projection(&self) -> bool {
+            true
+        }
+
+        async fn execute(&self, request: Request) -> Result<Response> {
+            self.inner.execute(request).await
+        }
+
+        fn execute_blocking(&self, request: Request) -> Result<Response> {
+            let step = match &request {
+                Request::ReadDisplayTail { .. } => "tail",
+                Request::OpenDisplaySnapshot { .. } => "verify",
+                Request::ReleaseSnapshot { .. } => "release",
+                Request::ReadDisplayRecords { .. }
+                | Request::OpenSnapshot { .. }
+                | Request::ReadRecords { .. }
+                | Request::AcquireWriter { .. } => panic!("unexpected work for a cleared chat"),
+                _ => return self.inner.execute_blocking(request),
+            };
+            let response = self.inner.execute_blocking(request)?;
+            self.reads.lock().unwrap().push(step);
+            Ok(response)
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let store = saved_startup_store(root.path(), workspace.path(), "before clear").await;
+    store.clear_history(new_thread_id()).await.unwrap();
+    let service = Arc::new(Observed {
+        inner: store.storage_service(),
+        reads: Mutex::default(),
+    });
+    let latest = crate::core::prepare_latest_workspace_session(
+        service.clone(),
+        root.path(),
+        workspace.path(),
+        true,
+    )
+    .unwrap();
+    assert!(latest.is_none());
+    assert_eq!(
+        *service.reads.lock().unwrap(),
+        ["tail", "verify", "release"]
+    );
+}
+
+#[tokio::test]
 async fn http_resume_exposes_preview_while_strict_history_is_blocked() {
     use crate::contracts::{
         SessionStorage, SessionStorageRequest as Request, SessionStorageResponse as Response,

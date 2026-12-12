@@ -39,7 +39,6 @@ impl HistoryCapture {
         compacted: bool,
     ) -> Result<(Self, Vec<CanonicalMessage>)> {
         let mut next = Self::new(proposed, bindings)?;
-        let mut history = proposed.to_vec();
         // new() has already rejected duplicate call IDs. Borrow this checkpoint's
         // bindings only; the ordered calls vector remains the result authority.
         let bindings_by_call = bindings
@@ -55,32 +54,52 @@ impl HistoryCapture {
             }
         }
         if compacted || proposed.starts_with(current) {
-            return Ok((next, history));
+            return Ok((next, proposed.to_vec()));
         }
         let recorded = self.calls.iter().filter(|(_, recorded)| *recorded).count();
         ensure!(
             self.base + recorded == current.len() && proposed.starts_with(&current[..self.base]),
             "checkpoint discarded committed history without a new compaction"
         );
-        let mut proposed_by_id = HashMap::new();
+        // Only recorded results can be carried across the checkpoint. Index
+        // the smaller side, keeping the first proposed row even for repeated IDs.
+        let suffix = &current[self.base..];
+        let keys = if suffix.len() < proposed.len() {
+            suffix
+        } else {
+            proposed
+        };
+        let mut proposed_by_id: HashMap<_, _> =
+            keys.iter().map(|message| (message.id, None)).collect();
         for message in proposed {
-            // Preserve iter().find()'s first match even for repeated message IDs.
-            proposed_by_id.entry(message.id).or_insert(message);
+            if let Some(slot) = proposed_by_id.get_mut(&message.id) {
+                slot.get_or_insert(message);
+            }
         }
+        let accepted =
+            |message: &CanonicalMessage| proposed_by_id.get(&message.id).copied().flatten();
+        // Reserve space before copying the prefix: one pending result should
+        // not double the retained capacity of the entire conversation.
+        let carry = suffix
+            .iter()
+            .filter(|message| accepted(message).is_none())
+            .count();
+        let mut history = Vec::with_capacity(proposed.len() + carry);
+        history.extend_from_slice(proposed);
         for ((binding, _), message) in self
             .calls
             .iter()
             .filter(|(_, recorded)| *recorded)
-            .zip(&current[self.base..])
+            .zip(suffix)
         {
             // An earlier ACK can already have delivered some results to the
             // workflow while other calls settle before this checkpoint. Those
             // acknowledged messages are now part of the proposed prefix; only
             // the still-pending suffix needs to be carried over. Keep exact
             // canonical identities and payloads rather than synthesizing them.
-            if let Some(accepted) = proposed_by_id.get(&message.id) {
+            if let Some(accepted) = accepted(message) {
                 ensure!(
-                    *accepted == message,
+                    accepted == message,
                     "checkpoint changed a committed tool result"
                 );
                 continue;
