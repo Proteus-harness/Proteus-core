@@ -16,7 +16,8 @@ USAGE_FIELDS = ("input_tokens", "output_tokens", "cached_input_tokens",
 
 
 def measure(session):
-    requests, responses, calls = {}, {}, {}
+    requests, responses, calls = {}, set(), {}
+    usage_rows, usage_error = [], None
     spec_hashes = collections.defaultdict(set)
     tools_by_owner = collections.Counter()
     tool_names = collections.Counter()
@@ -51,10 +52,18 @@ def measure(session):
             if identity not in requests or identity in responses:
                 raise ValueError("canonical model response ownership mismatch")
             outcome = payload["outcome"]
-            responses[identity] = outcome
+            responses.add(identity)
             if outcome["status"] != "response":
                 failures.append({"kind": "model", "exchange_id": identity,
                                  "failure": outcome.get("failure")})
+            elif usage_error is None:
+                # Keep only token counts, but let journal and ownership errors
+                # take precedence over malformed responses as before.
+                try:
+                    usage_rows.append(outcome["response"].get("usage"))
+                except (KeyError, AttributeError) as error:
+                    usage_error = error.with_traceback(None)
+            del outcome, payload, record
         elif kind == "tool_call_recorded" and payload["phase"]["phase"] == "requested":
             call = payload["call"]
             if call["id"] in calls:
@@ -74,15 +83,15 @@ def measure(session):
         elif kind == "history_mutated" and payload.get("compaction"):
             compactions += 1
 
-    usage_rows = [outcome["response"].get("usage") for outcome in responses.values()
-                  if outcome["status"] == "response"]
+    if usage_error is not None:
+        raise usage_error
     usage, reported_sums = {}, {}
     known = {}
     for field in USAGE_FIELDS:
         values = [row[field] for row in usage_rows if row is not None and row.get(field) is not None]
         known[field] = len(values)
         reported_sums[field] = sum(values) if values else None
-        usage[field] = sum(values) if values and len(values) == len(requests) else None
+        usage[field] = reported_sums[field] if len(values) == len(requests) else None
     input_tokens = usage["input_tokens"]
     cached = usage["cached_input_tokens"]
     usage["uncached_input_tokens"] = (

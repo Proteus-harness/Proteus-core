@@ -284,6 +284,12 @@ impl<T> Drop for OwnedInput<T> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owned_workflow_input_drops_during_gated_broker_admission() {
+    for event_driven in [true, false] {
+        assert_owned_input_drops_before_admission(event_driven).await;
+    }
+}
+
+async fn assert_owned_input_drops_before_admission(event_driven: bool) {
     let workspace = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let client = client(
@@ -324,6 +330,16 @@ async fn owned_workflow_input_drops_during_gated_broker_admission() {
     // The inert context fixture echoes the request; no workflow is executed.
     // Spawn also exercises Send of the owning invocation future.
     let mut invocation = tokio::spawn(async move {
+        if !event_driven {
+            return client
+                .invoke_with_dispatcher_and_cancel_check::<_, Value, _>(
+                    PROCESS_CONTEXT_BUILD_METHOD,
+                    parameters,
+                    Arc::new(NoAsyncHostRequests),
+                    || false,
+                )
+                .await;
+        }
         client
             .invoke_with_dispatcher_and_cancellation::<_, Value>(
                 PROCESS_CONTEXT_BUILD_METHOD,

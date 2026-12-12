@@ -63,19 +63,22 @@ fn project_tool(config: &AppConfig, source: &ToolSource, spec: Cow<'_, ToolSpec>
 
 pub(crate) fn missing_enabled_tool_messages<'a>(
     config: &'a AppConfig,
-    tool_names: impl Iterator<Item = &'a str>,
+    mut tool_names: impl Iterator<Item = &'a str>,
 ) -> impl Iterator<Item = String> + 'a {
-    let enabled = config
+    let mut missing = config
         .tools
         .enabled
         .iter()
         .map(String::as_str)
         .collect::<BTreeSet<_>>();
-    let known = tool_names.collect::<BTreeSet<_>>();
-    enabled.into_iter().filter_map(move |name| {
-        (!known.contains(name))
-            .then(|| format!("tools.enabled contains {name}, but no registered tool provides it"))
-    })
+    while !missing.is_empty()
+        && let Some(name) = tool_names.next()
+    {
+        missing.remove(name);
+    }
+    missing
+        .into_iter()
+        .map(|name| format!("tools.enabled contains {name}, but no registered tool provides it"))
 }
 
 fn tool_enabled(config: &AppConfig, source: &ToolSource, name: &str) -> bool {

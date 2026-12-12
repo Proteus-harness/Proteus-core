@@ -40,6 +40,12 @@ pub(super) fn transcript_messages_owned(
     let mut transcript = TranscriptRows::default();
     for mut message in messages {
         if let [part] = message.parts.as_mut_slice()
+            && let ContentPart::ToolResult { result } = &mut part.payload
+        {
+            append_owned_transcript_tool_result(&mut transcript, result, None);
+            continue;
+        }
+        if let [part] = message.parts.as_mut_slice()
             && let ContentPart::Text { text } = &mut part.payload
             && text.len() == text.capacity()
         {

@@ -213,6 +213,37 @@ fn response(text: &str) -> CanonicalModelResponse {
     )
 }
 
+#[tokio::test]
+async fn recorded_terminal_releases_adapter_without_an_extra_poll() {
+    for terminal in [
+        ModelStreamEvent::Response {
+            response: response("ok"),
+        },
+        ModelStreamEvent::Error {
+            failure: crate::model_standard::ModelFailure::other("stopped"),
+        },
+    ] {
+        let owner = Arc::new(());
+        let held = Arc::downgrade(&owner);
+        let events = stream::iter([Ok(terminal.clone())]).inspect(move |_| {
+            let _ = &owner;
+        });
+        let mut recorded = bound_recording_stream(
+            Box::pin(events),
+            CompletedMessageProgress::new(&request("model", "test")),
+            Arc::new(NoopExecutionRecorder),
+            new_exchange_id(),
+            CancellationToken::new(),
+            None,
+            0,
+        )
+        .into_inner();
+        assert_eq!(recorded.next().await.unwrap().unwrap(), terminal);
+        assert!(held.upgrade().is_none());
+        assert!(recorded.next().await.is_none());
+    }
+}
+
 fn response_text(response: &CanonicalModelResponse) -> &str {
     match &response.messages[0].parts[0].payload {
         ContentPart::Text { text } => text,

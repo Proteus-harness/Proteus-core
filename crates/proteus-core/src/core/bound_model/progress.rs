@@ -149,23 +149,19 @@ impl CompletedMessageProgress {
     /// Accepted completed items are authoritative. Terminal output must retain
     /// their order/content; reuse their canonical part identities after parsing.
     pub(super) fn reconcile_response(
-        &self,
-        response: &mut crate::model_standard::CanonicalModelResponse,
+        &mut self,
+        response: &mut CanonicalModelResponse,
     ) -> Result<()> {
         if response.messages.len() < self.messages.len() {
             bail!("terminal response omitted completed model messages");
         }
-        for (accepted, terminal) in self.messages.iter().zip(&mut response.messages) {
+        for (accepted, terminal) in self.messages.iter().zip(&response.messages) {
             if accepted.id != terminal.id || !same_message_ignoring_part_ids(accepted, terminal) {
                 bail!(
                     "terminal response changed completed model message {}",
                     accepted.id
                 );
             }
-            *terminal = accepted.clone();
-        }
-        if response.messages.len() == self.messages.len() {
-            return Ok(());
         }
         // A provider may omit MessageCompleted entirely, or add a suffix only
         // at terminal time. Apply identical history-safe invariants without
@@ -182,13 +178,19 @@ impl CompletedMessageProgress {
             suffix.ids.parts.extend(ids.parts);
             suffix.ids.calls.extend(ids.calls);
         }
+        drop(suffix);
+        // Validate the exact accepted messages (not merely equal JSON or paths).
+        // Restore them on rejection so only streamed progress enters the failure.
+        let count = self.messages.len();
+        self.messages
+            .swap_with_slice(&mut response.messages[..count]);
+        if let Err(error) = self.response_validation.validate_response(response) {
+            self.messages
+                .swap_with_slice(&mut response.messages[..count]);
+            return Err(anyhow::Error::msg(error));
+        }
+        self.messages.clear();
         Ok(())
-    }
-
-    pub(super) fn validate_response(&self, response: &CanonicalModelResponse) -> Result<()> {
-        self.response_validation
-            .validate_response(response)
-            .map_err(anyhow::Error::msg)
     }
 
     pub(super) fn attach_to_failure(mut self, mut failure: ModelFailure) -> ModelFailure {

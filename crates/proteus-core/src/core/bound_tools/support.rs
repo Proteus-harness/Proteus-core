@@ -34,7 +34,7 @@ pub(super) fn truncate_utf8(value: String, max_bytes: usize, kind: &str) -> (Str
         let notice = truncation_notice(kind, head.len() + tail.len(), original_bytes);
         let combined_len = head.len() + notice.len() + tail.len();
         if combined_len <= max_bytes {
-            return (format!("{head}{notice}{tail}"), true, original_bytes);
+            return ([head, &notice, tail].concat(), true, original_bytes);
         }
         if content_limit == 0 {
             return (

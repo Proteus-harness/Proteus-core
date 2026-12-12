@@ -286,3 +286,35 @@ fn rebasing_preserves_exact_results_and_bindings_in_call_order() {
     assert_eq!(drained, rebased);
     assert!(capture.rebase(&rebased, &[], &[], false).is_err());
 }
+
+#[test]
+fn late_results_leave_room_for_the_reply_without_doubling_history() {
+    let calls = ["a", "b", "c"].map(|id| ToolCall::new(id, "probe", json!({})));
+    let mut prefix = call_history(&calls);
+    let bindings = calls.map(WorkflowToolResultBinding::new);
+    let mut capture = HistoryCapture::new(&prefix, &bindings).unwrap();
+    let mut history = prefix.clone();
+    capture
+        .record(&mut history, &ToolResult::ok("c".into(), "carried"))
+        .unwrap();
+    prefix.push(CanonicalMessage::text(MessageRole::Assistant, "later"));
+    let (mut next, mut rebased) = capture.rebase(&history, &prefix, &bindings, false).unwrap();
+    // An unrelated append does not finish either pending call.
+    rebased.push(CanonicalMessage::text(MessageRole::User, "other"));
+    rebased.shrink_to_fit();
+    let final_len = rebased.len() + 3;
+    for id in ["b", "a"] {
+        assert_eq!(
+            next.record_at(&mut rebased, &ToolResult::ok(id.into(), id))
+                .unwrap(),
+            Some(prefix.len())
+        );
+        assert_eq!(rebased.capacity(), final_len);
+    }
+    rebased.push(CanonicalMessage::text(MessageRole::Assistant, "reply"));
+    assert_eq!(rebased.len(), final_len);
+    assert_eq!(rebased.capacity(), final_len);
+    for (message, binding) in rebased[prefix.len()..].iter().zip(&bindings) {
+        assert_eq!(message.id, binding.message_id);
+    }
+}

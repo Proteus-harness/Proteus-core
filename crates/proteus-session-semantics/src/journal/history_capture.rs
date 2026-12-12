@@ -247,15 +247,29 @@ impl HistoryCapture {
             .iter()
             .filter(|(_, recorded)| *recorded)
             .count();
-        let (binding, recorded) = &mut self.calls[index];
+        let (binding, recorded) = &self.calls[index];
         ensure!(!*recorded, "checkpoint received a duplicate tool result");
         ensure!(
             self.base + offset <= history.len(),
             "checkpoint history suffix was lost"
         );
         let position = self.base + offset;
+        if history.len() == history.capacity() {
+            // A result can arrive after rebase or an unrelated append. Count
+            // pending bindings, not rows, and keep normal growth for large batches.
+            let pending = self
+                .calls
+                .iter()
+                .filter(|(_, done)| !*done)
+                .take(history.len())
+                .count();
+            if pending < history.len() {
+                // Leave one slot for the following assistant message.
+                history.reserve_exact(pending + 1);
+            }
+        }
         history.insert(position, message(binding));
-        *recorded = true;
+        self.calls[index].1 = true;
         Ok(Some(position))
     }
 }

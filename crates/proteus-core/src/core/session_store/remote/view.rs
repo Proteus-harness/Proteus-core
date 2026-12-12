@@ -542,15 +542,25 @@ impl RemoteSessionStore {
 fn display_prefix(
     snapshot: &mut RemoteJournalSnapshot,
     history: &[crate::model_standard::CanonicalMessage],
-    mut fingerprints: Vec<[u8; 32]>,
+    fingerprints: Vec<[u8; 32]>,
 ) -> Result<PrefixIdentities> {
     let mut prefix = snapshot.scan_display_prefix()?;
+    prefix.history = history_fingerprints(history, fingerprints)?;
+    Ok(prefix)
+}
+
+fn history_fingerprints(
+    history: &[crate::model_standard::CanonicalMessage],
+    mut fingerprints: Vec<[u8; 32]>,
+) -> Result<Vec<[u8; 32]>> {
     // Reuse storage, never previous digest values. Even an accepted append
     // is fingerprinted against the final canonical messages.
     fingerprints.clear();
+    // One digest per validated row, including mixed and non-paged histories.
+    // If the reservation fails, fall back to the usual push growth.
+    let _ = fingerprints.try_reserve_exact(history.len());
     for message in history {
         fingerprints.push(crate::core::history_message_sha256(message)?);
     }
-    prefix.history = fingerprints;
-    Ok(prefix)
+    Ok(fingerprints)
 }

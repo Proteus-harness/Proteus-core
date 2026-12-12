@@ -291,19 +291,42 @@ pub(super) fn refresh_committed_history(
             for index in changed {
                 std::mem::swap(&mut history[index], &mut durable[index]);
             }
-            history.extend(durable.into_iter().skip(count));
+            // If the tail would grow the live buffer, reuse the complete
+            // response instead. Only take it if tail plus slack is smaller
+            // than the prefix, so a large response cannot inflate the reserve.
+            if durable.len() > history.capacity() && durable.capacity() - count < count {
+                durable[..count].swap_with_slice(history);
+                *history = durable;
+            } else {
+                history.extend(durable.into_iter().skip(count));
+            }
             return Ok(());
         }
     }
     // Keep the last live index per ID even when rows are reordered or repeated.
-    let mut originals = std::collections::HashMap::with_capacity(count);
-    for (index, row) in history.iter().enumerate() {
-        originals.insert(row.id, index);
+    let mut originals = std::collections::HashMap::new();
+    if durable.len() <= count / 2 {
+        // Compaction can discard almost the entire history. Index only IDs
+        // still needed, using the end of the live slice for unmatched rows.
+        originals.reserve(durable.len());
+        originals.extend(durable.iter().map(|row| (row.id, count)));
+        for (index, row) in history.iter().enumerate() {
+            if let Some(source) = originals.get_mut(&row.id) {
+                *source = index;
+            }
+        }
+    } else {
+        originals.reserve(count);
+        for (index, row) in history.iter().enumerate() {
+            originals.insert(row.id, index);
+        }
     }
     // Each batch gets (offset within the live batch, destination in durable).
     let mut targets = vec![Vec::new(); count.div_ceil(BATCH)];
     for (index, row) in durable.iter().enumerate() {
-        if let Some(&source) = originals.get(&row.id) {
+        if let Some(&source) = originals.get(&row.id)
+            && source < count
+        {
             targets[source / BATCH].push((source % BATCH, index));
         }
     }
@@ -382,6 +405,30 @@ mod tests {
         replacement.metadata = serde_json::json!({"checkpoint": "shorter"});
         refresh_committed_history(&mut history, vec![replacement.clone()]).unwrap();
         assert_eq!(history, vec![replacement]);
+    }
+
+    #[test]
+    fn growing_refresh_keeps_live_values_in_the_committed_buffer() {
+        let mut history: Vec<_> = (0..17)
+            .map(|_| CanonicalMessage::text(MessageRole::Assistant, "live"))
+            .collect();
+        history[0].metadata = serde_json::json!({"secret": "live-only"});
+        let mut durable = crate::core::session_journal::redacted_history(&history).unwrap();
+        durable[16].name = Some("changed checkpoint".into());
+        durable.push(CanonicalMessage::text(MessageRole::Assistant, "new"));
+        durable.shrink_to_fit();
+        let rows = durable.as_ptr();
+        let live = history[0].parts.as_ptr();
+        let changed = durable[16].parts.as_ptr();
+        let tail = durable[17].parts.as_ptr();
+
+        refresh_committed_history(&mut history, durable).unwrap();
+        assert_eq!(history.as_ptr(), rows);
+        assert_eq!(history[0].parts.as_ptr(), live);
+        assert_eq!(history[0].metadata["secret"], "live-only");
+        assert_eq!(history[16].parts.as_ptr(), changed);
+        assert_eq!(history[16].name.as_deref(), Some("changed checkpoint"));
+        assert_eq!(history[17].parts.as_ptr(), tail);
     }
 
     #[test]

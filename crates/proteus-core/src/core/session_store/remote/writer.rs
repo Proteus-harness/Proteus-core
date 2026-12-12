@@ -722,18 +722,33 @@ impl RemoteSessionStore {
             Box::pin(async move {
                 ensure!(!writer.retired, "session writer has been retired");
                 let operation_id = uuid::Uuid::new_v4();
-                if writer.lease.is_none()
-                    && let Some(pending) = &mut writer.draft_metadata
-                {
-                    // The request's validation applies to buffered and persisted data alike.
-                    Request::CompareExchangeSessionMetadata {
+                // Only an ordinary reservation needs its first writer to
+                // materialize the session. Drafts and resumed stores share
+                // the same lease-free request.
+                if writer.lease.is_none() && (writer.draft_metadata.is_some() || !reserved) {
+                    let request = Request::CompareExchangeSessionMetadata {
                         session: writer.session.clone(),
                         operation_id,
-                        key: key.clone(),
-                        expected_etag: expected_etag.clone(),
-                        value: value.clone(),
-                    }
-                    .validate()?;
+                        key,
+                        expected_etag,
+                        value,
+                    };
+                    let Some(pending) = &mut writer.draft_metadata else {
+                        return RemoteWriter::write_metadata_request(&writer.service, request)
+                            .await;
+                    };
+                    request.validate()?;
+                    let Request::CompareExchangeSessionMetadata {
+                        session,
+                        key,
+                        expected_etag,
+                        value,
+                        ..
+                    } = request
+                    else {
+                        unreachable!("request is always a session metadata update");
+                    };
+                    drop(session);
                     let actual = pending.get(&key).map(|draft| &draft.document.etag);
                     ensure!(actual == expected_etag.as_ref(), "metadata etag conflict");
                     let document = value.map(|value| StorageMetadataDocument {
@@ -752,21 +767,6 @@ impl RemoteSessionStore {
                         pending.remove(&key);
                     }
                     return Ok(document);
-                }
-                // An ordinary reservation still needs its first writer to
-                // materialize the session. Resumed stores already exist.
-                if writer.lease.is_none() && !reserved {
-                    return RemoteWriter::write_metadata_request(
-                        &writer.service,
-                        Request::CompareExchangeSessionMetadata {
-                            session: writer.session.clone(),
-                            operation_id,
-                            key,
-                            expected_etag,
-                            value,
-                        },
-                    )
-                    .await;
                 }
                 let lease = writer.acquire().await?;
                 // A CAS prepared just before the first write can still name the

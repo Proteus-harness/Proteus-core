@@ -225,7 +225,74 @@ pub struct ProcessHookResponse {
 }
 
 pub fn apply_hook_response(event: &HookEvent, response: &HookResponse) -> Result<HookEvent> {
+    // The previous selection is only a validation boundary. Do not copy its
+    // schemas into a scratch event just to replace them with the response.
+    if let (
+        HookEvent::BeforeToolSelection { input, output },
+        HookResponse::ToolSelection { output: candidate },
+    ) = (event, response)
+    {
+        validate_tool_selection(input, output, candidate)?;
+        return Ok(HookEvent::BeforeToolSelection {
+            input: input.clone(),
+            output: candidate.clone(),
+        });
+    }
+    if let (
+        HookEvent::BeforeModel { origin, request },
+        HookResponse::ModelContext {
+            messages,
+            instructions,
+        },
+    ) = (event, response)
+    {
+        validate_model_context(&request.messages, messages)?;
+        // The caller still owns the original event. Copy only the parts of
+        // the request that survive this context replacement.
+        return Ok(HookEvent::BeforeModel {
+            origin: *origin,
+            request: CanonicalModelRequest {
+                operation: request.operation,
+                model: request.model.clone(),
+                instructions: instructions.clone(),
+                messages: messages.clone(),
+                tools: request.tools.clone(),
+                tool_choice: request.tool_choice.clone(),
+                response_format: request.response_format.clone(),
+                sampling: request.sampling.clone(),
+                reasoning: request.reasoning.clone(),
+                limits: request.limits.clone(),
+                cache: request.cache.clone(),
+                client_metadata: request.client_metadata.clone(),
+                metadata: request.metadata.clone(),
+            },
+        });
+    }
     apply_hook_response_owned(event.clone(), response)
+}
+
+fn validate_tool_selection(
+    input: &super::ToolSelectionInput,
+    current: &super::ToolSelectionOutput,
+    candidate: &super::ToolSelectionOutput,
+) -> Result<()> {
+    candidate.validate_against(&input.candidates)?;
+    candidate.validate_against(&current.tools)
+}
+
+/// Check a borrowed event without constructing a replacement for the two
+/// responses that must also respect the original hook-chain input.
+pub fn validate_hook_response(event: &HookEvent, response: &HookResponse) -> Result<()> {
+    match (event, response) {
+        (
+            HookEvent::BeforeToolSelection { input, output },
+            HookResponse::ToolSelection { output: candidate },
+        ) => validate_tool_selection(input, output, candidate),
+        (HookEvent::BeforeModel { request, .. }, HookResponse::ModelContext { messages, .. }) => {
+            validate_model_context(&request.messages, messages)
+        }
+        _ => validate_hook_response_owned(event.clone(), response),
+    }
 }
 
 /// Apply and validate a response when the input event is already owned.
@@ -251,8 +318,7 @@ fn apply_or_validate_hook_response(
             HookEvent::BeforeToolSelection { input, output },
             HookResponse::ToolSelection { output: candidate },
         ) => {
-            candidate.validate_against(&input.candidates)?;
-            candidate.validate_against(&output.tools)?;
+            validate_tool_selection(input, output, candidate)?;
             *output = candidate.clone();
         }
         (

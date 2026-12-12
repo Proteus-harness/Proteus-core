@@ -100,13 +100,14 @@ impl ProcessExportClient {
         self.decode(method, terminal)
     }
 
-    pub async fn invoke_with_dispatcher_and_cancel_check<P, R, F>(
+    /// Owned parameters are released after encoding, before broker admission.
+    pub fn invoke_with_dispatcher_and_cancel_check<P, R, F>(
         &self,
         method: &str,
-        params: &P,
+        params: P,
         dispatcher: Arc<dyn AsyncHostRequestDispatcher>,
         is_cancelled: F,
-    ) -> Result<R>
+    ) -> impl Future<Output = Result<R>>
     where
         P: Serialize,
         R: DeserializeOwned,
@@ -121,7 +122,6 @@ impl ProcessExportClient {
                 poll: None,
             },
         )
-        .await
     }
 
     /// Reuse the invocation's token rather than waking periodically to poll it.

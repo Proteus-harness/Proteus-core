@@ -68,8 +68,46 @@ fn matching_json_bytes<T: Serialize + PartialEq>(
     if left != right {
         return Ok(None);
     }
+    // Compare the second encoding as it is produced instead of holding two
+    // complete buffers. Keep serializing after a mismatch to propagate errors.
+    struct Compare<'a> {
+        remaining: Option<&'a [u8]>,
+    }
+
+    impl Write for Compare<'_> {
+        #[inline(always)]
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.write_all(bytes)?;
+            Ok(bytes.len())
+        }
+
+        #[inline(always)]
+        fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+            // Punctuation and escapes dominate small JSON writes.
+            self.remaining = self.remaining.and_then(|rest| match bytes {
+                [a] => rest
+                    .split_first()
+                    .and_then(|(x, tail)| (*x == *a).then_some(tail)),
+                [a, b] => match rest {
+                    [x, y, tail @ ..] if x == a && y == b => Some(tail),
+                    _ => None,
+                },
+                _ => rest.strip_prefix(bytes),
+            });
+            Ok(())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     let left = serde_json::to_vec(left)?;
-    Ok((left == serde_json::to_vec(right)?).then_some(left.len()))
+    let mut comparison = Compare {
+        remaining: Some(&left),
+    };
+    serde_json::to_writer(&mut comparison, right)?;
+    Ok(matches!(comparison.remaining, Some([])).then_some(left.len()))
 }
 
 // Preserve the exact persisted JSON length without retaining its bytes.
@@ -254,7 +292,7 @@ pub(super) fn decode_with_shared(
 ) -> serde_json::Result<HookTrace> {
     if value.get("encoding").is_none() {
         let mut decoded = serde_json::from_value(value)?;
-        fill_shared_trace(&mut decoded, "", shared)?;
+        shared.fill_trace(&mut decoded, "")?;
         return Ok(decoded);
     }
     // Validate the same envelope without deserializing its largest owned
@@ -276,8 +314,6 @@ pub(super) fn decode_with_shared(
             "unsupported or oversized hook trace encoding",
         ));
     }
-    let allowed: HashSet<_> = message_paths(&compact.trace).into_iter().collect();
-    let mut restored = HashSet::new();
     let mut remaining = vec![0; compact.messages.len()];
     let mut bytes = shared.expanded_trace_bytes(encoded_len(&compact.trace)?);
     if bytes > MAX_BYTES {
@@ -302,8 +338,14 @@ pub(super) fn decode_with_shared(
             }
         })
         .collect::<Result<_, _>>()?;
+    let mut unused_paths: HashSet<_> = if compact.references.is_empty() {
+        HashSet::new()
+    } else {
+        message_paths(&compact.trace).into_iter().collect()
+    };
     for reference in &compact.references {
-        if !allowed.contains(&reference.path) || !restored.insert(reference.path.clone()) {
+        // Each allowed destination may be restored only once.
+        if !unused_paths.remove(&reference.path) {
             return Err(serde_json::Error::custom(
                 "hook message reference has an invalid or repeated path",
             ));
@@ -329,6 +371,7 @@ pub(super) fn decode_with_shared(
             })?;
         *target = Value::Array(Vec::new());
     }
+    drop(unused_paths);
     // Each remaining copy takes a subtree already counted in the current
     // trace. When even doubling per copy fits, avoid encoding the copied
     // fields a second time merely to obtain their individual lengths.
@@ -346,12 +389,15 @@ pub(super) fn decode_with_shared(
             }
         }
         for reference in compact.references {
+            let index = reference.index;
             *compact
                 .trace
                 .pointer_mut(&reference.path)
                 .expect("checked target") = shared
-                .expanded(&format!("/messages/{}", reference.index))?
-                .unwrap_or_else(|| compact.messages[reference.index].clone());
+                .expanded(&format!("/messages/{index}"))?
+                .unwrap_or_else(|| {
+                    take_from_pool(&mut compact.messages[index], &mut remaining[index])
+                });
         }
         let restored = restore_shared_fields(
             compact.trace,
@@ -367,7 +413,7 @@ pub(super) fn decode_with_shared(
         ensure_empty_target(&trace, "/output")?;
     }
     let mut decoded: HookTrace = serde_json::from_value(trace)?;
-    fill_shared_trace(&mut decoded, "/trace", shared)?;
+    shared.fill_trace(&mut decoded, "/trace")?;
     let mut pools = compact
         .messages
         .into_iter()
@@ -386,16 +432,11 @@ pub(super) fn decode_with_shared(
             serde_json::Error::custom("hook message reference has an invalid target")
         })?;
         let index = reference.index;
-        remaining[index] -= 1;
         let pool_path = format!("/messages/{index}");
         if shared.json_bytes(&pool_path).is_some() {
             shared.fill(&pool_path, target);
         } else {
-            *target = if remaining[index] == 0 {
-                std::mem::take(&mut pools[index])
-            } else {
-                pools[index].clone()
-            };
+            *target = take_from_pool(&mut pools[index], &mut remaining[index]);
         }
     }
     if shared_input
@@ -415,25 +456,21 @@ pub(super) fn decode_with_shared(
     Ok(decoded)
 }
 
-fn fill_shared_trace(
-    trace: &mut HookTrace,
-    prefix: &str,
-    shared: &mut super::replay::SharedMessageFields,
-) -> serde_json::Result<()> {
-    let paths: Vec<_> = shared
-        .paths()
-        .filter(|path| path.starts_with(prefix))
-        .map(str::to_owned)
-        .collect();
-    for path in paths {
-        let target = message_slot(trace, &path[prefix.len()..])
-            .ok_or_else(|| serde_json::Error::custom("invalid shared hook message target"))?;
-        shared.fill(&path, target);
+// All references to a local pool were counted before restoration. Its last
+// consumer can take the array in both the raw and typed decoding paths.
+fn take_from_pool<T: Clone + Default>(pool: &mut T, remaining: &mut u32) -> T {
+    *remaining -= 1;
+    if *remaining == 0 {
+        std::mem::take(pool)
+    } else {
+        pool.clone()
     }
-    Ok(())
 }
 
-fn message_slot<'a>(trace: &'a mut HookTrace, path: &str) -> Option<&'a mut Vec<CanonicalMessage>> {
+pub(super) fn message_slot<'a>(
+    trace: &'a mut HookTrace,
+    path: &str,
+) -> Option<&'a mut Vec<CanonicalMessage>> {
     if path == "/input/conversation/messages" {
         return Some(&mut trace.input.conversation.as_mut()?.messages);
     }

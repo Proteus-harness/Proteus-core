@@ -114,7 +114,10 @@ impl BoundTools {
             ))
             .await;
         match transformed {
-            Ok(HookEvent::AfterTool { result, .. }) => {
+            Ok(HookEvent::AfterTool { call, result }) => {
+                // No fallback is needed now. Release both inputs before
+                // the journal and observer can suspend.
+                drop((call, raw));
                 self.record_result(observer, self.truncate_result(result))
                     .await
             }

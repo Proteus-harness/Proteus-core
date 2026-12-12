@@ -122,7 +122,8 @@ impl AgentRuntime {
                     receipt.active_turn_id,
                     Event::SteeringQueued {
                         message_id: receipt.message_id,
-                        text: receipt.text.clone(),
+                        // The queue owns its copy. The reply needs only IDs and count.
+                        text: std::mem::take(&mut receipt.text),
                         queued_count: receipt.queued_count,
                     },
                 )

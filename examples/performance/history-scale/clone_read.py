@@ -111,10 +111,16 @@ def snapshot_summary(snapshot, expected_id):
         raise ValueError("unexpected active execution")
     rows = snapshot["transcript"]
     before = (snapshot.get("history") or {}).get("before", 0)
-    return {"session_id_sha256": opaque(expected_id), "visible_messages": len(rows),
-            "history_before": before, "total_messages": before + len(rows),
-            "transcript_sha256": encoded_digest(rows), "tail_sha256": encoded_digest(rows[-50:]),
-            "active_execution": False}
+    summary = {"session_id_sha256": opaque(expected_id), "visible_messages": len(rows),
+               "history_before": before, "total_messages": before + len(rows),
+               "transcript_sha256": encoded_digest(rows)}
+    tail_size = 50
+    if type(rows) is list and len(rows) <= tail_size:
+        summary["tail_sha256"] = summary["transcript_sha256"]
+    else:
+        summary["tail_sha256"] = encoded_digest(rows[-tail_size:])
+    summary["active_execution"] = False
+    return summary
 
 
 def observe(process, session, expected_id, events, timeout):

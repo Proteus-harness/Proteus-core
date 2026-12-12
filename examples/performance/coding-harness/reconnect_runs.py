@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 import concurrent.futures
 import hashlib
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -71,7 +72,30 @@ def journal_reader():
 def request_digest(request):
     # A failed sampling retry should retain the complete accepted input. Only
     # client routing identities can differ between independent host exchanges.
-    value = json.loads(json.dumps(request))
+    return _sampling_digest(json.loads(json.dumps(request)))
+
+
+def _journal_request_digest(request):
+    # The journal already decoded the input as JSON. Copy only the objects
+    # whose routing fields will be removed; keep messages and tools borrowed.
+    if type(request) is not dict:
+        return request_digest(request)
+    value = request.copy()
+    for key in ('client_metadata', 'cache'):
+        if key in value:
+            if type(value[key]) is not dict:
+                return request_digest(request)
+            value[key] = value[key].copy()
+    try:
+        return _sampling_digest(value)
+    except (UnicodeEncodeError, RecursionError):
+        # Let the original JSON normalization handle surrogate pairs from
+        # byte blobs and preserve its errors near the recursion limit.
+        pass
+    return request_digest(request)
+
+
+def _sampling_digest(value):
     for key in ('session_id', 'thread_id', 'turn_id'):
         value.get('client_metadata', {}).pop(key, None)
     value.get('cache', {}).pop('routing_key', None)
@@ -81,6 +105,18 @@ def request_digest(request):
 def tool_results(request):
     return [part['payload']['ToolResult']['result']['call_id'] for message in request['messages']
             for part in message['parts'] if 'ToolResult' in part['payload']]
+
+
+def continuation_rows(session, skip=0):
+    # Count every row, not just the ones used to check continuity. Even
+    # skipped prefix records still pass through the canonical reader.
+    kept, count = [], 0
+    for count, pair in enumerate(islice(journal_reader()(session), skip, None), 1):
+        row, _ = pair
+        # Keep a malformed row for the same validation after the full read.
+        if 'kind' not in row or row['kind'] in ('turn_opened', 'tool_call_recorded'):
+            kept.append(pair)
+    return count, kept
 
 
 def repeated_arguments(old_rows, new_rows):
@@ -98,10 +134,17 @@ def trace_evidence(output):
     journals = list((output/'runtime/sessions').rglob('journal.jsonl'))
     if len(journals) != 1:
         return {'error': 'exactly one session journal required'}
-    rows = list(journal_reader()(journals[0].parent))
+    # Only relative event order matters here. Keep missing kinds so a later
+    # journal read error still takes precedence over the missing-key error.
+    kinds = ('model_request_recorded', 'model_response_recorded', 'tool_call_recorded')
+    rows = [pair for pair in journal_reader()(journals[0].parent)
+            if 'kind' not in pair[0] or pair[0]['kind'] in kinds]
     requests = [(i, row, payload) for i, (row, payload) in enumerate(rows) if row['kind'] == 'model_request_recorded']
     responses = {payload['exchange_id']: payload for row, payload in rows if row['kind'] == 'model_response_recorded'}
     recovery = []
+    # Adjacent retry pairs share one request. Match by position, not exchange
+    # ID: IDs may repeat, and this loop skips non-retryable attempts.
+    cached_number, cached_digest = -1, None
     for number, (index, row, payload) in enumerate(requests):
         outcome = responses.get(payload['exchange_id'], {}).get('outcome', {})
         if outcome.get('status') == 'response':
@@ -116,8 +159,11 @@ def trace_evidence(output):
                 'reconnected': False}
         if number + 1 < len(requests):
             next_index, _, next_payload = requests[number + 1]
-            item.update(next_exchange=next_payload['exchange_id'],
-                        same_sampling_input=request_digest(payload['request']) == request_digest(next_payload['request']),
+            next_exchange = next_payload['exchange_id']
+            digest = cached_digest if cached_number == number else _journal_request_digest(payload['request'])
+            cached_number, cached_digest = number + 1, _journal_request_digest(next_payload['request'])
+            item.update(next_exchange=next_exchange,
+                        same_sampling_input=digest == cached_digest,
                         next_confirmed_tool_results=tool_results(next_payload['request']),
                         calls_dispatched_between_attempts=sum(record['kind'] == 'tool_call_recorded'
                             and data['phase']['phase'] == 'requested' for record, data in rows[index+1:next_index]),
@@ -191,17 +237,43 @@ def prefix_hash(path, length):
     return digest.hexdigest()
 
 
+def _suffix_lines(data):
+    # Stream LF records without a second full copy of the journal tail.
+    # Preserve bytes.splitlines() semantics for CR and CRLF.
+    if b'\r' in data:
+        yield from data.splitlines()
+        return
+    start = 0
+    while (end := data.find(b'\n', start)) != -1:
+        yield data[start:end]
+        start = end + 1
+    if start < len(data):
+        yield data[start:]
+
+
+def _needs_blob_check(row):
+    stored = row.get('payload') if isinstance(row, dict) else None
+    return not isinstance(stored, dict) or 'storage' not in stored or stored['storage'] == 'blob'
+
+
 def incremental_metrics(session, prefix_length, output):
     sliced = output/'new-turn-journal'
     sliced.mkdir()
-    lines = (session/'journal.jsonl').read_bytes()[prefix_length:]
+    with (session/'journal.jsonl').open('rb') as journal:
+        journal.seek(prefix_length)
+        lines = journal.read()
     (sliced/'journal.jsonl').write_bytes(lines)
-    for row in [json.loads(line) for line in lines.splitlines()]:
+    # Decode every line before copying anything. Keep malformed envelopes
+    # too, so later JSON errors still precede missing keys and copy errors.
+    pending = [row for row in map(json.loads, _suffix_lines(lines)) if _needs_blob_check(row)]
+    del lines
+    for row in pending:
         stored = row['payload']
         if stored['storage'] == 'blob':
             target = sliced/stored['relative_path']
             target.parent.mkdir(exist_ok=True)
             shutil.copy2(session/stored['relative_path'], target)
+    del pending
     module = adapters.load_module('reconnect_measurements', HERE.parent/'code-mode/measurements.py')
     metrics = module.measure(sliced)
     providers = set()
@@ -244,7 +316,7 @@ def cold_job(root, timeout):
         journal = session/'journal.jsonl'
         prefix_length = journal.stat().st_size
         prefix_digest = runner.digest(journal)
-        old_rows = list(journal_reader()(session))
+        prefix_rows, old_rows = continuation_rows(session)
         old_calls = {payload['call']['id'] for row, payload in old_rows
                      if row['kind'] == 'tool_call_recorded' and payload['phase']['phase'] == 'requested'}
         old_turns = [row['turn_id'] for row, _ in old_rows if row['kind'] == 'turn_opened']
@@ -257,7 +329,7 @@ def cold_job(root, timeout):
         report.update(runner.execute(command, destination, timeout, environment))
         report['metrics'] = incremental_metrics(session, prefix_length, destination)
         runner.check_pipeline(report)
-        new_rows = list(journal_reader()(session))[len(old_rows):]
+        _, new_rows = continuation_rows(session, prefix_rows)
         new_calls = [payload['call']['id'] for row,payload in new_rows if row['kind'] == 'tool_call_recorded'
                      and payload['phase']['phase'] == 'requested']
         new_turns = [row['turn_id'] for row,_ in new_rows if row['kind'] == 'turn_opened']

@@ -114,6 +114,9 @@ impl Tool for ProcessTool {
     }
 
     async fn invoke(&self, call: &ToolCall, ctx: ToolContext) -> Result<ToolResult> {
+        // The process request never includes the parent task. Release its
+        // private copy before cloning the tool call.
+        drop(ctx.task);
         let request = ProcessToolInvokeInput {
             call: call.clone(),
             cwd: ctx.cwd,
@@ -132,7 +135,7 @@ impl Tool for ProcessTool {
             .client
             .invoke_with_dispatcher_and_cancellation(
                 PROCESS_TOOL_INVOKE_METHOD,
-                &request,
+                request,
                 Arc::new(host::ToolHost {
                     terminal_host: ctx.terminal_host,
                     terminal_client: self.client.clone(),

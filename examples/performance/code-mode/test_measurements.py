@@ -46,6 +46,15 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(m["model_responses"], 1)
         self.assertIsNone(m["provider_usage"]["input_tokens"])
 
+    def test_ownership_errors_precede_malformed_response_usage(self):
+        broken = response("a", None)
+        del broken[1]["outcome"]["response"]
+        rows = [request("a"), broken]
+        with self.assertRaisesRegex(KeyError, "response"):
+            self.measured(rows)
+        with self.assertRaisesRegex(ValueError, "response ownership mismatch"):
+            self.measured(rows + [response("a", {})])
+
     def test_root_script_and_nested_api_are_distinct_operations(self):
         def call(identity, name, owner):
             return ({"kind": "tool_call_recorded"}, {

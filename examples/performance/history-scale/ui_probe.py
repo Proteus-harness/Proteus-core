@@ -8,11 +8,19 @@ from urllib.parse import urlencode
 from urllib.request import urlopen
 
 from active import abort_unobserved_group
+from fixtures import check_snapshot, display_entry
 from journal import digest
 
 
-def display_rows(snapshot):
-    return len(snapshot["transcript"]) + (snapshot.get("history") or {}).get("before", 0)
+def check_display_rows(snapshot, seed, *, exact):
+    if exact:
+        # Preflight is still a fresh seed: only its declared notice may add a row.
+        return check_snapshot(snapshot, display_entry(seed, seed["rows"]))["total_messages"]
+    # Active turns can append new rows after the seed, including after a notice.
+    total = len(snapshot["transcript"]) + (snapshot.get("history") or {}).get("before", 0)
+    if total < seed["rows"]:
+        raise ValueError("cold runtime UI message count lost seeded display history")
+    return total
 
 
 def check_page(page, expected, total):
@@ -64,9 +72,7 @@ def probe(binary, config, workspace, session, seed, output, *, exact=False, time
                         break
                 if snapshot is None or snapshot["session_id"] != seed["session_id"]:
                     raise ValueError("cold UI probe resumed a different session")
-                total = display_rows(snapshot)
-                if total < seed["rows"] or (exact and total != seed["rows"]):
-                    raise ValueError("cold runtime UI message count lost seeded display history")
+                total = check_display_rows(snapshot, seed, exact=exact)
                 summary = dict(session_id=snapshot["session_id"], display_rows=total,
                                seeded_display_rows=seed["rows"], model_history_rows=seed.get("model_history_rows", seed["rows"]),
                                visible_snapshot_rows=len(snapshot["transcript"]))

@@ -34,6 +34,7 @@ pub(super) fn model_messages(
 use anyhow::{Result, bail};
 use proteus_contracts::contracts::{
     HookEvent, HookResponse, HookStepOutcome, HookTrace, apply_hook_response,
+    apply_hook_response_owned, validate_hook_response,
 };
 use std::borrow::Cow;
 
@@ -94,9 +95,9 @@ fn validate_trace_inner(record: &JournalRecord, trace: &HookTrace, redacted: boo
         bail!("hook chain starts with an already blocked tool");
     }
     if let HookEvent::BeforeToolSelection { input, output } = &trace.input.event {
-        if output
-            != &proteus_contracts::contracts::ToolSelectionOutput::new(input.candidates.clone())
-        {
+        // Compare the complete initial selection in place, including the null
+        // metadata from ToolSelectionOutput::new, without copying every schema.
+        if output.tools != input.candidates || !output.metadata.is_null() {
             bail!("tool selection trace must start with all bound candidates");
         }
         output.validate_against(&input.candidates)?;
@@ -132,13 +133,18 @@ fn validate_trace_inner(record: &JournalRecord, trace: &HookTrace, redacted: boo
                 if matches!(response, HookResponse::Continue) {
                     continue;
                 }
-                if matches!(&event, Cow::Owned(_))
-                    && matches!(
-                        response,
-                        HookResponse::ModelContext { .. } | HookResponse::ToolSelection { .. }
-                    )
+                let check_original = matches!(
+                    response,
+                    HookResponse::ModelContext { .. } | HookResponse::ToolSelection { .. }
+                );
+                if (check_original || matches!(response, HookResponse::ModelInstructions { .. }))
+                    && let Cow::Owned(current) = event
                 {
-                    apply_hook_response(&trace.input.event, response)?;
+                    if check_original {
+                        validate_hook_response(&trace.input.event, response)?;
+                    }
+                    event = Cow::Owned(apply_hook_response_owned(current, response)?);
+                    continue;
                 }
                 event = Cow::Owned(if redacted {
                     apply_recorded_hook_response(&event, response)?

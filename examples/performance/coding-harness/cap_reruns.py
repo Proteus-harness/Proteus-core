@@ -120,13 +120,24 @@ def worker(case,root):
     corpus.grade(DATA/'long-cases'/case,output/'workspace',output/'grading.json')
 
 
+def completed_output_tokens(session):
+    # Finish reading before checking missing kinds or malformed outcomes.
+    # Release response bodies before the separate retry trace is built.
+    recorded=[pair for pair in reconnect.journal_reader()(session)
+              if 'kind' not in pair[0] or pair[0]['kind']=='model_response_recorded']
+    outcomes=[payload['outcome'] for header,payload in recorded if header['kind']=='model_response_recorded']
+    completed=[outcome['response'] for outcome in outcomes if outcome['status']=='response']
+    reported=[response.get('usage',{}).get('output_tokens') for response in completed]
+    return [value for value in reported if type(value)is int]
+
+
 def evidence(case,root):
     output=root/f'flash_{case}_1_proteus-codex'
     result=json.loads((output/'result.json').read_text())
     grade=json.loads((output/'grading.json').read_text())
     baseline=json.loads((sources()[case]/'result.json').read_text())
-    current=limit_control.journal_requests(output)
-    previous=limit_control.journal_requests(sources()[case])
+    current=limit_control.journal_requests(output, later_limits_only=True)
+    previous=limit_control.journal_requests(sources()[case], first_only=True)
     wire_path=output/'runtime/cap-wire.jsonl'
     events=[json.loads(line)for line in wire_path.read_text().splitlines()]if wire_path.exists()else[]
     wire=[row for row in events if row['event']=='request']
@@ -134,8 +145,8 @@ def evidence(case,root):
     same={'prompt':result['prompt_sha256']==baseline['prompt_sha256'],
           'fixture':result['fixture_files_sha256']==baseline['fixture_files_sha256'],
           'model_effort':(result['model'],result['reasoning'])==(baseline['model'],baseline['reasoning']),
-          'initial_request_except_cap_and_ids':bool(current and previous and
-              limit_control.initial_fields(current[0])==limit_control.initial_fields(previous[0]))}
+          'initial_request_except_cap_and_ids':limit_control.compare_owned_requests(current, previous)}
+    del current, previous
     catalog=json.loads((root/'catalog-snapshot.json').read_text())['model']
     observed_wire_caps=[row.get('max_tokens')or row.get('max_completion_tokens')for row in wire]
     wire_selection=bool(wire and all(row['model']=='deepseek-v4.1-flash'and row['reasoning_effort']=='high'for row in wire))
@@ -144,12 +155,8 @@ def evidence(case,root):
     stop_path=root/'user-stop.json'
     stopped=stop_path.exists() and case in json.loads(stop_path.read_text())['cases']
     session=next((output/'runtime/sessions').rglob('journal.jsonl')).parent
-    recorded=list(reconnect.journal_reader()(session))
-    outcomes=[payload['outcome'] for header,payload in recorded if header['kind']=='model_response_recorded']
-    completed=[outcome['response'] for outcome in outcomes if outcome['status']=='response']
-    reported=[response.get('usage',{}).get('output_tokens') for response in completed]
-    known=[value for value in reported if type(value)is int]
-    unknown_exchanges=len(current)-len(known)
+    known=completed_output_tokens(session)
+    unknown_exchanges=len(caps)-len(known)
     counts={label:int(number) for number,label in re.findall(r'(\d+) (passed|failed)',grade['output'])}
     observer=output/'runtime/executed-cap_wire_observer.mjs'
     observer_expected=json.loads((output/'runtime/observer-provenance.json').read_text())['executed_sha256']

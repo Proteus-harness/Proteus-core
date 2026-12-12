@@ -11,7 +11,7 @@ impl BoundTools {
         &self,
         observer: &dyn ToolExecutionObserver,
         call: &ToolCall,
-        tool_spec: Option<ToolSpec>,
+        timeout_ms: u64,
         cwd: PathBuf,
         enrich: F,
     ) -> Result<ToolResult>
@@ -23,10 +23,6 @@ impl BoundTools {
             .registry
             .get(&call.name)
             .ok_or_else(|| anyhow!("unknown tool: {}", call.name))?;
-        let timeout_ms = tool_spec
-            .as_ref()
-            .and_then(|spec| spec.timeout_ms)
-            .unwrap_or(self.default_timeout_ms);
         let started = Instant::now();
         let parent_cancellation =
             crate::core::model_call_scope::operation_cancellation(&self.binding.scope.cancellation);

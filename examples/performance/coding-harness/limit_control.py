@@ -115,20 +115,44 @@ runpy.run_path(str(base / "limit_control.py"), run_name="__main__")
     return original
 
 
-def journal_requests(run):
+def journal_requests(run, *, first_only=False, later_limits_only=False):
+    """Keep the first request intact. Optionally retain only limits for later requests."""
     import adapters
     journal = adapters.load_module("limit_control_journal", HERE.parent / "history-scale/journal.py")
     paths = list((run / "runtime/sessions").rglob("journal.jsonl"))
     if len(paths) != 1:
         return []
-    return [payload["request"] for row, payload in journal.records(paths[0].parent)
-            if row["kind"] == "model_request_recorded"]
+    requests = []
+    for row, payload in journal.records(paths[0].parent):
+        if row["kind"] == "model_request_recorded":
+            # Check every request, even when comparing only the first one.
+            request = payload["request"]
+            if not first_only or not requests:
+                if requests and later_limits_only and isinstance(request, dict):
+                    # Preserve missing fields: both reports validate caps after reading
+                    # the baseline, and cap_reruns also reads the wire log first.
+                    request = {"limits": request["limits"]} if "limits" in request else {}
+                requests.append(request)
+    return requests
 
 
 def initial_fields(request):
+    return _strip_initial_ids_and_cap(json.loads(json.dumps(request)))
+
+
+def compare_owned_requests(current, previous):
+    """Compare and consume the first requests of two private journal reads.
+
+    Only call after extracting caps and other evidence. The decoded JSON
+    trees are independent, so we need not serialize and parse them again.
+    """
+    return bool(current and previous and
+                _strip_initial_ids_and_cap(current[0]) == _strip_initial_ids_and_cap(previous[0]))
+
+
+def _strip_initial_ids_and_cap(clean):
     # These are the identities that fresh independent sessions must change.
     # Tool schemas and arbitrary nested application fields remain exact.
-    clean = json.loads(json.dumps(request))
     clean["limits"].pop("max_output_tokens")
     clean.get("cache", {}).pop("routing_key", None)
     for key in ("session_id", "thread_id", "turn_id"):
@@ -162,8 +186,8 @@ def evidence_case(case, run, original):
     result = json.loads((run / "result.json").read_text())
     grade = json.loads((run / "grading.json").read_text())
     baseline = json.loads((original / "result.json").read_text())
-    requests = journal_requests(run)
-    previous = journal_requests(original)
+    requests = journal_requests(run, later_limits_only=True)
+    previous = journal_requests(original, first_only=True)
     caps = [request["limits"]["max_output_tokens"] for request in requests]
     evidence = {
         "case": case, "source": str(run), "baseline": str(original),
@@ -175,7 +199,7 @@ def evidence_case(case, run, original):
         "same_prompt": result["prompt_sha256"] == baseline["prompt_sha256"],
         "same_fixture": result["fixture_files_sha256"] == baseline["fixture_files_sha256"],
         "same_model_effort": (result["model"], result["reasoning"]) == (baseline["model"], baseline["reasoning"]),
-        "same_initial_request_except_cap_and_ids": bool(requests and previous and initial_fields(requests[0]) == initial_fields(previous[0])),
+        "same_initial_request_except_cap_and_ids": compare_owned_requests(requests, previous),
         "pipeline_ok": result["pipeline_ok"], "grade": grade["passed"],
         "pass": result["pipeline_ok"] and grade["passed"], "returncode": result["returncode"],
         "seconds": result["wall_seconds"], "usage": result["metrics"].get("provider_usage"),

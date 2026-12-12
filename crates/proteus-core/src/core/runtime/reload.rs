@@ -69,13 +69,13 @@ impl AgentRuntime {
         let mut runtime = RuntimeSnapshot::new(new_epoch, assembly, config_snapshot);
         runtime.registry.session_storage = self.services.storage.clone();
         runtime.registry.tools = runtime.registry.tools_for_model(model_ref.as_ref())?;
-        let tool_names = runtime
+        let mut tool_names: Vec<_> = runtime
             .registry
             .tools
-            .specs()
-            .into_iter()
-            .map(|spec| spec.name)
+            .iter()
+            .map(|entry| entry.tool.spec().name)
             .collect();
+        tool_names.sort_unstable();
         // Everything that may fail is prepared before persistence. All settings
         // writers share reload_lock; publication after commit is infallible.
         commit().await?;

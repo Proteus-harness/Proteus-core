@@ -29,6 +29,12 @@ def require_canonical_file_set(session, expected):
 
 
 def read_blob(session, stored):
+    # Pass the verified bytes straight to loads so the caller doesn't keep
+    # them alive while the decoder builds the object tree.
+    return json.loads(_verified_blob_bytes(session, stored))
+
+
+def _verified_blob_bytes(session, stored):
     sha, size = stored["sha256"], stored["bytes"]
     relative = Path(stored["relative_path"])
     if not re.fullmatch(r"[0-9a-f]{64}", sha) or relative != Path("blobs") / f"{sha}.json":
@@ -58,7 +64,7 @@ def read_blob(session, stored):
             data.extend(content)
     if len(data) != size or hashlib.sha256(data).hexdigest() != sha:
         raise ValueError("canonical blob size/hash mismatch")
-    return json.loads(data)
+    return data
 
 
 def compact_size(value):
@@ -100,6 +106,7 @@ def unpack_messages(session, kind, payload, expanded):
         if len(raw) != length or hashlib.sha256(raw).hexdigest() != key:
             raise ValueError("canonical message node hash mismatch")
         node = json.loads(raw)
+        del raw  # Do not retain the encoded node during compact_size.
         if (not isinstance(node, dict) or node.keys() - {"previous", "messages"}
                 or not isinstance(node.get("messages"), list)
                 or len(node["messages"]) != (remaining - 1) % 16 + 1):
@@ -138,6 +145,8 @@ def records(session):
             if record.get("message_sequence_bytes") is not None:
                 unpack_messages(session, record["kind"], payload, record["message_sequence_bytes"])
             yield record, payload
+            # Drop decoded data before reading and decoding the next line.
+            del record, stored, payload, line
 
 
 def text(message):
@@ -146,16 +155,28 @@ def text(message):
 
 
 def message_digest(messages):
+    count, digest, _ = _message_digests(messages)
+    return count, digest
+
+
+def _message_digests(messages, tail_start=0):
+    """Encode each row once, including when the model keeps a strict suffix."""
     value = hashlib.sha256()
+    tail = hashlib.sha256() if tail_start else None
     count = 0
     encode = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode
     for message in messages:
         # IDs, part IDs, roles, metadata and text must all survive unchanged.
         encoded = encode(message).encode()
-        value.update(len(encoded).to_bytes(8, "little"))
+        size = len(encoded).to_bytes(8, "little")
+        value.update(size)
         value.update(encoded)
+        if tail is not None and count >= tail_start:
+            tail.update(size)
+            tail.update(encoded)
         count += 1
-    return count, value.hexdigest()
+    digest = value.hexdigest()
+    return count, digest, tail.hexdigest() if tail is not None else digest
 
 
 def _request_history_digest(messages):
@@ -166,9 +187,7 @@ def _request_history_digest(messages):
     return message_digest(messages[:-1])
 
 
-def seed_records(session, expected_rows):
-    """Present the initial typed-seeder appends as one logical display corpus."""
-    source = iter(records(session))
+def _initial_batch(source, expected_rows):
     first = next(source, None)
     if first is None:
         return
@@ -194,8 +213,17 @@ def seed_records(session, expected_rows):
             appends += 1
             last_revision = change.get("new_revision")
     yield record, payload, appends
+
+
+def seed_records(session, expected_rows):
+    """Present the initial typed-seeder appends as one logical display corpus."""
+    source = iter(records(session))
+    # Finish the batch frame before reading requests so it doesn't keep
+    # the initial corpus alive while the rest of the journal is decoded.
+    yield from _initial_batch(source, expected_rows)
     for record, payload in source:
         yield record, payload, 1
+        del record, payload
 
 
 def seed_summary(session, expected_rows, text_repeats, model_history_rows=None,
@@ -220,12 +248,13 @@ def seed_summary(session, expected_rows, text_repeats, model_history_rows=None,
             extra = messages[-1]
             content = text(extra)
             size = request_payload_kib * 1024
-            prefix = "SYNTHETIC_REQUEST_PAYLOAD_"
+            # Check the fill in place; x*+ avoids backtracking over a bad final byte.
             if (extra["role"] != "System" or len(extra["parts"]) != 1 or not content.isascii()
-                    or len(content) != size or (size and (not content.startswith(prefix)
-                                                         or content[len(prefix):].strip("x")))):
+                    or len(content) != size
+                    or (size and not re.fullmatch(r"SYNTHETIC_REQUEST_PAYLOAD_x*+", content))):
                 raise ValueError("synthetic request payload differs from declared bytes")
             requests.add(exchange)
+            del messages, extra, content, record, payload
             continue
         if kind == "model_response_recorded" and seed_model_requests:
             exchange = payload["exchange_id"]
@@ -249,6 +278,7 @@ def seed_summary(session, expected_rows, text_repeats, model_history_rows=None,
                     or message_digest(messages) != (model_history_rows, seed["model_messages_sha256"])):
                 raise ValueError("expected exactly the declared synthetic tail compaction")
             seed["seed_compaction"] = report
+            del messages, record, payload
             continue
         if payload["mutation"] != "append" or payload.get("compaction"):
             raise ValueError("expected one fresh typed-seeder history append")
@@ -258,19 +288,16 @@ def seed_summary(session, expected_rows, text_repeats, model_history_rows=None,
             expected = f"Fixture row {index}\n" + "Синтетический текст для замера памяти и прокрутки. " * text_repeats
             if text(message) != expected or message["role"] != ("User" if index % 2 == 0 else "Assistant"):
                 raise ValueError(f"typed fixture text/role mismatch at row {index}")
-        count, sha = message_digest(messages)
-        if model_history_rows is None:
-            active = messages
-            active_count, active_sha = count, sha
-        else:
-            active = messages[-model_history_rows:]
-            active_count, active_sha = message_digest(active)
+        start = len(messages) - model_history_rows if model_history_rows is not None else 0
+        count, sha, active_sha = _message_digests(messages, start)
+        active = islice(messages, start, None) if start else messages
         seed = dict(rows=count, display_rows=count, messages_sha256=sha, session_id=record["session_id"],
-                    model_history_rows=active_count, model_messages_sha256=active_sha,
+                    model_history_rows=count - start, model_messages_sha256=active_sha,
                     model_ids=[message["id"] for message in active], seed_compaction=None,
                     head=[dict(message_id=message["id"], text=text(message)) for message in messages[:50]],
                     tail=[dict(message_id=message["id"], text=text(message)) for message in messages[-50:]],
                     ids=[message["id"] for message in messages])
+        del active, messages, record, payload
     if seed is None:
         raise ValueError("empty canonical seed journal")
     if mutations != (2 if model_history_rows is not None else 1):
@@ -311,6 +338,7 @@ def verify_active(session, seed, rounds):
                 count = len(messages)
                 if not seed.get("seed_compaction"):
                     final_seed_sha = active_sha
+                del messages, record, payload
                 continue
             if payload.get("compaction"):
                 if (initial_mutations != 1 or requests or settled or declared_compaction_seen
@@ -321,6 +349,7 @@ def verify_active(session, seed, rounds):
                 initial_mutations += 1
                 count = len(messages)
                 final_seed_sha = active_sha
+                del messages, record, payload
                 continue
             seen_count, sha = message_digest(message for message in messages if message["id"] in ids)
             if payload["mutation"] in ("replace", "checkpoint"):
@@ -339,6 +368,7 @@ def verify_active(session, seed, rounds):
                     if seen_count != active_rows or sha != active_sha:
                         raise ValueError("seed append changed")
                     final_seed_sha = sha
+            del messages, record, payload
         elif kind == "model_request_recorded":
             turn = record["turn_id"]
             requests[turn] += 1
@@ -348,6 +378,7 @@ def verify_active(session, seed, rounds):
                     or (excluded_ids and any(message["id"] in excluded_ids for message in messages))):
                 raise ValueError("model request lost or changed seeded canonical messages")
             first_requests.setdefault(turn, dict(total_messages=len(messages), seeded_messages=seen_count))
+            del messages, record, payload
         elif kind == "turn_settled":
             if payload["status"] != "success":
                 raise ValueError(f"peer turn failed: {payload}")

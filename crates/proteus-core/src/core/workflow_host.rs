@@ -6,7 +6,7 @@
 mod model_stream;
 mod resource_fifo;
 
-use std::{future::Future, path::PathBuf};
+use std::{borrow::Cow, future::Future, path::PathBuf};
 
 use anyhow::{Result, anyhow};
 
@@ -143,11 +143,10 @@ impl WorkflowHostRuntime {
             "model sampling requires an accepted context preparation checkpoint"
         );
         let _guard = self.operation_gate.read().await;
-        let ctx = self.ctx.clone();
         self.run_active(async move {
             with_model_call_origin(
                 ModelCallOrigin::Direct,
-                ctx.execution().require_model()?.complete(request),
+                self.ctx.execution().require_model()?.complete(request),
             )
             .await
         })
@@ -296,6 +295,8 @@ impl WorkflowHostRuntime {
                 accepted_input == input,
                 "tool selection changed bound input"
             );
+            // Release the hook's copy before indexing the authoritative catalog.
+            drop(accepted_input);
             output.validate_against(&input.candidates)?;
             // These identities come from the same policy evaluation as the
             // hook input, never from hook metadata or a second catalog scan.
@@ -308,12 +309,30 @@ impl WorkflowHostRuntime {
         .await
     }
 
-    pub(crate) async fn execute_tool(&self, task: AgentTask, call: ToolCall) -> Result<ToolResult> {
+    pub(crate) fn execute_tool(
+        &self,
+        task: AgentTask,
+        call: ToolCall,
+    ) -> impl Future<Output = Result<ToolResult>> {
+        self.execute_tool_inner(Cow::Owned(task), call)
+    }
+
+    async fn execute_tool_inner(
+        &self,
+        task: Cow<'_, AgentTask>,
+        call: ToolCall,
+    ) -> Result<ToolResult> {
         let _guard = self.operation_gate.read().await;
         self.run_active(async {
             match self.ctx.agent() {
                 Ok(ctx) => self.tool_orchestrator.execute(ctx, &task, call).await,
-                Err(_) => self.detached_tools().execute(task.cwd, call).await,
+                Err(_) => {
+                    let cwd = match task {
+                        Cow::Owned(task) => task.cwd,
+                        Cow::Borrowed(task) => task.cwd.clone(),
+                    };
+                    self.detached_tools().execute(cwd, call).await
+                }
             }
         })
         .await
@@ -391,6 +410,9 @@ async fn execute_tool_batch(
                 .is_some_and(|spec| spec.supports_parallel_tool_calls)
     };
 
+    // The batch owns the task until all its calls complete. Only the
+    // tool context needs its own snapshot, not each dispatch future.
+    let execute = |call| host.execute_tool_inner(Cow::Borrowed(task), call);
     let mut results = Vec::with_capacity(calls.len());
     let mut queue = calls.into_iter().peekable();
     while let Some(call) = queue.next() {
@@ -418,18 +440,13 @@ async fn execute_tool_batch(
             }
             host.ensure_active()?;
             if parallel {
-                let outputs = futures_util::future::join_all(
-                    group
-                        .into_iter()
-                        .map(|call| host.execute_tool(task.clone(), call)),
-                )
-                .await;
+                let outputs = futures_util::future::join_all(group.into_iter().map(execute)).await;
                 for output in outputs {
                     results.push(output?);
                 }
             } else {
                 for call in group {
-                    results.push(host.execute_tool(task.clone(), call).await?);
+                    results.push(execute(call).await?);
                 }
             }
             continue;
@@ -439,17 +456,12 @@ async fn execute_tool_batch(
             while queue.peek().is_some_and(&ordinary_parallel) {
                 group.push(queue.next().expect("peeked call"));
             }
-            let outputs = futures_util::future::join_all(
-                group
-                    .into_iter()
-                    .map(|call| host.execute_tool(task.clone(), call)),
-            )
-            .await;
+            let outputs = futures_util::future::join_all(group.into_iter().map(execute)).await;
             for output in outputs {
                 results.push(output?);
             }
         } else {
-            results.push(host.execute_tool(task.clone(), call).await?);
+            results.push(execute(call).await?);
         }
     }
     Ok(results)

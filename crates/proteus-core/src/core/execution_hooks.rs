@@ -4,7 +4,7 @@ use crate::{
     contracts::{
         CancellationToken, ExecutionHooks, ExecutionRecorder, ExecutionScope, HookEvent,
         HookEventKind, HookHandler, HookInput, HookResponse, HookStep, HookStepOutcome, HookTrace,
-        apply_hook_response, apply_hook_response_owned,
+        apply_hook_response, apply_hook_response_owned, validate_hook_response,
     },
     core::ModelService,
 };
@@ -104,9 +104,13 @@ impl ExecutionHooks for RuntimeHookChain {
         let kind = input.event.kind();
         // An unsubscribed boundary has no hook decision to journal. Keep the
         // scope check above even when the event can be returned unchanged.
-        if !self.is_active_for(kind) {
+        let Some(last) = self
+            .handlers
+            .iter()
+            .rposition(|(id, _)| self.receives(id, kind))
+        else {
             return Ok(input.event);
-        }
+        };
         let notification = kind.is_notification();
         let cleanup = matches!(&input.event, HookEvent::TurnSettled { .. });
         let cancellation = if cleanup {
@@ -136,7 +140,7 @@ impl ExecutionHooks for RuntimeHookChain {
             steps: vec![],
             output: None,
         };
-        for (module_id, handler) in &self.handlers {
+        for (index, (module_id, handler)) in self.handlers[..=last].iter().enumerate() {
             if !self.receives(module_id, kind) {
                 continue;
             }
@@ -145,10 +149,13 @@ impl ExecutionHooks for RuntimeHookChain {
                 event: event.clone(),
                 attribution: trace.input.attribution,
                 cwd: trace.input.cwd.clone(),
-                conversation: if handler.needs_conversation() {
-                    trace.input.conversation.clone()
-                } else {
+                conversation: if !handler.needs_conversation() {
                     None
+                } else if index == last && !self.full_trace {
+                    // Only full traces retain the snapshot after the last subscriber.
+                    trace.input.conversation.take()
+                } else {
+                    trace.input.conversation.clone()
                 },
             };
             let invocation_id = uuid::Uuid::new_v4();
@@ -193,18 +200,21 @@ impl ExecutionHooks for RuntimeHookChain {
                     return Ok((response, None));
                 }
                 // Parts removed by an earlier contribution remain immutable at this boundary.
-                if accepted.is_some()
+                let check_original = accepted.is_some()
                     && matches!(
                         response,
                         crate::contracts::HookResponse::ModelContext { .. }
                             | crate::contracts::HookResponse::ToolSelection { .. }
-                    )
-                {
-                    apply_hook_response(&trace.input.event, &response)?;
+                    );
+                if check_original {
+                    validate_hook_response(&trace.input.event, &response)?;
                 }
-                // A failed BeforeContext stops the chain; only the original input
-                // and the steps are recorded. Its accepted scratch can be moved.
-                let next = if kind == HookEventKind::BeforeContext
+                // These contributions stop on failure. Only the original input
+                // and the steps are recorded, so the current event can move.
+                let next = if (matches!(
+                    kind,
+                    HookEventKind::BeforeContext | HookEventKind::BeforeModel
+                ) || check_original)
                     && let Some(scratch) = accepted.take()
                 {
                     apply_hook_response_owned(scratch, &response)?
@@ -272,6 +282,8 @@ impl ExecutionHooks for RuntimeHookChain {
                         },
                     });
                     if !notification {
+                        // A failed chain records the input and steps, never its scratch output.
+                        drop(accepted);
                         self.record_trace(&mut trace).await?;
                         return Err(error);
                     }

@@ -15,9 +15,21 @@ from launcher import MANIFEST_ENV, plan
 from resume_idle import check_snapshot
 from fixtures import prepare_case, prepare_fixtures
 from measurement import Metrics
+from ui_probe import check_display_rows
 from verify import verify_case
 
 HERE = Path(__file__).resolve().parent
+
+
+class FailureLogTests(unittest.TestCase):
+    def test_stderr_tail_matches_text_slice_across_chunk_and_newline_boundaries(self):
+        from active import stderr_tail
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "stderr.log"
+            for content in ("", "brief", "а" * 32767 + "\r\n" + "💡\rβ" * 701):
+                path.write_text(content)
+                for limit in (3000, 6000):
+                    self.assertEqual(stderr_tail(path, limit), path.read_text()[-limit:])
 
 
 class LauncherTests(unittest.TestCase):
@@ -235,6 +247,14 @@ class PreservationTests(unittest.TestCase):
             self.assertEqual((seed["display_rows"], seed["model_history_rows"]), (8, 3))
             self.assertEqual(len(seed["ids"]), 8)
             self.assertEqual(seed["model_ids"], [message["id"] for message in messages[-3:]])
+            self.assertEqual(seed["messages_sha256"], message_digest(messages)[1])
+            self.assertEqual(seed["model_messages_sha256"], message_digest(messages[-3:])[1])
+            changed = copy.deepcopy(compact)
+            changed["payload"]["value"]["messages"][0]["metadata"] = {"changed": True}
+            write([initial, changed])
+            with self.assertRaisesRegex(ValueError, "declared synthetic tail"):
+                seed_summary(session, 8, 1, model_history_rows=3)
+            write([initial, compact])
             with self.assertRaisesRegex(ValueError, "declared synthetic tail"):
                 seed_summary(session, 8, 1)
             write([initial])
@@ -351,6 +371,27 @@ class PreservationTests(unittest.TestCase):
                 check_snapshot(snapshot, entry)
         with self.assertRaises(ValueError):
             check_snapshot(dict(session_id="seed", transcript=messages), entry)
+
+    def test_active_preflight_counts_only_the_declared_final_notice(self):
+        messages = [dict(message_id=str(i), text=str(i)) for i in range(51)]
+        notice = dict(role="system", text="Контекст автоматически сжат", message_id=None)
+        seed = dict(session_id="seed", rows=51, model_history_rows=51, tail=messages[-50:])
+        snapshot = dict(session_id="seed", transcript=messages)
+        self.assertEqual(check_display_rows(snapshot, seed, exact=True), 51)
+        snapshot.update(transcript=messages[-49:] + [notice], history=dict(before=2))
+        with self.assertRaises(ValueError):
+            check_display_rows(snapshot, seed, exact=True)
+        seed["seed_compaction"] = dict(changed=True)
+        self.assertEqual(check_display_rows(snapshot, seed, exact=True), 52)
+        for transcript in (messages[-49:], messages[-50:], messages[-48:] + [notice, notice],
+                           [notice] + messages[-49:], messages[-49:] + [dict(notice, role="user")],
+                           messages[-49:] + [dict(role="system", text=notice["text"])]):
+            with self.assertRaises(ValueError):
+                check_display_rows(dict(snapshot, transcript=transcript), seed, exact=True)
+        snapshot["transcript"].append(dict(message_id="new", text="new turn"))
+        self.assertEqual(check_display_rows(snapshot, seed, exact=False), 53)
+        with self.assertRaises(ValueError):
+            check_display_rows(snapshot, seed, exact=True)
 
     def test_seed_preservation_active_requests_and_negative_controls(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -12,6 +12,33 @@ from journal import canonical_paths, digest, require_canonical_file_set
 HERE = Path(__file__).resolve().parent
 
 
+def display_entry(seed, rows):
+    return dict(session_id=seed["session_id"], tail=seed["tail"], rows=rows,
+                seed_compacted=seed.get("seed_compaction") is not None)
+
+
+def check_snapshot(snapshot, entry):
+    if snapshot["session_id"] != entry["session_id"]:
+        raise ValueError("HTTP snapshot resumed the wrong seeded session")
+    transcript = snapshot["transcript"]
+    before = (snapshot.get("history") or {}).get("before", 0)
+    compacted = entry.get("seed_compacted", False)
+    if before + len(transcript) != entry["rows"] + int(compacted):
+        raise ValueError("HTTP history cursor + visible rows does not match seeded count")
+    tail = transcript[-50:]
+    expected = entry["tail"]
+    if compacted:
+        if (not tail or "message_id" not in tail[-1] or tail[-1]["message_id"] is not None
+                or tail[-1].get("role") != "system" or tail[-1].get("text") != "Контекст автоматически сжат"):
+            raise ValueError("HTTP snapshot missing the seeded compaction notice")
+        tail, expected = tail[:-1], expected[-49:]
+    actual = [dict(message_id=message["message_id"], text=message["text"]) for message in tail]
+    if actual != expected:
+        raise ValueError("HTTP snapshot tail changed seeded message IDs/text")
+    return dict(session_id=snapshot["session_id"], visible_messages=len(transcript),
+                history_before=before, total_messages=before + len(transcript), tail_matched=True)
+
+
 def write_json(path, value):
     Path(path).write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
 
@@ -55,8 +82,10 @@ def prepare_fixtures(args, *, storage_record=None):
     root.mkdir(parents=True, exist_ok=False)
     workspace = root / "workspace"
     workspace.mkdir()
-    payload = ("SYNTHETIC_PAYLOAD_" + "0123456789abcdef" * 1024 * args.payload_kib)[:args.payload_kib * 1024]
-    (workspace / "payload.txt").write_text(payload)
+    size = args.payload_kib * 1024
+    pattern = "0123456789abcdef"
+    repeats = (size + len(pattern) - 1) // len(pattern)
+    (workspace / "payload.txt").write_text(("SYNTHETIC_PAYLOAD_" + pattern * repeats)[:size])
     (workspace / "AGENTS.md").write_text("Synthetic local resource benchmark.\n")
     sessions = []
     for rows in args.messages:
@@ -187,14 +216,14 @@ def prepare_case(args, fixtures, case, rows):
         entries[str(config)] = dict(peer=source["peer"], session_dir=str(session),
                                    source_seed=str(source["seed_summary"]),
                                    canonical_files=source["canonical_files"],
-                                   session_id=seed["session_id"], tail=seed["tail"], rows=rows,
-                                   seed_compacted=seed.get("seed_compaction") is not None,
+                                   **display_entry(seed, rows),
                                    model_history_rows=seed.get("model_history_rows", rows))
         if getattr(args, "restart_head", None):
             # The typed fixture has only history mutations plus optional request/response pairs.
             mutations = seed["history_mutations"]
             entries[str(config)]["seed_revision"] = dict(history_revision=mutations,
                     session_seq=mutations + 2 * seed["stored_model_requests"])
+        del seed  # Release the full ID lists before loading the next peer.
     if len(entries) != args.peers or len({entry["session_id"] for entry in entries.values()}) != args.peers:
         raise ValueError("expected exactly one distinct seeded session per peer")
     parent = case / "parent-config" / "configs" / "parent.toml"

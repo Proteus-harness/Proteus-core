@@ -229,14 +229,20 @@ impl BoundTools {
                 .is_some_and(|tool| tool.model_visible())
         });
         let decisions = self.visibility_decisions(cwd, &specs).await?;
-        Ok(specs
+        let visible: Vec<_> = specs
             .into_iter()
             .zip(decisions)
             .filter_map(|(spec, decision)| {
                 visibility_decision_allows(&spec, decision, self.approval.can_request_approval())
                     .then_some(spec)
             })
-            .collect())
+            .collect();
+        // In-place collection can retain the whole catalog for zero visible tools.
+        Ok(if visible.is_empty() {
+            Vec::new()
+        } else {
+            visible
+        })
     }
 
     async fn visibility_decisions(
@@ -264,6 +270,21 @@ impl BoundTools {
     }
 
     pub(crate) async fn validate_model_tools(&self, tools: &[ToolSpec], cwd: &Path) -> Result<()> {
+        self.validate_model_tool_specs(tools)?;
+        for (tool, decision) in tools
+            .iter()
+            .zip(self.visibility_decisions(cwd, tools).await?)
+        {
+            anyhow::ensure!(
+                visibility_decision_allows(tool, decision, self.approval.can_request_approval(),),
+                "model request contains policy-hidden tool '{}'",
+                tool.name
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_model_tool_specs(&self, tools: &[ToolSpec]) -> Result<()> {
         let mut names = std::collections::HashSet::new();
         for tool in tools {
             anyhow::ensure!(
@@ -297,16 +318,6 @@ impl BoundTools {
                     tool.name
                 );
             }
-        }
-        for (tool, decision) in tools
-            .iter()
-            .zip(self.visibility_decisions(cwd, tools).await?)
-        {
-            anyhow::ensure!(
-                visibility_decision_allows(tool, decision, self.approval.can_request_approval(),),
-                "model request contains policy-hidden tool '{}'",
-                tool.name
-            );
         }
         Ok(())
     }
@@ -417,20 +428,18 @@ impl BoundTools {
         {
             anyhow::bail!("tool execution canceled");
         }
-        let decision = self.evaluate_access(&cwd, &call, tool_spec.clone()).await?;
-        let mut enrich = Some(enrich);
+        let (decision, tool_spec) = self.evaluate_access(&cwd, &call, tool_spec).await?;
+        let timeout_ms = tool_spec
+            .as_ref()
+            .and_then(|spec| spec.timeout_ms)
+            .unwrap_or(self.default_timeout_ms);
         match decision {
             PolicyDecision::Allow => {
+                drop(tool_spec);
                 self.record_resolution(&call, &ToolCallResolution::Allowed)
                     .await?;
-                self.invoke_allowed(
-                    observer,
-                    &call,
-                    tool_spec,
-                    cwd,
-                    enrich.take().expect("tool context enrichment"),
-                )
-                .await
+                self.invoke_allowed(observer, &call, timeout_ms, cwd, enrich)
+                    .await
             }
             PolicyDecision::Ask { reason } => {
                 self.binding
@@ -439,13 +448,8 @@ impl BoundTools {
                     .await?;
                 observer.approval_requested(&call, &reason).await?;
                 let approval_request = self.approval.request_approval(
-                    ApprovalRequest::new(
-                        call.clone(),
-                        cwd.clone(),
-                        reason.clone(),
-                        tool_spec.clone(),
-                    )
-                    .with_origin(self.binding.origin.clone()),
+                    ApprovalRequest::new(call.clone(), cwd.clone(), reason.clone(), tool_spec)
+                        .with_origin(self.binding.origin.clone()),
                 );
                 let parent_cancellation = super::model_call_scope::operation_cancellation(
                     &self.binding.scope.cancellation,
@@ -461,13 +465,7 @@ impl BoundTools {
                     self.record_resolution(&call, &ToolCallResolution::Approved)
                         .await?;
                     let result = self
-                        .invoke_allowed(
-                            observer,
-                            &call,
-                            tool_spec,
-                            cwd,
-                            enrich.take().expect("tool context enrichment"),
-                        )
+                        .invoke_allowed(observer, &call, timeout_ms, cwd, enrich)
                         .await?;
                     self.merge_granted_permissions(&result);
                     return Ok(result);
@@ -489,6 +487,7 @@ impl BoundTools {
                 self.finish(observer, &cwd, &call, result).await
             }
             PolicyDecision::Deny { reason } => {
+                drop(tool_spec);
                 self.record_resolution(
                     &call,
                     &ToolCallResolution::PolicyDenied {
@@ -505,6 +504,7 @@ impl BoundTools {
                 .await
             }
             other => {
+                drop(tool_spec);
                 let reason = format!("unsupported policy decision: {other:?}");
                 self.record_resolution(
                     &call,
@@ -529,23 +529,28 @@ impl BoundTools {
         cwd: &Path,
         call: &ToolCall,
         tool_spec: Option<ToolSpec>,
-    ) -> Result<PolicyDecision> {
+    ) -> Result<(PolicyDecision, Option<ToolSpec>)> {
         let Some(spec) = tool_spec else {
-            return Ok(PolicyDecision::Deny {
-                reason: format!("unknown tool: {}", call.name),
-            });
+            return Ok((
+                PolicyDecision::Deny {
+                    reason: format!("unknown tool: {}", call.name),
+                },
+                None,
+            ));
         };
         let ctx = PolicyContext::new(cwd.to_path_buf(), Some(spec))
             .with_granted_permissions(self.permission_grants.snapshot());
         let cancellation =
             super::model_call_scope::operation_cancellation(&self.binding.scope.cancellation);
-        tokio::select! {
+        let decision = tokio::select! {
             biased;
             _ = cancellation.cancelled() => anyhow::bail!("policy evaluation canceled"),
             result = self.policy.evaluate_call(call, &ctx) => {
                 result.map_err(|error| anyhow!("policy component failed while checking tool call: {error:#}"))
             }
-        }
+        }?;
+        // Keep the exact snapshot checked by policy for a possible approval.
+        Ok((decision, ctx.tool_spec))
     }
 
     async fn record_resolution(

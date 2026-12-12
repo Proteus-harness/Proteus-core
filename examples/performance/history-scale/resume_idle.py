@@ -10,29 +10,8 @@ import time
 from urllib.parse import quote
 from urllib.request import urlopen, Request
 
+from fixtures import check_snapshot
 from measurement import Metrics, Tree, classifier, cleanup, save_partial
-
-
-def check_snapshot(snapshot, entry):
-    if snapshot["session_id"] != entry["session_id"]:
-        raise ValueError("HTTP snapshot resumed the wrong seeded session")
-    transcript = snapshot["transcript"]
-    before = (snapshot.get("history") or {}).get("before", 0)
-    compacted = entry.get("seed_compacted", False)
-    if before + len(transcript) != entry["rows"] + int(compacted):
-        raise ValueError("HTTP history cursor + visible rows does not match seeded count")
-    tail = transcript[-50:]
-    expected = entry["tail"]
-    if compacted:
-        if (not tail or tail[-1].get("message_id") is not None or tail[-1].get("role") != "system"
-                or tail[-1].get("text") != "Контекст автоматически сжат"):
-            raise ValueError("HTTP snapshot missing the seeded compaction notice")
-        tail, expected = tail[:-1], expected[-49:]
-    actual = [dict(message_id=message["message_id"], text=message["text"]) for message in tail]
-    if actual != expected:
-        raise ValueError("HTTP snapshot tail changed seeded message IDs/text")
-    return dict(session_id=snapshot["session_id"], visible_messages=len(transcript),
-                history_before=before, total_messages=before + len(transcript), tail_matched=True)
 
 
 def observe(process, config, entry, case, cycle, events, timeout):

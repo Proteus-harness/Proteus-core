@@ -2,9 +2,24 @@
 """Separate post-measurement process: canonical preservation and cold HTTP recovery."""
 import argparse
 import json
+import shutil
+import tempfile
 from pathlib import Path
 
 from journal import digest, require_canonical_file_set, seed_summary, verify_active
+
+
+def _read_active_seed(path):
+    seed = json.loads(Path(path).read_text())
+    if isinstance(seed, dict):
+        # The active history normally repeats a suffix of the display history.
+        # Share equal strings only, preserving both lists and any mismatches.
+        ui, model = seed.get("ids"), seed.get("model_ids")
+        if isinstance(ui, list) and isinstance(model, list) and len(model) <= len(ui):
+            for i, key in enumerate(reversed(model), 1):
+                if isinstance(key, str) and key == ui[-i]:
+                    model[-i] = ui[-i]
+    return seed
 
 
 def verify_case(path, mode, preflight=False):
@@ -30,23 +45,31 @@ def verify_case(path, mode, preflight=False):
                             raise ValueError("original canonical journal prefix changed")
             elif digest(file) != original:
                 raise ValueError(f"canonical seed file changed: {file}")
-        if preflight:
-            from ui_probe import probe
-            seed = json.loads(Path(entry["source_seed"]).read_text())
-            cold_ui = probe(manifest["binary"], config, manifest["workspace"], session, seed,
-                            case / f"preflight-ui-peer-{entry['peer']}.json", exact=True)
-            results.append(dict(peer=entry["peer"], preflight=True, canonical_unchanged=True, cold_ui=cold_ui))
-            continue
-        if mode == "resume-idle":
+        if mode == "resume-idle" and not preflight:
             results.append(dict(peer=entry["peer"], rows=entry["rows"], canonical_unchanged=True))
             continue
-        seed = json.loads(Path(entry["source_seed"]).read_text())
-        verified = verify_active(session, seed, manifest["rounds"])
+        if preflight:
+            seed = json.loads(Path(entry["source_seed"]).read_text())
+            verified = dict(preflight=True, canonical_unchanged=True)
+            stage = "preflight"
+        else:
+            seed = _read_active_seed(entry["source_seed"])
+            verified = verify_active(session, seed, manifest["rounds"])
+            stage = "post-active"
+
+        # The cold runtime only checks display anchors. Drop both per-row
+        # indexes after the independent journal check, before starting Core.
+        if isinstance(seed, dict):
+            seed.pop("ids", None)
+            seed.pop("model_ids", None)
         from ui_probe import probe
         cold_ui = probe(manifest["binary"], config, manifest["workspace"], session, seed,
-                        case / f"post-active-ui-peer-{entry['peer']}.json")
-        results.append(dict(peer=entry["peer"], **verified, cold_ui=cold_ui,
-                            journal_sha256=cold_ui["journal_sha256"]))
+                        case / f"{stage}-ui-peer-{entry['peer']}.json", exact=preflight)
+        result = dict(peer=entry["peer"], **verified, cold_ui=cold_ui)
+        if not preflight:
+            result["journal_sha256"] = cold_ui["journal_sha256"]
+        results.append(result)
+        del seed
     return results
 
 
@@ -72,10 +95,18 @@ def main():
     if args.command == "seed":
         result = seed_summary(args.session, args.rows, args.text_repeats, args.model_history_rows,
                               args.seed_model_requests, args.request_payload_kib)
+        # Stream both ID lists without building a full JSON string.
+        # Do not truncate an existing result until serialization has succeeded.
+        with tempfile.TemporaryFile(mode="w+") as staged:
+            json.dump(result, staged, ensure_ascii=False, indent=2)
+            staged.write("\n")
+            staged.seek(0)
+            with args.output.open("wb") as output:
+                shutil.copyfileobj(staged.buffer, output)
     else:
         result = verify_case(args.manifest, args.mode if args.command == "case" else "agent-control",
                              preflight=args.command == "preflight")
-    args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+        args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
 
 
 if __name__ == "__main__":

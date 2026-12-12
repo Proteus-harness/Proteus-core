@@ -13,6 +13,15 @@ from launcher import MANIFEST_ENV
 from measurement import Metrics, Tree, classifier, cleanup, save_partial
 
 
+def stderr_tail(path, limit):
+    """Keep the last characters, not the whole failed run, with normal text decoding."""
+    tail = ""
+    with path.open() as stream:
+        while chunk := stream.read(32 * 1024):
+            tail = (tail + chunk)[-limit:]
+    return tail
+
+
 def abort_unobserved_group(process):
     """Popen created a fresh session; keep its child PID reserved until killed.
 
@@ -121,7 +130,7 @@ def run(args, case, manifest):
             while not messages.empty():
                 events.append(messages.get_nowait())
             if process.returncode:
-                raise RuntimeError((case / "driver.stderr.log").read_text()[-6000:])
+                raise RuntimeError(stderr_tail(case / "driver.stderr.log", 6000))
             if not any(event["phase"] == "done" for event in events):
                 raise ValueError("driver completion event is missing")
             launched = [json.loads(line) for line in (case / "launcher.jsonl").read_text().splitlines()]

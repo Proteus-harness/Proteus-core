@@ -15,7 +15,7 @@ ROOT = HERE.parents[2]
 
 
 def run_verifier(args, case, command, prefix):
-    from active import abort_unobserved_group
+    from active import abort_unobserved_group, stderr_tail
     environment = dict(args.env)
     environment.pop("PROTEUS_MEMORY_TRACE", None)
     with (case / f"{prefix}.stdout.log").open("w") as output, (case / f"{prefix}.stderr.log").open("w") as error:
@@ -28,7 +28,8 @@ def run_verifier(args, case, command, prefix):
                 abort_unobserved_group(process)
             raise
     if process.returncode:
-        raise RuntimeError(f"{prefix} failed: {(case / f'{prefix}.stderr.log').read_text()[-3000:]}")
+        detail = stderr_tail(case / f"{prefix}.stderr.log", 3000)
+        raise RuntimeError(f"{prefix} failed: {detail}")
 
 
 def arguments():

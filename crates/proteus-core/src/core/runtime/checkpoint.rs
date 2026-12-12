@@ -156,7 +156,7 @@ impl WorkflowHistoryRecorder for TurnHistoryRecorder {
             &checkpoint.tool_results,
             compaction.is_some(),
         )?;
-        if let Some(store) = &self.store {
+        let prepared_ack = if let Some(store) = &self.store {
             let agent = self.attribution.agent.expect("root turn attribution");
             store
                 .checkpoint_history(
@@ -167,7 +167,12 @@ impl WorkflowHistoryRecorder for TurnHistoryRecorder {
                     checkpoint.tool_results,
                 )
                 .await?;
-        }
+            None
+        } else {
+            // Rebase preserves the proposed prefix and can only append carried
+            // tool results. Without a store, reuse the prefix for an exact ACK.
+            Some(prepared.final_messages).filter(|rows| rows.len() == next_history.len())
+        };
         if compaction.is_some() {
             self.model_context.lock().await.compacted();
             self.interrupted_turns.lock().await.clear();
@@ -197,7 +202,7 @@ impl WorkflowHistoryRecorder for TurnHistoryRecorder {
         );
         Ok(crate::contracts::WorkflowCheckpointAck {
             history: progress,
-            messages: history.clone(),
+            messages: prepared_ack.unwrap_or_else(|| history.clone()),
             revision: Some(revision),
         })
     }

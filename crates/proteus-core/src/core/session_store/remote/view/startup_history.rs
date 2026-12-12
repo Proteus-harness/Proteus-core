@@ -59,7 +59,7 @@ impl StartupHistory {
     pub(super) fn fingerprints(&mut self) -> Result<Vec<[u8; 32]>> {
         let hash = crate::core::history_message_sha256;
         match self {
-            Self::Full(rows) => rows.iter().map(hash).collect(),
+            Self::Full(rows) => super::history_fingerprints(rows, Vec::new()),
             Self::Plain { rows, scratch, .. } => {
                 // A fallible collect grows geometrically; this certified input
                 // has one digest per row. A refused reserve keeps normal growth.

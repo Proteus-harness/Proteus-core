@@ -90,6 +90,9 @@ impl ContextPreparation for RuntimeContextPreparation {
                 && accepted_capabilities == model_capabilities,
             "context preparation changed bound input or target"
         );
+        // Validation indexes the original messages and the candidate. The
+        // hook's equal copy of the input no longer needs to overlap those indexes.
+        drop(accepted_input);
         validate_context_preparation_output(&input, &output)?;
         Ok(ContextPreparationResult { output, target })
     }

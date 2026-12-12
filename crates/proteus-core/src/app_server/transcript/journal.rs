@@ -489,9 +489,23 @@ impl TranscriptProjectionState {
         self.seen_results.clear();
     }
 
-    // An owned append payload is separate from canonical state. Only a lone
-    // plain text part can become the row without joining.
+    // Owned display payloads are separate from canonical state.
     fn append_owned_message(&mut self, message: &mut CanonicalMessage, hide_compactor_parts: bool) {
+        if let [part] = message.parts.as_mut_slice()
+            && let ContentPart::ToolResult { result } = &mut part.payload
+            // Without a call date, keep the borrowed path's message-date fallback.
+            && let Some(date) = self.timestamps.call(&result.call_id)
+        {
+            // Match append_message: a hidden part consumes its identity, not the call ID.
+            if self.seen_parts.insert(part.part_id)
+                && part.scope == PartScope::Conversation
+                && !(hide_compactor_parts && part.provenance == PartProvenance::Compactor)
+                && self.seen_results.insert(result.call_id.clone())
+            {
+                append_owned_transcript_tool_result(&mut self.transcript, result, Some(date));
+            }
+            return;
+        }
         if let [part] = message.parts.as_mut_slice()
             && matches!(part.payload, ContentPart::Text { .. })
             && !(hide_compactor_parts && part.provenance == PartProvenance::Compactor)

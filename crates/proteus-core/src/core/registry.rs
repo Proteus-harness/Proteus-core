@@ -596,7 +596,7 @@ impl RuntimeRegistry {
 
     pub(crate) fn tools_for_model(&self, model: Option<&ModelRef>) -> Result<ToolRegistry> {
         let mut tools = ToolRegistry::new();
-        for (_source, spec) in self.tools.entries() {
+        for spec in self.tools.specs() {
             if !matches!(
                 spec.surface,
                 crate::domain::ToolSurface::ProviderHosted { .. }
@@ -710,7 +710,7 @@ fn filter_tools(
     names: &std::collections::BTreeSet<String>,
 ) -> Result<ToolRegistry> {
     let mut selected = ToolRegistry::new();
-    for (_, spec) in tools.entries() {
+    for spec in tools.specs() {
         if names.contains(&spec.name) {
             selected.register_from(tools, &spec.name)?;
         }

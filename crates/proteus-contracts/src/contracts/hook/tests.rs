@@ -47,14 +47,16 @@ fn tool_selection_chain_only_narrows_and_preserves_full_specs() {
         apply_hook_response(&narrowed, &HookResponse::Continue).unwrap(),
         narrowed
     );
-    assert!(
-        apply_hook_response(
-            &narrowed,
-            &HookResponse::ToolSelection {
-                output: ToolSelectionOutput::new(vec![second]),
-            }
-        )
-        .is_err(),
+    let restore = HookResponse::ToolSelection {
+        output: ToolSelectionOutput::new(vec![second]),
+    };
+    validate_hook_response(&event, &restore).unwrap();
+    let rejected = apply_hook_response(&narrowed, &restore).unwrap_err();
+    assert_eq!(
+        validate_hook_response(&narrowed, &restore)
+            .unwrap_err()
+            .to_string(),
+        rejected.to_string(),
         "later hooks cannot restore omitted tools"
     );
     assert!(
@@ -240,6 +242,54 @@ fn notification_and_blank_blocks_are_rejected_strictly() {
     assert!(serde_json::from_str::<HookResponse>(r#"{"action":"continue","extra":true}"#).is_err());
 }
 #[test]
+fn borrowed_model_context_preserves_the_other_request_fields() {
+    use crate::{
+        domain::{
+            CacheHints, ModelLimits, ReasoningConfig, ResponseFormat, SamplingConfig, ToolChoice,
+            ToolSafety,
+        },
+        model_standard::{InstructionKind, MessageRole, ModelOperation},
+    };
+    let request = CanonicalModelRequest::new(
+        ModelRef::new("fake", "x"),
+        vec![CanonicalMessage::text(MessageRole::User, "original")],
+    )
+    .with_instructions(vec![InstructionBlock::new(
+        InstructionKind::System,
+        "old",
+        1,
+    )])
+    .with_tools(vec![ToolSpec::new(
+        "read",
+        "Read",
+        serde_json::json!({}),
+        ToolSafety::ReadOnly,
+    )])
+    .with_tool_choice(ToolChoice::Required)
+    .with_response_format(ResponseFormat::Json)
+    .with_sampling(SamplingConfig::new(Some(0.5), Some(0.8)))
+    .with_reasoning(ReasoningConfig::new(Some("high".into()), true))
+    .with_limits(ModelLimits::new(Some(512), Some(64)))
+    .with_cache(CacheHints::new(true, true).with_routing_key("route"))
+    .with_client_metadata([("client".into(), "test".into())].into())
+    .with_metadata(serde_json::json!({"source": "test"}));
+    let response = HookResponse::ModelContext {
+        messages: vec![CanonicalMessage::text(MessageRole::User, "replacement")],
+        instructions: vec![InstructionBlock::new(InstructionKind::Developer, "new", 2)],
+    };
+    for operation in [ModelOperation::Complete, ModelOperation::Compact] {
+        let event = HookEvent::BeforeModel {
+            origin: ModelCallOrigin::Auxiliary,
+            request: request.clone().with_operation(operation),
+        };
+        assert_eq!(
+            apply_hook_response(&event, &response).unwrap(),
+            apply_hook_response_owned(event, &response).unwrap()
+        );
+    }
+}
+
+#[test]
 fn model_context_cannot_rewrite_existing_canonical_part() {
     let original = CanonicalMessage::text(crate::model_standard::MessageRole::User, "original");
     let event = HookEvent::BeforeModel {
@@ -256,6 +306,8 @@ fn model_context_cannot_rewrite_existing_canonical_part() {
     };
     let applied = apply_hook_response(&event, &response).unwrap_err();
     assert!(applied.to_string().contains("immutable part"));
+    let borrowed = validate_hook_response(&event, &response).unwrap_err();
+    assert_eq!(borrowed.to_string(), applied.to_string());
     let checked = validate_hook_response_owned(event, &response).unwrap_err();
     assert_eq!(checked.to_string(), applied.to_string());
 }

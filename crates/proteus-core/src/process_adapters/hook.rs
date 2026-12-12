@@ -62,8 +62,8 @@ impl HookHandler for ProcessHookAdapter {
             .client
             .invoke_with_dispatcher_and_cancel_check(
                 PROCESS_HOOK_INVOKE_METHOD,
-                &HookInvocation {
-                    input: &input,
+                HookInvocation {
+                    input,
                     reuse_input_messages,
                 },
                 Arc::new(super::operation_host::OperationHost::Hook(host.clone())),
@@ -76,9 +76,9 @@ impl HookHandler for ProcessHookAdapter {
 }
 
 #[derive(Serialize)]
-struct HookInvocation<'a> {
+struct HookInvocation {
     #[serde(flatten)]
-    input: &'a HookInput,
+    input: HookInput,
     #[serde(skip_serializing_if = "Option::is_none")]
     reuse_input_messages: Option<bool>,
 }

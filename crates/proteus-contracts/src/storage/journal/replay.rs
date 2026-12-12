@@ -5,6 +5,7 @@ use ring::digest::{Context, SHA256};
 use serde::de::Error;
 use serde_json::Value;
 use std::{
+    borrow::Cow,
     collections::HashMap,
     io::{self, BufWriter, Write},
     ops::Deref,
@@ -183,17 +184,30 @@ impl JournalReadRecord {
         payload: Value,
         sequences: HashMap<String, SharedJournalSequence>,
     ) -> serde_json::Result<Self> {
-        let allowed = JournalEntry::stored_message_paths(kind, &payload);
-        for path in sequences.keys() {
-            if !allowed.contains(path)
-                || !payload
-                    .pointer(path)
-                    .and_then(Value::as_array)
-                    .is_some_and(Vec::is_empty)
-            {
-                return Err(serde_json::Error::custom(
-                    "invalid shared journal message slot",
-                ));
+        if !sequences.is_empty() {
+            let mut allowed = JournalEntry::stored_message_paths(kind, &payload);
+            // Sort in place only if repeated scans would cost more than
+            // n * log2(n) comparisons. A single sparse lookup needs no index.
+            let indexed = sequences.len() > allowed.len().max(2).ilog2() as usize;
+            if indexed {
+                allowed.sort_unstable();
+            }
+            for path in sequences.keys() {
+                let valid = if indexed {
+                    allowed.binary_search(path).is_ok()
+                } else {
+                    allowed.contains(path)
+                };
+                if !valid
+                    || !payload
+                        .pointer(path)
+                        .and_then(Value::as_array)
+                        .is_some_and(Vec::is_empty)
+                {
+                    return Err(serde_json::Error::custom(
+                        "invalid shared journal message slot",
+                    ));
+                }
             }
         }
         let mut shared = SharedMessageFields {
@@ -206,10 +220,10 @@ impl JournalReadRecord {
             let mut entry = JournalEntry::from_kind_and_payload(kind, payload)?;
             match &mut entry {
                 JournalEntry::HistoryMutated(history) => {
-                    shared.fill("/messages", &mut history.messages)
+                    shared.fill_once("/messages", &mut history.messages)
                 }
                 JournalEntry::ModelRequestRecorded(model) => {
-                    shared.fill("/request/messages", &mut model.request.messages)
+                    shared.fill_once("/request/messages", &mut model.request.messages)
                 }
                 _ => {}
             }
@@ -267,20 +281,83 @@ impl SharedMessageFields {
             })
     }
 
+    // Unlike hook pools, these slots are consumed exactly once.
+    fn fill_once(&mut self, path: &str, messages: &mut Vec<CanonicalMessage>) {
+        if let Some(sequence) = self.sequences.remove(path) {
+            Self::restore(
+                path,
+                Cow::Owned(sequence.blocks),
+                messages,
+                &mut self.origins,
+            );
+        }
+    }
+
     pub(super) fn fill(&mut self, path: &str, messages: &mut Vec<CanonicalMessage>) {
         if let Some(sequence) = self.sequences.get(path) {
-            *messages = sequence
-                .blocks
-                .iter()
-                .flat_map(|block| block.messages.iter().cloned())
-                .collect();
-            if !messages.is_empty() {
-                self.origins.push(MessageOrigin {
-                    start: messages.as_ptr() as usize,
-                    len: messages.len(),
-                    blocks: sequence.blocks.clone(),
-                });
+            Self::restore(
+                path,
+                Cow::Borrowed(&sequence.blocks),
+                messages,
+                &mut self.origins,
+            );
+        }
+    }
+
+    pub(super) fn fill_trace(
+        &mut self,
+        trace: &mut crate::contracts::HookTrace,
+        prefix: &str,
+    ) -> serde_json::Result<()> {
+        for (path, sequence) in &self.sequences {
+            if let Some(relative) = path.strip_prefix(prefix) {
+                let target = hook_trace::message_slot(trace, relative).ok_or_else(|| {
+                    serde_json::Error::custom("invalid shared hook message target")
+                })?;
+                Self::restore(
+                    path,
+                    Cow::Borrowed(&sequence.blocks),
+                    target,
+                    &mut self.origins,
+                );
             }
+        }
+        Ok(())
+    }
+
+    fn restore(
+        path: &str,
+        blocks: Cow<'_, [SharedJournalBlock]>,
+        messages: &mut Vec<CanonicalMessage>,
+        origins: &mut Vec<MessageOrigin>,
+    ) {
+        let source = blocks
+            .iter()
+            .flat_map(|block| block.messages.iter().cloned());
+        // A history mutation can become the live conversation and grow on the next
+        // append. Keep its growth policy; model and hook snapshots are read-only.
+        *messages = if path == "/messages" {
+            source.collect()
+        } else {
+            let count = blocks
+                .iter()
+                .fold(0_usize, |n, block| n.saturating_add(block.messages().len()));
+            let mut restored = Vec::new();
+            // An unavailable reservation falls back to incremental growth.
+            let _ = restored.try_reserve_exact(count);
+            restored.extend(source);
+            restored
+        };
+        if !messages.is_empty() {
+            origins.push(MessageOrigin {
+                start: messages.as_ptr() as usize,
+                len: messages.len(),
+                // Do not pin a producer's oversized buffer for the lifetime of the record.
+                blocks: match blocks {
+                    Cow::Owned(v) if v.capacity() == v.len() => v,
+                    _ => blocks.to_vec(),
+                },
+            });
         }
     }
 
