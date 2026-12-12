@@ -2,11 +2,13 @@
 //! The UI is a synchronous state machine. Only the edge of this crate owns
 //! a terminal, a child process and concurrent IO.
 mod backend;
+mod commands;
 mod picker;
 mod prompt;
 mod queue;
 mod state;
 mod text;
+mod tool;
 mod transcript;
 mod transport;
 mod view;

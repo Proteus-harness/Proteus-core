@@ -1,5 +1,5 @@
 use super::*;
-use crate::text::wrap;
+use crate::{text::wrap, tool};
 use proteus_contracts::app_protocol::AppTranscriptMessage;
 use std::collections::VecDeque;
 
@@ -28,6 +28,7 @@ pub(super) fn render(f: &mut Frame, area: Rect, ui: &Ui) -> (usize, bool) {
     let height = area.height as usize;
     let need = ui.scroll.saturating_add(height);
     let mut lines = VecDeque::new();
+    let mut separate = false;
     // Stop at the first offscreen row. Repainting a spinner should not walk
     // all the paged history above the viewport.
     for message in ui.chat.rows.iter().rev() {
@@ -35,9 +36,10 @@ pub(super) fn render(f: &mut Frame, area: Rect, ui: &Ui) -> (usize, bool) {
             break;
         }
         let next = format_message(message, area.width as usize, ui.expanded);
-        if !lines.is_empty() && message.tool.is_none() {
+        if separate {
             lines.push_front(Line::default());
         }
+        separate = message.role == "user";
         for line in next.into_iter().rev() {
             lines.push_front(line);
         }
@@ -67,19 +69,12 @@ fn format_message(
     if let Some(tool) = &message.tool {
         let (mark, color) = match tool.status.as_str() {
             "done" | "completed" => ("✓", Color::Green),
-            "failed" | "denied" | "interrupted" => ("×", Color::Red),
+            "failed" | "error" | "denied" | "rejected" | "interrupted" | "canceled"
+            | "cancelled" => ("×", Color::Red),
             _ => ("•", Color::Yellow),
         };
-        let args = tool.effective_args.as_ref().unwrap_or(&tool.args);
-        let arg = args
-            .get("command")
-            .or_else(|| args.get("path"))
-            .and_then(|v| v.as_str());
-        let name = clip(&tool.name, width.saturating_sub(4));
-        let preview = clip(
-            arg.unwrap_or(&tool.status),
-            width.saturating_sub(name.width() + 5),
-        );
+        let name = clip(tool::label(tool), width.saturating_sub(4));
+        let preview = tool::preview(tool, width.saturating_sub(name.width() + 5));
         lines.push(Line::from(vec![
             Span::styled(format!("  {mark} {name} "), Style::default().fg(color)),
             Span::styled(preview, muted()),
@@ -87,20 +82,17 @@ fn format_message(
         if expanded {
             paragraph(
                 &mut lines,
-                &serde_json::to_string_pretty(args).unwrap_or_default(),
+                &tool::details(tool),
                 width,
                 false,
-                muted(),
+                Style::default(),
             );
-            if let Some(text) = &tool.result {
-                paragraph(&mut lines, text, width, false, Style::default());
-            }
         }
     } else if let Some(sub) = &message.subagent {
         let name = format!(
             "  ↳ {} · {}  {}",
             sub.role,
-            sub.status,
+            tool::status(&sub.status),
             sub.description.as_deref().unwrap_or_default()
         );
         lines.push(Line::styled(
@@ -126,14 +118,24 @@ fn format_message(
                 muted(),
             ));
         }
-        lines.push(Line::from(heading));
-        paragraph(
-            &mut lines,
-            &message.text,
-            width,
-            message.role == "assistant",
-            Style::default(),
-        );
+        let plain = !message.streaming
+            && message.images.is_empty()
+            && !message.text.contains(['\n', '\t'])
+            && !message.text.starts_with(['#', '>', '`'])
+            && label.width() + 2 + message.text.width() <= width;
+        if plain {
+            heading.push(Span::raw(format!("  {}", printable(&message.text))));
+            lines.push(Line::from(heading));
+        } else {
+            lines.push(Line::from(heading));
+            paragraph(
+                &mut lines,
+                &message.text,
+                width,
+                message.role == "assistant",
+                Style::default(),
+            );
+        }
     }
     if let Some(metrics) = &message.turn_metrics
         && let (Some(tokens), Some(ms)) = (metrics.output_tokens, metrics.elapsed_ms)

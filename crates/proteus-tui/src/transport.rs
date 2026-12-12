@@ -176,7 +176,7 @@ impl Client {
                 .await?,
             )?),
             Action::Sessions => Reply::Sessions(self.get(&route("/sessions/current", dir)?).await?),
-            Action::Models => Reply::Models(self.get(&route("/config", dir)?).await?),
+            Action::Catalog(kind) => Reply::Catalog(kind, self.get(&route("/config", dir)?).await?),
             Action::Setting(setting) => {
                 let body = SetSessionSettingRequest {
                     id: None,

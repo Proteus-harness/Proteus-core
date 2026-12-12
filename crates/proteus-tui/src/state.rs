@@ -14,6 +14,7 @@ use proteus_contracts::app_protocol::{
 };
 
 use crate::{
+    commands::Local,
     picker::{Choice, Picker},
     prompt::Prompt,
     queue::{Change, QueueEditor},
@@ -24,6 +25,12 @@ use crate::{
 pub(crate) struct Opened {
     pub dir: PathBuf,
     pub config: ConfigSummary,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Catalog {
+    Models,
+    Effort,
 }
 
 pub(crate) enum Action {
@@ -37,7 +44,7 @@ pub(crate) enum Action {
     Respond(StdioRequest),
     Commands,
     Sessions,
-    Models,
+    Catalog(Catalog),
     Setting(SessionSettingUpdate),
     Resume(PathBuf),
     New,
@@ -52,7 +59,7 @@ pub(crate) enum Reply {
     Display(String, ConfigSummary),
     Commands(Vec<UserCommand>),
     Sessions(Vec<AppSessionSummary>),
-    Models(ConfigSummary),
+    Catalog(Catalog, ConfigSummary),
     Configured(ConfigSummary),
     Opened(Opened),
     Older(AppTranscriptCursor, AppTranscriptPage),
@@ -60,6 +67,7 @@ pub(crate) enum Reply {
 
 pub(crate) enum Ticket {
     Request,
+    Commands,
     Cancel,
     Queue,
     Response(String),
@@ -68,6 +76,7 @@ pub(crate) enum Ticket {
 pub(crate) enum Panel {
     Text { title: &'static str, text: String },
     Picker(Picker),
+    Tool { list: Picker, call_id: String },
     Queue(QueueEditor),
 }
 
@@ -122,6 +131,8 @@ pub(crate) struct Ui {
     pub composer: Composer,
     saved: HashMap<PathBuf, Composer>,
     pub panel: Option<Panel>,
+    pub suggestions: Option<Picker>,
+    pub loading_commands: bool,
     pub prompt: Option<Prompt>,
     pub queued: Vec<AppQueuedUserMessage>,
     pub queue_busy: bool,
@@ -129,6 +140,7 @@ pub(crate) struct Ui {
     pub at_top: bool,
     pub panel_scroll: usize,
     pub expanded: bool,
+    pub turn_tick: Option<usize>,
     pub notice: Option<String>,
     pub connected: bool,
     pub quit: bool,
@@ -151,6 +163,8 @@ impl Ui {
             composer: Composer::default(),
             saved: HashMap::new(),
             panel: None,
+            suggestions: None,
+            loading_commands: false,
             prompt: None,
             queued: vec![],
             queue_busy: false,
@@ -158,6 +172,7 @@ impl Ui {
             at_top: true,
             panel_scroll: 0,
             expanded: false,
+            turn_tick: None,
             notice: None,
             connected: false,
             quit: false,
@@ -210,10 +225,17 @@ impl Ui {
     }
 
     pub fn begin(&mut self, action: &Action) -> Ticket {
+        // Listing commands is a read, independent of any outstanding turn.
+        // It cannot retire a submission or replace the active editor.
+        if matches!(action, Action::Commands) {
+            self.loading_commands = true;
+            return Ticket::Commands;
+        }
         self.notice = None;
         self.busy = Some(match action {
             Action::Submit { run_id, .. } => {
                 self.submitted = Some(run_id.clone());
+                self.turn_tick = None;
                 self.scroll = 0;
                 "Выполнение"
             }
@@ -230,9 +252,9 @@ impl Ui {
                 self.replying = Some(id.clone());
                 return Ticket::Response(id);
             }
-            Action::Commands => "Команды",
+            Action::Commands => unreachable!(),
             Action::Sessions => "История",
-            Action::Models => "Каталог моделей",
+            Action::Catalog(_) => "Каталог моделей",
             Action::Setting(_) => "Настройки",
             Action::Resume(_) | Action::New => "Открываю чат",
             Action::Older(_) => "Загружаю историю",
@@ -244,6 +266,7 @@ impl Ui {
     /// are stored in the view model.
     pub fn finish(&mut self, ticket: Ticket, result: Result<Reply, String>) -> bool {
         match ticket {
+            Ticket::Commands => self.loading_commands = false,
             Ticket::Request => {
                 self.busy = None;
                 self.submitted = None;
@@ -273,26 +296,44 @@ impl Ui {
                 self.config = config;
                 self.details("Ответ Core", text);
             }
-            Ok(Reply::Sessions(sessions)) => self.picker(Picker::sessions(sessions, &self.dir)),
-            Ok(Reply::Commands(commands)) => {
-                let mut picker = Picker::commands(commands);
-                if let Some(filter) = self.composer.draft.text.strip_prefix('/')
-                    && !filter.contains(char::is_whitespace)
-                {
-                    picker.filter.replace(filter.into());
-                    picker.refresh();
-                }
+            Ok(Reply::Sessions(sessions)) => {
+                let picker = Picker::sessions(sessions, &self.dir, |dir| {
+                    let editor = if dir == self.dir {
+                        Some(&self.composer)
+                    } else {
+                        self.saved.get(dir)
+                    };
+                    editor.is_some_and(|e| !e.draft.text.trim().is_empty())
+                });
                 self.picker(picker);
             }
-            Ok(Reply::Models(config)) => {
-                self.config = config;
-                let models = Picker::models(&self.config);
-                if models.items.is_empty()
-                    && let Some(error) = &self.config.model_catalog_error
+            Ok(Reply::Commands(commands)) => {
+                if let Some(Panel::Picker(picker)) = &mut self.panel
+                    && picker.palette
                 {
+                    picker.add_catalog(commands);
+                } else if let Some(picker) = &mut self.suggestions {
+                    picker.add_catalog(commands);
+                }
+            }
+            Ok(Reply::Catalog(kind, config)) => {
+                self.config = config;
+                let picker = match kind {
+                    Catalog::Models => Some(Picker::models(&self.config)),
+                    Catalog::Effort => Picker::effort(&self.config),
+                };
+                if let Some(picker) = picker.filter(|p| !p.items.is_empty()) {
+                    self.picker(picker);
+                } else if let Some(error) = &self.config.model_catalog_error {
                     self.details("Каталог недоступен", error.clone());
                 } else {
-                    self.picker(models);
+                    self.notice = Some(
+                        match kind {
+                            Catalog::Models => "Нет доступных моделей",
+                            Catalog::Effort => "Для этой модели нет выбора уровня рассуждения",
+                        }
+                        .into(),
+                    );
                 }
             }
             Ok(Reply::Configured(config)) => self.config = config,
@@ -404,46 +445,115 @@ impl Ui {
         self.panel = Some(Panel::Text { title, text });
     }
 
-    fn command(&mut self, name: &str) -> Option<Action> {
-        match name {
-            "help" => self.details("Справка", HELP.into()),
-            "quit" | "exit" => self.quit = true,
-            "new" => return Some(Action::New),
-            "sessions" => return Some(Action::Sessions),
-            "" | "commands" => return Some(Action::Commands),
-            "model" => return Some(Action::Models),
-            "settings" => self.picker(Picker::settings(&self.config)),
-            _ => {
-                // A palette choice prepares a server command for review.
-                // In particular it never silently executes /clear or a tool.
-                let draft = &mut self.composer.draft;
-                let args = if draft.text.starts_with('/') {
-                    String::new()
-                } else {
-                    draft.take()
-                };
-                draft.replace(format!("/{name} {args}"));
+    fn local(&mut self, action: Local) -> Option<Action> {
+        if action.idle_only() && !self.can_request() {
+            return None;
+        }
+        match action {
+            Local::New => return Some(Action::New),
+            Local::Sessions => return Some(Action::Sessions),
+            Local::Models => return Some(Action::Catalog(Catalog::Models)),
+            Local::Effort => return Some(Action::Catalog(Catalog::Effort)),
+            Local::Settings => self.picker(Picker::settings(&self.config)),
+            Local::Help => self.details("Справка", HELP.into()),
+            Local::Info => {
+                let text = self
+                    .notice
+                    .clone()
+                    .unwrap_or_else(|| self.config.display_text.clone());
+                self.details("Подробности", text);
             }
+            Local::Tools => self.picker(Picker::tools(&self.chat.rows)),
+            Local::Expand => self.expanded = !self.expanded,
+            Local::Queue if !self.queue_busy => {
+                if let Some(item) = self.queued.first() {
+                    self.notice = None;
+                    self.panel = Some(Panel::Queue(QueueEditor::new(item)));
+                } else {
+                    self.notice = Some("Очередь пуста".into());
+                }
+            }
+            Local::Queue => {}
         }
         None
     }
 
     fn choose(&mut self, choice: Choice) -> Option<Action> {
         match choice {
+            Choice::Local(action) => {
+                if action.idle_only() && !self.can_request() {
+                    return None;
+                }
+                if self.slash_prefix().is_some() {
+                    self.composer.draft.take();
+                }
+                return self.local(action);
+            }
+            // A command from the list is always staged for review. Preserve
+            // an existing argument or an ordinary draft, including newlines.
+            Choice::Command(name) => {
+                let draft = &mut self.composer.draft;
+                let text = draft.take();
+                let args = if text.starts_with('/') && !text.starts_with("//") {
+                    text.split_once(char::is_whitespace)
+                        .map_or("", |(_, tail)| tail)
+                } else {
+                    &text
+                };
+                draft.replace(format!("/{name} {args}"));
+            }
+            Choice::Tool(_) => unreachable!("handled in the tool list"),
+            _ if !self.can_request() => {}
             Choice::Session(dir) if dir != self.dir => return Some(Action::Resume(dir)),
             Choice::Session(_) => {}
             Choice::Setting(setting) => return Some(Action::Setting(setting)),
-            Choice::Options(setting) if setting.id == "model" => return Some(Action::Models),
-            Choice::Options(setting) => self.picker(Picker::choices(setting)),
-            Choice::Command(name) => {
-                let input = &self.composer.draft.text;
-                if input.starts_with('/') && !input.contains(char::is_whitespace) {
-                    self.composer.draft.take();
-                }
-                return self.command(&name);
+            Choice::Options(setting) if setting.id == "model" => return self.local(Local::Models),
+            Choice::Options(setting) if setting.id == "reasoning_effort" => {
+                return self.local(Local::Effort);
             }
+            Choice::Options(setting) => self.picker(Picker::choices(setting)),
         }
         None
+    }
+
+    fn slash_prefix(&self) -> Option<&str> {
+        self.composer
+            .draft
+            .text
+            .strip_prefix('/')
+            .filter(|s| !s.starts_with('/') && !s.contains(char::is_whitespace))
+    }
+
+    fn palette(&mut self) -> Option<Action> {
+        let active = self.active() || self.busy.is_some() || !self.connected;
+        let mut picker = Picker::commands(false, active, self.expanded);
+        if let Some(prefix) = self.slash_prefix() {
+            picker.filter.replace(prefix.to_owned());
+            picker.refresh();
+        }
+        self.suggestions = None;
+        self.picker(picker);
+        (!active && !self.loading_commands).then_some(Action::Commands)
+    }
+
+    fn suggest(&mut self) -> Option<Action> {
+        let Some(prefix) = self
+            .slash_prefix()
+            .filter(|_| self.connected && self.busy.is_none() && !self.active())
+        else {
+            self.suggestions = None;
+            return None;
+        };
+        let prefix = prefix.to_owned();
+        let fresh = self.suggestions.is_none();
+        let picker = self
+            .suggestions
+            .get_or_insert_with(|| Picker::commands(true, false, self.expanded));
+        if picker.filter.text != prefix {
+            picker.filter.replace(prefix);
+            picker.refresh();
+        }
+        (fresh && !self.loading_commands).then_some(Action::Commands)
     }
 
     fn submit(&mut self) -> Option<Action> {
@@ -451,21 +561,28 @@ impl Ui {
         if text.is_empty() {
             return None;
         }
-        if matches!(text, "/help" | "/quit" | "/exit") {
-            let name = self.composer.draft.take();
-            return self.command(&name.trim()[1..]);
-        }
-        if !self.can_request() {
+        if matches!(text, "/quit" | "/exit") {
+            self.quit = true;
             return None;
+        }
+        if text != "/help" && !self.can_request() {
+            return None;
+        }
+        let text = self.composer.draft.text.trim();
+        if let Some(picker) = self.suggestions.take()
+            && let Some(item) = picker.current()
+            && (picker.moved || (text != "/" && item.title != text && item.title.starts_with(text)))
+        {
+            return self.choose(picker.take()?);
         }
         let text = self.composer.draft.take();
         let input = text.trim();
         self.composer.record(&text);
-        if matches!(
-            input,
-            "/" | "/new" | "/sessions" | "/commands" | "/model" | "/settings"
-        ) {
-            return self.command(&input[1..]);
+        if matches!(input, "/" | "/commands") {
+            return self.palette();
+        }
+        if let Some(action) = Local::parse(input) {
+            return self.local(action);
         }
         let command = input.starts_with('/') && !input.starts_with("//");
         let text = if command {
@@ -523,6 +640,7 @@ impl Ui {
             }
         } else if self.panel.is_none() {
             self.composer.recall = None;
+            self.suggestions = None;
             self.composer.draft.paste(text);
         }
     }
@@ -571,7 +689,10 @@ impl Ui {
         let idle = !self.active() && self.busy.is_none();
         if let Some(panel) = &mut self.panel {
             if key.code == Esc || (ctrl && key.code == Char('c')) {
-                self.panel = None;
+                self.panel = match self.panel.take() {
+                    Some(Panel::Tool { list, .. }) => Some(Panel::Picker(list)),
+                    _ => None,
+                };
                 return None;
             }
             match panel {
@@ -592,15 +713,22 @@ impl Ui {
                 }
                 Panel::Picker(picker) if key.code == Enter && picker.current().is_none() => {}
                 Panel::Picker(_) if key.code == Enter => {
-                    if let Some(Panel::Picker(picker)) = self.panel.take()
-                        && let Some(choice) = picker.take()
-                        && self.can_request()
-                    {
-                        return self.choose(choice);
+                    if let Some(Panel::Picker(picker)) = self.panel.take() {
+                        if let Some(Choice::Tool(call_id)) =
+                            picker.current().map(|item| &item.choice)
+                        {
+                            self.panel_scroll = 0;
+                            self.panel = Some(Panel::Tool {
+                                call_id: call_id.clone(),
+                                list: picker,
+                            });
+                        } else if let Some(choice) = picker.take() {
+                            return self.choose(choice);
+                        }
                     }
                 }
                 Panel::Picker(picker) => picker.key(key),
-                Panel::Text { .. } => match key.code {
+                Panel::Text { .. } | Panel::Tool { .. } => match key.code {
                     Up => self.panel_scroll = self.panel_scroll.saturating_sub(1),
                     Down => self.panel_scroll = self.panel_scroll.saturating_add(1),
                     PageUp => self.panel_scroll = self.panel_scroll.saturating_sub(page),
@@ -614,48 +742,24 @@ impl Ui {
             return None;
         }
 
+        if let Some(action) = Local::key(key) {
+            self.suggestions = None;
+            return self.local(action);
+        }
         match key.code {
-            F(1) => return self.command("help"),
-            Char('g') if ctrl => {
-                let text = self
-                    .notice
-                    .clone()
-                    .unwrap_or_else(|| self.config.display_text.clone());
-                self.details("Подробности", text);
-            }
             Char('s') if ctrl => return self.enqueue(),
-            Char('y') if ctrl && !self.queue_busy => {
-                if let Some(item) = self.queued.first() {
-                    self.notice = None;
-                    self.panel = Some(Panel::Queue(QueueEditor::new(item)));
-                } else {
-                    self.notice = Some("Очередь пуста".into());
-                }
-            }
-            Char('t') if ctrl => self.expanded = !self.expanded,
             Char('c') if ctrl && self.composer.draft.text.is_empty() => self.quit = true,
             Char('c') if ctrl => {
+                self.suggestions = None;
                 self.composer.draft.take();
                 self.composer.recall = None;
             }
             Char('d') if ctrl && self.composer.draft.text.is_empty() && !self.active() => {
                 self.quit = true
             }
-            Char('n' | 'o' | 'l' | 'p') if ctrl => {
-                if self.can_request() {
-                    return Some(match key.code {
-                        Char('n') => Action::New,
-                        Char('o') => Action::Sessions,
-                        Char('l') => Action::Models,
-                        _ => Action::Commands,
-                    });
-                }
-            }
-            Tab if self.composer.draft.text.starts_with('/') => {
-                if self.can_request() {
-                    return Some(Action::Commands);
-                }
-            }
+            Char('p') if ctrl => return self.palette(),
+            Tab if self.composer.draft.text.starts_with('/') => return self.palette(),
+            Esc if self.suggestions.is_some() => self.suggestions = None,
             Esc if self.active() => return self.cancel(),
             Esc => {
                 self.notice = None;
@@ -681,7 +785,16 @@ impl Ui {
                 self.scroll = 0;
             }
             Home if ctrl => self.scroll = usize::MAX,
-            Up | Down => self.composer.arrow(key.code == Up, self.editor_width),
+            Up | Down => {
+                if let Some(picker) = &mut self.suggestions
+                    && picker.current().is_some()
+                {
+                    picker.key(key);
+                } else {
+                    self.suggestions = None;
+                    self.composer.arrow(key.code == Up, self.editor_width);
+                }
+            }
             Enter
                 if !key
                     .modifiers
@@ -691,7 +804,9 @@ impl Ui {
             }
             _ => {
                 self.composer.recall = None;
-                self.composer.draft.key(key);
+                if self.composer.draft.key(key) {
+                    return self.suggest();
+                }
             }
         }
         None
@@ -709,7 +824,8 @@ PgUp / PgDn    Листать чат, загрузить ранее
 Ctrl+Home/End  К началу / концу
 Ctrl+S         Уточнить задачу во время хода
 Ctrl+Y         Очередь и остановленные черновики
-Ctrl+T         Детали инструментов и рассуждений
+F2             Найти вызов инструмента и его результат
+Ctrl+T         Детали всех инструментов и рассуждений
 Ctrl+G         Подробности ошибки или профиля
 Ctrl+C         Остановить ход, очистить ввод или выйти
 Ctrl+Q         Выйти
@@ -717,7 +833,9 @@ Ctrl+Q         Выйти
 Ctrl+N         /new       Новый чат
 Ctrl+O         /sessions  Чаты проекта
 Ctrl+L         /model     Выбор модели
-Ctrl+P         /commands  Поиск команд
+Ctrl+R         Уровень рассуждения модели
+Ctrl+P         /commands  Поиск команд и клавиш
+/              Подсказки, ↑ ↓ выбор, Tab весь список
 /settings      Параметры сессии
 //путь         Отправить текст с начальным /
 /quit          Выйти

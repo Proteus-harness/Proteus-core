@@ -1,9 +1,10 @@
 use super::*;
 use crate::{
-    picker::Picker,
+    picker::{Choice, Item, Picker},
     prompt::{Form, Prompt, custom_allowed},
     state::Panel,
     text::wrap,
+    tool,
 };
 use proteus_contracts::app_protocol::AppApprovalRequest;
 
@@ -19,6 +20,7 @@ pub(super) fn render(f: &mut Frame, area: Rect, footer: Rect, ui: &mut Ui) {
             Color::Cyan,
         ),
         (_, Some(Panel::Text { title, .. })) => ((*title).into(), Color::Cyan),
+        (_, Some(Panel::Tool { .. })) => ("Вызов инструмента".into(), Color::Cyan),
         (_, Some(Panel::Picker(p))) => (format!("{} · {}", p.title, p.visible.len()), Color::Cyan),
         (_, Some(Panel::Queue(q))) => {
             let title = if let Some(index) = q.position(&ui.queued) {
@@ -79,10 +81,38 @@ pub(super) fn render(f: &mut Frame, area: Rect, footer: Rect, ui: &mut Ui) {
         }
         (_, Some(Panel::Picker(p))) => {
             picker(f, content, p);
-            if narrow {
+            if p.palette && ui.loading_commands {
+                "Ищу команды Core…"
+            } else if narrow {
                 "↑↓  Enter  Esc назад"
+            } else if matches!(
+                p.current().map(|item| &item.choice),
+                Some(Choice::Command(_))
+            ) {
+                "↑↓ выбор   Enter вставить в поле ввода   Esc назад"
             } else {
                 "↑↓ выбор   Enter открыть   Esc назад   Введите текст для поиска"
+            }
+        }
+        (_, Some(Panel::Tool { call_id, .. })) => {
+            let text = ui
+                .chat
+                .rows
+                .iter()
+                .rev()
+                .filter_map(|row| row.tool.as_ref())
+                .find(|call| call.call_id == *call_id)
+                .map_or_else(
+                    || "Вызов больше не входит в загруженную историю".into(),
+                    tool::details,
+                );
+            let mut lines = Vec::new();
+            append(&mut lines, &text, content.width, Style::default());
+            document(f, content, lines, &mut ui.panel_scroll);
+            if narrow {
+                "↑↓ листать   Esc назад"
+            } else {
+                "↑↓ или PgUp/PgDn листать   Esc к списку   Enter в чат"
             }
         }
         (_, Some(Panel::Text { text, .. })) => {
@@ -147,6 +177,48 @@ fn selection(active: bool, color: Color) -> Style {
     }
 }
 
+pub(super) fn choices(f: &mut Frame, area: Rect, p: &Picker) {
+    let count = usize::from(area.height);
+    let start = p.window(count);
+    for (i, &idx) in p.visible.iter().skip(start).take(count).enumerate() {
+        let item = &p.items[idx];
+        let active = start + i == p.selected;
+        f.render_widget(
+            choice(item, p.palette, active, area.width.into()),
+            row(area, i as u16),
+        );
+    }
+}
+
+fn choice(item: &Item, palette: bool, active: bool, width: usize) -> Line<'static> {
+    let mark = if item.current {
+        "● "
+    } else if active {
+        "› "
+    } else {
+        "  "
+    };
+    let hint = clip(&item.hint, width.saturating_sub(12).min(width / 2));
+    let room = width.saturating_sub(3 + hint.width() + usize::from(!hint.is_empty()));
+    let title = clip(&item.title, room);
+    let detail = if palette && room >= title.width() + 10 && !item.detail.is_empty() {
+        format!("  {}", clip(&item.detail, room - title.width() - 2))
+    } else {
+        String::new()
+    };
+    let gap = " ".repeat(
+        width.saturating_sub(mark.width() + title.width() + detail.width() + hint.width() + 1),
+    );
+    let style = selection(active, Color::Cyan);
+    let secondary = if active { style } else { muted() };
+    Line::from(vec![
+        Span::styled(format!("{mark}{title}"), style),
+        Span::styled(detail, secondary),
+        Span::styled(gap, style),
+        Span::styled(format!("{hint} "), secondary),
+    ])
+}
+
 fn picker(f: &mut Frame, area: Rect, p: &Picker) {
     let search = Rect::new(area.x + 2, area.y, area.width - 2, 1);
     f.render_widget(Span::styled("›", accent(Color::Cyan)), row(area, 0));
@@ -166,19 +238,16 @@ fn picker(f: &mut Frame, area: Rect, p: &Picker) {
         5..=9 => 1,
         _ => 3,
     };
-    let count = usize::from(area.height - offset - detail);
-    let start = p
-        .selected
-        .saturating_sub(count / 2)
-        .min(p.visible.len().saturating_sub(count));
-    for (i, &idx) in p.visible.iter().skip(start).take(count).enumerate() {
-        let item = &p.items[idx];
-        let active = start + i == p.selected;
-        let mark = if item.current { "● " } else { "  " };
-        let title = clip(&item.title, (area.width - 3).into());
-        let line = Line::styled(format!("{mark}{title} "), selection(active, Color::Cyan));
-        f.render_widget(line, row(area, offset + i as u16));
-    }
+    choices(
+        f,
+        Rect::new(
+            area.x,
+            area.y + offset,
+            area.width,
+            area.height - offset - detail,
+        ),
+        p,
+    );
     if detail > 0 {
         let text = printable(&item.detail);
         for (i, part) in wrap(&text, area.width.into())

@@ -61,6 +61,11 @@ pub(crate) fn connecting(f: &mut Frame) {
 pub(crate) fn render(f: &mut Frame, ui: &mut Ui, tick: usize) {
     let screen = f.area();
     ui.size = (screen.width, screen.height);
+    if ui.active() {
+        ui.turn_tick.get_or_insert(tick);
+    } else {
+        ui.turn_tick = None;
+    }
     if ui.too_small() {
         f.render_widget(
             Paragraph::new("Proteus · минимум 22×7\nCtrl+Q — выход"),
@@ -111,7 +116,20 @@ pub(crate) fn render(f: &mut Frame, ui: &mut Ui, tick: usize) {
             row(body, chat.height),
         );
     }
-    (ui.scroll, ui.at_top) = messages::render(f, chat, ui);
+    if let Some(picker) = &ui.suggestions
+        && !picker.visible.is_empty()
+    {
+        let height = picker.visible.len().min(5).min(usize::from(chat.height)) as u16;
+        chat.height -= height;
+        dialogs::choices(
+            f,
+            Rect::new(chat.x, chat.bottom(), chat.width, height),
+            picker,
+        );
+    }
+    if chat.height > 0 {
+        (ui.scroll, ui.at_top) = messages::render(f, chat, ui);
+    }
 
     let heading = if ui.active() {
         "Черновик"
@@ -140,6 +158,15 @@ pub(crate) fn render(f: &mut Frame, ui: &mut Ui, tick: usize) {
                 ),
                 None => format!(" ≈{used} ток. "),
             })
+            .or_else(|| {
+                ui.chat
+                    .rows
+                    .iter()
+                    .rev()
+                    .take(20)
+                    .any(|row| row.tool.is_some())
+                    .then(|| " F2 · вызовы ".into())
+            })
     };
     if let Some(info) = info
         && info.width() + 2 < composer.width.into()
@@ -150,7 +177,14 @@ pub(crate) fn render(f: &mut Frame, ui: &mut Ui, tick: usize) {
     f.render_widget(block, composer);
     f.render_widget(Span::styled(" ›", accent(Color::Cyan)), row(input, 0));
     let field = Rect::new(input.x + 3, input.y, input.width - 3, input.height);
-    draw_editor(f, field, &layout, "Что нужно сделать?");
+    let hint = if ui.active() {
+        "Уточните задачу…"
+    } else if field.width >= 35 {
+        "Что нужно сделать?   / команды"
+    } else {
+        "Ваше сообщение…"
+    };
+    draw_editor(f, field, &layout, hint);
     status(f, footer, ui, tick);
 }
 
@@ -180,10 +214,21 @@ fn header(f: &mut Frame, area: Rect, ui: &Ui) {
         brand
     };
     let remaining = width.saturating_sub(brand.width() + mode.width() + 1);
+    let effort = ui
+        .config
+        .reasoning
+        .effort
+        .as_deref()
+        .filter(|_| remaining >= 25)
+        .map(|effort| format!(" · {}", clip(effort, 14)))
+        .unwrap_or_default();
     let label = clip(
         model,
-        remaining.min(if width >= 80 { width / 2 } else { width }),
+        remaining
+            .saturating_sub(effort.width())
+            .min(if width >= 80 { width / 2 } else { width }),
     );
+    let label = format!("{label}{effort}");
     let space = width.saturating_sub(brand.width() + mode.width() + label.width());
     let path = std::path::Path::new(&ui.config.cwd)
         .file_name()
@@ -254,21 +299,40 @@ fn status(f: &mut Frame, area: Rect, ui: &Ui, tick: usize) {
         } else {
             ""
         };
+        let elapsed = ui
+            .turn_tick
+            .filter(|_| width >= 36)
+            .map(|start| {
+                let seconds = tick.saturating_sub(start) * 132 / 1000;
+                format!("  {seconds} с")
+            })
+            .unwrap_or_default();
         let label = clip(
             ui.chat
                 .activity
                 .filter(|_| ui.active())
                 .or(ui.busy)
                 .unwrap_or("Выполнение"),
-            width.saturating_sub(hint.width() + 2),
+            width.saturating_sub(hint.width() + elapsed.width() + 2),
         );
         Line::from(vec![
             Span::styled(
-                format!("{} {label}", FRAMES[tick % FRAMES.len()]),
+                format!("{} {label}{elapsed}", FRAMES[tick % FRAMES.len()]),
                 accent(Color::Cyan),
             ),
             Span::styled(hint, muted()),
         ])
+    } else if let Some(picker) = &ui.suggestions {
+        let hint = if ui.loading_commands {
+            "Ищу команды Core…"
+        } else if picker.current().is_none() {
+            "Нет совпадений · Esc"
+        } else if width < 50 {
+            "↑↓ выбор   Tab список"
+        } else {
+            "↑↓ выбор   Enter принять   Tab список   Esc скрыть"
+        };
+        Line::styled(hint, muted())
     } else {
         let hint = [
             "Enter отправить   Alt+Enter строка   Ctrl+P команды   Ctrl+O чаты   F1 помощь   Ctrl+Q выход",

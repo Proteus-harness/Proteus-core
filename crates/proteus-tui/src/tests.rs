@@ -212,3 +212,125 @@ fn final_output_is_available_even_when_a_workflow_does_not_append_an_assistant_r
         assert_eq!(ui.panel.is_some(), !appended);
     }
 }
+
+fn command(name: &str) -> proteus_contracts::app_protocol::commands::UserCommand {
+    use proteus_contracts::app_protocol::commands::{CommandKind, UserCommand};
+    UserCommand {
+        name: name.into(),
+        description: "Команда сервера".into(),
+        arguments: "[TEXT]".into(),
+        kind: CommandKind::Prompt,
+        source: "profile".into(),
+    }
+}
+
+#[test]
+fn a_late_catalog_cannot_replace_an_editor_or_retire_a_pending_turn() {
+    use state::Action;
+    let mut ui = ui();
+    ui.connected = true;
+    let read = ui.key(key(KeyCode::Char('/'))).unwrap();
+    let ticket = ui.begin(&read);
+    assert!(ui.loading_commands && ui.busy.is_none());
+    ui.key(key(KeyCode::Esc));
+    ui.paste("hello text");
+    let send = ui.key(key(KeyCode::Enter)).unwrap();
+    ui.begin(&send);
+    assert!(matches!(send, Action::Submit { command: true, .. }));
+    ui.paste("следующий текст");
+    ui.finish(ticket, Ok(Reply::Commands(vec![command("hello")])));
+    assert!(ui.panel.is_none() && ui.suggestions.is_none() && ui.active());
+    assert_eq!(ui.composer.draft.text, "следующий текст");
+    assert!(matches!(ui.key(ctrl('c')), Some(Action::Cancel(_))));
+}
+
+#[test]
+fn a_palette_never_sends_the_selected_server_command_even_with_draft_arguments() {
+    use state::Panel;
+    let mut ui = ui();
+    ui.connected = true;
+    for (draft, expected) in [
+        ("первый\nвторой", "/hello первый\nвторой"),
+        ("/other те же", "/hello те же"),
+        ("//abc", "/hello //abc"),
+    ] {
+        ui.composer.draft.replace(draft.into());
+        let open = if draft.starts_with('/') {
+            key(KeyCode::Tab)
+        } else {
+            ctrl('p')
+        };
+        let read = ui.key(open).unwrap();
+        let ticket = ui.begin(&read);
+        ui.paste("hlo");
+        ui.finish(ticket, Ok(Reply::Commands(vec![command("hello")])));
+        assert!(matches!(&ui.panel, Some(Panel::Picker(p)) if p.visible.len() == 1));
+        assert!(ui.key(key(KeyCode::Enter)).is_none());
+        assert_eq!(ui.composer.draft.text, expected);
+    }
+}
+
+#[test]
+fn slash_selection_survives_a_late_command_and_paste_never_autocompletes() {
+    let mut ui = ui();
+    ui.connected = true;
+    let read = ui.key(key(KeyCode::Char('/'))).unwrap();
+    let ticket = ui.begin(&read);
+    ui.key(key(KeyCode::Char('s')));
+    ui.key(key(KeyCode::Down));
+    let chosen = ui
+        .suggestions
+        .as_ref()
+        .unwrap()
+        .current()
+        .unwrap()
+        .title
+        .clone();
+    ui.finish(ticket, Ok(Reply::Commands(vec![command("s")])));
+    assert_eq!(
+        ui.suggestions.as_ref().unwrap().current().unwrap().title,
+        chosen
+    );
+    ui.key(ctrl('c'));
+    ui.paste("//hello\n/new");
+    assert!(ui.suggestions.is_none());
+    assert!(
+        matches!(ui.key(key(KeyCode::Enter)), Some(state::Action::Submit { text, command: false, .. }) if text == "/hello\n/new")
+    );
+}
+
+#[test]
+fn reasoning_is_an_opaque_session_choice_and_is_missing_without_a_select() {
+    use state::{Action, Catalog, Panel};
+    let mut ui = ui();
+    ui.connected = true;
+    ui.config.reasoning.effort_options = vec!["never-infer".into()];
+    let read = ui.key(ctrl('r')).unwrap();
+    let ticket = ui.begin(&read);
+    ui.finish(
+        ticket,
+        Ok(Reply::Catalog(Catalog::Effort, ui.config.clone())),
+    );
+    assert!(ui.panel.is_none());
+    ui.config.session_settings.push(
+        serde_json::from_value(serde_json::json!({
+            "id": "reasoning_effort", "name": "Reasoning", "category": null,
+            "control": {"type":"select", "value":"first-server-token", "options":[
+                {"name":"L", "value":"first-server-token", "description":null},
+                {"name":"H", "value":"opaque/future3", "description":null}
+            ]}
+        }))
+        .unwrap(),
+    );
+    let ticket = ui.begin(&read);
+    ui.finish(
+        ticket,
+        Ok(Reply::Catalog(Catalog::Effort, ui.config.clone())),
+    );
+    assert!(matches!(&ui.panel, Some(Panel::Picker(p)) if p.current().unwrap().current));
+    ui.key(key(KeyCode::Down));
+    assert!(
+        matches!(ui.key(key(KeyCode::Enter)), Some(Action::Setting(s))
+        if s.id == "reasoning_effort" && s.value == "opaque/future3")
+    );
+}

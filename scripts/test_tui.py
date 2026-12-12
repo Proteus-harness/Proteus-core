@@ -45,6 +45,29 @@ def profile(modules):
     }
 
 
+def effort_profile(modules):
+    # A second, catalog-configurable model/v14 fixture. No provider,
+    # account, or change to the streaming and question fixture is needed.
+    value = profile(modules)
+    value["components"]["model"]["args"] = ["-B", str(FIXTURES / "process_model.py")]
+    value["module_config"] = {"model": {"tui_fixture": {
+        "descriptor": {"adapter_id": "tui_fixture", "hosted_tools": [], "capabilities": {
+            "supports_tools": True, "supports_parallel_tool_calls": False,
+            "supports_freeform_tools": False, "supports_streaming": True,
+            "supports_json_schema": False, "supports_system_role": True,
+            "supports_developer_role": True, "supports_cache_hints": False,
+            "supports_reasoning_config": True, "supports_image_input": False,
+            "supports_file_input": False, "provider_hosted_tools": [],
+            "max_input_tokens": 16_000, "max_output_tokens": 2_048,
+        }},
+        "catalog": {"models": [{
+            "id": "Atlas", "display_name": "Atlas", "description": None, "hidden": False,
+            "reasoning_efforts": ["low", "future"], "default_reasoning_effort": "low",
+        }]},
+    }}}
+    return value
+
+
 def run_scenario(root, binary, modules):
     workspace = root / "Проект + &"
     workspace.mkdir()
@@ -83,6 +106,15 @@ def run_scenario(root, binary, modules):
         run("send-keys", "-t", "test:0.0", "-l", text)
         keys("Enter")
 
+    def check_cursor(suffix):
+        # These samples use single-cell Cyrillic/ASCII glyphs. Check the real
+        # PTY cursor as well as the screen after a resize or a menu closes.
+        lines = wait_for(suffix).splitlines()
+        row = next(i for i, line in enumerate(lines) if suffix in line)
+        column = lines[row].index(suffix) + len(suffix)
+        cursor = run("display-message", "-p", "-t", "test:0.0", "#{cursor_x} #{cursor_y} #{cursor_flag}")
+        assert cursor.strip() == f"{column} {row} 1", (cursor, column, row, lines)
+
     def wrapper(*options):
         child = shlex.join(["sh", "-c", 'echo $$ > tui.pid; exec "$@"', "tui", *command, *options, "tui"])
         return (
@@ -94,6 +126,22 @@ def run_scenario(root, binary, modules):
         run("new-session", "-d", "-s", "test", "-x", "92", "-y", "26", wrapper())
         wait_for("Новый чат", "Atlas")
         print("ok: startup")
+        keys("C-p")
+        wait_for("Команды", "/hello", "/sessions", "Ctrl+R")
+        run("send-keys", "-l", "ctrl+o")
+        wait_for("Команды · 1", "/sessions", absent=("/hello",))
+        keys("Escape")
+        wait_for("Сообщение", absent=("/sessions",))
+        run("send-keys", "-l", "курсор")
+        check_cursor("› курсор")
+        run("resize-window", "-x", "32", "-y", "10")
+        wait_for("F1 помощь", "курсор")
+        check_cursor("› курсор")
+        keys("C-c")
+        wait_for("Сообщение", absent=("курсор",))
+        run("resize-window", "-x", "92", "-y", "26")
+        wait_for("Ctrl+O")
+        print("ok: shortcut search, Ctrl+C and cursor after resize")
         message("Привет")
         wait_for("Начало потока", "печатает")
         wait_for("Atlas · 1 · Привет", "Сообщение")
@@ -115,9 +163,24 @@ def run_scenario(root, binary, modules):
         wait_for("Модель · 1", "Orion")
         keys("Enter")
         wait_for("tui_fixture/Orion", "Сообщение")
-        message("/hello мир")
+        keys("C-r")
+        wait_for("нет выбора уровня рассуждения")
+        keys("Escape")
+        run("send-keys", "-l", "/hell")
+        wait_for("Сообщение", "/hello", "Greeting")
+        keys("Tab")
+        wait_for("Команды · 1", "/hello", "вставить")
+        keys("Enter")
+        wait_for("› /hello", "Сообщение", absent=("Greeting", "Черновик"))
+        message("мир")
         wait_for("Orion · 3 · Привет мир", "Сообщение")
-        print("ok: model routing and prompt command")
+        run("send-keys", "-l", "/cle")
+        wait_for("/clear", "Очистить историю")
+        keys("Enter")
+        wait_for("› /clear", "Привет мир", absent=("Очистить историю",))
+        keys("C-c")
+        wait_for("Привет мир", absent=("/clear",))
+        print("ok: model routing, inline and full palettes, server command review")
         message("/probe")
         wait_for("Разрешение", "probe_command", "Отклонить")
         keys("Enter")
@@ -130,7 +193,22 @@ def run_scenario(root, binary, modules):
         wait_for("Вопрос 1 / 1", "Куда поедем?", "Казань", "Пермь")
         keys("Down", "Enter")
         wait_for("Выбрано", "Пермь", "Сообщение")
-        print("ok: explicit approval and input response")
+        wait_for("Вопрос", "Куда поедем?", absent=("Казань",))
+        keys("F2")
+        wait_for("Вызовы инструментов", "Куда поедем?")
+        run("send-keys", "-l", "куда")
+        wait_for("Вызовы инструментов · 1", "request_user_input")
+        keys("Enter")
+        wait_for("Вызов инструмента", "Результат", "Казань", "Пермь")
+        keys("Escape")
+        wait_for("Вызовы инструментов · 1", "куда")
+        keys("Escape")
+        wait_for("Сообщение", absent=("Вызовы инструментов",))
+        keys("C-t")
+        wait_for("Казань", "Результат", "свернуть")
+        keys("C-t")
+        wait_for("Куда поедем?", "Сообщение", absent=("Казань",))
+        print("ok: explicit approval and question, single call and all details")
         message("wait")
         wait_for("печатает", "Черновик")
         run("send-keys", "-l", "старый текст")
@@ -164,7 +242,7 @@ def run_scenario(root, binary, modules):
         message("отдельно")
         wait_for("· 1 · отдельно", "Сообщение")
         keys("C-o")
-        wait_for("Чаты проекта", "Привет")
+        wait_for("Чаты проекта", "Привет", "черновик", "сообщ.")
         run("send-keys", "-l", "привет")
         wait_for("Чаты проекта · 1")
         keys("Enter")
@@ -219,6 +297,24 @@ def run_scenario(root, binary, modules):
                                 input="режим REPL\n/exit\n", stdout=subprocess.PIPE, text=True, timeout=20)
         assert "· 1 · режим REPL" in result.stdout and "\x1b" not in result.stdout, result.stdout
         print("ok: ordinary single-run CLI and line REPL")
+        config.write_text(json.dumps(effort_profile(modules)))
+        run("respawn-pane", "-k", "-t", "test:0.0", wrapper())
+        wait_for("Новый чат", "Atlas")
+        keys("C-r")
+        wait_for("Уровень рассуждения · 3", "future", "low", "Default")
+        keys("End", "Enter")
+        wait_for(" · future", "Сообщение")
+        message("/settings")
+        wait_for("Настройки сессии", "Уровень рассуждения", "future")
+        run("send-keys", "-l", "reasoning_effort")
+        wait_for("Настройки сессии · 1")
+        keys("Enter")
+        wait_for("Уровень рассуждения · 3", "● future")
+        keys("Home", "Enter")
+        wait_for("Сообщение", absent=("future",))
+        keys("C-q")
+        wait_for("tty-restored-0")
+        print("ok: session reasoning choices and provider default through Core")
     finally:
         run("kill-server", check=False)
 
