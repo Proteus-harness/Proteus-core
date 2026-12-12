@@ -25,6 +25,10 @@ pub enum ExecutionLogVersion {
 pub enum AggregateImplementation {
     Fold,
     Sorted,
+    /// The admitted component and its configuration, without provider secrets.
+    Component {
+        binding_sha256: [u8; 32],
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,8 +140,12 @@ fn is_canonical_input_sha256(digest: &str) -> bool {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExecutionLogRead {
+    /// Returned only after authenticating the entire log and the exact head.
+    InputConflict {},
     Unconfirmed {},
-    VerifiedAccepted { receipt: RecordStoreReceipt },
+    VerifiedAccepted {
+        receipt: RecordStoreReceipt,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,9 +206,22 @@ pub enum AggregateExecutionFact {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ExecutionProjection {
+    InputConflict,
     Empty,
     Admitted,
     Accepted(RecordStoreReceipt),
+}
+
+impl ExecutionProjection {
+    /// Transport classification after both physical and logical verification.
+    pub fn into_read(self) -> Result<ExecutionLogRead> {
+        match self {
+            Self::Empty => anyhow::bail!("ExecutionLog admission not confirmed"),
+            Self::Admitted => Ok(ExecutionLogRead::Unconfirmed {}),
+            Self::Accepted(receipt) => Ok(ExecutionLogRead::VerifiedAccepted { receipt }),
+            Self::InputConflict => Ok(ExecutionLogRead::InputConflict {}),
+        }
+    }
 }
 
 pub struct ExecutionLogFold {
@@ -344,23 +365,18 @@ impl ExecutionLogFold {
         authenticated_head: u64,
         expected_input_sha256: Option<&str>,
     ) -> Result<ExecutionProjection> {
-        let check = |stored: &str| -> Result<()> {
-            ensure!(
-                expected_input_sha256.is_none_or(|expected| expected == stored),
-                "event identity conflicts with the committed input"
-            );
-            Ok(())
-        };
+        let conflicts =
+            |stored: &str| expected_input_sha256.is_some_and(|expected| expected != stored);
         match (self.state, authenticated_head) {
             (State::Empty, 0) => Ok(ExecutionProjection::Empty),
-            (State::Admitted { input_sha256, .. }, 1) => {
-                check(&input_sha256)?;
-                Ok(ExecutionProjection::Admitted)
+            (State::Admitted { input_sha256, .. }, 1) if conflicts(&input_sha256) => {
+                Ok(ExecutionProjection::InputConflict)
             }
-            (State::Accepted(receipt), 2) => {
-                check(&receipt.accepted.input_sha256)?;
-                Ok(ExecutionProjection::Accepted(receipt))
+            (State::Admitted { .. }, 1) => Ok(ExecutionProjection::Admitted),
+            (State::Accepted(receipt), 2) if conflicts(&receipt.accepted.input_sha256) => {
+                Ok(ExecutionProjection::InputConflict)
             }
+            (State::Accepted(receipt), 2) => Ok(ExecutionProjection::Accepted(receipt)),
             _ => anyhow::bail!("incomplete execution log snapshot"),
         }
     }
@@ -481,17 +497,13 @@ mod tests {
     fn input_conflict_requires_verified_complete_admission_or_result() -> Result<()> {
         let same = "1".repeat(64);
         let changed = "2".repeat(64);
-        let conflict = "event identity conflicts with the committed input";
         assert_eq!(
             head1()?.finish_matching(1, Some(&same))?,
             ExecutionProjection::Admitted
         );
         assert_eq!(
-            head1()?
-                .finish_matching(1, Some(&changed))
-                .unwrap_err()
-                .to_string(),
-            conflict
+            head1()?.finish_matching(1, Some(&changed))?.into_read()?,
+            ExecutionLogRead::InputConflict {}
         );
         let head2 = || -> Result<ExecutionLogFold> {
             let mut fold = head1()?;
@@ -503,11 +515,8 @@ mod tests {
             head2()?.finish(2)?
         );
         assert_eq!(
-            head2()?
-                .finish_matching(2, Some(&changed))
-                .unwrap_err()
-                .to_string(),
-            conflict
+            head2()?.finish_matching(2, Some(&changed))?.into_read()?,
+            ExecutionLogRead::InputConflict {}
         );
         let mut invalid = head1()?;
         assert!(invalid.push(2, id(8), accepted()).is_err());

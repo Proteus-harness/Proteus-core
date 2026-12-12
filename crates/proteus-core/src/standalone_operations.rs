@@ -128,7 +128,8 @@ mod unix {
                 });
                 return Ok(completed(id, receipt));
             }
-            match store.read_result().await? {
+            match store.read_result(Some(digest.clone())).await? {
+                ExecutionLogRead::InputConflict {} => Err(OperationError::Conflict),
                 ExecutionLogRead::Unconfirmed {} => {
                     Ok(ExecutionResult::Pending { execution_id: id })
                 }
@@ -164,7 +165,12 @@ mod unix {
             .map_err(|_| anyhow::anyhow!("standalone submission lock poisoned"))?
             .gate(store.event_root.clone());
         let _submission = gate.lock_owned().await;
-        Ok(Some(match store.read_result().await? {
+        Ok(Some(match store.read_result(None).await? {
+            ExecutionLogRead::InputConflict {} => {
+                return Err(OperationError::Storage(anyhow::anyhow!(
+                    "unexpected input conflict"
+                )));
+            }
             ExecutionLogRead::Unconfirmed {} => ExecutionResult::Pending { execution_id: id },
             ExecutionLogRead::VerifiedAccepted { receipt } => completed(id, receipt),
         }))

@@ -172,6 +172,11 @@ impl RecordStoreClient {
             "unexpected execution result key"
         );
         let outcome: ExecutionLogRead = self.client.invoke(ACCEPTED, &request).await?;
+        anyhow::ensure!(
+            request.expected_input_sha256.is_some()
+                || !matches!(outcome, ExecutionLogRead::InputConflict {}),
+            "unbound execution lookup cannot conflict with an input"
+        );
         if let ExecutionLogRead::VerifiedAccepted { receipt } = &outcome {
             anyhow::ensure!(
                 receipt.operation_id == binding.completion.operation_id && receipt.sequence == 2,

@@ -308,6 +308,9 @@ impl EventStore {
                 expected_input_sha256: expected_input_sha256.map(str::to_owned),
             };
             return match store.read_execution(request).await? {
+                ExecutionLogRead::InputConflict {} => {
+                    bail!("event identity conflicts with the committed input")
+                }
                 ExecutionLogRead::Unconfirmed {} => {
                     bail!("event already reserved; outcome unconfirmed; no retry")
                 }
@@ -328,13 +331,16 @@ impl EventStore {
         }
     }
 
-    pub(crate) async fn read_result(&self) -> Result<ExecutionLogRead> {
+    pub(crate) async fn read_result(
+        &self,
+        expected_input_sha256: Option<String>,
+    ) -> Result<ExecutionLogRead> {
         check_directory(&self.event_root)?;
         let store = self.connect(OpenEvent::Existing)?;
         store
             .read_execution(ExecutionLogReadRequest {
                 operation_id: self.admission.operation_id,
-                expected_input_sha256: None,
+                expected_input_sha256,
             })
             .await
     }
