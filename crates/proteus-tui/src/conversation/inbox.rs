@@ -1,0 +1,626 @@
+//! OpenCode's delivery intent is independent from Core's immediate receipt.
+//! Enter steers the active turn. A queued item waits for a successful idle
+//! boundary, or for an explicit "send now". Never auto-retry a retained input.
+use super::*;
+use crate::attachments;
+use proteus_contracts::app_protocol::{
+    AppQueuedUserMessage,
+    commands::CommandOutput,
+    http::{ResendRetainedMessageRequest, SendRequest},
+};
+use proteus_contracts::domain::ImageAttachment;
+use tokio::time::timeout;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Delivery {
+    Held,
+    Starting,
+    Steering(MessageId),
+    Retained(MessageId),
+}
+
+impl Delivery {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Held | Self::Retained(_) => "queue",
+            Self::Starting | Self::Steering(_) => "steer",
+        }
+    }
+    fn core_id(self) -> Option<MessageId> {
+        match self {
+            Self::Steering(mid) | Self::Retained(mid) => Some(mid),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Item {
+    pub(super) inbox: Value,
+    command: Option<String>,
+    delivery: Delivery,
+    bytes: usize,
+}
+
+impl Item {
+    fn prepare(
+        input: &Value,
+        command: bool,
+        session: &str,
+    ) -> Result<(Self, String, Vec<ImageAttachment>)> {
+        let key = input["id"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| id("msg"));
+        ensure!(
+            key.starts_with("msg_")
+                && key.len() <= 96
+                && key
+                    .bytes()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == b'_'),
+            "Неверный идентификатор сообщения"
+        );
+        ensure!(
+            input["agents"].as_array().is_none_or(Vec::is_empty)
+                && input["skills"].as_array().is_none_or(Vec::is_empty),
+            "Для навыков и агентов используйте команды профиля"
+        );
+        let delivery = match input["delivery"].as_str().unwrap_or("steer") {
+            "queue" => Delivery::Held,
+            "steer" => Delivery::Starting,
+            _ => bail!("Неизвестный способ отправки"),
+        };
+        let command = if command {
+            let name = input["name"]
+                .as_str()
+                .context("Не указана команда")?
+                .trim_start_matches('/');
+            ensure!(
+                !name.is_empty()
+                    && !matches!(name, "help" | "clear" | "exit" | "quit" | "q")
+                    && !name
+                        .chars()
+                        .any(|c| c.is_whitespace() || c == '/' || c.is_control()),
+                "Команда доступна только в интерфейсе терминала"
+            );
+            Some(name.to_owned())
+        } else {
+            None
+        };
+        let args = input["text"].as_str().unwrap_or_default();
+        let title = command
+            .as_ref()
+            .map(|c| format!("/{c} {args}").trim_end().to_owned())
+            .unwrap_or_else(|| args.to_owned());
+        ensure!(title.len() <= 256 * 1024, "Слишком длинное сообщение");
+        let mut text = title.clone();
+        let (images, files) = attachments::parse(input, &mut text)?;
+        ensure!(
+            !text.trim().is_empty() || !images.is_empty(),
+            "Введите сообщение"
+        );
+        let bytes = title.len() + files.to_string().len();
+        let inbox = json!({"id":key,"sessionID":session,"type":"user","time":{"created":now()},
+            "delivery":delivery.name(),"payload":{"text":title,"files":files,"agents":[]}});
+        Ok((
+            Self {
+                inbox,
+                delivery,
+                command,
+                bytes,
+            },
+            text,
+            images,
+        ))
+    }
+
+    fn set(&mut self, out: &Output, delivery: Delivery) {
+        let prior = self.delivery.name();
+        self.delivery = delivery;
+        if prior != delivery.name() {
+            self.inbox["delivery"] = json!(delivery.name());
+            out.emit(
+                "session.inbox.delivery.changed",
+                json!({"inboxID":self.inbox["id"],"delivery":delivery.name()}),
+            );
+        }
+    }
+
+    fn payload(&self) -> Result<(String, Vec<ImageAttachment>)> {
+        let mut text = self.inbox["payload"]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let (images, _) = attachments::parse(&self.inbox["payload"], &mut text)?;
+        Ok((text, images))
+    }
+}
+
+impl State {
+    fn index(&self, key: &str) -> Result<usize> {
+        self.submitted
+            .iter()
+            .position(|i| i.inbox["id"] == key)
+            .context("Сообщение уже обработано")
+    }
+    fn validate(&self, item: &Item) -> Result<()> {
+        let key = item.inbox["id"].as_str().unwrap_or_default();
+        ensure!(
+            !self.seen_ids.iter().any(|v| v == key) && self.index(key).is_err(),
+            "Сообщение уже принято"
+        );
+        ensure!(
+            self.submitted.len() < 32
+                && self.submitted.iter().map(|i| i.bytes).sum::<usize>() + item.bytes
+                    <= 16 * 1024 * 1024,
+            "Очередь заполнена. Отправьте или удалите ожидающие сообщения."
+        );
+        Ok(())
+    }
+    fn enqueue(&mut self, out: &Output, item: Item) {
+        let key = item.inbox["id"].as_str().unwrap().to_owned();
+        self.seen_ids.push_back(key.clone());
+        if self.seen_ids.len() > 1024 {
+            self.seen_ids.pop_front();
+        }
+        out.emit(
+            "session.inbox.enqueued",
+            json!({"inboxID":key,"item":{
+                "type":"user","payload":item.inbox["payload"],"delivery":item.delivery.name()
+            }}),
+        );
+        self.submitted.push_back(item);
+    }
+    pub(super) fn delivered(&mut self, out: &Output, mid: Option<MessageId>) {
+        // Unsteered user echoes have no Core message ID. They can only
+        // resolve the first accepted, immediately started submission.
+        let expected = mid.map_or(Delivery::Starting, Delivery::Steering);
+        if let Some(index) = self.submitted.iter().position(|i| i.delivery == expected) {
+            let item = self.submitted.remove(index).unwrap();
+            out.emit(
+                "session.inbox.delivered",
+                json!({"inboxID":item.inbox["id"]}),
+            );
+        }
+    }
+
+    pub(super) fn refresh_queue(&mut self, out: &Output, entries: &[AppQueuedUserMessage]) {
+        for queued in entries {
+            let mid = queued.message_id;
+            let delivery = if queued.retained {
+                Delivery::Retained(mid)
+            } else {
+                Delivery::Steering(mid)
+            };
+            if let Some(item) = self
+                .submitted
+                .iter_mut()
+                .find(|i| i.delivery.core_id() == Some(mid))
+            {
+                if queued.retained {
+                    item.set(out, delivery);
+                }
+                continue;
+            }
+            // A pending snapshot may cross a prior delivery or deletion.
+            // Only recover explicitly retained Core drafts after reconnect.
+            if !queued.retained {
+                continue;
+            }
+            let key = crate::events::stable("msg", &format!("{}-{mid}", out.id));
+            if self.seen_ids.contains(&key) {
+                continue;
+            }
+            let inbox = json!({"id":key,"sessionID":out.id,"type":"user","time":{"created":now()},
+                "delivery":"queue","payload":{"text":queued.text,"files":[],"agents":[]}});
+            self.enqueue(
+                out,
+                Item {
+                    inbox,
+                    delivery,
+                    command: None,
+                    bytes: queued.text.len(),
+                },
+            );
+        }
+    }
+
+    pub(super) fn next_held(&self) -> Option<String> {
+        if self.active.is_some() || self.outcome != Some("succeeded") {
+            return None;
+        }
+        self.submitted
+            .iter()
+            .find(|i| i.delivery == Delivery::Held)?
+            .inbox["id"]
+            .as_str()
+            .map(str::to_owned)
+    }
+}
+
+impl Chat {
+    pub(super) async fn submit(&self, input: &Value, command: bool) -> Result<Value> {
+        let _write = self.writes.lock().await;
+        let (item, text, images) = Item::prepare(input, command, &self.output.id)?;
+        let mut state = self.state.lock().await;
+        state.validate(&item)?;
+        let response = if item.delivery == Delivery::Held {
+            let response = item.inbox.clone();
+            state.enqueue(&self.output, item);
+            response
+        } else {
+            drop(state);
+            self.send_item(item, text, images, false).await?
+        };
+        Ok(if command {
+            Value::Null
+        } else {
+            json!({"data":response})
+        })
+    }
+
+    async fn send_item(
+        &self,
+        mut item: Item,
+        mut text: String,
+        images: Vec<ImageAttachment>,
+        existing: bool,
+    ) -> Result<Value> {
+        let run = id("run");
+        let key = item.inbox["id"].as_str().unwrap().to_owned();
+        let mut display = None;
+        let mut selection = None;
+        if let Some(name) = item.command.as_deref() {
+            // The command itself may publish a run and wait for a permission.
+            // Keep the event reader live. A successful reply is definitive,
+            // even if the final execution event is still in transit.
+            let request = StdioRequest::ExecuteCommand {
+                id: Some(run.clone()),
+                text: text.clone(),
+            };
+            let reply = self.api.command(&self.dir, &request).await?;
+            match serde_json::from_value(reply)? {
+                CommandOutput::Prompt { text: prompt } => {
+                    text = prompt;
+                    if !existing {
+                        item.inbox["payload"]["text"] = json!(text);
+                    }
+                    item.command = None;
+                }
+                CommandOutput::Display { text: reply } => {
+                    if matches!(name, "status" | "mode" | "model")
+                        && let Ok(cfg) = serde_json::from_str::<ConfigSummary>(&reply)
+                    {
+                        display = Some(summary(&cfg, name));
+                        selection = Some(cfg);
+                    } else if name == "usage" {
+                        display = Some(usage_summary(&reply));
+                    } else {
+                        display = Some(reply);
+                    }
+                }
+            }
+        }
+        let mut state = self.state.lock().await;
+        let position = if existing {
+            Some(state.index(&key)?)
+        } else {
+            None
+        };
+        let mut retained = false;
+        let delivery = if let Delivery::Retained(message_id) = item.delivery {
+            ensure!(
+                state.active.is_none(),
+                "Завершите текущий ход для повтора сохранённого сообщения"
+            );
+            let resend = ResendRetainedMessageRequest {
+                id: Some(run.clone()),
+                session_dir: self.dir.clone(),
+                message_id,
+            };
+            timeout(
+                Duration::from_secs(90),
+                self.api.post("/queue/resend", &resend),
+            )
+            .await??;
+            retained = true;
+            Delivery::Starting
+        } else if display.is_some() {
+            Delivery::Starting
+        } else {
+            let request = SendRequest {
+                id: Some(run.clone()),
+                session_dir: self.dir.clone(),
+                text: text.clone(),
+                images,
+                options: Default::default(),
+            };
+            let receipt = timeout(
+                Duration::from_secs(90),
+                self.api.post("/send-async", &request),
+            )
+            .await??;
+            ensure!(receipt["accepted"] == true, "Сервер отклонил сообщение");
+            if receipt["queued"] == true {
+                Delivery::Steering(serde_json::from_value(receipt["message_id"].clone())?)
+            } else {
+                Delivery::Starting
+            }
+        };
+        let out = &self.output;
+        let response = if let Some(pos) = position {
+            let prior = &mut state.submitted[pos];
+            prior.set(out, delivery);
+            if item.command.is_none() {
+                prior.command = None;
+            }
+            prior.inbox.clone()
+        } else {
+            item.delivery = delivery;
+            item.inbox["delivery"] = json!(delivery.name());
+            let response = item.inbox.clone();
+            state.enqueue(out, item);
+            response
+        };
+        if let Some(config) = selection {
+            let previous = catalog::selection(&state.config);
+            let model = catalog::selection(&config);
+            state.config = Arc::new(config);
+            if previous != model {
+                out.emit(
+                    "session.model.selected",
+                    json!({"model":model,"previous":previous}),
+                );
+            }
+        }
+        if delivery == Delivery::Starting && state.active.is_none() {
+            state.start(out, run.clone());
+        }
+        // The retained path reuses the journal entry, so there is no fresh
+        // UserMessageSubmitted echo. Never leave a second copy in the dock.
+        if retained || display.is_some() {
+            state.user(out, &text, None);
+        }
+        if let Some(reply) = display {
+            let model = catalog::selection(&state.config);
+            state.live.finish(out, &model, Some(&reply));
+            if state.active.as_ref() == Some(&run) {
+                state.settle(out, AppRunStatus::Success, None);
+            }
+        }
+        Ok(response)
+    }
+
+    pub(super) async fn update_item(&self, key: &str, requested: Option<&str>) -> Result<()> {
+        let _write = self.writes.lock().await;
+        self.change_delivery(key, requested).await
+    }
+
+    async fn change_delivery(&self, key: &str, requested: Option<&str>) -> Result<()> {
+        let mut state = self.state.lock().await;
+        let position = state.index(key)?;
+        let item = &state.submitted[position];
+        if requested == Some(item.delivery.name()) {
+            return Ok(());
+        }
+        if requested == Some("steer") {
+            let next = item.clone();
+            drop(state);
+            let (text, images) = next.payload()?;
+            self.send_item(next, text, images, true).await?;
+            return Ok(());
+        }
+        ensure!(
+            requested.is_none() || requested == Some("queue"),
+            "Неизвестный способ отправки"
+        );
+        if item.delivery != Delivery::Held {
+            let message_id = item
+                .delivery
+                .core_id()
+                .context("Сообщение уже доставлено")?;
+            self.api
+                .command(
+                    &self.dir,
+                    &StdioRequest::DeleteQueuedMessage {
+                        id: None,
+                        message_id,
+                    },
+                )
+                .await?;
+        }
+        if requested.is_none() {
+            state.submitted.remove(position);
+            self.output
+                .emit("session.inbox.cancelled", json!({"inboxID":key}));
+        } else {
+            state.submitted[position].set(&self.output, Delivery::Held);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn deliver_one(&self) {
+        let _write = self.writes.lock().await;
+        let Some(key) = self.state.lock().await.next_held() else {
+            return;
+        };
+        if let Err(error) = self.change_delivery(&key, Some("steer")).await {
+            self.output.emit(
+                "session.execution.failed",
+                json!({"error":crate::events::error(&error.to_string())}),
+            );
+        }
+    }
+}
+
+fn usage_summary(value: &str) -> String {
+    use proteus_contracts::domain::SessionUsageSnapshot;
+    let Ok(snapshot) = serde_json::from_str::<SessionUsageSnapshot>(value) else {
+        return "Статистика пока недоступна".into();
+    };
+    let mut input = 0_u64;
+    let mut output = 0_u64;
+    let mut reported = 0;
+    for usage in snapshot
+        .requests
+        .iter()
+        .filter_map(|call| call.usage.as_ref())
+    {
+        reported += 1;
+        input += u64::from(usage.input_tokens);
+        output += u64::from(usage.output_tokens);
+    }
+    let total = snapshot.requests.len();
+    if reported == 0 {
+        return format!("Запросов · {total}\n\nПровайдер пока не сообщил расход токенов.");
+    }
+    format!(
+        "Токены · {input} на входе · {output} на выходе\n\nДанные получены для {reported} из {total} запросов"
+    )
+}
+
+fn summary(cfg: &ConfigSummary, name: &str) -> String {
+    let model = cfg
+        .model
+        .as_ref()
+        .map(|m| format!("{}/{}", m.provider, m.name))
+        .unwrap_or_else(|| "—".to_owned());
+    let level = cfg.reasoning.effort.as_deref().unwrap_or("по умолчанию");
+    match name {
+        "mode" => format!(
+            "Разрешения · {}\n\n`/mode plan` · `/mode normal` · `/mode auto` · `/mode full_access`",
+            cfg.permission_mode
+        ),
+        "model" => format!("Модель · {model} · {level}"),
+        _ => format!(
+            "**{model}** · {level}\n\nПроект · {}\n\nРазрешения · {}  \nИнструментов · {}",
+            cfg.cwd,
+            cfg.permission_mode,
+            cfg.registered_tools.len()
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proteus_contracts::app_protocol::{AppExecutionState, AppRun};
+    use tokio::sync::broadcast;
+
+    fn chat() -> Chat {
+        Chat::new(
+            Client::new("127.0.0.1:1".parse().unwrap(), "fixture".into()),
+            "synthetic".into(),
+            Output {
+                id: "ses_one".into(),
+                location: json!({}),
+                tx: broadcast::channel(32).0,
+                sequence: Default::default(),
+            },
+            "project",
+            &Arc::new(ConfigSummary::default()),
+            None,
+            true,
+        )
+    }
+
+    fn test_item(id: &str) -> Item {
+        Item::prepare(
+            &json!({"id":id,"text":"повтор","delivery":"queue"}),
+            false,
+            "ses_one",
+        )
+        .unwrap()
+        .0
+    }
+
+    #[tokio::test]
+    async fn idle_queue_and_command_do_not_start_core_and_delete_is_final() {
+        // Any accidental transport to Core will fail at the unused fixture address.
+        let chat = chat();
+        let q = json!({"text":"оставить","id":"msg_first","delivery":"queue"});
+        let result = chat.submit(&q, false).await.unwrap();
+        assert_eq!(result["data"]["delivery"], "queue");
+        assert!(chat.submit(&q, false).await.is_err());
+        chat.submit(
+            &json!({"name":"synthetic","text":"аргументы","id":"msg_second","delivery":"queue"}),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(!chat.running().await);
+        chat.update_item("msg_first", None).await.unwrap();
+        assert!(chat.update_item("msg_first", None).await.is_err());
+        assert!(
+            chat.update_item("msg_second", Some("broken"))
+                .await
+                .is_err()
+        );
+        let state = chat.state.lock().await;
+        assert_eq!(state.submitted.len(), 1);
+        assert_eq!(
+            state.submitted[0].inbox["payload"]["text"],
+            "/synthetic аргументы"
+        );
+        assert!(state.next_held().is_none());
+    }
+
+    #[tokio::test]
+    async fn equal_user_text_cannot_deliver_a_different_message_or_wake_a_retained_one() {
+        let chat = chat();
+        let out = &chat.output;
+        let mut state = chat.state.lock().await;
+        state.enqueue(out, test_item("msg_held"));
+        let mid = MessageId::from_u128(2);
+        let mut second = test_item("msg_steer");
+        second.set(out, Delivery::Steering(mid));
+        state.enqueue(out, second);
+        state.user(out, "повтор", Some(MessageId::from_u128(6)));
+        assert_eq!(state.submitted.len(), 2);
+        let mut retained = AppQueuedUserMessage::new(mid, "повтор");
+        retained.retained = true;
+        state.refresh_queue(out, &[retained]);
+        assert_eq!(state.submitted[1].inbox["delivery"], "queue");
+        state.outcome = Some("succeeded");
+        assert_eq!(state.next_held().as_deref(), Some("msg_held"));
+        state.submitted[1].set(out, Delivery::Steering(mid));
+        state.user(out, "повтор", Some(mid));
+        assert_eq!(state.submitted.len(), 1);
+        assert_eq!(state.submitted[0].inbox["id"], "msg_held");
+    }
+
+    #[tokio::test]
+    async fn only_the_matching_terminal_execution_can_advance_the_queue() {
+        let chat = chat();
+        let out = &chat.output;
+        let mut state = chat.state.lock().await;
+        state.enqueue(out, test_item("msg_next"));
+        state.start(out, "run_a".into());
+        let finished = |run: &str, status| AppServerEvent::ExecutionUpdated {
+            execution: AppExecutionState {
+                active: None,
+                last: Some(AppRun {
+                    run_id: run.to_owned(),
+                    status,
+                    options: Default::default(),
+                    error: None,
+                }),
+            },
+        };
+        state.apply(
+            out,
+            AppServerEvent::Error {
+                message: "unrelated".into(),
+            },
+        );
+        state.apply(out, finished("run_b", AppRunStatus::Success));
+        state.apply(out, finished("run_a", AppRunStatus::CancelRequested));
+        assert_eq!(state.active.as_deref(), Some("run_a"));
+        state.apply(out, finished("run_a", AppRunStatus::Canceled));
+        assert_eq!(state.outcome, Some("interrupted"));
+        assert!(state.next_held().is_none());
+        state.start(out, "run_c".into());
+        state.apply(out, finished("run_c", AppRunStatus::Success));
+        assert_eq!(state.next_held().as_deref(), Some("msg_next"));
+    }
+}

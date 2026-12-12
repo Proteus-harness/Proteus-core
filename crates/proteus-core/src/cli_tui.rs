@@ -14,24 +14,29 @@ use proteus_core::{
 };
 
 pub(crate) const HELP: &str = "\
-usage: proteus [options] tui
+usage: proteus [options] tui [-c | -s ses_ID]
 
 Полноэкранный терминальный клиент Proteus. Требуется интерактивный терминал.
-Новый чат по умолчанию. Для продолжения используйте Ctrl+O или --resume-session.
+Открывает новый чат в текущем проекте.
+  -c, --continue        продолжить последний чат проекта
+  -s, --session ses_ID  открыть чат по идентификатору из терминала
 
   proteus --config codex --cwd /path/to/project tui
   proteus --config codex --resume-session /path/to/session tui
 
-Enter отправляет сообщение, Alt+Enter добавляет строку, Ctrl+C останавливает ход.
-F1 открывает справку, Ctrl+N создаёт чат, Ctrl+P открывает команды, Ctrl+Q выходит.
+Enter отправляет сообщение. Ctrl+P открывает палитру команд.
+Ctrl+X, затем L — чаты, M — модели, N — новый чат, B — боковая панель.
+Двойной Esc останавливает ход. Ctrl+C очищает ввод, при пустой строке выходит. Можно ввести /exit.
 Параметры --config, --cwd, --permission-mode и --resume-session ставьте перед tui.";
 
 pub(crate) async fn run(
     config: Option<&Path>,
     cwd: &Path,
     resume: Option<&Path>,
+    start: proteus_tui::Start<'_>,
     permissions: PermissionMode,
 ) -> Result<()> {
+    let cwd = cwd.canonicalize().context("папка проекта для терминала")?;
     let executable = std::env::current_exe()?;
     let mut command = Command::new(&executable);
     // A portable bundle keeps its process modules next to the Core binary.
@@ -59,7 +64,15 @@ pub(crate) async fn run(
         .arg("--permission-mode")
         .arg(permissions.as_str())
         .args(["server", "http", "--managed-stdio"]);
-    proteus_tui::run(command).await
+    proteus_tui::run(
+        command,
+        if resume.is_some() {
+            proteus_tui::Start::Resumed
+        } else {
+            start
+        },
+    )
+    .await
 }
 
 /// Private launch mode for a local client. Only the parent has the input

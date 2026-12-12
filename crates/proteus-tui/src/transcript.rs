@@ -80,14 +80,18 @@ impl Transcript {
         self.rows.push(message);
     }
 
-    pub fn apply(&mut self, envelope: EventEnvelope) {
+    pub fn accepts(&mut self, envelope: &EventEnvelope) -> bool {
         if self.session != Some(envelope.session_id) {
-            return;
+            return false;
         }
         if matches!(envelope.event, Event::TurnStarted { .. }) {
             self.root.get_or_insert(envelope.thread_id);
         }
-        if self.root != Some(envelope.thread_id) {
+        self.root == Some(envelope.thread_id)
+    }
+
+    pub fn apply(&mut self, envelope: EventEnvelope) {
+        if !self.accepts(&envelope) {
             return;
         }
         self.activity = match &envelope.event {

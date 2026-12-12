@@ -1,11 +1,6 @@
 //! Direct HTTP/1 and SSE over the supervisor's loopback address. Never consult
 //! a proxy, follow redirects or let a provider-controlled string choose a host.
-use std::{
-    net::SocketAddr,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
@@ -14,22 +9,15 @@ use hyper::{Request, body::Incoming, client::conn::http1};
 use hyper_util::rt::TokioIo;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use proteus_contracts::app_protocol::{
-    AppBootstrap, AppServerEvent, AppTranscriptPage, StdioOutput, StdioRequest,
-    commands::CommandOutput,
+    AppBootstrap, AppServerEvent, AppTranscriptCursor, AppTranscriptPage, StdioOutput,
+    StdioRequest,
     config::ConfigSummary,
-    http::{
-        NewSessionRequest, ResendRetainedMessageRequest, ResumeSessionRequest, SendRequest,
-        SessionOpened, SetSessionSettingRequest,
-    },
+    http::{NewSessionRequest, ResumeSessionRequest, SessionOpened, SetSessionSettingRequest},
+    settings::SessionSettingUpdate,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::{net::TcpStream, sync::mpsc, time::timeout};
-
-use crate::{
-    queue::Change,
-    state::{Action, Opened, Reply},
-};
 
 const MAX_BYTES: usize = 128 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(90);
@@ -87,7 +75,7 @@ impl Client {
         Ok(body)
     }
 
-    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+    pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         timeout(READ_TIMEOUT, async {
             let body = self.request(path, None).await?;
             Ok(serde_json::from_slice(&read(body).await?)?)
@@ -95,7 +83,7 @@ impl Client {
         .await?
     }
 
-    async fn post(&self, path: &str, request: &impl Serialize) -> Result<Value> {
+    pub async fn post(&self, path: &str, request: &impl Serialize) -> Result<Value> {
         let body = self
             .request(path, Some(serde_json::to_vec(request)?))
             .await?;
@@ -110,15 +98,16 @@ impl Client {
         }
     }
 
-    async fn open(&self, dir: PathBuf) -> Result<Opened> {
-        let config = self.get(&route("/config/local", &dir)?).await?;
-        Ok(Opened { dir, config })
+    pub async fn bootstrap(&self) -> Result<AppBootstrap> {
+        self.get("/bootstrap").await
     }
 
-    pub async fn bootstrap(&self) -> Result<Opened> {
-        let bootstrap: AppBootstrap = self.get("/bootstrap").await?;
-        self.open(bootstrap.session_dir.context("Core не открыл сессию")?)
-            .await
+    pub async fn scoped<T: DeserializeOwned>(&self, dir: &Path, path: &str) -> Result<T> {
+        self.get(&route(path, dir)?).await
+    }
+
+    pub async fn command(&self, dir: &Path, request: &StdioRequest) -> Result<Value> {
+        self.post(&route("/request", dir)?, request).await
     }
 
     pub async fn shutdown(&self) -> Result<()> {
@@ -126,168 +115,65 @@ impl Client {
         Ok(())
     }
 
-    pub async fn execute(&self, dir: &Path, action: Action) -> Result<Reply> {
-        // A model turn or a tool-backed command can wait for user input for
-        // much longer than any control request. Never retry a mutation.
-        if let Action::Submit {
-            run_id,
-            text,
-            command,
-        } = action
-        {
-            let path = route("/request", dir)?;
-            let text = if command {
-                let request = StdioRequest::ExecuteCommand {
-                    id: Some(run_id.clone()),
-                    text,
-                };
-                match serde_json::from_value(self.post(&path, &request).await?)? {
-                    CommandOutput::Prompt { text } => text,
-                    CommandOutput::Display { text } => {
-                        let config = self.get(&route("/config/local", dir)?).await?;
-                        return Ok(Reply::Display(text, config));
-                    }
-                }
-            } else {
-                text
-            };
+    pub async fn new_session(&self, source: &Path, workspace: &Path) -> Result<SessionOpened> {
+        Ok(serde_json::from_value(
             self.post(
-                &path,
-                &StdioRequest::Send {
-                    id: Some(run_id),
-                    text,
-                    images: vec![],
-                    options: Default::default(),
+                "/new-session",
+                &NewSessionRequest {
+                    id: None,
+                    source_session_dir: Some(source.into()),
+                    workspace: Some(workspace.into()),
                 },
             )
-            .await?;
-            return Ok(Reply::Sent);
-        }
-        timeout(READ_TIMEOUT, self.control(dir, action)).await?
+            .await?,
+        )?)
     }
 
-    async fn control(&self, dir: &Path, action: Action) -> Result<Reply> {
-        Ok(match action {
-            Action::Commands => Reply::Commands(serde_json::from_value(
-                self.post(
-                    &route("/request", dir)?,
-                    &StdioRequest::CommandCatalog { id: None },
-                )
-                .await?,
-            )?),
-            Action::Sessions => Reply::Sessions(self.get(&route("/sessions/current", dir)?).await?),
-            Action::Catalog(kind) => Reply::Catalog(kind, self.get(&route("/config", dir)?).await?),
-            Action::Setting(setting) => {
-                let body = SetSessionSettingRequest {
+    pub async fn resume(&self, dir: &Path) -> Result<SessionOpened> {
+        Ok(serde_json::from_value(
+            self.post(
+                "/resume",
+                &ResumeSessionRequest {
                     id: None,
                     session_dir: dir.into(),
-                    setting,
-                };
-                let mut value = self.post("/session/setting?catalog=local", &body).await?;
-                let config: ConfigSummary = serde_json::from_value(value["config"].take())?;
-                Reply::Configured(config)
-            }
-            Action::New | Action::Resume(_) => {
-                let value = if let Action::Resume(session_dir) = action {
-                    self.post(
-                        "/resume",
-                        &ResumeSessionRequest {
-                            id: None,
-                            session_dir,
-                        },
-                    )
-                    .await?
-                } else {
-                    self.post(
-                        "/new-session",
-                        &NewSessionRequest {
-                            id: None,
-                            source_session_dir: Some(dir.into()),
-                            workspace: None,
-                        },
-                    )
-                    .await?
-                };
-                let opened: SessionOpened = serde_json::from_value(value)?;
-                Reply::Opened(self.open(opened.session_dir).await?)
-            }
-            Action::Older(cursor) => {
-                let path = format!(
-                    "{}&revision={}&before={}",
-                    route("/history/page", dir)?,
-                    encode(&cursor.revision),
-                    cursor.before
-                );
-                let page: AppTranscriptPage = self.get(&path).await?;
-                ensure!(
-                    page.revision == cursor.revision
-                        && page.start < cursor.before
-                        && page.start + page.messages.len() == cursor.before,
-                    "получена несогласованная страница истории"
-                );
-                Reply::Older(cursor, page)
-            }
-            Action::Queue(change) => {
-                match change {
-                    Change::Add(text) => {
-                        let body = SendRequest {
-                            id: None,
-                            session_dir: dir.into(),
-                            text,
-                            images: vec![],
-                            options: Default::default(),
-                        };
-                        self.post("/send-async", &body).await?;
-                    }
-                    Change::Resend(message_id) => {
-                        let body = ResendRetainedMessageRequest {
-                            id: None,
-                            session_dir: dir.into(),
-                            message_id,
-                        };
-                        self.post("/queue/resend", &body).await?;
-                    }
-                    Change::Edit(message_id, text) => {
-                        self.post(
-                            &route("/request", dir)?,
-                            &StdioRequest::EditQueuedMessage {
-                                id: None,
-                                message_id,
-                                text,
-                            },
-                        )
-                        .await?;
-                    }
-                    Change::Delete(message_id) => {
-                        self.post(
-                            &route("/request", dir)?,
-                            &StdioRequest::DeleteQueuedMessage {
-                                id: None,
-                                message_id,
-                            },
-                        )
-                        .await?;
-                    }
-                }
-                Reply::QueueUpdated
-            }
-            Action::Respond(request) => {
-                self.post(&route("/request", dir)?, &request).await?;
-                Reply::Responded
-            }
-            Action::Cancel(target_id) => {
-                self.post(
-                    &route("/request", dir)?,
-                    &StdioRequest::Cancel {
-                        id: None,
-                        target_id,
-                    },
-                )
-                .await?;
-                Reply::Canceled
-            }
-            Action::Submit { .. } => unreachable!(),
-        })
+                },
+            )
+            .await?,
+        )?)
+    }
+
+    pub async fn setting(&self, dir: &Path, id: &str, value: Value) -> Result<ConfigSummary> {
+        let body = SetSessionSettingRequest {
+            id: None,
+            session_dir: dir.into(),
+            setting: SessionSettingUpdate {
+                id: id.to_owned(),
+                value,
+            },
+        };
+        let mut result = self.post("/session/setting?catalog=local", &body).await?;
+        Ok(serde_json::from_value(result["config"].take())?)
+    }
+
+    pub async fn older(
+        &self,
+        dir: &Path,
+        cursor: &AppTranscriptCursor,
+    ) -> Result<AppTranscriptPage> {
+        let path = format!(
+            "{}&revision={}&before={}&limit=100",
+            route("/history/page", dir)?,
+            encode(&cursor.revision),
+            cursor.before
+        );
+        let page: AppTranscriptPage = self.get(&path).await?;
+        ensure!(
+            page.revision == cursor.revision
+                && page.start < cursor.before
+                && page.start.checked_add(page.messages.len()) == Some(cursor.before),
+            "получена несогласованная страница истории"
+        );
+        Ok(page)
     }
 
     pub async fn events(

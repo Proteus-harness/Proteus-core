@@ -138,7 +138,12 @@ async fn run_cli() -> Result<()> {
         println!("{}", cli_tui::HELP);
         return Ok(());
     }
-    if matches!(command, CliCommand::Tui) {
+    if let CliCommand::Tui(start) = command {
+        anyhow::ensure!(
+            matches!(start, proteus_tui::Start::New)
+                || (!cli.new_session && cli.resume_session.is_none()),
+            "Не сочетайте -s или -c с --new-session и --resume-session"
+        );
         anyhow::ensure!(
             !cli.interactive,
             "usage: proteus [options] tui (без --interactive)"
@@ -216,11 +221,12 @@ async fn run_cli() -> Result<()> {
         println!("{}", render_tool_list(&registry));
         return Ok(());
     }
-    if matches!(command, CliCommand::Tui) {
+    if let CliCommand::Tui(start) = command {
         return cli_tui::run(
             config_path.as_deref(),
             &cwd,
             cli.resume_session.as_deref(),
+            start,
             config.permissions.mode,
         )
         .await;

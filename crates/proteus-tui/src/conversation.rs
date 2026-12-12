@@ -1,0 +1,454 @@
+//! One Core display subscription per opened terminal chat. The HTTP router
+//! resolves identifiers before entering this module. Neither paths nor model
+//! settings from the client are used as arbitrary server commands.
+use crate::{
+    bridge::query,
+    catalog,
+    events::{Output, error, id, now, tokens},
+    history,
+    live::Live,
+    pending::Pending,
+    transcript::Transcript,
+    transport::Client,
+};
+use anyhow::{Context, Result, bail, ensure};
+mod inbox;
+use inbox::Item;
+use proteus_contracts::{
+    app_protocol::{
+        AppRunStatus, AppServerEvent, AppSessionSummary, StdioRequest, config::ConfigSummary,
+    },
+    domain::{Event, MessageId},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::{Arc, Weak},
+    time::Duration,
+};
+use tokio::sync::{Mutex, OnceCell, mpsc, oneshot};
+
+struct State {
+    config: Arc<ConfigSummary>,
+    transcript: Transcript,
+    pending: Pending,
+    live: Live,
+    title: Option<String>,
+    created: u64,
+    updated: u64,
+    active: Option<String>,
+    submitted: VecDeque<Item>,
+    outcome: Option<&'static str>,
+    seen_ids: VecDeque<String>,
+    answer: Option<String>,
+    advance: bool,
+}
+
+fn chat_title(raw: &str) -> Option<String> {
+    let first = raw.trim().lines().next()?;
+    let name = crate::text::printable(first)
+        .chars()
+        .take(110)
+        .collect::<String>();
+    (!name.is_empty()).then_some(name)
+}
+
+impl State {
+    fn start(&mut self, out: &Output, run: String) {
+        if self.active.is_none() {
+            self.updated = now();
+            self.outcome = None;
+            self.advance = false;
+            self.answer = None;
+            self.live = Live::default();
+            out.emit("session.execution.started", json!({}));
+        }
+        self.active = Some(run);
+    }
+    fn settle(&mut self, out: &Output, status: AppRunStatus, reason: Option<&str>) {
+        if matches!(
+            status,
+            AppRunStatus::Running | AppRunStatus::CancelRequested
+        ) || self.active.take().is_none()
+        {
+            return;
+        }
+        self.updated = now();
+        let model = catalog::selection(&self.config);
+        let response = (!self.transcript.has_answer())
+            .then_some(self.answer.take())
+            .flatten();
+        self.live.finish(out, &model, response.as_deref());
+        self.outcome = Some(match status {
+            AppRunStatus::Success => {
+                self.advance = true;
+                out.emit("session.execution.succeeded", json!({}));
+                "succeeded"
+            }
+            AppRunStatus::Canceled | AppRunStatus::CancelRequested => {
+                out.emit("session.execution.interrupted", json!({"reason":"user"}));
+                "interrupted"
+            }
+            _ => {
+                out.emit(
+                    "session.execution.failed",
+                    json!({"error":error(reason.unwrap_or("Ошибка хода Proteus"))}),
+                );
+                "failed"
+            }
+        });
+    }
+    fn user(&mut self, out: &Output, text: &str, mid: Option<MessageId>) {
+        self.delivered(out, mid);
+        self.name(out, text);
+    }
+    fn name(&mut self, out: &Output, text: &str) {
+        if self.title.is_none()
+            && let Some(title) = chat_title(text)
+        {
+            out.emit("session.renamed", json!({"title":title}));
+            self.title = Some(title);
+        }
+    }
+    fn apply(&mut self, out: &Output, incoming: AppServerEvent) {
+        use AppServerEvent::*;
+        match incoming {
+            SessionSnapshot { snapshot } => {
+                if let Some(run) = &snapshot.execution.active {
+                    self.start(out, run.run_id.clone());
+                } else if let Some(run) = &snapshot.execution.last
+                    && self.active.as_ref() == Some(&run.run_id)
+                {
+                    self.settle(out, run.status, run.error.as_deref());
+                }
+                if self.title.is_none()
+                    && snapshot
+                        .history
+                        .as_ref()
+                        .is_none_or(|cursor| cursor.before == 0)
+                    && let Some(first) = snapshot.transcript.iter().find(|row| row.role == "user")
+                {
+                    self.name(out, &first.text);
+                }
+                self.transcript.replace(*snapshot);
+            }
+            UserMessageSubmitted { text, images } => {
+                self.user(out, &text, None);
+                self.transcript.user(text, images);
+            }
+            ExecutionUpdated { execution } => {
+                if let Some(run) = execution.active {
+                    self.start(out, run.run_id);
+                } else if let Some(run) = execution.last
+                    && self.active.as_ref() == Some(&run.run_id)
+                {
+                    self.settle(out, run.status, run.error.as_deref());
+                }
+            }
+            Runtime { envelope } if self.transcript.accepts(&envelope) => {
+                if let Event::SteeringDelivered {
+                    message_id, text, ..
+                } = &envelope.event
+                {
+                    self.user(out, text, Some(*message_id))
+                }
+                self.live
+                    .apply(out, &catalog::selection(&self.config), &envelope.event);
+                self.transcript.apply(*envelope);
+            }
+            TurnOutput { output } => self.answer = Some(output.text.clone()),
+            PendingRequestsUpdated { snapshot } if self.pending.update(out, &snapshot) => {
+                self.refresh_queue(out, &snapshot.queued_user_messages);
+            }
+            // Error also reports nonterminal diagnostics (and can precede
+            // Cancelled). Only the matching execution settles a running turn.
+            _ => {}
+        }
+    }
+}
+
+pub struct Chat {
+    pub output: Output,
+    pub project: String,
+    api: Client,
+    dir: PathBuf,
+    opened: bool,
+    watching: OnceCell<tokio::task::JoinHandle<()>>,
+    state: Mutex<State>,
+    writes: Mutex<()>,
+}
+
+impl Drop for Chat {
+    fn drop(&mut self) {
+        if let Some(job) = self.watching.get() {
+            job.abort()
+        }
+    }
+}
+
+impl Chat {
+    pub fn new(
+        api: Client,
+        dir: PathBuf,
+        output: Output,
+        project: &str,
+        cfg: &Arc<ConfigSummary>,
+        summary: Option<&AppSessionSummary>,
+        opened: bool,
+    ) -> Self {
+        let updated = summary.and_then(|v| v.updated_at_ms).unwrap_or_else(now);
+        Self {
+            api,
+            dir,
+            output,
+            project: project.into(),
+            opened,
+            watching: OnceCell::new(),
+            writes: Mutex::new(()),
+            state: Mutex::new(State {
+                config: cfg.clone(),
+                title: summary.and_then(|v| v.preview.as_deref().and_then(chat_title)),
+                created: updated,
+                updated,
+                active: None,
+                outcome: None,
+                answer: None,
+                advance: false,
+                transcript: Transcript::default(),
+                pending: Pending::default(),
+                live: Live::default(),
+                submitted: VecDeque::new(),
+                seen_ids: VecDeque::new(),
+            }),
+        }
+    }
+    pub async fn ready(self: &Arc<Self>) -> Result<()> {
+        self.watching
+            .get_or_try_init(|| async {
+                if !self.opened {
+                    let ready = self.api.resume(&self.dir).await?;
+                    ensure!(
+                        self.output.location["directory"] == json!(ready.workspace_path),
+                        "Core открыл другую папку проекта"
+                    );
+                }
+                let config: ConfigSummary = self.api.scoped(&self.dir, "/config/local").await?;
+                self.state.lock().await.config = Arc::new(config);
+                let (tx, rx) = oneshot::channel();
+                let sender = Arc::downgrade(self);
+                let job = tokio::spawn(Self::observe(
+                    sender,
+                    self.api.clone(),
+                    self.dir.clone(),
+                    tx,
+                ));
+                match tokio::time::timeout(Duration::from_secs(85), rx).await {
+                    Ok(Ok(())) => Ok(job),
+                    _ => {
+                        job.abort();
+                        bail!("Не получена история сессии")
+                    }
+                }
+            })
+            .await?;
+        Ok(())
+    }
+
+    async fn observe(weak: Weak<Self>, api: Client, dir: PathBuf, ready: oneshot::Sender<()>) {
+        let mut ready = Some(ready);
+        loop {
+            let (tx, mut rx) = mpsc::channel(64);
+            let read = api.events(&dir, &tx);
+            tokio::pin!(read);
+            loop {
+                let message = tokio::select! {
+                    biased;
+                    Some(Ok(message))=rx.recv()=>message,
+                    _=&mut read=>break,
+                };
+                let Some(chat) = weak.upgrade() else { return };
+                if matches!(*message, AppServerEvent::Shutdown) {
+                    return;
+                }
+                let snapshot = matches!(*message, AppServerEvent::SessionSnapshot { .. });
+                let advance = {
+                    let mut state = chat.state.lock().await;
+                    state.apply(&chat.output, *message);
+                    std::mem::take(&mut state.advance) && state.next_held().is_some()
+                };
+                if advance {
+                    let worker = Arc::downgrade(&chat);
+                    tokio::spawn(async move {
+                        if let Some(chat) = worker.upgrade() {
+                            chat.deliver_one().await;
+                        }
+                    });
+                }
+                if snapshot && let Some(ready) = ready.take() {
+                    let _ = ready.send(());
+                }
+            }
+            if weak.strong_count() == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    pub async fn model(&self, requested: &Value) -> Result<()> {
+        let _write = self.writes.lock().await;
+        let cfg = self.state.lock().await.config.clone();
+        let prior = catalog::selection(&cfg);
+        let updated = catalog::select(&self.api, &self.dir, (*cfg).clone(), requested).await?;
+        let next = catalog::selection(&updated);
+        self.state.lock().await.config = Arc::new(updated);
+        if next != prior {
+            self.output.emit(
+                "session.model.selected",
+                json!({"model":next,"previous":prior}),
+            );
+        }
+        Ok(())
+    }
+
+    pub async fn info(&self) -> Value {
+        let state = self.state.lock().await;
+        let mut time = json!({"created":state.created,"updated":state.updated});
+        if state.active.is_some() {
+            time["busy"] = json!(state.updated);
+        } else if state.outcome.is_some() {
+            time["idle"] = json!(state.updated);
+        }
+        let mut info = json!({"id":self.output.id,"projectID":self.project,"location":self.output.location,
+            "agent":"proteus","model":catalog::selection(&state.config),"cost":0,
+            "tokens":state.live.usage.clone().unwrap_or_else(||tokens(0,0)),"time":time});
+        if let Some(title) = &state.title {
+            info["title"] = json!(title)
+        }
+        if let Some(outcome) = state.outcome {
+            info["outcome"] = json!(outcome)
+        }
+        info
+    }
+
+    pub async fn running(&self) -> bool {
+        self.state.lock().await.active.is_some()
+    }
+    pub async fn requests(&self, kind: &str) -> Vec<Value> {
+        self.state.lock().await.pending.list(kind)
+    }
+    async fn page(&self, qs: &str, limit: usize) -> Result<Value> {
+        // A Home jump may be millions of rows away. Address the immutable
+        // projection at the requested offset, keeping only this response
+        // window. Never hold the session mutex while reading disk or HTTP.
+        let (window, model, mut rows) = {
+            let state = self.state.lock().await;
+            let source = &state.transcript;
+            let window = history::Window::new(qs, history::total(source), limit)?;
+            let mut rows = Transcript::default();
+            let base = source.cursor.as_ref().map_or(0, |c| c.before);
+            rows.cursor = source.cursor.clone();
+            if let Some(cursor) = rows.cursor.as_mut() {
+                cursor.before = cursor.before.min(window.end);
+            }
+            rows.activity = source.activity;
+            rows.rows
+                .extend_from_slice(&source.rows[..window.end.saturating_sub(base)]);
+            (window, catalog::selection(&state.config), rows)
+        };
+        while let Some(cursor) = rows.cursor.clone()
+            && cursor.before > window.start
+        {
+            let page = self.api.older(&self.dir, &cursor).await?;
+            rows.prepend(&cursor, page);
+        }
+        Ok(history::page(&self.output.id, &rows, &model, window))
+    }
+    pub async fn export(&self) -> Result<Value> {
+        let messages = self.page("", usize::MAX).await?;
+        let mut messages = messages["data"].as_array().cloned().unwrap_or_default();
+        messages.reverse();
+        Ok(json!({"data":{"info":self.info().await,"messages":messages}}))
+    }
+
+    pub async fn route(
+        &self,
+        method: &str,
+        path: &[&str],
+        qs: &str,
+        input: Value,
+    ) -> Result<Option<Value>> {
+        let result = match (method, path) {
+            ("GET", ["message"]) => {
+                let limit = query(qs, "limit")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(100usize)
+                    .clamp(1, 200);
+                self.page(qs, limit).await?
+            }
+            ("GET", ["inbox"]) => {
+                let state = self.state.lock().await;
+                json!({"data":state.submitted.iter().map(|item|&item.inbox).collect::<Vec<_>>()})
+            }
+            ("POST", ["model"]) => {
+                self.model(&input["model"]).await?;
+                Value::Null
+            }
+            ("POST", ["agent"]) if input["agent"] == "proteus" => Value::Null,
+            ("POST", ["view"]) => Value::Null,
+            ("POST", ["prompt"]) => self.submit(&input, false).await?,
+            ("POST", ["command"]) => self.submit(&input, true).await?,
+            ("POST", ["interrupt"]) => {
+                let target = self.state.lock().await.active.clone();
+                if let Some(target_id) = target.as_ref() {
+                    self.api
+                        .command(
+                            &self.dir,
+                            &StdioRequest::Cancel {
+                                id: None,
+                                target_id: target_id.clone(),
+                            },
+                        )
+                        .await?;
+                }
+                json!({"interrupted":target.is_some()})
+            }
+            ("DELETE", ["inbox", id]) => {
+                self.update_item(id, None).await?;
+                Value::Null
+            }
+            ("PATCH", ["inbox", id]) => {
+                self.update_item(
+                    id,
+                    Some(
+                        input["delivery"]
+                            .as_str()
+                            .context("Не указан способ отправки")?,
+                    ),
+                )
+                .await?;
+                Value::Null
+            }
+            _ => {
+                let Some((action, response)) = self
+                    .state
+                    .lock()
+                    .await
+                    .pending
+                    .route(method, path, &input)?
+                else {
+                    return Ok(None);
+                };
+                if let Some(request) = action
+                    && let Err(err) = self.api.command(&self.dir, &request).await
+                {
+                    self.state.lock().await.pending.failed(path);
+                    return Err(err);
+                }
+                response
+            }
+        };
+        Ok(Some(result))
+    }
+}
