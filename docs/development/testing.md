@@ -460,6 +460,30 @@ nullable request и detached attribution. Failed/unchanged preparation такж�
 сохраняет hook trace и owner/parent tree дочерних операций без требования changed checkpoint. Объём production gate
 для новой общей границы остаётся full workspace плюс `module_swap`.
 
+## Замена модуля памяти в открытой сессии
+
+Соберите Core и укажите каталог с тремя исполняемыми файлами из поставки
+Modules — `proteus-session-storage-module`, `proteus-policy-pack-module` и
+`proteus-memory-pack-module`. Из корня Core запустите проверку с Python 3.11
+или новее.
+
+```sh
+python3 scripts/test_remember.py --proteus "${CARGO_TARGET_DIR:-target}/debug/proteus" \
+  --modules /path/to/Proteus/bin
+```
+
+Для каждого транспорта, HTTP и stdio, сценарий открывает одну временную
+сессию с отдельным профилем. В ней он отключает JSONL-память, подключает
+тестовый процесс с тем же инструментом `remember_fact`, включает режим
+планирования и возвращает исходную конфигурацию.
+
+После каждого изменения проверяются каталог, `/help`, команда
+`/remember fact …` и запрос `remember` с полями `kind` и `content`.
+Команда возвращает текст, а прямой запрос сохраняет структуру и пробелы
+исходного значения. Без инструмента команда скрыта, а в режиме планирования
+видна, но обе формы вызова отклоняются. Сценарий сверяет записи в обоих
+хранилищах, идентичность сессии и отсутствие ходов и запросов к модели.
+
 ## Проверка TUI
 
 Из корня Core выполните
