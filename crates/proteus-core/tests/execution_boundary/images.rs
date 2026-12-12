@@ -317,6 +317,7 @@ async fn verify_cold_compacted_image(backend: &str, profile: StorageProfile) {
             [
                 AttachmentRoot::HistoryRecord,
                 AttachmentRoot::ModelRequest,
+                AttachmentRoot::HookTrace,
                 AttachmentRoot::UploadReceipt
             ]
         );

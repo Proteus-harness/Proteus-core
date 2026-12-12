@@ -30,6 +30,7 @@ pub enum AttachmentRoot {
     ModelRequest,
     ModelMessage,
     ModelResponse,
+    HookTrace,
     UploadReceipt,
     ArchivedCopy,
     Unattributed,
