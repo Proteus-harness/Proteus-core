@@ -1,5 +1,8 @@
 //! Shared admission, invocation and durable receipt for a typed calculation.
+mod compute;
 mod provider;
+use compute::Computation;
+pub(crate) use compute::Selection;
 
 use anyhow::{Context, Result, bail, ensure};
 use proteus_contracts::{
@@ -44,7 +47,7 @@ pub(crate) struct Admission {
 enum OpenEvent<'a> {
     Existing,
     New {
-        implementation: Implementation,
+        implementation: AggregateImplementation,
         input_sha256: &'a str,
         count: u32,
     },
@@ -59,7 +62,7 @@ pub(crate) struct EventStore {
 }
 
 struct AggregateRunBinding {
-    implementation: Implementation,
+    implementation: Computation,
     event_store: EventStore,
 }
 
@@ -256,10 +259,7 @@ impl EventStore {
             } => Some(execution_row(
                 binding,
                 AggregateExecutionFact::Admitted {
-                    implementation: match implementation {
-                        Implementation::Fold => AggregateImplementation::Fold,
-                        Implementation::Sorted => AggregateImplementation::Sorted,
-                    },
+                    implementation,
                     completion: binding.completion,
                     input_sha256: input_sha256.into(),
                     count,
@@ -396,7 +396,7 @@ impl EventStore {
 impl EventStore {
     pub(crate) async fn run_reserved(
         self,
-        implementation: Implementation,
+        implementation: impl Into<Computation>,
         batch: AggregateBatch,
         sha256: String,
         cancellation: CancellationToken,
@@ -410,13 +410,13 @@ impl EventStore {
         let admitted = AdmittedExecution::new(
             ExecutionScope::new(self.admission.execution_id, cancellation),
             AggregateRunBinding {
-                implementation,
+                implementation: implementation.into(),
                 event_store: self,
             },
         );
         let binding = admitted.binding();
         let open = OpenEvent::New {
-            implementation: binding.implementation,
+            implementation: binding.implementation.identity(),
             input_sha256: &sha256,
             count: u32::try_from(batch.values.len())?,
         };
@@ -432,14 +432,11 @@ impl EventStore {
         // notice leaves this admission intact without dispatching the worker.
         report_admission(admitted.scope().execution_id)
             .context("event admitted; could not write admission notice; no dispatch or retry")?;
-        let result = provider::invoke(
-            binding.implementation,
-            batch,
-            admitted.scope(),
-            &binding.event_store.root,
-        )
-        .await
-        .context("event already reserved; compute outcome unconfirmed; no retry")?;
+        let result = binding
+            .implementation
+            .invoke(batch, admitted.scope(), &binding.event_store.root)
+            .await
+            .context("event already reserved; compute outcome unconfirmed; no retry")?;
         let candidate = AggregateCandidate {
             schema_version: 1,
             contract: PROGRAM.into(),

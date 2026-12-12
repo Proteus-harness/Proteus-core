@@ -11,10 +11,9 @@ use super::{HttpResponse, error_response, json_response, state::HttpAppState};
 pub(super) async fn submit(state: &HttpAppState, input: SubmitAggregateExecution) -> HttpResponse {
     let launch = &state.launch;
     match standalone_operations::submit(
-        &launch.config,
+        state.operations.snapshot(),
         launch.config_path.as_deref(),
         input,
-        state.observers.clone(),
     )
     .await
     {
@@ -29,7 +28,7 @@ pub(super) async fn get(state: &HttpAppState, id: &str) -> HttpResponse {
     };
     let launch = &state.launch;
     match standalone_operations::read(
-        &launch.config,
+        state.operations.snapshot(),
         launch.config_path.as_deref(),
         ExecutionId::from_uuid(id),
     )
@@ -51,12 +50,9 @@ fn operation_error(error: OperationError) -> HttpResponse {
             StatusCode::CONFLICT,
             "submission ID is already bound to different input",
         ),
-        OperationError::Storage(error) => {
-            eprintln!("standalone operation storage error: {error:#}");
-            error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "execution storage unavailable",
-            )
+        OperationError::Unavailable(error) => {
+            eprintln!("standalone operation unavailable: {error:#}");
+            error_response(StatusCode::SERVICE_UNAVAILABLE, "execution unavailable")
         }
     }
 }

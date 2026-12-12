@@ -1,6 +1,6 @@
 use proteus_module_protocol::{UnaryProcessContract, UnaryProcessFamily};
 use proteus_module_sdk::aggregate::Aggregate;
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 pub(crate) const AGGREGATE_SLOT: &str = Aggregate::CONTRACT.authority().slot;
 
@@ -14,9 +14,8 @@ pub(crate) fn families(config: &AppConfig) -> &'static [&'static UnaryProcessCon
 }
 
 use proteus_contracts::{
-    aggregate_lab::AggregateCompleted,
+    aggregate_lab::{AggregateAdmitted, AggregateCompleted},
     app_protocol::execution::{ExecutionResult, SubmitAggregateExecution},
-    contracts::domain_observer::{ObservationPayload, ObservationPoint},
 };
 
 use crate::{core::AppConfig, domain::ExecutionId, domain_observers::DomainObservers};
@@ -24,9 +23,51 @@ use crate::{core::AppConfig, domain::ExecutionId, domain_observers::DomainObserv
 #[cfg(unix)]
 pub(crate) use unix::{read, submit};
 
-/// The standalone domain admits its own typed observation points.
-pub(crate) fn observation_points() -> [ObservationPoint; 1] {
-    [AggregateCompleted::point()]
+pub(crate) use proteus_contracts::aggregate_lab::observation_points;
+
+/// Pin the full program selection and its subscriptions together. Reads and
+/// retries need only the settings, never an invocation of the producer.
+pub(crate) struct Generation {
+    settings: crate::core::StandaloneOperationsConfig,
+    observers: DomainObservers,
+    #[cfg(unix)]
+    compute: crate::aggregate_execution::Selection,
+}
+
+impl Generation {
+    pub(crate) fn from_config(config: &AppConfig, cwd: &Path) -> anyhow::Result<Option<Arc<Self>>> {
+        let Some(settings) = &config.app_server.standalone_operations else {
+            return Ok(None);
+        };
+        // A mixed chat profile already admitted its catalog. The common
+        // built-in selection does not need a second set of process launchers.
+        let catalog = if config.modules.session_storage.is_some()
+            && settings.aggregate.component().is_none()
+            && settings.observers.is_empty()
+        {
+            crate::core::ModuleCatalog::new()
+        } else {
+            crate::core::ModuleCatalog::from_config(config)?
+        };
+        Ok(Some(Arc::new(Self {
+            settings: settings.clone(),
+            observers: DomainObservers::from_catalog(config, cwd, &catalog)?,
+            #[cfg(unix)]
+            compute: crate::aggregate_execution::Selection::new(
+                &settings.aggregate,
+                &catalog,
+                cwd,
+            )?,
+        })))
+    }
+
+    /// An explicit change to a running profile must handshake before it
+    /// displaces a working generation. Cold reads do not require preflight.
+    pub(crate) async fn preflight(&self) -> anyhow::Result<()> {
+        #[cfg(unix)]
+        self.compute.bind().await?;
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -35,22 +76,21 @@ pub(crate) enum OperationError {
     Disabled,
     InvalidInput(String),
     Conflict,
-    Storage(anyhow::Error),
+    Unavailable(anyhow::Error),
 }
 
 #[cfg(not(unix))]
 pub(crate) async fn submit(
-    _: &AppConfig,
+    _: Option<Arc<Generation>>,
     _: Option<&Path>,
     _: SubmitAggregateExecution,
-    _: DomainObservers,
 ) -> Result<ExecutionResult, OperationError> {
     Err(OperationError::Disabled)
 }
 
 #[cfg(not(unix))]
 pub(crate) async fn read(
-    _: &AppConfig,
+    _: Option<Arc<Generation>>,
     _: Option<&Path>,
     _: ExecutionId,
 ) -> Result<Option<ExecutionResult>, OperationError> {
@@ -76,9 +116,7 @@ mod unix {
 
     use super::*;
     use crate::{
-        aggregate_execution::{
-            Admission, EventStore, Implementation, check_directory, input_digest, stable_uuid,
-        },
+        aggregate_execution::{Admission, EventStore, check_directory, input_digest, stable_uuid},
         core::{StandaloneOperationsConfig, StandaloneStorage, physical_config_path},
         path_gates::PathGates,
     };
@@ -87,17 +125,17 @@ mod unix {
 
     impl From<anyhow::Error> for OperationError {
         fn from(error: anyhow::Error) -> Self {
-            Self::Storage(error)
+            Self::Unavailable(error)
         }
     }
 
     pub(crate) async fn submit(
-        config: &AppConfig,
+        generation: Option<Arc<Generation>>,
         config_path: Option<&Path>,
         request: SubmitAggregateExecution,
-        observers: DomainObservers,
     ) -> Result<ExecutionResult, OperationError> {
-        let settings = settings(config)?;
+        let generation = generation.ok_or(OperationError::Disabled)?;
+        let settings = &generation.settings;
         if request.submission_id.is_nil() {
             return Err(OperationError::InvalidInput(
                 "submission ID must not be nil".into(),
@@ -124,18 +162,34 @@ mod unix {
         // operation alive after the response future is dropped.
         tokio::spawn(async move {
             let submission = gate.lock_owned().await;
-            if store.reserve()? {
+            // A repeat never needs a working provider. Handshake before the
+            // reservation so a missing executable cannot strand a submission.
+            let computation = if present(&store.event_root)? {
+                None
+            } else {
+                Some(generation.compute.bind().await?)
+            };
+            if let Some(computation) = computation
+                && store.reserve()?
+            {
+                let count = batch.values.len() as u32;
                 let receipt = store
                     .run_reserved(
-                        Implementation::Fold,
+                        computation,
                         batch,
                         digest,
                         CancellationToken::new(),
-                        |_| Ok(()),
+                        |execution_id| {
+                            generation.observers.publish(|| AggregateAdmitted {
+                                execution_id,
+                                count,
+                            });
+                            Ok(())
+                        },
                     )
                     .await?;
                 drop(submission);
-                observers.publish(|| AggregateCompleted {
+                generation.observers.publish(|| AggregateCompleted {
                     execution_id: id,
                     result: receipt.accepted.result.clone(),
                 });
@@ -159,11 +213,12 @@ mod unix {
     }
 
     pub(crate) async fn read(
-        config: &AppConfig,
+        generation: Option<Arc<Generation>>,
         config_path: Option<&Path>,
         id: ExecutionId,
     ) -> Result<Option<ExecutionResult>, OperationError> {
-        let settings = settings(config)?;
+        let generation = generation.ok_or(OperationError::Disabled)?;
+        let settings = &generation.settings;
         let root = resolve_root(settings, config_path)?;
         if !present(&root)? {
             return Ok(None);
@@ -180,7 +235,7 @@ mod unix {
         let _submission = gate.lock_owned().await;
         Ok(Some(match store.read_result(None).await? {
             ExecutionLogRead::InputConflict {} => {
-                return Err(OperationError::Storage(anyhow::anyhow!(
+                return Err(OperationError::Unavailable(anyhow::anyhow!(
                     "unexpected input conflict"
                 )));
             }
@@ -194,14 +249,6 @@ mod unix {
             execution_id: id,
             result: receipt.accepted.result,
         }
-    }
-
-    fn settings(config: &AppConfig) -> Result<&StandaloneOperationsConfig, OperationError> {
-        config
-            .app_server
-            .standalone_operations
-            .as_ref()
-            .ok_or(OperationError::Disabled)
     }
 
     fn open_store(

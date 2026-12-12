@@ -26,13 +26,21 @@ struct Server {
 
 impl Server {
     fn start(config: &Path, workspace: &Path) -> Self {
+        Self::start_selected(config, workspace, true)
+    }
+
+    fn operations(config: &Path, workspace: &Path) -> Self {
+        Self::start_selected(config, workspace, false)
+    }
+
+    fn start_selected(config: &Path, workspace: &Path, fresh: bool) -> Self {
         let child = Command::new(env!("CARGO_BIN_EXE_proteus"))
             .current_dir(workspace)
             .arg("--config")
             .arg(config)
             .arg("--cwd")
             .arg(workspace)
-            .arg("--new-session")
+            .args(fresh.then_some("--new-session"))
             .args([
                 "server",
                 "http",
@@ -298,3 +306,6 @@ fn standalone_domain_observers_see_only_new_durable_completions() {
     );
     assert_eq!(server.request("GET", "/sessions", None), (200, json!([])));
 }
+
+#[path = "standalone_operations/generations.rs"]
+mod generations;

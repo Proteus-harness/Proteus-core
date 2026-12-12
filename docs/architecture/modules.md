@@ -60,6 +60,7 @@ host callbacks. Он обслуживает записи и чтения по fi
 | Слот | Правило выбора | Где выбирается | Процессный контракт | Примеры имён |
 |---|---|---|---|---|
 | `session_storage` | `select_one` | `modules.session_storage` | да, `session_storage/v2` | `jsonl`, `sqlite` |
+| `aggregate` | `select_one` | [`app_server.standalone_operations.aggregate`](execution-runtime.md#выбор-вычислителя-и-смена-поколения) | да, `aggregate/v1` | `numbers` |
 | `agent_coordination` | `select_one` | `agent_control.coordinator` | да, `agent_coordination/v1` | `serial_queue` |
 | `domain_observer` | `ordered_many` | `app_server.standalone_operations.observers` по точке | да, `domain_observer/v1` | `audit`, `metrics` |
 | `hook` | `ordered_many` | `modules.hooks` (явный порядок) | да, `hook/v8` | `hook.instructions`, `hook.output_budget`, `codex_compact`, `tool_selection.dynamic` |

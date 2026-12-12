@@ -82,38 +82,47 @@ pub async fn run_http_app_server(
     http_config: HttpServerConfig,
 ) -> Result<()> {
     http_config.validate()?;
-    anyhow::ensure!(
-        config_path.is_some() || resume_session_dir.is_some(),
-        "HTTP app-server requires a config path for session storage"
-    );
-    anyhow::ensure!(
-        config.modules.session_storage.is_some(),
-        "HTTP app-server requires a session storage module; select modules.session_storage and configure its component export in the profile"
-    );
     let (shutdown, mut shutdown_rx) = broadcast::channel(1);
     let security = HttpSecurity::from_config(&http_config);
-    let preferred = if http_config.ready_stdout {
-        std::env::var_os("PROTEUS_HTTP_PREFERRED_SESSION").map(PathBuf::from)
-    } else {
-        None
-    };
     #[cfg(feature = "memory-diagnostics")]
     crate::memory_diagnostics::point("startup.http.launch.begin", &[]);
-    let (server, default_workspace) = super::startup::launch_http_selected(
-        config,
-        cwd,
-        config_path.as_deref(),
-        resume_session_dir,
-        fresh_session,
-        preferred,
-    )
-    .await?;
-    anyhow::ensure!(
-        server.session_dir_path().is_some(),
-        "HTTP app-server could not create a persistent session with the configured storage module"
-    );
-    let state =
-        HttpAppState::new_for_workspace(server, default_workspace, shutdown, security).await?;
+    let state = if config.modules.session_storage.is_none()
+        && config.app_server.standalone_operations.is_some()
+    {
+        anyhow::ensure!(
+            resume_session_dir.is_none() && !fresh_session,
+            "an explicit chat selection requires a session storage module"
+        );
+        HttpAppState::standalone(config, cwd, config_path, shutdown, security)?
+    } else {
+        anyhow::ensure!(
+            config_path.is_some() || resume_session_dir.is_some(),
+            "HTTP app-server requires a config path for session storage"
+        );
+        anyhow::ensure!(
+            config.modules.session_storage.is_some(),
+            "HTTP app-server requires a session storage module; select modules.session_storage and configure its component export in the profile"
+        );
+        let preferred = if http_config.ready_stdout {
+            std::env::var_os("PROTEUS_HTTP_PREFERRED_SESSION").map(PathBuf::from)
+        } else {
+            None
+        };
+        let (server, default_workspace) = super::startup::launch_http_selected(
+            config,
+            cwd,
+            config_path.as_deref(),
+            resume_session_dir,
+            fresh_session,
+            preferred,
+        )
+        .await?;
+        anyhow::ensure!(
+            server.session_dir_path().is_some(),
+            "HTTP app-server could not create a persistent session with the configured storage module"
+        );
+        HttpAppState::new_for_workspace(server, default_workspace, shutdown, security).await?
+    };
     let listener = TcpListener::bind(http_config.bind).await?;
     #[cfg(feature = "memory-diagnostics")]
     crate::memory_diagnostics::point("startup.http.launch.ready", &[]);
@@ -189,6 +198,20 @@ where
             StatusCode::UNAUTHORIZED,
             "missing or invalid app-server session token",
         );
+        add_cors_headers(&mut response, cors_origin.as_ref());
+        return Ok(response);
+    }
+
+    // A profile without chat storage exposes the operation service and
+    // lifecycle only. Never route an accidental chat command into a draft.
+    if state.operations_only
+        && !((method == Method::GET
+            && (path == "/health" || path == "/sessions" || path.starts_with("/executions/")))
+            || (method == Method::POST
+                && matches!(path.as_str(), "/shutdown" | "/executions/aggregate")))
+    {
+        let mut response =
+            error_response(StatusCode::NOT_FOUND, "chat is disabled in this profile");
         add_cors_headers(&mut response, cors_origin.as_ref());
         return Ok(response);
     }

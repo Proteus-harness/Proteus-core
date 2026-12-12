@@ -37,14 +37,17 @@ struct Delivery {
 }
 
 impl DomainObservers {
-    pub(crate) fn from_config(config: &AppConfig, workspace: &Path) -> Result<Self> {
+    pub(crate) fn from_catalog(
+        config: &AppConfig,
+        workspace: &Path,
+        catalog: &ModuleCatalog,
+    ) -> Result<Self> {
         let Some(settings) = &config.app_server.standalone_operations else {
             return Ok(Self::default());
         };
         if settings.observers.is_empty() {
             return Ok(Self::default());
         }
-        let catalog = ModuleCatalog::from_config(config)?;
         let subscriptions = settings
             .observers
             .iter()

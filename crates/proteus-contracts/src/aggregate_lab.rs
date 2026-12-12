@@ -55,3 +55,24 @@ impl crate::contracts::domain_observer::ObservationPayload for AggregateComplete
     const NAME: &'static str = "completed";
     const VERSION: u16 = 1;
 }
+
+/// An admitted operation is durable but has no accepted result yet.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggregateAdmitted {
+    pub execution_id: crate::domain::ExecutionId,
+    pub count: u32,
+}
+
+impl crate::contracts::domain_observer::ObservationPayload for AggregateAdmitted {
+    const OWNER: &'static str = "aggregate";
+    const NAME: &'static str = "admitted";
+    const VERSION: u16 = 1;
+}
+
+/// The domain, rather than the app-server's subscription validator, owns its
+/// typed publication points.
+pub fn observation_points() -> [crate::contracts::domain_observer::ObservationPoint; 2] {
+    use crate::contracts::domain_observer::ObservationPayload;
+    [AggregateAdmitted::point(), AggregateCompleted::point()]
+}

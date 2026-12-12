@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) mod operations;
 mod polling;
 use polling::Polling;
 

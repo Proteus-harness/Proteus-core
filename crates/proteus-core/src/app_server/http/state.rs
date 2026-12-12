@@ -11,6 +11,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard, broadcast};
 
 use crate::{core::AppConfig, path_gates::PathGates};
 
+use super::super::profile_watch::operations::Operations;
 use super::{AppServerEvent, AppServerHandle, AppSessionActivity, security::HttpSecurity};
 
 const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -28,7 +29,8 @@ pub(super) struct HttpLaunchContext {
 pub(super) struct HttpAppState {
     pub(super) launch: Arc<HttpLaunchContext>,
     pub(super) storage: Option<crate::core::StorageService>,
-    pub(super) observers: crate::domain_observers::DomainObservers,
+    pub(super) operations: Operations,
+    pub(super) operations_only: bool,
     // Only operations on the same session must wait for terminal settlement.
     // Owners/waiters keep gates alive; the registry keeps only weak references.
     session_lifecycle: Arc<StdMutex<PathGates>>,
@@ -74,21 +76,49 @@ impl HttpAppState {
                 .is_some_and(|path| path.exists()),
             initial_session_dir: server.session_dir_path(),
         };
-        let observers =
-            crate::domain_observers::DomainObservers::from_config(&launch.config, &launch.cwd)?;
-        let key = launch
-            .initial_session_dir
-            .as_deref()
-            .map(|dir| Arc::<Path>::from(session_key_ref(dir).as_ref()));
+        Self::with_launch(launch, Some(server), shutdown, security)
+    }
+
+    /// No AgentRuntime, draft, session lease or saved-chat lookup is involved.
+    pub(super) fn standalone(
+        config: AppConfig,
+        cwd: PathBuf,
+        config_path: Option<PathBuf>,
+        shutdown: broadcast::Sender<()>,
+        security: HttpSecurity,
+    ) -> anyhow::Result<Self> {
+        let launch = HttpLaunchContext {
+            config: Arc::new(config),
+            cwd,
+            profile_was_present: config_path.as_ref().is_some_and(|path| path.exists()),
+            config_path,
+            initial_session_dir: None,
+        };
+        Self::with_launch(launch, None, shutdown, security)
+    }
+
+    fn with_launch(
+        launch: HttpLaunchContext,
+        server: Option<AppServerHandle>,
+        shutdown: broadcast::Sender<()>,
+        security: HttpSecurity,
+    ) -> anyhow::Result<Self> {
+        let operations =
+            Operations::start(&launch.config, &launch.cwd, launch.config_path.as_deref())?;
+        let initial = server
+            .as_ref()
+            .zip(launch.initial_session_dir.as_deref())
+            .map(|(server, dir)| (server, Arc::<Path>::from(session_key_ref(dir).as_ref())));
         let mut session_servers = HashMap::new();
-        if let Some(key) = &key {
-            session_servers.insert(key.clone(), server.clone());
+        if let Some((server, key)) = &initial {
+            session_servers.insert(key.clone(), (*server).clone());
         }
         let (activity_events, _) = broadcast::channel(1024);
         let state = Self {
             launch: Arc::new(launch),
-            storage: server.storage.clone(),
-            observers,
+            storage: server.as_ref().and_then(|server| server.storage.clone()),
+            operations,
+            operations_only: server.is_none(),
             session_lifecycle: Arc::default(),
             session_servers: Arc::new(Mutex::new(session_servers)),
             activity_events,
@@ -96,8 +126,8 @@ impl HttpAppState {
             shutdown,
             security,
         };
-        if let Some(key) = key {
-            state.watch_server(&server, key);
+        if let Some((server, key)) = initial {
+            state.watch_server(server, key);
         }
         Ok(state)
     }
