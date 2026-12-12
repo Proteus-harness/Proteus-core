@@ -299,7 +299,9 @@ def exercise_resume(t, original):
     t.keys("C-x", "l")
     t.wait("Search sessions", "Привет", "отдельно")
     t.text("Привет")
-    t.wait("Привет", absent=("Search sessions",), match=lambda text: re.search(r"(?m)┃ +Привет *$", text))
+    # The marker distinguishes the selected result from the same title in a background tab.
+    # The right border is present on terminals with room for a framed dialog.
+    t.wait("Привет", absent=("Search sessions",), match=lambda text: re.search(r"(?m)┃ +Привет *(?:│ *)?$", text))
     t.keys("Enter")
     t.wait("· продолжение", absent=("· 1 · отдельно",))
     t.run("set-buffer", "--", "строка один\nстрока два")
