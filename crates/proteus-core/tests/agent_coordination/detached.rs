@@ -1,7 +1,7 @@
 //! The parent keeps its history. An ordinary task batch carries no conversation
 //! into either child, including after process loss or a coordinator replacement.
 use super::*;
-use proteus_core::core::{PreparedAssembly, SessionConfigSnapshot};
+use proteus_core::core::{JournalEntry, PreparedAssembly, SessionConfigSnapshot, SessionStore};
 use std::collections::HashSet;
 
 async fn detached_runtime(root: &Path) -> AgentRuntime {
@@ -144,10 +144,55 @@ async fn failed_scheduling_falls_back_once_and_new_batches_recover_without_child
     batch(&runtime, root.path(), true, false).await;
     assert_eq!(coordinator_requests(root.path()).len(), 2);
     batch(&runtime, root.path(), true, true).await;
+    let parent = runtime.session_dir().unwrap().to_owned();
+    let history = runtime.history().await.unwrap();
+    let session_id = runtime.session_id();
+    let workspace = runtime.cwd().to_owned();
+    drop(runtime);
+
+    // A fresh storage service must see the unconfirmed child and its successful
+    // sibling. Reopening the parent must not redispatch either task.
+    let cold = SessionStore::open(test_model::storage(&workspace), parent.clone()).unwrap();
+    let projection = cold.load_projection().unwrap();
+    let mut children = HashSet::new();
+    let mut errors = 0;
+    for record in &projection.records {
+        let JournalEntry::ToolResultRecorded(fact) = &record.entry else {
+            continue;
+        };
+        let result = &fact.result;
+        let child: uuid::Uuid =
+            serde_json::from_value(result.metadata["child_execution_id"].clone()).unwrap();
+        assert!(children.insert(child));
+        assert_eq!(
+            result.metadata["parent_execution_id"],
+            json!(record.execution_id.unwrap())
+        );
+        assert_eq!(result.metadata["resumable"], false);
+        if !result.ok {
+            errors += 1;
+            assert_eq!(result.metadata["status"], "errored");
+        }
+    }
+    assert_eq!((children.len(), errors), (6, 1));
+    assert!(projection.interrupted_turns.is_empty());
+    drop(cold);
+    let profile = root.path().join("parent.json");
+    let runtime = AgentRuntime::builder(AppConfig::load(Some(&profile)).await.unwrap(), workspace)
+        .with_config_path(Some(&profile))
+        .resume_from_session_dir(&parent, proteus_contracts::domain::new_thread_id())
+        .unwrap()
+        .build_async()
+        .await
+        .unwrap();
+    assert_eq!(runtime.session_id(), session_id);
+    assert_eq!(runtime.history().await.unwrap(), history);
+    assert_distinct_children(root.path(), 6);
+    assert_eq!(coordinator_requests(root.path()).len(), 3);
     batch(&runtime, root.path(), true, false).await;
     assert_eq!(coordinator_requests(root.path()).len(), 4);
     assert_distinct_children(root.path(), 8);
-    let parent = runtime.session_dir().unwrap().to_owned();
+    assert_eq!(runtime.session_dir(), Some(parent.as_path()));
     drop(runtime);
     let directories: Vec<_> = fs::read_dir(parent.parent().unwrap())
         .unwrap()
