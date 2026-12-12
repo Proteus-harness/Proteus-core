@@ -289,6 +289,41 @@ async fn paged_snapshot_full_history_and_revision_checked_pages_agree() {
         .await
         .unwrap();
     assert_eq!((page.start, page.messages.len()), (21, 50));
+    // An arbitrary display boundary can span several physical 50-row leaves.
+    for (before, limit, start) in [
+        (117, 100, 17),
+        (71, 100, 0),
+        (0, 100, 0),
+        (91, 1, 90),
+        (71, 36, 35),
+    ] {
+        let request = format!(
+            "session_dir={}&before={before}&revision={}&limit={limit}",
+            store.session_dir().display(),
+            cursor.revision
+        );
+        let window = super::super::sessions::history_page_json(&state, Some(&request))
+            .await
+            .unwrap();
+        assert_eq!(window.revision, cursor.revision);
+        assert_eq!(window.total, full.len());
+        assert_eq!(
+            (window.start, window.messages.len()),
+            (start, before - start)
+        );
+        assert_eq!(
+            serde_json::to_value(&window.messages).unwrap(),
+            serde_json::to_value(&full[start..before]).unwrap()
+        );
+    }
+    for invalid in ["0", "101", "-1", "huge", "18446744073709551616"] {
+        let request = format!("{query}&limit={invalid}");
+        assert!(
+            super::super::sessions::history_page_json(&state, Some(&request))
+                .await
+                .is_err()
+        );
+    }
     // Full active-session reads and revision-bound pages must both survive a
     // disposable-index failure. Exercise each path independently: the first
     // recovery must not mask the second by repairing its cache beforehand.

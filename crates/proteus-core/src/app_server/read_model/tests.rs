@@ -78,6 +78,15 @@ async fn cold_page_does_not_keep_the_archives_row_allocation() {
     let (_root, _workspace, store, old, faults) = fixture(121).await;
     // Exercise the verified in-memory fallback, not a read of a 50-row cache leaf.
     faults.set("unwritable");
+    let window = crate::core::session_read_cache::TranscriptWindow::new(Some(117), 100).unwrap();
+    let large = transcript_page(&store, window, Some(&old.revision)).unwrap();
+    assert_eq!(
+        (large.start, large.messages.len(), large.messages.capacity()),
+        (17, 100, 100)
+    );
+    assert_eq!(large.messages[0].text, "row 17");
+    assert_eq!(large.messages[99].text, "row 116");
+    assert!(large.base.is_none());
     for before in [None, Some(71usize), Some(0)] {
         let page = transcript_page(&store, before, Some(&old.revision)).unwrap();
         let end = before.unwrap_or(121);

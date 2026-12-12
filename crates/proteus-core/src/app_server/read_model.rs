@@ -132,15 +132,16 @@ pub(super) fn transcript_summary_at_revision(
 #[cfg(unix)]
 pub(super) fn transcript_page(
     store: &SessionStore,
-    before: Option<usize>,
+    window: impl Into<crate::core::session_read_cache::TranscriptWindow>,
     expected: Option<&str>,
 ) -> anyhow::Result<proteus_contracts::app_protocol::AppTranscriptPage> {
-    if let Some(page) = store.read_saved_transcript_page(before, expected)? {
+    let window = window.into();
+    if let Some(page) = store.read_saved_transcript_page(window, expected)? {
         return Ok(page);
     }
     let (revision, page) = rebuild_transcript(store, expected, |messages| {
         let total = messages.len();
-        let range = crate::core::session_read_cache::transcript_page_range(total, before)?;
+        let range = window.range(total)?;
         // Do not let the response reuse the full archive allocation.
         let mut window = Vec::with_capacity(range.len());
         window.extend(messages.into_iter().skip(range.start).take(range.len()));

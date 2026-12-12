@@ -57,10 +57,12 @@ impl PublishingTranscript {
         Some(RemoteCacheSource::read(store)?.revision()? == revision)
     }
 
-    pub(super) fn page(&self, before: Option<usize>) -> CachedTranscriptPage {
+    pub(super) fn page(
+        &self,
+        window: crate::core::session_read_cache::TranscriptWindow,
+    ) -> CachedTranscriptPage {
         let total = self.rows.len();
-        let Some(range) = crate::core::session_read_cache::transcript_page_range(total, before)
-        else {
+        let Some(range) = window.range(total) else {
             return CachedTranscriptPage::Outside;
         };
         CachedTranscriptPage::Ready(AppTranscriptPage {

@@ -28,13 +28,37 @@ pub(crate) use remote::{
 };
 pub use workspace_dir::{decode_workspace_path, encode_workspace_path};
 pub(crate) mod read_cache {
-    /// Visible history rows, independent of how the disposable cache packs its leaves.
-    pub(crate) fn transcript_page_range(
-        total: usize,
+    use proteus_contracts::app_protocol::{HISTORY_PAGE_ROWS, MAX_HISTORY_PAGE_ROWS};
+    /// One validated display window. On-disk leaves and startup snapshots
+    /// retain their own sizes regardless of the size requested over HTTP.
+    #[derive(Clone, Copy)]
+    pub(crate) struct TranscriptWindow {
         before: Option<usize>,
-    ) -> Option<std::ops::Range<usize>> {
-        let end = before.unwrap_or(total);
-        (end <= total).then(|| end.saturating_sub(50)..end)
+        rows: usize,
+    }
+
+    impl TranscriptWindow {
+        pub(crate) fn new(before: Option<usize>, rows: usize) -> anyhow::Result<Self> {
+            anyhow::ensure!(
+                (1..=MAX_HISTORY_PAGE_ROWS).contains(&rows),
+                "history page limit must be between 1 and {MAX_HISTORY_PAGE_ROWS}"
+            );
+            Ok(Self { before, rows })
+        }
+
+        pub(crate) fn range(self, total: usize) -> Option<std::ops::Range<usize>> {
+            let end = self.before.unwrap_or(total);
+            (end <= total).then(|| end.saturating_sub(self.rows)..end)
+        }
+    }
+
+    impl From<Option<usize>> for TranscriptWindow {
+        fn from(before: Option<usize>) -> Self {
+            Self {
+                before,
+                rows: HISTORY_PAGE_ROWS,
+            }
+        }
     }
 
     pub(crate) use super::remote::view::RemoteCacheSource as SourceFingerprint;

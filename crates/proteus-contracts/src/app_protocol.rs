@@ -42,6 +42,11 @@ pub mod http;
 mod live;
 pub mod settings;
 pub mod topology;
+/// Default size of a history response, also used for a freshly opened chat.
+pub const HISTORY_PAGE_ROWS: usize = 50;
+/// Maximum requested display rows per HTTP page, independent of storage packing.
+pub const MAX_HISTORY_PAGE_ROWS: usize = 100;
+
 mod transcript;
 pub use live::{AppExecutionState, AppRun, AppRunStatus, AppSessionSnapshot};
 pub use transcript::{

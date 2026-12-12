@@ -214,7 +214,7 @@ impl RemoteSessionStore {
                 permit,
             ));
             let page = pending
-                .page(None)
+                .page(None.into())
                 .into_page()
                 .expect("tail of validated transcript");
             *self.handles.publishing.lock().unwrap() = Some(pending.clone());
@@ -458,7 +458,7 @@ impl RemoteSessionStore {
         before: Option<usize>,
         revision: Option<&str>,
     ) -> Option<AppTranscriptPage> {
-        self.read_saved_transcript_page(before, revision)
+        self.read_saved_transcript_page(before.into(), revision)
             .ok()
             .flatten()
     }
@@ -475,10 +475,10 @@ impl RemoteSessionStore {
 
     pub(crate) fn read_saved_transcript_page(
         &self,
-        before: Option<usize>,
+        window: crate::core::session_read_cache::TranscriptWindow,
         revision: Option<&str>,
     ) -> Result<Option<AppTranscriptPage>> {
-        match self.lookup_saved_transcript_page(before, revision) {
+        match self.lookup_saved_transcript_page(window, revision) {
             Some(CachedTranscriptPage::Outside) => {
                 anyhow::bail!("history position is outside the requested revision")
             }
@@ -488,23 +488,23 @@ impl RemoteSessionStore {
 
     fn lookup_saved_transcript_page(
         &self,
-        before: Option<usize>,
+        window: crate::core::session_read_cache::TranscriptWindow,
         revision: Option<&str>,
     ) -> Option<CachedTranscriptPage> {
         if let Some(pending) = self.publishing_transcript(revision)
             && (revision.is_some()
                 || PublishingTranscript::revision_is_current(self, &pending.revision)?)
         {
-            return Some(pending.page(before));
+            return Some(pending.page(window));
         }
-        cache::transcript_page(self, before, revision, false)
+        cache::transcript_page(self, window, revision, false)
     }
 
     pub(crate) fn saved_display_page(&self) -> Option<AppTranscriptPage> {
-        cache::transcript_page(self, None, None, true)
+        cache::transcript_page(self, None.into(), None, true)
             .or_else(|| {
                 self.publishing_transcript(None)
-                    .map(|pending| pending.page(None))
+                    .map(|pending| pending.page(None.into()))
             })
             .and_then(CachedTranscriptPage::into_page)
     }

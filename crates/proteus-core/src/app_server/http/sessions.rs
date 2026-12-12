@@ -506,8 +506,13 @@ pub(super) async fn history_page_json(
             query,
         )?)?)
         .await?;
-    let [before, revision] = query_params(query, ["before", "revision"])?;
+    let [before, revision, limit] = query_params(query, ["before", "revision", "limit"])?;
     let before = before.map(|value| value.parse::<usize>()).transpose()?;
+    let rows = limit
+        .map(|value| value.parse::<usize>())
+        .transpose()?
+        .unwrap_or(proteus_contracts::app_protocol::HISTORY_PAGE_ROWS);
+    let window = crate::core::session_read_cache::TranscriptWindow::new(before, rows)?;
     let storage = state.storage_service()?;
     let join_error = |error| anyhow!("history page task failed: {error}");
     let lookup = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -518,19 +523,19 @@ pub(super) async fn history_page_json(
                 // Retained named revisions need not match the current journal.
                 return crate::app_server::read_model::transcript_page(
                     &store,
-                    before,
+                    window,
                     Some(revision),
                 )
                 .map(DisplayLookup::Ready);
             }
-            Ok(match store.read_saved_transcript_page(before, None)? {
+            Ok(match store.read_saved_transcript_page(window, None)? {
                 Some(page) => DisplayLookup::Ready(page),
                 None => DisplayLookup::Cold(store),
             })
         }
         #[cfg(not(unix))]
         {
-            let _ = (store, before, revision);
+            let _ = (store, window, revision);
             anyhow::bail!("paged history requires a source fingerprint on this platform")
         }
     })
@@ -540,7 +545,7 @@ pub(super) async fn history_page_json(
         DisplayLookup::Ready(page) => Ok(page),
         #[cfg(unix)]
         DisplayLookup::Cold(store) => repair_current_display(store, move |store| {
-            crate::app_server::read_model::transcript_page(store, before, None)
+            crate::app_server::read_model::transcript_page(store, window, None)
         })
         .await
         .map_err(join_error)?,

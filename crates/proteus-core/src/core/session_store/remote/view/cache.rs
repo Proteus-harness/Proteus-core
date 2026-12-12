@@ -657,23 +657,23 @@ fn read_saved_view(
 
 pub(super) fn transcript_page(
     store: &RemoteSessionStore,
-    before: Option<usize>,
+    window: crate::core::session_read_cache::TranscriptWindow,
     expected: Option<&str>,
     stale_display: bool,
 ) -> Option<CachedTranscriptPage> {
     if let Some(revision) = expected {
         // A retained, explicitly named revision can be older than the journal.
         let (header, revision) = checked_header_at_revision(store, revision)?;
-        return page_from_header(store, header, before, Some(revision));
+        return page_from_header(store, header, window, Some(revision));
     }
     let head = checked_header_without_ledger(store, HEAD)?;
     if stale_display {
-        return page_from_header(store, head, before, None);
+        return page_from_header(store, head, window, None);
     }
     // All page content is addressed by hash. Check the complete source identity
     // AFTER the read: an earlier probe adds no proof to a successful final check.
     let source = head.0.source.clone();
-    let page = page_from_header(store, head, before, None);
+    let page = page_from_header(store, head, window, None);
     let current = RemoteCacheSource::read(store)?;
     if source == current {
         return page;
@@ -686,14 +686,14 @@ pub(super) fn transcript_page(
     if saved.0.source != current {
         return None;
     }
-    let page = page_from_header(store, saved, before, Some(revision))?;
+    let page = page_from_header(store, saved, window, Some(revision))?;
     (RemoteCacheSource::read(store)? == current).then_some(page)
 }
 
 fn page_from_header(
     store: &RemoteSessionStore,
     checked: CheckedHeader<SessionId>,
-    before: Option<usize>,
+    window: crate::core::session_read_cache::TranscriptWindow,
     verified_revision: Option<String>,
 ) -> Option<CachedTranscriptPage> {
     // After checking the complete header, only the transcript index and the
@@ -703,7 +703,7 @@ fn page_from_header(
         (header.transcript, header.source, header.base)
     };
     let total = section.rows;
-    let Some(range) = crate::core::session_read_cache::transcript_page_range(total, before) else {
+    let Some(range) = window.range(total) else {
         return Some(CachedTranscriptPage::Outside);
     };
     let start = range.start;
