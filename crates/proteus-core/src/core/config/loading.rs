@@ -5,6 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use proteus_contracts::contracts::domain_observer::ObservationDeclaration;
 use proteus_module_protocol::UnaryProcessContract;
 use serde_json::{Map, Value};
 
@@ -27,20 +28,31 @@ impl AppConfig {
         path: Option<&Path>,
         families: &[&'static UnaryProcessContract],
     ) -> Result<Self> {
-        Self::load_observed_with_unary_families(path, &mut ConfigInputs::default(), families).await
+        Self::load_with_domains(path, families, &[]).await
+    }
+
+    /// The embedding application declares contracts and typed observations.
+    /// The profile can select them, but cannot define or change their shape.
+    pub async fn load_with_domains(
+        path: Option<&Path>,
+        families: &[&'static UnaryProcessContract],
+        points: &[ObservationDeclaration],
+    ) -> Result<Self> {
+        Self::load_observed_with_domains(path, &mut ConfigInputs::default(), families, points).await
     }
 
     pub(crate) async fn load_observed(
         path: Option<&Path>,
         inputs: &mut ConfigInputs,
     ) -> Result<Self> {
-        Self::load_observed_with_unary_families(path, inputs, &[]).await
+        Self::load_observed_with_domains(path, inputs, &[], &[]).await
     }
 
-    async fn load_observed_with_unary_families(
+    async fn load_observed_with_domains(
         path: Option<&Path>,
         inputs: &mut ConfigInputs,
         families: &[&'static UnaryProcessContract],
+        points: &[ObservationDeclaration],
     ) -> Result<Self> {
         if let Some(path) = path {
             let path = expand_user_path(path);
@@ -71,6 +83,7 @@ impl AppConfig {
                 None,
                 None,
                 families,
+                points,
             )
             .await?
         } else {
@@ -166,7 +179,7 @@ impl AppConfig {
             .await?
             .context("config path is unavailable")?;
         let mut inputs = ConfigInputs::default();
-        Self::load_path_settings(&resolved, &mut inputs, edits, modes, &[])
+        Self::load_path_settings(&resolved, &mut inputs, edits, modes, &[], &[])
             .await?
             .with_resolved_instructions(Some(&resolved), &mut inputs)
             .await
@@ -178,6 +191,7 @@ impl AppConfig {
         edits: Option<&super::ModelSourceEdits>,
         modes: Option<&BTreeMap<String, crate::domain::BehaviorModeDefinition>>,
         families: &[&'static UnaryProcessContract],
+        points: &[ObservationDeclaration],
     ) -> Result<Self> {
         let selection = config_selection(path)?;
         let physical = physical_config_path(path);
@@ -264,7 +278,15 @@ impl AppConfig {
         let source = std::path::absolute(&physical)
             .context("failed to make inline agent source path absolute")?;
         let source = with_config_selection(source, &selection)?;
-        normalize_inline_configs(&mut value, &source, metadata.is_file(), inputs, families).await?;
+        normalize_inline_configs(
+            &mut value,
+            &source,
+            metadata.is_file(),
+            inputs,
+            families,
+            points,
+        )
+        .await?;
         let mut config: Self = serde_json::from_value(value).with_context(|| {
             format!(
                 "failed to build config from {source_kind} {}",
@@ -285,7 +307,7 @@ impl AppConfig {
         config.model_source.choice = Some(source_choice);
         config.model_source.resolved_choice = config.active_provider.clone();
         config.model_source.choice_writable = choice_writable;
-        config.validate_with_unary_families(families)?;
+        config.validate_domains(families, points)?;
         Ok(config)
     }
 
@@ -348,6 +370,7 @@ async fn normalize_inline_configs(
     file_source: bool,
     inputs: &mut ConfigInputs,
     families: &[&'static UnaryProcessContract],
+    points: &[ObservationDeclaration],
 ) -> Result<()> {
     let Some(roles) = value
         .get_mut("agent_control")
@@ -374,13 +397,13 @@ async fn normalize_inline_configs(
         }
         let reference = config_reference(source, &name)?;
         Box::pin(normalize_inline_configs(
-            child, &reference, true, inputs, families,
+            child, &reference, true, inputs, families, points,
         ))
         .await?;
         let config: AppConfig = serde_json::from_value(child.take())
             .with_context(|| format!("invalid inline config for agent role {name:?}"))?;
         config
-            .validate_with_unary_families(families)
+            .validate_domains(families, points)
             .with_context(|| format!("invalid inline config for agent role {name:?}"))?;
         config
             .with_resolved_instructions(Some(&reference), inputs)

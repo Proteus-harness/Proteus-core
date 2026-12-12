@@ -309,3 +309,6 @@ fn standalone_domain_observers_see_only_new_durable_completions() {
 
 #[path = "standalone_operations/generations.rs"]
 mod generations;
+
+#[path = "standalone_operations/observations.rs"]
+mod observations;

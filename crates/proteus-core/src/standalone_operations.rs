@@ -23,7 +23,10 @@ use crate::{core::AppConfig, domain::ExecutionId, domain_observers::DomainObserv
 #[cfg(unix)]
 pub(crate) use unix::{read, submit};
 
-pub(crate) use proteus_contracts::aggregate_lab::observation_points;
+pub(crate) fn observations()
+-> impl Iterator<Item = proteus_contracts::contracts::domain_observer::ObservationDeclaration> {
+    proteus_contracts::aggregate_lab::observation_declarations().into_iter()
+}
 
 /// Pin the full program selection and its subscriptions together. Reads and
 /// retries need only the settings, never an invocation of the producer.
@@ -51,7 +54,7 @@ impl Generation {
         };
         Ok(Some(Arc::new(Self {
             settings: settings.clone(),
-            observers: DomainObservers::from_catalog(config, cwd, &catalog)?,
+            observers: DomainObservers::bind(config, cwd, &catalog, &[])?,
             #[cfg(unix)]
             compute: crate::aggregate_execution::Selection::new(
                 &settings.aggregate,

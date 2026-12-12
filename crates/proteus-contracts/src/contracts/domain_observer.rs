@@ -29,6 +29,31 @@ pub trait ObservationPayload: Serialize {
     }
 }
 
+/// A trusted declaration is tied to the Rust payload, not just its wire name.
+/// It cannot be supplied by a profile or a process manifest.
+#[derive(Debug, Clone)]
+pub struct ObservationDeclaration {
+    point: ObservationPoint,
+    payload: std::any::TypeId,
+}
+
+impl ObservationDeclaration {
+    pub fn of<P: ObservationPayload + 'static>() -> Self {
+        Self {
+            point: P::point(),
+            payload: std::any::TypeId::of::<P>(),
+        }
+    }
+
+    pub fn point(&self) -> &ObservationPoint {
+        &self.point
+    }
+
+    pub fn accepts<P: ObservationPayload + 'static>(&self) -> bool {
+        self.payload == std::any::TypeId::of::<P>()
+    }
+}
+
 impl ObservationPoint {
     pub fn selection_key(&self) -> String {
         format!("{}/{}/v{}", self.owner, self.name, self.version)

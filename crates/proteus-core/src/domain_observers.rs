@@ -10,7 +10,7 @@ use std::{
 use anyhow::Result;
 use proteus_contracts::contracts::domain_observer::{
     DOMAIN_OBSERVER_CONTRACT_VERSION, DOMAIN_OBSERVER_METHOD, DOMAIN_OBSERVER_SLOT,
-    DomainObservation, DomainObservationAck, ObservationPayload,
+    DomainObservation, DomainObservationAck, ObservationDeclaration, ObservationPayload,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -24,11 +24,16 @@ const QUEUE_CAPACITY: usize = 32;
 pub(crate) const OBSERVER_CALL_MS: u64 = 2_000;
 
 #[derive(Clone, Default)]
-pub(crate) struct DomainObservers(Option<Arc<ObserverQueue>>);
+pub struct DomainObservers(Option<Arc<ObserverQueue>>);
 
 struct ObserverQueue {
-    subscriptions: BTreeMap<String, Arc<[ProcessExportConfig]>>,
+    subscriptions: BTreeMap<String, Subscription>,
     pending: mpsc::Sender<Delivery>,
+}
+
+struct Subscription {
+    declaration: ObservationDeclaration,
+    listeners: Arc<[ProcessExportConfig]>,
 }
 
 struct Delivery {
@@ -37,11 +42,15 @@ struct Delivery {
 }
 
 impl DomainObservers {
-    pub(crate) fn from_catalog(
+    /// Bind the points supplied to AppConfig::load_with_domains. Binding checks
+    /// the complete selection again before any listener process can start.
+    pub fn bind(
         config: &AppConfig,
         workspace: &Path,
         catalog: &ModuleCatalog,
+        additional: &[ObservationDeclaration],
     ) -> Result<Self> {
+        let mut points = config.validate_observers(additional)?;
         let Some(settings) = &config.app_server.standalone_operations else {
             return Ok(Self::default());
         };
@@ -60,7 +69,16 @@ impl DomainObservers {
                             })
                         })
                         .collect::<Result<Arc<[_]>>>()?;
-                Ok((point.clone(), listeners))
+                let declaration = points
+                    .remove(point)
+                    .ok_or_else(|| anyhow::anyhow!("unknown observer point: {point:?}"))?;
+                Ok((
+                    point.clone(),
+                    Subscription {
+                        declaration,
+                        listeners,
+                    },
+                ))
             })
             .collect::<Result<_>>()?;
         let (queue, mut pending) = mpsc::channel::<Delivery>(QUEUE_CAPACITY);
@@ -83,18 +101,21 @@ impl DomainObservers {
     }
 
     /// An unavailable or full queue never affects the durable result.
-    pub(crate) fn publish<P: ObservationPayload>(&self, payload: impl FnOnce() -> P) {
+    pub fn publish<P: ObservationPayload + 'static>(&self, payload: impl FnOnce() -> P) {
         let Some(queue) = &self.0 else { return };
         let point = P::point();
-        let Some(listeners) = queue.subscriptions.get(&point.selection_key()) else {
+        let Some(subscription) = queue.subscriptions.get(&point.selection_key()) else {
             return;
         };
+        if !subscription.declaration.accepts::<P>() {
+            return;
+        }
         let Ok(permit) = queue.pending.try_reserve() else {
             return;
         };
         match serde_json::to_value(payload()) {
             Ok(payload) => permit.send(Delivery {
-                listeners: listeners.clone(),
+                listeners: subscription.listeners.clone(),
                 observation: DomainObservation { point, payload },
             }),
             Err(error) => eprintln!("invalid domain observation: {error:#}"),
@@ -141,7 +162,13 @@ mod tests {
         let (sender, mut receiver) = mpsc::channel(1);
         let point = AggregateCompleted::point();
         let observers = DomainObservers(Some(Arc::new(ObserverQueue {
-            subscriptions: BTreeMap::from([(point.selection_key(), Arc::from([]))]),
+            subscriptions: BTreeMap::from([(
+                point.selection_key(),
+                Subscription {
+                    declaration: ObservationDeclaration::of::<AggregateCompleted>(),
+                    listeners: Arc::from([]),
+                },
+            )]),
             pending: sender,
         })));
         observers.publish::<OtherCompleted>(|| panic!("an unrelated point should be lazy"));

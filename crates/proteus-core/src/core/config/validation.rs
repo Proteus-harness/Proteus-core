@@ -1,6 +1,8 @@
 //! Source-independent profile rules shared by loading and edited configs.
 use anyhow::{Result, bail, ensure};
+use proteus_contracts::contracts::domain_observer::ObservationDeclaration;
 use proteus_module_protocol::{ProcessContractAuthority, UnaryProcessContract};
+use std::collections::BTreeMap;
 
 use crate::core::core_slots::{CoreSlotSelection, core_slot_descriptor_by_id};
 
@@ -18,6 +20,14 @@ impl AppConfig {
         &self,
         families: &[&'static UnaryProcessContract],
     ) -> Result<()> {
+        self.validate_domains(families, &[])
+    }
+
+    pub(super) fn validate_domains(
+        &self,
+        families: &[&'static UnaryProcessContract],
+        points: &[ObservationDeclaration],
+    ) -> Result<()> {
         self.selected_model_config()?;
         let authorities = crate::core::unary::authorities(self, families)?;
         self.validate_module_config_slots(&authorities)?;
@@ -31,7 +41,7 @@ impl AppConfig {
             }
         }
         self.modules.validate_hooks()?;
-        self.validate_observers()?;
+        self.validate_observers(points)?;
         if let Some(id) = &self.agent_control.coordinator
             && !self.components.values().any(|component| {
                 component.exports().any(|(slot, export, _)| {
@@ -46,24 +56,46 @@ impl AppConfig {
         Ok(())
     }
 
-    fn validate_observers(&self) -> Result<()> {
+    pub(crate) fn validate_observers(
+        &self,
+        additional: &[ObservationDeclaration],
+    ) -> Result<BTreeMap<String, ObservationDeclaration>> {
         use std::collections::BTreeSet;
 
         use anyhow::ensure;
         use proteus_contracts::contracts::domain_observer::DOMAIN_OBSERVER_SLOT;
 
-        let Some(operations) = &self.app_server.standalone_operations else {
-            return Ok(());
-        };
-        if operations.observers.is_empty() {
-            return Ok(());
+        let mut declarations = BTreeMap::new();
+        let selection = self.app_server.standalone_operations.as_ref();
+        if additional.is_empty() && selection.is_none_or(|o| o.observers.is_empty()) {
+            return Ok(declarations);
         }
+        let valid_name = |s: &str| {
+            (1..=64).contains(&s.len())
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        };
+        for declaration in
+            crate::standalone_operations::observations().chain(additional.iter().cloned())
+        {
+            let point = declaration.point();
+            ensure!(
+                valid_name(&point.owner) && valid_name(&point.name) && point.version != 0,
+                "invalid observer point declaration: {point:?}"
+            );
+            let key = point.selection_key();
+            ensure!(
+                declarations.insert(key.clone(), declaration).is_none(),
+                "duplicate observer point declaration: {key:?}"
+            );
+        }
+        let Some(operations) = selection else {
+            return Ok(declarations);
+        };
         ensure!(
             operations.observers.len() <= 16,
             "at most 16 observer points may be configured"
         );
-        let known_points =
-            crate::standalone_operations::observation_points().map(|point| point.selection_key());
         let supported = self
             .components
             .values()
@@ -72,7 +104,7 @@ impl AppConfig {
             .collect::<BTreeSet<_>>();
         for (point, listeners) in &operations.observers {
             ensure!(
-                known_points.contains(point),
+                declarations.contains_key(point),
                 "unknown observer point: {point:?}"
             );
             ensure!(
@@ -91,7 +123,7 @@ impl AppConfig {
                 );
             }
         }
-        Ok(())
+        Ok(declarations)
     }
 
     fn require_unary_export(&self, slot: &str, id: &str) -> Result<()> {
@@ -159,7 +191,7 @@ mod tests {
         let check = |value: &serde_json::Value| {
             serde_json::from_value::<AppConfig>(value.clone())
                 .unwrap()
-                .validate_observers()
+                .validate_observers(&[])
         };
         assert!(
             check(&config)

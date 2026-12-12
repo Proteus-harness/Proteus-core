@@ -72,7 +72,15 @@ impl crate::contracts::domain_observer::ObservationPayload for AggregateAdmitted
 
 /// The domain, rather than the app-server's subscription validator, owns its
 /// typed publication points.
+pub fn observation_declarations() -> [crate::contracts::domain_observer::ObservationDeclaration; 2]
+{
+    use crate::contracts::domain_observer::ObservationDeclaration;
+    [
+        ObservationDeclaration::of::<AggregateAdmitted>(),
+        ObservationDeclaration::of::<AggregateCompleted>(),
+    ]
+}
+
 pub fn observation_points() -> [crate::contracts::domain_observer::ObservationPoint; 2] {
-    use crate::contracts::domain_observer::ObservationPayload;
-    [AggregateAdmitted::point(), AggregateCompleted::point()]
+    observation_declarations().map(|declaration| declaration.point().clone())
 }
