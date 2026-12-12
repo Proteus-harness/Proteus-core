@@ -6,6 +6,7 @@ mod attachments;
 mod backend;
 mod bridge;
 mod catalog;
+mod children;
 mod conversation;
 mod events;
 mod frontend;

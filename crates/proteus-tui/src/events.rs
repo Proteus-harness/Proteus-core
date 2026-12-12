@@ -58,6 +58,7 @@ pub fn event(kind: &str, data: Value, source: Option<&Output>) -> Bytes {
 
 #[derive(Clone)]
 pub struct Output {
+    pub children: crate::children::Children,
     pub id: String,
     pub location: Value,
     pub tx: broadcast::Sender<Bytes>,

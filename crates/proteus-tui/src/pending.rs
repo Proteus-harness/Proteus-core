@@ -451,6 +451,7 @@ mod tests {
     ) {
         let (tx, rx) = broadcast::channel(32);
         let out = Output {
+            children: Default::default(),
             sequence: Default::default(),
             id: "ses_test".into(),
             location: json!({"directory":"/sandbox"}),

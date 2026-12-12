@@ -155,6 +155,16 @@ impl Client {
         Ok(serde_json::from_value(result["config"].take())?)
     }
 
+    pub async fn latest(&self, dir: &Path, limit: usize) -> Result<AppTranscriptPage> {
+        let path = format!("{}&limit={}", route("/history/page", dir)?, limit);
+        let page: AppTranscriptPage = self.get(&path).await?;
+        ensure!(
+            page.start.checked_add(page.messages.len()) == Some(page.total),
+            "Получена неполная история субагента"
+        );
+        Ok(page)
+    }
+
     pub async fn older(
         &self,
         dir: &Path,

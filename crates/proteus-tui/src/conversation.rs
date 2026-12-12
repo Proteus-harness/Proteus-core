@@ -363,7 +363,13 @@ impl Chat {
             let page = self.api.older(&self.dir, &cursor).await?;
             rows.prepend(&cursor, page);
         }
-        Ok(history::page(&self.output.id, &rows, &model, window))
+        Ok(history::page(
+            &self.output.id,
+            &rows,
+            &model,
+            window,
+            &self.output.children,
+        ))
     }
     pub async fn export(&self) -> Result<Value> {
         let messages = self.page("", usize::MAX).await?;

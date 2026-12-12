@@ -69,14 +69,20 @@ impl Window {
     }
 }
 
-pub fn page(sid: &str, rows: &Transcript, model: &Value, window: Window) -> Value {
+pub fn page(
+    sid: &str,
+    rows: &Transcript,
+    model: &Value,
+    window: Window,
+    links: &crate::children::Children,
+) -> Value {
     let start = rows.cursor.as_ref().map_or(0, |c| c.before);
     let end = window.end.min(total(rows));
     let first = window.start.max(start);
     let mut messages = Vec::with_capacity(end.saturating_sub(first));
     for i in (first..end).rev() {
         let row = &rows.rows[i - start];
-        let data = message(sid, i, row, model);
+        let data = message(sid, i, row, model, links.project(sid, row));
         // A session can span days. OpenCode measures duration from the first
         // user prompt since the last idle marker. Keep markers tied to their
         // row so a page boundary cannot duplicate or lose them.
@@ -139,7 +145,13 @@ fn tool(row: &AppTranscriptTool, at: u64) -> Value {
     json!({"type":"tool","id":row.call_id,"name":row.name,"state":state,"time":time})
 }
 
-fn message(sid: &str, index: usize, row: &AppTranscriptMessage, model: &Value) -> Value {
+fn message(
+    sid: &str,
+    index: usize,
+    row: &AppTranscriptMessage,
+    model: &Value,
+    child: Option<String>,
+) -> Value {
     let at = row.timestamp_ms.unwrap_or_default().max(0) as u64;
     let key = stable(
         "msg",
@@ -155,13 +167,45 @@ fn message(sid: &str, index: usize, row: &AppTranscriptMessage, model: &Value) -
     if row.role == "user" {
         return json!({"id":key,"type":"user","time":{"created":at},"text":text,"files":[],"agents":[]});
     }
-    let content = if let Some(call) = &row.tool {
-        tool(call, at)
+    let mut content = if let Some(call) = &row.tool {
+        let mut rendered = tool(call, at);
+        if crate::children::launch(&call.name) {
+            rendered["name"] = json!("task");
+            if rendered["state"]["input"]["description"].is_null() {
+                let title = crate::children::description(&call.args);
+                rendered["state"]["input"]["description"] = json!(
+                    title
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(140)
+                        .collect::<String>()
+                );
+            }
+        }
+        rendered
     } else if let Some(agent) = &row.subagent {
-        json!({"type":"text","text":format!("{} · {} {}",agent.role,agent.status,agent.description.as_deref().unwrap_or(""))})
+        let mut state =
+            json!({"input":{"agent":agent.role,"description":agent.description},"metadata":{}});
+        match agent.status.as_str() {
+            "running" | "starting" => state["status"] = json!("running"),
+            "completed" | "done" | "success" => {
+                state["status"] = json!("completed");
+                state["content"] = json!([]);
+            }
+            _ => {
+                state["status"] = json!("error");
+                state["error"] = error(&agent.status);
+            }
+        }
+        json!({"type":"tool","id":stable("agent",&agent.child_thread_id),"name":"task","state":state,"time":{"created":at}})
     } else {
         json!({"type":if row.role=="reasoning"{"reasoning"}else{"text"},"text":text})
     };
+    if let Some(child) = child {
+        content["state"]["metadata"]["sessionID"] = json!(child);
+    }
     let mut info = json!({"id":key,"type":"assistant","agent":"proteus","time":{"created":at},
         "model":model,"content":[content]});
     if !row.streaming {
@@ -188,6 +232,40 @@ fn message(sid: &str, index: usize, row: &AppTranscriptMessage, model: &Value) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn page(sid: &str, rows: &Transcript, model: &Value, window: Window) -> Value {
+        super::page(sid, rows, model, window, &Default::default())
+    }
+    #[test]
+    fn durable_child_links_are_available_in_history_without_exposing_paths() {
+        let mut rows = Transcript::default();
+        rows.user("child".into(), vec![]);
+        rows.rows[0].role = "system".into();
+        rows.rows[0].subagent = Some(proteus_contracts::app_protocol::AppTranscriptSubagent {
+            child_thread_id: "thread".into(),
+            role: "explore".into(),
+            description: Some("Read metadata".into()),
+            session: Some(proteus_contracts::app_protocol::AppSubagentSession {
+                session_id: uuid::Uuid::new_v4(),
+                session_dir: "/fixture/sessions/child".into(),
+            }),
+            status: "completed".into(),
+            iterations: None,
+            tools: vec![],
+        });
+        let links = crate::children::Children::default();
+        let result = super::page(
+            "ses_parent",
+            &rows,
+            &Value::Null,
+            Window::new("", 1, 100).unwrap(),
+            &links,
+        );
+        let part = &result["data"][0]["content"][0];
+        assert_eq!(part["name"], "task");
+        let alias = part["state"]["metadata"]["sessionID"].as_str().unwrap();
+        assert!(links.get(alias).is_some());
+        assert!(!result.to_string().contains("/fixture"));
+    }
     #[test]
     fn nested_tools_keep_the_parent_separate_from_their_recorded_arguments() {
         let mut row = AppTranscriptTool {
@@ -261,11 +339,11 @@ mod tests {
             output_tokens: Some(24),
             elapsed_ms: Some(800),
         }));
-        let settled = message("a", 0, row, &Value::Null);
+        let settled = message("a", 0, row, &Value::Null, None);
         assert_eq!(settled["time"]["completed"], 0);
         assert_eq!(settled["metadata"]["proteus"]["modelElapsedMs"], 800);
         row.streaming = true;
-        let partial = message("a", 0, row, &Value::Null);
+        let partial = message("a", 0, row, &Value::Null, None);
         assert!(partial["time"].get("completed").is_none());
         assert!(partial.get("finish").is_none());
     }

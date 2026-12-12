@@ -512,6 +512,7 @@ mod tests {
             Client::new("127.0.0.1:1".parse().unwrap(), "fixture".into()),
             "synthetic".into(),
             Output {
+                children: Default::default(),
                 id: "ses_one".into(),
                 location: json!({}),
                 tx: broadcast::channel(32).0,

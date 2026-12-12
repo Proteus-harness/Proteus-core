@@ -90,6 +90,7 @@ pub struct Bridge {
     models: OnceCell<Vec<Value>>,
     aliases: Aliases,
     registry: Mutex<Registry>,
+    children: crate::children::Children,
 }
 
 impl Bridge {
@@ -115,6 +116,7 @@ impl Bridge {
             resume: resume.then(|| aliases.resolve(&initial)),
             initial,
             aliases,
+            children: Default::default(),
             registry: Mutex::new(Registry {
                 unused: !resume,
                 chats: HashMap::new(),
@@ -190,6 +192,7 @@ impl Bridge {
         opened: bool,
     ) -> Arc<Chat> {
         let output = Output {
+            children: self.children.clone(),
             sequence: Default::default(),
             id: id.clone(),
             tx: self.events.clone(),
@@ -498,6 +501,24 @@ impl Bridge {
                 chat.export().await?
             }
             (_, ["session", sid, tail @ ..]) => {
+                if let Some(child) = self.children.get(sid) {
+                    return match (method, tail) {
+                        ("GET", _) => {
+                            child
+                                .read(
+                                    &self.api,
+                                    &self.children,
+                                    sid,
+                                    tail,
+                                    qs,
+                                    catalog::selection(&self.config),
+                                )
+                                .await
+                        }
+                        ("POST", ["view"]) => Ok(Some(Value::Null)),
+                        _ => anyhow::bail!("Чат субагента открыт только для чтения"),
+                    };
+                }
                 let Some(chat) = self.find(sid).await? else {
                     return Ok(None);
                 };

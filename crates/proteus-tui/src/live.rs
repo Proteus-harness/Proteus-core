@@ -100,9 +100,14 @@ impl Live {
                 let step = self.step(out, model);
                 let input = history::tool_input(&call.args);
                 let id = call.id.to_string();
+                let name = if crate::children::launch(&call.name) {
+                    "task"
+                } else {
+                    &call.name
+                };
                 out.emit(
                     "session.tool.input.started",
-                    json!({"assistantMessageID":step,"id":id,"name":call.name}),
+                    json!({"assistantMessageID":step,"id":id,"name":name}),
                 );
                 out.emit(
                     "session.tool.input.ended",
@@ -127,6 +132,15 @@ impl Live {
                 let mut body = json!({"assistantMessageID":step,"id":result.call_id.to_string(),"content":content,"executed":true});
                 if let Some(parent) = self.parents.remove(&result.call_id) {
                     body["metadata"] = history::parent_metadata(&parent);
+                }
+                if let Some(binding) = crate::children::binding(&result.metadata)
+                    && let Some(id) = out.children.remember(
+                        &out.id,
+                        binding,
+                        crate::children::description(&result.metadata),
+                    )
+                {
+                    body["metadata"]["sessionID"] = json!(id);
                 }
                 if result.ok {
                     out.emit("session.tool.success", body);
@@ -180,6 +194,7 @@ mod tests {
     fn interleaved_results_keep_their_own_parent_during_delivery() {
         let (tx, mut rx) = tokio::sync::broadcast::channel(32);
         let out = Output {
+            children: Default::default(),
             id: "demo".into(),
             location: Value::Null,
             tx,

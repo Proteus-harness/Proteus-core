@@ -87,6 +87,23 @@ impl Transcript {
         if matches!(envelope.event, Event::TurnStarted { .. }) {
             self.root.get_or_insert(envelope.thread_id);
         }
+        // Processes report durable binding on the child thread. Accept just
+        // this control event for a child the parent has already announced.
+        if let Event::SubagentSessionBound {
+            child_thread_id, ..
+        } = &envelope.event
+        {
+            return (*child_thread_id == envelope.thread_id
+                || self.root == Some(envelope.thread_id))
+                && self
+                    .rows
+                    .iter()
+                    .rev()
+                    .filter_map(|row| row.subagent.as_ref())
+                    .any(|row| {
+                        row.child_thread_id == child_thread_id.to_string() && row.session.is_none()
+                    });
+        }
         self.root == Some(envelope.thread_id)
     }
 
@@ -124,6 +141,25 @@ impl Transcript {
                     tools: vec![],
                 });
                 self.rows.push(item);
+            }
+            Event::SubagentSessionBound {
+                child_thread_id,
+                session_id,
+                session_dir,
+            } => {
+                let id = child_thread_id.to_string();
+                if let Some(agent) = self
+                    .rows
+                    .iter_mut()
+                    .rev()
+                    .filter_map(|row| row.subagent.as_mut())
+                    .find(|row| row.child_thread_id == id)
+                {
+                    agent.session = Some(proteus_contracts::app_protocol::AppSubagentSession {
+                        session_id,
+                        session_dir,
+                    });
+                }
             }
             Event::SubagentFinished {
                 status,
@@ -188,6 +224,9 @@ impl Transcript {
                 if let Some(tool) = self.tool(&result.call_id) {
                     tool.status = if result.ok { "done" } else { "failed" }.into();
                     tool.result = Some(result.error.unwrap_or(result.output));
+                    if crate::children::launch(&tool.name) {
+                        tool.metadata = result.metadata;
+                    }
                 }
             }
             Event::HistoryCompactionCompleted { report } => {
@@ -249,6 +288,52 @@ impl Transcript {
 mod tests {
     use super::*;
     use proteus_contracts::domain::{EventContext, new_message_id, new_session_id, new_thread_id};
+
+    #[test]
+    fn a_child_binding_crosses_threads_only_after_the_parent_announces_it() {
+        let mut transcript = Transcript::default();
+        let session = new_session_id();
+        let root = new_thread_id();
+        let child = new_thread_id();
+        let bound = new_session_id();
+        transcript.root = Some(root);
+        transcript.session = Some(session);
+        let link = |thread| {
+            EventEnvelope::new(
+                EventContext::new(session, thread, None),
+                1,
+                Event::SubagentSessionBound {
+                    child_thread_id: child,
+                    session_id: bound,
+                    session_dir: "/fixture/child".into(),
+                },
+            )
+        };
+        assert!(!transcript.accepts(&link(child)));
+        transcript.apply(EventEnvelope::new(
+            EventContext::new(session, root, None),
+            0,
+            Event::SubagentStarted {
+                role: "explore".into(),
+                description: None,
+                child_thread_id: child,
+            },
+        ));
+        assert!(!transcript.accepts(&link(new_thread_id())));
+        transcript.apply(link(child));
+        assert_eq!(
+            transcript.rows[0]
+                .subagent
+                .as_ref()
+                .unwrap()
+                .session
+                .as_ref()
+                .unwrap()
+                .session_id,
+            bound
+        );
+        assert!(!transcript.accepts(&link(child)));
+    }
 
     #[test]
     fn offsets_channels_and_thread_identity_survive_replayed_events() {
