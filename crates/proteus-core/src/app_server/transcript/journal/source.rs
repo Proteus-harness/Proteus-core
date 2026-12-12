@@ -371,6 +371,50 @@ fn render_causal(
 
 /// Display only. The bounded storage tail does not establish a history cursor.
 pub(crate) fn journal_transcript_preview(records: Vec<JournalRecord>) -> Vec<AppTranscriptMessage> {
+    const LIMIT: usize = 50;
+    // A pure text append can only add rows. No later tool, reasoning,
+    // citation or reset can change an earlier row. Check the whole shape
+    // before consuming anything: mixed tails still need the full replay.
+    // For small batches the extra queue can cost more than the rows it saves.
+    if records.iter().any(|record| {
+        matches!(&record.entry, JournalEntry::HistoryMutated(m) if m.messages.len() >= 2 * LIMIT)
+    }) && records.iter().all(|record| {
+        matches!(&record.entry, JournalEntry::HistoryMutated(m)
+            if m.mutation == HistoryMutationKind::Append
+                && m.compaction.is_none()
+                && m.tool_results.is_empty()
+                && m.messages.iter().all(|message| matches!(message.parts.as_slice(),
+                    [part] if matches!(part.payload, ContentPart::Text { .. }))))
+    }) {
+        let mut state = TranscriptProjectionState {
+            timestamps: TranscriptTimestamps::staged(records.len() == 1),
+            ..Default::default()
+        };
+        let mut tail = std::collections::VecDeque::new();
+        for record in records {
+            // Keep first dates and part identities even for skipped rows.
+            state.timestamps.collect_record::<false>(&record);
+            let JournalEntry::HistoryMutated(mutation) = record.entry else {
+                unreachable!()
+            };
+            for mut message in mutation.messages {
+                if let Some(text) = state.take_staged_text(&mut message.parts[0]) {
+                    if tail.len() == LIMIT {
+                        tail.pop_front();
+                    }
+                    tail.push_back((message, text));
+                }
+            }
+        }
+        // All first occurrences are known. Materialize only surviving rows.
+        return tail
+            .into_iter()
+            .map(|(message, text)| {
+                let date = state.timestamps.message(&message);
+                super::super::content_row(&message, text, date)
+            })
+            .collect();
+    }
     // ReadDisplayTail already checked record kinds and sequence. Unlike a
     // streamed journal, this bounded tail is resident: borrow it for dates
     // and visibility, then consume the payloads once on the final pass.
@@ -380,8 +424,8 @@ pub(crate) fn journal_transcript_preview(records: Vec<JournalRecord>) -> Vec<App
         replay.render_final_record(&mut record, None);
     }
     let rows = replay.finish();
-    let mut tail = Vec::with_capacity(rows.len().min(50));
-    let skip = rows.len().saturating_sub(50);
+    let mut tail = Vec::with_capacity(rows.len().min(LIMIT));
+    let skip = rows.len().saturating_sub(LIMIT);
     tail.extend(rows.into_iter().skip(skip));
     tail
 }
@@ -448,6 +492,30 @@ mod tests {
         assert_eq!(rows.len(), 50);
         assert_eq!(rows[0].text, "1");
         assert_eq!(rows[49].text.as_ptr(), original);
+    }
+
+    #[test]
+    fn text_preview_keeps_first_dates_and_hidden_part_ids_across_eviction() {
+        let mut hidden = CanonicalMessage::text(MessageRole::User, "hidden");
+        hidden.parts[0].scope = crate::model_standard::PartScope::Trace;
+        let mut duplicate = hidden.clone();
+        duplicate.parts[0].scope = crate::model_standard::PartScope::Conversation;
+        let mut latest = CanonicalMessage::text(MessageRole::Assistant, "last");
+        latest.id = hidden.id;
+        let messages = std::iter::once(hidden)
+            .chain((0..110).map(|n| CanonicalMessage::text(MessageRole::User, n.to_string())))
+            .collect();
+        let first = history(HistoryMutationKind::Append, messages);
+        let mut second = history(HistoryMutationKind::Append, vec![duplicate, latest]);
+        second.session_id = first.session_id;
+        second.session_seq = 2;
+        second.timestamp_ms = 1;
+        let rows = journal_transcript_preview(vec![first, second]);
+        assert_eq!(rows.len(), 50);
+        assert_eq!(rows[0].text, "61");
+        assert_eq!(rows[48].text, "109");
+        assert_eq!(rows[49].text, "last");
+        assert_eq!(rows[49].timestamp_ms, Some(42));
     }
 
     #[test]

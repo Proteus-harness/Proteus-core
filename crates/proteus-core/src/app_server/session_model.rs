@@ -117,7 +117,7 @@ pub(super) async fn prepare_saved(
     baseline: &AppConfig,
     selected: &Configuration,
 ) -> Result<PreparedAssembly> {
-    prepare_with_admission(server, baseline, selected, Admission::Restore, None)
+    prepare_with_admission(server, baseline, None, selected, Admission::Restore, None)
         .await
         .map(|(assembly, _)| assembly)
 }
@@ -125,6 +125,7 @@ pub(super) async fn prepare_saved(
 async fn prepare_with_admission(
     server: &AppServerHandle,
     baseline: &AppConfig,
+    behavior: Option<&super::session_behavior::Selection>,
     selected: &Configuration,
     admission: Admission,
     preferred_effort: Option<&Option<String>>,
@@ -149,7 +150,12 @@ async fn prepare_with_admission(
                 .map(|(alias, _)| alias.clone())
         })
         .context("selected model provider is not configured for this agent")?;
-    let mut effective = baseline.clone();
+    // A saved assembly already includes its behavior. For a live switch,
+    // overlay once and rebind that copy, keeping the source providers for admission.
+    let mut effective = match behavior {
+        Some(selection) => super::session_behavior::overlay(baseline, selection),
+        None => baseline.clone(),
+    };
     effective.active_provider = Some(alias.clone());
     let profile = effective
         .providers
@@ -446,9 +452,16 @@ async fn apply(
         }
         return Ok(());
     }
-    let behavior = super::session_behavior::effective(server, baseline).await;
-    let (assembly, selected) =
-        prepare_with_admission(server, &behavior, selected, admission, preferred_effort).await?;
+    let behavior = super::session_behavior::current_selection(server, baseline).await;
+    let (assembly, selected) = prepare_with_admission(
+        server,
+        baseline,
+        Some(&behavior),
+        selected,
+        admission,
+        preferred_effort,
+    )
+    .await?;
     let snapshot = SessionConfigSnapshot::from_runtime_config(
         assembly.plan().config(),
         assembly.registry(),

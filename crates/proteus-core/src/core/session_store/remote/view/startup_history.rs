@@ -1,4 +1,4 @@
-//! Startup-only owner for the independently validated canonical conversation.
+//! In-memory owner for the independently validated conversation used to build display pages.
 use super::super::super::context_summary::PlainHistoryContext;
 use super::super::plain_history::PlainHistoryMessage;
 use super::cache;

@@ -143,7 +143,7 @@ impl RemoteSessionStore {
         })
     }
 
-    pub(crate) fn project_validated_view(
+    pub(super) fn project_validated_view(
         &self,
         read: RemoteValidatedRead,
         paged: bool,
@@ -154,7 +154,7 @@ impl RemoteSessionStore {
         })
     }
 
-    pub(super) fn project_startup_view(
+    pub(crate) fn project_startup_view(
         &self,
         read: RemoteValidatedRead,
         paged: bool,
@@ -166,8 +166,9 @@ impl RemoteSessionStore {
         let source = RemoteCacheSource::from_cursor(read.cursor());
         let (history, transcript, prefix, summary, revision, context, usage) = {
             let (mut snapshot, state) = read.into_parts();
-            let mut history =
-                StartupHistory::prepare(state.conversation.messages, initial_open && paged);
+            // A paged refresh owns the same validated history as a cold open.
+            // Only deferring publication depends on initial_open.
+            let mut history = StartupHistory::prepare(state.conversation.messages, paged);
             #[cfg(feature = "memory-diagnostics")]
             trace.sample("startup.display.history_prepared", &[]);
             let transcript = render(&mut snapshot)?;
@@ -321,8 +322,8 @@ impl RemoteSessionStore {
         render: impl FnOnce(&mut RemoteJournalSnapshot) -> Result<Vec<AppTranscriptMessage>>,
     ) -> Result<(RemoteCacheSource, Vec<AppTranscriptMessage>)> {
         let (source, model) = self.prepare_sourced_read_model(expected, render)?;
-        let transcript = cache::save_model_take_transcript(self, &source, model);
-        Ok((source, transcript))
+        let (view, _) = cache::save_owned_view(self, &source, model, None);
+        Ok((source, view.transcript))
     }
 
     /// Report the source actually validated and rendered. If the caller is

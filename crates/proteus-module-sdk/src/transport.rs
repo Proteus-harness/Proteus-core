@@ -121,15 +121,15 @@ impl ModuleTransport {
                 bail!("worker callback id was reused: {id}");
             }
         }
-        let frame = callback_request(
+        // Do not retain the encoded request while waiting for the host.
+        if let Err(error) = self.write(&callback_request(
             &id,
             method,
             ProcessModuleCallbackParams {
                 invocation_id: invocation_id.to_owned(),
                 params,
             },
-        );
-        if let Err(error) = self.write(&frame) {
+        )) {
             self.remove_callback(&id);
             return Err(error).context("failed to write host callback request");
         }

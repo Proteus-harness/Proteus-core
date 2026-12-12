@@ -265,6 +265,7 @@ pub(super) fn refresh_committed_history(
     history: &mut Vec<CanonicalMessage>,
     mut durable: Vec<CanonicalMessage>,
 ) -> Result<()> {
+    const BATCH: usize = 16;
     let count = history.len();
     if count != 0
         && let Some((prefix, added)) = durable.split_at_checked(count)
@@ -279,7 +280,6 @@ pub(super) fn refresh_committed_history(
             // With unique aligned IDs, only differing rows need replacement.
             // Record their positions first: an error must not partially update live history.
             let mut changed = Vec::new();
-            const BATCH: usize = 16;
             for (batch, live) in history.chunks(BATCH).enumerate() {
                 let start = batch * BATCH;
                 let redacted = crate::core::session_journal::redacted_history(live)?;
@@ -295,21 +295,38 @@ pub(super) fn refresh_committed_history(
             return Ok(());
         }
     }
-    // Reorders and repeated identities retain the established last-live-row merge.
-    let redacted = crate::core::session_journal::redacted_history(history)?;
-    let originals = history
-        .iter()
-        .zip(&redacted)
-        .map(|(raw, stored)| (raw.id, (raw, stored)))
-        .collect::<std::collections::HashMap<_, _>>();
-    let merged = durable
-        .into_iter()
-        .map(|message| match originals.get(&message.id) {
-            Some((raw, stored)) if **stored == message => (*raw).clone(),
-            _ => message,
-        })
-        .collect();
-    *history = merged;
+    // Keep the last live index per ID even when rows are reordered or repeated.
+    let mut originals = std::collections::HashMap::with_capacity(count);
+    for (index, row) in history.iter().enumerate() {
+        originals.insert(row.id, index);
+    }
+    // Each batch gets (offset within the live batch, destination in durable).
+    let mut targets = vec![Vec::new(); count.div_ceil(BATCH)];
+    for (index, row) in durable.iter().enumerate() {
+        if let Some(&source) = originals.get(&row.id) {
+            targets[source / BATCH].push((source % BATCH, index));
+        }
+    }
+    drop(originals);
+
+    // Validate every row in order before moving any live data. Only matching
+    // destinations may inherit the original instead of the stored value.
+    for (live, slots) in history.chunks(BATCH).zip(&mut targets) {
+        let redacted = crate::core::session_journal::redacted_history(live)?;
+        slots.retain(|&(source, index)| durable[index] == redacted[source]);
+    }
+    for (live, slots) in history.chunks_mut(BATCH).zip(targets) {
+        let mut moved: [Option<usize>; BATCH] = [None; BATCH];
+        for (source, index) in slots {
+            if let Some(first) = moved[source] {
+                durable[index] = durable[first].clone();
+            } else {
+                std::mem::swap(&mut live[source], &mut durable[index]);
+                moved[source] = Some(index);
+            }
+        }
+    }
+    *history = durable;
     Ok(())
 }
 
@@ -387,6 +404,24 @@ mod tests {
         assert_eq!(history, vec![live.clone(), live]);
     }
 
+    #[test]
+    fn reordered_refresh_moves_the_last_match_and_keeps_changed_duplicates() {
+        let first = CanonicalMessage::text(MessageRole::Assistant, "first");
+        let mut last = first.clone();
+        last.name = Some("last".into());
+        let original = last.parts.as_ptr();
+        let mut history = vec![first.clone(); 33];
+        history.push(last);
+        let mut durable = crate::core::session_journal::redacted_history(&history[32..]).unwrap();
+        durable.swap(0, 1);
+        durable.push(durable[0].clone());
+        refresh_committed_history(&mut history, durable).unwrap();
+        assert_eq!(history[0].parts.as_ptr(), original);
+        assert_eq!(history[1], first);
+        assert_eq!(history[2], history[0]);
+        assert_eq!(history[0].name.as_deref(), Some("last"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn later_redaction_error_does_not_apply_an_earlier_replacement() {
@@ -406,6 +441,28 @@ mod tests {
 
         assert!(refresh_committed_history(&mut history, durable).is_err());
         assert_eq!(history, original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shortened_checkpoint_rejects_an_invalid_unmatched_live_row() {
+        use crate::model_standard::ContentPart;
+        use std::os::unix::ffi::OsStringExt;
+
+        let mut history: Vec<_> = (0..40)
+            .map(|_| CanonicalMessage::text(MessageRole::Assistant, "live"))
+            .collect();
+        let durable = crate::core::session_journal::redacted_history(&history[..1]).unwrap();
+        history.last_mut().unwrap().parts[0].payload = ContentPart::FileRef {
+            path: std::ffi::OsString::from_vec(vec![0xff]).into(),
+            content: None,
+        };
+        let original = history.clone();
+        let first = history[0].parts.as_ptr();
+
+        assert!(refresh_committed_history(&mut history, durable).is_err());
+        assert_eq!(history, original);
+        assert_eq!(history[0].parts.as_ptr(), first);
     }
 
     fn changed_report() -> HistoryCompactionReport {

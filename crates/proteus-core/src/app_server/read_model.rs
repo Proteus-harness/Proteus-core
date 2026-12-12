@@ -299,9 +299,14 @@ pub(super) fn refresh_in_background(
                 return Ok(());
             };
             let transcript = tokio::task::spawn_blocking(move || {
-                let view = store.project_validated_view(read, cfg!(unix), |source| {
-                    journal_transcript_from_source(source, None)
-                })?;
+                // Use the same compact display rows as a cold open. Finish the
+                // cache here before replacing the provisional transcript.
+                let view = store.project_startup_view(
+                    read,
+                    cfg!(unix),
+                    false,
+                    super::journal_transcript_for_startup,
+                )?;
                 Ok::<_, anyhow::Error>(CompletedTranscript::from_projection(view, false))
             })
             .await??;

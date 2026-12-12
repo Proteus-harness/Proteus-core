@@ -111,24 +111,10 @@ impl RemoteSessionStore {
             usage: state.usage,
             prefix: Some(prefix),
         };
-        let saved = cache::save_model(self, &source, &model, Some(&cursor)).is_some();
-        let fallback = model.into_unpaged_view();
+        let (fallback, saved) = cache::save_owned_view(self, &source, model, Some(&cursor));
         if saved && let Some(view) = cache::load_published_view(self, &source) {
             return Ok(view);
         }
         Ok(fallback)
-    }
-}
-
-impl SessionReadModel {
-    /// Keep the validated fallback, not its canonical history and cache indexes,
-    /// while reading the freshly published tail from storage.
-    fn into_unpaged_view(self) -> SessionReadView {
-        SessionReadView {
-            summary: self.summary,
-            revision: self.conversation.revision,
-            transcript: self.transcript,
-            cursor: None,
-        }
     }
 }

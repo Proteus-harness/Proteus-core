@@ -86,6 +86,9 @@ pub(super) fn overlay(config: &AppConfig, selection: &Selection) -> AppConfig {
             effective.permissions.mode = mode;
         }
         if let Some(text) = &definition.instructions {
+            // This overlay adds exactly one final instruction. Avoid retaining
+            // spare capacity when the effective config becomes the assembly.
+            effective.instructions.reserve_exact(1);
             effective.instructions.push(InstructionSourceConfig {
                 kind: InstructionKind::UserPreference,
                 text: Some(text.clone()),
@@ -100,11 +103,8 @@ pub(super) fn overlay(config: &AppConfig, selection: &Selection) -> AppConfig {
     effective
 }
 
-pub(super) async fn effective(server: &AppServerHandle, baseline: &AppConfig) -> AppConfig {
-    overlay(
-        baseline,
-        &resolved(server.behavior.read().await.clone(), baseline),
-    )
+pub(super) async fn current_selection(server: &AppServerHandle, baseline: &AppConfig) -> Selection {
+    resolved(server.behavior.read().await.clone(), baseline)
 }
 
 pub(super) async fn prepare(
@@ -444,7 +444,7 @@ pub(super) async fn setting(
         if baseline.modes.is_empty() {
             return None;
         }
-        let selection = resolved(server.behavior.read().await.clone(), &baseline);
+        let selection = current_selection(server, &baseline).await;
         (baseline.clone(), selection.selected)
     };
     // The formatter works from an owned snapshot, not the live config lock.

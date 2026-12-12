@@ -585,6 +585,8 @@ pub(super) fn load_named_transcript_turns(
         ix += 1;
         Some(())
     })?;
+    // The validated positions no longer need the page index during encoding or I/O.
+    drop(section);
     // A retained older revision can still be read if its pages survive.
     // Its source-bound cache write may be rejected after the journal advances.
     if let Some(value) = bounded_value(&turns) {
@@ -737,13 +739,14 @@ pub(super) fn save_model(
     )
 }
 
-// The full-history caller returns only display rows. Preserve the same
-// publication sequence, but let the cache drop canonical rows at last use.
-pub(super) fn save_model_take_transcript(
+// Only display rows survive a full repair or a failed tail read-back.
+// Consume canonical rows and the prefix as their sections are written.
+pub(super) fn save_owned_view(
     store: &RemoteSessionStore,
     source: &RemoteCacheSource,
     model: SessionReadModel,
-) -> Vec<AppTranscriptMessage> {
+    cursor: Option<&RemoteJournalCursor>,
+) -> (SessionReadView, bool) {
     let SessionReadModel {
         summary,
         conversation,
@@ -751,7 +754,7 @@ pub(super) fn save_model_take_transcript(
         usage,
         prefix,
     } = model;
-    let _ = save_model_sections(
+    let saved = save_model_sections(
         store,
         source,
         ReadMetadata {
@@ -759,13 +762,20 @@ pub(super) fn save_model_take_transcript(
             revision: conversation.revision,
             usage: &usage,
         },
-        None,
+        cursor,
         CacheConversation::Owned(conversation.messages),
         Cow::Owned(conversation.model_context),
         RowsRef::Full(&transcript),
         prefix.map(CachePrefix::Owned),
-    );
-    transcript
+    )
+    .is_some();
+    let view = SessionReadView {
+        summary,
+        revision: conversation.revision,
+        transcript,
+        cursor: None,
+    };
+    (view, saved)
 }
 
 /// The cache owns the validated conversation and borrows the rendered rows

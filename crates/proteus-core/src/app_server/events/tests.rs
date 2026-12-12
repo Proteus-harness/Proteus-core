@@ -45,6 +45,21 @@ async fn pending_queue_refresh_reaches_new_and_existing_subscribers() {
     assert_eq!(snapshot.queued_user_messages.len(), 1);
     assert_eq!(snapshot.queued_user_messages[0].message_id, id);
     assert!(snapshot.queued_user_messages[0].retained);
+
+    // A request-only publication with no subscribers must keep the draft.
+    drop(first);
+    drop(late);
+    let _ = publisher.send(AppServerEvent::UserInputRequested {
+        request: Box::new(crate::contracts::UserInputRequest::new(
+            "tool",
+            "/workspace".into(),
+            Vec::new(),
+        )),
+    });
+    let resumed = publisher.pending_snapshot();
+    assert_eq!(resumed.seq, 3);
+    assert_eq!(resumed.user_inputs.len(), 1);
+    assert_eq!(resumed.queued_user_messages, snapshot.queued_user_messages);
 }
 
 #[tokio::test]

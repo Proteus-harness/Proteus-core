@@ -38,14 +38,15 @@ enum EventOutput {
 }
 
 struct Pending {
+    // Queue text belongs to the published event, not to this working copy.
     snapshot: AppPendingRequests,
     queue_revision: u64,
 }
 
 impl Pending {
-    fn shared_event(&self) -> Arc<AppServerEvent> {
+    fn shared_event(&self, queued: Vec<AppQueuedUserMessage>) -> Arc<AppServerEvent> {
         Arc::new(AppServerEvent::PendingRequestsUpdated {
-            snapshot: Box::new(self.snapshot.clone()),
+            snapshot: Box::new(self.snapshot.clone().with_queued_user_messages(queued)),
         })
     }
 }
@@ -156,7 +157,7 @@ impl AppEventPublisher {
                 session_id,
                 pending.snapshot.stream_id.clone(),
             )),
-            updates: watch::channel(pending.shared_event()).0,
+            updates: watch::channel(pending.shared_event(Vec::new())).0,
             pending: Mutex::new(pending),
             queue: queue.clone(),
             binding_refresh: Mutex::new(binding_refresh::State::default()),
@@ -242,18 +243,22 @@ impl AppEventPublisher {
             let _pending = self.current_pending();
             Arc::clone(&self.0.updates.borrow())
         };
-        let AppServerEvent::PendingRequestsUpdated { snapshot } = event.as_ref() else {
-            unreachable!("the pending watch only publishes pending snapshots");
-        };
         // The captured revision is immutable; do not hold either lock
         // while cloning for an owned caller or encoding for HTTP.
-        read(snapshot)
+        read(Self::published_pending(&event))
+    }
+
+    fn published_pending(event: &AppServerEvent) -> &AppPendingRequests {
+        let AppServerEvent::PendingRequestsUpdated { snapshot } = event else {
+            unreachable!("the pending watch only publishes pending snapshots");
+        };
+        snapshot
     }
 
     fn current_pending(&self) -> MutexGuard<'_, Pending> {
         let mut pending = self.0.pending.lock().expect("pending projection lock");
-        if self.sync_queue(&mut pending) {
-            self.publish_pending(&mut pending);
+        if let Some(queued) = self.queue_update(&mut pending) {
+            self.publish_pending(&mut pending, queued);
         }
         pending
     }
@@ -329,7 +334,7 @@ impl AppEventPublisher {
         }
         view.apply(&event);
         let mut pending = self.0.pending.lock().expect("pending projection lock");
-        let queue_changed = self.sync_queue(&mut pending);
+        let queued = self.queue_update(&mut pending);
         let changed = match &event {
             AppServerEvent::ApprovalRequested { request } => {
                 let items = &mut pending.snapshot.approvals;
@@ -360,8 +365,14 @@ impl AppEventPublisher {
             _ => false,
         };
         let result = self.publish_event(view.seq, event);
-        if changed || queue_changed {
-            self.publish_pending(&mut pending);
+        if changed || queued.is_some() {
+            // A request-only update carries the same queue revision. Do not
+            // resample steering after publishing the sequenced event.
+            let queued = queued.unwrap_or_else(|| {
+                let last = Arc::clone(&self.0.updates.borrow());
+                Self::published_pending(&last).queued_user_messages.clone()
+            });
+            self.publish_pending(&mut pending, queued);
         }
         result
     }
@@ -405,16 +416,13 @@ impl AppEventPublisher {
         }
     }
 
-    fn sync_queue(&self, pending: &mut Pending) -> bool {
-        let Some(queue) = &self.0.queue else {
-            return false;
-        };
-        let queue = queue.borrow();
+    fn queue_update(&self, pending: &mut Pending) -> Option<Vec<AppQueuedUserMessage>> {
+        let queue = self.0.queue.as_ref()?.borrow();
         if queue.revision == pending.queue_revision {
-            return false;
+            return None;
         }
         pending.queue_revision = queue.revision;
-        pending.snapshot.queued_user_messages = queue
+        let queued = queue
             .messages
             .iter()
             .map(|row| (row, false))
@@ -426,10 +434,10 @@ impl AppEventPublisher {
                 retained,
             })
             .collect();
-        true
+        Some(queued)
     }
 
-    fn publish_pending(&self, pending: &mut Pending) {
+    fn publish_pending(&self, pending: &mut Pending, queued: Vec<AppQueuedUserMessage>) {
         pending.snapshot.seq = pending
             .snapshot
             .seq
@@ -437,7 +445,7 @@ impl AppEventPublisher {
             .expect("pending sequence");
         // Coalesce intermediate revisions in the watch and share each
         // immutable payload across subscribers instead of copying on receive.
-        self.0.updates.send_replace(pending.shared_event());
+        self.0.updates.send_replace(pending.shared_event(queued));
     }
 }
 
