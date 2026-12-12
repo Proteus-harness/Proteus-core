@@ -332,14 +332,21 @@ impl EventStore {
     }
 
     pub(crate) async fn read_result(
-        &self,
+        self,
         expected_input_sha256: Option<String>,
     ) -> Result<ExecutionLogRead> {
-        check_directory(&self.event_root)?;
-        let store = self.connect(OpenEvent::Existing)?;
+        // Starting a cold reader can wait for a process handshake. It must not
+        // stall delivery or cancellation of rows already in the report FIFO.
+        let operation_id = self.admission.operation_id;
+        let store = tokio::task::spawn_blocking(move || {
+            check_directory(&self.event_root)?;
+            self.connect(OpenEvent::Existing)
+        })
+        .await
+        .context("open execution reader")??;
         store
             .read_execution(ExecutionLogReadRequest {
-                operation_id: self.admission.operation_id,
+                operation_id,
                 expected_input_sha256,
             })
             .await

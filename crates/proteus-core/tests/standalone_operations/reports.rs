@@ -12,20 +12,24 @@ fn report_input(report_id: Uuid, ids: &[Value]) -> Value {
     json!({"report_id": report_id, "execution_ids": ids})
 }
 
-/// Decode HTTP framing independently from NDJSON framing. A transport chunk is
-/// allowed to contain part of a line or more than one line.
-pub(super) fn stream(server: &Server, input: &Value) -> Vec<Value> {
+fn open_stream(server: &Server, input: &Value, connection: &str) -> TcpStream {
     let body = input.to_string();
     let mut socket = TcpStream::connect_timeout(&server.address, HTTP_TIMEOUT).unwrap();
     socket.set_read_timeout(Some(HTTP_TIMEOUT)).unwrap();
     socket.set_write_timeout(Some(HTTP_TIMEOUT)).unwrap();
     write!(
         socket,
-        "POST {ENDPOINT} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST {ENDPOINT} HTTP/1.1\r\nHost: {}\r\nConnection: {connection}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         server.address,
         body.len(),
     ).unwrap();
-    let mut reader = BufReader::new(socket);
+    socket
+}
+
+/// Decode HTTP framing independently from NDJSON framing. A transport chunk is
+/// allowed to contain part of a line or more than one line.
+pub(super) fn stream(server: &Server, input: &Value) -> Vec<Value> {
+    let mut reader = BufReader::new(open_stream(server, input, "close"));
     let mut headers = String::new();
     while reader.read_line(&mut headers).unwrap() > 0 && !headers.ends_with("\r\n\r\n") {}
     assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
@@ -224,5 +228,91 @@ fn ordered_reports_replay_without_the_worker_and_never_recompute_or_republish() 
         assert_eq!(fetch_report(&server, id).0, 503);
         assert_eq!(server.request("POST", ENDPOINT, Some(input)).0, 503);
         assert_eq!(fs::read(artifact).unwrap(), b"invalid report bytes");
+    }
+}
+
+#[test]
+#[ignore = "requires the paired private worker and Python 3"]
+fn a_slow_second_reader_does_not_stall_delivery_or_disconnect_cancellation() {
+    use std::{
+        net::Shutdown,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+    let worker =
+        fs::canonicalize(std::env::var_os("PROTEUS_TEST_PRIVATE_RECORD_STORE_MODULE").unwrap())
+            .unwrap();
+    for storage in ["jsonl", "sqlite"] {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let profile = root.join("profile.json");
+        let setup = |binary: &Path| {
+            fs::write(
+                &profile,
+                serde_json::to_vec(&json!({
+                    "app_server":{"standalone_operations":{
+                        "root":"operations", "storage":storage, "store_worker":binary
+                    }}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            Server::operations(&profile, root)
+        };
+        let server = setup(&worker);
+        let ids = [9, 17].map(|n| {
+            let (status, row) = submit(&server, Uuid::new_v4(), &[n]);
+            assert_eq!(status, 200, "{row}");
+            row["execution_id"].clone()
+        });
+        drop(server);
+        let before = store_bytes(&root.join("operations"));
+        let barrier = root.join("delayed-reader");
+        fs::write(
+            &barrier,
+            include_bytes!("../fixtures/report_read_barrier.py"),
+        )
+        .unwrap();
+        fs::set_permissions(&barrier, fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&worker, root.join("private-worker")).unwrap();
+        let server = setup(&barrier);
+        let id = Uuid::new_v4();
+        let input = report_input(id, &ids);
+        let mut socket = open_stream(&server, &input, "keep-alive");
+        socket
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        let mut line = String::new();
+        while !line.contains(ids[0].as_str().unwrap()) {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        }
+        assert!(line.contains("\"type\":\"row\""));
+        let wait = |name| {
+            let stop = std::time::Instant::now() + Duration::from_secs(4);
+            while !root.join(name).exists() {
+                assert!(
+                    std::time::Instant::now() < stop,
+                    "barrier {name} did not run"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait("waiting-reader");
+        socket.shutdown(Shutdown::Both).unwrap();
+        drop(socket);
+        // The client has disconnected while the second worker still cannot
+        // acknowledge startup. Only the first row has reached the socket.
+        std::thread::sleep(Duration::from_millis(150));
+        fs::write(root.join("release-reader"), b"ready").unwrap();
+        wait("released-reader");
+        let path = format!("/executions/{}", ids[1].as_str().unwrap());
+        assert_eq!(server.request("GET", &path, None).0, 200);
+        assert_eq!(fetch_report(&server, id).0, 404);
+        assert!(before == store_bytes(&root.join("operations")));
+        let replay = stream(&server, &input);
+        assert_eq!(replay.len(), 3);
+        assert_eq!(replay[2]["type"], "completed");
+        assert_eq!(fetch_report(&server, id).0, 200);
     }
 }
