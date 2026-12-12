@@ -34,6 +34,8 @@ mod lifecycle;
 mod query;
 mod queued_messages;
 mod reads;
+#[cfg(unix)]
+mod reports;
 mod responses;
 mod security;
 mod sessions;
@@ -208,7 +210,10 @@ where
         && !((method == Method::GET
             && (path == "/health" || path == "/sessions" || path.starts_with("/executions/")))
             || (method == Method::POST
-                && matches!(path.as_str(), "/shutdown" | "/executions/aggregate")))
+                && matches!(
+                    path.as_str(),
+                    "/shutdown" | "/executions/aggregate" | "/executions/reports"
+                )))
     {
         let mut response =
             error_response(StatusCode::NOT_FOUND, "chat is disabled in this profile");
@@ -234,6 +239,15 @@ where
     }
 
     let response = match (method, path.as_str()) {
+        #[cfg(unix)]
+        (Method::POST, "/executions/reports") => {
+            match read_json_limited(request, reports::MAX_REQUEST_BYTES).await {
+                Ok(input) => reports::create(&state, input),
+                Err(_) => {
+                    error_response(StatusCode::BAD_REQUEST, "invalid execution report request")
+                }
+            }
+        }
         (Method::POST, "/executions/aggregate") => {
             match read_json::<SubmitAggregateExecution, _>(request).await {
                 Ok(input) => executions::submit(&state, input).await,
@@ -553,12 +567,19 @@ where
     B: Body<Data = Bytes> + Send + 'static,
     B::Error: std::error::Error + Send + Sync + 'static,
 {
-    let bytes = Limited::new(request.into_body(), MAX_JSON_BODY_BYTES)
+    read_json_limited(request, MAX_JSON_BODY_BYTES).await
+}
+
+async fn read_json_limited<T, B>(request: Request<B>, limit: usize) -> Result<T>
+where
+    T: DeserializeOwned,
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    let bytes = Limited::new(request.into_body(), limit)
         .collect()
         .await
-        .map_err(|error| {
-            anyhow!("could not read request body within {MAX_JSON_BODY_BYTES} bytes: {error}")
-        })?
+        .map_err(|error| anyhow!("could not read request body within {limit} bytes: {error}"))?
         .to_bytes();
     serde_json::from_slice(&bytes).map_err(anyhow::Error::from)
 }

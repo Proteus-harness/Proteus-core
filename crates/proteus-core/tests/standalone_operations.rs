@@ -312,3 +312,6 @@ mod generations;
 
 #[path = "standalone_operations/observations.rs"]
 mod observations;
+
+#[path = "standalone_operations/reports.rs"]
+mod reports;

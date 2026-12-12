@@ -8,7 +8,7 @@ use futures_util::StreamExt;
 
 mod weight;
 
-use super::resource_fifo::{Fifo, FifoError, Frame};
+use crate::resource_fifo::{Fifo, FifoError, Frame};
 
 use crate::{
     contracts::{

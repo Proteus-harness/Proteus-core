@@ -23,6 +23,10 @@ pub(super) async fn submit(state: &HttpAppState, input: SubmitAggregateExecution
 }
 
 pub(super) async fn get(state: &HttpAppState, id: &str) -> HttpResponse {
+    #[cfg(unix)]
+    if let Some(report_id) = id.strip_prefix("reports/") {
+        return super::reports::get(state, report_id);
+    }
     let Ok(id) = uuid::Uuid::parse_str(id) else {
         return error_response(StatusCode::BAD_REQUEST, "invalid execution ID");
     };
@@ -40,7 +44,7 @@ pub(super) async fn get(state: &HttpAppState, id: &str) -> HttpResponse {
     }
 }
 
-fn operation_error(error: OperationError) -> HttpResponse {
+pub(super) fn operation_error(error: OperationError) -> HttpResponse {
     match error {
         OperationError::Disabled => {
             error_response(StatusCode::NOT_FOUND, "standalone operations are disabled")

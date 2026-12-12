@@ -33,6 +33,14 @@ def invoke(context, method, params):
     if context.export != export_ref or method != "observe":
         raise ProtocolError("unexpected invocation target")
     require_object(params, {"point", "payload"}, "observation")
+    if mode == "report":
+        if params["point"] != {"owner": "execution_report", "name": "published", "version": 1}:
+            raise ProtocolError("unexpected report point")
+        payload = require_object(params["payload"], {"report_id", "count"}, "published")
+        uuid.UUID(payload["report_id"])
+        with open(destination, "a", encoding="utf-8") as output:
+            output.write(json.dumps([mode, payload["report_id"], payload["count"]]) + "\n")
+        return {}
     if mode in {"visible", "hidden"}:
         if params["point"] != {"owner": "presentation", "name": "ready_counts", "version": 2}:
             raise ProtocolError("unexpected presentation point")

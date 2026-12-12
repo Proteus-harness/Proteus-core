@@ -21,11 +21,15 @@ use proteus_contracts::{
 use crate::{core::AppConfig, domain::ExecutionId, domain_observers::DomainObservers};
 
 #[cfg(unix)]
+pub(crate) mod reports;
+#[cfg(unix)]
 pub(crate) use unix::{read, submit};
 
 pub(crate) fn observations()
 -> impl Iterator<Item = proteus_contracts::contracts::domain_observer::ObservationDeclaration> {
-    proteus_contracts::aggregate_lab::observation_declarations().into_iter()
+    proteus_contracts::aggregate_lab::observation_declarations()
+        .into_iter()
+        .chain(proteus_contracts::app_protocol::execution::report_observations())
 }
 
 /// Pin the full program selection and its subscriptions together. Reads and
@@ -302,7 +306,7 @@ mod unix {
         ))
     }
 
-    fn resolve_root(
+    pub(super) fn resolve_root(
         settings: &StandaloneOperationsConfig,
         config_path: Option<&Path>,
     ) -> anyhow::Result<PathBuf> {
@@ -332,7 +336,7 @@ mod unix {
         Ok(directory.join(path))
     }
 
-    fn present(path: &Path) -> anyhow::Result<bool> {
+    pub(super) fn present(path: &Path) -> anyhow::Result<bool> {
         match fs::symlink_metadata(path) {
             Ok(_) => Ok(true),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),

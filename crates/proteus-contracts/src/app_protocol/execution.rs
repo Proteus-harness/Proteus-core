@@ -1,4 +1,7 @@
 //! HTTP contract for durable typed work outside a chat.
+mod reports;
+pub use reports::*;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

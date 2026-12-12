@@ -145,6 +145,15 @@ fn pending_conflict_is_distinct_from_corruption_on_both_backends() {
         let (status, existing) = submit(&server, key, &[7]);
         assert_eq!(status, 200, "{existing}");
         assert_eq!(existing["state"], "pending");
+        let report_id = uuid::Uuid::new_v4();
+        let report_input =
+            json!({"report_id": report_id, "execution_ids": [existing["execution_id"]]});
+        assert_eq!(
+            reports::stream(&server, &report_input),
+            [json!({"type":"failed", "code":"pending"})]
+        );
+        let report_path = format!("/executions/reports/{report_id}");
+        assert_eq!(server.request("GET", &report_path, None).0, 404);
         assert_eq!(submit(&server, key, &[8]).0, 409);
         let path = format!("/executions/{}", existing["execution_id"].as_str().unwrap());
         assert_eq!(server.request("GET", &path, None), (200, existing));
@@ -157,6 +166,11 @@ fn pending_conflict_is_distinct_from_corruption_on_both_backends() {
         fs::write(operations.join(file), b"invalid prefix").unwrap();
         assert_eq!(submit(&server, key, &[8]).0, 503);
         assert_eq!(server.request("GET", &path, None).0, 503);
+        assert_eq!(
+            reports::stream(&server, &report_input),
+            [json!({"type":"failed", "code":"unavailable"})]
+        );
+        assert_eq!(server.request("GET", &report_path, None).0, 404);
         assert_eq!(calls(root), [json!(["refuse", [7]])]);
         assert!(!root.join("sessions").exists());
     }
