@@ -201,7 +201,7 @@ def exercise_chat(t):
 
     t.send("Привет")
     t.wait("Atlas · 1 · Привет", "Context", absent=("esc interrupt",))
-    original, = (p.parent for p in (t.home / "sessions").rglob("journal.jsonl"))
+    original, = (p.parent for p in (t.home / "sessions").rglob("session.json"))
     t.resize(64, 19)
     t.wait("Atlas · 1 · Привет", "tui_fixture", absent=("Context",),
            match=lambda text: len(text.splitlines()) == 19)

@@ -38,7 +38,9 @@ def write_profile(path, modules, memory, mode="normal"):
         "modules": {"session_storage": "jsonl", "policy": "allow_all"},
         "permissions": {"mode": mode},
         "tools": {"enabled": ["remember_fact"] if memory else []},
-        "components": components, "module_config": {"tool": tool_config},
+        "components": components,
+        # Compare raw legacy journal bytes over every reload.
+        "module_config": {"tool": tool_config, "session_storage": {"jsonl": {"new_conversations": False}}},
     }
     replacement = path.with_suffix(".next")
     replacement.write_text(json.dumps(config), encoding="utf-8")

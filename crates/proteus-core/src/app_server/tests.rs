@@ -983,16 +983,32 @@ async fn app_server_remember_uses_a_process_tool_without_a_turn() {
     handle
         .register_test_run("root", root_cancellation.clone())
         .await;
+    let content = "  preserve protocol authority\n";
     let result = handle
-        .remember(
-            "preference".to_owned(),
-            "preserve protocol authority".to_owned(),
-        )
+        .dispatch_command(StdioRequest::Remember {
+            id: Some("memory".into()),
+            kind: "preference".into(),
+            content: content.into(),
+        })
         .await
         .expect("protocol remember");
-
-    assert_eq!(result.kind, "preference");
-    assert_eq!(result.content, "preserve protocol authority");
+    assert_eq!(
+        result,
+        Some(serde_json::json!({"kind": "preference", "content": content}))
+    );
+    // A completed request ID can be reused. The slash form has its own
+    // display response but must invoke the same detached tool exactly once.
+    let display = handle
+        .dispatch_command(StdioRequest::ExecuteCommand {
+            id: Some("memory".into()),
+            text: "/remember fact second value".into(),
+        })
+        .await
+        .expect("slash remember");
+    assert_eq!(
+        display,
+        Some(serde_json::json!({"kind": "display", "text": "stored (fact): second value"}))
+    );
     assert_eq!(handle.history_summary().await.messages, 0);
     assert_eq!(handle.running_run_ids().await, vec!["root"]);
     assert!(!root_cancellation.is_cancelled());
@@ -1009,11 +1025,32 @@ async fn app_server_remember_uses_a_process_tool_without_a_turn() {
         1
     );
     let record = std::fs::read_to_string(&record_path).expect("memory invocation record");
-    assert!(record.contains("preserve protocol authority"));
-    assert!(record.contains("\"agent\": null"));
+    let calls: Vec<serde_json::Value> = record
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["item"], result.unwrap());
+    assert_eq!(
+        calls[1]["item"],
+        serde_json::json!({"kind": "fact", "content": "second value"})
+    );
+    assert!(
+        calls
+            .iter()
+            .all(|call| call["attribution"]["agent"].is_null())
+    );
+    assert_ne!(
+        calls[0]["attribution"]["execution_id"],
+        calls[1]["attribution"]["execution_id"]
+    );
 
     let invalid = handle
-        .remember("invalid".into(), "must not reach storage".into())
+        .dispatch_command(StdioRequest::Remember {
+            id: None,
+            kind: "invalid".into(),
+            content: "must not reach storage".into(),
+        })
         .await
         .expect_err("invalid memory kind must fail");
     assert!(invalid.to_string().contains("kind"), "{invalid:#}");
@@ -1025,12 +1062,19 @@ async fn app_server_remember_uses_a_process_tool_without_a_turn() {
     let denied = AgentAppServer::launch(config, workspace.path().to_path_buf(), None)
         .await
         .expect("read-only app-server");
-    assert!(
-        denied
-            .remember("fact".into(), "must not bypass policy".into())
-            .await
-            .is_err()
-    );
+    for request in [
+        StdioRequest::Remember {
+            id: None,
+            kind: "fact".into(),
+            content: "must not bypass policy".into(),
+        },
+        StdioRequest::ExecuteCommand {
+            id: None,
+            text: "/remember fact must not bypass policy".into(),
+        },
+    ] {
+        assert!(denied.dispatch_command(request).await.is_err());
+    }
     assert_eq!(
         std::fs::read_to_string(record_path).unwrap(),
         record,

@@ -1,12 +1,13 @@
 //! Shared command catalog and interpretation. No module-specific algorithms.
-use super::AppServerHandle;
+use super::{AppRememberResult, AppServerHandle, StdioRequest};
+use crate::domain::{ToolCall, new_call_id};
 use anyhow::{Result, anyhow, ensure};
 use proteus_contracts::app_protocol::commands::{
     CommandKind, CommandOutput, UserCommand, parse_command,
 };
 
 const REMEMBER_COMMAND: &str = "remember";
-pub(super) const REMEMBER_TOOL: &str = "remember_fact";
+const REMEMBER_TOOL: &str = "remember_fact";
 
 const BUILTINS: &[(&str, &str, &str)] = &[
     ("help", "Показать доступные команды", ""),
@@ -28,6 +29,47 @@ const BUILTINS: &[(&str, &str, &str)] = &[
 ];
 
 impl AppServerHandle {
+    // HTTP and stdio use the same command and response contracts. A structured
+    // remember request must preserve its fields without parsing them as text.
+    pub(super) async fn dispatch_command(
+        &self,
+        request: StdioRequest,
+    ) -> Result<Option<serde_json::Value>> {
+        let output = match request {
+            StdioRequest::CommandCatalog { .. } => {
+                serde_json::to_value(self.command_catalog().await?)?
+            }
+            StdioRequest::ExecuteCommand { id, text } => {
+                serde_json::to_value(self.execute_command(id, &text).await?)?
+            }
+            StdioRequest::Remember { id, kind, content } => {
+                serde_json::to_value(self.remember(id, kind, content).await?)?
+            }
+            _ => return Err(anyhow!("expected a command request")),
+        };
+        Ok(Some(output))
+    }
+
+    async fn remember(
+        &self,
+        id: Option<String>,
+        kind: String,
+        content: String,
+    ) -> Result<AppRememberResult> {
+        let call = ToolCall::new(
+            new_call_id(),
+            REMEMBER_TOOL,
+            serde_json::json!({"kind": kind, "content": content}),
+        );
+        let result = self.run_tool_call(id, call).await?;
+        ensure!(
+            result.ok,
+            "{REMEMBER_TOOL} failed: {}",
+            result.error.unwrap_or(result.output)
+        );
+        Ok(AppRememberResult::new(kind, content))
+    }
+
     pub async fn command_catalog(&self) -> Result<Vec<UserCommand>> {
         let (commands, has_remember_tool) = self.validated_command_catalog().await?;
         Ok(advertised_commands(commands, has_remember_tool))
@@ -183,9 +225,7 @@ impl AppServerHandle {
                     _ => ("fact", args),
                 };
                 ensure!(!content.is_empty(), "remember content is empty");
-                let result = self
-                    .remember_with_id(id, kind.into(), content.into())
-                    .await?;
+                let result = self.remember(id, kind.into(), content.into()).await?;
                 format!("stored ({}): {}", result.kind, result.content)
             }
             _ => unreachable!(),

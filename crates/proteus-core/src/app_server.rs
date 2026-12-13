@@ -246,36 +246,6 @@ impl AppServerHandle {
         AppHistorySummary::new(self.runtime.history_len().await)
     }
 
-    #[cfg(test)]
-    pub(crate) async fn remember(
-        &self,
-        kind: String,
-        content: String,
-    ) -> Result<AppRememberResult> {
-        self.remember_with_id(None, kind, content).await
-    }
-
-    pub(super) async fn remember_with_id(
-        &self,
-        id: Option<String>,
-        kind: String,
-        content: String,
-    ) -> Result<AppRememberResult> {
-        let call = crate::domain::ToolCall::new(
-            crate::domain::new_call_id(),
-            commands::REMEMBER_TOOL,
-            serde_json::json!({"kind": kind, "content": content}),
-        );
-        let result = self.run_tool_call(id, call).await?;
-        if !result.ok {
-            anyhow::bail!(
-                "remember_fact failed: {}",
-                result.error.unwrap_or(result.output)
-            );
-        }
-        Ok(AppRememberResult::new(kind, content))
-    }
-
     pub async fn set_permission_mode(&self, mode: PermissionMode) -> Result<()> {
         self.set_behavior_permission(session_behavior::PermissionUpdate::Session(mode))
             .await

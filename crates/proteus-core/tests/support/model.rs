@@ -33,6 +33,15 @@ fn storage_module() -> PathBuf {
 #[allow(dead_code)]
 pub fn storage_config(config: &mut AppConfig) {
     config.modules.session_storage = Some("jsonl".into());
+    // This fixture supports byte-level mutation and corruption of journal.jsonl.
+    // storage_launch exercises unmodified worker defaults independently.
+    #[cfg(unix)]
+    config
+        .module_config
+        .entry("session_storage".into())
+        .or_default()
+        .entry("jsonl".into())
+        .or_insert_with(|| serde_json::json!({"new_conversations":false}));
     config.components.insert(
         "test-session-storage".into(),
         serde_json::from_value(serde_json::json!({
@@ -63,6 +72,17 @@ pub fn storage_config_file(path: &std::path::Path) {
         .as_table_mut()
         .unwrap()
         .insert("test-session-storage".into(), component);
+    #[cfg(unix)]
+    root.entry("module_config")
+        .or_insert_with(|| toml::Value::Table(Default::default()))
+        .as_table_mut()
+        .unwrap()
+        .entry("session_storage")
+        .or_insert_with(|| toml::Value::Table(Default::default()))
+        .as_table_mut()
+        .unwrap()
+        .entry("jsonl")
+        .or_insert_with(|| toml::from_str("new_conversations = false").unwrap());
     std::fs::write(path, toml::to_string(&config).unwrap()).unwrap();
 }
 

@@ -12,6 +12,7 @@ use serde_json::json;
 fn config(backend: &str) -> AppConfig {
     let mut config = test_model::config();
     config.modules.session_storage = Some(backend.into());
+    config.module_config.remove("session_storage");
     let storage = config.components.get_mut("test-session-storage").unwrap();
     let mut value = serde_json::to_value(&*storage).unwrap();
     value["exports"]["session_storage"] = json!({"jsonl": {}, "sqlite": {}});

@@ -204,18 +204,25 @@ async fn verify_cold_compacted_image(backend: &str, profile: StorageProfile) {
     value["components"]["workflow"]["exports"]["workflow"] = json!({"coding.codex_loop":{}});
     value["components"]["workflow"]["exports"]["hook"] = json!({"codex_compact":{}});
     value["module_config"]["hook"] = json!({"codex_compact":{"trigger_tokens":1}});
+    value["module_config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("session_storage");
     let upgraded = matches!(profile, StorageProfile::Previous)
         .then(|| serde_json::from_value::<AppConfig>(value.clone()).unwrap());
     match profile {
-        StorageProfile::Ordinary => {}
+        StorageProfile::Ordinary => {
+            #[cfg(unix)]
+            {
+                value["module_config"]["session_storage"] =
+                    json!({(backend):{"new_conversations":false}});
+            }
+        }
         StorageProfile::Previous => {
             value["components"]["test-session-storage"]["command"] =
                 json!(std::env::var("PROTEUS_TEST_LEGACY_SESSION_STORAGE_MODULE").unwrap());
         }
-        StorageProfile::Conversation => {
-            value["module_config"]["session_storage"] =
-                json!({(backend):{"new_conversations":true}});
-        }
+        StorageProfile::Conversation => {}
     }
     let config: AppConfig = serde_json::from_value(value).unwrap();
     let thread = new_thread_id();

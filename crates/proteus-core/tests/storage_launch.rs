@@ -190,6 +190,12 @@ fn two_agents_cancel_reload_and_reopen_both_owners() {
     for backend in ["jsonl", "sqlite"] {
         let root = tempfile::tempdir().unwrap();
         let path = profile(root.path(), backend);
+        // Keep checking both directions when a profile explicitly selects
+        // the original backend, independent of the worker's default.
+        let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        config["module_config"] =
+            json!({"session_storage":{(backend):{"new_conversations":false}}});
+        fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
         let original = fs::read(&path).unwrap();
         let a = Agent::start(&path, None);
         let b = Agent::start(&path, None);
@@ -273,18 +279,43 @@ fn two_agents_cancel_reload_and_reopen_both_owners() {
 }
 
 #[test]
+fn fresh_chats_follow_the_worker_default_and_explicit_rollback_survives_a_restart() {
+    for backend in ["jsonl", "sqlite"] {
+        let root = tempfile::tempdir().unwrap();
+        let path = profile(root.path(), backend);
+        let agent = Agent::start(&path, None);
+        let revision = agent.state(true, true);
+        let native = agent.create(backend, true);
+        assert_eq!(agent.save(&revision, false), 200);
+        agent.state(true, false);
+        drop(agent);
+        let old = Agent::start(&path, Some(&native));
+        old.send(&native, backend, true);
+        let legacy = old.create(backend, false);
+        assert_eq!(old.save(&old.state(false, false), true), 200);
+        drop(old);
+        let restored = Agent::start(&path, Some(&legacy));
+        restored.state(true, true);
+        restored.send(&legacy, backend, false);
+        restored.create(backend, true);
+    }
+}
+
+#[test]
 fn external_storage_changes_are_never_hidden_or_overwritten() {
     let root = tempfile::tempdir().unwrap();
     let path = profile(root.path(), "jsonl");
     let agent = Agent::start(&path, None);
-    assert_eq!(agent.save(&agent.state(false, false), true), 200);
-    let pending = agent.state(false, true);
-    // Even an explicit false differs from the previously absent field.
+    let initial = agent.state(true, true);
+    agent.create("jsonl", true);
+    assert_eq!(agent.save(&initial, false), 200);
+    let pending = agent.state(true, false);
+    // Changing the source invalidates a previously saved preference.
     let mut replaced: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     replaced["module_config"] = json!({"session_storage":{"jsonl":{"new_conversations":false}}});
     let changed = serde_json::to_vec(&replaced).unwrap();
     fs::write(&path, &changed).unwrap();
-    assert_eq!(agent.save(&pending, true), 400);
+    assert_eq!(agent.save(&pending, false), 400);
     assert_eq!(
         agent.request("/new-session", Some(json!({}))).1["ok"],
         false

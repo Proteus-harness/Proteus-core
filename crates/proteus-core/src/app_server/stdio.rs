@@ -201,20 +201,14 @@ pub async fn run_stdio_app_server(
                 }
             }
             StdioRequest::CommandCatalog { .. } => {
-                let result = server
-                    .command_catalog()
-                    .await
-                    .and_then(|v| Ok(Some(serde_json::to_value(v)?)));
+                let result = server.dispatch_command(request).await;
                 send_stdio_response(&output_tx, id, result).await;
             }
-            StdioRequest::ExecuteCommand { text, .. } => {
+            StdioRequest::ExecuteCommand { .. } | StdioRequest::Remember { .. } => {
                 let server = server.clone();
                 let tx = output_tx.clone();
                 commands.spawn(async move {
-                    let result = server
-                        .execute_command(id.clone(), &text)
-                        .await
-                        .and_then(|v| Ok(Some(serde_json::to_value(v)?)));
+                    let result = server.dispatch_command(request).await;
                     send_stdio_response(&tx, id, result).await;
                 });
             }
@@ -306,21 +300,6 @@ pub async fn run_stdio_app_server(
                     .map(Some)
                     .map_err(anyhow::Error::from);
                 send_stdio_response(&output_tx, id, result).await;
-            }
-            StdioRequest::Remember { kind, content, .. } => {
-                let server = server.clone();
-                let tx = output_tx.clone();
-                commands.spawn(async move {
-                    let result = server
-                        .remember_with_id(id.clone(), kind, content)
-                        .await
-                        .and_then(|result| {
-                            serde_json::to_value(result)
-                                .map(Some)
-                                .map_err(anyhow::Error::from)
-                        });
-                    send_stdio_response(&tx, id, result).await;
-                });
             }
             StdioRequest::Approval {
                 approval_id,

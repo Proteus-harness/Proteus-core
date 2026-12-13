@@ -39,9 +39,10 @@ pub(super) struct StorageLaunch {
     file: PathBuf,
     binding: String,
     module_id: String,
-    source: bool,
-    current: bool,
-    supported: OnceLock<()>,
+    // Omitted settings inherit the selected worker's declared default.
+    source: Option<bool>,
+    current: Option<bool>,
+    worker_default: OnceLock<bool>,
 }
 
 impl StorageLaunch {
@@ -89,7 +90,7 @@ impl StorageLaunch {
             .entry(SLOT.into())
             .or_default()
             .insert(self.module_id.clone(), export);
-        self.current = value;
+        self.current = Some(value);
         Ok(())
     }
 
@@ -103,8 +104,7 @@ impl StorageLaunch {
             .process_export_config(SLOT, module_id)?
             .get(FIELD)
             .map(|v| v.as_bool().context("invalid new_conversations"))
-            .transpose()?
-            .unwrap_or(false);
+            .transpose()?;
         let physical = physical_config_path(path).canonicalize()?;
         let selection = config_selection(path)?;
         // Non-config extension, including for directory profiles. Keep the lock
@@ -134,12 +134,12 @@ impl StorageLaunch {
             module_id: module_id.to_owned(),
             source,
             current: source,
-            supported: OnceLock::new(),
+            worker_default: OnceLock::new(),
         })
     }
 
     fn require_support(&self, config: &AppConfig, cwd: &Path) -> Result<()> {
-        if self.supported.get().is_some() {
+        if self.worker_default.get().is_some() {
             return Ok(());
         }
         let owner = config
@@ -164,15 +164,12 @@ impl StorageLaunch {
             .iter()
             .find(|e| e.slot == SLOT && e.module_id == self.module_id)
             .and_then(|e| e.config_schema.as_ref());
-        ensure!(
-            schema.is_some_and(|schema| schema.fields.iter().any(|field| {
-                field.key == FIELD
-                    && matches!(field.value, ConfigValueSchema::Boolean {})
-                    && field.default.as_ref().and_then(|v| v.as_bool()) == Some(false)
-            })),
-            "storage does not offer a new chat format"
-        );
-        let _ = self.supported.set(());
+        let default = schema
+            .and_then(|s| s.fields.iter().find(|field| field.key == FIELD))
+            .filter(|field| matches!(field.value, ConfigValueSchema::Boolean {}))
+            .and_then(|field| field.default.as_ref()?.as_bool())
+            .context("storage does not offer a new chat format")?;
+        let _ = self.worker_default.set(default);
         Ok(())
     }
 
@@ -188,16 +185,23 @@ impl StorageLaunch {
         Ok(Some(serde_json::from_slice(&std::fs::read(&self.file)?)?))
     }
 
+    fn profile_value(&self) -> Result<bool> {
+        self.source
+            .or_else(|| self.worker_default.get().copied())
+            .context("storage format has not been discovered")
+    }
+
     fn snapshot(&self, saved: Option<&Preference>) -> Result<StorageLaunchSnapshot> {
         let stale = saved
             .is_some_and(|p| p.new_conversations.is_some() && p.binding_sha256 != self.binding);
+        let source = self.profile_value()?;
         Ok(StorageLaunchSnapshot {
             module_id: self.module_id.clone(),
-            current_new_conversations: self.current,
+            current_new_conversations: self.current.unwrap_or(source),
             next_new_conversations: saved
                 .filter(|_| !stale)
                 .and_then(|p| p.new_conversations)
-                .unwrap_or(self.source),
+                .unwrap_or(source),
             stale,
             revision: json_sha256_hex(&(self.agent, saved))?,
         })
@@ -230,7 +234,7 @@ impl StorageLaunch {
         let next = Preference {
             revision: Uuid::new_v4(),
             binding_sha256: self.binding.clone(),
-            new_conversations: (command.new_conversations != self.source)
+            new_conversations: (command.new_conversations != self.profile_value()?)
                 .then_some(command.new_conversations),
         };
         let parent = self.file.parent().context("missing profile directory")?;

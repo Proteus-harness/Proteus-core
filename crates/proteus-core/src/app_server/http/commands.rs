@@ -35,14 +35,9 @@ async fn execute_session_request(
 ) -> StdioOutput {
     let id = request.id();
     let result = match request {
-        StdioRequest::CommandCatalog { .. } => server
-            .command_catalog()
-            .await
-            .and_then(|v| Ok(Some(serde_json::to_value(v)?))),
-        StdioRequest::ExecuteCommand { id, text } => server
-            .execute_command(id, &text)
-            .await
-            .and_then(|v| Ok(Some(serde_json::to_value(v)?))),
+        StdioRequest::CommandCatalog { .. }
+        | StdioRequest::ExecuteCommand { .. }
+        | StdioRequest::Remember { .. } => server.dispatch_command(request).await,
         StdioRequest::Send {
             id,
             text,
@@ -83,14 +78,6 @@ async fn execute_session_request(
         StdioRequest::HistorySummary { .. } => serde_json::to_value(server.history_summary().await)
             .map(Some)
             .map_err(anyhow::Error::from),
-        StdioRequest::Remember { id, kind, content } => server
-            .remember_with_id(id, kind, content)
-            .await
-            .and_then(|result| {
-                serde_json::to_value(result)
-                    .map(Some)
-                    .map_err(anyhow::Error::from)
-            }),
         StdioRequest::Approval {
             approval_id,
             approved,
@@ -126,7 +113,9 @@ async fn execute_session_request(
             )
             .await
             .map(|()| Some(json!({ "mode": mode }))),
-        StdioRequest::SetModel { model, .. } => server.set_model_with_summary(model).await.map(Some),
+        StdioRequest::SetModel { model, .. } => {
+            server.set_model_with_summary(model).await.map(Some)
+        }
         StdioRequest::SetReasoningEffort { effort, .. } => server
             .set_reasoning_effort(effort.clone())
             .await
