@@ -57,8 +57,8 @@ impl RunnerInner {
                     text: prompt,
                 })
                 .await?;
-            tracker.active_send_id = Some(send_id.clone());
-            drive_turn(&mut leased.child, forwarder, &send_id, tracker, mailbox).await
+            tracker.active_send_id = Some(send_id);
+            drive_turn(&mut leased.child, forwarder, tracker, mailbox).await
         };
         let result = match deadline {
             Some(deadline) => timeout_at(deadline, body).await.unwrap_or_else(|_| {

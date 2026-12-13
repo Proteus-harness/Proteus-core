@@ -61,7 +61,7 @@ pub(super) struct TurnTracker {
     summary_limit: Option<usize>,
     stream_has_text: bool,
     stream_truncated: bool,
-    // A cancel target is published only after its complete Send frame.
+    // Primary response and cancel target. Publish only after the whole Send batch is written.
     pub(super) active_send_id: Option<String>,
     message_delivery: PeerMessageDelivery,
     /// Messages confirmed by the peer app-server during this logical
@@ -341,11 +341,9 @@ pub(crate) fn process_peer_observes(event: &Event) -> bool {
 pub(super) async fn drive_turn(
     child: &mut ChildProcess,
     forwarder: &ChildEventForwarder<'_>,
-    send_id: &str,
     tracker: &mut TurnTracker,
     mailbox: &ChildMailbox,
 ) -> Result<TurnEnd> {
-    let mut active_send_id = send_id.to_owned();
     let mut active_started_by_message = false;
     let mut active_terminal_seen = false;
     let mut pending_terminal = None;
@@ -372,11 +370,11 @@ pub(super) async fn drive_turn(
                     .expect("terminal checked before mailbox close"));
             }
             tracker.active_send_id = None;
-            active_send_id = tracker
+            let continuation_id = tracker
                 .message_delivery
                 .start_continuation(child, messages)
                 .await?;
-            tracker.active_send_id = Some(active_send_id.clone());
+            tracker.active_send_id = Some(continuation_id);
             active_started_by_message = true;
             active_terminal_seen = false;
             pending_terminal = None;
@@ -400,7 +398,7 @@ pub(super) async fn drive_turn(
             bail!("subagent child process exited unexpectedly");
         };
 
-        match handle_output(child, forwarder, &active_send_id, tracker, output).await? {
+        match handle_output(child, forwarder, tracker, output).await? {
             OutputVerdict::Continue => {}
             OutputVerdict::Finished(TurnEnd::Completed(text)) => {
                 active_terminal_seen = true;
@@ -467,7 +465,6 @@ enum OutputVerdict {
 async fn handle_output(
     child: &mut ChildProcess,
     forwarder: &ChildEventForwarder<'_>,
-    send_id: &str,
     tracker: &mut TurnTracker,
     output: StdioOutput,
 ) -> Result<OutputVerdict> {
@@ -541,7 +538,7 @@ async fn handle_output(
                     }
                 });
             }
-            if id != send_id {
+            if tracker.active_send_id.as_deref() != Some(id.as_str()) {
                 return Ok(OutputVerdict::Continue);
             }
             if ok {

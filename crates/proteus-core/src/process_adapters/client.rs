@@ -22,8 +22,6 @@ use cancellation::CancellationSource;
 /// Typed view of one export on a shared multiplexed process component broker.
 #[derive(Clone)]
 pub struct ProcessExportClient {
-    component_id: String,
-    module_id: String,
     target: proteus_contracts::contracts::ProcessComponentExportRef,
     timeout: Duration,
     broker: Arc<ComponentBroker>,
@@ -49,13 +47,9 @@ impl ProcessExportClient {
             );
         }
         let timeout = config.timeout(default_timeout_ms);
-        let component_id = config.component_id().to_owned();
-        let module_id = config.module_id().to_owned();
         let target = config.binding().export_ref();
         let broker = config.connect(workspace)?;
         Ok(Self {
-            component_id,
-            module_id,
             target,
             timeout,
             broker,
@@ -159,7 +153,10 @@ impl ProcessExportClient {
         F: Fn() -> bool,
     {
         if cancellation.is_cancelled() {
-            bail!("process module {:?}: {method} was canceled", self.module_id);
+            bail!(
+                "process module {:?}: {method} was canceled",
+                self.module_id()
+            );
         }
         let value = self.encode(method, &params)?;
         drop(params);
@@ -174,7 +171,7 @@ impl ProcessExportClient {
                     result = &mut start => break result,
                     canceled = cancellation.observe() => {
                         if canceled {
-                            bail!("process module {:?}: {method} was canceled", self.module_id);
+                            bail!("process module {:?}: {method} was canceled", self.module_id());
                         }
                     }
                 }
@@ -247,7 +244,7 @@ impl ProcessExportClient {
     }
 
     pub fn module_id(&self) -> &str {
-        &self.module_id
+        &self.target.module_id
     }
 
     #[cfg(unix)]
@@ -318,7 +315,7 @@ impl ProcessExportClient {
         serde_json::to_value(params).with_context(|| {
             format!(
                 "process module {:?}: failed to serialize {method} request",
-                self.module_id
+                self.module_id()
             )
         })
     }
@@ -326,7 +323,8 @@ impl ProcessExportClient {
     pub(super) fn invocation_context(&self, method: &str) -> String {
         format!(
             "process component {:?} export {:?}: {method} invocation failed",
-            self.component_id, self.module_id
+            self.broker.binding().component_id(),
+            self.module_id()
         )
     }
 
@@ -339,7 +337,7 @@ impl ProcessExportClient {
         method: &str,
         terminal: InvocationTerminal,
     ) -> Result<R> {
-        let value = terminal_value(terminal, &self.module_id, method)?;
+        let value = terminal_value(terminal, self.module_id(), method)?;
         match serde_json::from_value(value) {
             Ok(response) => Ok(response),
             Err(error) => {
@@ -347,7 +345,8 @@ impl ProcessExportClient {
                 Err(error).with_context(|| {
                     format!(
                         "process component {:?} export {:?}: {method} returned an invalid response",
-                        self.component_id, self.module_id
+                        self.broker.binding().component_id(),
+                        self.module_id()
                     )
                 })
             }

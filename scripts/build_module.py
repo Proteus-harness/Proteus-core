@@ -35,13 +35,15 @@ def build(profile="dev", target_dir=None, env=None):
 
 
 def build_packages(profile="dev", target_dir=None, env=None, destination=None, reuse=False,
-                   node_runtimes=False):
+                   node_runtimes=False, *, package=None):
     """Resolve caller-owned output paths before changing the child working directory."""
     if node_runtimes and destination is None:
         raise ValueError("--node-runtimes requires --bundle")
     source = resolve("modules")
     bundle = Path(destination).resolve() if destination is not None else None
     command = [sys.executable, str(source / "package.py"), "--profile", profile]
+    if package is not None:
+        command += ["--package", package]
     command += ["--bundle", str(bundle)] if bundle is not None else ["--print-artifacts"]
     if target_dir:
         command += ["--target-dir", str(Path(target_dir).resolve())]

@@ -6,6 +6,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+import build_module
 import test as runner
 
 
@@ -13,15 +14,24 @@ STORAGE = str(Path("/fixture/session-storage").resolve())
 
 
 class ConformanceSelection(unittest.TestCase):
-    def invoke(self, arguments, env=None):
+    def invoke(self, arguments, env=None, *, single=None):
+        source = Path("/fixture/modules")
+        artifacts = ({"skill-pack": "/fixture/bin/skill-pack"} if single == "skill-pack"
+                     else {"session-storage": STORAGE})
         with (patch.object(runner, "test_env", return_value={} if env is None else dict(env)),
-              patch.object(runner, "build_packages",
-                           return_value={"session-storage": STORAGE}) as packages,
+              patch.object(build_module, "resolve", return_value=source) as resolve,
+              patch.object(runner.subprocess, "check_output", return_value=json.dumps(artifacts)) as listing,
               patch.object(runner, "build", return_value="/fixture/reference") as reference,
               patch.object(runner.subprocess, "call", return_value=0) as cargo):
             self.assertEqual(runner.main(arguments), 0)
-        return (cargo.call_args.args[0], packages.call_count, reference.call_count,
-                cargo.call_args.kwargs["env"])
+        if single is not None or resolve.called or listing.called:
+            resolve.assert_called_once_with("modules")
+            selection = ["--package", single] if single is not None else []
+            listing.assert_called_once_with(
+                [sys.executable, str(source / "package.py"), "--profile", "dev",
+                 *selection, "--print-artifacts"], cwd=source, env=cargo.call_args.kwargs["env"], text=True)
+        inventories = sum("--package" not in call.args[0] for call in listing.call_args_list)
+        return (cargo.call_args.args[0], inventories, reference.call_count, cargo.call_args.kwargs["env"])
 
     def test_full_preserves_conformance_binary_coverage(self):
         command, packages, reference, env = self.invoke(["full", "--", "--nocapture"])
@@ -46,16 +56,9 @@ class ConformanceSelection(unittest.TestCase):
 
     def test_core_lib_does_not_build_the_independent_package_inventory(self):
         arguments = ["-p", "proteus-core", "--lib", "process_adapters", "--", "--nocapture"]
-        with (patch.object(runner, "resolve", return_value=Path("/fixture/modules")) as resolve,
-              patch.object(runner.subprocess, "check_output",
-                           return_value=json.dumps({"session-storage": STORAGE})) as package):
-            command, packages, reference, env = self.invoke(arguments)
+        command, packages, reference, env = self.invoke(arguments, single="session-storage")
         self.assertEqual(command, ["cargo", "test", "--locked", *arguments])
         self.assertEqual((packages, reference), (0, 1))
-        resolve.assert_called_once_with("modules")
-        self.assertEqual(package.call_args.args[0][2:], [
-            "--profile", "dev", "--package", "session-storage", "--print-artifacts"
-        ])
         self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
         self.assertNotIn("PROTEUS_TEST_MODULE_BINARIES", env)
 
@@ -80,11 +83,7 @@ class ConformanceSelection(unittest.TestCase):
              "malformed_commands_fail_before_config_loading_or_inference", "--", "--exact"],
             ["-pproteus-core", "--test=cli_dispatch"],
         ):
-            with (self.subTest(arguments=arguments),
-                  patch.object(runner, "resolve",
-                               side_effect=AssertionError("unexpected module source resolution")),
-                  patch.object(runner.subprocess, "check_output",
-                               side_effect=AssertionError("unexpected fixture preparation"))):
+            with self.subTest(arguments=arguments):
                 command, packages, reference, env = self.invoke(arguments)
                 self.assertEqual(command, ["cargo", "test", "--locked", *arguments])
                 self.assertEqual((packages, reference), (0, 0))
@@ -112,18 +111,13 @@ class ConformanceSelection(unittest.TestCase):
     def test_stock_launch_only_needs_the_packaged_worker(self):
         for target in ("storage_launch",):
             for flags in (["--test", target], [f"--test={target}"]):
-                with (self.subTest(target=target, flags=flags),
-                      patch.object(runner, "resolve", return_value=Path("/fixture/modules")) as resolve,
-                      patch.object(runner.subprocess, "check_output",
-                                   return_value=json.dumps({"session-storage": STORAGE})) as package):
+                with self.subTest(target=target, flags=flags):
                     args = ["-p", "proteus-core", *flags]
-                    command, packages, reference, env = self.invoke(args)
+                    command, packages, reference, env = self.invoke(args, single="session-storage")
                     self.assertEqual(command, ["cargo", "test", "--locked", *args])
                     self.assertEqual((packages, reference), (0, 0))
                     self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
                     self.assertNotIn("PROTEUS_TEST_REFERENCE_MODULE", env)
-                    resolve.assert_called_once_with("modules")
-                    package.assert_called_once()
 
     def test_physical_journal_tests_also_bind_the_reference_process(self):
         for flags in (
@@ -132,18 +126,13 @@ class ConformanceSelection(unittest.TestCase):
             ["--test=session_writer_lock", "--test", "session_ownership_slice",
              "--offline", "--", "--nocapture"],
         ):
-            with (self.subTest(flags=flags),
-                  patch.object(runner, "resolve", return_value=Path("/fixture/modules")) as resolve,
-                  patch.object(runner.subprocess, "check_output",
-                               return_value=json.dumps({"session-storage": STORAGE})) as package):
+            with self.subTest(flags=flags):
                 args = ["-p", "proteus-core", *flags]
-                command, packages, reference, env = self.invoke(args)
+                command, packages, reference, env = self.invoke(args, single="session-storage")
                 self.assertEqual(command, ["cargo", "test", "--locked", *args])
                 self.assertEqual((packages, reference), (0, 1))
                 self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
                 self.assertIn("PROTEUS_TEST_REFERENCE_MODULE", env)
-                resolve.assert_called_once_with("modules")
-                package.assert_called_once()
 
     def test_storage_targets_in_mixed_selections_keep_reference(self):
         for rest in (["--lib"], ["--test=permission_modes"],
@@ -173,22 +162,14 @@ class ConformanceSelection(unittest.TestCase):
         case = "experimental_profile_confirms_writes_and_commands_and_full_access_keeps_hard_denials"
         normal = ["--offline", case, "--", "--exact"]
         for flags in (["--test", name], [f"--test={name}"]):
-            with (self.subTest(flags=flags),
-                  patch.object(runner, "resolve", return_value=Path("/fixture/modules")) as resolve,
-                  patch.object(runner.subprocess, "check_output",
-                               return_value=json.dumps({"session-storage": STORAGE})) as storage):
+            with self.subTest(flags=flags):
                 options = ["-p", "proteus-core", *flags, *normal]
-                command, packages, reference, env = self.invoke(options)
+                command, packages, reference, env = self.invoke(options, single="session-storage")
                 self.assertEqual(command, ["cargo", "test", "--locked", *options])
                 self.assertEqual((packages, reference), (0, 1))
                 self.assertEqual(env["PROTEUS_TEST_REFERENCE_MODULE"], "/fixture/reference")
                 self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
                 self.assertNotIn("PROTEUS_TEST_MODULE_BINARIES", env)
-                resolve.assert_called_once_with("modules")
-                storage.assert_called_once()
-                self.assertEqual(storage.call_args.args[0][2:],
-                                 ["--profile", "dev", "--package", "session-storage",
-                                  "--print-artifacts"])
 
     def test_core_library_compile_only_skips_runtime_fixtures(self):
         for args in (
@@ -197,10 +178,7 @@ class ConformanceSelection(unittest.TestCase):
             ["--offline", "-pproteus-core", "--no-run", "--lib", "--", "--list"],
             ["--no-run", "--lib", "--package", "proteus-core"],
         ):
-            with (self.subTest(args=args), patch.object(runner, "resolve",
-                    side_effect=AssertionError("unexpected Modules checkout")),
-                  patch.object(runner.subprocess, "check_output",
-                    side_effect=AssertionError("unexpected Storage build"))):
+            with self.subTest(args=args):
                 command, packages, reference, env = self.invoke(args)
                 locked = [] if "--locked" in args else ["--locked"]
                 self.assertEqual(command, ["cargo", "test", *locked, *args])
@@ -227,11 +205,9 @@ class ConformanceSelection(unittest.TestCase):
         }
         for key, value in overrides.items():
             with (self.subTest(key=key),
-                  patch.object(runner, "resolve", return_value=Path("/fixture/modules")),
-                  patch.object(runner.subprocess, "check_output",
-                               return_value=json.dumps({"session-storage": STORAGE})),
                   patch.object(Path, "is_file", return_value=True)):
-                _, packages, reference, env = self.invoke([*scope, "--no-run"], {key: value})
+                single = "session-storage" if key in ("PROTEUS_MODULES_SOURCE", "PROTEUS_TEST_REFERENCE_MODULE") else None
+                _, packages, reference, env = self.invoke([*scope, "--no-run"], {key: value}, single=single)
                 self.assertEqual((packages, reference), (0, int(key != "PROTEUS_TEST_REFERENCE_MODULE")))
                 self.assertEqual(env[key], value)
                 self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
@@ -244,11 +220,7 @@ class ConformanceSelection(unittest.TestCase):
              "--", "--exact"],
             ["--test=config_profiles", "-pproteus-core", "--no-run", "--", "--list"],
         ):
-            with (self.subTest(args=args),
-                  patch.object(runner, "resolve",
-                               side_effect=AssertionError("unexpected module source resolution")),
-                  patch.object(runner.subprocess, "check_output",
-                               side_effect=AssertionError("unexpected fixture preparation"))):
+            with self.subTest(args=args):
                 command, packages, reference, env = self.invoke(args)
                 self.assertEqual(command, ["cargo", "test", "--locked", *args])
                 self.assertEqual((packages, reference), (0, 0))
@@ -305,11 +277,7 @@ class ConformanceSelection(unittest.TestCase):
             ["-pproteus-core", "--test=model_process", "--", "--nocapture"],
             ["-p", "proteus-core", "--test", "model_process", "config_profiles", "--", "--exact"],
         ):
-            with (self.subTest(args=args),
-                  patch.object(runner, "resolve",
-                               side_effect=AssertionError("unexpected module source resolution")),
-                  patch.object(runner.subprocess, "check_output",
-                               side_effect=AssertionError("unexpected Storage fixture build"))):
+            with self.subTest(args=args):
                 command, packages, reference, env = self.invoke(args)
                 self.assertEqual(command, ["cargo", "test", "--locked", *args])
                 self.assertEqual((packages, reference), (0, 0))
@@ -319,9 +287,7 @@ class ConformanceSelection(unittest.TestCase):
         pair = ["-p", "proteus-core", "--test=cli_dispatch", "--test=model_process"]
         for args in (pair, ["--test", "model_process", "--test", "cli_dispatch",
                           "--package=proteus-core", "--offline", "--", "--nocapture"]):
-            with (self.subTest(args=args),
-                  patch.object(runner, "resolve", side_effect=AssertionError("Modules checkout")),
-                  patch.object(runner.subprocess, "check_output", side_effect=AssertionError("Storage"))):
+            with self.subTest(args=args):
                 command, packages, reference, env = self.invoke(args)
                 self.assertEqual(command, ["cargo", "test", "--locked", *args])
                 self.assertEqual((packages, reference), (0, 0))
@@ -362,14 +328,11 @@ class ConformanceSelection(unittest.TestCase):
             ({"PROTEUS_TEST_REFERENCE_MODULE": "/fixture/reference"}, 1, 0),
         ):
             with (self.subTest(overrides=overrides),
-                  patch.object(runner, "resolve", return_value=Path("/fixture/modules")) as resolve,
-                  patch.object(runner.subprocess, "check_output",
-                               return_value=json.dumps({"session-storage": STORAGE})) as package,
                   patch.object(Path, "is_file", return_value=True)):
-                command, packages, reference, env = self.invoke(args, overrides)
+                single = "session-storage" if needs_storage else None
+                command, packages, reference, env = self.invoke(args, overrides, single=single)
                 self.assertEqual(command, ["cargo", "test", "--locked", *args])
                 self.assertEqual((packages, reference), (0, needs_reference))
-                self.assertEqual((resolve.call_count, package.call_count), (needs_storage, needs_storage))
                 self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
                 for key, value in overrides.items():
                     self.assertEqual(env[key], value)
@@ -405,23 +368,18 @@ class ConformanceSelection(unittest.TestCase):
                 self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
 
     def test_capability_environment_uses_only_the_skill_pack(self):
-        source = Path("/fixture/modules")
         fixture = {"skill-pack": "/fixture/bin/skill-pack"}
         for options in (["-p", "proteus-core", "--test", "capability_environment"],
                         ["--package=proteus-core", "--test=capability_environment",
                          "--offline", "--", "--nocapture"]):
-            with (self.subTest(options=options), patch.object(runner, "resolve", return_value=source),
-                  patch.object(runner.subprocess, "check_output", return_value=json.dumps(fixture)) as package):
-                command, packages, reference, env = self.invoke(options, {"PATH": "/original/bin"})
+            with self.subTest(options=options):
+                command, packages, reference, env = self.invoke(options, {"PATH": "/original/bin"}, single="skill-pack")
                 self.assertEqual(command, ["cargo", "test", "--locked", *options])
                 self.assertEqual((packages, reference), (0, 0))
                 self.assertEqual(json.loads(env["PROTEUS_TEST_MODULE_BINARIES"]), fixture)
                 self.assertEqual(env["PATH"], os.pathsep.join(["/fixture/bin", "/original/bin"]))
                 self.assertNotIn("PROTEUS_TEST_SESSION_STORAGE_MODULE", env)
                 self.assertNotIn("PROTEUS_TEST_REFERENCE_MODULE", env)
-                package.assert_called_once_with(
-                    [sys.executable, str(source / "package.py"), "--profile", "dev",
-                     "--package", "skill-pack", "--print-artifacts"], cwd=source, env=env, text=True)
 
     def test_capability_environment_mixed_and_override_scopes_keep_the_inventory(self):
         exact = ["-p", "proteus-core", "--test=capability_environment"]
@@ -444,10 +402,7 @@ class ConformanceSelection(unittest.TestCase):
     def test_named_inventory_does_not_consume_a_positional_filter(self):
         options = ["-p", "proteus-core", "--test", "permission_modes",
                    "config_profiles", "--", "--exact"]
-        with (patch.object(runner, "resolve", return_value=Path("/fixture/modules")),
-              patch.object(runner.subprocess, "check_output",
-                           return_value=json.dumps({"session-storage": STORAGE}))):
-            command, packages, reference, env = self.invoke(options)
+        command, packages, reference, env = self.invoke(options, single="session-storage")
         self.assertEqual(command, ["cargo", "test", "--locked", *options])
         self.assertEqual((packages, reference), (0, 1))
         self.assertNotIn("PROTEUS_TEST_MODULE_BINARIES", env)
@@ -458,22 +413,14 @@ class ConformanceSelection(unittest.TestCase):
             ["--bin=proteus", "--package=proteus-core", "--offline"],
             ["-pproteus-core", "--bin=proteus", "doctor", "--", "--nocapture"],
         ):
-            with (self.subTest(args=args),
-                  patch.object(runner, "resolve", return_value=Path("/fixture/modules")) as resolve,
-                  patch.object(runner.subprocess, "check_output",
-                               return_value=json.dumps({"session-storage": STORAGE})) as storage):
-                command, packages, reference, env = self.invoke(args, {"PATH": "/original/bin"})
+            with self.subTest(args=args):
+                command, packages, reference, env = self.invoke(args, {"PATH": "/original/bin"}, single="session-storage")
                 self.assertEqual(command, ["cargo", "test", "--locked", *args])
                 self.assertEqual((packages, reference), (0, 1))
                 self.assertEqual(env["PATH"], "/original/bin")
                 self.assertNotIn("PROTEUS_TEST_MODULE_BINARIES", env)
                 self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
                 self.assertEqual(env["PROTEUS_TEST_REFERENCE_MODULE"], "/fixture/reference")
-                resolve.assert_called_once_with("modules")
-                storage.assert_called_once()
-                self.assertEqual(storage.call_args.args[0][2:],
-                                 ["--profile", "dev", "--package", "session-storage",
-                                  "--print-artifacts"])
 
     def test_cli_binary_mixed_and_explicit_overrides_keep_inventory(self):
         scope = ["-p", "proteus-core", "--bin=proteus"]

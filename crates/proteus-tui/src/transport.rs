@@ -9,8 +9,7 @@ use hyper::{Request, body::Incoming, client::conn::http1};
 use hyper_util::rt::TokioIo;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use proteus_contracts::app_protocol::{
-    AppBootstrap, AppServerEvent, AppTranscriptCursor, AppTranscriptPage, StdioOutput,
-    StdioRequest,
+    AppBootstrap, AppServerEvent, AppTranscriptPage, StdioOutput, StdioRequest,
     config::ConfigSummary,
     http::{NewSessionRequest, ResumeSessionRequest, SessionOpened, SetSessionSettingRequest},
     settings::SessionSettingUpdate,
@@ -168,19 +167,19 @@ impl Client {
     pub async fn older(
         &self,
         dir: &Path,
-        cursor: &AppTranscriptCursor,
+        revision: &str,
+        before: usize,
     ) -> Result<AppTranscriptPage> {
         let path = format!(
-            "{}&revision={}&before={}&limit=100",
+            "{}&revision={}&before={before}&limit=100",
             route("/history/page", dir)?,
-            encode(&cursor.revision),
-            cursor.before
+            encode(revision)
         );
         let page: AppTranscriptPage = self.get(&path).await?;
         ensure!(
-            page.revision == cursor.revision
-                && page.start < cursor.before
-                && page.start.checked_add(page.messages.len()) == Some(cursor.before),
+            page.revision == revision
+                && page.start < before
+                && page.start.checked_add(page.messages.len()) == Some(before),
             "получена несогласованная страница истории"
         );
         Ok(page)

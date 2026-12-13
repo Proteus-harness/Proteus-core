@@ -3,12 +3,11 @@
 use crate::{
     events::{stable, tokens},
     history,
-    transcript::Transcript,
     transport::Client,
 };
 use anyhow::{Result, ensure};
 use proteus_contracts::app_protocol::{
-    AppContextMapSnapshot, AppSubagentSession, AppTranscriptCursor, AppTranscriptMessage,
+    AppContextMapSnapshot, AppSubagentSession, AppTranscriptMessage,
 };
 use serde_json::{Value, json};
 use std::{
@@ -153,24 +152,22 @@ impl Child {
             .unwrap_or(100)
             .clamp(1, 200);
         let dir = &self.bound.session_dir;
-        let page = api.latest(dir, limit).await?;
+        let mut page = api.latest(dir, limit).await?;
         let window = history::Window::new(qs, page.total, limit)?;
-        let mut rows = Transcript::default();
-        rows.cursor = Some(AppTranscriptCursor {
-            revision: page.revision,
-            before: page.start,
-            base: page.base,
-        });
-        rows.rows = page.messages;
-        rows.rows.truncate(window.end.saturating_sub(page.start));
-        let rows = window.load_older(api, dir, rows).await?;
-        Ok(Some(history::page(id, &rows, &model, window, links)))
+        let local = window.resident(page.start);
+        page.messages.truncate(local.end);
+        page.messages.drain(..local.start);
+        let rows = window
+            .load_older(api, dir, &page.revision, page.messages)
+            .await?;
+        Ok(Some(history::page(id, &rows, &model, window, true, links)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcript::Transcript;
     #[tokio::test]
     async fn reading_a_bound_child_only_uses_context_and_history_and_checks_identity() {
         use tokio::{

@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 
-from build_module import build, build_packages, resolve
+from build_module import build, build_packages
 from sources import ROOT
 
 
@@ -20,14 +20,6 @@ def test_env():
         values = [value for value in env.get(key, "").split(",") if value]
         env[key] = ",".join(dict.fromkeys([*values, "localhost", "127.0.0.1", "::1"]))
     return env
-
-
-def build_fixture_package(name, env):
-    source = resolve("modules")
-    return json.loads(subprocess.check_output(
-        [sys.executable, str(source / "package.py"), "--profile", "dev", "--package", name, "--print-artifacts"],
-        cwd=source, env=env, text=True,
-    ))
 
 
 def add_inventory(env, binaries):
@@ -168,7 +160,7 @@ def main(args):
         prepare_fixtures = False
     if selected_test == "capability_environment" and not has_fixture_overrides(env):
         # Its isolated HOME scenarios launch only the skill-pack process.
-        add_inventory(env, build_fixture_package("skill-pack", env))
+        add_inventory(env, build_packages(env=env, package="skill-pack"))
     elif prepare_fixtures:
         inventory_tests = {"config_profiles", "capability_environment", "module_swap"}
         if storage_pair:
@@ -191,7 +183,7 @@ def main(args):
             if "PROTEUS_TEST_MODULE_BINARIES" in env:
                 storage = json.loads(env["PROTEUS_TEST_MODULE_BINARIES"])["session-storage"]
             else:
-                storage = build_fixture_package("session-storage", env)["session-storage"]
+                storage = build_packages(env=env, package="session-storage")["session-storage"]
             env["PROTEUS_TEST_SESSION_STORAGE_MODULE"] = str(Path(storage).resolve())
         if env.get("PROTEUS_TEST_REFERENCE_MODULE"):
             path = Path(env["PROTEUS_TEST_REFERENCE_MODULE"]).resolve()

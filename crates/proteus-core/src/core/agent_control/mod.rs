@@ -27,7 +27,6 @@ use crate::contracts::{
 };
 
 use super::{AgentControlConfig, AgentControlSurface};
-use history::HistoryNotifier;
 use process::ProcessAgentControl;
 pub(crate) use process::{PROCESS_PEER_EVENTS_ENV, process_peer_observes};
 
@@ -70,10 +69,9 @@ impl AgentControlRuntime {
         let service = if config.roles.is_empty() {
             None
         } else {
-            let history_notifier = HistoryNotifier::new(collaboration::bind_history);
             Some(Arc::new(ProcessAgentControl::from_config(
                 config.clone(),
-                history_notifier,
+                collaboration::bind_history,
                 coordinator,
             )?) as Arc<dyn AgentControl>)
         };

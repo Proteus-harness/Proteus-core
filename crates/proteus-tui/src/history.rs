@@ -3,16 +3,11 @@
 use crate::{
     events::{error, stable, tokens},
     text::printable,
-    transcript::Transcript,
     transport::Client,
 };
 use proteus_contracts::app_protocol::{AppTranscriptMessage, AppTranscriptTool};
 use serde_json::{Value, json};
-use std::{collections::VecDeque, path::Path};
-
-pub fn total(rows: &Transcript) -> usize {
-    rows.cursor.as_ref().map_or(0, |c| c.before) + rows.rows.len()
-}
+use std::{collections::VecDeque, ops::Range, path::Path};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Window {
@@ -57,28 +52,29 @@ impl Window {
         })
     }
 
-    /// Only the response owns this cursor. Client::older checks the revision
-    /// and exact page boundary before we advance it. Grow at the front without
-    /// moving every newer row again for each page of a full export.
+    /// Intersection with the resident suffix, expressed in local row indices.
+    pub fn resident(self, base: usize) -> Range<usize> {
+        self.start.saturating_sub(base)..self.end.saturating_sub(base)
+    }
+
+    /// The response always owns a suffix of [start, end). Client::older
+    /// validates the revision and exact boundary before we prepend a page.
     pub async fn load_older(
         self,
         api: &Client,
         dir: &Path,
-        mut rows: Transcript,
-    ) -> anyhow::Result<Transcript> {
-        if let Some(cursor) = &mut rows.cursor {
-            cursor.before = cursor.before.min(self.end);
-            let mut messages = VecDeque::from(rows.rows);
-            while cursor.before > self.start {
-                let page = api.older(dir, cursor).await?;
-                cursor.before = page.start;
-                for row in page.messages.into_iter().rev() {
-                    messages.push_front(row);
-                }
+        revision: &str,
+        rows: Vec<AppTranscriptMessage>,
+    ) -> anyhow::Result<Vec<AppTranscriptMessage>> {
+        let mut rows = VecDeque::from(rows);
+        while rows.len() < self.end - self.start {
+            let before = self.end - rows.len();
+            let page = api.older(dir, revision, before).await?;
+            for row in page.messages.into_iter().rev().take(before - self.start) {
+                rows.push_front(row);
             }
-            rows.rows = messages.into();
         }
-        Ok(rows)
+        Ok(rows.into())
     }
 
     fn cursors(self) -> Value {
@@ -98,17 +94,15 @@ impl Window {
 
 pub fn page(
     sid: &str,
-    rows: &Transcript,
+    rows: &[AppTranscriptMessage],
     model: &Value,
     window: Window,
+    idle: bool,
     links: &crate::children::Children,
 ) -> Value {
-    let start = rows.cursor.as_ref().map_or(0, |c| c.before);
-    let end = window.end.min(total(rows));
-    let first = window.start.max(start);
-    let mut messages = Vec::with_capacity(end.saturating_sub(first));
-    for i in (first..end).rev() {
-        let row = &rows.rows[i - start];
+    let mut messages = Vec::with_capacity(rows.len());
+    for (offset, row) in rows.iter().enumerate().rev() {
+        let i = window.start + offset;
         let data = message(sid, i, row, model, links.project(sid, row));
         // A session can span days. OpenCode measures duration from the first
         // user prompt since the last idle marker. Keep markers tied to their
@@ -116,11 +110,8 @@ pub fn page(
         if !row.streaming
             && (row.turn_metrics.is_some()
                 || row.role == "assistant"
-                    && (rows
-                        .rows
-                        .get(i - start + 1)
-                        .is_some_and(|next| next.role == "user")
-                        || i + 1 == window.total && rows.activity.is_none()))
+                    && (rows.get(offset + 1).is_some_and(|next| next.role == "user")
+                        || i + 1 == window.total && idle))
         {
             let time = data["time"]["completed"]
                 .as_u64()
@@ -261,8 +252,11 @@ fn message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcript::Transcript;
     fn page(sid: &str, rows: &Transcript, model: &Value, window: Window) -> Value {
-        super::page(sid, rows, model, window, &Default::default())
+        let idle = rows.activity.is_none();
+        let rows = &rows.rows[window.resident(0)];
+        super::page(sid, rows, model, window, idle, &Default::default())
     }
     #[test]
     fn durable_child_links_are_available_in_history_without_exposing_paths() {
@@ -284,9 +278,10 @@ mod tests {
         let links = crate::children::Children::default();
         let result = super::page(
             "ses_parent",
-            &rows,
+            &rows.rows,
             &Value::Null,
             Window::new("", 1, 100).unwrap(),
+            true,
             &links,
         );
         let part = &result["data"][0]["content"][0];

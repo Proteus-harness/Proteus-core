@@ -32,23 +32,4 @@ impl HistoryRetention {
     }
 }
 
-type HistoryObserver = dyn Fn(SessionId, &AgentAddress, HistoryRetention) + Send + Sync;
-
-pub(super) struct HistoryNotifier(Arc<HistoryObserver>);
-
-impl HistoryNotifier {
-    pub(super) fn new(
-        observer: impl Fn(SessionId, &AgentAddress, HistoryRetention) + Send + Sync + 'static,
-    ) -> Self {
-        Self(Arc::new(observer))
-    }
-
-    pub(super) fn bind(
-        &self,
-        session_id: SessionId,
-        target: &AgentAddress,
-        history: HistoryRetention,
-    ) {
-        (self.0)(session_id, target, history);
-    }
-}
+pub(super) type HistoryNotifier = fn(SessionId, &AgentAddress, HistoryRetention);

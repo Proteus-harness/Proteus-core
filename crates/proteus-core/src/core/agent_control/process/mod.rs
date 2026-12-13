@@ -75,6 +75,7 @@ use turn::{ChildEventForwarder, PeerTurnContext, SourceCallBinding, TurnEnd, Tur
 pub(super) struct ProcessAgentControl {
     inner: Arc<RunnerInner>,
     coordinator: Option<TaskCoordinator>,
+    history_notifier: HistoryNotifier,
 }
 
 struct RunnerInner {
@@ -86,7 +87,6 @@ struct RunnerInner {
     cancel_grace: Duration,
     pool: StdMutex<ProcessPool>,
     pending: StdMutex<PendingChildren>,
-    history_notifier: HistoryNotifier,
     models: ModelChoices,
 }
 
@@ -146,6 +146,7 @@ impl ProcessAgentControl {
 
         Ok(Self {
             coordinator,
+            history_notifier,
             inner: Arc::new(RunnerInner {
                 profiles,
                 roles,
@@ -155,7 +156,6 @@ impl ProcessAgentControl {
                 cancel_grace: Duration::from_millis(parsed.cancel_grace_ms),
                 pool: StdMutex::new(ProcessPool::new(parsed.max_idle_processes)),
                 pending: StdMutex::new(PendingChildren::default()),
-                history_notifier,
                 models: ModelChoices {
                     presets: parsed.model_presets,
                     defaults: parsed.model_defaults,
@@ -589,11 +589,7 @@ impl AgentControl for ProcessAgentControl {
             prepared.child_thread_id,
         );
         if let Some(target) = agent_target.as_ref() {
-            self.inner.history_notifier.bind(
-                ctx.parent.session_id,
-                target,
-                prepared.history.clone(),
-            );
+            (self.history_notifier)(ctx.parent.session_id, target, prepared.history.clone());
         }
         // Admission has consumed the parent task and metadata. Only its cwd and
         // the child's own prompt cross into the detached turn.

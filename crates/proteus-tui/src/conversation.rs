@@ -339,27 +339,32 @@ impl Chat {
         self.state.lock().await.pending.list(kind)
     }
     async fn page(&self, qs: &str, limit: usize) -> Result<Value> {
-        // A Home jump may be millions of rows away. Address the immutable
-        // projection at the requested offset, keeping only this response
-        // window. Never hold the session mutex while reading disk or HTTP.
-        let (window, model, rows) = {
+        // Snapshot only this window and release the session before HTTP.
+        let (window, model, idle, revision, mut rows) = {
             let state = self.state.lock().await;
             let source = &state.transcript;
-            let window = history::Window::new(qs, history::total(source), limit)?;
-            let mut rows = Transcript::default();
-            let base = source.cursor.as_ref().map_or(0, |c| c.before);
-            rows.cursor = source.cursor.clone();
-            rows.activity = source.activity;
-            rows.rows
-                .extend_from_slice(&source.rows[..window.end.saturating_sub(base)]);
-            (window, catalog::selection(&state.config), rows)
+            let cursor = source.cursor.as_ref();
+            let base = cursor.map_or(0, |c| c.before);
+            let window = history::Window::new(qs, base + source.rows.len(), limit)?;
+            let revision = cursor
+                .filter(|_| window.start < base)
+                .map(|c| c.revision.clone());
+            let rows = source.rows[window.resident(base)].to_vec();
+            let model = catalog::selection(&state.config);
+            let idle = source.activity.is_none();
+            (window, model, idle, revision, rows)
         };
-        let rows = window.load_older(&self.api, &self.dir, rows).await?;
+        if let Some(revision) = revision {
+            rows = window
+                .load_older(&self.api, &self.dir, &revision, rows)
+                .await?;
+        }
         Ok(history::page(
             &self.output.id,
             &rows,
             &model,
             window,
+            idle,
             &self.output.children,
         ))
     }
