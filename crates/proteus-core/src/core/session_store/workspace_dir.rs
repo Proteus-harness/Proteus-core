@@ -1,8 +1,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-
-const ROOT_WORKSPACE_DIR: &str = "%2F";
+use proteus_session_semantics::workspace_name;
 
 pub fn encode_workspace_path(path: &Path) -> Result<String> {
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -10,54 +9,32 @@ pub fn encode_workspace_path(path: &Path) -> Result<String> {
         bail!("workspace path must be absolute: {}", path.display());
     }
 
-    let mut parts = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::RootDir => {}
-            Component::Normal(part) => {
-                let part = part.to_str().ok_or_else(|| {
-                    anyhow!(
-                        "workspace path contains a non-UTF-8 component: {}",
-                        path.display()
-                    )
-                })?;
-                parts.push(encode_workspace_component(part));
-            }
-            Component::CurDir => {}
-            Component::ParentDir | Component::Prefix(_) => {
-                bail!("unsupported workspace path: {}", path.display());
-            }
-        }
-    }
-
-    if parts.is_empty() {
-        Ok(ROOT_WORKSPACE_DIR.to_owned())
-    } else {
-        Ok(parts.join("|"))
-    }
+    let components = path.components().filter_map(|component| match component {
+        Component::RootDir | Component::CurDir => None,
+        Component::Normal(part) => Some(part.to_str().ok_or_else(|| {
+            anyhow!(
+                "workspace path contains a non-UTF-8 component: {}",
+                path.display()
+            )
+        })),
+        Component::ParentDir | Component::Prefix(_) => Some(Err(anyhow!(
+            "unsupported workspace path: {}",
+            path.display()
+        ))),
+    });
+    workspace_name::encode(components, path.as_os_str().len())
 }
 
 pub fn decode_workspace_path(encoded: &str) -> Result<PathBuf> {
-    let path = if encoded == ROOT_WORKSPACE_DIR {
-        PathBuf::from("/")
-    } else {
-        if encoded.is_empty() {
-            bail!("encoded workspace directory name must not be empty");
+    let mut path = PathBuf::from("/");
+    workspace_name::visit_components(encoded, |encoded_part, part| {
+        let mut components = Path::new(part).components();
+        if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
+            bail!("invalid encoded workspace path component {encoded_part:?}");
         }
-
-        let mut path = PathBuf::from("/");
-        for encoded_part in encoded.split('|') {
-            let part = decode_workspace_component(encoded_part)?;
-            let mut components = Path::new(&part).components();
-            if !matches!(components.next(), Some(Component::Normal(_)))
-                || components.next().is_some()
-            {
-                bail!("invalid encoded workspace path component {encoded_part:?}");
-            }
-            path.push(part);
-        }
-        path
-    };
+        path.push(part);
+        Ok(())
+    })?;
 
     let canonical = std::fs::canonicalize(&path)
         .with_context(|| format!("encoded workspace path does not exist: {}", path.display()))?;
@@ -69,65 +46,6 @@ pub fn decode_workspace_path(encoded: &str) -> Result<PathBuf> {
         );
     }
     Ok(canonical)
-}
-
-fn encode_workspace_component(input: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::new();
-    for ch in input.chars() {
-        if ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.') {
-            out.push(ch);
-        } else {
-            let mut bytes = [0_u8; 4];
-            for byte in ch.encode_utf8(&mut bytes).as_bytes() {
-                out.push('%');
-                out.push(HEX[(byte >> 4) as usize] as char);
-                out.push(HEX[(byte & 0x0f) as usize] as char);
-            }
-        }
-    }
-    out
-}
-
-fn decode_workspace_component(encoded: &str) -> Result<String> {
-    if encoded.is_empty() {
-        bail!("encoded workspace path contains an empty component");
-    }
-
-    let input = encoded.as_bytes();
-    let mut decoded = Vec::with_capacity(input.len());
-    let mut index = 0;
-    while index < input.len() {
-        if input[index] != b'%' {
-            decoded.push(input[index]);
-            index += 1;
-            continue;
-        }
-        if index + 2 >= input.len() {
-            bail!("invalid percent escape in workspace component {encoded:?}");
-        }
-        let high = decode_hex(input[index + 1])
-            .ok_or_else(|| anyhow!("invalid percent escape in workspace component {encoded:?}"))?;
-        let low = decode_hex(input[index + 2])
-            .ok_or_else(|| anyhow!("invalid percent escape in workspace component {encoded:?}"))?;
-        decoded.push((high << 4) | low);
-        index += 3;
-    }
-
-    let decoded = String::from_utf8(decoded)
-        .with_context(|| format!("workspace component is not valid UTF-8: {encoded:?}"))?;
-    if encode_workspace_component(&decoded) != encoded {
-        bail!("workspace component is not canonically encoded: {encoded:?}");
-    }
-    Ok(decoded)
-}
-
-fn decode_hex(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

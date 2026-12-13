@@ -122,24 +122,20 @@ async fn cold_store(root: &std::path::Path, workspace: &std::path::Path) -> Sess
 }
 
 async fn cached_runtime(store: SessionStore, config: &std::path::Path) -> AgentRuntime {
-    AgentRuntime::builder(AppConfig::default(), store.workspace_path().unwrap())
+    let runtime = AgentRuntime::builder(AppConfig::default(), store.workspace_path().unwrap())
         .with_config_path(Some(config))
         .with_module_catalog(test_catalog())
-        .resume_from_session_snapshot(
-            store,
-            ConversationSnapshot {
-                revision: 900,
-                messages: vec![CanonicalMessage::text(
-                    MessageRole::User,
-                    "incorrect cached context",
-                )],
-                model_context: Vec::new(),
-            },
-            new_thread_id(),
-            true,
-        )
+        .resume_from_session_view(store, 900, 1, new_thread_id())
         .build()
-        .unwrap()
+        .unwrap();
+    // Only this fixture has stale decoded messages alongside the display metadata.
+    let stale = CanonicalMessage::text(MessageRole::User, "incorrect cached context");
+    runtime.session.history.lock().await.push(stale);
+    runtime
+        .session
+        .history_resident
+        .store(true, Ordering::SeqCst);
+    runtime
 }
 
 #[tokio::test]

@@ -9,7 +9,7 @@ impl RemoteSessionStore {
         mut full_renderer: impl FnMut(
             &mut RemoteJournalSnapshot,
             &[ModelRequestUsage],
-        ) -> Result<Vec<AppTranscriptMessage>>,
+        ) -> Result<Transcript>,
         mut append_renderer: impl FnMut(
             &mut RemoteJournalSnapshot,
             &RemoteJournalCursor,
@@ -104,18 +104,7 @@ impl RemoteSessionStore {
         #[cfg(feature = "memory-diagnostics")]
         crate::memory_diagnostics::point("read_view.incremental.full_fallback", &[]);
         let transcript = full_renderer(&mut snapshot, &state.usage.requests)?;
-        let prefix = display_prefix(&mut snapshot, &state.conversation.messages, Vec::new())?;
-        let model = SessionReadModel {
-            summary: cache::summary(self, &state.conversation.messages)?,
-            conversation: ConversationSnapshot {
-                revision: state.conversation.revision.history_revision,
-                messages: state.conversation.messages,
-                model_context: state.conversation.model_context,
-            },
-            transcript,
-            usage: state.usage,
-            prefix: Some(prefix),
-        };
+        let model = SessionReadModel::from_rows(self, &mut snapshot, state, transcript)?;
         let (fallback, saved) = cache::save_owned_view(self, &source, model, Some(&cursor));
         if saved && let Some(view) = cache::load_published_view(self, &source) {
             return Ok(view);

@@ -464,18 +464,12 @@ impl RemoteSessionStore {
         entry: JournalEntry,
     ) -> Result<JournalRecord> {
         self.transaction(move |writer| {
-            Box::pin(async move {
-                writer
-                    .commit(
-                        StorageRecordAttribution {
-                            execution_id: None,
-                            thread_id: Some(thread_id),
-                            turn_id,
-                        },
-                        entry,
-                    )
-                    .await
-            })
+            let owner = StorageRecordAttribution {
+                execution_id: None,
+                thread_id: Some(thread_id),
+                turn_id,
+            };
+            Box::pin(writer.commit(owner, entry))
         })
         .await
     }
@@ -495,18 +489,12 @@ impl RemoteSessionStore {
             None => (None, None),
         };
         self.transaction(move |writer| {
-            Box::pin(async move {
-                writer
-                    .commit(
-                        StorageRecordAttribution {
-                            execution_id: Some(attribution.execution_id),
-                            thread_id,
-                            turn_id,
-                        },
-                        entry,
-                    )
-                    .await
-            })
+            let owner = StorageRecordAttribution {
+                execution_id: Some(attribution.execution_id),
+                thread_id,
+                turn_id,
+            };
+            Box::pin(writer.commit(owner, entry))
         })
         .await
     }

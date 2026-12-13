@@ -9,6 +9,8 @@ import signal
 import shutil
 import subprocess
 import time
+from contextlib import contextmanager
+from threading import Timer
 
 import adapters
 import open_code_native
@@ -33,12 +35,14 @@ def tree_manifest(root):
 
 
 def sandbox_command(command, mounts, workspace, runtime):
+    state = (['--dir', '/workspace', '--tmpfs', '/state', '--dir', '/state/home']
+             if workspace is None and runtime is None else
+             ['--bind', str(workspace), '/workspace', '--bind', str(runtime), '/state'])
     result = ['bwrap', '--die-with-parent', '--new-session', '--unshare-pid',
               '--ro-bind', '/usr', '/usr', '--ro-bind', '/etc', '/etc',
               '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib',
               '--symlink', 'usr/lib64', '/lib64', '--proc', '/proc', '--dev', '/dev',
-              '--tmpfs', '/tmp', '--bind', str(workspace), '/workspace',
-              '--bind', str(runtime), '/state', '--chdir', '/workspace',
+              '--tmpfs', '/tmp', *state, '--chdir', '/workspace',
               '--setenv', 'HOME', '/state/home', '--setenv', 'CODEX_HOME', '/state/home/.codex',
               '--setenv', 'PI_CODING_AGENT_DIR', '/state/home/.pi/agent',
               '--setenv', 'XDG_CONFIG_HOME', '/state/home/.config',
@@ -91,16 +95,18 @@ def remove_auth(runtime):
 
 def check_pipeline(report):
     metrics = report.get('metrics', {})
+    expected = report.get('expected_turns', 1)
     if report['agent'] == 'proteus':
         models = [json.loads(model)['model'] for model in metrics.get('model_refs', [])]
         efforts = [json.loads(effort).get('effort') for effort in metrics.get('reasoning_refs', [])]
-        settled = metrics.get('settlements') == [{'status':'success','error':None}] * report.get('expected_turns', 1)
+        settled = (metrics.get('settlements') == [{'status':'success','error':None}] * expected
+                   and metrics.get('observed_user_turns', expected) == expected)
         complete = metrics.get('model_requests', 0) == metrics.get('model_responses')
     else:
         models = metrics.get('models', [])
         efforts = metrics.get('reasoning_efforts', [])
         settled = metrics.get('settled', False)
-        complete = (successful_pi_generations(metrics.get('pi_outcome', {}), report.get('expected_turns', 1))
+        complete = (successful_pi_generations(metrics.get('pi_outcome', {}), expected)
                     if report['agent'] == 'pi' else not metrics.get('errors'))
     expected_model = report['model'].split('/', 1)[-1]
     report['model_verified'] = bool(models) and all(model == expected_model for model in models)
@@ -111,10 +117,83 @@ def check_pipeline(report):
     report['pipeline_ok'] = bool(report.get('returncode') == 0 and not report.get('timed_out')
                                  and settled and complete and not metrics.get('error')
                                  and report['model_verified'] and report['reasoning_verified']
-                                 and (report.get('expected_turns', 1) == 1 or report.get('continuity_verified')))
+                                 and (expected == 1 or report.get('continuity_verified')))
 
 
-def observed_session(agent, runtime):
+def audit_binary():
+    binary = Path(os.environ.get('PROTEUS_CODING_AUDIT',
+                  adapters.CORE/'target/release/examples/coding_session_audit')).expanduser().resolve()
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ValueError('run cargo build --locked --release -p proteus-core --example coding_session_audit first')
+    return binary
+
+
+@contextmanager
+def proteus_snapshot(mounts, *, isolate_network=True):
+    """Read one fixed prefix via selected storage. Raw records stay in a private pipe."""
+    # Empty home/workspace, no provider runtime. SQLite may need its own WAL sidecars.
+    selected = [mount for mount in mounts if mount[1] in
+                ('/runtime/bin', '/runtime/configs', '/runtime/sessions')]
+    command = sandbox_command(['/audit', '/runtime/configs/eval.json'],
+                              [*selected, (audit_binary(), '/audit')],
+                              None, None)
+    if isolate_network:
+        command.insert(1, '--unshare-net')
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, env={'PATH': '/usr/bin:/bin'}) as process:
+        deadline = Timer(120, process.kill)
+        deadline.start()
+        try:
+            line = process.stdout.readline()
+            if not line:
+                raise ValueError('Proteus audit failed: expected one valid root session in this workspace')
+            header = json.loads(line)
+            directory = Path(header['dir'])
+            if not directory.parts or directory.is_absolute() or '..' in directory.parts:
+                raise ValueError('invalid session directory in audit')
+            count = 0
+
+            def rows():
+                nonlocal count
+                for line in process.stdout:
+                    record = json.loads(line)
+                    entry = record.pop('entry')
+                    count += 1
+                    if record['session_id'] != header['session_id'] or record['session_seq'] != count:
+                        raise ValueError('inconsistent session audit stream')
+                    record['kind'] = entry['kind']
+                    yield record, entry['payload']
+
+            yield header, rows()
+            if count != header['records'] or process.wait():
+                raise ValueError('incomplete Proteus session audit')
+        finally:
+            deadline.cancel()
+            if process.poll() is None:
+                process.kill()
+
+
+def live_metrics(agent, output, mounts, *, isolate_network=True):
+    if agent != 'proteus':
+        return adapters.metrics(agent, output)
+    with proteus_snapshot(mounts, isolate_network=isolate_network) as snapshot:
+        return adapters.metrics(agent, output, snapshot=snapshot)
+
+
+def tool_evidence(mounts):
+    calls, results, settlements = [], [], []
+    with proteus_snapshot(mounts) as (_, rows):
+        for row, payload in rows:
+            if row['kind'] == 'tool_result_recorded':
+                results.append(payload['result'])
+            elif row['kind'] == 'tool_call_recorded' and payload['phase'].get('phase') == 'requested':
+                calls.append(payload)
+            elif row['kind'] == 'turn_settled':
+                settlements.append(payload)
+    return calls, results, settlements
+
+
+def observed_session(agent, runtime, metrics=None, previous=None):
     """Return a resume handle and count admitted user turns from durable state."""
     if agent == 'pi':
         paths = list((runtime/'pi-sessions').glob('*.jsonl'))
@@ -124,10 +203,9 @@ def observed_session(agent, runtime):
                         for row in rows)
             return '/state/pi-sessions/' + paths[0].name, turns
     elif agent == 'proteus':
-        paths = list((runtime/'sessions').rglob('journal.jsonl'))
-        if len(paths) == 1:
-            turns = sum(row.get('kind') == 'turn_opened' for row in adapters.json_lines(paths[0]))
-            return '/runtime/sessions/' + str(paths[0].parent.relative_to(runtime/'sessions')), turns
+        if previous is not None and previous['session_id'] != metrics['session_id']:
+            raise ValueError('follow-up session identity differs')
+        return metrics['resume_handle'], metrics['observed_user_turns']
     elif agent == 'opencode':
         path = runtime/'native/usage.json'
         if path.is_file():
@@ -143,6 +221,7 @@ def run_turns(args, inner, mounts, environment, report, prompts):
     started = time.monotonic()
     session = None
     report['turns'] = []
+    audit_seconds = 0
     for index, prompt in enumerate(prompts):
         command = list(inner)
         if index:
@@ -152,7 +231,7 @@ def run_turns(args, inner, mounts, environment, report, prompts):
             else:
                 flag = '--resume-session' if args.agent == 'proteus' else '--session'
                 command[-1:] = [flag, session, prompt]
-        remaining = args.timeout - (time.monotonic() - started)
+        remaining = args.timeout - (time.monotonic() - started - audit_seconds)
         if remaining <= 0:
             report.update(returncode=124, timed_out=True)
             break
@@ -161,15 +240,25 @@ def run_turns(args, inner, mounts, environment, report, prompts):
         receipt = {**status, 'number': index+1, 'prompt_sha256': hashlib.sha256(prompt.encode()).hexdigest()}
         report['turns'].append(receipt)
         report.update(status)
+        previous = None
+        if args.agent == 'proteus':
+            audit_start = time.monotonic()
+            previous = report.pop('metrics', None)
+            # The standalone audit inherits this runner's network mode. Restricted
+            # preflights and Polyglot always use a separate network namespace.
+            report['metrics'] = live_metrics(args.agent, args.output, mounts, isolate_network=False)
+            audit_seconds += time.monotonic() - audit_start
         if status['returncode'] or status['timed_out']:
             break
         if len(prompts) > 1:
-            handle, count = observed_session(args.agent, runtime)
+            handle, count = observed_session(args.agent, runtime, report.get('metrics'), previous)
             receipt.update(session=handle, observed_user_turns=count)
             if count != index+1 or (session is not None and session != handle):
                 raise ValueError('follow-up session identity or journal length differs')
             session = handle
-    report['wall_seconds'] = time.monotonic() - started
+    report['wall_seconds'] = time.monotonic() - started - audit_seconds
+    if args.agent == 'proteus':
+        report['audit_seconds'] = audit_seconds
     report['continuity_verified'] = bool(session and len(report['turns']) == len(prompts)
                                          and report['turns'][-1].get('observed_user_turns') == len(prompts))
 
@@ -197,6 +286,11 @@ def main():
         parser.error('case-dir requires prompt.txt and pristine repo/')
     if not 1 <= args.timeout <= 3600:
         parser.error('timeout must be 1..3600 seconds')
+    if args.agent == 'proteus' and not args.prepare_only:
+        try:
+            audit_hash = digest(audit_binary())
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
     if not shutil.which('bwrap'):
         parser.error('bubblewrap is required to contain native agent commands')
     default_binary = (adapters.CORE.parent/'Proteus-desktop/build/Proteus/bin/proteus'
@@ -241,6 +335,8 @@ def main():
               'fixture_files_sha256':before,'command':command,
               'environment_names':sorted(environment),'isolation':'bubblewrap-system-readonly-workspace-state-write',
               'auth_present':True,'prepared_only':args.prepare_only, 'expected_turns':len(prompts)}
+    if args.agent == 'proteus' and not args.prepare_only:
+        report['audit_sha256'] = audit_hash
     if len(prompts) > 1:
         report['prompt_sha256'] = hashlib.sha256(json.dumps(prompts, ensure_ascii=False).encode()).hexdigest()
     try:
@@ -257,10 +353,13 @@ def main():
                         open_code_native.save_usage(runtime/'native', database, after_logout=False)
                     except (OSError, ValueError, open_code_native.sqlite3.Error) as error:
                         report['partial_usage_error'] = str(error)
-            try:
-                report['metrics'] = adapters.metrics(args.agent,args.output)
-            except (ValueError,KeyError,OSError) as error:
-                report['metrics'] = {'error':str(error)}
+            if args.agent == 'proteus':
+                report.setdefault('metrics', {'error': report.get('pipeline_error', 'no session audit')})
+            else:
+                try:
+                    report['metrics'] = adapters.metrics(args.agent,args.output)
+                except (ValueError,KeyError,OSError) as error:
+                    report['metrics'] = {'error':str(error)}
             report['final_files_sha256'] = tree_manifest(workspace)
             check_pipeline(report)
     finally:

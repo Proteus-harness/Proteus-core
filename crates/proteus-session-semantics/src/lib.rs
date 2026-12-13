@@ -4,6 +4,7 @@ pub use proteus_contracts::{contracts, domain, model_standard};
 pub mod journal;
 pub mod model_context;
 pub mod session_preview;
+pub mod workspace_name;
 pub use journal::history_message_sha256;
 pub use journal::redaction::{
     contains_redacted_sensitive_value, redact_sensitive_values, redacted_history,

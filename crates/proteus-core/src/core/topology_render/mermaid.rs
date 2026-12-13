@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::fmt::{self, Write as _};
 
-use crate::core::TopologySnapshot;
+use crate::core::{SlotTopology, TopologySnapshot};
 
 use super::helpers::{mermaid_label, ordered_slots};
 
@@ -41,83 +41,63 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
     .expect("writing to String cannot fail");
     classes.push((config_id, "config"));
 
-    let mut pipeline_slots = Vec::new();
-    let mut backend_slots = Vec::new();
-    for slot in ordered_slots(snapshot) {
-        match slot.category.as_str() {
-            "orchestrator" | "pipeline" => pipeline_slots.push(slot),
-            "registry" => {}
-            _ => backend_slots.push(slot),
-        }
-    }
-
+    let mut slots = ordered_slots(snapshot);
+    slots.retain(|slot| slot.category != "registry");
+    slots.shrink_to_fit();
+    let pipeline =
+        |slot: &SlotTopology| matches!(slot.category.as_str(), "orchestrator" | "pipeline");
     out.push_str("    subgraph sg_pipeline[\"Turn pipeline\"]\n");
     out.push_str("        direction LR\n");
-    for slot in &pipeline_slots {
-        let id = ids.get(format!("slot:{}", slot.id));
-        let active = slot.active_module.as_deref().unwrap_or("missing");
-        writeln!(
-            out,
-            "        {id}[\"{}\"]",
-            quoted_node_label(&format!("{}<br/>{active}", slot.id))
-        )
-        .expect("writing to String cannot fail");
-        classes.push((
-            id,
-            if slot.active_module.is_some() {
-                "slot"
-            } else {
-                "missing"
-            },
-        ));
+    for slot in slots.iter().filter(|slot| pipeline(slot)) {
+        let class = if slot.active_module.is_some() {
+            "slot"
+        } else {
+            "missing"
+        };
+        classes.push((write_slot(&mut out, &mut ids, slot), class));
     }
     out.push_str("    end\n");
     classes.push((MermaidId::Static("sg_pipeline"), "zone"));
 
-    let (registered_tools, unregistered_tools): (Vec<_>, Vec<_>) =
-        snapshot.tools.iter().partition(|tool| tool.registered);
-    if !registered_tools.is_empty() {
-        ids.alias("tools", "sg_registry");
-        writeln!(
-            out,
-            "    subgraph sg_registry[\"ToolRegistry · {} registered\"]",
-            registered_tools.len()
-        )
-        .expect("writing to String cannot fail");
-        for tool in &registered_tools {
-            let id = ids.get(format!("tool:{}", tool.name));
-            writeln!(out, "        {id}[\"{}\"]", quoted_node_label(&tool.name))
-                .expect("writing to String cannot fail");
-            classes.push((id, if tool.enabled { "tool" } else { "tooldisabled" }));
+    let tools = &snapshot.tools;
+    let registered = tools.iter().filter(|tool| tool.registered).count();
+    for (zone, in_registry, count) in [
+        ("sg_registry", true, registered),
+        ("sg_disabled", false, tools.len() - registered),
+    ] {
+        if count == 0 {
+            continue;
         }
-        out.push_str("    end\n");
-        classes.push((MermaidId::Static("sg_registry"), "zone"));
-    }
-
-    if !unregistered_tools.is_empty() {
-        out.push_str("    subgraph sg_disabled[\"Provided · не в registry\"]\n");
-        for tool in &unregistered_tools {
-            let id = ids.get(format!("tool:{}", tool.name));
-            writeln!(out, "        {id}[\"{}\"]", quoted_node_label(&tool.name))
-                .expect("writing to String cannot fail");
-            classes.push((id, "tooldisabled"));
-        }
-        out.push_str("    end\n");
-        classes.push((MermaidId::Static("sg_disabled"), "zone"));
-    }
-
-    if !backend_slots.is_empty() {
-        out.push_str("    subgraph sg_backends[\"Backends / post-turn\"]\n");
-        for slot in &backend_slots {
-            let id = ids.get(format!("slot:{}", slot.id));
-            let active = slot.active_module.as_deref().unwrap_or("missing");
+        if in_registry {
+            ids.alias("tools", zone);
             writeln!(
                 out,
-                "        {id}[\"{}\"]",
-                quoted_node_label(&format!("{}<br/>{active}", slot.id))
+                "    subgraph {zone}[\"ToolRegistry · {count} registered\"]"
             )
             .expect("writing to String cannot fail");
-            classes.push((id, "backend"));
+        } else {
+            out.push_str("    subgraph sg_disabled[\"Provided · не в registry\"]\n");
+        }
+        for tool in tools.iter().filter(|tool| tool.registered == in_registry) {
+            let id = ids.get(format!("tool:{}", tool.name));
+            writeln!(out, "        {id}[\"{}\"]", quoted_node_label(&tool.name))
+                .expect("writing to String cannot fail");
+            let class = if in_registry && tool.enabled {
+                "tool"
+            } else {
+                "tooldisabled"
+            };
+            classes.push((id, class));
+        }
+        out.push_str("    end\n");
+        classes.push((MermaidId::Static(zone), "zone"));
+    }
+
+    let mut backends = slots.into_iter().filter(|slot| !pipeline(slot)).peekable();
+    if backends.peek().is_some() {
+        out.push_str("    subgraph sg_backends[\"Backends / post-turn\"]\n");
+        for slot in backends {
+            classes.push((write_slot(&mut out, &mut ids, slot), "backend"));
         }
         out.push_str("    end\n");
         classes.push((MermaidId::Static("sg_backends"), "zone"));
@@ -138,22 +118,23 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
         "selects modules",
     );
     for edge in &snapshot.edges {
-        match edge.kind.as_str() {
-            "runtime" => {
-                add_edge(
-                    &ids,
-                    &mut out,
-                    &mut edges,
-                    &edge.from,
-                    &edge.to,
-                    edge.label.as_deref().unwrap_or(""),
-                );
-            }
-            "uses" => add_edge(&ids, &mut out, &mut edges, &edge.from, &edge.to, "uses"),
-            _ => {}
-        }
+        let label = match edge.kind.as_str() {
+            "runtime" => edge.label.as_deref().unwrap_or(""),
+            "uses" => "uses",
+            _ => continue,
+        };
+        add_edge(&ids, &mut out, &mut edges, &edge.from, &edge.to, label);
     }
     out
+}
+
+fn write_slot(out: &mut String, ids: &mut MermaidIds, slot: &SlotTopology) -> MermaidId {
+    let id = ids.get(format!("slot:{}", slot.id));
+    let active = slot.active_module.as_deref().unwrap_or("missing");
+    let label = format!("{}<br/>{active}", slot.id);
+    writeln!(out, "        {id}[\"{}\"]", quoted_node_label(&label))
+        .expect("writing to String cannot fail");
+    id
 }
 
 type EdgeKey<'a> = (&'a str, &'a str, &'a str);

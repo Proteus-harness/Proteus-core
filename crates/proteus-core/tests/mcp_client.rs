@@ -572,7 +572,9 @@ async fn discovered_mcp_tool_preserves_approval_and_structured_result_in_cold_hi
         .insert("MCP_FIXTURE_CONTENT_MODE".into(), "structured_only".into());
     config.tools.mcp_servers.push(discovered_server);
     config.components.insert("test-model".into(), serde_json::from_value(json!({
-        "command": "python3", "args": ["-B", Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp_roundtrip_model.py")],
+        "command": "python3",
+        "args": ["-B", Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tool_roundtrip_model.py"),
+                 "fixture__echo"],
         "exports": {"model": {"fake": {}}}
     })).unwrap());
     config.module_config.get_mut("model").unwrap().insert("fake".into(), json!({

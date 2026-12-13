@@ -7,6 +7,7 @@ mod persistence;
 mod plugins;
 #[cfg(test)]
 mod tests;
+mod toml_fields;
 mod transaction;
 pub(super) use persistence::config_builder_target_path;
 #[cfg(test)]
@@ -162,6 +163,7 @@ impl AppServerHandle {
         request: proteus_contracts::app_protocol::http::SetConfigBuilderRequest,
         projected: impl Future<Output = T>,
     ) -> Result<T> {
+        let model_delta = persistence::model_settings_delta(&request);
         let proteus_contracts::app_protocol::http::SetConfigBuilderRequest {
             modules,
             hooks,
@@ -279,7 +281,14 @@ impl AppServerHandle {
         let assembly =
             prepare_assembly(next_config.clone(), &self.cwd, self.config_path.as_deref()).await?;
         self.publish_profile(assembly, permission_mode, || async {
-            persist_config_builder_with_components(&target, &next_config, &component_ids).await
+            persist_config_builder_with_components(
+                &target,
+                &next_config,
+                &component_ids,
+                model_edits.as_ref().and_then(|edits| edits.presets.as_ref()),
+                model_delta.as_deref(),
+            )
+            .await
         })
         .await?;
 

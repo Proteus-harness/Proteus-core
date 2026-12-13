@@ -7,7 +7,7 @@ use crate::core::{ModuleTopology, SlotTopology, ToolTopology, TopologyEdge, Topo
 
 use super::helpers::{
     active_module_source_in, finish_plain_text, module_candidates, ordered_slots, plain_text,
-    selected_module, write_ordered_hooks,
+    selected_module, write_config_and_hooks, write_profile, write_warnings,
 };
 
 pub fn render_topology_map(snapshot: &TopologySnapshot) -> String {
@@ -25,21 +25,9 @@ pub(super) fn write_topology_map<'a>(
     out: &mut String,
 ) {
     out.push_str("Proteus topology map\n");
-    writeln!(
-        out,
-        "profile: {} | mode: {} | epoch: {}",
-        plain_text(&snapshot.profile),
-        plain_text(&snapshot.permission_mode),
-        snapshot.module_epoch
-    )
-    .expect("writing to String cannot fail");
+    write_profile(out, snapshot);
     writeln!(out, "cwd: {}", plain_text(&snapshot.cwd)).expect("writing to String cannot fail");
-    if let Some(config_path) = &snapshot.config_path {
-        writeln!(out, "config: {}", plain_text(config_path))
-            .expect("writing to String cannot fail");
-    }
-
-    write_ordered_hooks(out, &snapshot.hooks);
+    write_config_and_hooks(out, snapshot);
     out.push_str("\nRuntime path\n");
     for slot in slots.iter().filter(|slot| slot.active_module.is_some()) {
         let active = slot.active_module.as_deref().unwrap_or("-");
@@ -121,20 +109,7 @@ pub(super) fn write_topology_map<'a>(
         }
     }
 
-    out.push_str("\nWarnings\n");
-    if snapshot.warnings.is_empty() {
-        out.push_str("  (none)\n");
-    } else {
-        for warning in &snapshot.warnings {
-            writeln!(
-                out,
-                "  - {}: {}",
-                plain_text(&warning.severity),
-                plain_text(&warning.message)
-            )
-            .expect("writing to String cannot fail");
-        }
-    }
+    write_warnings(out, snapshot);
 }
 
 fn write_module_alternatives(

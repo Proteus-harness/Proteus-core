@@ -7,8 +7,8 @@ mod config_schemas;
 use crate::{
     contracts::{
         AgentControl, AgentWorkflowContext, ApprovalPolicy, ContextBuilder, ConversationReader,
-        EventEmitter, ExecutionContext, Model, SessionStorage, ToolRegistry, UserInputTransport,
-        Workflow,
+        EventEmitter, ExecutionContext, Model, ModelCatalog, SessionStorage, ToolRegistry,
+        UserInputTransport, Workflow,
     },
     core::{
         AgentControlRuntime, AppConfig, AssemblyPlan, BoundModel, ModeAwarePolicy,
@@ -16,7 +16,7 @@ use crate::{
         PreparedAssembly,
     },
     domain::{ModelRef, ReasoningConfig, SessionId, ThreadId, TurnId},
-    process_adapters::{ProcessComponentLauncher, ProcessExportConfig},
+    process_adapters::{CatalogRead, ProcessComponentLauncher, ProcessExportConfig},
     stubs::{DenyAllPolicy, EmptyContextBuilder, NoWorkflow},
 };
 
@@ -112,14 +112,26 @@ impl RuntimeRegistry {
         }
     }
 
-    pub(crate) async fn model_catalog(&self) -> Result<Option<crate::contracts::ModelCatalog>> {
+    pub(crate) async fn model_catalog(&self) -> Result<Option<ModelCatalog>> {
+        self.active_model_catalog(CatalogRead::Refresh).await
+    }
+
+    pub(crate) async fn interactive_model_catalog(&self) -> Result<Option<ModelCatalog>> {
+        self.active_model_catalog(CatalogRead::Interactive).await
+    }
+
+    pub(crate) async fn discover_active_model_catalog(&self) -> Result<Option<ModelCatalog>> {
+        self.active_model_catalog(CatalogRead::Discover).await
+    }
+
+    async fn active_model_catalog(&self, mode: CatalogRead) -> Result<Option<ModelCatalog>> {
         if let Some(export) = self
             .model_config
             .as_ref()
             .and_then(|model| self.model_exports.get(&model.provider))
         {
             return export
-                .refresh_model_catalog(&self.cwd, self.runtime_config.model_timeout_ms)
+                .read_model_catalog(&self.cwd, self.runtime_config.model_timeout_ms, mode)
                 .await;
         }
         match &self.model_service {
@@ -128,51 +140,13 @@ impl RuntimeRegistry {
         }
     }
 
-    pub(crate) async fn interactive_model_catalog(
-        &self,
-    ) -> Result<Option<crate::contracts::ModelCatalog>> {
-        match self
-            .model_config
-            .as_ref()
-            .and_then(|model| self.model_exports.get(&model.provider))
-        {
-            Some(export) => {
-                export
-                    .interactive_model_catalog(&self.cwd, self.runtime_config.model_timeout_ms)
-                    .await
-            }
-            None => self.model_catalog().await,
-        }
-    }
-
-    pub(crate) async fn discover_active_model_catalog(
-        &self,
-    ) -> Result<Option<crate::contracts::ModelCatalog>> {
-        if let Some(export) = self
-            .model_config
-            .as_ref()
-            .and_then(|model| self.model_exports.get(&model.provider))
-        {
-            return export
-                .discover_model_catalog(&self.cwd, self.runtime_config.model_timeout_ms)
-                .await;
-        }
-        self.model_catalog().await
-    }
-
-    pub(crate) fn cached_model_catalog(
-        &self,
-        provider: &str,
-    ) -> Option<Option<Arc<crate::contracts::ModelCatalog>>> {
+    pub(crate) fn cached_model_catalog(&self, provider: &str) -> Option<Option<Arc<ModelCatalog>>> {
         self.model_exports
             .get(provider)?
             .cached_model_catalog(&self.cwd)
     }
 
-    pub(crate) fn model_catalog_for_display(
-        &self,
-        provider: &str,
-    ) -> Option<Option<crate::contracts::ModelCatalog>> {
+    pub(crate) fn model_catalog_for_display(&self, provider: &str) -> Option<Option<ModelCatalog>> {
         self.model_exports
             .get(provider)?
             .model_catalog_for_display(&self.cwd)
@@ -180,18 +154,12 @@ impl RuntimeRegistry {
 
     /// A choice the picker has already advertised remains usable while a
     /// refresh is pending. A miss still goes through ordinary discovery.
-    pub(crate) fn last_model_catalog(
-        &self,
-        provider: &str,
-    ) -> Option<crate::contracts::ModelCatalog> {
+    pub(crate) fn last_model_catalog(&self, provider: &str) -> Option<ModelCatalog> {
         self.last_shared_model_catalog(provider)
             .map(Arc::unwrap_or_clone)
     }
 
-    pub(crate) fn last_shared_model_catalog(
-        &self,
-        provider: &str,
-    ) -> Option<Arc<crate::contracts::ModelCatalog>> {
+    pub(crate) fn last_shared_model_catalog(&self, provider: &str) -> Option<Arc<ModelCatalog>> {
         self.model_exports
             .get(provider)?
             .last_model_catalog(&self.cwd)
@@ -207,8 +175,8 @@ impl RuntimeRegistry {
         &self,
         provider: &str,
         configured: bool,
-        known: impl FnOnce(&crate::contracts::ModelCatalog) -> bool,
-    ) -> Result<Option<Arc<crate::contracts::ModelCatalog>>> {
+        known: impl FnOnce(&ModelCatalog) -> bool,
+    ) -> Result<Option<Arc<ModelCatalog>>> {
         let catalog = self.last_shared_model_catalog(provider);
         // Configured models already have local capability checks. Discovery
         // can run independently of the first selection.
@@ -257,24 +225,32 @@ impl RuntimeRegistry {
     pub(crate) async fn refresh_inactive_model_catalog(
         &self,
         provider: &str,
-    ) -> Result<Option<crate::contracts::ModelCatalog>> {
+    ) -> Result<Option<ModelCatalog>> {
         let Some(export) = self.model_exports.get(provider) else {
             return Ok(None);
         };
         export
-            .refresh_model_catalog(&self.cwd, self.runtime_config.model_timeout_ms)
+            .read_model_catalog(
+                &self.cwd,
+                self.runtime_config.model_timeout_ms,
+                CatalogRead::Refresh,
+            )
             .await
     }
 
     pub(crate) async fn interactive_inactive_model_catalog(
         &self,
         provider: &str,
-    ) -> Result<Option<crate::contracts::ModelCatalog>> {
+    ) -> Result<Option<ModelCatalog>> {
         let Some(export) = self.model_exports.get(provider) else {
             return Ok(None);
         };
         export
-            .interactive_model_catalog(&self.cwd, self.runtime_config.model_timeout_ms)
+            .read_model_catalog(
+                &self.cwd,
+                self.runtime_config.model_timeout_ms,
+                CatalogRead::Interactive,
+            )
             .await
     }
 
@@ -441,10 +417,11 @@ impl RuntimeRegistry {
         for component in &catalog.components {
             component.release_discovery_brokers()?;
         }
+        let (components, unary, model_exports) = catalog.into_runtime_parts();
         Ok(Self {
-            components: catalog.components.into(),
-            unary: Arc::new(catalog.unary),
-            model_exports: Arc::new(catalog.model_exports),
+            components: components.into(),
+            unary: Arc::new(unary),
+            model_exports: Arc::new(model_exports),
             session_storage,
             hooks,
             hook_subscriptions: Arc::new(config.modules.hook_events.clone()),
@@ -514,8 +491,7 @@ impl RuntimeRegistry {
             origin,
             model_binding.tool_recorder(),
         )
-        .with_terminal_factory(model_binding.tool_terminal_factory())
-        .with_observer(model_binding.tool_observer());
+        .with_presentation(model_binding.tool_presentation());
         let tools = crate::core::BoundTools::new(
             selected_tools.clone(),
             policy.clone(),

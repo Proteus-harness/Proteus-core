@@ -3,7 +3,6 @@
 
 mod control;
 mod message;
-mod reservation;
 mod spec;
 
 #[cfg(test)]
@@ -63,24 +62,28 @@ pub(super) fn register_collaboration_tools(
         source.clone(),
         SpawnAgentTool::new(roles, timeout_ms, control.clone()),
     )?;
-    tools.register_with_source(
-        source.clone(),
-        ListAgentsTool::new(timeout_ms, control.clone()),
-    )?;
-    tools.register_with_source(
-        source.clone(),
-        WaitAgentTool::new(timeout_ms, control.clone()),
-    )?;
-    tools.register_with_source(
-        source.clone(),
-        InterruptAgentTool::new(timeout_ms, control.clone()),
-    )?;
-    tools.register_with_source(
-        source.clone(),
-        SendMessageTool::new(timeout_ms, control.clone()),
-    )?;
-    tools.register_with_source(source, FollowupTaskTool::new(timeout_ms, control))?;
+    let binding = ToolBinding::new(timeout_ms, control);
+    tools.register_with_source(source.clone(), ListAgentsTool(binding.clone()))?;
+    tools.register_with_source(source.clone(), WaitAgentTool(binding.clone()))?;
+    tools.register_with_source(source.clone(), InterruptAgentTool(binding.clone()))?;
+    tools.register_with_source(source.clone(), SendMessageTool(binding.clone()))?;
+    tools.register_with_source(source, FollowupTaskTool(binding))?;
     Ok(())
+}
+
+#[derive(Clone)]
+struct ToolBinding {
+    timeout_ms: u64,
+    control: CollaborationControl,
+}
+
+impl ToolBinding {
+    fn new(timeout_ms: u64, control: CollaborationControl) -> Self {
+        Self {
+            timeout_ms,
+            control,
+        }
+    }
 }
 
 struct SpawnAgentTool {
@@ -155,12 +158,9 @@ impl Tool for SpawnAgentTool {
             Ok(reservation) => reservation,
             Err(error) => return Ok(tool_error(call, "spawn_agent", error.to_string())),
         };
-        let mut launch = reservation::LaunchReservation::new(
-            self.control.clone(),
-            session_id,
-            reservation.path.clone(),
-            None,
-        );
+        let mut launch = self
+            .control
+            .guard_launch(session_id, &reservation.path, None);
         let mut request = AgentControlRequest::new(agent_type, message, parent_task)
             .with_description(task_name.to_owned())
             .with_metadata(json!({
@@ -176,8 +176,7 @@ impl Tool for SpawnAgentTool {
         let handle = match host.spawn_agent(request).await {
             Ok(handle) => handle,
             Err(error) => {
-                self.control
-                    .release_reservation(session_id, &reservation.path);
+                drop(launch);
                 return Ok(tool_error(call, "spawn_agent", format!("{error:#}")));
             }
         };
@@ -216,31 +215,19 @@ impl Tool for SpawnAgentTool {
     }
 }
 
-struct ListAgentsTool {
-    timeout_ms: u64,
-    control: CollaborationControl,
-}
-
-impl ListAgentsTool {
-    fn new(timeout_ms: u64, control: CollaborationControl) -> Self {
-        Self {
-            timeout_ms,
-            control,
-        }
-    }
-}
+struct ListAgentsTool(ToolBinding);
 
 #[async_trait]
 impl Tool for ListAgentsTool {
     fn spec(&self) -> ToolSpec {
-        list_spec(self.timeout_ms)
+        list_spec(self.0.timeout_ms)
     }
 
     async fn invoke(&self, call: &ToolCall, ctx: ToolContext) -> Result<ToolResult> {
         let host = host(&ctx)?;
         let session_id = session_id(&host)?;
         let prefix = optional_string(call, "path_prefix")?;
-        match self.control.list(session_id, prefix) {
+        match self.0.control.list(session_id, prefix) {
             Ok(agents) => Ok(json_result(
                 call,
                 "list_agents",
@@ -251,24 +238,12 @@ impl Tool for ListAgentsTool {
     }
 }
 
-struct WaitAgentTool {
-    timeout_ms: u64,
-    control: CollaborationControl,
-}
-
-impl WaitAgentTool {
-    fn new(timeout_ms: u64, control: CollaborationControl) -> Self {
-        Self {
-            timeout_ms,
-            control,
-        }
-    }
-}
+struct WaitAgentTool(ToolBinding);
 
 #[async_trait]
 impl Tool for WaitAgentTool {
     fn spec(&self) -> ToolSpec {
-        wait_spec(self.timeout_ms)
+        wait_spec(self.0.timeout_ms)
     }
 
     async fn invoke(&self, call: &ToolCall, ctx: ToolContext) -> Result<ToolResult> {
@@ -282,12 +257,12 @@ impl Tool for WaitAgentTool {
                 format!("timeout_ms must be <= {MAX_WAIT_MS}"),
             ));
         }
-        let notify = self.control.session_notify(session_id)?;
-        let completed = self.control.drain_completions(session_id)?;
+        let notify = self.0.control.session_notify(session_id)?;
+        let completed = self.0.control.drain_completions(session_id)?;
         let completed = if !completed.is_empty() || timeout_ms == 0 {
             completed
         } else {
-            let control = self.control.clone();
+            let control = self.0.control.clone();
             tokio::time::timeout(Duration::from_millis(timeout_ms), async move {
                 loop {
                     let notified = notify.notified();
@@ -318,31 +293,19 @@ impl Tool for WaitAgentTool {
     }
 }
 
-struct InterruptAgentTool {
-    timeout_ms: u64,
-    control: CollaborationControl,
-}
-
-impl InterruptAgentTool {
-    fn new(timeout_ms: u64, control: CollaborationControl) -> Self {
-        Self {
-            timeout_ms,
-            control,
-        }
-    }
-}
+struct InterruptAgentTool(ToolBinding);
 
 #[async_trait]
 impl Tool for InterruptAgentTool {
     fn spec(&self) -> ToolSpec {
-        interrupt_spec(self.timeout_ms)
+        interrupt_spec(self.0.timeout_ms)
     }
 
     async fn invoke(&self, call: &ToolCall, ctx: ToolContext) -> Result<ToolResult> {
         let host = host(&ctx)?;
         let session_id = session_id(&host)?;
         let target = required_string(call, "target")?;
-        let interrupt = match self.control.request_interrupt(session_id, target) {
+        let interrupt = match self.0.control.request_interrupt(session_id, target) {
             Ok(state) => state,
             Err(error) => return Ok(tool_error(call, "interrupt_agent", error.to_string())),
         };

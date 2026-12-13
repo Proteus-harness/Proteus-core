@@ -62,6 +62,20 @@ impl TurnHistoryRecorder {
         Ok(())
     }
 
+    // Observe only already delivered input: review must not admit queued messages.
+    pub(super) async fn normalize_candidate(
+        &self,
+        output: &mut crate::contracts::WorkflowOutput,
+    ) -> Result<()> {
+        let deliveries = match &self.steering {
+            Some(model) => model.delivery_records().await,
+            None => Default::default(),
+        };
+        self.validate_accepted_preparations(&output.compactions)?;
+        weave_deliveries_into_output(output, &deliveries)?;
+        Ok(())
+    }
+
     async fn normalize_progress(
         &self,
         history: &mut crate::contracts::WorkflowHistoryUpdate,
@@ -91,19 +105,6 @@ impl TurnHistoryRecorder {
             self.revision
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl crate::core::reviewed_workflow::CandidateHistoryNormalizer for TurnHistoryRecorder {
-    async fn normalize(&self, output: &mut crate::contracts::WorkflowOutput) -> Result<()> {
-        let deliveries = match &self.steering {
-            Some(model) => model.delivery_records().await,
-            None => Default::default(),
-        };
-        self.validate_accepted_preparations(&output.compactions)?;
-        weave_deliveries_into_output(output, &deliveries)?;
         Ok(())
     }
 }

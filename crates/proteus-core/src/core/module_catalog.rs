@@ -12,7 +12,11 @@ use crate::{
     contracts::{ApprovalPolicy, ContextBuilder, HookHandler, Model, SessionStorage, Workflow},
     core::{AppConfig, ModelConfig},
     domain::{ModuleKind, ModuleManifest, SlotId, slot},
-    process_adapters::{ProcessComponentLauncher, ProcessContextProvider, ProcessExportConfig},
+    process_adapters::{
+        ProcessApprovalPolicy, ProcessComponentLauncher, ProcessContextBuilder,
+        ProcessContextProvider, ProcessExportConfig, ProcessHookAdapter, ProcessModel,
+        ProcessSessionStorage, ProcessWorkflowAdapter,
+    },
 };
 
 /// The settings catalog describes tools; execution keeps the complete ToolSpec.
@@ -50,52 +54,42 @@ pub struct PolicyBuildContext<'a> {
     pub cwd: &'a Path,
 }
 
-pub struct ModelBuildContext<'a> {
-    pub config: &'a ModelConfig,
-    pub cwd: &'a Path,
-}
-
-// The catalog has a fixed set of host factory slots. The process implementations
-// remain independently selectable by ID, but each factory delivers its typed Arc.
-type ModuleBuilder<T> =
-    Box<dyn for<'a> Fn(&ModuleBuildContext<'a>) -> Result<Arc<T>> + Send + Sync>;
-
-enum ModuleFactory {
-    Model(Box<dyn for<'a> Fn(&ModelBuildContext<'a>) -> Result<Arc<dyn Model>> + Send + Sync>),
-    Hook(ModuleBuilder<dyn HookHandler>),
-    Context(ModuleBuilder<dyn ContextBuilder>),
-    Policy(
-        Box<
-            dyn for<'a> Fn(&PolicyBuildContext<'a>) -> Result<Arc<dyn ApprovalPolicy>>
-                + Send
-                + Sync,
-        >,
-    ),
-    SessionStorage(ModuleBuilder<dyn SessionStorage>),
-    Workflow(ModuleBuilder<dyn Workflow>),
-}
-
-impl ModuleFactory {
-    fn slot(&self) -> SlotId {
-        match self {
-            Self::Model(_) => slot::MODEL,
-            Self::Hook(_) => slot::HOOK,
-            Self::Context(_) => slot::CONTEXT,
-            Self::Policy(_) => slot::POLICY,
-            Self::SessionStorage(_) => slot::SESSION_STORAGE,
-            Self::Workflow(_) => slot::WORKFLOW,
-        }
-    }
+// Production entries are admitted exports. Only tests can inject local adapters.
+enum ModuleSource {
+    Process(ProcessExportConfig),
+    #[cfg(test)]
+    Context(Arc<dyn ContextBuilder>),
+    #[cfg(test)]
+    Policy(Arc<dyn ApprovalPolicy>),
+    #[cfg(test)]
+    Workflow(Arc<dyn Workflow>),
 }
 
 struct ModuleEntry {
     manifest: ModuleManifest,
-    factory: ModuleFactory,
+    source: ModuleSource,
+}
+
+impl ModuleEntry {
+    fn process(&self) -> Result<ProcessExportConfig> {
+        match &self.source {
+            ModuleSource::Process(export) => Ok(export.clone()),
+            #[cfg(test)]
+            _ => anyhow::bail!(
+                "module {} in slot {} has unexpected type",
+                self.manifest.id,
+                self.manifest.kind.as_str()
+            ),
+        }
+    }
 }
 
 /// Единый каталог реализаций модулей. Все host-defined slot'ы хранятся в
 /// одной карте, ключ — `(SlotId, module_id)`.
+#[derive(Default)]
 pub struct ModuleCatalog {
+    // Default for adapters built from this catalog, not subsequent discovery.
+    model_timeout_ms: u64,
     entries: HashMap<(SlotId, String), ModuleEntry>,
     process_tools: Vec<ProcessExportConfig>,
     process_context_providers: Vec<ProcessExportConfig>,
@@ -103,7 +97,6 @@ pub struct ModuleCatalog {
     pub(crate) domain_observers: HashMap<String, ProcessExportConfig>,
     pub(crate) agent_coordinators: HashMap<String, ProcessExportConfig>,
     pub(crate) components: Vec<Arc<ProcessComponentLauncher>>,
-    pub(crate) model_exports: HashMap<String, ProcessExportConfig>,
 }
 
 pub(super) fn standard_export_authority(
@@ -122,16 +115,7 @@ pub(super) fn standard_export_authority(
 
 impl ModuleCatalog {
     pub fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-            process_tools: Vec::new(),
-            process_context_providers: Vec::new(),
-            unary: Default::default(),
-            domain_observers: HashMap::new(),
-            agent_coordinators: HashMap::new(),
-            components: Vec::new(),
-            model_exports: HashMap::new(),
-        }
+        Self::default()
     }
 
     pub fn build_hooks(
@@ -141,10 +125,12 @@ impl ModuleCatalog {
     ) -> Result<Vec<(String, Arc<dyn HookHandler>)>> {
         ids.iter()
             .map(|id| {
-                let ModuleFactory::Hook(build) = self.factory(slot::HOOK, id)? else {
-                    return Err(factory_type_mismatch(slot::HOOK, id));
-                };
-                Ok((id.clone(), build(ctx)?))
+                let hook: Arc<dyn HookHandler> = Arc::new(ProcessHookAdapter::new(
+                    self.entry(slot::HOOK, id)?.process()?,
+                    ctx.cwd,
+                    ctx.config.runtime.workflow_timeout_ms,
+                )?);
+                Ok((id.clone(), hook))
             })
             .collect()
     }
@@ -159,15 +145,18 @@ impl ModuleCatalog {
         config: &AppConfig,
         families: &[&'static proteus_module_protocol::UnaryProcessContract],
     ) -> Result<Self> {
-        let mut catalog = Self::new();
+        let mut catalog = Self {
+            model_timeout_ms: config.runtime.model_timeout_ms,
+            ..Self::new()
+        };
         catalog.register_process_components(config, families)?;
         Ok(catalog)
     }
 
-    fn insert_entry(&mut self, module_id: &str, manifest: ModuleManifest, factory: ModuleFactory) {
+    fn insert_entry(&mut self, manifest: ModuleManifest, source: ModuleSource) {
         self.entries.insert(
-            (factory.slot(), module_id.to_owned()),
-            ModuleEntry { manifest, factory },
+            (manifest.kind.slot_id(), manifest.id.clone()),
+            ModuleEntry { manifest, source },
         );
     }
 
@@ -233,10 +222,9 @@ impl ModuleCatalog {
             .map(|entry| &entry.manifest)
     }
 
-    fn factory(&self, slot: SlotId, id: &str) -> Result<&ModuleFactory> {
+    fn entry(&self, slot: SlotId, id: &str) -> Result<&ModuleEntry> {
         self.entries
             .get(&(slot.clone(), id.to_owned()))
-            .map(|entry| &entry.factory)
             .ok_or_else(|| anyhow::anyhow!("unsupported {} module: {}", slot, id))
     }
 
@@ -245,14 +233,33 @@ impl ModuleCatalog {
         model_config: &ModelConfig,
         cwd: &Path,
     ) -> Result<Arc<dyn Model>> {
-        let provider = model_config.provider.as_str();
-        let ModuleFactory::Model(build) = self.factory(slot::MODEL, provider)? else {
-            return Err(factory_type_mismatch(slot::MODEL, provider));
-        };
-        build(&ModelBuildContext {
-            config: model_config,
+        Ok(Arc::new(ProcessModel::new(
+            self.entry(slot::MODEL, &model_config.provider)?.process()?,
             cwd,
-        })
+            model_config.stream,
+            self.model_timeout_ms,
+            model_config.model_ref(),
+        )?))
+    }
+
+    /// Once the selected adapters are built, keep every model route for discovery,
+    /// including exports without a profile. Drop unrelated descriptors.
+    pub(super) fn into_runtime_parts(
+        self,
+    ) -> (
+        Vec<Arc<ProcessComponentLauncher>>,
+        super::unary::UnaryExports,
+        HashMap<String, ProcessExportConfig>,
+    ) {
+        let models = self
+            .entries
+            .into_iter()
+            .filter_map(|((slot, id), entry)| match entry.source {
+                ModuleSource::Process(export) if slot == slot::MODEL => Some((id, export)),
+                _ => None,
+            })
+            .collect();
+        (self.components, self.unary, models)
     }
 
     pub(crate) fn build_context(
@@ -260,10 +267,16 @@ impl ModuleCatalog {
         module: &str,
         ctx: &ModuleBuildContext<'_>,
     ) -> Result<Arc<dyn ContextBuilder>> {
-        let ModuleFactory::Context(build) = self.factory(slot::CONTEXT, module)? else {
-            return Err(factory_type_mismatch(slot::CONTEXT, module));
-        };
-        build(ctx)
+        let entry = self.entry(slot::CONTEXT, module)?;
+        #[cfg(test)]
+        if let ModuleSource::Context(context) = &entry.source {
+            return Ok(Arc::clone(context));
+        }
+        Ok(Arc::new(ProcessContextBuilder::new(
+            entry.process()?,
+            ctx.cwd,
+            ctx.context_providers.to_vec(),
+        )?))
     }
 
     /// Build only the explicitly selected persistence service. This bootstrap
@@ -300,11 +313,10 @@ impl ModuleCatalog {
         module: &str,
         ctx: &ModuleBuildContext<'_>,
     ) -> Result<Arc<dyn SessionStorage>> {
-        let ModuleFactory::SessionStorage(build) = self.factory(slot::SESSION_STORAGE, module)?
-        else {
-            return Err(factory_type_mismatch(slot::SESSION_STORAGE, module));
-        };
-        build(ctx)
+        Ok(Arc::new(ProcessSessionStorage::new(
+            self.entry(slot::SESSION_STORAGE, module)?.process()?,
+            ctx.cwd,
+        )?))
     }
 
     pub(crate) fn build_policy(
@@ -312,10 +324,15 @@ impl ModuleCatalog {
         module: &str,
         ctx: &PolicyBuildContext<'_>,
     ) -> Result<Arc<dyn ApprovalPolicy>> {
-        let ModuleFactory::Policy(build) = self.factory(slot::POLICY, module)? else {
-            return Err(factory_type_mismatch(slot::POLICY, module));
-        };
-        build(ctx)
+        let entry = self.entry(slot::POLICY, module)?;
+        #[cfg(test)]
+        if let ModuleSource::Policy(policy) = &entry.source {
+            return Ok(Arc::clone(policy));
+        }
+        Ok(Arc::new(ProcessApprovalPolicy::new(
+            entry.process()?,
+            ctx.cwd,
+        )?))
     }
 
     pub(crate) fn build_workflow(
@@ -323,10 +340,16 @@ impl ModuleCatalog {
         module: &str,
         ctx: &ModuleBuildContext<'_>,
     ) -> Result<Arc<dyn Workflow>> {
-        let ModuleFactory::Workflow(build) = self.factory(slot::WORKFLOW, module)? else {
-            return Err(factory_type_mismatch(slot::WORKFLOW, module));
-        };
-        build(ctx)
+        let entry = self.entry(slot::WORKFLOW, module)?;
+        #[cfg(test)]
+        if let ModuleSource::Workflow(workflow) = &entry.source {
+            return Ok(Arc::clone(workflow));
+        }
+        Ok(Arc::new(ProcessWorkflowAdapter::new(
+            entry.process()?,
+            ctx.cwd,
+            ctx.config.runtime.workflow_timeout_ms,
+        )?))
     }
 }
 
@@ -340,42 +363,26 @@ fn sorted_manifests(items: impl Iterator<Item = ModuleManifest>) -> Vec<ModuleMa
     manifests
 }
 
-fn factory_type_mismatch(slot: SlotId, id: &str) -> anyhow::Error {
-    anyhow::anyhow!("module {} in slot {} has unexpected type", id, slot)
-}
-
-impl Default for ModuleCatalog {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 impl ModuleCatalog {
     pub(crate) fn register_test_context(&mut self, id: &str, module: Arc<dyn ContextBuilder>) {
-        let factory = move |_ctx: &ModuleBuildContext<'_>| Ok(Arc::clone(&module));
         self.insert_entry(
-            id,
             ModuleManifest::builtin(id, ModuleKind::Context, &["test_only"]),
-            ModuleFactory::Context(Box::new(factory)),
+            ModuleSource::Context(module),
         );
     }
 
     pub(crate) fn register_test_workflow(&mut self, id: &str, module: Arc<dyn Workflow>) {
-        let factory = move |_ctx: &ModuleBuildContext<'_>| Ok(Arc::clone(&module));
         self.insert_entry(
-            id,
             ModuleManifest::builtin(id, ModuleKind::Workflow, &["test_only"]),
-            ModuleFactory::Workflow(Box::new(factory)),
+            ModuleSource::Workflow(module),
         );
     }
 
     pub(crate) fn register_test_policy(&mut self, id: &str, module: Arc<dyn ApprovalPolicy>) {
-        let factory = move |_ctx: &PolicyBuildContext<'_>| Ok(Arc::clone(&module));
         self.insert_entry(
-            id,
             ModuleManifest::builtin(id, ModuleKind::Policy, &["test_only"]),
-            ModuleFactory::Policy(Box::new(factory)),
+            ModuleSource::Policy(module),
         );
     }
 }
@@ -385,33 +392,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn same_id_selects_the_factory_of_the_requested_slot() {
+    fn same_id_selects_the_implementation_of_the_requested_slot() {
         let mut catalog = ModuleCatalog::new();
         let id = "same-id";
-        catalog.insert_entry(
-            id,
-            ModuleManifest::builtin(id, ModuleKind::Context, &["test_only"]),
-            ModuleFactory::Context(Box::new(|_| anyhow::bail!("context fixture"))),
-        );
-        catalog.insert_entry(
-            id,
-            ModuleManifest::builtin(id, ModuleKind::Workflow, &["test_only"]),
-            ModuleFactory::Workflow(Box::new(|_| anyhow::bail!("workflow fixture"))),
-        );
+        let context: Arc<dyn ContextBuilder> = Arc::new(crate::stubs::EmptyContextBuilder);
+        let workflow: Arc<dyn Workflow> = Arc::new(crate::stubs::NoWorkflow);
+        catalog.register_test_context(id, context.clone());
+        catalog.register_test_workflow(id, workflow.clone());
         let config = AppConfig::default();
         let ctx = ModuleBuildContext {
             config: &config,
             cwd: Path::new("."),
             context_providers: &[],
         };
-        assert_eq!(
-            catalog.build_context(id, &ctx).err().unwrap().to_string(),
-            "context fixture"
-        );
-        assert_eq!(
-            catalog.build_workflow(id, &ctx).err().unwrap().to_string(),
-            "workflow fixture"
-        );
+        assert!(Arc::ptr_eq(
+            &catalog.build_context(id, &ctx).unwrap(),
+            &context
+        ));
+        assert!(Arc::ptr_eq(
+            &catalog.build_workflow(id, &ctx).unwrap(),
+            &workflow
+        ));
         assert!(
             catalog
                 .build_policy(id, &PolicyBuildContext { cwd: ctx.cwd })

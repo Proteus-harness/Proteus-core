@@ -5,8 +5,8 @@ use proteus_session_semantics::session_preview::TextPreview;
 use crate::domain::{Event, EventEnvelope, ThreadId, ToolCall, ToolResult};
 
 use super::transcript::{
-    AppTranscriptMessage, AppTranscriptSubagent, AppTranscriptTool, preview_rows, requested_tool,
-    tool_row,
+    AppTranscriptMessage, AppTranscriptSubagent, AppTranscriptTool, message_row, preview_rows,
+    requested_tool, tool_row,
 };
 
 mod text;
@@ -29,16 +29,8 @@ struct SubmittedInput {
 impl SubmittedInput {
     fn into_message(self, fallback_ms: Option<i64>) -> AppTranscriptMessage {
         AppTranscriptMessage {
-            turn_metrics: None,
-            timestamp_ms: self.timestamp_ms.or(fallback_ms),
             images: self.images,
-            message_id: None,
-            phase: None,
-            role: "user".to_owned(),
-            text: self.text,
-            tool: None,
-            subagent: None,
-            streaming: false,
+            ..message_row("user", self.text, self.timestamp_ms.or(fallback_ms))
         }
     }
 }
@@ -130,16 +122,9 @@ impl TurnProgress {
                 ..
             } => {
                 self.messages.push(AppTranscriptMessage {
-                    turn_metrics: None,
-                    timestamp_ms: Some(envelope.timestamp_ms),
-                    images: images.clone(),
                     message_id: Some(*message_id),
-                    phase: None,
-                    role: "user".to_owned(),
-                    text: text.clone(),
-                    tool: None,
-                    subagent: None,
-                    streaming: false,
+                    images: images.clone(),
+                    ..message_row("user", text.clone(), Some(envelope.timestamp_ms))
                 });
             }
             Event::ToolCallRequested {
@@ -180,14 +165,6 @@ impl TurnProgress {
                 child_thread_id,
             } => {
                 let message = || AppTranscriptMessage {
-                    turn_metrics: None,
-                    timestamp_ms: Some(envelope.timestamp_ms),
-                    images: Vec::new(),
-                    message_id: None,
-                    phase: None,
-                    role: "system".to_owned(),
-                    text: String::new(),
-                    tool: None,
                     subagent: Some(AppTranscriptSubagent {
                         child_thread_id: child_thread_id.to_string(),
                         session: None,
@@ -197,7 +174,7 @@ impl TurnProgress {
                         iterations: None,
                         tools: Vec::new(),
                     }),
-                    streaming: false,
+                    ..message_row("system", String::new(), Some(envelope.timestamp_ms))
                 };
                 if self.background_agent_parent_is_running(description.as_deref()) {
                     self.push_background_subagent(message);

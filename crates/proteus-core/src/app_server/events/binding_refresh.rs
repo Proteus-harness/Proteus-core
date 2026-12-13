@@ -65,24 +65,20 @@ mod tests {
 
 impl AppEventPublisher {
     pub(super) fn refresh_idle_child_binding(&self) {
-        self.0
-            .binding_refresh
-            .lock()
-            .expect("binding refresh lock")
-            .pending = true;
+        self.lock_binding_refresh().pending = true;
         self.drain_child_bindings();
     }
 
     pub(in crate::app_server) fn drain_child_bindings(&self) {
         {
-            let view = self.0.view.lock().expect("session view lock");
+            let view = self.lock_view();
             // The settlement projection can precede a late append. Retain the
             // request even while active and drain it on the idle publication.
             if view.run_is_active() {
                 return;
             }
         }
-        let mut refresh = self.0.binding_refresh.lock().expect("binding refresh lock");
+        let mut refresh = self.lock_binding_refresh();
         if !refresh.pending || refresh.running {
             return;
         }
@@ -92,12 +88,8 @@ impl AppEventPublisher {
         tokio::spawn(async move {
             loop {
                 let source = {
-                    let view = events.0.view.lock().expect("session view lock");
-                    let mut refresh = events
-                        .0
-                        .binding_refresh
-                        .lock()
-                        .expect("binding refresh lock");
+                    let view = events.lock_view();
+                    let mut refresh = events.lock_binding_refresh();
                     if view.run_is_active() || !refresh.pending {
                         refresh.running = false;
                         return;
@@ -125,12 +117,7 @@ impl AppEventPublisher {
                                 Ok(false) => {
                                     // A new admission may have overtaken this
                                     // blocking read. Its idle edge must retry.
-                                    events
-                                        .0
-                                        .binding_refresh
-                                        .lock()
-                                        .expect("binding refresh lock")
-                                        .pending = true;
+                                    events.lock_binding_refresh().pending = true;
                                 }
                                 Err(error) => {
                                     let _ = events.send(AppServerEvent::Error {
@@ -149,11 +136,7 @@ impl AppEventPublisher {
                         }
                     }
                 }
-                let mut refresh = events
-                    .0
-                    .binding_refresh
-                    .lock()
-                    .expect("binding refresh lock");
+                let mut refresh = events.lock_binding_refresh();
                 if !refresh.pending {
                     refresh.running = false;
                     return;

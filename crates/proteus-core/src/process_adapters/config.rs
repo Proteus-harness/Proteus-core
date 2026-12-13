@@ -365,11 +365,11 @@ impl ProcessComponentLauncher {
                 self.component_id()
             )
         })?;
-        let binding = self
+        let binding_index = self
             .binding
-            .export(&ProcessComponentExportRef::new(slot, module_id))
-            .cloned()
-            .map_err(|_| {
+            .admitted_exports()
+            .position(|(export, _)| export.slot == slot && export.module_id == module_id)
+            .ok_or_else(|| {
                 anyhow::anyhow!(
                     "component {:?} has no bound export {slot}/{module_id}",
                     self.component_id()
@@ -377,7 +377,7 @@ impl ProcessComponentLauncher {
             })?;
         Ok(ProcessExportConfig {
             launcher: Arc::clone(self),
-            binding,
+            binding_index,
             timeout_ms: launch.timeout_ms,
         })
     }
@@ -515,7 +515,8 @@ impl ProcessComponentLauncher {
 #[derive(Debug, Clone)]
 pub(crate) struct ProcessExportConfig {
     launcher: Arc<ProcessComponentLauncher>,
-    binding: ProcessExportBinding,
+    // Index into this launcher's immutable binding, not the sorted config.
+    binding_index: usize,
     timeout_ms: Option<u64>,
 }
 
@@ -528,21 +529,24 @@ impl ProcessExportConfig {
     }
 
     pub(crate) fn authority(&self) -> Result<proteus_module_protocol::ProcessContractAuthority> {
-        self.launcher.binding.authority(&self.binding.export_ref())
+        self.launcher
+            .binding
+            .authority(&self.binding().export_ref())
     }
 
     pub(crate) fn execution_key(&self, workspace: &Path) -> Result<[u8; 32]> {
         let launch = &self.launcher.config;
         let spec = launch.process_spec(workspace)?;
+        let binding = self.binding();
         let bytes = serde_json::to_vec(&(
             workspace,
             &spec.cwd,
             self.component_id(),
             launch.execution_identity(),
             spec.resolved_environment()?,
-            self.module_id(),
-            &self.binding.contract_version,
-            &self.binding.module_config,
+            binding.module_id.as_str(),
+            &binding.contract_version,
+            &binding.module_config,
         ))?;
         Ok(ring::digest::digest(&ring::digest::SHA256, &bytes)
             .as_ref()
@@ -559,11 +563,11 @@ impl ProcessExportConfig {
     }
 
     pub(crate) fn module_id(&self) -> &str {
-        &self.binding.module_id
+        &self.binding().module_id
     }
 
     pub(crate) fn slot(&self) -> &str {
-        &self.binding.slot
+        &self.binding().slot
     }
 
     pub(crate) fn timeout(&self, default_timeout_ms: u64) -> Duration {
@@ -592,7 +596,7 @@ impl ProcessExportConfig {
     }
 
     pub(crate) fn binding(&self) -> &ProcessExportBinding {
-        &self.binding
+        &self.launcher.binding.exports()[self.binding_index]
     }
 
     pub(crate) fn connect(&self, workspace: &Path) -> Result<Arc<ComponentBroker>> {
@@ -667,8 +671,13 @@ mod tests {
         let exact = ProcessComponentLauncher::new(config.clone(), build_binding(&["two", "one"]))
             .expect("binding order does not affect the configured export set");
         assert_eq!(exact.component_id(), "probe");
-        for id in ["one", "two"] {
-            assert_eq!(exact.export("policy", id).unwrap().module_id(), id);
+        for (index, id) in ["two", "one"].into_iter().enumerate() {
+            let export = exact.export("policy", id).unwrap();
+            assert_eq!(export.module_id(), id);
+            assert!(std::ptr::eq(
+                export.clone().binding(),
+                &exact.binding.exports()[index]
+            ));
         }
         for (ids, expected) in [
             (&["one"][..], "has no bound export policy/two"),

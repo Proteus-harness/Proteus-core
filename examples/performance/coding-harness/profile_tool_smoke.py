@@ -100,6 +100,7 @@ def run_profile(root, prefix, profile, timeout):
                            reasoning='high', binary=prefix/'bin/proteus', base_config=base,
                            timeout=timeout, disable_subagents=True, auth_file=None, case_dir=case)
     try:
+        runner.audit_binary()
         inner, mounts = adapters.prepare(args, runtime)
         runner.remove_auth(runtime)
         config = runtime/'configs/eval.json'
@@ -133,12 +134,7 @@ def run_profile(root, prefix, profile, timeout):
         command = runner.sandbox_command(inner, mounts, workspace, runtime)
         command.insert(1, '--unshare-net')
         status = runner.execute(command, output, timeout, {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
-        records = [json.loads(line) for path in (runtime/'sessions').rglob('journal.jsonl')
-                   for line in path.read_text().splitlines()]
-        results = [row['payload']['value']['result'] for row in records if row['kind'] == 'tool_result_recorded']
-        requested = [row['payload']['value'] for row in records if row['kind'] == 'tool_call_recorded'
-                     and row['payload']['value']['phase'].get('phase') == 'requested']
-        settled = [row['payload']['value'] for row in records if row['kind'] == 'turn_settled']
+        requested, results, settled = runner.tool_evidence(mounts)
         proof = workspace/'proof.txt'
         expected_ids = set(CALL_IDS)
         okay = (status['returncode'] == 0 and not status['timed_out']

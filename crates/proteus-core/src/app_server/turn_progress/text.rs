@@ -1,5 +1,5 @@
 //! Separate answer and readable reasoning rows retain the same canonical item id.
-use super::{AppTranscriptMessage, TurnProgress};
+use super::{AppTranscriptMessage, TurnProgress, message_row};
 
 // Completion replaces (rather than extends) the streamed value. Reuse its
 // existing allocation when possible, but don't retain slack from the stream.
@@ -71,16 +71,10 @@ impl TurnProgress {
             self.note_streaming(self.messages.len());
         }
         self.messages.push(AppTranscriptMessage {
-            turn_metrics: None,
-            timestamp_ms: Some(timestamp_ms),
-            images: Vec::new(),
             message_id: Some(message_id),
             phase,
-            role: "assistant".to_owned(),
-            text: text.to_owned(),
-            tool: None,
-            subagent: None,
             streaming: !completed,
+            ..message_row("assistant", text.to_owned(), Some(timestamp_ms))
         });
     }
 
@@ -144,16 +138,9 @@ impl TurnProgress {
         self.messages.insert(
             index,
             AppTranscriptMessage {
-                turn_metrics: None,
-                timestamp_ms: Some(timestamp_ms),
-                images: Vec::new(),
                 message_id: Some(message_id),
-                phase: None,
-                role: "reasoning".to_owned(),
-                text: text.to_owned(),
-                tool: None,
-                subagent: None,
                 streaming: offset.is_some(),
+                ..message_row("reasoning", text.to_owned(), Some(timestamp_ms))
             },
         );
     }

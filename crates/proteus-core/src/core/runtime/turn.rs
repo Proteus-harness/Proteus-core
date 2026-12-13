@@ -144,7 +144,7 @@ impl AgentRuntime {
     where
         F: std::future::Future<Output = ()>,
     {
-        let mut reservation_guard = self.session.steering.run_guard();
+        let reservation_guard = self.session.steering.run_guard();
         let store = self
             .session
             .session_store
@@ -177,29 +177,29 @@ impl AgentRuntime {
                         followup.intent = intent;
                         reserved = followup;
                     }
-                    RootTurnSettlement::Complete(finalization) => {
-                        return Ok((output, finalization));
+                    RootTurnSettlement::Complete(gate) => {
+                        return Ok((output, gate));
                     }
                 }
             }
         }
         .await;
 
-        let (result, finalization) = match settled {
-            Ok((output, finalization)) => (Ok(output), finalization),
+        let (result, gate) = match settled {
+            Ok((output, gate)) => (Ok(output), gate),
             Err(error) => {
-                let finalization = self.session.steering.finalization_guard().await;
-                (Err(error), finalization)
+                let gate = self.session.steering.lock_finalization().await;
+                (Err(error), gate)
             }
         };
-        reservation_guard.disarm();
+        // Locals drop in reverse order if this future is aborted during cleanup.
+        let mut reservation = Some(reservation_guard);
         if let Err(error) = &result
             && turn_settlement_status(error, cancellation.is_cancelled())
                 == crate::core::TurnSettlementStatus::Canceled
         {
-            finalization.retain_undelivered();
-            // Durable settlement is complete. Display capture and cache
-            // cleanup can still take time on a long journal.
+            // Return drafts before publishing cancellation, but keep the gate.
+            drop(reservation.take());
             on_canceled(error).await;
         }
         if !capture_display {
@@ -207,7 +207,8 @@ impl AgentRuntime {
         }
         ReservedRunCompletion {
             result,
-            _finalization: finalization,
+            _reservation: reservation,
+            _gate: gate,
         }
     }
 
@@ -450,12 +451,13 @@ impl AgentRuntime {
         workflow_context.history_recorder = checkpoint_recorder.clone();
         workflow_context.tool_recorder = checkpoint_recorder.clone();
         let workflow_timeout_ms = snapshot.runtime.registry.runtime_config.workflow_timeout_ms;
-        let workflow = crate::core::reviewed_workflow::run(
+        // Give the workflow its own history before starting the timeout.
+        let workflow = super::reviewed_workflow::run(
             snapshot.runtime.registry.workflow.as_ref(),
             task,
-            &checkpoint_recorder.initial_history,
+            checkpoint_recorder.initial_history.clone(),
             workflow_context,
-            Some(checkpoint_recorder.as_ref()),
+            &checkpoint_recorder,
         );
         let workflow_result = if workflow_timeout_ms == 0 {
             workflow.await

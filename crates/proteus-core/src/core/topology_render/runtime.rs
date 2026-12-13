@@ -3,7 +3,8 @@ use std::fmt::Write as _;
 use crate::core::{ToolTopology, TopologySnapshot};
 
 use super::helpers::{
-    finish_plain_text, mermaid_label, plain_text, selected_module, write_ordered_hooks,
+    finish_plain_text, mermaid_label, plain_text, selected_module, write_config_and_hooks,
+    write_profile, write_warnings,
 };
 
 pub fn render_topology_runtime_path(snapshot: &TopologySnapshot) -> String {
@@ -14,14 +15,7 @@ pub fn render_topology_runtime_path(snapshot: &TopologySnapshot) -> String {
 
 pub(super) fn write_topology_runtime_path(snapshot: &TopologySnapshot, out: &mut String) {
     out.push_str("Proteus runtime path\n");
-    writeln!(
-        out,
-        "profile: {} | mode: {} | epoch: {}",
-        plain_text(&snapshot.profile),
-        plain_text(&snapshot.permission_mode),
-        snapshot.module_epoch
-    )
-    .expect("writing to String cannot fail");
+    write_profile(out, snapshot);
     if let Some(model) = &snapshot.model {
         writeln!(
             out,
@@ -31,12 +25,7 @@ pub(super) fn write_topology_runtime_path(snapshot: &TopologySnapshot, out: &mut
         )
         .expect("writing to String cannot fail");
     }
-    if let Some(config_path) = &snapshot.config_path {
-        writeln!(out, "config: {}", plain_text(config_path))
-            .expect("writing to String cannot fail");
-    }
-
-    write_ordered_hooks(out, &snapshot.hooks);
+    write_config_and_hooks(out, snapshot);
     out.push_str("\nActive product path\n");
     render_runtime_slot(snapshot, "workflow", "turn loop", out);
     render_runtime_slot(snapshot, "context", "context build", out);
@@ -50,16 +39,7 @@ pub(super) fn write_topology_runtime_path(snapshot: &TopologySnapshot, out: &mut
     .expect("writing to String cannot fail");
 
     if !snapshot.warnings.is_empty() {
-        out.push_str("\nWarnings\n");
-        for warning in &snapshot.warnings {
-            writeln!(
-                out,
-                "  - {}: {}",
-                plain_text(&warning.severity),
-                plain_text(&warning.message)
-            )
-            .expect("writing to String cannot fail");
-        }
+        write_warnings(out, snapshot);
     }
 }
 

@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     fmt::Write as _,
     fs,
     path::{Path, PathBuf},
@@ -10,35 +11,31 @@ use proteus_core::core::AppConfig;
 const CODING_PROFILE_CONFIG: &str =
     include_str!("../../../examples/configs/proteus.coding.example.toml");
 const CODEX_PROFILE_CONFIG: &str = include_str!("../../../configs/fragments/codex-profile.toml");
-const CODEX_RUNTIME_CONFIG: &str = include_str!("../../../configs/fragments/codex-runtime.toml");
-const CODEX_BEHAVIOR_CONFIG: &str = include_str!("../../../configs/fragments/codex-behavior.toml");
-const CODEX_COMPONENTS_CONFIG: &str =
-    include_str!("../../../configs/fragments/codex-components.toml");
-const CODEX_PEER_RUNTIME_CONFIG: &str =
-    include_str!("../../../configs/fragments/codex-peer-runtime.toml");
-const CODEX_EXPLORE_PEER_CONFIG: &str =
-    include_str!("../../../configs/fragments/codex-explore-peer.toml");
-const CODEX_CODER_PEER_CONFIG: &str =
-    include_str!("../../../configs/fragments/codex-coder-peer.toml");
 const PROVIDER_PROFILE_CONFIG: &str =
     include_str!("../../../configs/proteus.provider.example.toml");
 const SAFE_PROFILE_CONFIG: &str = include_str!("../../../examples/configs/proteus.example.toml");
-const DIRECT_PATCH_PROMPT: &str = include_str!("../../../configs/prompts/direct-patch.md");
-const DIRECT_PATCH_PROMPT_FILE: &str = "prompts/direct-patch.md";
-const CODEX_DEFAULT_PROMPT: &str = include_str!("../../../configs/prompts/codex-default.md");
-const CODEX_EXPLORE_PROMPT: &str = include_str!("../../../configs/prompts/codex-explore.md");
-const CODEX_CODER_PROMPT: &str = include_str!("../../../configs/prompts/codex-coder.md");
-/// Относительный путь совпадает с `file` в codex-конфиге: резолвится от
-/// каталога config-файла.
-const CODEX_PROMPT_FILE: &str = "prompts/codex-default.md";
-const CODEX_EXPLORE_PROMPT_FILE: &str = "prompts/codex-explore.md";
-const CODEX_CODER_PROMPT_FILE: &str = "prompts/codex-coder.md";
-const CODEX_RUNTIME_FILE: &str = "fragments/codex-runtime.toml";
-const CODEX_BEHAVIOR_FILE: &str = "fragments/codex-behavior.toml";
-const CODEX_COMPONENTS_FILE: &str = "fragments/codex-components.toml";
-const CODEX_PEER_RUNTIME_FILE: &str = "fragments/codex-peer-runtime.toml";
-const CODEX_EXPLORE_PEER_FILE: &str = "fragments/codex-explore-peer.toml";
-const CODEX_CODER_PEER_FILE: &str = "fragments/codex-coder-peer.toml";
+
+struct SupportFile {
+    path: &'static str,
+    body: Cow<'static, str>,
+}
+
+// Один относительный путь и для встроенного шаблона, и для его копии рядом с профилем.
+macro_rules! bundled {
+    ($path:literal) => {
+        SupportFile {
+            path: $path,
+            body: Cow::Borrowed(include_str!(concat!("../../../configs/", $path))),
+        }
+    };
+}
+
+const DIRECT_PATCH: SupportFile = bundled!("prompts/direct-patch.md");
+const CODEX_RUNTIME: SupportFile = bundled!("fragments/codex-runtime.toml");
+const CODEX_BEHAVIOR: SupportFile = bundled!("fragments/codex-behavior.toml");
+const CODEX_PEER_RUNTIME: SupportFile = bundled!("fragments/codex-peer-runtime.toml");
+const CODEX_EXPLORE_PEER: SupportFile = bundled!("fragments/codex-explore-peer.toml");
+const CODEX_CODER_PEER: SupportFile = bundled!("fragments/codex-coder-peer.toml");
 const CODEX_EXPLORE_CONFIG_FILE: &str = "codex-explore.config.toml";
 const CODEX_CODER_CONFIG_FILE: &str = "codex-coder.config.toml";
 pub(crate) const INIT_CONFIG_FILE: &str = "config.toml";
@@ -61,80 +58,61 @@ impl InitProfile {
         }
     }
 
-    fn config_body(self) -> &'static str {
-        match self {
-            Self::Coding | Self::Full => CODING_PROFILE_CONFIG,
-            Self::Codex => CODEX_PROFILE_CONFIG,
-            Self::Safe => SAFE_PROFILE_CONFIG,
-        }
-    }
-
     fn config_body_for_init(self) -> String {
         match self {
             Self::Coding | Self::Full => {
-                let profile_body = strip_profile_include(self.config_body())
+                let profile_body = strip_profile_include(CODING_PROFILE_CONFIG)
                     .trim_start()
-                    .replace(
-                        "../../configs/prompts/direct-patch.md",
-                        DIRECT_PATCH_PROMPT_FILE,
-                    );
+                    .replace("../../configs/prompts/direct-patch.md", DIRECT_PATCH.path);
                 format!("{}\n\n{}", PROVIDER_PROFILE_CONFIG.trim_end(), profile_body)
             }
             Self::Codex => format!(
-                "include = \"{CODEX_RUNTIME_FILE}\"\n\n{}\n\n{}",
+                "include = \"{}\"\n\n{}\n\n{}",
+                CODEX_RUNTIME.path,
                 PROVIDER_PROFILE_CONFIG.trim_end(),
                 CODEX_PROFILE_CONFIG.trim_start()
             ),
-            Self::Safe => self.config_body().to_owned(),
+            Self::Safe => SAFE_PROFILE_CONFIG.to_owned(),
         }
     }
 
     /// Файлы, на которые ссылается config profile; кладутся рядом с ним.
-    fn support_files(self, config_dir: &Path) -> Result<Vec<(&'static str, String)>> {
+    fn support_files(self, config_dir: &Path) -> Result<Vec<SupportFile>> {
         Ok(match self {
             Self::Codex => vec![
-                (CODEX_RUNTIME_FILE, CODEX_RUNTIME_CONFIG.to_owned()),
-                (CODEX_BEHAVIOR_FILE, codex_behavior_for_init(config_dir)?),
-                (CODEX_COMPONENTS_FILE, CODEX_COMPONENTS_CONFIG.to_owned()),
-                (
-                    CODEX_PEER_RUNTIME_FILE,
-                    CODEX_PEER_RUNTIME_CONFIG.to_owned(),
-                ),
-                (
-                    CODEX_EXPLORE_PEER_FILE,
-                    CODEX_EXPLORE_PEER_CONFIG.to_owned(),
-                ),
-                (CODEX_CODER_PEER_FILE, CODEX_CODER_PEER_CONFIG.to_owned()),
-                (CODEX_PROMPT_FILE, CODEX_DEFAULT_PROMPT.to_owned()),
-                (CODEX_EXPLORE_PROMPT_FILE, CODEX_EXPLORE_PROMPT.to_owned()),
-                (CODEX_CODER_PROMPT_FILE, CODEX_CODER_PROMPT.to_owned()),
-                (
-                    CODEX_EXPLORE_CONFIG_FILE,
-                    codex_child_config_for_init(CODEX_EXPLORE_PEER_FILE),
-                ),
-                (
-                    CODEX_CODER_CONFIG_FILE,
-                    codex_child_config_for_init(CODEX_CODER_PEER_FILE),
-                ),
+                CODEX_RUNTIME,
+                codex_behavior_for_init(config_dir)?,
+                bundled!("fragments/codex-components.toml"),
+                CODEX_PEER_RUNTIME,
+                CODEX_EXPLORE_PEER,
+                CODEX_CODER_PEER,
+                bundled!("prompts/codex-default.md"),
+                bundled!("prompts/codex-explore.md"),
+                bundled!("prompts/codex-coder.md"),
+                codex_child_config_for_init(CODEX_EXPLORE_CONFIG_FILE, CODEX_EXPLORE_PEER.path),
+                codex_child_config_for_init(CODEX_CODER_CONFIG_FILE, CODEX_CODER_PEER.path),
             ],
-            Self::Coding | Self::Full => {
-                vec![(DIRECT_PATCH_PROMPT_FILE, DIRECT_PATCH_PROMPT.to_owned())]
-            }
+            Self::Coding | Self::Full => vec![DIRECT_PATCH],
             Self::Safe => Vec::new(),
         })
     }
 }
 
-fn codex_child_config_for_init(role_fragment: &str) -> String {
-    format!(
-        "include = [\n  \"{CODEX_PEER_RUNTIME_FILE}\",\n  \"{role_fragment}\",\n]\n\n{}",
+fn codex_child_config_for_init(path: &'static str, role_fragment: &str) -> SupportFile {
+    let body = format!(
+        "include = [\n  \"{}\",\n  \"{role_fragment}\",\n]\n\n{}",
+        CODEX_PEER_RUNTIME.path,
         PROVIDER_PROFILE_CONFIG.trim_end()
-    )
+    );
+    SupportFile {
+        path,
+        body: body.into(),
+    }
 }
 
-fn codex_behavior_for_init(config_dir: &Path) -> Result<String> {
+fn codex_behavior_for_init(config_dir: &Path) -> Result<SupportFile> {
     let root = fs::canonicalize(config_dir)?;
-    let mut doc = CODEX_BEHAVIOR_CONFIG.parse::<toml_edit::DocumentMut>()?;
+    let mut doc = CODEX_BEHAVIOR.body.parse::<toml_edit::DocumentMut>()?;
     let roles = doc["agent_control"]["roles"]
         .as_array_of_tables_mut()
         .context("generated Codex runtime requires peer roles")?;
@@ -147,7 +125,10 @@ fn codex_behavior_for_init(config_dir: &Path) -> Result<String> {
         let path = root.join(filename);
         role["config"] = toml_edit::value(path.to_str().context("peer config path is not UTF-8")?);
     }
-    Ok(doc.to_string())
+    Ok(SupportFile {
+        path: CODEX_BEHAVIOR.path,
+        body: doc.to_string().into(),
+    })
 }
 
 pub(crate) fn parse_init_command(task: &[String]) -> Result<Option<InitProfile>> {
@@ -190,12 +171,12 @@ pub(crate) fn run_init(profile: InitProfile, explicit_config: Option<&Path>) -> 
         fs::write(&destination, body)?;
     }
     let config_dir = destination.parent().unwrap_or_else(|| Path::new("."));
-    for (relative, body) in profile.support_files(config_dir)? {
-        let path = config_dir.join(relative);
+    for file in profile.support_files(config_dir)? {
+        let path = config_dir.join(file.path);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&path, body)?;
+        fs::write(&path, file.body.as_bytes())?;
     }
 
     println!(
@@ -218,13 +199,9 @@ fn strip_profile_include(config: &str) -> &str {
     // Примеры в examples/configs/ include-ят packaged provider config по
     // относительному пути от репо; init инлайнит provider profile вместо
     // include, поэтому префикс просто отрезается.
-    if let Some(rest) =
-        config.strip_prefix("include = \"../../configs/proteus.provider.example.toml\"")
-    {
-        rest
-    } else {
-        config
-    }
+    config
+        .strip_prefix("include = \"../../configs/proteus.provider.example.toml\"")
+        .unwrap_or(config)
 }
 
 pub(crate) fn init_destination_path(config_path: &Path, _profile: InitProfile) -> PathBuf {

@@ -202,7 +202,7 @@ class NativeProteusAssembly(unittest.TestCase):
                              'reasoning_refs': [json.dumps({'effort':'max'})],
                              'model_requests':1, 'model_responses':1,
                              'settlements':[{'status':'success','error':None}]}
-                usage = SimpleNamespace(measure=lambda path: canonical.copy(),
+                usage = SimpleNamespace(measure_records=lambda path, rows: canonical.copy(),
                     _journal=SimpleNamespace(records=lambda path: []))
                 with patch.object(adapters, 'load_module', return_value=usage):
                     metrics = adapters.metrics('proteus', root)

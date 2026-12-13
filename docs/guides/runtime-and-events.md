@@ -659,7 +659,7 @@ parent turn: следующий `TurnStarted` и `TurnFinished` их не очи
 process-resident UI state, не durable transcript: restart app-server-а не
 восстанавливает collaboration handles или незавершённые background cards.
 Вызов `task` является обычным registry tool. `ToolCallRequested`, approval
-events и `ToolFinished` испускает `ToolOrchestrator`; workflow и UI не создают
+events и `ToolFinished` испускает наблюдатель `BoundTools`; workflow и UI не создают
 для него synthetic lifecycle.
 
 Статус tool-карточки в `/history` терминализуется на границах: в committed
@@ -2059,7 +2059,7 @@ terminal `model_response_recorded`; без id разрешён только jour
 Replay строит model adapter из указанного config profile и передаёт ему
 сохранённый `CanonicalModelRequest` без повторного context building,
 preparation, selection hooks или shaping. `ModelService`, workflow, tool registry
-и `ToolOrchestrator` в execution path не входят. Поэтому local tool calls из
+и `BoundTools` в execution path не входят. Поэтому local tool calls из
 нового ответа не исполняются: команда завершает provider call и перечисляет их
 в отчёте. `ModelRef` не переписывается, поэтому recorded/replay model совпадают;
 конкретный выбранный transport показывается полем `replay_adapter`.
@@ -2173,7 +2173,7 @@ crate `coding-workflow`. Внутри шага 5 он через process workflo
 4. вызывает `ModelService`, который shape-ит provider-neutral request,
    исполняет provider call и fail-closed проверяет terminal response;
 5. испускает usage/model events и при наличии tool calls вызывает agent-адаптер
-   `ToolOrchestrator`, который делегирует единый registry/policy/approval/
+   `execute_agent_tool`, который делегирует единый registry/policy/approval/
    safety execution path в `BoundTools`;
 6. добавляет `ToolResult` и повторяет model call до финального ответа или
    лимита rounds;
@@ -2232,7 +2232,7 @@ policy/tool failure завершаются без model call.
 обычный `TurnSettled(Error)`. Tool outputs сохраняются как отдельные journal
 facts, но controller не обязан добавлять их в conversation history.
 
-Если approval требуется, `ToolOrchestrator` отправляет запрос через
+Если approval требуется, `BoundTools` отправляет запрос через
 `ApprovalTransport`. CLI single-run и line REPL спрашивают пользователя в
 терминале; app-server transport публикует approval request и ждёт ответ
 UI-клиента. App-server может ограничивать ожидание через
@@ -2429,7 +2429,7 @@ single-choice, multi-choice и custom форму. Это повторяет гр
 
 `permissions.mode = "plan"` не запрашивает approval и не даёт исполнять write/shell/network tools. `permissions.mode = "auto"` пропускает `ReadOnly` и `WritesFiles` без approval, но запрещает shell/network/dangerous tools.
 
-`ToolSpec.timeout_ms` исполняется в `ToolOrchestrator`. При timeout он пишет failed `ToolResult` с `metadata.timed_out = true`; длинные outputs/errors обрезаются до общего лимита orchestrator-а (`200_000` bytes по умолчанию) с visible truncation marker и metadata о фактическом размере. Стандартные file/search/git tools задают `timeout_ms = 60000`, а shell tool задаёт `timeout_ms = 600000`, потому что тесты, сборки и генерация артефактов часто занимают больше старых 5-30 секунд.
+`BoundTools` применяет `ToolSpec.timeout_ms`: если поле не задано, лимит равен `30_000` мс; явный ноль отключает этот таймер. При timeout он пишет failed `ToolResult` с `metadata.timed_out = true`; длинные outputs/errors обрезаются до общего лимита в `200_000` байт на поле с visible truncation marker и metadata о фактическом размере. Стандартные file/search/git tools задают `timeout_ms = 60000`, а shell tool задаёт `timeout_ms = 600000`, потому что тесты, сборки и генерация артефактов часто занимают больше старых 5-30 секунд.
 
 `runtime.workflow_timeout_ms` ограничивает весь workflow turn и освобождает
 runtime lock при зависшем workflow. При timeout runtime также сигналит

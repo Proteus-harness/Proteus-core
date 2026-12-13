@@ -9,11 +9,9 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use proteus_contracts::app_protocol::execution::SubmitAggregateExecution;
 use proteus_contracts::app_protocol::http::{
-    ApprovalRequest, CancelRequest, DeleteQueuedMessageRequest, DeleteSessionRequest,
-    EditQueuedMessageRequest, NewSessionRequest, ResendRetainedMessageRequest,
-    ResumeSessionRequest, SendRequest, SetConfigBuilderRequest, SetModelRequest,
-    SetPermissionModeRequest, SetReasoningEffortRequest, SetReasoningEnabledRequest,
-    SetSessionSettingRequest, UserInputRequest,
+    ApprovalRequest, CancelRequest, DeleteSessionRequest, NewSessionRequest, ResumeSessionRequest,
+    SendRequest, SetConfigBuilderRequest, SetModelRequest, SetPermissionModeRequest,
+    SetReasoningEffortRequest, SetReasoningEnabledRequest, UserInputRequest,
 };
 use serde::de::DeserializeOwned;
 #[cfg(test)]
@@ -238,6 +236,21 @@ where
         return Ok(response);
     }
 
+    // Bad JSON is a transport error. A decoded command always returns the
+    // protocol envelope, including when the command itself failed.
+    macro_rules! json_command {
+        ($body:pat, $execute:expr $(,)?) => {
+            match read_json(request).await {
+                Ok(command) => {
+                    let $body = command;
+                    let output = $execute;
+                    json_response(StatusCode::OK, &output)
+                }
+                Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
+            }
+        };
+    }
+
     let response = match (method, path.as_str()) {
         #[cfg(unix)]
         (Method::POST, "/executions/reports") => {
@@ -266,78 +279,40 @@ where
                 Err(_) => error_response(StatusCode::BAD_REQUEST, "invalid terminal operation"),
             }
         }
-        (Method::POST, "/request") => match read_json::<StdioRequest, _>(request).await {
-            Ok(command) => json_response(
-                StatusCode::OK,
-                &execute_app_request(&state, command, query.as_deref()).await,
-            ),
-            Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
-        },
-        (Method::POST, "/send") => match read_json::<SendRequest, _>(request).await {
-            Ok(command) => {
-                let id = command.id;
-                let output = command_response(
-                    id.clone(),
-                    execute_send(
-                        &state,
-                        id,
-                        crate::domain::UserMessageInput {
-                            text: command.text,
-                            images: command.images,
-                        },
-                        command.options,
-                        command.session_dir,
+        (Method::POST, "/request") => json_command!(
+            command,
+            execute_app_request(&state, command, query.as_deref()).await
+        ),
+        (Method::POST, "/send" | "/send-async") => json_command!(
+            SendRequest {
+                id,
+                text,
+                images,
+                options,
+                session_dir
+            },
+            {
+                let input = crate::domain::UserMessageInput { text, images };
+                if path == "/send-async" {
+                    execute_send_async(&state, id, input, options, session_dir).await
+                } else {
+                    command_response(
+                        id.clone(),
+                        execute_send(&state, id, input, options, session_dir)
+                            .await
+                            .map(Some),
                     )
-                    .await
-                    .map(Some),
-                );
-                json_response(StatusCode::OK, &output)
+                }
             }
-            Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
-        },
-        (Method::POST, "/send-async") => match read_json::<SendRequest, _>(request).await {
-            Ok(command) => {
-                let output = execute_send_async(
-                    &state,
-                    command.id,
-                    crate::domain::UserMessageInput {
-                        text: command.text,
-                        images: command.images,
-                    },
-                    command.options,
-                    command.session_dir,
-                )
-                .await;
-                json_response(StatusCode::OK, &output)
-            }
-            Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
-        },
+        ),
         (Method::POST, "/queue/edit") => {
-            match read_json::<EditQueuedMessageRequest, _>(request).await {
-                Ok(command) => json_response(
-                    StatusCode::OK,
-                    &queued_messages::edit(&state, command).await,
-                ),
-                Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
-            }
+            json_command!(command, queued_messages::edit(&state, command).await)
         }
         (Method::POST, "/queue/delete") => {
-            match read_json::<DeleteQueuedMessageRequest, _>(request).await {
-                Ok(command) => json_response(
-                    StatusCode::OK,
-                    &queued_messages::delete(&state, command).await,
-                ),
-                Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
-            }
+            json_command!(command, queued_messages::delete(&state, command).await)
         }
         (Method::POST, "/queue/resend") => {
-            match read_json::<ResendRetainedMessageRequest, _>(request).await {
-                Ok(command) => json_response(
-                    StatusCode::OK,
-                    &queued_messages::resend(&state, command).await,
-                ),
-                Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
-            }
+            json_command!(command, queued_messages::resend(&state, command).await)
         }
         (Method::POST, "/approval") => match read_json::<ApprovalRequest, _>(request).await {
             Ok(command) => {
@@ -357,49 +332,38 @@ where
             }
             Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
         },
-        (Method::POST, "/user-input") => match read_json::<UserInputRequest, _>(request).await {
-            Ok(command) => {
-                let output = execute_app_request(
-                    &state,
-                    StdioRequest::UserInput {
-                        id: command.id,
-                        request_id: command.request_id,
-                        response: command.response,
-                    },
-                    query.as_deref(),
-                )
-                .await;
-                json_response(StatusCode::OK, &output)
-            }
-            Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
-        },
-        (Method::POST, "/cancel") => match read_json::<CancelRequest, _>(request).await {
-            Ok(command) => {
-                let output = execute_app_request(
-                    &state,
-                    StdioRequest::Cancel {
-                        id: command.id,
-                        target_id: command.target_id,
-                    },
-                    query.as_deref(),
-                )
-                .await;
-                json_response(StatusCode::OK, &output)
-            }
-            Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
-        },
-        (Method::POST, "/session/setting") => {
-            match read_json::<SetSessionSettingRequest, _>(request).await {
-                Ok(command) => {
-                    let local_catalog = query
-                        .as_deref()
-                        .is_some_and(|query| query.split('&').any(|pair| pair == "catalog=local"));
-                    let output = execute_set_session_setting(&state, command, local_catalog).await;
-                    json_response(StatusCode::OK, &output)
-                }
-                Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
-            }
-        }
+        (Method::POST, "/user-input") => json_command!(
+            UserInputRequest {
+                id,
+                request_id,
+                response
+            },
+            execute_app_request(
+                &state,
+                StdioRequest::UserInput {
+                    id,
+                    request_id,
+                    response
+                },
+                query.as_deref()
+            )
+            .await,
+        ),
+        (Method::POST, "/cancel") => json_command!(
+            CancelRequest { id, target_id },
+            execute_app_request(
+                &state,
+                StdioRequest::Cancel { id, target_id },
+                query.as_deref()
+            )
+            .await,
+        ),
+        (Method::POST, "/session/setting") => json_command!(command, {
+            let local_catalog = query
+                .as_deref()
+                .is_some_and(|query| query.split('&').any(|pair| pair == "catalog=local"));
+            execute_set_session_setting(&state, command, local_catalog).await
+        }),
         (Method::POST, "/mode") => match read_json::<SetPermissionModeRequest, _>(request).await {
             Ok(command) => {
                 let output = execute_addressed_request(
@@ -415,54 +379,41 @@ where
             }
             Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
         },
-        (Method::POST, "/model") => match read_json::<SetModelRequest, _>(request).await {
-            Ok(command) => {
-                let output = execute_addressed_request(
-                    &state,
-                    StdioRequest::SetModel {
-                        id: command.id,
-                        model: command.model,
-                    },
-                    command.session_dir,
-                )
-                .await;
-                json_response(StatusCode::OK, &output)
-            }
-            Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
-        },
-        (Method::POST, "/effort") => match read_json::<SetReasoningEffortRequest, _>(request).await
-        {
-            Ok(command) => {
-                let output = execute_addressed_request(
-                    &state,
-                    StdioRequest::SetReasoningEffort {
-                        id: command.id,
-                        effort: command.effort,
-                    },
-                    command.session_dir,
-                )
-                .await;
-                json_response(StatusCode::OK, &output)
-            }
-            Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
-        },
-        (Method::POST, "/reasoning") => {
-            match read_json::<SetReasoningEnabledRequest, _>(request).await {
-                Ok(command) => {
-                    let output = execute_addressed_request(
-                        &state,
-                        StdioRequest::SetReasoningEnabled {
-                            id: command.id,
-                            enabled: command.enabled,
-                        },
-                        command.session_dir,
-                    )
-                    .await;
-                    json_response(StatusCode::OK, &output)
-                }
-                Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
-            }
-        }
+        (Method::POST, "/model") => json_command!(
+            SetModelRequest {
+                id,
+                model,
+                session_dir
+            },
+            execute_addressed_request(&state, StdioRequest::SetModel { id, model }, session_dir)
+                .await,
+        ),
+        (Method::POST, "/effort") => json_command!(
+            SetReasoningEffortRequest {
+                id,
+                effort,
+                session_dir
+            },
+            execute_addressed_request(
+                &state,
+                StdioRequest::SetReasoningEffort { id, effort },
+                session_dir
+            )
+            .await,
+        ),
+        (Method::POST, "/reasoning") => json_command!(
+            SetReasoningEnabledRequest {
+                id,
+                enabled,
+                session_dir
+            },
+            execute_addressed_request(
+                &state,
+                StdioRequest::SetReasoningEnabled { id, enabled },
+                session_dir
+            )
+            .await,
+        ),
         (Method::POST, "/addons") => {
             let result = async {
                 let server = sessions::server_for_query(&state, query.as_deref()).await?;
@@ -497,36 +448,22 @@ where
                 Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
             }
         }
-        (Method::POST, "/resume") => match read_json::<ResumeSessionRequest, _>(request).await {
-            Ok(command) => {
-                let output = execute_resume(&state, command.id, command.session_dir).await;
-                json_response(StatusCode::OK, &output)
-            }
-            Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
-        },
-        (Method::POST, "/new-session") => match read_json::<NewSessionRequest, _>(request).await {
-            Ok(command) => {
-                let output = execute_new_session(
-                    &state,
-                    command.id,
-                    command.source_session_dir,
-                    command.workspace,
-                )
-                .await;
-                json_response(StatusCode::OK, &output)
-            }
-            Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
-        },
-        (Method::POST, "/delete-session") => {
-            match read_json::<DeleteSessionRequest, _>(request).await {
-                Ok(command) => {
-                    let output =
-                        execute_delete_session(&state, command.id, command.session_dir).await;
-                    json_response(StatusCode::OK, &output)
-                }
-                Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
-            }
-        }
+        (Method::POST, "/resume") => json_command!(
+            ResumeSessionRequest { id, session_dir },
+            execute_resume(&state, id, session_dir).await,
+        ),
+        (Method::POST, "/new-session") => json_command!(
+            NewSessionRequest {
+                id,
+                source_session_dir,
+                workspace
+            },
+            execute_new_session(&state, id, source_session_dir, workspace).await,
+        ),
+        (Method::POST, "/delete-session") => json_command!(
+            DeleteSessionRequest { id, session_dir },
+            execute_delete_session(&state, id, session_dir).await,
+        ),
         (Method::POST, "/clear") => {
             let output = execute_app_request(
                 &state,

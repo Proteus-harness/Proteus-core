@@ -47,7 +47,8 @@ fn config(code: &str, independent: bool) -> AppConfig {
         "test-model".into(),
         serde_json::from_value(json!({
             "command": "python3",
-            "args": ["-B", workspace_file("crates/proteus-core/tests/fixtures/code_mode_model.py")],
+            "args": ["-B", workspace_file("crates/proteus-core/tests/fixtures/tool_roundtrip_model.py"),
+                     "code_mode"],
             "exports": {"model": {"fake": {}}}
         }))
         .unwrap(),

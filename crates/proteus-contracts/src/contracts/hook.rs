@@ -125,9 +125,10 @@ pub enum HookTurnStatus {
     Canceled,
     Timeout,
 }
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HookResponse {
+    #[serde(deserialize_with = "deserialize_continue")]
     Continue,
     ToolSelection {
         output: super::ToolSelectionOutput,
@@ -158,64 +159,14 @@ pub enum HookResponse {
         output: String,
     },
 }
-impl<'de> Deserialize<'de> for HookResponse {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-        enum Wire {
-            Continue {},
-            ToolSelection {
-                output: super::ToolSelectionOutput,
-            },
-            ContextPreparation {
-                output: super::ContextPreparationOutput,
-            },
-            ContextPreparationDiagnostics {
-                diagnostics: super::ContextPreparationDiagnostics,
-            },
-            ModelInstructions {
-                instructions: Vec<InstructionBlock>,
-            },
-            ModelContext {
-                messages: Vec<CanonicalMessage>,
-                instructions: Vec<InstructionBlock>,
-            },
-            ToolArguments {
-                args: serde_json::Value,
-            },
-            ContinueTurn {
-                reason: String,
-            },
-            BlockTool {
-                reason: String,
-            },
-            ToolOutput {
-                output: String,
-            },
-        }
-        Ok(match Wire::deserialize(deserializer)? {
-            Wire::Continue {} => Self::Continue,
-            Wire::ToolSelection { output } => Self::ToolSelection { output },
-            Wire::ContextPreparation { output } => Self::ContextPreparation { output },
-            Wire::ContextPreparationDiagnostics { diagnostics } => {
-                Self::ContextPreparationDiagnostics { diagnostics }
-            }
-            Wire::ModelInstructions { instructions } => Self::ModelInstructions { instructions },
-            Wire::ModelContext {
-                messages,
-                instructions,
-            } => Self::ModelContext {
-                messages,
-                instructions,
-            },
-            Wire::ToolArguments { args } => Self::ToolArguments { args },
-            Wire::ContinueTurn { reason } => Self::ContinueTurn { reason },
-            Wire::BlockTool { reason } => Self::BlockTool { reason },
-            Wire::ToolOutput { output } => Self::ToolOutput { output },
-        })
-    }
+
+// A plain unit variant in an internally tagged enum would accept extra fields.
+// Keep the public unit variant, but require an empty payload on the wire.
+fn deserialize_continue<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Empty {}
+    Empty::deserialize(deserializer).map(|_| ())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -228,23 +228,39 @@ def json_lines(path):
                 yield value
 
 
-def metrics(agent, output):
-    """Preserve native usage and distinguish missing categories from zero."""
+def metrics(agent, output, *, snapshot=None):
+    """Saved JSONL corpora use the old decoder; live Proteus supplies a verified snapshot."""
     if agent == 'proteus':
-        journals = list((output/'runtime/sessions').glob('**/journal.jsonl'))
-        if len(journals) != 1:
-            return {'error': f'expected one canonical journal, found {len(journals)}'}
         module = load_module('coding_usage', HERE.parent/'code-mode/measurements.py')
-        result = module.measure(journals[0].parent)
-        journal = module._journal
+        if snapshot is None:
+            journals = list((output/'runtime/sessions').glob('**/journal.jsonl'))
+            if len(journals) != 1:
+                return {'error': f'expected one canonical journal, found {len(journals)}'}
+            session = journals[0].parent
+            rows = module._journal.records(session)
+        else:
+            header, rows = snapshot
+            session = output/'runtime/sessions'/header['dir']
         providers = set()
-        for record, payload in journal.records(journals[0].parent):
-            if record['kind'] == 'model_response_recorded':
-                for message in payload.get('outcome', {}).get('response', {}).get('messages', []):
-                    native = (message.get('metadata') or {}).get('pi_native', {})
-                    provider = native.get('header', native).get('provider')
-                    if provider:
-                        providers.add(provider)
+        opened = 0
+
+        def observe():
+            nonlocal opened
+            for record, payload in rows:
+                if record['kind'] == 'turn_opened':
+                    opened += 1
+                elif record['kind'] == 'model_response_recorded':
+                    for message in payload.get('outcome', {}).get('response', {}).get('messages', []):
+                        native = (message.get('metadata') or {}).get('pi_native', {})
+                        provider = native.get('header', native).get('provider')
+                        if provider:
+                            providers.add(provider)
+                yield record, payload
+
+        result = module.measure_records(session, observe())
+        if snapshot is not None:
+            result.update(session_id=header['session_id'], observed_user_turns=opened,
+                          resume_handle='/runtime/sessions/' + header['dir'])
         result['providers'] = sorted(providers)
         bound = proteus_native.bound_provider(output/'runtime', result.get('model_refs', []))
         if bound:

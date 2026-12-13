@@ -1,4 +1,5 @@
 //! Session handles over the selected storage service. No physical journal codec.
+use crate::digest_hex::sha256 as sha256_bytes;
 use anyhow::{Result, anyhow, bail, ensure};
 use proteus_contracts::{
     contracts::{
@@ -337,12 +338,4 @@ impl RemoteSessionStore {
         })
         .await?
     }
-}
-
-fn sha256_bytes(bytes: &[u8]) -> String {
-    ring::digest::digest(&ring::digest::SHA256, bytes)
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }

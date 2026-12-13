@@ -9,7 +9,7 @@ use crate::{
     contracts::CancellationToken,
 };
 
-use super::super::command_response;
+use super::super::{command_response, to_payload};
 use super::{config::new_request_id, sessions::server_for_session, state::HttpAppState};
 
 pub(super) async fn execute_app_request(
@@ -52,10 +52,7 @@ async fn execute_session_request(
         )
         .await
         .map(Some),
-        StdioRequest::UsageSummary { .. } => match server.usage_snapshot().await {
-            Ok(snapshot) => serde_json::to_value(snapshot).map(Some).map_err(Into::into),
-            Err(error) => Err(error),
-        },
+        StdioRequest::UsageSummary { .. } => server.usage_snapshot().await.and_then(to_payload),
         StdioRequest::EditQueuedMessage {
             message_id, text, ..
         } => server
@@ -75,9 +72,7 @@ async fn execute_session_request(
         StdioRequest::NewSession { .. } => Err(anyhow::anyhow!(
             "new_session is a stdio connection control; use the HTTP session API"
         )),
-        StdioRequest::HistorySummary { .. } => serde_json::to_value(server.history_summary().await)
-            .map(Some)
-            .map_err(anyhow::Error::from),
+        StdioRequest::HistorySummary { .. } => to_payload(server.history_summary().await),
         StdioRequest::Approval {
             approval_id,
             approved,
@@ -125,11 +120,7 @@ async fn execute_session_request(
             .await
             .map(|_| Some(json!({ "enabled": enabled }))),
         StdioRequest::ConfigSummary { .. } => Ok(Some(server.config_summary().await)),
-        StdioRequest::ReloadTools { .. } => server.reload_tools().await.and_then(|report| {
-            serde_json::to_value(report)
-                .map(Some)
-                .map_err(anyhow::Error::from)
-        }),
+        StdioRequest::ReloadTools { .. } => server.reload_tools().await.and_then(to_payload),
         _ => Err(anyhow!("unsupported StdioRequest variant")),
     };
     command_response(id, result)

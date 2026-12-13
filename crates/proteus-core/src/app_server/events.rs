@@ -255,6 +255,16 @@ impl AppEventPublisher {
         snapshot
     }
 
+    #[track_caller]
+    fn lock_view(&self) -> MutexGuard<'_, SessionView> {
+        self.0.view.lock().expect("session view lock")
+    }
+
+    #[track_caller]
+    fn lock_binding_refresh(&self) -> MutexGuard<'_, binding_refresh::State> {
+        self.0.binding_refresh.lock().expect("binding refresh lock")
+    }
+
     fn current_pending(&self) -> MutexGuard<'_, Pending> {
         let mut pending = self.0.pending.lock().expect("pending projection lock");
         if let Some(queued) = self.queue_update(&mut pending) {
@@ -328,7 +338,7 @@ impl AppEventPublisher {
         event: AppServerEvent,
         history: Option<super::read_model::CompletedTranscript>,
     ) -> Result<usize, broadcast::error::SendError<AppServerEvent>> {
-        let mut view = self.0.view.lock().expect("session view lock");
+        let mut view = self.lock_view();
         if let Some(history) = history {
             view.history = Ok(Arc::new(history));
         }

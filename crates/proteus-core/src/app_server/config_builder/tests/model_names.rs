@@ -141,6 +141,38 @@ async fn deliberate_child_model_edit_keeps_one_explicit_choice_and_can_return_to
 }
 
 #[tokio::test]
+async fn null_child_choice_does_not_duplicate_or_resurrect_a_role_alias() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("agent.json");
+    let reference = crate::core::config_reference(&path, "fixed").unwrap();
+    let mut initial = source();
+    initial["agent_control"]["roles"][1]["config"]["model"] = Value::Null;
+    for selected in [None, Some(Some("main".into())), Some(None)] {
+        write(&path, &initial).await;
+        let mut child = AppConfig::load(Some(&reference)).await.unwrap();
+        if let Some(edits) = models::proposal(&child, selected.clone(), None, None).unwrap() {
+            child = AppConfig::load_with_settings_edits(&reference, Some(&edits), None)
+                .await
+                .unwrap();
+        }
+        child.tools.enabled = vec!["read_file".into()];
+        persist_config_builder(&reference, &child).await.unwrap();
+
+        let root = AppConfig::load(Some(&path)).await.unwrap();
+        let reloaded = AppConfig::load(Some(&reference)).await.unwrap();
+        assert_eq!(
+            models::source_choice(&reloaded),
+            models::source_choice(&child)
+        );
+        assert_eq!(reloaded.tools.enabled, ["read_file"]);
+        assert_eq!(
+            root.model_source.roles[1].model,
+            selected.unwrap_or(Some("budget".into()))
+        );
+    }
+}
+
+#[tokio::test]
 async fn directory_overlay_keeps_named_selection_without_freezing_the_shared_catalogue() {
     let home = tempfile::tempdir().unwrap();
     let base = home.path().join("base.toml");
@@ -379,4 +411,105 @@ async fn unrelated_inline_save_preserves_partial_local_model_settings() {
         );
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[tokio::test]
+async fn parent_edits_workflow_model_in_child_even_after_reset() {
+    async fn save(path: &Path, alias: Option<&str>) -> Result<()> {
+        let base = AppConfig::load(Some(path)).await?;
+        let roles = BTreeMap::from([("inherit".into(), alias.map(str::to_owned))]);
+        let edits = models::proposal(&base, None, None, Some(roles))?;
+        let next = AppConfig::load_with_settings_edits(path, edits.as_ref(), None).await?;
+        persist_config_builder(path, &next).await
+    }
+
+    for extension in ["toml", "json"] {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(format!("agent.{extension}"));
+        let mut initial = source();
+        let role = &mut initial["agent_control"]["roles"][0];
+        role["execution"] = "workflow".into();
+        role["config"]["modules"]["workflow"] = "coding.single_loop".into();
+        role["config"]["permissions"]["mode"] = "plan".into();
+        write(&path, &initial).await;
+
+        for alias in [Some("budget"), Some("main"), None, Some("budget")] {
+            save(&path, alias).await.unwrap();
+            let mut saved = read(&path).await;
+            let roles = &mut saved["agent_control"]["roles"];
+            let choice = roles[0]["config"].as_object_mut().unwrap().remove("model");
+            assert_eq!(choice, alias.map(Value::from));
+            assert_eq!(*roles, initial["agent_control"]["roles"]);
+
+            let parent = AppConfig::load(Some(&path)).await.unwrap();
+            let workflow = &parent.agent_control.roles[0];
+            assert!(workflow.model.is_none());
+            let child = AppConfig::load(Some(Path::new(&workflow.config)))
+                .await
+                .unwrap();
+            assert_eq!(
+                child.active_provider.as_deref(),
+                Some(alias.unwrap_or("main"))
+            );
+            if alias.is_none() {
+                let bytes = tokio::fs::read(&path).await.unwrap();
+                let err = save(&path, Some("missing")).await.unwrap_err();
+                assert!(format!("{err:#}").contains("unknown model alias"));
+                assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn clearing_inline_choice_writes_only_the_requested_local_catalogue() {
+    for extension in ["toml", "json"] {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(format!("agent.{extension}"));
+        let reference = crate::core::config_reference(&path, "fixed").unwrap();
+        let mut initial = source();
+        let role = &mut initial["agent_control"]["roles"][1];
+        role["model"] = "local".into();
+        role["config"]["providers"] = serde_json::json!({
+            "local": {"provider": "fake", "model": "small"}
+        });
+        for clear in [false, true] {
+            write(&path, &initial).await;
+            let child = AppConfig::load(Some(&reference)).await.unwrap();
+            let edits = models::proposal(&child, Some(None), clear.then(BTreeMap::new), None)
+                .unwrap()
+                .unwrap();
+            let next = AppConfig::load_with_settings_edits(&reference, Some(&edits), None)
+                .await
+                .unwrap();
+            persist_config_builder_with_components(
+                &reference,
+                &next,
+                &BTreeSet::new(),
+                edits.presets.as_ref(),
+                persistence::model_settings_delta(&Default::default()).as_deref(),
+            )
+            .await
+            .unwrap();
+            let mut saved = read(&path).await;
+            let local = &saved["agent_control"]["roles"][1]["config"]["providers"];
+            assert_eq!(local.as_object().unwrap().len(), usize::from(!clear));
+            assert_eq!(local.get("local").is_some(), !clear);
+            let settings = &saved["agent_control"]["roles"][1]["config"]["module_config"];
+            assert!(settings.get("model").is_none(), "copied parent settings");
+            saved["module_config"]["model"]["fake"]["implementation"] = "changed".into();
+            saved["models"]["main"]["model"] = "updated-parent".into();
+            write(&path, &saved).await;
+            let loaded = AppConfig::load(Some(&reference)).await.unwrap();
+            assert_eq!(
+                loaded.module_config["model"]["fake"]["implementation"],
+                "changed"
+            );
+            assert!(!loaded.model_source.catalogue_writable);
+            assert_eq!(
+                loaded.active_model_config().unwrap().model,
+                "updated-parent"
+            );
+        }
+    }
 }

@@ -67,12 +67,7 @@ impl ImageStore {
         let mut parts = Vec::new();
         std::fs::create_dir_all(&self.root)?;
         for image in input.decoded {
-            let digest = ring::digest::digest(&ring::digest::SHA256, &image.bytes);
-            let id = digest
-                .as_ref()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
+            let id = crate::digest_hex::sha256(&image.bytes);
             let path = self.root.join(&id);
             if !path.exists() {
                 let temporary = self.root.join(format!(".{id}-{}", uuid::Uuid::new_v4()));

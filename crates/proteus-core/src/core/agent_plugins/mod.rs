@@ -133,13 +133,7 @@ pub(crate) fn resolve(config: &AddonConfig, cwd: &Path) -> ResolvedAddons {
                         Ok(file) => {
                             let root_key = root.to_string_lossy();
                             let data_key = plugin.data_key.as_deref().unwrap_or(&root_key);
-                            let digest =
-                                ring::digest::digest(&ring::digest::SHA256, data_key.as_bytes());
-                            let id = digest
-                                .as_ref()
-                                .iter()
-                                .map(|byte| format!("{byte:02x}"))
-                                .collect::<String>();
+                            let id = crate::digest_hex::sha256(data_key.as_bytes());
                             let data = cwd.join(".proteus/plugin-data").join(id);
                             let writable = (|| -> Result<_> {
                                 if plugin.enabled {

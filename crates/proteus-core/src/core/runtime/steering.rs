@@ -117,6 +117,7 @@ struct SteeringQueueState {
 }
 
 /// Bounded queue shared by every root turn in one runtime session.
+#[derive(Default)]
 pub(crate) struct SessionSteering {
     state: StdMutex<SteeringQueueState>,
     queued_count: Arc<AtomicUsize>,
@@ -124,19 +125,6 @@ pub(crate) struct SessionSteering {
     snapshots: watch::Sender<QueuedMessagesSnapshot>,
     #[cfg(test)]
     deferred_admission: tokio::sync::Notify,
-}
-
-impl Default for SessionSteering {
-    fn default() -> Self {
-        Self {
-            state: StdMutex::new(SteeringQueueState::default()),
-            queued_count: Arc::new(AtomicUsize::new(0)),
-            finalization_gate: Arc::new(Mutex::new(())),
-            snapshots: watch::channel(QueuedMessagesSnapshot::default()).0,
-            #[cfg(test)]
-            deferred_admission: tokio::sync::Notify::new(),
-        }
-    }
 }
 
 impl SessionSteering {
@@ -290,7 +278,7 @@ impl SessionSteering {
         self: &Arc<Self>,
         turn_id: TurnId,
     ) -> Result<RootTurnSettlement> {
-        let finalization_guard = self.finalization_gate.clone().lock_owned().await;
+        let finalization_guard = self.lock_finalization().await;
         let mut state = self.state.lock().expect("steering state lock");
         ensure!(
             state.active_turn_id == Some(turn_id),
@@ -298,10 +286,7 @@ impl SessionSteering {
         );
         let Some(queued) = state.queued.pop_front() else {
             drop(state);
-            return Ok(RootTurnSettlement::Complete(SteeringFinalizationGuard {
-                queue: self.clone(),
-                _gate: finalization_guard,
-            }));
+            return Ok(RootTurnSettlement::Complete(finalization_guard));
         };
         self.queued_count
             .store(state.queued.len(), Ordering::Release);
@@ -379,41 +364,17 @@ impl SessionSteering {
     pub(crate) fn run_guard(self: &Arc<Self>) -> SteeringRunGuard {
         SteeringRunGuard {
             queue: self.clone(),
-            armed: true,
         }
     }
 
-    pub(crate) async fn finalization_guard(self: &Arc<Self>) -> SteeringFinalizationGuard {
-        SteeringFinalizationGuard {
-            queue: self.clone(),
-            _gate: self.finalization_gate.clone().lock_owned().await,
-        }
+    pub(super) async fn lock_finalization(&self) -> OwnedMutexGuard<()> {
+        self.finalization_gate.clone().lock_owned().await
     }
 }
 
 pub(crate) enum RootTurnSettlement {
     FollowUp(ReservedUserMessage),
-    Complete(SteeringFinalizationGuard),
-}
-
-/// Keeps the session reserved until the transport has published the terminal
-/// app event. New sends wait at the gate, preventing a stale `TurnOutput` or
-/// `Error` from racing with the next root turn.
-pub(crate) struct SteeringFinalizationGuard {
-    queue: Arc<SessionSteering>,
-    _gate: OwnedMutexGuard<()>,
-}
-
-impl SteeringFinalizationGuard {
-    pub(super) fn retain_undelivered(&self) {
-        self.queue.retain_undelivered();
-    }
-}
-
-impl Drop for SteeringFinalizationGuard {
-    fn drop(&mut self) {
-        self.retain_undelivered();
-    }
+    Complete(OwnedMutexGuard<()>),
 }
 
 /// Makes reservation cleanup cancellation-safe even when a transport has to
@@ -421,20 +382,11 @@ impl Drop for SteeringFinalizationGuard {
 /// error normally.
 pub(crate) struct SteeringRunGuard {
     queue: Arc<SessionSteering>,
-    armed: bool,
-}
-
-impl SteeringRunGuard {
-    pub(crate) fn disarm(&mut self) {
-        self.armed = false;
-    }
 }
 
 impl Drop for SteeringRunGuard {
     fn drop(&mut self) {
-        if self.armed {
-            self.queue.retain_undelivered();
-        }
+        self.queue.retain_undelivered();
     }
 }
 

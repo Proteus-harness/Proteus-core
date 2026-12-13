@@ -3,7 +3,8 @@ use super::*;
 use crate::{
     contracts::*,
     core::{
-        HeadlessApprovalTransport, HeadlessUserInputTransport, InMemoryEventStore, ToolOrchestrator,
+        HeadlessApprovalTransport, HeadlessUserInputTransport, InMemoryEventStore,
+        execute_agent_tool,
     },
     domain::*,
 };
@@ -289,13 +290,10 @@ async fn direct_nested_and_hook_terminals_use_exact_call_ids_and_one_live_row() 
         CancellationToken::new(),
     );
     let task = AgentTask::new("fixture", registry.cwd.clone());
-    let orchestrator = ToolOrchestrator::default();
-    let direct = orchestrator
-        .execute(&ctx, &task, ToolCall::new("direct", "leaf", json!({})))
+    let direct = execute_agent_tool(&ctx, &task, ToolCall::new("direct", "leaf", json!({})))
         .await
         .unwrap();
-    let parent = orchestrator
-        .execute(&ctx, &task, ToolCall::new("outer", "parent", json!({})))
+    let parent = execute_agent_tool(&ctx, &task, ToolCall::new("outer", "parent", json!({})))
         .await
         .unwrap();
     assert!(direct.ok && parent.ok);
@@ -393,14 +391,13 @@ async fn absent_terminal_host_and_policy_denial_keep_nested_output_and_authority
             sink.clone(),
             CancellationToken::new(),
         );
-        let result = ToolOrchestrator::default()
-            .execute(
-                &ctx,
-                &AgentTask::new("fixture", registry.cwd.clone()),
-                ToolCall::new("outer", "parent", json!({})),
-            )
-            .await
-            .unwrap();
+        let result = execute_agent_tool(
+            &ctx,
+            &AgentTask::new("fixture", registry.cwd.clone()),
+            ToolCall::new("outer", "parent", json!({})),
+        )
+        .await
+        .unwrap();
         assert_eq!(result.ok, !denied);
         assert!(result.text_or_status().contains(if denied {
             "fixture denied leaf"
@@ -432,13 +429,12 @@ async fn nested_terminal_execution_observes_parent_cancellation() {
         cancellation.clone(),
     );
     let run = tokio::spawn(async move {
-        ToolOrchestrator::default()
-            .execute(
-                &ctx,
-                &AgentTask::new("fixture", "/workspace".into()),
-                ToolCall::new("outer", "parent", json!({})),
-            )
-            .await
+        execute_agent_tool(
+            &ctx,
+            &AgentTask::new("fixture", "/workspace".into()),
+            ToolCall::new("outer", "parent", json!({})),
+        )
+        .await
     });
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while terminals.0.lock().unwrap().is_empty() {
@@ -483,13 +479,11 @@ async fn behavior_tool_boundary_denies_leaf_on_direct_and_nested_host_paths() {
         CancellationToken::new(),
     );
     let task = AgentTask::new("fixture", registry.cwd.clone());
-    let direct = ToolOrchestrator::default()
-        .execute(&ctx, &task, ToolCall::new("direct", "leaf", json!({})))
+    let direct = execute_agent_tool(&ctx, &task, ToolCall::new("direct", "leaf", json!({})))
         .await
         .unwrap();
     assert!(!direct.ok);
-    let nested = ToolOrchestrator::default()
-        .execute(&ctx, &task, ToolCall::new("outer", "parent", json!({})))
+    let nested = execute_agent_tool(&ctx, &task, ToolCall::new("outer", "parent", json!({})))
         .await
         .unwrap();
     assert!(!nested.ok);

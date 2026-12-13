@@ -220,7 +220,7 @@ cancel, invalid response или смерть process классифицирую�
 | Workflow contract | `crates/proteus-contracts/src/contracts/workflow.rs`, `Workflow::run` | Один controller invocation; в AppServer path — внутри открытого Turn, standalone — с `WorkflowInvocationContext::Execution` |
 | Process Workflow bridge | `crates/proteus-core/src/process_adapters/workflow.rs`, `ProcessWorkflowAdapter::run` | Один broker root invocation + host callbacks |
 | Generic host callbacks | `crates/proteus-core/src/core/workflow_host.rs`, `WorkflowHostRuntime` | Один cloned current context на Workflow invocation |
-| Tool safety path | `crates/proteus-core/src/core/bound_tools.rs`, `BoundTools`; agent adapter — `core/tool_orchestrator.rs` | Один execution-bound tool call; agent wrapper добавляет presentation/control enrichment |
+| Tool safety path | `crates/proteus-core/src/core/bound_tools.rs`, `BoundTools`; agent adapter — `core/agent_tool.rs` | Один execution-bound tool call; agent wrapper добавляет presentation/control enrichment |
 | Durable data | `crates/proteus-core/src/core/session_store.rs` и `core/session_journal/` | Append-only session journal + reconstructed projection |
 
 ## Ownership И Lifetime
@@ -236,7 +236,7 @@ cancel, invalid response или смерть process классифицирую�
 | `AgentWorkflowContext` | `RuntimeRegistry` оборачивает уже bound `ExecutionContext`; `AgentRuntime` добавляет live Turn state | Один conversational Workflow invocation | Chat/application identity, context building, compaction, steering/presentation и один wrapped `ExecutionContext` |
 | `RuntimeSnapshot` | `RuntimeServices` | Immutable assembly/config view, удерживаемый всем ходом | Coherent `ModuleEpoch + AssemblyPlan + RuntimeRegistry + config snapshot`; не computation checkpoint |
 | Model invocation | Workflow инициирует; `BoundModel` исполняет через `ModelService` | Один shaped request/stream/terminal response | Provider-neutral model call, timeout, validation, deltas и текущая Turn attribution |
-| Tool invocation | Workflow инициирует; `BoundTools` владеет safety path, `ToolOrchestrator` — agent enrichment | Один `ToolCall` до `ToolResult` | Registry lookup, policy, approval, child cancellation, invoke и recording без mandatory chat; events/user input/agent control добавляются wrapper-ом |
+| Tool invocation | Workflow инициирует; `BoundTools` владеет safety path, `execute_agent_tool` — agent enrichment | Один `ToolCall` до `ToolResult` | Registry lookup, policy, approval, child cancellation, invoke и recording без mandatory chat; events/user input/agent control добавляются wrapper-ом |
 | Journal | Core `SessionStore`/projection | Append-only lifetime session directory | Canonical durable turn/history/model/tool facts и replay input |
 | Process invocation | `ComponentBroker` | Один root/nested component call в одном process generation | Broker-owned target, parent/root/depth, deadline, cancel и terminal state |
 
@@ -326,7 +326,7 @@ implementations отсутствуют в replay-каталоге, итог и h
 conversation или model call. Поиск и память предоставляются tools и context
 providers, не отдельными Core services. Immutable `BoundTools` владеет
 registry/schema/policy/approval/grants/cancellation/recording и вызовом tools.
-Его `execute(cwd, call)` не принимает chat context. `ToolOrchestrator`
+Его `execute(cwd, call)` не принимает chat context. `execute_agent_tool`
 добавляет agent presentation, user input, task и AgentControl.
 
 Shared `ModelService` stateless относительно execution. `BoundModel`

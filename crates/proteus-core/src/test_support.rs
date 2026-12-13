@@ -7,7 +7,7 @@ use async_trait::async_trait;
 
 use crate::{
     contracts::{ApprovalPolicy, PolicyContext, PolicyVisibilityContext, Workflow, WorkflowOutput},
-    core::{ModuleCatalog, ToolOrchestrator},
+    core::{ModuleCatalog, execute_agent_tool},
     domain::{AgentOutput, AgentTask, PolicyDecision, ToolCall},
     model_standard::{CanonicalMessage, CanonicalModelRequest, ContentPart, MessageRole},
     stubs::EmptyContextBuilder,
@@ -63,7 +63,6 @@ impl Workflow for TestToolLoopWorkflow {
         let ctx = ctx.into_agent()?;
         let mut messages = history;
         let mut new_messages = Vec::new();
-        let orchestrator = ToolOrchestrator::default();
 
         for _ in 0..4 {
             let request = CanonicalModelRequest::new(
@@ -95,7 +94,7 @@ impl Workflow for TestToolLoopWorkflow {
             }
 
             for call in response.tool_calls {
-                let result = orchestrator.execute(&ctx, &task, call.clone()).await?;
+                let result = execute_agent_tool(&ctx, &task, call.clone()).await?;
                 let message = CanonicalMessage::new(
                     MessageRole::Tool,
                     vec![ContentPart::ToolResult {

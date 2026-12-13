@@ -1,5 +1,6 @@
 """Offline regressions for benchmark accounting and process containment."""
 from contextlib import chdir
+from io import BytesIO
 import json
 from pathlib import Path
 import runpy
@@ -111,11 +112,61 @@ class RunnerChecks(unittest.TestCase):
             commands.append((cmd[cmd.index('--')+1:], append))
             return {'returncode':0, 'timed_out':False, 'wall_seconds':1}
         with patch.object(runner, 'execute', side_effect=execute), patch.object(
-                runner, 'observed_session', side_effect=[('session',1),('session',2)]):
+                runner, 'live_metrics', side_effect=[
+                    {'resume_handle':'session','session_id':'one','observed_user_turns':n}
+                    for n in (1, 2)]) as audit:
             runner.run_turns(args, ['proteus','one'], [], {}, report, ['one','two'])
         self.assertEqual(commands, [(['proteus','one'],False), (['proteus','--resume-session','session','two'],True)])
+        self.assertEqual(audit.call_count, 2)
         self.assertTrue(report['continuity_verified'])
         self.assertEqual([x['observed_user_turns'] for x in report['turns']], [1,2])
+
+    def test_proteus_rejects_replacement_at_the_same_path(self):
+        metrics = {'resume_handle':'same', 'session_id':'new', 'observed_user_turns':2}
+        with self.assertRaisesRegex(ValueError, 'session identity'):
+            runner.observed_session('proteus', Path('/run'), metrics, {'session_id':'old'})
+
+    def test_proteus_rejects_an_extra_open_turn_after_success(self):
+        metrics = {'model_refs': [json.dumps({'model': 'fixture'})],
+                   'reasoning_refs': [json.dumps({'effort': 'high'})],
+                   'model_requests': 1, 'model_responses': 1,
+                   'settlements': [{'status': 'success', 'error': None}]}
+        report = {'agent': 'proteus', 'model': 'fixture', 'reasoning': 'high',
+                  'returncode': 0, 'metrics': metrics}
+        runner.check_pipeline(report)
+        self.assertTrue(report['pipeline_ok'])  # Archived JSONL has no open-turn count.
+        for opened in (1, 2):
+            metrics['observed_user_turns'] = opened
+            runner.check_pipeline(report)
+            self.assertEqual(report['pipeline_ok'], opened == 1)
+
+    def test_private_audit_rejects_partial_foreign_and_failed_streams(self):
+        header = {'session_id':'one', 'records':1, 'dir':'workspace/first'}
+        row = {'session_id':'one', 'session_seq':1, 'timestamp_ms':1,
+               'entry':{'kind':'turn_opened', 'payload':{}}}
+        with patch.object(runner, 'audit_binary', return_value=Path('/fixture')), patch.object(
+                runner.subprocess, 'Popen') as spawn:
+            child = spawn.return_value.__enter__.return_value
+            for rows, code in [([], 0), ([dict(row, session_id='two')], 0),
+                               ([dict(row, session_seq=2)], 0), ([row], 1)]:
+                child.stdout = BytesIO(b''.join(json.dumps(r).encode()+b'\n' for r in [header, *rows]))
+                child.wait.return_value = code
+                with self.assertRaises(ValueError):
+                    runner.live_metrics('proteus', Path('/run'), [])
+            command = spawn.call_args.args[0]
+            self.assertIn('--unshare-net', command)
+            self.assertNotIn('/run/runtime', command)
+            self.assertNotIn('/run/workspace', command)
+
+    def test_preflights_count_only_requested_calls_and_keep_failed_results(self):
+        request = {'phase': {'phase':'requested'}, 'call': {'id':'a'}}
+        result = {'call_id':'a', 'ok':False}
+        settled = {'status':'cancelled'}
+        events = [('tool_call_recorded', request), ('tool_call_recorded', {'phase':{'phase':'started'}}),
+                  ('tool_result_recorded', {'result':result}), ('turn_settled', settled)]
+        with patch.object(runner, 'proteus_snapshot') as audit:
+            audit.return_value.__enter__.return_value = ({}, (({'kind':k},v) for k,v in events))
+            self.assertEqual(runner.tool_evidence([]), ([request], [result], [settled]))
 
     def test_restarted_followup_session_is_a_pipeline_error(self):
         args = SimpleNamespace(agent='pi', output=Path('/run'), timeout=1200)

@@ -21,7 +21,6 @@ use crate::{
 };
 
 use super::{
-    ToolOrchestrator,
     agent_control::{TASK_TOOL, calls_are_parallel_eligible, owns_tool_source},
     model_call_scope::with_model_call_origin,
 };
@@ -30,7 +29,6 @@ use super::{
 pub(crate) struct WorkflowHostRuntime {
     ctx: WorkflowInvocationContext,
     cwd: PathBuf,
-    tool_orchestrator: ToolOrchestrator,
     model_streams: model_stream::ModelStreams,
     operation_gate: tokio::sync::RwLock<()>,
     rejected_preparation: std::sync::atomic::AtomicBool,
@@ -67,7 +65,6 @@ impl WorkflowHostRuntime {
             model_streams: Default::default(),
             operation_gate: Default::default(),
             rejected_preparation: Default::default(),
-            tool_orchestrator: ToolOrchestrator::default(),
         }
     }
 
@@ -232,10 +229,8 @@ impl WorkflowHostRuntime {
 
     pub(crate) async fn visible_tools(&self, cwd: PathBuf) -> Result<Vec<ToolSpec>> {
         self.ensure_active()?;
-        match self.ctx.agent() {
-            Ok(ctx) => self.tool_orchestrator.visible_tool_specs(ctx, &cwd).await,
-            Err(_) => self.detached_tools().visible_specs(&cwd).await,
-        }
+        // Discovery uses the execution snapshot, not the turn's event or terminal bindings.
+        self.detached_tools().visible_specs(&cwd).await
     }
 
     pub(crate) async fn select_tools(
@@ -324,7 +319,7 @@ impl WorkflowHostRuntime {
         let _guard = self.operation_gate.read().await;
         self.run_active(async {
             match self.ctx.agent() {
-                Ok(ctx) => self.tool_orchestrator.execute(ctx, &task, call).await,
+                Ok(ctx) => super::execute_agent_tool(ctx, &task, call).await,
                 Err(_) => {
                     let cwd = match task {
                         Cow::Owned(task) => task.cwd,
@@ -354,15 +349,10 @@ impl WorkflowHostRuntime {
 
     fn detached_tools(&self) -> super::BoundTools {
         let ctx = self.ctx.execution();
-        super::BoundTools::new(
-            ctx.tools.clone(),
-            ctx.policy.clone(),
-            ctx.approval.clone(),
-            ctx.permission_grants.clone(),
+        super::BoundTools::from_execution(
+            ctx,
             super::ToolExecutionBinding::detached(ctx.scope.clone()),
         )
-        .with_hooks(ctx.hooks.clone())
-        .with_operations(ctx.operations.clone())
     }
 
     fn ensure_active(&self) -> Result<()> {

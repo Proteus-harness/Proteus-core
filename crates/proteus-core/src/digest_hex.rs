@@ -1,4 +1,4 @@
-//! Lowercase digest text used in model metadata and provider catalog filenames.
+//! Lowercase digest text for metadata, storage identifiers and cache filenames.
 use ring::digest::{Context as Digest, SHA256, digest};
 use std::io::{self, Write};
 

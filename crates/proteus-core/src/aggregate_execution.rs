@@ -12,9 +12,8 @@ use proteus_contracts::{
         AcceptedRead, AggregateCandidate, AppendAccepted, LogId, ReadAccepted, RecordStoreFormat,
         RecordStoreInit, RecordStoreMode, RecordStoreReceipt,
         execution_log::{
-            AggregateExecutionFact, AggregateImplementation, ExecutionLogAppend,
-            ExecutionLogBinding, ExecutionLogInit, ExecutionLogRead, ExecutionLogReadRequest,
-            ExecutionLogVersion, ExecutionRow, ExpectedRowIdentity,
+            AggregateExecutionFact, AggregateImplementation, ExecutionLogBinding, ExecutionLogInit,
+            ExecutionLogRead, ExecutionLogReadRequest, ExpectedRowIdentity,
         },
     },
 };
@@ -171,26 +170,6 @@ impl Admission {
     }
 }
 
-fn execution_row(
-    binding: ExecutionLogBinding,
-    fact: AggregateExecutionFact,
-) -> ExecutionRow<AggregateExecutionFact> {
-    let (sequence, id) = match &fact {
-        AggregateExecutionFact::Admitted { .. } => (1, binding.admission),
-        AggregateExecutionFact::ResultAccepted { .. } => (2, binding.completion),
-    };
-    ExecutionRow {
-        schema: ExecutionLogVersion::V1,
-        log_id: binding.log_id,
-        execution_id: binding.execution_id,
-        generation: binding.generation,
-        record_id: id.record_id,
-        operation_id: id.operation_id,
-        sequence,
-        fact,
-    }
-}
-
 pub(crate) fn stable_uuid(value: &impl Serialize) -> Result<Uuid> {
     let hashed = digest(&SHA256, &serde_json::to_vec(value)?);
     let mut bytes = [0; 16];
@@ -256,8 +235,8 @@ impl EventStore {
                 implementation,
                 input_sha256,
                 count,
-            } => Some(execution_row(
-                binding,
+            } => Some(RecordStoreClient::execution_row(
+                &binding,
                 AggregateExecutionFact::Admitted {
                     implementation,
                     completion: binding.completion,
@@ -358,19 +337,8 @@ impl EventStore {
         candidate: AggregateCandidate,
     ) -> Result<RecordStoreReceipt> {
         // Keep the exact typed result for a cold comparison if the write acknowledgement is lost.
-        let append = if let Some(binding) = self.admission.execution_log {
-            store
-                .append_execution(&ExecutionLogAppend {
-                    expected_sequence: 1,
-                    row: execution_row(
-                        binding,
-                        AggregateExecutionFact::ResultAccepted {
-                            admission_record: binding.admission.record_id,
-                            candidate: candidate.clone(),
-                        },
-                    ),
-                })
-                .await
+        let append = if let Some(binding) = &self.admission.execution_log {
+            store.append_execution(binding, &candidate).await
         } else {
             store
                 .append_accepted(&AppendAccepted {

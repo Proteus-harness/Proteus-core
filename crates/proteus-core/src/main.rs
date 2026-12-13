@@ -26,16 +26,14 @@ mod cli_doctor;
 mod cli_init;
 mod cli_prompt_replay;
 mod cli_tui;
+mod diagnostic_table;
 mod process_memory;
 mod tool_diagnostics;
 
 use cli_app::CliAppClient;
 use cli_commands::{CliCommand, InspectPlanFormat, InspectTopologyFormat, parse_cli_command};
 #[cfg(test)]
-use cli_commands::{
-    parse_app_server_http_command, parse_eval_report_command, parse_inspect_plan_command,
-    parse_inspect_topology_command, parse_prompt_replay_command,
-};
+use cli_commands::{parse_app_server_http_command, parse_prompt_replay_command};
 use cli_doctor::run_doctor;
 use cli_init::run_init;
 use cli_prompt_replay::run_prompt_replay;
@@ -271,19 +269,6 @@ async fn run_cli() -> Result<()> {
         )
         .await;
     }
-    if cli.interactive || cli.task.is_empty() {
-        let mut client = CliAppClient::launch(
-            config_path.as_deref(),
-            &cwd,
-            cli.resume_session.as_deref(),
-            config.permissions.mode,
-        )
-        .await?;
-        let result = run_repl(&mut client).await;
-        let shutdown = client.shutdown().await;
-        result?;
-        return shutdown;
-    }
 
     let mut client = CliAppClient::launch(
         config_path.as_deref(),
@@ -292,13 +277,17 @@ async fn run_cli() -> Result<()> {
         config.permissions.mode,
     )
     .await?;
-    let output = client.send(cli.task.join(" ")).await;
-    if let Ok(output) = &output {
-        println!("{}", output.text);
-    }
+    let result = if cli.interactive || cli.task.is_empty() {
+        run_repl(&mut client).await
+    } else {
+        client
+            .send(cli.task.join(" "))
+            .await
+            .map(|output| println!("{}", output.text))
+    };
+    // Shut down even on failure, keeping the original error if both fail.
     let shutdown = client.shutdown().await;
-    output?;
-    shutdown
+    result.and(shutdown)
 }
 
 fn render_module_list(manifests: &[ModuleManifest]) -> String {
@@ -528,63 +517,10 @@ fn render_eval_report(report: &proteus_core::core::EvalReport) -> String {
 }
 
 fn render_table<const N: usize>(headers: [&str; N], rows: &[[impl AsRef<str>; N]]) -> String {
-    let mut utf8_extra = Some(0usize);
-    let mut measure_cell = |cell: &str| {
-        let width = cell.chars().count();
-        utf8_extra = utf8_extra.and_then(|bytes| bytes.checked_add(cell.len() - width));
-        width
-    };
-    let mut widths = headers.map(&mut measure_cell);
-    for row in rows {
-        for (width, cell) in widths.iter_mut().zip(row) {
-            *width = (*width).max(measure_cell(cell.as_ref()));
-        }
-    }
-
-    let capacity = (|| {
-        let separators = N.saturating_sub(1).checked_mul(2)?;
-        let width = widths
-            .iter()
-            .try_fold(separators, |sum, width| sum.checked_add(*width))?;
-        let lines = rows.len().checked_add(2)?; // header, rule, and data rows
-        width
-            .checked_mul(lines)?
-            .checked_add(lines - 1)?
-            .checked_add(utf8_extra?)
-    })();
-    let mut rendered = String::new();
-    if let Some(bytes) = capacity {
-        let _ = rendered.try_reserve_exact(bytes);
-    }
-    write_table_row(&mut rendered, &headers, &widths);
-    rendered.push('\n');
-    for (index, width) in widths.into_iter().enumerate() {
-        if index != 0 {
-            rendered.push_str("  ");
-        }
-        rendered.extend(std::iter::repeat_n('-', width));
-    }
-    for row in rows {
-        rendered.push('\n');
-        write_table_row(&mut rendered, row, &widths);
-    }
-    rendered
-}
-
-fn write_table_row<const N: usize>(
-    rendered: &mut String,
-    row: &[impl AsRef<str>; N],
-    widths: &[usize; N],
-) {
-    use std::fmt::Write as _;
-
-    for (index, (cell, &width)) in row.iter().zip(widths).enumerate() {
-        if index != 0 {
-            rendered.push_str("  ");
-        }
-        let cell = cell.as_ref();
-        write!(rendered, "{cell:width$}").expect("writing to a String cannot fail");
-    }
+    let mut out = String::new();
+    let rows = rows.iter().map(|row| row.each_ref().map(AsRef::as_ref));
+    diagnostic_table::write_table(&mut out, headers, rows);
+    out
 }
 
 fn resolve_permission_mode(cli: &Cli, configured: PermissionMode) -> Result<PermissionMode> {

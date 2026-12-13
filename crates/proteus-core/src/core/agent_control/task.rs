@@ -3,7 +3,7 @@
 //! The tool owns only request shaping and optional worktree lifecycle. The
 //! child agent lifecycle remains behind `AgentControlToolHost`, while
 //! visibility, approval, timeout, events and output bounds stay in the normal
-//! `ToolRegistry -> ApprovalPolicy -> ToolOrchestrator -> Tool::invoke` path.
+//! `BoundTools -> ToolRegistry -> ApprovalPolicy -> Tool::invoke` path.
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;

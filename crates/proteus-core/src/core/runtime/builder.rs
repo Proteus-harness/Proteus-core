@@ -37,9 +37,7 @@ pub struct AgentRuntimeBuilder {
     thread_id: Option<ThreadId>,
     resumed_session: Option<SessionStore>,
     storage: Option<StorageService>,
-    resumed_history: Option<crate::contracts::ConversationSnapshot>,
     resumed_view: Option<(u64, usize)>,
-    deferred_resume_validation: bool,
 }
 
 impl AgentRuntimeBuilder {
@@ -61,9 +59,7 @@ impl AgentRuntimeBuilder {
             thread_id: None,
             resumed_session: None,
             storage: None,
-            resumed_history: None,
             resumed_view: None,
-            deferred_resume_validation: false,
         }
     }
 
@@ -138,28 +134,12 @@ impl AgentRuntimeBuilder {
     ) -> Self {
         self.thread_id = Some(thread_id);
         self.resumed_session = Some(session_store);
-        self.resumed_history = None;
         self.resumed_view = None;
-        self.deferred_resume_validation = true;
         self
     }
 
     /// A display snapshot may be shown before its canonical writer is opened.
     /// Its first continuation must validate and reconcile under the writer lease.
-    #[cfg(test)]
-    pub(crate) fn resume_from_session_snapshot(
-        self,
-        session_store: SessionStore,
-        history: crate::contracts::ConversationSnapshot,
-        thread_id: ThreadId,
-        deferred_validation: bool,
-    ) -> Self {
-        let mut builder = self.resume_from_session_store(session_store, thread_id);
-        builder.resumed_history = Some(history);
-        builder.deferred_resume_validation = deferred_validation;
-        builder
-    }
-
     pub(crate) fn resume_from_session_view(
         self,
         store: SessionStore,
@@ -169,7 +149,6 @@ impl AgentRuntimeBuilder {
     ) -> Self {
         let mut builder = self.resume_from_session_store(store, thread);
         builder.resumed_view = Some((revision, count));
-        builder.deferred_resume_validation = true;
         builder
     }
 
@@ -196,9 +175,7 @@ impl AgentRuntimeBuilder {
             thread_id,
             resumed_session,
             storage,
-            resumed_history,
             resumed_view,
-            deferred_resume_validation,
         } = self;
 
         anyhow::ensure!(
@@ -275,23 +252,9 @@ impl AgentRuntimeBuilder {
                 approval.can_request_approval(),
             )
         });
-        let mut resume_context = None;
-        let history = if resumed_view.is_some() {
-            Vec::new()
-        } else if resume_history {
-            match resumed_history {
-                Some(history) => {
-                    resume_context = Some((history.revision, history.model_context));
-                    history.messages
-                }
-                None => session_store
-                    .as_ref()
-                    .map(SessionStore::load_messages)
-                    .transpose()?
-                    .unwrap_or_default(),
-            }
-        } else {
-            Vec::new()
+        let history = match &session_store {
+            Some(store) if resume_history && resumed_view.is_none() => store.load_messages()?,
+            _ => Vec::new(),
         };
         let session_started =
             resume_history && resumed_view.map_or(!history.is_empty(), |(_, count)| count > 0);
@@ -316,7 +279,7 @@ impl AgentRuntimeBuilder {
             history,
             session_started,
         );
-        session.deferred_resume_validation = Mutex::new(deferred_resume_validation);
+        session.deferred_resume_validation = Mutex::new(resume_history);
         if let Some((revision, count)) = resumed_view {
             session
                 .history_resident
@@ -327,14 +290,6 @@ impl AgentRuntimeBuilder {
             session
                 .history_revision
                 .store(revision, std::sync::atomic::Ordering::SeqCst);
-        }
-        if let Some((revision, observations)) = resume_context {
-            session
-                .history_revision
-                .store(revision, std::sync::atomic::Ordering::SeqCst);
-            session.model_context = Arc::new(Mutex::new(
-                crate::core::model_context::ModelContextState::from_snapshot(observations),
-            ));
         }
 
         Ok(AgentRuntime {

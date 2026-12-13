@@ -7,7 +7,7 @@ use proteus_contracts::{
         AppContextHistorySummary, AppLatestToolState, AppSessionSummary, AppTranscriptCursor,
         AppTranscriptMessage, AppTranscriptPage, AppTranscriptTurns,
     },
-    contracts::ConversationSnapshot,
+    contracts::{ConversationSnapshot, StorageResumeState},
     domain::{ModelRequestUsage, SessionId, SessionUsageSnapshot},
 };
 use serde::{Deserialize, Serialize};
@@ -35,12 +35,14 @@ pub(crate) use text_rows::{CompactTextRow, DisplayRows, transcript_role};
 #[cfg(test)]
 mod tests;
 
+type Transcript = Vec<AppTranscriptMessage>;
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SessionReadModel<T = Vec<AppTranscriptMessage>> {
+pub(crate) struct SessionReadModel {
     pub summary: AppSessionSummary,
     pub conversation: ConversationSnapshot,
-    pub transcript: T,
+    pub transcript: Transcript,
     pub usage: SessionUsageSnapshot,
     #[serde(skip)]
     pub(super) prefix: Option<PrefixIdentities>,
@@ -65,8 +67,23 @@ impl CachedTranscriptPage {
 pub(crate) struct SessionReadView {
     pub summary: AppSessionSummary,
     pub revision: u64,
-    pub transcript: Vec<AppTranscriptMessage>,
+    pub transcript: Transcript,
     pub cursor: Option<AppTranscriptCursor>,
+}
+
+impl SessionReadView {
+    fn from_page(summary: AppSessionSummary, revision: u64, page: AppTranscriptPage) -> Self {
+        Self {
+            summary,
+            revision,
+            transcript: page.messages,
+            cursor: Some(AppTranscriptCursor {
+                revision: page.revision,
+                before: page.start,
+                base: page.base,
+            }),
+        }
+    }
 }
 
 enum FreshUsage {
@@ -76,19 +93,28 @@ enum FreshUsage {
 
 #[derive(Debug)]
 pub(crate) struct SessionTranscriptAppend {
-    pub transcript: Vec<AppTranscriptMessage>,
+    pub transcript: Transcript,
     pub conversation_appended: usize,
 }
 
-impl<T> SessionReadModel<T> {
-    pub(crate) fn from_validated(
+impl SessionReadModel {
+    fn from_validated(
         store: &RemoteSessionStore,
         read: RemoteValidatedRead,
-        render: impl FnOnce(&mut RemoteJournalSnapshot, &[ModelRequestUsage]) -> Result<T>,
+        render: impl FnOnce(&mut RemoteJournalSnapshot, &[ModelRequestUsage]) -> Result<Transcript>,
     ) -> Result<Self> {
         let (mut snapshot, state) = read.into_parts();
         let transcript = render(&mut snapshot, &state.usage.requests)?;
-        let prefix = display_prefix(&mut snapshot, &state.conversation.messages, Vec::new())?;
+        Self::from_rows(store, &mut snapshot, state, transcript)
+    }
+
+    fn from_rows(
+        store: &RemoteSessionStore,
+        snapshot: &mut RemoteJournalSnapshot,
+        state: StorageResumeState,
+        transcript: Transcript,
+    ) -> Result<Self> {
+        let prefix = display_prefix(snapshot, &state.conversation.messages, Vec::new())?;
         Ok(Self {
             summary: cache::summary(store, &state.conversation.messages)?,
             conversation: ConversationSnapshot {
@@ -101,9 +127,7 @@ impl<T> SessionReadModel<T> {
             prefix: Some(prefix),
         })
     }
-}
 
-impl SessionReadModel {
     fn matches_parts(
         store: &RemoteSessionStore,
         summary: &AppSessionSummary,
@@ -126,7 +150,7 @@ impl RemoteSessionStore {
         &self,
         count: usize,
         revision: u64,
-        transcript: Vec<AppTranscriptMessage>,
+        transcript: Transcript,
     ) -> Result<SessionReadView> {
         let summary = cache::summary_with(self, count, || {
             proteus_session_semantics::session_preview::from_text_rows(
@@ -147,10 +171,7 @@ impl RemoteSessionStore {
         &self,
         read: RemoteValidatedRead,
         paged: bool,
-        render: impl FnOnce(
-            &mut RemoteJournalSnapshot,
-            &[ModelRequestUsage],
-        ) -> Result<Vec<AppTranscriptMessage>>,
+        render: impl FnOnce(&mut RemoteJournalSnapshot, &[ModelRequestUsage]) -> Result<Transcript>,
     ) -> Result<SessionReadView> {
         self.project_startup_view(read, paged, false, |snapshot, requests| {
             render(snapshot, requests).map(DisplayRows::Full)
@@ -225,7 +246,8 @@ impl RemoteSessionStore {
                 #[cfg(feature = "memory-diagnostics")]
                 let trace =
                     crate::memory_diagnostics::Scope::new("startup.display.background_publish");
-                let saved = projection.save(&store, &source, &pending.usage, &pending.rows);
+                let saved =
+                    projection.save(&store, &source, &pending.usage, pending.rows.for_cache());
                 #[cfg(feature = "memory-diagnostics")]
                 trace.sample(
                     "startup.display.background_save_returned",
@@ -239,20 +261,11 @@ impl RemoteSessionStore {
                 drop(pending);
                 crate::release_unused_allocator_pages();
             });
-            return Ok(SessionReadView {
-                summary,
-                revision,
-                transcript: page.messages,
-                cursor: Some(AppTranscriptCursor {
-                    revision: page.revision,
-                    before: page.start,
-                    base: None,
-                }),
-            });
+            return Ok(SessionReadView::from_page(summary, revision, page));
         }
         #[cfg(feature = "memory-diagnostics")]
         trace.sample("startup.display.cache_publish.begin", &[]);
-        let _ = projection.save(self, &source, &usage, &transcript);
+        let _ = projection.save(self, &source, &usage, transcript.for_cache());
         // Reading the named page can decode the same request ledger again.
         drop(usage);
         #[cfg(feature = "memory-diagnostics")]
@@ -268,22 +281,14 @@ impl RemoteSessionStore {
         } else {
             None
         };
-        let (transcript, cursor) = match page {
-            Some(page) => (
-                page.messages,
-                Some(AppTranscriptCursor {
-                    revision: page.revision,
-                    before: page.start,
-                    base: page.base,
-                }),
-            ),
-            None => (transcript.into_full(), None),
-        };
-        Ok(SessionReadView {
-            summary,
-            revision,
-            transcript,
-            cursor,
+        Ok(match page {
+            Some(page) => SessionReadView::from_page(summary, revision, page),
+            None => SessionReadView {
+                summary,
+                revision,
+                transcript: transcript.into_full(),
+                cursor: None,
+            },
         })
     }
 
@@ -296,7 +301,7 @@ impl RemoteSessionStore {
         cache::load_conversation(self)
     }
 
-    pub(crate) fn fresh_read_transcript(&self) -> Option<Vec<AppTranscriptMessage>> {
+    pub(crate) fn fresh_read_transcript(&self) -> Option<Transcript> {
         cache::load_transcript(self)
     }
 
@@ -311,10 +316,7 @@ impl RemoteSessionStore {
     #[cfg(test)]
     pub(crate) fn project_read_model(
         &self,
-        render: impl FnOnce(
-            &mut RemoteJournalSnapshot,
-            &[ModelRequestUsage],
-        ) -> Result<Vec<AppTranscriptMessage>>,
+        render: impl FnOnce(&mut RemoteJournalSnapshot, &[ModelRequestUsage]) -> Result<Transcript>,
     ) -> Result<SessionReadModel> {
         self.project_sourced_read_model(None, render)
             .map(|(_, model, _)| model)
@@ -325,11 +327,8 @@ impl RemoteSessionStore {
     pub(crate) fn project_sourced_transcript(
         &self,
         expected: Option<&RemoteCacheSource>,
-        render: impl FnOnce(
-            &mut RemoteJournalSnapshot,
-            &[ModelRequestUsage],
-        ) -> Result<Vec<AppTranscriptMessage>>,
-    ) -> Result<(RemoteCacheSource, Vec<AppTranscriptMessage>)> {
+        render: impl FnOnce(&mut RemoteJournalSnapshot, &[ModelRequestUsage]) -> Result<Transcript>,
+    ) -> Result<(RemoteCacheSource, Transcript)> {
         let (source, model) = self.prepare_sourced_read_model(expected, render)?;
         let (view, _) = cache::save_owned_view(self, &source, model, None);
         Ok((source, view.transcript))
@@ -341,10 +340,7 @@ impl RemoteSessionStore {
     pub(crate) fn project_sourced_read_model(
         &self,
         expected: Option<&RemoteCacheSource>,
-        render: impl FnOnce(
-            &mut RemoteJournalSnapshot,
-            &[ModelRequestUsage],
-        ) -> Result<Vec<AppTranscriptMessage>>,
+        render: impl FnOnce(&mut RemoteJournalSnapshot, &[ModelRequestUsage]) -> Result<Transcript>,
     ) -> Result<(
         RemoteCacheSource,
         SessionReadModel,
@@ -358,10 +354,7 @@ impl RemoteSessionStore {
     fn prepare_sourced_read_model(
         &self,
         expected: Option<&RemoteCacheSource>,
-        render: impl FnOnce(
-            &mut RemoteJournalSnapshot,
-            &[ModelRequestUsage],
-        ) -> Result<Vec<AppTranscriptMessage>>,
+        render: impl FnOnce(&mut RemoteJournalSnapshot, &[ModelRequestUsage]) -> Result<Transcript>,
     ) -> Result<(RemoteCacheSource, SessionReadModel)> {
         let read = RemoteValidatedRead::open_for_display(self.clone())?;
         let source = RemoteCacheSource::from_cursor(read.cursor());

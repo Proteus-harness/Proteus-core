@@ -2,11 +2,11 @@
 use super::*;
 use crate::process_adapters::ProcessExportClient;
 use proteus_contracts::record_store::{
-    ACCEPTED, APPEND_ACCEPTED, AUTHORITY, AcceptedRead, AppendAccepted, CONTRACT_VERSION,
-    ReadAccepted, RecordStoreFormat, RecordStoreInit, RecordStoreReceipt, SLOT,
+    ACCEPTED, APPEND_ACCEPTED, AUTHORITY, AcceptedRead, AggregateCandidate, AppendAccepted,
+    CONTRACT_VERSION, ReadAccepted, RecordStoreFormat, RecordStoreInit, RecordStoreReceipt, SLOT,
     execution_log::{
         AggregateExecutionFact, ExecutionLogAppend, ExecutionLogBinding, ExecutionLogInit,
-        ExecutionLogRead, ExecutionLogReadRequest,
+        ExecutionLogRead, ExecutionLogReadRequest, ExecutionLogVersion, ExecutionRow,
     },
 };
 use serde_json::json;
@@ -29,6 +29,26 @@ impl RecordStoreClient {
             "legacy init does not open ExecutionLog/v1"
         );
         Self::connect_bound(worker, root, init.format, &init, private_control, None)
+    }
+
+    pub(crate) fn execution_row(
+        binding: &ExecutionLogBinding,
+        fact: AggregateExecutionFact,
+    ) -> ExecutionRow<AggregateExecutionFact> {
+        let (sequence, id) = match &fact {
+            AggregateExecutionFact::Admitted { .. } => (1, binding.admission),
+            AggregateExecutionFact::ResultAccepted { .. } => (2, binding.completion),
+        };
+        ExecutionRow {
+            schema: ExecutionLogVersion::V1,
+            log_id: binding.log_id,
+            execution_id: binding.execution_id,
+            generation: binding.generation,
+            record_id: id.record_id,
+            operation_id: id.operation_id,
+            sequence,
+            fact,
+        }
     }
 
     pub(crate) fn connect_execution(
@@ -127,31 +147,36 @@ impl RecordStoreClient {
         }
         Ok(outcome)
     }
+
     pub(crate) async fn append_execution(
         &self,
-        request: &ExecutionLogAppend,
+        expected: &ExecutionLogBinding,
+        candidate: &AggregateCandidate,
     ) -> Result<RecordStoreReceipt> {
-        let binding = self.execution.context("not an ExecutionLog/v1 port")?;
-        let AggregateExecutionFact::ResultAccepted {
-            admission_record,
-            candidate,
-        } = &request.row.fact
-        else {
-            anyhow::bail!("expected a result fact");
-        };
+        let binding = self
+            .execution
+            .as_ref()
+            .context("not an ExecutionLog/v1 port")?;
         candidate.validate().map_err(anyhow::Error::msg)?;
         anyhow::ensure!(
-            request.expected_sequence == 1
-                && request.row.sequence == 2
-                && request.row.log_id == binding.log_id
-                && request.row.execution_id == binding.execution_id
-                && request.row.generation == binding.generation
-                && request.row.record_id == binding.completion.record_id
-                && request.row.operation_id == binding.completion.operation_id
-                && *admission_record == binding.admission.record_id,
+            expected.log_id == binding.log_id
+                && expected.execution_id == binding.execution_id
+                && expected.generation == binding.generation
+                && expected.completion == binding.completion
+                && expected.admission.record_id == binding.admission.record_id,
             "execution result does not match the bound admission"
         );
-        let receipt: RecordStoreReceipt = self.client.invoke(APPEND_ACCEPTED, request).await?;
+        let request = ExecutionLogAppend {
+            expected_sequence: 1,
+            row: Self::execution_row(
+                binding,
+                AggregateExecutionFact::ResultAccepted {
+                    admission_record: binding.admission.record_id,
+                    candidate: candidate.clone(),
+                },
+            ),
+        };
+        let receipt: RecordStoreReceipt = self.client.invoke(APPEND_ACCEPTED, &request).await?;
         anyhow::ensure!(
             receipt.operation_id == binding.completion.operation_id
                 && receipt.sequence == 2

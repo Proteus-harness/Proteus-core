@@ -133,6 +133,7 @@ def run_language(root, language, timeout):
                            binary=driver.BINARIES['proteus'], base_config=driver.CORE/'configs/config.toml',
                            timeout=timeout, disable_subagents=True, auth_file=None, case_dir=case)
     try:
+        runner.audit_binary()
         inner, mounts = adapters.prepare(args, runtime)
         runner.remove_auth(runtime)
         data = driver.read_json(runtime/'configs/eval.json')
@@ -159,12 +160,7 @@ def run_language(root, language, timeout):
         command = driver.sandbox(inner, mounts, workspace, runtime, environment)
         command.insert(1, '--unshare-net')
         status = runner.execute(command, output, timeout, {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
-        journals = list((runtime/'sessions').rglob('journal.jsonl'))
-        records = [json.loads(line) for path in journals for line in path.read_text().splitlines()]
-        results = [row['payload']['value']['result'] for row in records if row['kind'] == 'tool_result_recorded']
-        calls = [row['payload']['value'] for row in records if row['kind'] == 'tool_call_recorded'
-                 and row['payload']['value']['phase'].get('phase') == 'requested']
-        settled = [row['payload']['value'] for row in records if row['kind'] == 'turn_settled']
+        calls, results, settled = runner.tool_evidence(mounts)
         okay = (status['returncode'] == 0 and not status['timed_out'] and len(results) == 2
                 and all(result['ok'] and f'PREFLIGHT_OK_{index+1}' in result['output']
                         for index, result in enumerate(results))

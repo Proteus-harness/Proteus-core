@@ -148,7 +148,7 @@ root/child threads. `record_id` идентифицирует record и дела�
   связанный с `exchange_id`;
 - `tool_call_recorded` — call и policy/approval resolution до потенциального
   side effect;
-- `tool_result_recorded` — post-orchestrator canonical result, связанный по
+- `tool_result_recorded` — канонический результат `BoundTools`, связанный по
   `call_id`;
 - `turn_settled` — success/error/cancel/timeout и итоговый `AgentOutput`, если
   он существует.
@@ -329,7 +329,7 @@ Provider wire replay также не является canonical: adapter сно�
 ### Prompt Replay v0
 
 `proteus --config <profile> replay prompt <session-dir-or-journal-path>` читает
-journal через общий `SessionStore`/`JournalProjection` reader и выбирает
+журнал через `SessionStore`, проверяет все записи и выбирает
 завершённую пару `model_request_recorded` + `model_response_recorded`:
 
 - переданный `--exchange-id` ищется строго;
@@ -339,7 +339,7 @@ journal через общий `SessionStore`/`JournalProjection` reader и вы�
 
 Сохранённый `CanonicalModelRequest` уже находится после `RequestShaper`, поэтому
 replay передаёт его напрямую model adapter-у. Context building, compaction,
-selection hooks, повторный shaping, workflow и `ToolOrchestrator` не запускаются.
+selection hooks, повторный shaping, workflow и `BoundTools` не запускаются.
 Так как `ModelRef` является частью exact request, `recorded_model` и
 `replay_model` в v0 совпадают; выбранный transport фиксируется отдельно в
 `replay_adapter`.
@@ -412,7 +412,7 @@ immutable binding. Tool lifecycle записывает отдельный generi
 `ToolExecutionRecorder`: attribution передаётся на каждом вызове, поэтому
 root/child presentation threads сохраняются как optional projection, а
 detached tool facts не требуют invented Turn. Generic lifecycle исполняет
-`BoundTools`; agent-shaped `ToolOrchestrator` остался только wrapper-ом для
+`BoundTools`; `execute_agent_tool` — только адаптер для
 `AgentWorkflowContext`, presentation events, task/user-input и agent-control
 enrichment. Это не ограничение journal schema.
 

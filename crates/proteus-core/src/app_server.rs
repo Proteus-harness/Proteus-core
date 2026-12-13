@@ -93,6 +93,11 @@ enum WireEvent<'a> {
     Event { event: &'a AppServerEvent },
 }
 
+// Some(Null) is a valid command payload, distinct from an acknowledgement.
+fn to_payload(value: impl serde::Serialize) -> Result<Option<serde_json::Value>> {
+    Ok(Some(serde_json::to_value(value)?))
+}
+
 fn command_response(id: Option<String>, result: Result<Option<serde_json::Value>>) -> StdioOutput {
     match result {
         Ok(output) => StdioOutput::Response {

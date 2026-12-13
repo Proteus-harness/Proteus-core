@@ -1,19 +1,6 @@
 use super::*;
 
-// The previous value is about to be replaced; move its formatting rather than copying it.
-pub(super) fn assign_toml_field(
-    table: &mut dyn toml_edit::TableLike,
-    key: &str,
-    mut next: toml_edit::Item,
-) {
-    if let (Some(old), Some(next)) = (
-        table.get_mut(key).and_then(toml_edit::Item::as_value_mut),
-        next.as_value_mut(),
-    ) {
-        *next.decor_mut() = std::mem::take(old.decor_mut());
-    }
-    table.insert(key, next);
-}
+type Presets = BTreeMap<String, crate::core::ProviderProfileConfig>;
 
 async fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     use tokio::io::AsyncWriteExt;
@@ -93,15 +80,37 @@ fn initial_profile_source(config: &AppConfig) -> std::borrow::Cow<'_, AppConfig>
 
 #[cfg(test)]
 pub(super) async fn persist_config_builder(path: &Path, config: &AppConfig) -> Result<()> {
-    persist_config_builder_with_components(path, config, &BTreeSet::new()).await
+    // Typed tests have no request. Infer whether they edited the slot directly.
+    let keep = !crate::core::config_selection(path)?.is_empty()
+        && source_baseline(path)
+            .await?
+            .is_some_and(|old| old.module_config.get("model") == config.module_config.get("model"));
+    persist_config_builder_with_components(
+        path,
+        config,
+        &BTreeSet::new(),
+        Some(&config.providers),
+        keep.then_some(&[]),
+    )
+    .await
 }
 
 pub(super) async fn persist_config_builder_with_components(
     path: &Path,
     config: &AppConfig,
     component_ids: &BTreeSet<String>,
+    inline_presets: Option<&Presets>,
+    model_delta: Option<&[String]>,
 ) -> Result<()> {
     let selection = crate::core::config_selection(path)?;
+    let model_delta = model_delta.filter(|_| !selection.is_empty());
+    // The effective child catalogue may have gained parent aliases after a
+    // selection reset. Only persist the local replacement (including {}).
+    let presets = if selection.is_empty() {
+        Some(&config.providers)
+    } else {
+        inline_presets
+    };
     let physical = crate::core::physical_config_path(path);
     if let Some(parent) = physical.parent() {
         tokio::fs::create_dir_all(parent).await?;
@@ -111,7 +120,7 @@ pub(super) async fn persist_config_builder_with_components(
         .extension()
         .is_some_and(|extension| extension == "json")
     {
-        return persist_json_profile(path, config, component_ids).await;
+        return persist_json_profile(path, config, component_ids, presets, model_delta).await;
     }
 
     let mut doc = if !tokio::fs::try_exists(&physical).await?
@@ -134,8 +143,8 @@ pub(super) async fn persist_config_builder_with_components(
     }
 
     let baseline = source_baseline(path).await?;
-    let model_changes = model_source_changed(config, baseline.as_ref());
-    if model_changes.0
+    let model_changes = model_source_changes(config, baseline.as_ref(), presets);
+    if model_changes.choice
         && doc.get("model").is_none()
         && doc.get("active_provider").is_none()
         && let Some(outer) = &mut outer
@@ -185,25 +194,34 @@ pub(super) async fn persist_config_builder_with_components(
     }
     doc["agent_control"]["surface"] = toml_edit::value(config.agent_control.surface.as_str());
 
-    let preserve_model_settings =
-        !selection.is_empty() && model_settings_unchanged(config, baseline.as_ref());
     let mut module_config_doc = module_config_toml_document(&config.module_config)?;
-    if preserve_model_settings {
-        if let Some(table) = module_config_doc
+    if let Some(ids) = model_delta {
+        let settings = module_config_doc["module_config"]
+            .as_table_like_mut()
+            .context("module_config must be a table")?;
+        let mut local = doc
             .get_mut("module_config")
             .and_then(toml_edit::Item::as_table_like_mut)
-        {
-            match doc
-                .get_mut("module_config")
-                .and_then(|item| item.get_mut("model"))
+            .and_then(|table| table.remove("model"));
+        let mut merged = settings
+            .get_mut("model")
+            .and_then(toml_edit::Item::as_table_like_mut);
+        for id in ids {
+            if let Some(value) = merged.as_deref_mut().and_then(|slot| slot.remove(id)) {
+                local
+                    .get_or_insert_with(toml_edit::table)
+                    .as_table_like_mut()
+                    .context("model settings must be a table")?
+                    .insert(id, value);
+            } else if let Some(table) = local.as_mut().and_then(toml_edit::Item::as_table_like_mut)
             {
-                Some(local) => {
-                    table.insert("model", std::mem::take(local));
-                }
-                None => {
-                    table.remove("model");
-                }
+                table.remove(id);
             }
+        }
+        if let Some(slot) = local {
+            settings.insert("model", slot);
+        } else {
+            settings.remove("model");
         }
     }
     doc["module_config"] = module_config_doc
@@ -241,7 +259,12 @@ pub(super) async fn persist_config_builder_with_components(
     .context("addon settings cannot be represented as TOML")?
     .parse::<toml_edit::DocumentMut>()?;
     doc["addons"] = std::mem::take(&mut managed["addons"]);
-    doc["tools"]["mcp_servers"] = std::mem::take(&mut managed["tools"]["mcp_servers"]);
+    let servers = &mut managed["tools"]["mcp_servers"];
+    // Nonempty lists serialize as an array of tables, not an inline value.
+    if doc["tools"].is_inline_table() {
+        servers.make_value();
+    }
+    doc["tools"]["mcp_servers"] = std::mem::take(servers);
     if !component_ids.is_empty() {
         // Persist only installed aliases, keeping unrelated inherited descriptors
         // driven by their fragments. Full touched descriptors retain launch controls.
@@ -260,18 +283,25 @@ pub(super) async fn persist_config_builder_with_components(
         if doc.get("components").is_none() {
             doc["components"] = toml_edit::table();
         }
+        let mut updates = components
+            .get_mut("components")
+            .and_then(toml_edit::Item::as_table_like_mut);
+        let inline = doc["components"].is_inline_table();
+        let target = doc["components"]
+            .as_table_like_mut()
+            .context("config components must be a table")?;
         for id in component_ids {
-            match components
-                .get_mut("components")
-                .and_then(|components| components.get_mut(id))
-            {
-                Some(component) => doc["components"][id] = std::mem::take(component),
-                None => {
-                    doc["components"]
-                        .as_table_like_mut()
-                        .context("config components must be a table")?
-                        .remove(id);
-                }
+            // Remove consumes only real entries; Item::get_mut creates missing keys.
+            let Some(component) = updates.as_deref_mut().and_then(|table| table.remove(id)) else {
+                target.remove(id);
+                continue;
+            };
+            // Preserve existing key formatting in regular tables. Inline maps
+            // need TableLike::insert to convert a table into an inline value.
+            if !inline && let Some(old) = target.get_mut(id) {
+                *old = component;
+            } else {
+                target.insert(id, component);
             }
         }
     }
@@ -302,6 +332,8 @@ async fn persist_json_profile(
     path: &Path,
     config: &AppConfig,
     component_ids: &BTreeSet<String>,
+    presets: Option<&Presets>,
+    model_delta: Option<&[String]>,
 ) -> Result<()> {
     let selection = crate::core::config_selection(path)?;
     let physical = crate::core::physical_config_path(path);
@@ -317,28 +349,8 @@ async fn persist_json_profile(
         Err(error) => return Err(error.into()),
     };
     let baseline = source_baseline(path).await?;
-    let model_changes = model_source_changed(config, baseline.as_ref());
-    if model_changes.0 && !selection.is_empty() {
-        let child = crate::core::selected_config_value_mut(&mut document, &selection)?;
-        if child.get("model").is_none() && child.get("active_provider").is_none() {
-            let (name, parents) = selection.split_last().unwrap();
-            if let Some(roles) = crate::core::selected_config_value_mut(&mut document, parents)?
-                .get_mut("agent_control")
-                .and_then(|control| control.get_mut("roles"))
-                .and_then(Value::as_array_mut)
-            {
-                if let Some(role) = roles
-                    .iter_mut()
-                    .find(|role| role.get("name").and_then(Value::as_str) == Some(name.as_str()))
-                {
-                    role.as_object_mut()
-                        .context("agent role must be an object")?
-                        .remove("model");
-                }
-            }
-        }
-    }
-    let root = crate::core::selected_config_value_mut(&mut document, &selection)?
+    let model_changes = model_source_changes(config, baseline.as_ref(), presets);
+    let root = AppConfig::model_edit_target(&mut document, &selection, model_changes.choice)?
         .as_object_mut()
         .context("config JSON root must be an object")?;
     persist_json_model_source(
@@ -354,30 +366,31 @@ async fn persist_json_profile(
         super::models::changed_roles(config, baseline.as_ref()),
     )?;
     super::behaviors::json(root, &config.modes, baseline.as_ref().map(|b| &b.modes))?;
-    let preserve_model_settings =
-        !selection.is_empty() && model_settings_unchanged(config, baseline.as_ref());
-    let local_model_settings = preserve_model_settings
-        .then(|| {
-            root.get_mut("module_config")
-                .and_then(|item| item.get_mut("model"))
-                .map(Value::take)
-        })
-        .flatten();
+    if let Some(ids) = model_delta {
+        let settings = next["module_config"]
+            .as_object_mut()
+            .context("module_config must be an object")?;
+        let mut local = root
+            .get_mut("module_config")
+            .and_then(Value::as_object_mut)
+            .and_then(|table| table.remove("model"));
+        let mut merged = settings.get_mut("model").and_then(Value::as_object_mut);
+        for id in ids {
+            if let Some(value) = merged.as_deref_mut().and_then(|slot| slot.remove(id)) {
+                local.get_or_insert_with(|| serde_json::json!({}))[id] = value;
+            } else if let Some(entries) = local.as_mut().and_then(Value::as_object_mut) {
+                entries.remove(id);
+            }
+        }
+        if let Some(slot) = local {
+            settings.insert("model".into(), slot);
+        } else {
+            settings.remove("model");
+        }
+    }
     for key in ["modules", "module_config", "addons"] {
         let value = next.get_mut(key).map(Value::take).unwrap_or(Value::Null);
         root.insert(key.into(), value);
-    }
-    if preserve_model_settings {
-        if let Some(settings) = root.get_mut("module_config").and_then(Value::as_object_mut) {
-            match local_model_settings {
-                Some(local) => {
-                    settings.insert("model".into(), local);
-                }
-                None => {
-                    settings.remove("model");
-                }
-            }
-        }
     }
     for (section, keys) in [
         ("permissions", &["mode"][..]),
@@ -434,22 +447,40 @@ async fn source_baseline(path: &Path) -> Result<Option<AppConfig>> {
     AppConfig::load(Some(path)).await.map(Some)
 }
 
-// Effective settings include parent-owned entries. An unrelated inline save
-// retains exactly the child's authored table, including its absence.
-fn model_settings_unchanged(config: &AppConfig, baseline: Option<&AppConfig>) -> bool {
-    baseline.is_some_and(|baseline| {
-        config.module_config.get("model") == baseline.module_config.get("model")
+/// A supplied model slot replaces it entirely, even with {}. Otherwise the
+/// local source owns only its old entries plus explicitly seeded/removed IDs.
+/// Component aliases are not export IDs. An empty delta keeps absence, too.
+pub(super) fn model_settings_delta(
+    request: &proteus_contracts::app_protocol::http::SetConfigBuilderRequest,
+) -> Option<Vec<String>> {
+    (!request.module_config.contains_key("model")).then(|| {
+        request
+            .component_packages
+            .iter()
+            .filter_map(|package| package.initial_config.get("model"))
+            .flat_map(|settings| settings.keys())
+            .chain(&request.remove_model_connections)
+            .cloned()
+            .collect()
     })
 }
 
-fn model_source_changed(config: &AppConfig, baseline: Option<&AppConfig>) -> (bool, bool) {
-    let Some(baseline) = baseline else {
-        return (true, false);
-    };
-    (
-        super::models::source_choice(config) != super::models::source_choice(baseline),
-        config.providers != baseline.providers,
-    )
+struct ModelSourceChanges<'a> {
+    choice: bool,
+    presets: Option<&'a Presets>,
+}
+
+fn model_source_changes<'a>(
+    config: &AppConfig,
+    baseline: Option<&AppConfig>,
+    presets: Option<&'a Presets>,
+) -> ModelSourceChanges<'a> {
+    ModelSourceChanges {
+        choice: baseline.is_none_or(|old| {
+            super::models::source_choice(config) != super::models::source_choice(old)
+        }),
+        presets: presets.filter(|map| baseline.is_some_and(|old| *map != &old.providers)),
+    }
 }
 
 // JSON and TOML encode the same source-selection rules. Keep the writers
@@ -464,9 +495,11 @@ fn model_source_keys<'a>(
     inherited: Option<&'a str>,
     choice: Option<&str>,
     has: impl Fn(&str) -> bool,
-    (choice_changed, presets_changed): (bool, bool),
+    changes: &ModelSourceChanges<'_>,
     inline: bool,
 ) -> Result<ModelSourceKeys<'a>> {
+    let choice_changed = changes.choice;
+    let presets_changed = changes.presets.is_some();
     if let Some(key) = inherited {
         // An additive include wrapper can change its choice, but cannot
         // remove a parent's choice or replace its catalogue.
@@ -490,14 +523,14 @@ fn model_source_keys<'a>(
     let named = has_model
         || has("models")
         || (!has_choice && !has_providers && (choice_changed || presets_changed));
-    let (presets_key, choice_key) = if named {
-        ("models", "model")
-    } else {
-        ("providers", "active_provider")
-    };
+    // A child may use "model" with "providers". Renaming its catalogue
+    // would change whether it inherits the parent's models.
+    let named_presets = named && !(inline && has_providers);
+    let presets_key = if named_presets { "models" } else { "providers" };
+    let choice_key = if named { "model" } else { "active_provider" };
     Ok(ModelSourceKeys {
-        remove_legacy: named,
-        presets: (presets_changed || (named && has_providers)).then_some(presets_key),
+        remove_legacy: named_presets,
+        presets: (presets_changed || (named_presets && has_providers)).then_some(presets_key),
         // An unrelated inline save must not pin its inherited model.
         choice: (has_choice || choice_changed || !inline).then_some(choice_key),
     })
@@ -507,7 +540,7 @@ fn persist_toml_model_source(
     document: &mut toml_edit::DocumentMut,
     config: &AppConfig,
     baseline: Option<&AppConfig>,
-    changes: (bool, bool),
+    changes: ModelSourceChanges<'_>,
     inline: bool,
     inherited_choice: Option<&str>,
 ) -> Result<()> {
@@ -516,7 +549,7 @@ fn persist_toml_model_source(
         inherited_choice,
         choice,
         |key| document.get(key).is_some(),
-        changes,
+        &changes,
         inline,
     )?;
     if keys.remove_legacy {
@@ -524,7 +557,16 @@ fn persist_toml_model_source(
         document.remove("providers");
     }
     if let Some(key) = keys.presets {
-        super::models::toml_presets(document, key, config, baseline)?;
+        let presets = changes.presets.unwrap_or(&config.providers);
+        super::models::toml_presets(document, key, presets, baseline)?;
+        // An emptied implicit or dotted table would otherwise disappear.
+        if inline
+            && presets.is_empty()
+            && let Some(table) = document[key].as_table_mut()
+        {
+            table.set_implicit(false);
+            table.set_dotted(false);
+        }
     }
     if let Some(key) = keys.choice {
         if let Some(name) = choice {
@@ -540,16 +582,19 @@ fn persist_json_model_source(
     source: &mut serde_json::Map<String, Value>,
     config: &AppConfig,
     baseline: Option<&AppConfig>,
-    changes: (bool, bool),
+    changes: ModelSourceChanges<'_>,
     inline: bool,
     inherited_choice: Option<&str>,
 ) -> Result<()> {
     let choice = super::models::source_choice(config);
+    // A null child field is not a local choice. Preserve it on unrelated
+    // saves, and let the catalogue select the spelling on a real edit.
+    let null_choice = inline && source.get("model").is_some_and(Value::is_null);
     let keys = model_source_keys(
         inherited_choice,
         choice,
-        |key| source.contains_key(key),
-        changes,
+        |key| !(null_choice && key == "model") && source.contains_key(key),
+        &changes,
         inline,
     )?;
     if keys.remove_legacy {
@@ -557,9 +602,13 @@ fn persist_json_model_source(
         source.remove("providers");
     }
     if let Some(key) = keys.presets {
-        super::models::json_presets(source, key, config, baseline)?;
+        let presets = changes.presets.unwrap_or(&config.providers);
+        super::models::json_presets(source, key, presets, baseline)?;
     }
     if let Some(key) = keys.choice {
+        if null_choice {
+            source.remove("model");
+        }
         if let Some(name) = choice {
             source.insert(key.into(), Value::String(name.to_owned()));
         } else {

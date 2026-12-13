@@ -1,4 +1,5 @@
 //! Source-owned behavior definitions. A saved catalogue never changes the current selection.
+use super::toml_fields;
 use super::*;
 use crate::domain::BehaviorModeDefinition as Mode;
 
@@ -104,34 +105,11 @@ pub(super) fn toml(
         source.remove("modes");
         return Ok(());
     }
-    if source.get("modes").is_none() {
-        source["modes"] = toml_edit::table();
-    }
-    let entries = source
-        .get_mut("modes")
-        .and_then(toml_edit::Item::as_table_like_mut)
-        .context("modes must be a table")?;
-    let removed = entries
-        .iter()
-        .filter(|(id, _)| !modes.contains_key(*id))
-        .map(|(id, _)| id.to_owned())
-        .collect::<Vec<_>>();
-    for id in removed {
-        entries.remove(&id);
-    }
+    let entries =
+        toml_fields::retain_catalogue(source, "modes", modes).context("modes must be a table")?;
     for (name, definition, old) in changed_modes(modes, baseline) {
-        if entries.get(name).is_none() {
-            entries.insert(
-                name,
-                toml_edit::Item::Value(
-                    toml_edit::Value::InlineTable(toml_edit::InlineTable::new()),
-                ),
-            );
-        }
-        let table = entries
-            .get_mut(name)
-            .and_then(toml_edit::Item::as_table_like_mut)
-            .context("mode definition must be a table")?;
+        let table =
+            toml_fields::child_table(entries, name).context("mode definition must be a table")?;
         let empty = Default::default();
         for ((key, next), (_, before)) in mode_fields(definition)
             .into_iter()
@@ -153,7 +131,7 @@ pub(super) fn toml(
                         .collect::<toml_edit::Array>(),
                 ),
             };
-            super::persistence::assign_toml_field(table, key, next);
+            toml_fields::assign(table, key, next);
         }
     }
     Ok(())

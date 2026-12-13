@@ -92,12 +92,7 @@ pub(super) fn transcript_from_scan(
         {
             start = record.session_seq;
         }
-        if matches!(record.entry, JournalEntry::TurnOpened(_))
-            && let Some(turn) = record.turn_id
-            && let Some(thread) = record.thread_id
-        {
-            visibility.root_threads.insert(turn, thread);
-        }
+        visibility.observe_root(&record);
         causal_history &= matches!(
             record.entry,
             JournalEntry::HistoryMutated(_)
@@ -223,22 +218,8 @@ pub(super) fn transcript_from_scan(
         if record.session_seq >= start
             && visibility.is_root_record(record.thread_id, record.turn_id)
             && let JournalEntry::ModelResponseRecorded(response) = &record.entry
-            && let ModelResponseOutcome::Response { response: model } = &response.outcome
         {
-            let committed = model
-                .messages
-                .iter()
-                .flat_map(|message| &message.parts)
-                .any(|part| committed_parts.contains(&part.part_id));
-            let executed = model
-                .tool_calls
-                .iter()
-                .any(|call| workflow_root_calls.contains(&call.id));
-            if committed || executed {
-                visibility
-                    .visible_model_responses
-                    .insert(response.exchange_id);
-            }
+            visibility.observe_response(response, &committed_parts, &workflow_root_calls);
         }
         Ok(())
     })?;

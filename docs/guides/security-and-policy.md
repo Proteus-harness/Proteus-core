@@ -37,7 +37,7 @@ tool. Объявление не даёт права на IO: каждый дел
 именам discovery handlers или `module_id`.
 
 Facade-tool `task` проходит тот же путь
-`ToolOrchestrator(agent adapter) -> BoundTools -> ToolRegistry -> mode-aware
+`execute_agent_tool -> BoundTools -> ToolRegistry -> mode-aware
 ApprovalPolicy -> Tool::invoke`;
 worktree для пишущей роли создаётся только после разрешения. Остальные current
 gaps перечислены в разделе «Известные Ограничения Текущей Реализации».
@@ -102,7 +102,7 @@ callback только по активному export. Это защищает co
 
 При этом tool callback из process Workflow не получает исключения: методы
 `host.tools.execute`/`host.tools.execute_batch` возвращаются в core и проходят
-обычный `ToolOrchestrator(agent adapter) -> BoundTools -> ToolRegistry ->
+обычный `BoundTools -> ToolRegistry ->
 mode-aware ApprovalPolicy -> Tool::invoke`. Worker не задаёт
 `ExecutionAttribution` и не может выдать себе
 execution grants; attribution и cancellation берутся из текущего host
@@ -326,9 +326,9 @@ safety до `RunsCommands`, поэтому такие tools не видны и �
 
 Process-based built-in tools читают stdout/stderr через bounded reader: модуль
 сохраняет только первые bytes лимита и дочитывает остаток без накопления в
-памяти. После этого `ToolOrchestrator` всё равно применяет общий output
-truncation перед событием `ToolFinished` и передачей результата модели. Дефолтный
-лимит orchestrator-а — `200_000` bytes; при обрезке `output`/`error` сохраняются
+памяти. После этого `BoundTools` всё равно применяет общий output
+truncation перед событием `ToolFinished` и передачей результата модели. Лимит
+на каждое поле — `200_000` bytes; при обрезке `output`/`error` сохраняются
 начало и конец с явным marker вместо середины. Metadata получает `output_truncated` /
 `error_truncated`, original byte count и `max_output_bytes`.
 
@@ -452,7 +452,7 @@ Reference exports `tool/direct_patch` и `tool/codex_patch`
 путь либо абсолютный путь внутри выбранного `workdir`; `direct_patch` сохраняет
 только относительные target paths. Обе реализации отклоняют parent traversal и
 symlink-escape; конечный symlink запрещён для Add/Update/Delete и обеих сторон
-Move, даже если он указывает обратно внутрь workspace. `ToolOrchestrator` не
+Move, даже если он указывает обратно внутрь workspace. `BoundTools` не
 делает workspace-санитизации за process tool — это обязанность выбранной
 реализации.
 
@@ -478,7 +478,7 @@ Reference `codex-patch` выбран в Codex-family profiles. Он приним
 Подписочный `codex-subscription` выбирает native freeform. Базовые инструкции
 отображают форму выбранного ToolSpec; закреплённые upstream templates сохраняются.
 Явно настроенный freeform custom tool всё равно проходит
-через тот же `ToolOrchestrator`, `ApprovalPolicy` и process tool adapter.
+через тот же `BoundTools`, `ApprovalPolicy` и process tool adapter.
 
 `coding.codex_loop` распознаёт поддержанные формы shell-команды `apply_patch`
 и явно передаёт её через целевой tool. Исходный `shell`/`exec_command` должен
@@ -557,7 +557,7 @@ attribute файла совпадает с configured executable `clean` или 
 `permissions.mode = "normal"`. В `plan`/`auto`/`full_access` его `Deny` сохраняется, а `Ask`
 может быть снят только для разрешённого режимом safety class. CLI single-run и
 line REPL имеют интерактивный `ApprovalTransport`. Если итоговая policy
-возвращает `Ask`, `ToolOrchestrator` пишет `ApprovalRequested`, ждёт ответ
+возвращает `Ask`, `BoundTools` пишет `ApprovalRequested`, ждёт ответ
 transport, затем пишет `ApprovalResolved` и исполняет tool только при
 `approved: true`.
 
@@ -659,7 +659,7 @@ shutdown. При shutdown app-server отклоняет все pending approvals
   /pending` и интерфейс приложения сортируют pending approvals по нему, а не по
   случайному UUID.
 - Каждый pending approval привязан watcher-ом к своему запросившему: если
-  orchestrator дропает approval future (cancel turn-а, timeout субагента),
+  `BoundTools` дропает approval future (cancel turn-а, timeout субагента),
   запись удаляется и клиентам уходит `ApprovalResolved {approved: false}`.
   Поэтому cancel одного turn-а больше не отклоняет pending approvals других
   конкурентных turn-ов; blanket-deny остаётся только на shutdown.
@@ -668,24 +668,24 @@ shutdown. При shutdown app-server отклоняет все pending approvals
   показывает бейдж роли на approval-карточке.
 
 Очередь pending user inputs (`request_user_input`) устроена зеркально:
-orchestrator оборачивает `UserInputTransport` attribution-обёрткой, поэтому
+`execute_agent_tool` оборачивает `UserInputTransport` attribution-обёрткой, поэтому
 `UserInputRequest.origin` несёт тот же `RequestOrigin`, forwarder app-server-а
 присваивает `UserInputRequest.seq`, watcher убирает запись при смерти
 запросившего (клиентам уходит `UserInputResolved`), а blanket-resolve пустыми
 ответами остаётся только на shutdown. Оба поля serde-tolerant: старые
 payload-ы без них парсятся с defaults.
 
-`ToolOrchestrator` передаёт модели tools через
-`ApprovalPolicy::evaluate_visibility`: tools с `Allow` видны сразу, tools с
+`BoundTools` фильтрует видимость через
+`ApprovalPolicy::evaluate_visible_tools`: tools с `Allow` видны сразу, tools с
 `Ask` видны только если transport умеет интерактивно запросить approval, а
 `Deny` tools не попадают в candidates для `BeforeToolSelection`. После этого
 selection hooks могут только сузить/ранжировать предыдущий список перед
 `CanonicalModelRequest.tools`, но не может вернуть запрещённый policy tool. При фактическом
-вызове `ToolOrchestrator` использует `ApprovalPolicy::evaluate` с реальным
+вызове `BoundTools` использует `ApprovalPolicy::evaluate_call` с реальным
 `ToolCall`, поэтому execution policy видит аргументы модели и не зависит от
 fake visibility call.
 
-Если `Tool::invoke` возвращает ошибку или превышает `ToolSpec.timeout_ms`, `ToolOrchestrator` не роняет turn целиком: он пишет `ToolFinished` с `ToolResult { ok: false }` и передаёт ошибку модели как tool result. Большой `output`/`error` обрезается единым лимитом orchestrator-а с visible truncation marker и metadata о truncation.
+Если `Tool::invoke` возвращает ошибку или превышает `ToolSpec.timeout_ms`, `BoundTools` не роняет turn целиком: он пишет `ToolFinished` с `ToolResult { ok: false }` и передаёт ошибку модели как tool result. Большой `output`/`error` обрезается единым лимитом с visible truncation marker и metadata о truncation.
 
 `ToolContext` содержит `CancellationToken`, чтобы long-running tools могли
 кооперативно остановиться. Текущие built-in tools пока в основном полагаются на
@@ -1063,4 +1063,4 @@ Desktop самостоятельно запускает GPUI extensions;
 - Для команд и сети считать действие потенциально опасным.
 - Добавлять тест на policy behavior, если tool пишет файлы, запускает команды или ходит в сеть.
 - Не исполнять tool в обход `ToolRegistry`, mode-aware `ApprovalPolicy` и
-  `BoundTools`; agent-specific enrichment проходит через `ToolOrchestrator`.
+  `BoundTools`; agent-specific enrichment проходит через `execute_agent_tool`.

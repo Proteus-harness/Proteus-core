@@ -2,7 +2,7 @@
 //! replaces provisional rows. The server, not the TUI, owns durable history.
 use proteus_contracts::{
     app_protocol::{
-        AppSessionSnapshot, AppTranscriptCursor, AppTranscriptMessage as Row, AppTranscriptPage,
+        AppSessionSnapshot, AppTranscriptCursor, AppTranscriptMessage as Row,
         AppTranscriptSubagent, AppTranscriptTool,
     },
     domain::{Event, EventEnvelope, MessageId, SessionId, ThreadId},
@@ -16,7 +16,6 @@ pub(crate) struct Transcript {
     pub activity: Option<&'static str>,
     session: Option<SessionId>,
     root: Option<ThreadId>,
-    loaded: usize,
 }
 
 fn row(role: &str, text: String) -> Row {
@@ -39,12 +38,11 @@ impl Transcript {
         if self.session == Some(snapshot.session_id)
             && let (Some(cursor), Some(next)) = (&self.cursor, &snapshot.history)
             && cursor.revision == next.revision
-            && cursor.before + self.loaded == next.before
+            && cursor.before == next.before
         {
-            self.rows.truncate(self.loaded);
+            self.rows.clear();
             self.rows.extend(snapshot.transcript);
         } else {
-            self.loaded = 0;
             self.rows = snapshot.transcript;
             self.cursor = snapshot.history;
         }
@@ -59,19 +57,6 @@ impl Transcript {
             .rev()
             .take_while(|row| row.role != "user")
             .any(|row| row.role == "assistant" && !row.text.trim().is_empty())
-    }
-
-    pub fn prepend(&mut self, cursor: &AppTranscriptCursor, mut page: AppTranscriptPage) {
-        // An in-flight page can arrive after settlement published a different
-        // history revision. Never splice those revisions together.
-        if let Some(active) = self.cursor.as_mut()
-            && active == cursor
-        {
-            active.before = page.start;
-            self.loaded += page.messages.len();
-            page.messages.append(&mut self.rows);
-            self.rows = page.messages;
-        }
     }
 
     pub fn user(&mut self, text: String, images: Vec<proteus_contracts::domain::ImageRef>) {
@@ -368,28 +353,29 @@ mod tests {
     }
 
     #[test]
-    fn older_pages_require_the_same_revision_and_offset() {
-        let cursor = AppTranscriptCursor {
-            revision: "v1".into(),
-            before: 1,
-            base: None,
+    fn snapshots_replace_provisional_rows_even_at_the_same_offset() {
+        let mut chat = Transcript::default();
+        let mut snapshot = AppSessionSnapshot {
+            session_id: new_session_id(),
+            stream_id: "s".into(),
+            seq: 0,
+            root_thread_id: None,
+            transcript: vec![row("user", "first".into())],
+            history: Some(AppTranscriptCursor {
+                revision: "v1".into(),
+                before: 9,
+                base: None,
+            }),
+            execution: Default::default(),
         };
-        let mut chat = Transcript {
-            cursor: Some(cursor.clone()),
-            ..Default::default()
-        };
-        chat.user("new".into(), vec![]);
-        let page = AppTranscriptPage {
-            revision: "v1".into(),
-            start: 0,
-            total: 2,
-            messages: vec![row("user", "old".into())],
-            base: None,
-        };
-        chat.prepend(&cursor, page.clone());
-        chat.prepend(&cursor, page);
-        assert_eq!(chat.rows.len(), 2);
-        assert_eq!(chat.rows[0].text, "old");
-        assert_eq!(chat.cursor.unwrap().before, 0);
+        chat.replace(snapshot.clone());
+        chat.user("provisional".into(), vec![]);
+        snapshot.transcript[0].text = "current".into();
+        chat.replace(snapshot.clone());
+        assert_eq!(chat.rows.len(), 1);
+        assert_eq!(chat.rows[0].text, "current");
+        snapshot.history.as_mut().unwrap().revision = "v2".into();
+        chat.replace(snapshot);
+        assert_eq!(chat.cursor.unwrap().revision, "v2");
     }
 }

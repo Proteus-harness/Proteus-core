@@ -1,4 +1,4 @@
-//! Root-owned completion review, shared by live execution and journal replay.
+//! Review workflow completion against the live turn recorder.
 use crate::{
     contracts::{
         AgentWorkflowContext, EventSink, ExecutionAttribution, HookEvent, HookEventKind, HookInput,
@@ -10,16 +10,11 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use std::{future::Future, sync::Arc};
+use std::sync::Arc;
+
+use super::checkpoint::TurnHistoryRecorder;
 
 const MAX_CONTINUATIONS: u32 = 8;
-
-/// Host-owned delivered-input normalization. It observes accepted deliveries;
-/// it never admits queued messages at a completion boundary.
-#[async_trait]
-pub(crate) trait CandidateHistoryNormalizer: Send + Sync {
-    async fn normalize(&self, output: &mut WorkflowOutput) -> Result<()>;
-}
 
 // Workflows can emit candidate finals. Only an accepted final reaches the UI.
 struct ReviewedEvents(Arc<crate::contracts::EventEmitter>);
@@ -42,32 +37,12 @@ impl EventSink for ReviewedEvents {
     }
 }
 
-pub(super) fn run<'a>(
-    workflow: &'a dyn Workflow,
-    task: AgentTask,
-    initial_history: &'a [CanonicalMessage],
-    context: AgentWorkflowContext,
-    normalizer: Option<&'a dyn CandidateHistoryNormalizer>,
-) -> impl Future<Output = Result<WorkflowOutput>> + 'a {
-    // Make the workflow-owned copy before the caller starts its timeout.
-    // Completion review can reconstruct from the already-owned input slice.
-    run_with_history(
-        workflow,
-        task,
-        initial_history,
-        initial_history.to_vec(),
-        context,
-        normalizer,
-    )
-}
-
-async fn run_with_history(
+pub(super) async fn run(
     workflow: &dyn Workflow,
     task: AgentTask,
-    initial_history: &[CanonicalMessage],
     mut history: Vec<CanonicalMessage>,
     context: AgentWorkflowContext,
-    normalizer: Option<&dyn CandidateHistoryNormalizer>,
+    recorder: &TurnHistoryRecorder,
 ) -> Result<WorkflowOutput> {
     if !context
         .execution
@@ -76,6 +51,7 @@ async fn run_with_history(
     {
         return workflow.run(task, history, context.into()).await;
     }
+    let initial_history = &recorder.initial_history;
     let original_user_message_id = history
         .last()
         .context("completion review has no persisted user anchor")?
@@ -101,9 +77,7 @@ async fn run_with_history(
         let mut output = workflow
             .run(task.clone(), history, invocation.into())
             .await?;
-        if let Some(normalizer) = normalizer {
-            normalizer.normalize(&mut output).await?;
-        }
+        recorder.normalize_candidate(&mut output).await?;
         // Validate and commit the candidate before waiting on its review. A
         // timeout, failed reviewer or cancellation retains this known progress.
         context

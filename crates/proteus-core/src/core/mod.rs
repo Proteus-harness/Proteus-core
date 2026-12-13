@@ -1,5 +1,6 @@
 mod agent_control;
 pub(crate) mod agent_plugins;
+mod agent_tool;
 mod approval;
 mod assembly;
 mod bound_context;
@@ -24,11 +25,9 @@ mod permission_mode;
 mod prompt_replay;
 mod provider_hosted_tools;
 mod registry;
-mod reviewed_workflow;
 mod runtime;
 mod session_journal;
 mod session_store;
-mod tool_orchestrator;
 mod tool_terminal_binding;
 mod topology;
 pub(crate) use topology::{missing_enabled_tool_messages, runtime_managed_tool};
@@ -40,6 +39,7 @@ pub(crate) mod workflow_host;
 
 pub use agent_control::AgentControlRuntime;
 pub(crate) use agent_control::{PROCESS_PEER_EVENTS_ENV, process_peer_observes};
+pub(crate) use agent_tool::execute_agent_tool;
 pub use approval::HeadlessApprovalTransport;
 pub use assembly::{
     ASSEMBLY_PLAN_SCHEMA_VERSION, AssemblyCheck, AssemblyCheckSeverity, AssemblyComponentPlan,
@@ -116,7 +116,6 @@ pub use user_input::HeadlessUserInputTransport;
 
 pub(crate) use approval::{CachedApprovalTransport, ChannelApprovalTransport, PendingApproval};
 pub(crate) use assembly::catalog_module_source;
-pub(crate) use bound_tools::ToolExecutionObserver;
 pub(crate) use event_store::JsonlEventStore;
 pub(crate) use model_service::ModelService;
 pub(crate) use module_catalog::{ModuleBuildContext, PolicyBuildContext, ToolListing};
@@ -125,7 +124,6 @@ pub(crate) use runtime::{
     PreparedUserMessage, QueuedMessagesSnapshot, ReservedRunCompletion, SteeringQueueReceipt,
     UserMessageReservation, UserMessageReservationAttempt,
 };
-pub(crate) use tool_orchestrator::ToolOrchestrator;
 pub(crate) use user_input::{
     AttributedUserInputTransport, ChannelUserInputTransport, PendingUserInput,
 };

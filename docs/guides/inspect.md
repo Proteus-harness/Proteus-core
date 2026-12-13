@@ -15,9 +15,11 @@ proteus --config codex inspect plan --format json
 
 proteus --config codex inspect topology
 proteus --config codex inspect topology --format table
+proteus --config codex inspect topology --format json
 proteus --config codex inspect topology --format markdown
 proteus --config codex inspect topology --format mermaid
 proteus --config codex inspect topology --format runtime
+proteus --config codex inspect topology --format runtime-mermaid
 proteus --config codex inspect topology --format map
 ```
 
@@ -39,32 +41,35 @@ proteus --config codex inspect topology --format map
 - plan `json` — полные данные плана с техническими именами полей;
 - `table` — компактные списки слотов, модулей, инструментов и предупреждений;
 - `markdown` (по умолчанию для `inspect` и `inspect topology`) — отчёт, который можно сохранить или передать;
-- mermaid — полная схема в формате Mermaid;
-- runtime — короткий путь выполнения хода;
-- map — текстовая карта подключений. В разделе `Dangling nodes` показаны
+- topology `json` — снимок `TopologySnapshot`;
+- `mermaid` — полная схема в формате Mermaid;
+- `runtime` и `runtime-mermaid` — краткая схема хода в виде текста или Mermaid;
+- `map` — текстовая карта подключений. В разделе `Dangling nodes` показаны
   первые 24 несвязанных узла; если их больше, последняя строка сообщает,
   сколько имён не показано.
 
-`inspect topology` собирает список доступных реализаций и инструментов,
-но не отправляет запросы модели. Описания запуска и подключения к слотам
-проверяются; процессы модулей запускаются там, где требуется получить
-настоящие описания инструментов и проверить начальный ответ модуля.
+`inspect topology` строит схему по конфигурации и рабочей папке, не подключаясь
+к открытому чату. Для получения описаний инструментов команда может запустить
+процессы модулей. Запрос на генерацию ответа модели она не отправляет.
 
 ## HTTP
 
-App-server публикует:
+Сервер возвращает план и схему только для активной сессии. Возьмите
+абсолютный путь `session_dir` из ответа `POST /new-session` при создании чата
+или `POST /resume` при открытии сохранённого. Передайте этот параметр ровно
+один раз, закодировав путь для URL. Запросы ниже сами чат не открывают.
 
-- `GET /analysis?session_dir=<absolute-path>[&turn_id=<uuid>]` — сохранённые
-  ходы с деталями выбранного хода из canonical journal;
-- `GET /inspect/plan` — текущий JSON `AssemblyPlan`;
-- `GET /inspect/topology` — JSON `TopologySnapshot`;
-- `GET /inspect/topology.mmd` — полный Mermaid graph;
-- `GET /inspect/topology.runtime` — короткий runtime path;
-- `GET /inspect/topology.runtime.mmd` — короткая Mermaid runtime-схема;
-- `GET /inspect/topology.map` — текстовая карта.
+- `GET /inspect/plan?session_dir=<absolute-path>` — текущий план `AssemblyPlan` в JSON;
+- `GET /inspect/topology?session_dir=<absolute-path>` — снимок `TopologySnapshot` в JSON;
+- `GET /inspect/topology.mmd?session_dir=<absolute-path>` — полная схема Mermaid;
+- `GET /inspect/topology.runtime?session_dir=<absolute-path>` — краткая схема хода;
+- `GET /inspect/topology.runtime.mmd?session_dir=<absolute-path>` — та же схема в Mermaid;
+- `GET /inspect/topology.map?session_dir=<absolute-path>` — текстовая карта.
 
-При token auth endpoints требуют тот же session token, что и остальные
-app-server routes.
+Схема показывает связи компонентов, а не запись конкретного хода. Для
+[анализа сохранённого хода](#анализ-сохранённого-хода) используйте
+`GET /analysis?session_dir=<absolute-path>[&turn_id=<uuid>]`.
+Если сервер требует токен, передайте его так же, как для остальных запросов.
 
 ## Данные Схемы
 
@@ -151,30 +156,21 @@ Snapshot может сообщить:
 Selected process failure при реальной сборке runtime остаётся hard error, а не
 warning/fallback.
 
-## Диагностика Приложения
+## Диагностика приложения
 
-Страница «Архитектура сборки» входит во встроенные расширения клиента
-(`Proteus-desktop/src/ui/analytics/architecture`). Она строится из
-`/inspect/topology` активного чата: topology требует resumed session. Страница
-показывает профиль, модель, состав сборки, предупреждения, карту связей
-и отдельный каталог слотов и инструментов. Mermaid остаётся форматом экспорта.
+В стандартной поставке Desktop нет страницы «Архитектура сборки».
+Карту можно реализовать отдельным [расширением протокола v4](https://github.com/Proteus-harness/Proteus-desktop-extensions/blob/main/PROTOCOL.md).
+Для виджета `graph` с данными активного чата объявите обычную страницу
+`"surfaces": {"page": {}}` и оставьте `dependencies.core` включённым.
+Встроенные настройки (`embedded: true`) не получают сервер и сессию.
 
-На карте доступны режимы «Сборка», «Модули» и «Инструменты». Последние два
-по умолчанию показывают выбранные модули и включённые зарегистрированные
-инструменты; переключатель «Неактивные» раскрывает остальные записи.
-Поиск охватывает объекты карты. Выбор узла приглушает несвязанные; справа
-показаны свойства, параметры инструмента и связи. Связи берутся из snapshot,
-а их расположение задаёт клиент (`Proteus-desktop/src/analytics/graph.rs`).
-Это карта устройства сборки, а не трасса исполнения отдельной сессии.
-Перемещение — перетаскиванием, масштаб — колесом, «Вписать» возвращает общий
-вид. Reference-модуль не получает отдельной визуальной категории.
+В Rust SDK с включённой опцией `http-api` вызов
+`host.deferred_shared_api("/inspect/topology", &[])` сам добавляет `session_dir`
+выбранного чата. Не дублируйте его в параметрах. Пока ответ не готов, SDK
+может вернуть `HttpPending`.
 
-После изменения schema:
-
-```bash
-./scripts/test.py full
-cargo test --manifest-path Proteus-desktop/Cargo.toml
-```
+При изменении схемы сверяйте проверки Core и потребителей по
+[матрице изменений](../development/testing.md#evidence-matrix).
 
 ## Анализ сохранённого хода
 

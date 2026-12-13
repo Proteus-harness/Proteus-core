@@ -10,7 +10,7 @@ use tokio::{
 
 use crate::{contracts::CancellationToken, core::AppConfig};
 
-use super::{AppServerEvent, StdioOutput, StdioRequest, WireEvent};
+use super::{AppServerEvent, StdioOutput, StdioRequest, WireEvent, to_payload};
 use super::{queued_messages::queued_response, runs::SendDispatch};
 
 mod session;
@@ -240,9 +240,7 @@ pub async fn run_stdio_app_server(
                         let pooled_child = parent_session_id.is_some().then(|| server.clone());
                         tokio::spawn(async move {
                             let result = match result.await {
-                                Ok(result) => result.and_then(|output| {
-                                    serde_json::to_value(output).map(Some).map_err(Into::into)
-                                }),
+                                Ok(result) => result.and_then(to_payload),
                                 Err(error) => Err(error.into()),
                             };
                             send_stdio_response(&tx, id, result).await;
@@ -289,16 +287,11 @@ pub async fn run_stdio_app_server(
                     .await;
             }
             StdioRequest::UsageSummary { .. } => {
-                let result = match server.usage_snapshot().await {
-                    Ok(snapshot) => serde_json::to_value(snapshot).map(Some).map_err(Into::into),
-                    Err(error) => Err(error),
-                };
+                let result = server.usage_snapshot().await.and_then(to_payload);
                 send_stdio_response(&output_tx, id, result).await;
             }
             StdioRequest::HistorySummary { .. } => {
-                let result = serde_json::to_value(server.history_summary().await)
-                    .map(Some)
-                    .map_err(anyhow::Error::from);
+                let result = to_payload(server.history_summary().await);
                 send_stdio_response(&output_tx, id, result).await;
             }
             StdioRequest::Approval {
@@ -387,11 +380,7 @@ pub async fn run_stdio_app_server(
                 send_stdio_response(&output_tx, id, Ok(Some(server.config_summary().await))).await;
             }
             StdioRequest::ReloadTools { .. } => {
-                let result = server.reload_tools().await.and_then(|report| {
-                    serde_json::to_value(report)
-                        .map(Some)
-                        .map_err(anyhow::Error::from)
-                });
+                let result = server.reload_tools().await.and_then(to_payload);
                 send_stdio_response(&output_tx, id, result).await;
             }
             StdioRequest::Shutdown { .. } => {

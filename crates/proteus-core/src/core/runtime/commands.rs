@@ -1,7 +1,6 @@
 use super::AgentRuntime;
 use crate::{
     contracts::{CancellationToken, ToolRegistry, ToolUserCommand},
-    core::bound_tools::NoopToolExecutionObserver,
     domain::{ToolCall, ToolResult, new_call_id},
 };
 use anyhow::{Result, anyhow};
@@ -33,7 +32,6 @@ impl AgentRuntime {
                         tool,
                         serde_json::json!({"arguments": arguments}),
                     ),
-                    &NoopToolExecutionObserver,
                     |ctx| {
                         ctx.conversation = Some(conversation);
                         ctx.conversation_session_id = Some(self.session.session_id);

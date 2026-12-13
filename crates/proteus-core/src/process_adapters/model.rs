@@ -40,6 +40,12 @@ const MODEL_METADATA_BUDGET: Duration = Duration::from_secs(5);
 // time for connection setup and the response around the remote lookup.
 const MODEL_DISCOVERY_BUDGET: Duration = Duration::from_secs(25);
 
+pub(crate) enum CatalogRead {
+    Interactive,
+    Discover,
+    Refresh,
+}
+
 pub struct ProcessModel {
     client: Arc<ProcessExportClient>,
     adapter_id: String,

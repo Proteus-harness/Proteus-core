@@ -68,18 +68,18 @@ proteus --config codex inspect plan
 proteus --config codex inspect plan --format json
 ```
 
-У запущенного сервера текущий план доступен через:
-
-```text
-GET /inspect/plan
-```
+Для активного чата запросите у сервера
+`GET /inspect/plan?session_dir=<absolute-path>`.
+Как указать каталог сессии, см. в [руководстве Inspect](../guides/inspect.md#http).
 
 JSON плана использует `schema_version = 4`; `tools` содержит `requested`,
 `mcp_servers` и `agent_control_surface`. Отдельного списка configured executors нет.
 
 `inspect plan` не запускает процессы модулей и не проверяет их ответы на
-начальный запрос. Он показывает запрошенные инструменты. Фактически
-зарегистрированные инструменты после сборки показывает `inspect topology`.
+начальный запрос. Он показывает запрошенные инструменты. Команда
+`inspect topology` проверяет конфигурацию отдельно от чата. Список инструментов,
+зарегистрированных в работающем чате, вернёт
+`GET /inspect/topology?session_dir=<absolute-path>`.
 
 ## Что Не Попадает В JSON
 

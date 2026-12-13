@@ -71,7 +71,8 @@ def runtime_identity(config, binary):
     model_tree = binary.parent.parent/'share/opencode-runtime'
     files = corpus.manifest(model_tree)
     encoded = json.dumps(files, sort_keys=True, separators=(',', ':')).encode()
-    return {'components': components, 'model_runtime_sha256': hashlib.sha256(encoded).hexdigest(),
+    return {'audit_sha256': corpus.digest(runner.audit_binary()),
+            'components': components, 'model_runtime_sha256': hashlib.sha256(encoded).hexdigest(),
             'model_runtime_files': len(files)}
 
 
@@ -288,6 +289,8 @@ def run_case(root, frozen, agent, row):
             raise ValueError('Case/prompt differs from the frozen cohort')
         if corpus.manifest(workspace) != info['repo_hashes']:
             raise ValueError('Copied starter differs from the admitted input')
+        if agent == 'proteus':
+            runner.audit_binary()
         inner, mounts = adapters.prepare(args, runtime)
         extra_mounts, extra_env = grader.agent_runtime(runtime, row['language'])
         if agent == 'proteus':
@@ -319,11 +322,13 @@ def run_case(root, frozen, agent, row):
             report['wall_seconds'] += status['wall_seconds']
             report.update(returncode=status['returncode'], timed_out=status['timed_out'])
             report['expected_turns'] = number
-            metrics = adapters.metrics(agent, output)
-            handle, observed = runner.observed_session(agent, runtime)
+            previous = report.pop('metrics', None)
+            metrics = runner.live_metrics(agent, output, mounts)
+            report['metrics'] = metrics
+            handle, observed = runner.observed_session(agent, runtime, metrics, previous)
             continuity = observed == number and (session is None or handle == session)
             session = handle
-            report.update(metrics=metrics, continuity_verified=continuity)
+            report['continuity_verified'] = continuity
             runner.check_pipeline(report)
             with GRADE_LOCK:
                 grade = corpus.grade(case, workspace, output/f'grading-{number}.json')
@@ -351,10 +356,11 @@ def run_case(root, frozen, agent, row):
                     open_code_native.save_usage(runtime/'native', database, after_logout=False)
                 except Exception as partial_error:
                     report['partial_usage_error'] = type(partial_error).__name__
-        try:
-            report['metrics'] = adapters.metrics(agent, output)
-        except Exception as metrics_error:
-            report['metrics_error'] = type(metrics_error).__name__
+        if agent != 'proteus':
+            try:
+                report['metrics'] = adapters.metrics(agent, output)
+            except Exception as metrics_error:
+                report['metrics_error'] = type(metrics_error).__name__
     finally:
         if len(report['grades']) < report['expected_turns']:
             try:

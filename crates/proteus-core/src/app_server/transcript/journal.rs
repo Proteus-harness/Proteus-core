@@ -356,18 +356,12 @@ struct TranscriptVisibility {
 
 impl TranscriptVisibility {
     fn from_records(records: &[JournalRecord], replay_start: usize) -> Self {
-        let mut root_threads = HashMap::new();
+        let mut visibility = Self::default();
         let mut committed_parts = HashSet::new();
         let mut workflow_root_calls = HashSet::new();
-        let mut display_tool_calls: HashMap<TurnId, HashSet<CallId>> = HashMap::new();
 
         for record in records {
-            if matches!(record.entry, JournalEntry::TurnOpened(_))
-                && let Some(turn_id) = record.turn_id
-                && let Some(thread_id) = record.thread_id
-            {
-                root_threads.insert(turn_id, thread_id);
-            }
+            visibility.observe_root(record);
             if let JournalEntry::HistoryMutated(mutation) = &record.entry {
                 for message in &mutation.messages {
                     committed_parts.extend(message.parts.iter().map(|part| part.part_id));
@@ -378,9 +372,10 @@ impl TranscriptVisibility {
         for record in records {
             if let JournalEntry::ToolCallRecorded(tool) = &record.entry
                 && let ToolCallRecordPhase::Requested { owner } = &tool.phase
-                && is_root_record(&root_threads, record.thread_id, record.turn_id)
+                && visibility.is_root_record(record.thread_id, record.turn_id)
             {
-                display_tool_calls
+                visibility
+                    .display_tool_calls
                     .entry(record.turn_id.expect("root record has a turn"))
                     .or_default()
                     .insert(tool.call.id.clone());
@@ -390,43 +385,55 @@ impl TranscriptVisibility {
             }
         }
 
-        let mut visible_model_responses = HashSet::new();
         // Only replayed responses need an eligibility decision. Their part and
         // lifecycle dependencies above still include facts before the frontier.
         for record in &records[replay_start..] {
-            let JournalEntry::ModelResponseRecorded(response) = &record.entry else {
-                continue;
-            };
-            if !is_root_record(&root_threads, record.thread_id, record.turn_id) {
-                continue;
-            }
-            let ModelResponseOutcome::Response { response: model } = &response.outcome else {
-                continue;
-            };
-            let committed = model
-                .messages
-                .iter()
-                .flat_map(|message| message.parts.iter())
-                .any(|part| committed_parts.contains(&part.part_id));
-            let executed = model
-                .tool_calls
-                .iter()
-                .any(|call| workflow_root_calls.contains(&call.id));
-            if committed || executed {
-                visible_model_responses.insert(response.exchange_id);
+            if let JournalEntry::ModelResponseRecorded(response) = &record.entry
+                && visibility.is_root_record(record.thread_id, record.turn_id)
+            {
+                visibility.observe_response(response, &committed_parts, &workflow_root_calls);
             }
         }
+        visibility
+    }
 
-        Self {
-            root_threads,
-            display_tool_calls,
-            visible_model_responses,
-            certified_text_responses: false,
+    fn observe_root(&mut self, record: &JournalRecord) {
+        if matches!(record.entry, JournalEntry::TurnOpened(_))
+            && let Some(turn_id) = record.turn_id
+            && let Some(thread_id) = record.thread_id
+        {
+            self.root_threads.insert(turn_id, thread_id);
         }
     }
 
     fn is_root_record(&self, thread_id: Option<ThreadId>, turn_id: Option<TurnId>) -> bool {
-        is_root_record(&self.root_threads, thread_id, turn_id)
+        turn_id
+            .and_then(|turn| self.root_threads.get(&turn))
+            .zip(thread_id)
+            .is_some_and(|(root, thread)| *root == thread)
+    }
+
+    fn observe_response(
+        &mut self,
+        response: &crate::core::ModelResponseRecorded,
+        committed_parts: &HashSet<PartId>,
+        workflow_root_calls: &HashSet<CallId>,
+    ) {
+        let ModelResponseOutcome::Response { response: model } = &response.outcome else {
+            return;
+        };
+        let committed = model
+            .messages
+            .iter()
+            .flat_map(|message| &message.parts)
+            .any(|part| committed_parts.contains(&part.part_id));
+        let executed = model
+            .tool_calls
+            .iter()
+            .any(|call| workflow_root_calls.contains(&call.id));
+        if committed || executed {
+            self.visible_model_responses.insert(response.exchange_id);
+        }
     }
 
     fn displays_tool_record(
@@ -459,17 +466,6 @@ impl TranscriptVisibility {
             .and_then(|turn| self.display_tool_calls.get(&turn))
             .is_some_and(|calls| calls.contains(call_id))
     }
-}
-
-fn is_root_record(
-    root_threads: &HashMap<TurnId, ThreadId>,
-    thread_id: Option<ThreadId>,
-    turn_id: Option<TurnId>,
-) -> bool {
-    turn_id
-        .and_then(|turn_id| root_threads.get(&turn_id))
-        .zip(thread_id)
-        .is_some_and(|(root_thread_id, thread_id)| *root_thread_id == thread_id)
 }
 
 #[derive(Default)]
@@ -659,18 +655,11 @@ impl TranscriptProjectionState {
             .map(str::trim)
             .filter(|error| !error.is_empty())
             .unwrap_or(fallback);
-        self.transcript.push(AppTranscriptMessage {
-            turn_metrics: None,
-            timestamp_ms: Some(timestamp_ms),
-            images: Vec::new(),
-            message_id: None,
-            phase: None,
-            role: "system".to_owned(),
-            text: format!("AppServer {status}: {error}"),
-            tool: None,
-            subagent: None,
-            streaming: false,
-        });
+        self.transcript.push(super::message_row(
+            "system",
+            format!("AppServer {status}: {error}"),
+            Some(timestamp_ms),
+        ));
     }
 }
 

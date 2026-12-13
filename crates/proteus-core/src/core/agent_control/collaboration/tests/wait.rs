@@ -27,7 +27,7 @@ fn queue_completion(control: &CollaborationControl, host: Arc<TestHost>, task: &
 async fn competing_waiter_keeps_waiting_after_another_consumer_takes_the_update() {
     let control = CollaborationControl::default();
     let host = Arc::new(TestHost::new(new_session_id()));
-    let wait = WaitAgentTool::new(30_000, control.clone());
+    let wait = WaitAgentTool(ToolBinding::new(30_000, control.clone()));
     let ctx = context(host.clone());
     let first_call = call("wait_agent", json!({"timeout_ms":30_000}));
     let second_call = call("wait_agent", json!({"timeout_ms":30_000}));

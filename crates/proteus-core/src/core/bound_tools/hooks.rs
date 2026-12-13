@@ -1,4 +1,4 @@
-use super::{BoundTools, ToolExecutionObserver};
+use super::BoundTools;
 use crate::{
     contracts::{HookEvent, HookEventKind, HookInput},
     domain::{ToolCall, ToolCallResolution, ToolResult, ToolSpec},
@@ -18,7 +18,6 @@ impl BoundTools {
 
     pub(super) async fn enforce_before_tool(
         &self,
-        observer: &dyn ToolExecutionObserver,
         cwd: &Path,
         call: &mut ToolCall,
         spec: Option<ToolSpec>,
@@ -40,13 +39,8 @@ impl BoundTools {
                 )
                 .await?;
                 Ok(Some(
-                    self.finish(
-                        observer,
-                        cwd,
-                        call,
-                        ToolResult::error(call.id.clone(), reason),
-                    )
-                    .await?,
+                    self.finish(cwd, call, ToolResult::error(call.id.clone(), reason))
+                        .await?,
                 ))
             }
             Ok(None) => Ok(None),
@@ -59,7 +53,7 @@ impl BoundTools {
                     },
                 )
                 .await?;
-                self.record_result(observer, ToolResult::error(call.id.clone(), reason))
+                self.record_result(ToolResult::error(call.id.clone(), reason))
                     .await?;
                 Err(error)
             }
@@ -91,12 +85,11 @@ impl BoundTools {
 
     pub(super) async fn finish(
         &self,
-        observer: &dyn ToolExecutionObserver,
         cwd: &Path,
         call: &ToolCall,
         raw: ToolResult,
     ) -> Result<ToolResult> {
-        let raw = self.truncate_result(raw);
+        let raw = Self::truncate_result(raw);
         if self.hooks.is_active_for(HookEventKind::AfterTool) {
             self.binding
                 .recorder
@@ -116,19 +109,18 @@ impl BoundTools {
         match transformed {
             Ok(HookEvent::AfterTool { call, result }) => {
                 // No fallback is needed now. Release both inputs before
-                // the journal and observer can suspend.
+                // the journal and event sink can suspend.
                 drop((call, raw));
-                self.record_result(observer, self.truncate_result(result))
-                    .await
+                self.record_result(Self::truncate_result(result)).await
             }
             Ok(_) => {
-                self.record_result(observer, raw).await?;
+                self.record_result(raw).await?;
                 anyhow::bail!("hook changed tool result event kind");
             }
             Err(error) => {
                 // The real tool has already settled. Preserve that fact even
                 // when an output contribution fails; never replay its effect.
-                self.record_result(observer, raw).await?;
+                self.record_result(raw).await?;
                 Err(error)
             }
         }

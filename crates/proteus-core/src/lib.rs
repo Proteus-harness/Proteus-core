@@ -5,6 +5,7 @@ pub(crate) use proteus_contracts::{contracts, domain, model_standard};
 pub mod aggregate_execution;
 pub mod app_server;
 pub mod core;
+mod diagnostic_table;
 mod digest_hex;
 pub mod domain_observers;
 mod json_size;

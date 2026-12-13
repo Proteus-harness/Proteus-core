@@ -83,6 +83,10 @@ fn named_presets(value: Value) -> Result<BTreeMap<String, ProviderProfileConfig>
     Ok(result)
 }
 
+pub(super) fn is_detached_workflow(role: &Value) -> bool {
+    role.get("execution").and_then(Value::as_str) == Some("workflow")
+}
+
 fn explicit_selection(value: &Value) -> bool {
     value.get("model").is_some_and(|value| !value.is_null())
         || value
@@ -188,10 +192,10 @@ fn normalize<'a>(source: &mut Value, parent: Option<&'a ModelScope<'_>>) -> Resu
         .as_array_mut()
         .context("agent_control.roles must be an array")?;
     for role in roles {
+        let detached_workflow = is_detached_workflow(role);
         let role = role
             .as_object_mut()
             .context("agent role must be an object")?;
-        let detached_workflow = role.get("execution").and_then(Value::as_str) == Some("workflow");
         let choice = role.remove("model");
         ensure!(
             !detached_workflow || choice.as_ref().is_none_or(Value::is_null),

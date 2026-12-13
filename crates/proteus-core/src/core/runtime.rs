@@ -5,7 +5,7 @@ use std::{
 
 use anyhow::Result;
 use serde::Serialize;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
 
 use crate::{
     contracts::{ApprovalTransport, EventEmitter, EventSink, ToolSource, UserInputTransport},
@@ -35,6 +35,7 @@ mod paths;
 mod reload;
 mod residency;
 mod resume;
+mod reviewed_workflow;
 mod settings;
 mod steering;
 mod turn;
@@ -48,7 +49,7 @@ pub(crate) use steering::{
     PreparedUserMessage, QueuedMessagesSnapshot, SteeringQueueReceipt, UserMessageReservation,
     UserMessageReservationAttempt,
 };
-use steering::{SessionSteering, SteeringFinalizationGuard};
+use steering::{SessionSteering, SteeringRunGuard};
 
 mod terminals;
 
@@ -59,7 +60,9 @@ pub struct AgentRuntime {
 
 pub(crate) struct ReservedRunCompletion {
     result: Result<AgentOutput>,
-    _finalization: SteeringFinalizationGuard,
+    // Drop fields in this order: return drafts before admitting the next send.
+    _reservation: Option<SteeringRunGuard>,
+    _gate: OwnedMutexGuard<()>,
 }
 
 impl ReservedRunCompletion {
@@ -77,7 +80,7 @@ impl ReservedRunCompletion {
     }
 
     pub(crate) fn map_result<T>(self, publish: impl FnOnce(Result<AgentOutput>) -> T) -> T {
-        // A partial move keeps the finalization guard alive during publication.
+        // Moving only the result keeps admission closed through publication.
         publish(self.result)
     }
 }

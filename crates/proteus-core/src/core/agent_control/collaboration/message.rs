@@ -10,7 +10,8 @@ use async_trait::async_trait;
 use serde_json::json;
 
 use super::{
-    control::{CollaborationControl, FollowupRequest, RunningAgent},
+    ToolBinding,
+    control::{FollowupRequest, RunningAgent},
     host, json_result, required_string, session_id, spawn_monitor,
     spec::{followup_spec, send_message_spec},
     tool_error,
@@ -23,24 +24,12 @@ use crate::{
     domain::{ToolCall, ToolResult, ToolSpec},
 };
 
-pub(super) struct SendMessageTool {
-    timeout_ms: u64,
-    control: CollaborationControl,
-}
-
-impl SendMessageTool {
-    pub(super) fn new(timeout_ms: u64, control: CollaborationControl) -> Self {
-        Self {
-            timeout_ms,
-            control,
-        }
-    }
-}
+pub(super) struct SendMessageTool(pub(super) ToolBinding);
 
 #[async_trait]
 impl Tool for SendMessageTool {
     fn spec(&self) -> ToolSpec {
-        send_message_spec(self.timeout_ms)
+        send_message_spec(self.0.timeout_ms)
     }
 
     async fn invoke(&self, call: &ToolCall, ctx: ToolContext) -> Result<ToolResult> {
@@ -51,7 +40,7 @@ impl Tool for SendMessageTool {
             Ok(message) => message,
             Err(error) => return Ok(tool_error(call, "send_message", error.to_string())),
         };
-        let running = match self.control.running_agent(session_id, target) {
+        let running = match self.0.control.running_agent(session_id, target) {
             Ok(running) => running,
             Err(error) => return Ok(tool_error(call, "send_message", error.to_string())),
         };
@@ -59,27 +48,16 @@ impl Tool for SendMessageTool {
     }
 }
 
-pub(super) struct FollowupTaskTool {
-    timeout_ms: u64,
-    control: CollaborationControl,
-}
-
-impl FollowupTaskTool {
-    pub(super) fn new(timeout_ms: u64, control: CollaborationControl) -> Self {
-        Self {
-            timeout_ms,
-            control,
-        }
-    }
-}
+pub(super) struct FollowupTaskTool(pub(super) ToolBinding);
 
 #[async_trait]
 impl Tool for FollowupTaskTool {
     fn spec(&self) -> ToolSpec {
-        followup_spec(self.timeout_ms)
+        followup_spec(self.0.timeout_ms)
     }
 
     async fn invoke(&self, call: &ToolCall, ctx: ToolContext) -> Result<ToolResult> {
+        let control = &self.0.control;
         let current_host = host(&ctx)?;
         let session_id = session_id(&current_host)?;
         let target = required_string(call, "target")?;
@@ -87,7 +65,7 @@ impl Tool for FollowupTaskTool {
             Ok(message) => message,
             Err(error) => return Ok(tool_error(call, "followup_task", error.to_string())),
         };
-        let followup = match self.control.begin_followup(session_id, target) {
+        let followup = match control.begin_followup(session_id, target) {
             Ok(followup) => followup,
             Err(error) => return Ok(tool_error(call, "followup_task", error.to_string())),
         };
@@ -97,15 +75,10 @@ impl Tool for FollowupTaskTool {
                 send_running_message(call, "followup_task", &running, message).await
             }
             FollowupRequest::Idle(idle) => {
-                let mut launch = super::reservation::LaunchReservation::new(
-                    self.control.clone(),
-                    session_id,
-                    idle.path.clone(),
-                    Some(idle.generation),
-                );
+                let mut launch =
+                    control.guard_launch(session_id, &idle.path, Some(idle.generation));
                 let Some(parent_task) = ctx.task.clone() else {
-                    self.control
-                        .abort_followup(session_id, &idle.path, idle.generation);
+                    drop(launch);
                     return Ok(tool_error(
                         call,
                         "followup_task",
@@ -116,8 +89,7 @@ impl Tool for FollowupTaskTool {
                 let message = match AgentControlMessage::from_root(target.clone(), message) {
                     Ok(message) => message,
                     Err(error) => {
-                        self.control
-                            .abort_followup(session_id, &idle.path, idle.generation);
+                        drop(launch);
                         return Ok(tool_error(call, "followup_task", error.to_string()));
                     }
                 };
@@ -134,12 +106,11 @@ impl Tool for FollowupTaskTool {
                 let handle = match current_host.spawn_agent(request).await {
                     Ok(handle) => handle,
                     Err(error) => {
-                        self.control
-                            .abort_followup(session_id, &idle.path, idle.generation);
+                        drop(launch);
                         // Expiry may race the facade reservation, but the backend
                         // still rejects before dispatch. Report the current lifecycle
                         // state instead of exposing an obsolete unknown-task error.
-                        if self.control.history_expired(session_id, &idle.path)? {
+                        if control.history_expired(session_id, &idle.path)? {
                             return Ok(tool_error(
                                 call,
                                 "followup_task",
@@ -152,7 +123,7 @@ impl Tool for FollowupTaskTool {
                         return Ok(tool_error(call, "followup_task", format!("{error:#}")));
                     }
                 };
-                let interrupt_requested = match self.control.attach_followup(
+                let interrupt_requested = match control.attach_followup(
                     session_id,
                     &idle,
                     handle.clone(),
@@ -161,13 +132,12 @@ impl Tool for FollowupTaskTool {
                     Ok(interrupt_requested) => interrupt_requested,
                     Err(error) => {
                         let _ = current_host.cancel_agent(&handle).await;
-                        self.control
-                            .abort_followup(session_id, &idle.path, idle.generation);
+                        drop(launch);
                         return Ok(tool_error(call, "followup_task", error.to_string()));
                     }
                 };
                 spawn_monitor(
-                    self.control.clone(),
+                    control.clone(),
                     current_host.clone(),
                     session_id,
                     idle.path.clone(),

@@ -114,61 +114,34 @@ rm -f "${bin_dir}/proteus-reference-worker" "${bin_dir}/proteus-reference-module
 trap - EXIT HUP INT TERM
 
 mkdir -p "${configs_dir}"
-install_config() {
-  dest_name="$1"
-  source_path="$2"
-  dest_path="${configs_dir}/${dest_name}"
-  if [ -e "${dest_path}" ]; then
-    return
+# Named profiles are user-owned once installed. Keep an explicit list:
+# not every TOML file in this checkout belongs to the CLI installation.
+for profile in config.toml codex.config.toml codex-task.config.toml \
+    codex-subscription.config.toml codex-explore.config.toml codex-coder.config.toml \
+    opencode.config.toml pi.config.toml proteus.provider.example.toml; do
+  if [ ! -e "${configs_dir}/${profile}" ]; then
+    cp "${project_dir}/configs/${profile}" "${configs_dir}/${profile}"
   fi
-  cp "${project_dir}/${source_path}" "${dest_path}"
-}
+done
 
-install_config "config.toml" "configs/config.toml"
-install_config "codex.config.toml" "configs/codex.config.toml"
-install_config "codex-task.config.toml" "configs/codex-task.config.toml"
-install_config "codex-subscription.config.toml" "configs/codex-subscription.config.toml"
-install_config "codex-explore.config.toml" "configs/codex-explore.config.toml"
-install_config "codex-coder.config.toml" "configs/codex-coder.config.toml"
-install_config "opencode.config.toml" "configs/opencode.config.toml"
-install_config "pi.config.toml" "configs/pi.config.toml"
-install_config "proteus.provider.example.toml" "configs/proteus.provider.example.toml"
-
-# Managed fragments и prompt-файлы обновляются при каждой установке: это код
-# профиля, а не пользовательские правки (в отличие от named configs, которые
-# не перезаписываются).
+# Managed assets are refreshed unless source and destination are the same file.
 mkdir -p "${configs_dir}/fragments"
 mkdir -p "${configs_dir}/prompts"
 mkdir -p "${configs_dir}/fixtures"
-install_managed_config_asset() {
-  relative_path="$1"
-  source_path="${project_dir}/configs/${relative_path}"
-  dest_path="${configs_dir}/${relative_path}"
-  # configs_dir может быть симлинком на репозиторный configs/ — тогда source
-  # и dest являются одним файлом и копирование не нужно.
-  if [ "${source_path}" -ef "${dest_path}" ]; then
-    return
+for asset in fixtures/restricted.toml \
+    fragments/openai-chatgpt.toml fragments/opencode-go.toml \
+    fragments/codex-runtime.toml fragments/codex-behavior.toml fragments/codex-components.toml \
+    fragments/codex-subscription.toml fragments/codex-upstream.toml \
+    fragments/restricted-components.toml fragments/codex-profile.toml \
+    fragments/codex-peer-runtime.toml fragments/codex-explore-peer.toml fragments/codex-coder-peer.toml \
+    prompts/codex-default.md prompts/codex-explore.md prompts/codex-coder.md \
+    prompts/opencode-default.md prompts/direct-patch.md; do
+  source_path="${project_dir}/configs/${asset}"
+  dest_path="${configs_dir}/${asset}"
+  if [ ! "${source_path}" -ef "${dest_path}" ]; then
+    cp "${source_path}" "${dest_path}"
   fi
-  cp "${source_path}" "${dest_path}"
-}
-install_managed_config_asset "fixtures/restricted.toml"
-install_managed_config_asset "fragments/openai-chatgpt.toml"
-install_managed_config_asset "fragments/opencode-go.toml"
-install_managed_config_asset "fragments/codex-runtime.toml"
-install_managed_config_asset "fragments/codex-behavior.toml"
-install_managed_config_asset "fragments/codex-components.toml"
-install_managed_config_asset "fragments/codex-subscription.toml"
-install_managed_config_asset "fragments/codex-upstream.toml"
-install_managed_config_asset "fragments/restricted-components.toml"
-install_managed_config_asset "fragments/codex-profile.toml"
-install_managed_config_asset "fragments/codex-peer-runtime.toml"
-install_managed_config_asset "fragments/codex-explore-peer.toml"
-install_managed_config_asset "fragments/codex-coder-peer.toml"
-install_managed_config_asset "prompts/codex-default.md"
-install_managed_config_asset "prompts/codex-explore.md"
-install_managed_config_asset "prompts/codex-coder.md"
-install_managed_config_asset "prompts/opencode-default.md"
-install_managed_config_asset "prompts/direct-patch.md"
+done
 
 # Optional presentation skill; preserve a user's own version with the same name.
 mkdir -p "${proteus_home}/skills"

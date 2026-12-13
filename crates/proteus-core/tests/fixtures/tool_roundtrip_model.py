@@ -1,4 +1,4 @@
-"""Model/v14 fixture calling the actual discovered MCP name, then reading its result."""
+"""Model/v14 fixture: request one named tool, then report its result."""
 import sys
 import uuid
 from pathlib import Path
@@ -6,23 +6,41 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "examples/modules"))
 from component_runtime import ProtocolError, run_component
 
-descriptor = None
+if len(sys.argv) != 2 or sys.argv[1] not in ("code_mode", "fixture__echo"):
+    raise SystemExit("expected code_mode or fixture__echo")
+TOOL = sys.argv[1]
+settings = {}
 
 
 def initialize(params):
-    global descriptor
+    global settings
     export = params["exports"][0]
     if (export["slot"], export["contract_version"], export["composition"]) != ("model", "v14", "select_one"):
         raise ProtocolError("expected model/v14")
-    descriptor = export["module_config"]["descriptor"]
+    settings = export["module_config"]
+    if TOOL == "fixture__echo":
+        # The MCP fixture requires its descriptor at startup, not on first describe.
+        settings = {"descriptor": settings["descriptor"]}
     return {"protocol_version": "v3", "component_id": params["component_id"], "exports": [
-        {**{key: export[key] for key in ("slot", "module_id", "contract_version", "composition")}, "module_features": [], "config_schema": None}
+        {**{key: export[key] for key in ("slot", "module_id", "contract_version", "composition")},
+         "module_features": [], "config_schema": None}
     ]}
+
+
+def result_text(results):
+    if TOOL == "fixture__echo":
+        return "MCP result:\n" + results[-1]["output"]
+    if len(results) != 1:
+        raise ProtocolError("nested tool results leaked into model history")
+    if settings.get("fail_after_result"):
+        raise ProtocolError("synthetic model failure after script")
+    result = results[0]
+    return result["output"] or result.get("error") or "script finished"
 
 
 def invoke(context, method, params):
     if method == "describe":
-        return descriptor
+        return settings["descriptor"]
     if method in ("catalog", "quota"):
         return None
     if method != "stream":
@@ -32,11 +50,13 @@ def invoke(context, method, params):
                for part in message["parts"] if "ToolResult" in part["payload"]]
     if results:
         call = None
-        payload = {"Text": {"text": "MCP result:\n" + results[-1]["output"]}}
+        payload = {"Text": {"text": result_text(results)}}
     else:
-        if not any(tool["name"] == "fixture__echo" for tool in request["tools"]):
-            raise ProtocolError("actual discovered MCP tool is not exposed")
-        call = {"id": str(uuid.uuid4()), "name": "fixture__echo", "args": {},
+        if not any(tool["name"] == TOOL for tool in request["tools"]):
+            raise ProtocolError("script tool is not exposed" if TOOL == "code_mode"
+                                else "actual discovered MCP tool is not exposed")
+        call = {"id": str(uuid.uuid4()), "name": TOOL,
+                "args": {"code": settings["code"]} if TOOL == "code_mode" else {},
                 "surface": "function", "raw_arguments": None}
         payload = {"ToolCall": {"call": call}}
     message = {"id": str(uuid.uuid4()), "role": "Assistant", "phase": None,

@@ -268,30 +268,7 @@ pub(crate) fn check_external_commands(
                     component_id,
                     component.exports().count()
                 );
-                if spec
-                    .sandbox
-                    .as_ref()
-                    .is_some_and(|sandbox| sandbox.read_executable)
-                {
-                    // validate_launch already resolved and pinned the executable
-                    // against this child's exact environment and cwd. Checking
-                    // the parent's PATH again can reject a valid explicit PATH.
-                    findings.ok(format!(
-                        "{label}: command available in child environment ({})",
-                        spec.command
-                    ));
-                } else {
-                    check_command(
-                        findings,
-                        &spec.command,
-                        spec.cwd.as_deref().unwrap_or(cwd),
-                        &label,
-                        spec.resolved_environment()
-                            .ok()
-                            .and_then(|env| env.get("PATH").cloned())
-                            .as_deref(),
-                    );
-                }
+                check_command(findings, &spec, cwd, &label);
             }
             Err(error) => findings.error(format!(
                 "настройки запуска модуля {component_id}: {error:#}"
@@ -305,29 +282,7 @@ pub(crate) fn check_external_commands(
         }
         let label = format!("MCP server '{}'", server.name);
         match proteus_core::process_adapters::mcp_server_process_spec(server, cwd) {
-            Ok(spec) => {
-                if spec
-                    .sandbox
-                    .as_ref()
-                    .is_some_and(|sandbox| sandbox.read_executable)
-                {
-                    findings.ok(format!(
-                        "{label}: command available in child environment ({})",
-                        spec.command
-                    ));
-                } else {
-                    check_command(
-                        findings,
-                        &spec.command,
-                        spec.cwd.as_deref().unwrap_or(cwd),
-                        &label,
-                        spec.resolved_environment()
-                            .ok()
-                            .and_then(|env| env.get("PATH").cloned())
-                            .as_deref(),
-                    );
-                }
-            }
+            Ok(spec) => check_command(findings, &spec, cwd, &label),
             Err(error) => findings.error(format!("настройки запуска {label}: {error:#}")),
         }
     }
@@ -335,12 +290,31 @@ pub(crate) fn check_external_commands(
 
 fn check_command(
     findings: &mut DoctorFindings,
-    command: &str,
+    spec: &proteus_process_host::ProcessSpec,
     cwd: &Path,
     label: &str,
-    path: Option<&std::ffi::OsStr>,
 ) {
-    if command_resolves_in(command, cwd, path) {
+    if spec
+        .sandbox
+        .as_ref()
+        .is_some_and(|sandbox| sandbox.read_executable)
+    {
+        // validate_launch already resolved and pinned the executable
+        // against this child's exact environment and cwd. Checking
+        // the parent's PATH again can reject a valid explicit PATH.
+        findings.ok(format!(
+            "{label}: command available in child environment ({})",
+            spec.command
+        ));
+        return;
+    }
+    let command = &spec.command;
+    let cwd = spec.cwd.as_deref().unwrap_or(cwd);
+    let path = spec
+        .resolved_environment()
+        .ok()
+        .and_then(|env| env.get("PATH").cloned());
+    if command_resolves_in(command, cwd, path.as_deref()) {
         findings.ok(format!("{label}: command available ({command})"));
     } else {
         findings.error(format!("{label}: command not found ({command})"));
@@ -540,9 +514,10 @@ impl DoctorFindings {
         let rows = self
             .entries
             .iter()
-            .map(|entry| [entry.level.to_owned(), entry.message.clone()])
-            .collect::<Vec<_>>();
-        println!("{}", super::render_table(["status", "check"], &rows));
+            .map(|entry| [entry.level, entry.message.as_str()]);
+        let mut out = String::new();
+        crate::diagnostic_table::write_table(&mut out, ["status", "check"], rows);
+        println!("{out}");
     }
 }
 

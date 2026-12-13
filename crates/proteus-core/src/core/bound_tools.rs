@@ -4,12 +4,11 @@ use std::{
 };
 
 use anyhow::{Result, anyhow};
-use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::{
     contracts::{
-        ApprovalPolicy, ApprovalRequest, ApprovalTransport, ExecutionAttribution,
+        ApprovalPolicy, ApprovalRequest, ApprovalTransport, ExecutionAttribution, ExecutionContext,
         ExecutionPermissionGrants, ExecutionScope, NoopToolExecutionRecorder, PolicyContext,
         RequestOrigin, ToolContext, ToolExecutionRecorder, ToolRegistry,
     },
@@ -17,6 +16,7 @@ use crate::{
 };
 
 use self::support::{metadata_with, truncate_utf8, visibility_decision_allows};
+use super::tool_terminal_binding::ToolTurnPresentation;
 
 mod hooks;
 mod invocation;
@@ -35,8 +35,7 @@ pub struct ToolExecutionBinding {
     attribution: ExecutionAttribution,
     origin: RequestOrigin,
     recorder: Arc<dyn ToolExecutionRecorder>,
-    terminal_factory: Option<super::tool_terminal_binding::ToolTerminalFactory>,
-    observer: Option<Arc<dyn ToolExecutionObserver>>,
+    presentation: Option<Arc<ToolTurnPresentation>>,
 }
 
 impl ToolExecutionBinding {
@@ -47,8 +46,7 @@ impl ToolExecutionBinding {
             attribution: ExecutionAttribution::detached(execution_id),
             origin: RequestOrigin::for_execution(execution_id),
             recorder: Arc::new(NoopToolExecutionRecorder),
-            terminal_factory: None,
-            observer: None,
+            presentation: None,
         }
     }
 
@@ -75,24 +73,12 @@ impl ToolExecutionBinding {
             attribution,
             origin,
             recorder,
-            terminal_factory: None,
-            observer: None,
+            presentation: None,
         }
     }
 
-    pub(crate) fn with_terminal_factory(
-        mut self,
-        factory: Option<super::tool_terminal_binding::ToolTerminalFactory>,
-    ) -> Self {
-        self.terminal_factory = factory;
-        self
-    }
-
-    pub(crate) fn with_observer(
-        mut self,
-        observer: Option<Arc<dyn ToolExecutionObserver>>,
-    ) -> Self {
-        self.observer = observer;
+    pub(super) fn with_presentation(mut self, presentation: Option<ToolTurnPresentation>) -> Self {
+        self.presentation = presentation.map(Arc::new);
         self
     }
 
@@ -113,7 +99,7 @@ impl ToolExecutionBinding {
 ///
 /// The public execution API needs only a workspace and a canonical call.
 /// Agent presentation and control-plane enrichment are supplied by the thin
-/// adapter in `tool_orchestrator` and are not prerequisites for this handle.
+/// adapter in `agent_tool` and are not prerequisites for this handle.
 #[derive(Clone)]
 pub struct BoundTools {
     registry: ToolRegistry,
@@ -121,8 +107,6 @@ pub struct BoundTools {
     approval: Arc<dyn ApprovalTransport>,
     permission_grants: Arc<ExecutionPermissionGrants>,
     binding: ToolExecutionBinding,
-    default_timeout_ms: u64,
-    max_output_bytes: usize,
     hooks: Arc<dyn crate::contracts::ExecutionHooks>,
     operations: Option<Arc<dyn crate::contracts::ToolHost>>,
     conversation: Option<Arc<dyn crate::contracts::ConversationReader>>,
@@ -143,8 +127,6 @@ impl BoundTools {
             approval,
             permission_grants,
             binding,
-            default_timeout_ms: DEFAULT_TIMEOUT_MS,
-            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             hooks: Arc::new(crate::contracts::NoExecutionHooks),
             operations: None,
             conversation: None,
@@ -152,10 +134,19 @@ impl BoundTools {
         }
     }
 
-    pub(crate) fn with_limits(mut self, default_timeout_ms: u64, max_output_bytes: usize) -> Self {
-        self.default_timeout_ms = default_timeout_ms;
-        self.max_output_bytes = max_output_bytes;
-        self
+    pub(super) fn from_execution(
+        execution: &ExecutionContext,
+        binding: ToolExecutionBinding,
+    ) -> Self {
+        Self::new(
+            execution.tools.clone(),
+            execution.policy.clone(),
+            execution.approval.clone(),
+            execution.permission_grants.clone(),
+            binding,
+        )
+        .with_hooks(execution.hooks.clone())
+        .with_operations(execution.operations.clone())
     }
 
     pub fn binding(&self) -> &ToolExecutionBinding {
@@ -323,22 +314,13 @@ impl BoundTools {
     }
 
     pub async fn execute(&self, cwd: PathBuf, call: ToolCall) -> Result<ToolResult> {
-        self.execute_enriched(cwd, call, self.observer(), |_| {})
-            .await
-    }
-
-    pub(crate) fn observer(&self) -> &dyn ToolExecutionObserver {
-        self.binding
-            .observer
-            .as_deref()
-            .unwrap_or(&NoopToolExecutionObserver)
+        self.execute_enriched(cwd, call, |_| {}).await
     }
 
     pub(crate) async fn execute_enriched<F>(
         &self,
         cwd: PathBuf,
         mut call: ToolCall,
-        observer: &dyn ToolExecutionObserver,
         enrich: F,
     ) -> Result<ToolResult>
     where
@@ -363,7 +345,11 @@ impl BoundTools {
             call.args = parsed_arguments;
         }
         let owner = current_operation_owner();
-        let parent_call_id = owner.parent_call_id().cloned();
+        let parent_call_id = self
+            .binding
+            .presentation
+            .as_ref()
+            .and_then(|_| owner.parent_call_id().cloned());
         self.binding
             .recorder
             .tool_call_requested(self.binding.attribution, owner, &call)
@@ -374,7 +360,7 @@ impl BoundTools {
             },
             lineage,
             cancellation,
-            self.execute_requested(cwd, call, parent_call_id, observer, enrich),
+            self.execute_requested(cwd, call, parent_call_id, enrich),
         )
         .await
     }
@@ -384,7 +370,6 @@ impl BoundTools {
         cwd: PathBuf,
         mut call: ToolCall,
         parent_call_id: Option<crate::domain::CallId>,
-        observer: &dyn ToolExecutionObserver,
         enrich: F,
     ) -> Result<ToolResult>
     where
@@ -396,7 +381,9 @@ impl BoundTools {
             anyhow::bail!("tool execution canceled");
         }
 
-        observer.tool_call_requested(&call, parent_call_id).await?;
+        if let Some(turn) = &self.binding.presentation {
+            turn.tool_call_requested(&call, parent_call_id).await?;
+        }
 
         let tool_spec = self.registry.spec(&call.name).ok();
         if let Some(spec) = tool_spec.as_ref()
@@ -413,11 +400,11 @@ impl BoundTools {
                 "tool": call.name,
                 "validation_error": true,
             }));
-            return self.finish(observer, &cwd, &call, result).await;
+            return self.finish(&cwd, &call, result).await;
         }
 
         if let Some(result) = self
-            .enforce_before_tool(observer, &cwd, &mut call, tool_spec.clone())
+            .enforce_before_tool(&cwd, &mut call, tool_spec.clone())
             .await?
         {
             return Ok(result);
@@ -432,21 +419,22 @@ impl BoundTools {
         let timeout_ms = tool_spec
             .as_ref()
             .and_then(|spec| spec.timeout_ms)
-            .unwrap_or(self.default_timeout_ms);
+            .unwrap_or(DEFAULT_TIMEOUT_MS);
         match decision {
             PolicyDecision::Allow => {
                 drop(tool_spec);
                 self.record_resolution(&call, &ToolCallResolution::Allowed)
                     .await?;
-                self.invoke_allowed(observer, &call, timeout_ms, cwd, enrich)
-                    .await
+                self.invoke_allowed(&call, timeout_ms, cwd, enrich).await
             }
             PolicyDecision::Ask { reason } => {
                 self.binding
                     .recorder
                     .tool_approval_requested(self.binding.attribution, &call, &reason)
                     .await?;
-                observer.approval_requested(&call, &reason).await?;
+                if let Some(turn) = &self.binding.presentation {
+                    turn.approval_requested(&call, &reason).await?;
+                }
                 let approval_request = self.approval.request_approval(
                     ApprovalRequest::new(call.clone(), cwd.clone(), reason.clone(), tool_spec)
                         .with_origin(self.binding.origin.clone()),
@@ -460,13 +448,13 @@ impl BoundTools {
                         return Err(anyhow!("tool execution canceled"));
                     }
                 };
-                observer.approval_resolved(&call, approval.approved).await?;
+                if let Some(turn) = &self.binding.presentation {
+                    turn.approval_resolved(&call, approval.approved).await?;
+                }
                 if approval.approved {
                     self.record_resolution(&call, &ToolCallResolution::Approved)
                         .await?;
-                    let result = self
-                        .invoke_allowed(observer, &call, timeout_ms, cwd, enrich)
-                        .await?;
+                    let result = self.invoke_allowed(&call, timeout_ms, cwd, enrich).await?;
                     self.merge_granted_permissions(&result);
                     return Ok(result);
                 }
@@ -484,7 +472,7 @@ impl BoundTools {
                     },
                 )
                 .await?;
-                self.finish(observer, &cwd, &call, result).await
+                self.finish(&cwd, &call, result).await
             }
             PolicyDecision::Deny { reason } => {
                 drop(tool_spec);
@@ -495,13 +483,8 @@ impl BoundTools {
                     },
                 )
                 .await?;
-                self.finish(
-                    observer,
-                    &cwd,
-                    &call,
-                    ToolResult::error(call.id.clone(), reason),
-                )
-                .await
+                self.finish(&cwd, &call, ToolResult::error(call.id.clone(), reason))
+                    .await
             }
             other => {
                 drop(tool_spec);
@@ -513,13 +496,8 @@ impl BoundTools {
                     },
                 )
                 .await?;
-                self.finish(
-                    observer,
-                    &cwd,
-                    &call,
-                    ToolResult::error(call.id.clone(), reason),
-                )
-                .await
+                self.finish(&cwd, &call, ToolResult::error(call.id.clone(), reason))
+                    .await
             }
         }
     }
@@ -564,27 +542,25 @@ impl BoundTools {
             .await
     }
 
-    async fn record_result(
-        &self,
-        observer: &dyn ToolExecutionObserver,
-        result: ToolResult,
-    ) -> Result<ToolResult> {
+    async fn record_result(&self, result: ToolResult) -> Result<ToolResult> {
         self.binding
             .recorder
             .tool_result_recorded(self.binding.attribution, &result)
             .await?;
-        observer.tool_finished(&result).await?;
+        if let Some(turn) = &self.binding.presentation {
+            turn.tool_finished(&result).await?;
+        }
         Ok(result)
     }
 
-    fn truncate_result(&self, mut result: ToolResult) -> ToolResult {
+    fn truncate_result(mut result: ToolResult) -> ToolResult {
         let (output, output_truncated, output_original_bytes) =
-            truncate_utf8(result.output, self.max_output_bytes, "output");
+            truncate_utf8(result.output, DEFAULT_MAX_OUTPUT_BYTES, "output");
         result.output = output;
 
         let (error, error_truncated, error_original_bytes) = result
             .error
-            .map(|error| truncate_utf8(error, self.max_output_bytes, "error"))
+            .map(|error| truncate_utf8(error, DEFAULT_MAX_OUTPUT_BYTES, "error"))
             .map(|(error, truncated, original_bytes)| (Some(error), truncated, original_bytes))
             .unwrap_or((None, false, 0));
         result.error = error;
@@ -607,7 +583,11 @@ impl BoundTools {
                     json!(error_original_bytes),
                 );
             }
-            metadata = metadata_with(metadata, "max_output_bytes", json!(self.max_output_bytes));
+            metadata = metadata_with(
+                metadata,
+                "max_output_bytes",
+                json!(DEFAULT_MAX_OUTPUT_BYTES),
+            );
             result.metadata = metadata;
         }
 
@@ -630,40 +610,6 @@ impl BoundTools {
                 .filter_map(Value::as_str)
                 .map(str::to_owned),
         );
-    }
-}
-
-#[async_trait]
-pub(crate) trait ToolExecutionObserver: Send + Sync {
-    async fn tool_call_requested(
-        &self,
-        _call: &ToolCall,
-        _parent_call_id: Option<crate::domain::CallId>,
-    ) -> Result<()> {
-        Ok(())
-    }
-    async fn tool_call_resolved(&self, _call: &ToolCall) -> Result<()> {
-        Ok(())
-    }
-    async fn approval_requested(&self, call: &ToolCall, reason: &str) -> Result<()>;
-    async fn approval_resolved(&self, call: &ToolCall, approved: bool) -> Result<()>;
-    async fn tool_finished(&self, result: &ToolResult) -> Result<()>;
-}
-
-pub(crate) struct NoopToolExecutionObserver;
-
-#[async_trait]
-impl ToolExecutionObserver for NoopToolExecutionObserver {
-    async fn approval_requested(&self, _call: &ToolCall, _reason: &str) -> Result<()> {
-        Ok(())
-    }
-
-    async fn approval_resolved(&self, _call: &ToolCall, _approved: bool) -> Result<()> {
-        Ok(())
-    }
-
-    async fn tool_finished(&self, _result: &ToolResult) -> Result<()> {
-        Ok(())
     }
 }
 

@@ -210,10 +210,7 @@ impl SessionView {
 
 impl AppEventPublisher {
     pub(in crate::app_server) fn history_is_provisional(&self) -> bool {
-        self.0
-            .view
-            .lock()
-            .expect("session view lock")
+        self.lock_view()
             .history
             .as_ref()
             .is_ok_and(|history| history.provisional)
@@ -222,23 +219,12 @@ impl AppEventPublisher {
     pub(in crate::app_server) fn completed_history_identity(
         &self,
     ) -> Option<Weak<CompletedTranscript>> {
-        self.0
-            .view
-            .lock()
-            .expect("session view lock")
-            .history_identity()
+        self.lock_view().history_identity()
     }
 
     #[cfg(test)]
     pub(in crate::app_server) fn completed_history(&self) -> Option<Arc<CompletedTranscript>> {
-        self.0
-            .view
-            .lock()
-            .expect("session view lock")
-            .history
-            .as_ref()
-            .ok()
-            .cloned()
+        self.lock_view().history.as_ref().ok().cloned()
     }
 
     pub(in crate::app_server) fn refresh_history(
@@ -269,7 +255,7 @@ impl AppEventPublisher {
         if expected.strong_count() == 0 {
             return Ok(false);
         }
-        let view = self.0.view.lock().expect("session view lock");
+        let view = self.lock_view();
         if (idle_only && view.run_is_active())
             || !view
                 .history
@@ -288,7 +274,7 @@ impl AppEventPublisher {
         runtime: &Arc<AgentRuntime>,
         history: CompletedTranscript,
     ) {
-        let mut view = self.0.view.lock().expect("session view lock");
+        let mut view = self.lock_view();
         view.runtime = Arc::downgrade(runtime);
         replace_history_and_unlock(view, Ok(history));
     }
@@ -296,7 +282,7 @@ impl AppEventPublisher {
     pub(in crate::app_server) fn confirmed_transcript_parts(
         &self,
     ) -> Result<Option<TranscriptParts>> {
-        let view = self.0.view.lock().expect("session view lock");
+        let view = self.lock_view();
         // A provisional full-history request reads storage instead. Don't copy
         // the live progress rows that would be discarded on that branch.
         if view
@@ -310,14 +296,14 @@ impl AppEventPublisher {
     }
 
     pub(in crate::app_server) fn has_resident_transcript_rows(&self) -> bool {
-        let view = self.0.view.lock().expect("session view lock");
+        let view = self.lock_view();
         view.history
             .as_ref()
             .is_ok_and(|history| TranscriptSummaryParts::has_resident_rows(history, &view.progress))
     }
 
     pub(in crate::app_server) fn transcript_summary_parts(&self) -> Result<TranscriptSummaryParts> {
-        let view = self.0.view.lock().expect("session view lock");
+        let view = self.lock_view();
         Ok(TranscriptSummaryParts::capture(
             view.transcript_history()?,
             &view.progress,
@@ -327,7 +313,7 @@ impl AppEventPublisher {
     pub(in crate::app_server) fn resident_catalog_summary(
         &self,
     ) -> Result<(usize, Option<String>)> {
-        let view = self.0.view.lock().expect("session view lock");
+        let view = self.lock_view();
         let history = view.transcript_history()?;
         // A provisional catalogue row hides its excerpt. A validated paged
         // view already has one from the same source; its tail cannot replace it.
@@ -348,12 +334,7 @@ impl AppEventPublisher {
     }
 
     pub(in crate::app_server) fn session_snapshot(&self) -> Result<AppSessionSnapshot> {
-        let parts = self
-            .0
-            .view
-            .lock()
-            .expect("session view lock")
-            .snapshot_parts()?;
+        let parts = self.lock_view().snapshot_parts()?;
         Ok(parts.into_snapshot())
     }
 
@@ -362,12 +343,7 @@ impl AppEventPublisher {
             return Ok(());
         }
         loop {
-            let parts = self
-                .0
-                .view
-                .lock()
-                .expect("session view lock")
-                .snapshot_parts()?;
+            let parts = self.lock_view().snapshot_parts()?;
             let previous_seq = parts.seq;
             let rendered_history = Arc::downgrade(&parts.transcript.history);
             let mut snapshot = parts.into_snapshot();
@@ -377,7 +353,7 @@ impl AppEventPublisher {
             let event = AppServerEvent::SessionSnapshot {
                 snapshot: Box::new(snapshot),
             };
-            let mut view = self.0.view.lock().expect("session view lock");
+            let mut view = self.lock_view();
             // Refresh can install a different history before its notification advances seq.
             // A weak ticket identifies this allocation without keeping obsolete rows alive.
             if view.seq != previous_seq
@@ -394,7 +370,7 @@ impl AppEventPublisher {
     }
 
     pub(in crate::app_server) fn finish_progress(&self, history: Result<CompletedTranscript>) {
-        let mut view = self.0.view.lock().expect("session view lock");
+        let mut view = self.lock_view();
         view.seq = view.seq.checked_add(1).expect("session sequence");
         view.progress.finish_parent_turn();
         replace_history_and_unlock(view, history);
@@ -402,16 +378,11 @@ impl AppEventPublisher {
 
     #[cfg(test)]
     pub(in crate::app_server) fn has_unstarted_input(&self) -> bool {
-        self.0
-            .view
-            .lock()
-            .expect("session view lock")
-            .progress
-            .has_unstarted_input()
+        self.lock_view().progress.has_unstarted_input()
     }
 
     pub(in crate::app_server) fn finish_run_progress(&self, history: Result<CompletedTranscript>) {
-        let mut view = self.0.view.lock().expect("session view lock");
+        let mut view = self.lock_view();
         view.seq = view.seq.checked_add(1).expect("session sequence");
         if view.progress.turn_identity().is_none() && view.progress.has_unstarted_input() {
             // Admission echoed the input, but execution failed before TurnStarted
@@ -468,7 +439,7 @@ impl EventSink for RuntimeEventSink {
             // replaces live progress. The first turn already has its attached
             // prefix and must not trigger another journal projection.
             let runtime = if matches!(envelope.event, crate::domain::Event::TurnStarted { .. }) {
-                let view = events.0.view.lock().expect("session view lock");
+                let view = events.lock_view();
                 match (&envelope.event, view.progress.turn_identity()) {
                     (
                         crate::domain::Event::TurnStarted { turn_id, .. },

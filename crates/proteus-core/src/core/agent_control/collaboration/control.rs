@@ -41,12 +41,13 @@ struct SessionState {
     completions: VecDeque<QueuedCompletion>,
 }
 
+type OwnedHandle = (Arc<dyn AgentControlToolHost>, AgentControlHandle);
+
 struct AgentRecord {
     seq: u64,
     task_name: String,
     role: String,
-    handle: Option<AgentControlHandle>,
-    owner: Option<Arc<dyn AgentControlToolHost>>,
+    owned_handle: Option<OwnedHandle>,
     interrupt_requested: bool,
     generation: u64,
     reserved_generation: Option<u64>,
@@ -85,6 +86,45 @@ pub(super) struct AgentReservation {
     pub generation: u64,
 }
 
+/// Only this guard may roll back a launch before its monitor takes over.
+pub(super) struct LaunchReservation {
+    control: CollaborationControl,
+    session: SessionId,
+    path: String,
+    generation: Option<u64>,
+    transferred: bool,
+}
+
+impl LaunchReservation {
+    pub(super) fn transfer(&mut self) {
+        self.transferred = true;
+    }
+}
+
+impl Drop for LaunchReservation {
+    fn drop(&mut self) {
+        if self.transferred {
+            return;
+        }
+        let Ok(mut state) = self.control.lock() else {
+            return;
+        };
+        let Some(session) = state.sessions.get_mut(&self.session) else {
+            return;
+        };
+        let Some(generation) = self.generation else {
+            session.agents.remove(&self.path);
+            return;
+        };
+        if let Some(record) = session.agents.get_mut(&self.path)
+            && record.reserved_generation == Some(generation)
+        {
+            record.reserved_generation = None;
+            record.interrupt_requested = false;
+        }
+    }
+}
+
 pub(super) struct RunningAgent {
     pub path: String,
     pub owner: Arc<dyn AgentControlToolHost>,
@@ -106,7 +146,7 @@ pub(super) enum FollowupRequest {
 
 pub(super) struct InterruptRequest {
     pub path: String,
-    pub owned_handle: Option<(Arc<dyn AgentControlToolHost>, AgentControlHandle)>,
+    pub owned_handle: Option<OwnedHandle>,
     pub terminal: bool,
 }
 
@@ -142,8 +182,7 @@ impl CollaborationControl {
                 seq,
                 task_name: task_name.to_owned(),
                 role: role.to_owned(),
-                handle: None,
-                owner: None,
+                owned_handle: None,
                 interrupt_requested: false,
                 generation: 1,
                 reserved_generation: None,
@@ -185,11 +224,18 @@ impl CollaborationControl {
             .is_some_and(|history| !history.is_retained()))
     }
 
-    pub(super) fn release_reservation(&self, session_id: SessionId, path: &str) {
-        if let Ok(mut state) = self.lock()
-            && let Some(session) = state.sessions.get_mut(&session_id)
-        {
-            session.agents.remove(path);
+    pub(super) fn guard_launch(
+        &self,
+        session: SessionId,
+        path: &str,
+        generation: Option<u64>,
+    ) -> LaunchReservation {
+        LaunchReservation {
+            control: self.clone(),
+            session,
+            path: path.to_owned(),
+            generation,
+            transferred: false,
         }
     }
 
@@ -207,14 +253,13 @@ impl CollaborationControl {
             .get_mut(&session_id)
             .and_then(|session| session.agents.get_mut(path))
             .ok_or_else(|| anyhow!("collaboration spawn reservation was lost"))?;
-        if record.handle.is_some() {
+        if record.owned_handle.is_some() {
             bail!("collaboration agent handle is already attached");
         }
         if record.generation != generation || record.reserved_generation.is_some() {
             bail!("collaboration agent generation changed before attach");
         }
-        record.handle = Some(handle);
-        record.owner = Some(owner);
+        record.owned_handle = Some((owner, handle));
         Ok(record.interrupt_requested)
     }
 
@@ -257,8 +302,7 @@ impl CollaborationControl {
             // The completion queue owns the one-shot presentation data. The
             // originating host owns a full AgentWorkflowContext/registry snapshot
             // and is needed only while the child is addressable.
-            record.owner = None;
-            record.handle = None;
+            record.owned_handle = None;
             record.interrupt_requested = false;
             let mut snapshot = view(path, record);
             snapshot.summary = summary;
@@ -337,9 +381,8 @@ impl CollaborationControl {
             bail!("collaboration agent '{path}' is idle; use followup_task to start another turn");
         }
         let (owner, handle) = record
-            .owner
+            .owned_handle
             .clone()
-            .zip(record.handle.clone())
             .ok_or_else(|| anyhow!("collaboration agent '{path}' is still starting"))?;
         Ok(RunningAgent {
             path,
@@ -363,7 +406,7 @@ impl CollaborationControl {
         if let Some((owner, handle)) = session
             .agents
             .get(&path)
-            .and_then(|record| record.owner.clone().zip(record.handle.clone()))
+            .and_then(|record| record.owned_handle.clone())
         {
             return Ok(FollowupRequest::Running(RunningAgent {
                 path,
@@ -424,7 +467,7 @@ impl CollaborationControl {
             .and_then(|session| session.agents.get_mut(&followup.path))
             .ok_or_else(|| anyhow!("collaboration follow-up reservation was lost"))?;
         if record.reserved_generation != Some(followup.generation)
-            || record.handle.is_some()
+            || record.owned_handle.is_some()
             || record.outcome.is_none()
         {
             bail!("collaboration follow-up generation changed before attach");
@@ -432,24 +475,10 @@ impl CollaborationControl {
         let interrupt_requested = record.interrupt_requested;
         record.generation = followup.generation;
         record.reserved_generation = None;
-        record.handle = Some(handle);
-        record.owner = Some(owner);
+        record.owned_handle = Some((owner, handle));
         record.outcome = None;
         record.interrupt_requested = false;
         Ok(interrupt_requested)
-    }
-
-    pub(super) fn abort_followup(&self, session_id: SessionId, path: &str, generation: u64) {
-        if let Ok(mut state) = self.lock()
-            && let Some(record) = state
-                .sessions
-                .get_mut(&session_id)
-                .and_then(|session| session.agents.get_mut(path))
-            && record.reserved_generation == Some(generation)
-        {
-            record.reserved_generation = None;
-            record.interrupt_requested = false;
-        }
     }
 
     pub(super) fn request_interrupt(
@@ -468,10 +497,9 @@ impl CollaborationControl {
         if !terminal {
             record.interrupt_requested = true;
         }
-        let owned_handle = record.owner.clone().zip(record.handle.clone());
         Ok(InterruptRequest {
             path,
-            owned_handle,
+            owned_handle: record.owned_handle.clone(),
             terminal,
         })
     }
@@ -573,7 +601,7 @@ fn view(path: &str, record: &AgentRecord) -> AgentRecordSnapshot {
             child_thread_id,
         }) => (*status, *child_thread_id),
         Some(AgentOutcome::Error) => (AgentLifecycleStatus::Errored, None),
-        None if record.handle.is_some() => (AgentLifecycleStatus::Running, None),
+        None if record.owned_handle.is_some() => (AgentLifecycleStatus::Running, None),
         None => (AgentLifecycleStatus::Starting, None),
     };
     let child_thread_id = if record

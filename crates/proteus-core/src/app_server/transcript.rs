@@ -111,7 +111,6 @@ fn append_transcript_parts<'a>(
             item.images = images;
         } else {
             transcript.push(AppTranscriptMessage {
-                turn_metrics: None,
                 images,
                 ..content_row(message, String::new(), timestamp_ms)
             });
@@ -157,18 +156,29 @@ pub(super) fn requested_tool(
     }
 }
 
-pub(super) fn tool_row(tool: AppTranscriptTool, timestamp_ms: Option<i64>) -> AppTranscriptMessage {
+pub(super) fn message_row(
+    role: &str,
+    text: String,
+    timestamp_ms: Option<i64>,
+) -> AppTranscriptMessage {
     AppTranscriptMessage {
-        turn_metrics: None,
-        timestamp_ms,
-        images: Vec::new(),
         message_id: None,
+        timestamp_ms,
         phase: None,
-        role: "system".to_owned(),
-        text: String::new(),
-        tool: Some(tool),
+        role: role.to_owned(),
+        text,
+        images: Vec::new(),
+        tool: None,
         subagent: None,
         streaming: false,
+        turn_metrics: None,
+    }
+}
+
+pub(super) fn tool_row(tool: AppTranscriptTool, timestamp_ms: Option<i64>) -> AppTranscriptMessage {
+    AppTranscriptMessage {
+        tool: Some(tool),
+        ..message_row("system", String::new(), timestamp_ms)
     }
 }
 
@@ -326,16 +336,9 @@ fn content_row(
     timestamp_ms: Option<i64>,
 ) -> AppTranscriptMessage {
     AppTranscriptMessage {
-        turn_metrics: None,
-        timestamp_ms,
-        images: Vec::new(),
         message_id: Some(message.id),
         phase: message.phase,
-        role: transcript_role(&message.role).to_owned(),
-        text,
-        tool: None,
-        subagent: None,
-        streaming: false,
+        ..message_row(transcript_role(&message.role), text, timestamp_ms)
     }
 }
 

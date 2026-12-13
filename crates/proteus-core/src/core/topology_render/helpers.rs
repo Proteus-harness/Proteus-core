@@ -87,15 +87,40 @@ pub(super) fn plain_text(value: &str) -> impl Display + '_ {
     PlainText(value)
 }
 
-pub(super) fn write_ordered_hooks(out: &mut String, hooks: &[String]) {
+pub(super) fn write_profile(out: &mut String, snapshot: &TopologySnapshot) {
+    let profile = plain_text(&snapshot.profile);
+    let mode = plain_text(&snapshot.permission_mode);
+    let epoch = snapshot.module_epoch;
+    writeln!(out, "profile: {profile} | mode: {mode} | epoch: {epoch}")
+        .expect("writing to String cannot fail");
+}
+
+pub(super) fn write_config_and_hooks(out: &mut String, snapshot: &TopologySnapshot) {
+    if let Some(config_path) = &snapshot.config_path {
+        writeln!(out, "config: {}", plain_text(config_path))
+            .expect("writing to String cannot fail");
+    }
+
     out.push_str("hooks (ordered): ");
-    for (index, hook) in hooks.iter().enumerate() {
+    for (index, hook) in snapshot.hooks.iter().enumerate() {
         if index != 0 {
             out.push_str(" -> ");
         }
         write!(out, "{}", plain_text(hook)).expect("writing to String cannot fail");
     }
     out.push('\n');
+}
+
+pub(super) fn write_warnings(out: &mut String, snapshot: &TopologySnapshot) {
+    out.push_str("\nWarnings\n");
+    if snapshot.warnings.is_empty() {
+        out.push_str("  (none)\n");
+    }
+    for warning in &snapshot.warnings {
+        let severity = plain_text(&warning.severity);
+        let message = plain_text(&warning.message);
+        writeln!(out, "  - {severity}: {message}").expect("writing to String cannot fail");
+    }
 }
 
 pub(super) fn finish_plain_text(mut text: String) -> String {

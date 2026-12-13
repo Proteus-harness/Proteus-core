@@ -26,7 +26,7 @@ consumer, но сам по себе не вводит новый public contract
 | tool metadata `hot`, `category`, `tags`, `aliases` | tool implementations и MCP discovery | `tool-selection-hook` (`metadata_hot`) | metadata JSON у tool spec |
 | `ToolSpec.supports_parallel_tool_calls` | tool implementation / MCP discovery | host batch и streamed workflow scheduling | обязательный boolean, независимый от safety; selection hooks сохраняют значение; default Rust constructor — `false` |
 | `always_include` / `allow` / `ask_before` / `deny` / `allow_sandboxed` списки | named config | `policy-pack`, `tool-selection-hook` | имена tools; `proteus doctor` warn-ит на неизвестные. В codex profile collaboration-имена agent control валидны только при `agent_control.surface = "collaboration"` |
-| `with_escalated_permissions` + `justification` | `shell-tool` (аргументы tool) | `policy-pack` (`allow_sandboxed`), core `tool_orchestrator` | имена аргументов tool call |
+| `with_escalated_permissions` + `justification` | `shell-tool` (аргументы tool) | `policy-pack` (`allow_sandboxed`) | имена аргументов tool call |
 | `request_permissions` → `granted_permissions` | `policy-pack` tool | core `PolicyContext`, `policy-pack` при следующих вызовах | имя tool + семантика grant scope |
 | `approval.cache_scopes = ["workspace_write"]` | builtin `ApplyPatchTool` metadata | core `approval/cache` | metadata key + имя scope |
 | `<shell>sh</shell>` в environment chunk | `context-pack` | согласовано с `shell-tool` (`sh -lc`) | константа `EXEC_SHELL` в contracts |
@@ -42,7 +42,7 @@ consumer, но сам по себе не вводит новый public contract
 | `WorkflowModelStreamCursor` / `WorkflowModelStreamItem` | workflow host | любые workflow exports | `workflow/v23`, один cursor на invocation, completed items до terminal, общий cancellation/cleanup и tool safety path |
 | `CanonicalMessage.phase` + ordered response item boundary | OpenAI Responses adapter | workflows, journal/transcript/replay, preparation hooks, следующий model request | typed `MessagePhase::{Commentary, FinalAnswer}`; `None` для providers без классификации; consumers сохраняют все items, terminal output выбирает последнее непустое assistant message |
 | `CanonicalModelResponse.end_turn` | model adapter (`openai.responses`) | strict `coding.codex_loop` | optional canonical field; `false` требует следующий model round без provider-specific parsing в consumer-е |
-| `ToolCall.raw_arguments` | model adapter (`openai.responses`) | tool orchestrator, request replay | optional исходная строка function arguments; является source of truth для parsed execution args, сохраняет malformed payload для failed tool output и следующего sampling round |
+| `ToolCall.raw_arguments` | model adapter (`openai.responses`) | `BoundTools`, request replay | optional исходная строка function arguments; является source of truth для parsed execution args, сохраняет malformed payload для failed tool output и следующего sampling round |
 | `WorkflowToolResultBinding.execution_call` | workflow module | checkpoint validation, tool recorder, journal/replay | обязательная точная операция с тем же `call_id`; canonical history хранит исходный call. Codex-loop использует для module-owned `shell`/`exec_command` → `apply_patch`, Core не разбирает команды |
 | OpenCode system prompt и model-specific instructions | `hook/opencode_prompt`, pinned npm `SessionSystemPrompt`/`OptimizePlugin` | effective model request | hook `model_context`; старый `opencode-default.md` профилем не выбран |
 

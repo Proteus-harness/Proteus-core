@@ -207,13 +207,7 @@ impl AppConfig {
             let mut local = load_config_value(&physical)?;
             selected_config_value_mut(&mut local, &selection)
                 .ok()
-                .map(|value| {
-                    let mut view = super::model_settings::source_view(value);
-                    if let Some(modes) = value.get_mut("modes") {
-                        view["modes"] = modes.take();
-                    }
-                    view
-                })
+                .map(super::model_settings::take_local_source)
         } else {
             None
         };
@@ -233,16 +227,9 @@ impl AppConfig {
                     .map(Value::take)
                     .unwrap_or_else(|| serde_json::json!({})),
             )?;
-            if edits.selected.is_some() {
-                super::model_settings::remove_outer_choice(&mut value, &selection)?;
-            }
-            let source = selected_config_value_mut(&mut value, &selection)?;
-            let ownership = super::ModelSourceMetadata::capture(
-                source,
-                local.as_ref(),
-                available.keys(),
-                metadata.is_file(),
-            );
+            let source = Self::model_edit_target(&mut value, &selection, edits.selected.is_some())?;
+            let ownership = super::ModelSourceMetadata::capture_roles(source, local.as_ref())
+                .with_catalogue(local.as_ref(), available.keys());
             ownership.apply(source, edits)?;
             if let Some(local) = &mut local {
                 ownership.apply(local, edits)?;
@@ -267,8 +254,10 @@ impl AppConfig {
         }
         let (source_choice, choice_writable) =
             super::model_settings::source_choice(&mut value, &selection)?;
-        let source_models =
-            super::model_settings::source_view(selected_config_value_mut(&mut value, &selection)?);
+        let source_models = super::ModelSourceMetadata::capture_roles(
+            selected_config_value_mut(&mut value, &selection)?,
+            local.as_ref(),
+        );
         // Resolve model names and shared model-only bindings before selecting a
         // child, so a source-local name has the same meaning in every role.
         super::models::normalize_model_sources(&mut value)?;
@@ -293,12 +282,7 @@ impl AppConfig {
                 path.display()
             )
         })?;
-        config.model_source = super::ModelSourceMetadata::capture(
-            &source_models,
-            local.as_ref(),
-            config.providers.keys(),
-            metadata.is_file(),
-        );
+        config.model_source = source_models.with_catalogue(local.as_ref(), config.providers.keys());
         config.behavior_source = super::BehaviorSourceMetadata::capture(
             local.as_ref(),
             &config.modes,

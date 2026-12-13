@@ -9,7 +9,6 @@ use tokio::time::sleep;
 impl BoundTools {
     pub(super) async fn invoke_allowed<F>(
         &self,
-        observer: &dyn ToolExecutionObserver,
         call: &ToolCall,
         timeout_ms: u64,
         cwd: PathBuf,
@@ -18,7 +17,9 @@ impl BoundTools {
     where
         F: FnOnce(&mut ToolContext),
     {
-        observer.tool_call_resolved(call).await?;
+        if let Some(turn) = &self.binding.presentation {
+            turn.tool_call_resolved(call).await?;
+        }
         let tool = self
             .registry
             .get(&call.name)
@@ -45,9 +46,9 @@ impl BoundTools {
         tool_ctx.cancellation = tool_cancellation.clone();
         tool_ctx.terminal_host = self
             .binding
-            .terminal_factory
+            .presentation
             .as_ref()
-            .map(|bind| bind(&call.id));
+            .and_then(|turn| turn.terminal_host(&call.id));
         tool_ctx.host = Some(Arc::new(
             crate::core::extension_operations::DelegatingToolHost {
                 delegate: self.operations.clone(),
@@ -111,12 +112,12 @@ impl BoundTools {
             }
         };
 
-        let mut result = self.truncate_result(result);
+        let mut result = Self::truncate_result(result);
         result.metadata = metadata_with(
             result.metadata,
             "duration_ms",
             json!(started.elapsed().as_millis() as u64),
         );
-        self.finish(observer, &cwd, call, result).await
+        self.finish(&cwd, call, result).await
     }
 }

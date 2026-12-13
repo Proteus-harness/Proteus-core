@@ -47,7 +47,7 @@ pub struct ModelExecutionBinding {
     recorder: Arc<dyn ExecutionRecorder>,
     turn: Option<ModelTurnAttribution>,
     tool_recorder: Arc<dyn crate::contracts::ToolExecutionRecorder>,
-    terminal_factory: Option<super::tool_terminal_binding::ToolTerminalFactory>,
+    terminal_registry: Option<Arc<dyn crate::contracts::ToolTerminalHost>>,
 }
 
 #[derive(Clone)]
@@ -71,7 +71,7 @@ impl ModelExecutionBinding {
             recorder,
             turn: None,
             tool_recorder: Arc::new(crate::contracts::NoopToolExecutionRecorder),
-            terminal_factory: None,
+            terminal_registry: None,
         }
     }
 
@@ -132,29 +132,22 @@ impl ModelExecutionBinding {
         mut self,
         registry: Arc<dyn crate::contracts::ToolTerminalHost>,
     ) -> Self {
-        if let Some(turn) = &self.turn {
-            self.terminal_factory = Some(super::tool_terminal_binding::for_turn(
-                registry,
-                turn.events.clone(),
-                EventContext::new(turn.session_id, turn.thread_id, Some(turn.turn_id)),
-            ));
+        if self.turn.is_some() {
+            self.terminal_registry = Some(registry);
         }
         self
     }
 
-    pub(crate) fn tool_terminal_factory(
+    pub(super) fn tool_presentation(
         &self,
-    ) -> Option<super::tool_terminal_binding::ToolTerminalFactory> {
-        self.terminal_factory.clone()
-    }
-
-    pub(crate) fn tool_observer(&self) -> Option<Arc<dyn super::ToolExecutionObserver>> {
-        self.turn.as_ref().map(|turn| {
-            super::tool_terminal_binding::observer_for_turn(
-                turn.events.clone(),
-                EventContext::new(turn.session_id, turn.thread_id, Some(turn.turn_id)),
-            )
-        })
+    ) -> Option<super::tool_terminal_binding::ToolTurnPresentation> {
+        self.turn
+            .as_ref()
+            .map(|turn| super::tool_terminal_binding::ToolTurnPresentation {
+                events: turn.events.clone(),
+                context: EventContext::new(turn.session_id, turn.thread_id, Some(turn.turn_id)),
+                terminal_registry: self.terminal_registry.clone(),
+            })
     }
 
     pub(crate) fn conversation_reader(

@@ -87,12 +87,22 @@ Go preset `cheap`, сохраняя собственные workflow/tools/prompt
 | [Proteus-tui](https://github.com/Proteus-harness/Proteus-tui/tree/proteus) | Терминальный интерфейс OpenCode на Rust и OpenTUI для Proteus Core |
 | [Proteus-desktop-extensions](https://github.com/Proteus-harness/Proteus-desktop-extensions) | Поставляемые по умолчанию процессные расширения приложения |
 
-Для установки `proteus` из исходников нужны Rust, Git и Python 3.
+Для полной установки CLI на Linux x86_64 нужны Rust, Git, Python 3.11+,
+компилятор C и линкер LLD. Скрипт `./install.sh` всегда готовит Pi и OpenCode,
+поэтому проверяет наличие `node` и `npm` в `PATH`. Pi требует системный Node.js
+22.19.0 или новее, а OpenCode запускается со своей копией Node.js. Для сборки
+только Core или запуска [примера с моделью `fake`](examples/configs/proteus.example.toml)
+с модулями, собранными через `--bundle` без `--node-runtimes`, Node.js и npm не нужны.
+
+Штатным профилям нужно хранилище `conversation`. Для новой установки явно
+выберем совместимую ревизию Modules, чтобы не использовать устаревшую копию:
 
 ```bash
-git clone https://github.com/Proteus-harness/Proteus-core.git
-cd Proteus-core
-./install.sh
+git clone https://github.com/Proteus-harness/Proteus-core.git &&
+  cd Proteus-core &&
+  git clone --no-checkout https://github.com/Proteus-harness/Proteus-modules.git target/example-modules &&
+  git -C target/example-modules checkout --detach a7728b7aae8f569a241da85e01edeec5c035503c &&
+  PROTEUS_MODULES_SOURCE="$PWD/target/example-modules" ./install.sh
 ```
 
 Установщик собирает harness и самостоятельные `proteus-<id>-module` из
@@ -253,15 +263,36 @@ proteus --config codex inspect topology --format map
 proteus --config codex server acp
 ```
 
-Для работы непосредственно из исходников можно собрать сервер и модуль:
+### Запуск из исходников без установки
+
+[Пример с локальной моделью `fake`](examples/configs/proteus.example.toml)
+задаёт команды восьми отдельных модулей, включая хранилище `conversation`.
+Ключ API не нужен. Для сборки нужны Rust, Git, Python 3.11+ и компилятор C.
+На Linux x86_64 также нужен линкер LLD.
+
+Из корня Core один раз получите совместимую версию модулей в новую папку:
 
 ```bash
-cargo build -p proteus-core
-python3 scripts/build_module.py --target-dir target
-PATH="$PWD/target/debug:$PATH" ./target/debug/proteus --config examples/configs/proteus.example.toml "Покажи пример ответа"
+git clone --no-checkout https://github.com/Proteus-harness/Proteus-modules.git target/example-modules &&
+  git -C target/example-modules checkout --detach a7728b7aae8f569a241da85e01edeec5c035503c
 ```
 
-Этот пример использует `fake` и не требует доступа к внешней модели.
+Соберите Core и комплект модулей. Если у вас уже есть исходники Modules
+этой ревизии, пропустите клонирование и подставьте их путь в `PROTEUS_MODULES_SOURCE`.
+
+```bash
+cargo build --locked -p proteus-core --bin proteus --target-dir target &&
+  PROTEUS_MODULES_SOURCE="$PWD/target/example-modules" \
+    python3 scripts/build_module.py --bundle target/example-runtime &&
+  PATH="$PWD/target/example-runtime/bin:$PATH" \
+    ./target/debug/proteus --config examples/configs/proteus.example.toml "Покажи пример ответа"
+```
+
+В ответе ищите `Fake final answer.`
+
+Без `--bundle` команда `python3 scripts/build_module.py --target-dir target`
+собирает только `proteus-reference-module` для [тестов](docs/development/testing.md).
+Он не заменяет модули из примера.
 
 ### Тестовые Длинные Чаты
 

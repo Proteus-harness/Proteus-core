@@ -795,7 +795,7 @@ impl StartupProjection {
         store: &RemoteSessionStore,
         source: &RemoteCacheSource,
         usage: &SessionUsageSnapshot,
-        transcript: &impl CacheRows,
+        rows: RowsRef<'_>,
     ) -> Option<AppContextHistorySummary> {
         save_model_sections(
             store,
@@ -808,18 +808,19 @@ impl StartupProjection {
             None,
             CacheConversation::Startup(self.history, self.context_summary),
             Cow::Owned(self.context),
-            transcript.rows_ref(),
+            rows,
             self.prefix.map(CachePrefix::Owned),
         )
     }
 }
 
 #[cfg(test)]
-pub(super) fn save_startup_model<T: CacheRows>(
+pub(super) fn save_startup_model(
     store: &RemoteSessionStore,
     source: &RemoteCacheSource,
-    model: &mut SessionReadModel<T>,
+    model: &mut SessionReadModel,
 ) -> Option<AppContextHistorySummary> {
+    let rows = RowsRef::Full(&model.transcript);
     let history = StartupHistory::Full(std::mem::take(&mut model.conversation.messages));
     StartupProjection {
         summary: model.summary.clone(),
@@ -829,7 +830,7 @@ pub(super) fn save_startup_model<T: CacheRows>(
         context: std::mem::take(&mut model.conversation.model_context),
         prefix: model.prefix.take(),
     }
-    .save(store, source, &model.usage, &model.transcript)
+    .save(store, source, &model.usage, rows)
 }
 
 #[derive(Clone, Copy)]
@@ -841,18 +842,8 @@ pub(super) enum RowsRef<'a> {
     },
 }
 
-pub(super) trait CacheRows {
-    fn rows_ref(&self) -> RowsRef<'_>;
-}
-
-impl CacheRows for Vec<AppTranscriptMessage> {
-    fn rows_ref(&self) -> RowsRef<'_> {
-        RowsRef::Full(self)
-    }
-}
-
-impl CacheRows for DisplayRows {
-    fn rows_ref(&self) -> RowsRef<'_> {
+impl DisplayRows {
+    pub(super) fn for_cache(&self) -> RowsRef<'_> {
         match self {
             DisplayRows::Full(rows) => RowsRef::Full(rows),
             DisplayRows::Text { timestamp_ms, rows } => RowsRef::Text {

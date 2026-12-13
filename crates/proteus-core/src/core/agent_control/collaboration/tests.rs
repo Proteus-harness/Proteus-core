@@ -147,7 +147,7 @@ async fn timeout_preserves_completion_and_later_waits_poll_the_next_update() {
     let control = CollaborationControl::default();
     let host = Arc::new(TestHost::new(new_session_id()));
     let spawn = SpawnAgentTool::new(vec![role()], 10_000, control.clone());
-    let wait = WaitAgentTool::new(10_000, control);
+    let wait = WaitAgentTool(ToolBinding::new(10_000, control));
     let ctx = context(host.clone());
 
     let spawned = spawn
@@ -187,8 +187,8 @@ async fn interrupt_reaches_child_while_detached_monitor_waits() {
     let control = CollaborationControl::default();
     let host = Arc::new(TestHost::new(new_session_id()));
     let spawn = SpawnAgentTool::new(vec![role()], 10_000, control.clone());
-    let interrupt = InterruptAgentTool::new(10_000, control.clone());
-    let wait = WaitAgentTool::new(10_000, control);
+    let interrupt = InterruptAgentTool(ToolBinding::new(10_000, control.clone()));
+    let wait = WaitAgentTool(ToolBinding::new(10_000, control));
     let ctx = context(host);
 
     spawn
@@ -220,8 +220,8 @@ async fn running_send_and_followup_use_the_child_mailbox_without_spawning() {
     let control = CollaborationControl::default();
     let host = Arc::new(TestHost::new(new_session_id()));
     let spawn = SpawnAgentTool::new(vec![role()], 10_000, control.clone());
-    let send = SendMessageTool::new(10_000, control.clone());
-    let followup = FollowupTaskTool::new(10_000, control);
+    let send = SendMessageTool(ToolBinding::new(10_000, control.clone()));
+    let followup = FollowupTaskTool(ToolBinding::new(10_000, control));
     let ctx = context(host.clone());
 
     spawn
@@ -276,9 +276,9 @@ async fn terminal_followup_resumes_same_task_and_keeps_old_completion_immutable(
     let control = CollaborationControl::default();
     let host = Arc::new(TestHost::new(new_session_id()));
     let spawn = SpawnAgentTool::new(vec![role()], 10_000, control.clone());
-    let send = SendMessageTool::new(10_000, control.clone());
-    let followup = FollowupTaskTool::new(10_000, control.clone());
-    let wait = WaitAgentTool::new(10_000, control);
+    let send = SendMessageTool(ToolBinding::new(10_000, control.clone()));
+    let followup = FollowupTaskTool(ToolBinding::new(10_000, control.clone()));
+    let wait = WaitAgentTool(ToolBinding::new(10_000, control));
     let ctx = context(host.clone());
 
     let initial_call = call(
@@ -551,7 +551,7 @@ async fn ownership_is_session_scoped_and_task_names_are_unique() {
     let first = Arc::new(TestHost::new(new_session_id()));
     let second = Arc::new(TestHost::new(new_session_id()));
     let spawn = SpawnAgentTool::new(vec![role()], 10_000, control.clone());
-    let list = ListAgentsTool::new(10_000, control);
+    let list = ListAgentsTool(ToolBinding::new(10_000, control));
     let args = json!({"task_name":"scan","message":"inspect","agent_type":"explore"});
 
     let first_result = spawn

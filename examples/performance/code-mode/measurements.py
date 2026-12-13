@@ -16,6 +16,11 @@ USAGE_FIELDS = ("input_tokens", "output_tokens", "cached_input_tokens",
 
 
 def measure(session):
+    return measure_records(session, _journal.records(session))
+
+
+def measure_records(session, records):
+    """Consume canonical (record, payload) pairs, not a particular storage format."""
     requests, responses, calls = {}, set(), {}
     usage_rows, usage_error = [], None
     spec_hashes = collections.defaultdict(set)
@@ -24,7 +29,7 @@ def measure(session):
     failures, settlements, compactions = [], [], 0
     opened_at, settled_at = None, None
     model_tool_result_bytes = 0
-    for record, payload in _journal.records(session):
+    for record, payload in records:
         kind = record["kind"]
         if kind == "turn_opened":
             opened_at = record["timestamp_ms"]

@@ -15,9 +15,9 @@ use proteus_contracts::{
 use crate::core::SessionStore;
 
 use super::{
-    ContextRequestRecorded, ContextResponseRecorded, JournalEntry, ModelRequestRecorded,
-    ModelResponseOutcome, ModelResponseRecorded, ToolCallRecordPhase, ToolCallRecorded,
-    ToolResultRecorded,
+    ContextRequestRecorded, ContextResponseRecorded, JournalEntry, JournalRecord,
+    ModelRequestRecorded, ModelResponseOutcome, ModelResponseRecorded, ToolCallRecordPhase,
+    ToolCallRecorded, ToolResultRecorded,
 };
 
 #[derive(Debug, Clone)]
@@ -48,6 +48,23 @@ impl SessionExecutionRecorder {
     pub fn execution_id(&self) -> ExecutionId {
         self.attribution.execution_id
     }
+
+    // Hook traces carry their own thread; only context and model entries use this binding.
+    fn append(&self, entry: JournalEntry) -> impl Future<Output = Result<super::JournalRecord>> {
+        self.store
+            .append_execution_journal_entry(self.attribution, entry)
+    }
+
+    fn record_model_outcome(
+        &self,
+        exchange_id: ExchangeId,
+        outcome: ModelResponseOutcome,
+    ) -> impl Future<Output = Result<super::JournalRecord>> {
+        self.append(JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
+            exchange_id,
+            outcome,
+        }))
+    }
 }
 
 #[async_trait]
@@ -57,16 +74,14 @@ impl ExecutionRecorder for SessionExecutionRecorder {
         invocation_id: uuid::Uuid,
         task: &AgentTask,
     ) -> Result<()> {
-        self.store
-            .append_execution_journal_entry(
-                self.attribution,
-                JournalEntry::ContextRequestRecorded(ContextRequestRecorded {
-                    invocation_id,
-                    task: task.clone(),
-                }),
-            )
-            .await?;
-        Ok(())
+        self.append(JournalEntry::ContextRequestRecorded(
+            ContextRequestRecorded {
+                invocation_id,
+                task: task.clone(),
+            },
+        ))
+        .await
+        .map(drop)
     }
 
     async fn context_response_recorded(
@@ -74,16 +89,14 @@ impl ExecutionRecorder for SessionExecutionRecorder {
         invocation_id: uuid::Uuid,
         outcome: &ContextBuildOutcome,
     ) -> Result<()> {
-        self.store
-            .append_execution_journal_entry(
-                self.attribution,
-                JournalEntry::ContextResponseRecorded(ContextResponseRecorded {
-                    invocation_id,
-                    outcome: outcome.clone(),
-                }),
-            )
-            .await?;
-        Ok(())
+        self.append(JournalEntry::ContextResponseRecorded(
+            ContextResponseRecorded {
+                invocation_id,
+                outcome: outcome.clone(),
+            },
+        ))
+        .await
+        .map(drop)
     }
 
     async fn hook_recorded(&self, trace: &crate::contracts::HookTrace) -> Result<()> {
@@ -111,18 +124,14 @@ impl ExecutionRecorder for SessionExecutionRecorder {
         owner: OperationOwner,
         request: &CanonicalModelRequest,
     ) -> Result<()> {
-        self.store
-            .append_execution_journal_entry(
-                self.attribution,
-                JournalEntry::ModelRequestRecorded(ModelRequestRecorded {
-                    exchange_id,
-                    origin,
-                    owner,
-                    request: request.clone(),
-                }),
-            )
-            .await?;
-        Ok(())
+        self.append(JournalEntry::ModelRequestRecorded(ModelRequestRecorded {
+            exchange_id,
+            origin,
+            owner,
+            request: request.clone(),
+        }))
+        .await
+        .map(drop)
     }
 
     async fn model_stream_event_recorded(
@@ -133,16 +142,14 @@ impl ExecutionRecorder for SessionExecutionRecorder {
         let crate::model_standard::ModelStreamEvent::MessageCompleted { message } = event else {
             return Ok(());
         };
-        self.store
-            .append_execution_journal_entry(
-                self.attribution,
-                JournalEntry::ModelMessageRecorded(super::ModelMessageRecorded {
-                    exchange_id,
-                    message: message.clone(),
-                }),
-            )
-            .await?;
-        Ok(())
+        self.append(JournalEntry::ModelMessageRecorded(
+            super::ModelMessageRecorded {
+                exchange_id,
+                message: message.clone(),
+            },
+        ))
+        .await
+        .map(drop)
     }
 
     async fn model_response_recorded(
@@ -157,6 +164,7 @@ impl ExecutionRecorder for SessionExecutionRecorder {
             },
         )
         .await
+        .map(drop)
     }
 
     async fn model_error_recorded(
@@ -171,25 +179,7 @@ impl ExecutionRecorder for SessionExecutionRecorder {
             },
         )
         .await
-    }
-}
-
-impl SessionExecutionRecorder {
-    async fn record_model_outcome(
-        &self,
-        exchange_id: ExchangeId,
-        outcome: ModelResponseOutcome,
-    ) -> Result<()> {
-        self.store
-            .append_execution_journal_entry(
-                self.attribution,
-                JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
-                    exchange_id,
-                    outcome,
-                }),
-            )
-            .await?;
-        Ok(())
+        .map(drop)
     }
 }
 
@@ -203,7 +193,12 @@ impl SessionToolExecutionRecorder {
         Self { store }
     }
 
-    fn validate_attribution(&self, attribution: ExecutionAttribution) -> Result<()> {
+    // Only clone the payload after verifying that the execution belongs here.
+    fn prepare_append(
+        &self,
+        attribution: ExecutionAttribution,
+        entry: impl FnOnce() -> JournalEntry,
+    ) -> Result<impl Future<Output = Result<JournalRecord>> + '_> {
         if let Some(agent) = attribution.agent
             && self.store.session_id() != agent.session_id
         {
@@ -213,7 +208,9 @@ impl SessionToolExecutionRecorder {
                 agent.session_id
             );
         }
-        Ok(())
+        Ok(self
+            .store
+            .append_execution_journal_entry(attribution, entry()))
     }
 }
 
@@ -224,14 +221,10 @@ impl ToolExecutionRecorder for SessionToolExecutionRecorder {
         attribution: ExecutionAttribution,
         binding: &proteus_contracts::domain::SubagentSessionBinding,
     ) -> Result<()> {
-        self.validate_attribution(attribution)?;
-        self.store
-            .append_execution_journal_entry(
-                attribution,
-                JournalEntry::SubagentSessionBoundRecorded(binding.clone()),
-            )
-            .await?;
-        Ok(())
+        let append = self.prepare_append(attribution, || {
+            JournalEntry::SubagentSessionBoundRecorded(binding.clone())
+        })?;
+        append.await.map(drop)
     }
 
     async fn tool_effect_recorded(
@@ -239,16 +232,12 @@ impl ToolExecutionRecorder for SessionToolExecutionRecorder {
         attribution: ExecutionAttribution,
         result: &ToolResult,
     ) -> Result<()> {
-        self.validate_attribution(attribution)?;
-        self.store
-            .append_execution_journal_entry(
-                attribution,
-                JournalEntry::ToolEffectRecorded(ToolResultRecorded {
-                    result: result.clone(),
-                }),
-            )
-            .await?;
-        Ok(())
+        let append = self.prepare_append(attribution, || {
+            JournalEntry::ToolEffectRecorded(ToolResultRecorded {
+                result: result.clone(),
+            })
+        })?;
+        append.await.map(drop)
     }
 
     async fn tool_call_requested(
@@ -257,17 +246,13 @@ impl ToolExecutionRecorder for SessionToolExecutionRecorder {
         owner: OperationOwner,
         call: &ToolCall,
     ) -> Result<()> {
-        self.validate_attribution(attribution)?;
-        self.store
-            .append_execution_journal_entry(
-                attribution,
-                JournalEntry::ToolCallRecorded(ToolCallRecorded {
-                    call: call.clone(),
-                    phase: ToolCallRecordPhase::Requested { owner },
-                }),
-            )
-            .await?;
-        Ok(())
+        let append = self.prepare_append(attribution, || {
+            JournalEntry::ToolCallRecorded(ToolCallRecorded {
+                call: call.clone(),
+                phase: ToolCallRecordPhase::Requested { owner },
+            })
+        })?;
+        append.await.map(drop)
     }
 
     async fn tool_call_resolved(
@@ -276,19 +261,15 @@ impl ToolExecutionRecorder for SessionToolExecutionRecorder {
         call: &ToolCall,
         resolution: &ToolCallResolution,
     ) -> Result<()> {
-        self.validate_attribution(attribution)?;
-        self.store
-            .append_execution_journal_entry(
-                attribution,
-                JournalEntry::ToolCallRecorded(ToolCallRecorded {
-                    call: call.clone(),
-                    phase: ToolCallRecordPhase::Resolved {
-                        resolution: resolution.clone(),
-                    },
-                }),
-            )
-            .await?;
-        Ok(())
+        let append = self.prepare_append(attribution, || {
+            JournalEntry::ToolCallRecorded(ToolCallRecorded {
+                call: call.clone(),
+                phase: ToolCallRecordPhase::Resolved {
+                    resolution: resolution.clone(),
+                },
+            })
+        })?;
+        append.await.map(drop)
     }
 
     async fn tool_approval_requested(
@@ -297,19 +278,15 @@ impl ToolExecutionRecorder for SessionToolExecutionRecorder {
         call: &ToolCall,
         reason: &str,
     ) -> Result<()> {
-        self.validate_attribution(attribution)?;
-        self.store
-            .append_execution_journal_entry(
-                attribution,
-                JournalEntry::ToolCallRecorded(ToolCallRecorded {
-                    call: call.clone(),
-                    phase: ToolCallRecordPhase::ApprovalRequested {
-                        reason: reason.to_owned(),
-                    },
-                }),
-            )
-            .await?;
-        Ok(())
+        let append = self.prepare_append(attribution, || {
+            JournalEntry::ToolCallRecorded(ToolCallRecorded {
+                call: call.clone(),
+                phase: ToolCallRecordPhase::ApprovalRequested {
+                    reason: reason.to_owned(),
+                },
+            })
+        })?;
+        append.await.map(drop)
     }
 
     async fn tool_result_recorded(
@@ -317,16 +294,12 @@ impl ToolExecutionRecorder for SessionToolExecutionRecorder {
         attribution: ExecutionAttribution,
         result: &ToolResult,
     ) -> Result<()> {
-        self.validate_attribution(attribution)?;
-        self.store
-            .append_execution_journal_entry(
-                attribution,
-                JournalEntry::ToolResultRecorded(ToolResultRecorded {
-                    result: result.clone(),
-                }),
-            )
-            .await?;
-        Ok(())
+        let append = self.prepare_append(attribution, || {
+            JournalEntry::ToolResultRecorded(ToolResultRecorded {
+                result: result.clone(),
+            })
+        })?;
+        append.await.map(drop)
     }
 }
 

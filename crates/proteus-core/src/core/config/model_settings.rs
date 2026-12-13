@@ -64,20 +64,11 @@ fn owns_catalogue<P>(source: &Value, aliases: Keys<'_, String, P>) -> bool {
 }
 
 impl ModelSourceMetadata {
-    pub(super) fn capture<P>(
-        merged: &Value,
-        local: Option<&Value>,
-        aliases: Keys<'_, String, P>,
-        file: bool,
-    ) -> Self {
-        let catalogue_writable =
-            file && local.is_some_and(|source| owns_catalogue(source, aliases));
-        let local_roles = local
-            .and_then(|v| v.pointer("/agent_control/roles"))
-            .and_then(Value::as_array);
-        let roles = merged
-            .pointer("/agent_control/roles")
-            .and_then(Value::as_array)
+    /// Capture the spelling, owner and write target before normalization
+    /// resolves aliases and replaces inline configurations with references.
+    pub(super) fn capture_roles(merged: &Value, local: Option<&Value>) -> Self {
+        let local_roles = local.and_then(source_roles);
+        let roles = source_roles(merged)
             .into_iter()
             .flatten()
             .map(|role| {
@@ -86,12 +77,11 @@ impl ModelSourceMetadata {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
-                let owned = file
-                    && local_roles.is_some_and(|roles| {
-                        roles.iter().any(|local| {
-                            local.get("name").and_then(Value::as_str) == Some(name.as_str())
-                        })
-                    });
+                let owned = local_roles.is_some_and(|roles| {
+                    roles.iter().any(|local| {
+                        local.get("name").and_then(Value::as_str) == Some(name.as_str())
+                    })
+                });
                 let child = role.get("config").filter(|v| v.is_object());
                 let external = child.is_none();
                 let own_catalogue = child.and_then(catalogue).is_some();
@@ -119,17 +109,29 @@ impl ModelSourceMetadata {
                     model: choice.and_then(Value::as_str).map(str::to_owned),
                     editable,
                     description,
-                    child_choice: role_choice.is_none() && child_choice.is_some(),
+                    // A workflow has no outer model field, even on the first edit
+                    // or after clearing an earlier choice.
+                    child_choice: role_choice.is_none()
+                        && (child_choice.is_some()
+                            || (editable && super::models::is_detached_workflow(role))),
                 }
             })
             .collect();
         Self {
-            catalogue_writable,
             roles,
-            choice: None,
-            resolved_choice: None,
             choice_writable: true,
+            ..Self::default()
         }
+    }
+
+    /// Only the resolved alias set tells us whether the local file owns it all.
+    pub(super) fn with_catalogue<P>(
+        mut self,
+        local: Option<&Value>,
+        aliases: Keys<'_, String, P>,
+    ) -> Self {
+        self.catalogue_writable = local.is_some_and(|source| owns_catalogue(source, aliases));
+        self
     }
 
     pub(crate) fn apply(&self, source: &mut Value, edits: &ModelSourceEdits) -> Result<()> {
@@ -204,26 +206,26 @@ impl ModelSourceMetadata {
     }
 }
 
-/// Drop the role-level choice when the child editor writes a choice in its
-/// config; source normalization deliberately forbids both at the same time.
-pub(super) fn remove_outer_choice(source: &mut Value, selection: &[String]) -> Result<()> {
-    let Some((name, parents)) = selection.split_last() else {
-        return Ok(());
-    };
-    let parent = super::selected_config_value_mut(source, parents)?;
-    let role = parent
-        .pointer_mut("/agent_control/roles")
-        .and_then(Value::as_array_mut)
-        .and_then(|roles| {
-            roles
-                .iter_mut()
-                .find(|role| role.get("name").and_then(Value::as_str) == Some(name.as_str()))
-        })
-        .context("inline role source is unavailable")?;
-    role.as_object_mut()
-        .context("inline role must be an object")?
-        .remove("model");
-    Ok(())
+impl AppConfig {
+    /// Preview and JSON persistence must hand off the same role-level choice
+    /// when the selected child replaces it or returns to inheritance.
+    pub(crate) fn model_edit_target<'a>(
+        source: &'a mut Value,
+        selection: &[String],
+        change_choice: bool,
+    ) -> Result<&'a mut Value> {
+        let Some((name, parents)) = selection.split_last() else {
+            return Ok(source);
+        };
+        let parent = super::selected_config_value_mut(source, parents)?;
+        let role = super::reference::selected_role_mut(parent, name)?;
+        if change_choice && role.get("model").is_some_and(Value::is_string) {
+            role.as_object_mut()
+                .context("inline role must be an object")?
+                .remove("model");
+        }
+        super::reference::inline_config_mut(role, name)
+    }
 }
 
 fn source_roles(source: &Value) -> Option<&[Value]> {
@@ -234,69 +236,40 @@ fn source_roles(source: &Value) -> Option<&[Value]> {
         .map(Vec::as_slice)
 }
 
-/// Project fields of one profile without descending into its roles.
-fn profile_fields(source: &Value) -> Map<String, Value> {
-    let mut view = Map::new();
-    for key in ["model", "active_provider", "include"] {
-        if let Some(value) = source.get(key) {
-            view.insert(key.into(), value.clone());
+/// Keep only the file-local evidence needed for edits. Direct roles need a
+/// name and an inline target, never a second copy of their model catalogues.
+pub(super) fn take_local_source(source: &mut Value) -> Value {
+    let mut local = Value::Object(Map::new());
+    for key in ["model", "active_provider", "include", "modes"] {
+        if let Some(value) = source.get_mut(key) {
+            local[key] = value.take();
         }
     }
     for key in ["models", "providers"] {
-        if let Some(entries) = source.get(key).and_then(Value::as_object) {
-            view.insert(
-                key.into(),
-                Value::Object(
-                    entries
-                        .iter()
-                        .map(|(name, preset)| {
-                            let fields = ["provider", "model"]
-                                .into_iter()
-                                .filter_map(|key| {
-                                    preset.get(key).map(|value| (key.into(), value.clone()))
-                                })
-                                .collect();
-                            (name.clone(), Value::Object(fields))
-                        })
-                        .collect(),
-                ),
-            );
+        if let Some(entries) = source.get_mut(key).and_then(Value::as_object_mut) {
+            for preset in entries.values_mut().filter_map(Value::as_object_mut) {
+                preset.retain(|key, _| matches!(key.as_str(), "provider" | "model"));
+            }
+            local[key] = Value::Object(std::mem::take(entries));
         }
     }
-    view
-}
-
-/// The editor describes the selected profile's direct roles. Opening a child
-/// selects it from the original source before building its own editor view.
-pub(super) fn source_view(source: &Value) -> Value {
-    let mut view = profile_fields(source);
-    if let Some(roles) = source_roles(source) {
-        let roles = roles
-            .iter()
-            .map(|role| {
-                let mut projected = Map::new();
-                for key in ["name", "model"] {
-                    if let Some(value) = role.get(key) {
-                        projected.insert(key.into(), value.clone());
-                    }
-                }
-                if let Some(child) = role.get("config") {
-                    let child = if child.is_object() {
-                        Value::Object(profile_fields(child))
-                    } else {
-                        Value::Null
-                    };
-                    projected.insert("config".into(), child);
-                }
-                Value::Object(projected)
-            })
-            .collect();
-        view.insert(
-            "agent_control".into(),
-            Value::Object(Map::from_iter([("roles".into(), Value::Array(roles))])),
-        );
+    if let Some(roles) = source
+        .pointer_mut("/agent_control/roles")
+        .and_then(Value::as_array_mut)
+    {
+        for role in roles.iter_mut().filter_map(Value::as_object_mut) {
+            role.retain(|key, _| matches!(key.as_str(), "name" | "config"));
+            if let Some(child) = role.get_mut("config") {
+                *child = if child.is_object() {
+                    Value::Object(Map::new())
+                } else {
+                    Value::Null
+                };
+            }
+        }
+        local["agent_control"]["roles"] = Value::Array(std::mem::take(roles));
     }
-    Value::Object(view)
+    local
 }
 
 /// The selected child's omitted choice is inheritance, not its resolved boot
@@ -337,16 +310,19 @@ mod view_tests {
                 {"name": "leaf", "config": {"model": "two"}}
             ]}}}
         ]}});
-        let root = source_view(&source);
-        let child = &root["agent_control"]["roles"][0]["config"];
-        assert_eq!(child["model"], "one");
-        assert!(child.get("agent_control").is_none());
+        let local = take_local_source(&mut source.clone());
+        let root = ModelSourceMetadata::capture_roles(&source, Some(&local));
+        assert_eq!(root.roles.len(), 1);
+        assert_eq!(root.roles[0].model.as_deref(), Some("one"));
+        assert!(root.roles[0].editable && root.roles[0].child_choice);
+        assert_eq!(
+            local["agent_control"]["roles"][0]["config"],
+            serde_json::json!({})
+        );
 
         let child = selected_config_value_mut(&mut source, &["child".into()]).unwrap();
-        let selected = source_view(child);
-        assert_eq!(
-            selected["agent_control"]["roles"][0]["config"]["model"],
-            "two"
-        );
+        let selected = ModelSourceMetadata::capture_roles(child, Some(child));
+        assert_eq!(selected.roles.len(), 1);
+        assert_eq!(selected.roles[0].model.as_deref(), Some("two"));
     }
 }

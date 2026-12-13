@@ -44,6 +44,7 @@ fn inspect_topology_command_parses_default_and_formats() {
     use InspectTopologyFormat::*;
     let cases: &[(&[&str], InspectTopologyFormat)] = &[
         (&["inspect"], Markdown),
+        (&["inspect", "topology"], Markdown),
         (&["inspect", "topology", "--format", "json"], Json),
         (&["inspect", "topology", "--format=map"], Map),
         (&["inspect", "topology", "--format=runtime"], Runtime),
@@ -54,43 +55,33 @@ fn inspect_topology_command_parses_default_and_formats() {
         (&["inspect", "topology", "--format=mermaid"], Mermaid),
     ];
     for &(arguments, expected) in cases {
-        assert_eq!(
-            parse_inspect_topology_command(&args(arguments)).expect("parse"),
-            Some(expected),
-            "{arguments:?}"
-        );
+        let CliCommand::InspectTopology(format) = parse_cli_command(&args(arguments)).unwrap()
+        else {
+            panic!("expected topology: {arguments:?}");
+        };
+        assert_eq!(format, expected, "{arguments:?}");
     }
-    assert!(
-        parse_inspect_topology_command(&args(&["doctor"]))
-            .expect("parse")
-            .is_none()
-    );
+    assert!(parse_cli_command(&args(&["inspect", "--format=json"])).is_err());
 }
 
 #[test]
 fn inspect_plan_command_parses_text_and_json() {
-    assert_eq!(
-        parse_inspect_plan_command(&args(&["inspect", "plan"]))
-            .expect("parse")
-            .expect("plan command"),
-        InspectPlanFormat::Text
-    );
-    assert_eq!(
-        parse_inspect_plan_command(&args(&["inspect", "plan", "--format=json"]))
-            .expect("parse")
-            .expect("plan command"),
-        InspectPlanFormat::Json
-    );
-    assert!(
-        parse_inspect_plan_command(&args(&["inspect", "topology"]))
-            .expect("parse")
-            .is_none()
-    );
-    assert!(
-        parse_inspect_topology_command(&args(&["inspect", "plan"]))
-            .expect("parse")
-            .is_none()
-    );
+    use InspectPlanFormat::*;
+    let cases: &[(&[&str], InspectPlanFormat)] = &[
+        (&["inspect", "plan"], Text),
+        (&["inspect", "plan", "--format=json"], Json),
+        (
+            &["inspect", "plan", "--format", "json", "--format=table"],
+            Text,
+        ),
+    ];
+    for &(arguments, expected) in cases {
+        let CliCommand::InspectPlan(format) = parse_cli_command(&args(arguments)).unwrap() else {
+            panic!("expected plan: {arguments:?}");
+        };
+        assert_eq!(format, expected, "{arguments:?}");
+    }
+    assert!(parse_cli_command(&args(&["inspect", "plan", "--format=map"])).is_err());
 }
 
 #[test]
@@ -173,13 +164,14 @@ fn doctor_command_accepts_only_explicit_session_scope() {
 
 #[test]
 fn eval_report_command_requires_path() {
-    assert_eq!(
-        parse_eval_report_command(&args(&["eval", "report", ".proteus/events.jsonl"])).unwrap(),
-        Some(".proteus/events.jsonl")
-    );
-    assert!(parse_eval_report_command(&args(&["eval"])).is_err());
-    assert!(parse_eval_report_command(&args(&["eval", "report"])).is_err());
-    assert_eq!(parse_eval_report_command(&args(&["doctor"])).unwrap(), None);
+    assert!(matches!(
+        parse_cli_command(&args(&["eval", "report", ".proteus/events.jsonl"])),
+        Ok(CliCommand::EvalReport(".proteus/events.jsonl"))
+    ));
+    assert!(parse_cli_command(&args(&["eval"])).is_err());
+    assert!(parse_cli_command(&args(&["eval", "report"])).is_err());
+    assert!(parse_cli_command(&args(&["eval", "report", "path", "extra"])).is_err());
+    assert!(parse_cli_command(&args(&["eval", "other", "path"])).is_err());
 }
 
 #[test]

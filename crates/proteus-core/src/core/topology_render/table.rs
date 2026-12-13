@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 
-use crate::core::TopologySnapshot;
+use crate::{core::TopologySnapshot, diagnostic_table::write_table};
 
 use super::helpers::{active_module_source_in, module_candidates, ordered_slots, yes_no};
 
@@ -66,39 +66,4 @@ pub fn render_topology_table(snapshot: &TopologySnapshot) -> String {
     }
     out.shrink_to_fit();
     out
-}
-
-fn write_table<'a, const N: usize>(
-    out: &mut String,
-    headers: [&str; N],
-    rows: impl Iterator<Item = [&'a str; N]> + Clone,
-) {
-    let mut widths = headers.map(|header| header.chars().count());
-    for row in rows.clone() {
-        for (index, cell) in row.iter().enumerate() {
-            widths[index] = widths[index].max(cell.chars().count());
-        }
-    }
-
-    push_table_row(out, &headers, &widths);
-    out.push('\n');
-    for (index, &width) in widths.iter().enumerate() {
-        if index != 0 {
-            out.push_str("  ");
-        }
-        out.extend(std::iter::repeat_n('-', width));
-    }
-    for row in rows {
-        out.push('\n');
-        push_table_row(out, &row, &widths);
-    }
-}
-
-fn push_table_row<const N: usize>(out: &mut String, row: &[&str; N], widths: &[usize; N]) {
-    for (index, (&cell, &width)) in row.iter().zip(widths).enumerate() {
-        if index != 0 {
-            out.push_str("  ");
-        }
-        write!(out, "{cell:width$}").expect("writing to a String cannot fail");
-    }
 }

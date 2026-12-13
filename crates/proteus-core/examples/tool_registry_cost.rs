@@ -146,7 +146,7 @@ impl Execution {
         }
     }
     async fn invoke(&self, registry: &ToolRegistry, sequence: usize) -> Result<()> {
-        // ToolOrchestrator::bind makes this registry clone for each call. The
+        // BoundTools::from_execution makes this registry clone for each call. The
         // actual BoundTools path makes another clone for its nested ToolHost.
         let tools = BoundTools::new(
             registry.clone(),

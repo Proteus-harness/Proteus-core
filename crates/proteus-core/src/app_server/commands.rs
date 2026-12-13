@@ -35,19 +35,20 @@ impl AppServerHandle {
         &self,
         request: StdioRequest,
     ) -> Result<Option<serde_json::Value>> {
-        let output = match request {
+        match request {
             StdioRequest::CommandCatalog { .. } => {
-                serde_json::to_value(self.command_catalog().await?)?
+                self.command_catalog().await.and_then(super::to_payload)
             }
-            StdioRequest::ExecuteCommand { id, text } => {
-                serde_json::to_value(self.execute_command(id, &text).await?)?
-            }
-            StdioRequest::Remember { id, kind, content } => {
-                serde_json::to_value(self.remember(id, kind, content).await?)?
-            }
-            _ => return Err(anyhow!("expected a command request")),
-        };
-        Ok(Some(output))
+            StdioRequest::ExecuteCommand { id, text } => self
+                .execute_command(id, &text)
+                .await
+                .and_then(super::to_payload),
+            StdioRequest::Remember { id, kind, content } => self
+                .remember(id, kind, content)
+                .await
+                .and_then(super::to_payload),
+            _ => Err(anyhow!("expected a command request")),
+        }
     }
 
     async fn remember(

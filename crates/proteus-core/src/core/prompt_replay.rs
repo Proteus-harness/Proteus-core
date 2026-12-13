@@ -124,10 +124,9 @@ pub async fn replay_prompt(
             session_dir.display()
         )
     })?;
-    // Consume the validated projection before waiting on the adapter. Only the
-    // selected request goes to the model; the report needs its identity and outcome.
+    // Validate the entire journal even when the requested exchange is near the start.
     let (request, exchange) =
-        select_exchange(store.load_projection()?.records, options.exchange_id)?;
+        select_exchange(store.load_validated_records()?, options.exchange_id)?;
     let request_hosted_tools = hosted_tool_names(&request);
     if !request_hosted_tools.is_empty() && !options.allow_hosted_tools {
         bail!(

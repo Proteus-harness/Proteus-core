@@ -342,27 +342,19 @@ impl Chat {
         // A Home jump may be millions of rows away. Address the immutable
         // projection at the requested offset, keeping only this response
         // window. Never hold the session mutex while reading disk or HTTP.
-        let (window, model, mut rows) = {
+        let (window, model, rows) = {
             let state = self.state.lock().await;
             let source = &state.transcript;
             let window = history::Window::new(qs, history::total(source), limit)?;
             let mut rows = Transcript::default();
             let base = source.cursor.as_ref().map_or(0, |c| c.before);
             rows.cursor = source.cursor.clone();
-            if let Some(cursor) = rows.cursor.as_mut() {
-                cursor.before = cursor.before.min(window.end);
-            }
             rows.activity = source.activity;
             rows.rows
                 .extend_from_slice(&source.rows[..window.end.saturating_sub(base)]);
             (window, catalog::selection(&state.config), rows)
         };
-        while let Some(cursor) = rows.cursor.clone()
-            && cursor.before > window.start
-        {
-            let page = self.api.older(&self.dir, &cursor).await?;
-            rows.prepend(&cursor, page);
-        }
+        let rows = window.load_older(&self.api, &self.dir, rows).await?;
         Ok(history::page(
             &self.output.id,
             &rows,
@@ -372,10 +364,10 @@ impl Chat {
         ))
     }
     pub async fn export(&self) -> Result<Value> {
-        let messages = self.page("", usize::MAX).await?;
-        let mut messages = messages["data"].as_array().cloned().unwrap_or_default();
-        messages.reverse();
-        Ok(json!({"data":{"info":self.info().await,"messages":messages}}))
+        let mut page = self.page("order=asc", usize::MAX).await?;
+        let mut export = json!({"data":{"info":self.info().await}});
+        export["data"]["messages"] = page["data"].take();
+        Ok(export)
     }
 
     pub async fn route(

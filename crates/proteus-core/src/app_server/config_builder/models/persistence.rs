@@ -1,4 +1,5 @@
 //! Preserve unrelated model tables, field decorations and exact role references.
+use super::super::toml_fields;
 use super::*;
 
 pub(in crate::app_server::config_builder) fn toml_roles<'a>(
@@ -88,7 +89,7 @@ pub(in crate::app_server::config_builder) fn json_roles<'a>(
 
 fn assign_optional(table: &mut dyn toml_edit::TableLike, key: &str, item: Option<toml_edit::Item>) {
     match item {
-        Some(item) => super::super::persistence::assign_toml_field(table, key, item),
+        Some(item) => toml_fields::assign(table, key, item),
         None => {
             table.remove(key);
         }
@@ -123,44 +124,50 @@ fn changed_preset_fields<'a>(
     .flatten()
 }
 
+const REASONING_KEYS: [&str; 3] = ["effort", "summary", "budget_tokens"];
+
+// Omit unchanged fields; a yielded None removes a field from its authored location.
+fn changed_reasoning_fields<V>(
+    old: Option<&ProviderProfileConfig>,
+    preset: &ProviderProfileConfig,
+) -> impl Iterator<Item = (&'static str, Option<V>)>
+where
+    V: From<String> + From<bool> + From<i64>,
+{
+    let old = old.map(|p| &p.reasoning);
+    let next = &preset.reasoning;
+    [
+        old.is_none_or(|old| old.effort != next.effort)
+            .then(|| ("effort", next.effort.clone().map(V::from))),
+        old.is_none_or(|old| old.summary != next.summary)
+            .then(|| ("summary", Some(V::from(next.summary)))),
+        old.is_none_or(|old| old.budget_tokens != next.budget_tokens)
+            .then(|| {
+                (
+                    "budget_tokens",
+                    next.budget_tokens.map(|v| V::from(i64::from(v))),
+                )
+            }),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 pub(in crate::app_server::config_builder) fn toml_presets(
     document: &mut toml_edit::DocumentMut,
     key: &str,
-    config: &AppConfig,
+    presets: &BTreeMap<String, ProviderProfileConfig>,
     baseline: Option<&AppConfig>,
 ) -> Result<()> {
-    if document.get(key).is_none() {
-        document[key] = toml_edit::table();
-    }
-    let entries = document
-        .get_mut(key)
-        .and_then(toml_edit::Item::as_table_like_mut)
+    let entries = toml_fields::retain_catalogue(document, key, presets)
         .context("model catalogue must be a table")?;
-    let deleted = entries
-        .iter()
-        .filter(|(name, _)| !config.providers.contains_key(*name))
-        .map(|(name, _)| name.to_owned())
-        .collect::<Vec<_>>();
-    for name in deleted {
-        entries.remove(&name);
-    }
-    for (name, preset) in &config.providers {
+    for (name, preset) in presets {
         let old = baseline.and_then(|b| b.providers.get(name));
         if old == Some(preset) {
             continue;
         }
-        if entries.get(name).is_none() {
-            entries.insert(
-                name,
-                toml_edit::Item::Value(
-                    toml_edit::Value::InlineTable(toml_edit::InlineTable::new()),
-                ),
-            );
-        }
-        let table = entries
-            .get_mut(name)
-            .and_then(toml_edit::Item::as_table_like_mut)
-            .context("model preset must be a table")?;
+        let table =
+            toml_fields::child_table(entries, name).context("model preset must be a table")?;
         for (key, field) in changed_preset_fields(old, preset) {
             let item = match field {
                 PresetValue::Text(value) => toml_edit::value(value),
@@ -172,34 +179,10 @@ pub(in crate::app_server::config_builder) fn toml_presets(
                         .collect::<toml_edit::Array>(),
                 ),
             };
-            super::super::persistence::assign_toml_field(table, key, item);
+            toml_fields::assign(table, key, item);
         }
-        let flat = ["effort", "summary", "budget_tokens"]
-            .iter()
-            .any(|key| table.contains_key(key));
-        for (key, changed, item) in [
-            (
-                "effort",
-                old.is_none_or(|old| old.reasoning.effort != preset.reasoning.effort),
-                preset.reasoning.effort.clone().map(toml_edit::value),
-            ),
-            (
-                "summary",
-                old.is_none_or(|old| old.reasoning.summary != preset.reasoning.summary),
-                Some(toml_edit::value(preset.reasoning.summary)),
-            ),
-            (
-                "budget_tokens",
-                old.is_none_or(|old| old.reasoning.budget_tokens != preset.reasoning.budget_tokens),
-                preset
-                    .reasoning
-                    .budget_tokens
-                    .map(|v| toml_edit::value(i64::from(v))),
-            ),
-        ] {
-            if !changed {
-                continue;
-            }
+        let flat = REASONING_KEYS.iter().any(|key| table.contains_key(key));
+        for (key, item) in changed_reasoning_fields::<toml_edit::Item>(old, preset) {
             let nested_has_key = table
                 .get("reasoning")
                 .and_then(|item| item.get(key))
@@ -208,17 +191,7 @@ pub(in crate::app_server::config_builder) fn toml_presets(
             if use_flat {
                 assign_optional(table, key, item);
             } else {
-                if table.get("reasoning").is_none() {
-                    table.insert(
-                        "reasoning",
-                        toml_edit::Item::Value(toml_edit::Value::InlineTable(
-                            toml_edit::InlineTable::new(),
-                        )),
-                    );
-                }
-                let nested = table
-                    .get_mut("reasoning")
-                    .and_then(toml_edit::Item::as_table_like_mut)
+                let nested = toml_fields::child_table(table, "reasoning")
                     .context("model reasoning must be a table")?;
                 assign_optional(nested, key, item);
             }
@@ -230,7 +203,7 @@ pub(in crate::app_server::config_builder) fn toml_presets(
 pub(in crate::app_server::config_builder) fn json_presets(
     source: &mut serde_json::Map<String, Value>,
     key: &str,
-    config: &AppConfig,
+    presets: &BTreeMap<String, ProviderProfileConfig>,
     baseline: Option<&AppConfig>,
 ) -> Result<()> {
     let entries = source
@@ -238,8 +211,8 @@ pub(in crate::app_server::config_builder) fn json_presets(
         .or_insert_with(|| serde_json::json!({}))
         .as_object_mut()
         .context("model catalogue must be an object")?;
-    entries.retain(|name, _| config.providers.contains_key(name));
-    for (name, preset) in &config.providers {
+    entries.retain(|name, _| presets.contains_key(name));
+    for (name, preset) in presets {
         let old = baseline.and_then(|b| b.providers.get(name));
         if old == Some(preset) {
             continue;
@@ -260,32 +233,8 @@ pub(in crate::app_server::config_builder) fn json_presets(
             };
             fields.insert(key.into(), value);
         }
-        let flat = ["effort", "summary", "budget_tokens"]
-            .iter()
-            .any(|key| fields.contains_key(*key));
-        for (key, changed, value) in [
-            (
-                "effort",
-                old.is_none_or(|old| old.reasoning.effort != preset.reasoning.effort),
-                preset.reasoning.effort.clone().map(Value::String),
-            ),
-            (
-                "summary",
-                old.is_none_or(|old| old.reasoning.summary != preset.reasoning.summary),
-                Some(Value::Bool(preset.reasoning.summary)),
-            ),
-            (
-                "budget_tokens",
-                old.is_none_or(|old| old.reasoning.budget_tokens != preset.reasoning.budget_tokens),
-                preset
-                    .reasoning
-                    .budget_tokens
-                    .map(|v| Value::Number(v.into())),
-            ),
-        ] {
-            if !changed {
-                continue;
-            }
+        let flat = REASONING_KEYS.iter().any(|key| fields.contains_key(*key));
+        for (key, value) in changed_reasoning_fields::<Value>(old, preset) {
             let nested = fields
                 .get("reasoning")
                 .and_then(Value::as_object)

@@ -443,23 +443,18 @@ impl Default for ModelConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ModulesConfig {
     /// Explicit durable session storage. Absence means no persistent session backend.
-    #[serde(default)]
     pub session_storage: Option<String>,
     /// Explicit execution order of process hook contributions.
-    #[serde(default)]
     pub hooks: Vec<String>,
     /// Optional event lists keyed by hook id. Unlisted hooks receive every event.
-    #[serde(default, skip_serializing_if = "HookSubscriptions::is_empty")]
+    #[serde(skip_serializing_if = "HookSubscriptions::is_empty")]
     pub hook_events: HookSubscriptions,
-    #[serde(default)]
     pub workflow: Option<String>,
-    #[serde(default)]
     pub context: Option<String>,
-    #[serde(default)]
     pub policy: Option<String>,
 }
 
@@ -474,19 +469,6 @@ impl HookSubscriptions {
 
     pub(crate) fn includes(&self, id: &str, event: crate::contracts::HookEventKind) -> bool {
         self.0.get(id).is_none_or(|events| events.contains(&event))
-    }
-}
-
-impl Default for ModulesConfig {
-    fn default() -> Self {
-        Self {
-            session_storage: None,
-            hooks: Vec::new(),
-            hook_events: HookSubscriptions::default(),
-            workflow: None,
-            context: None,
-            policy: None,
-        }
     }
 }
 

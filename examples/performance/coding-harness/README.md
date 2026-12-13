@@ -31,6 +31,7 @@ PASS. Подмена публичных tests проверяется отдел�
 Node 24.12.0. Standalone CLI и profile adapters устанавливаются отдельно.
 
 ```sh
+cargo build --locked --release -p proteus-core --example coding_session_audit
 mkdir -p target/performance/coding-harness
 git clone --filter=blob:none https://github.com/Aider-AI/polyglot-benchmark \
   target/performance/coding-harness/polyglot
@@ -49,6 +50,22 @@ python3 -B examples/performance/coding-harness/corpus.py prepare
 `prepare` проверяет source revision и чистоту checkout и требует новый каталог
 `cases`. Повторная подготовка использует новый `--output`, для matrix нужен
 стандартный `target/performance/coding-harness/cases`.
+
+Для новых прогонов Proteus нужен пример `coding_session_audit`, собранный из
+той же ревизии Core. Это инструмент стенда, не новая команда приложения.
+При другом target-dir укажите путь через `PROTEUS_CODING_AUDIT`; по умолчанию
+используется `target/release/examples/coding_session_audit`. После каждого хода
+runner открывает через SessionStore одну корневую сессию в рабочей папке
+стенда. Из проверенных записей он получает UUID, счётчик ходов и метрики.
+Аудит не запускает агента и не сохраняет второй журнал. Время чтения записано
+отдельно в `audit_seconds`. SQLite может создать служебные файлы WAL и SHM.
+
+Эта схема нужна также для Polyglot и двух проверок инструментов.
+Для нового запуска при ошибке чтения нет подмены на найденный JSONL.
+Сохранённые корпуса schema 21 остаются доступны прежнему декодеру, в том числе
+журналы с blobs. Старые скрипты разбора файловых трасс не конвертируют
+Conversation. Ранее зафиксированный платный план с другими контрольными
+суммами не следует продолжать как тот же эксперимент.
 
 Для имеющейся portable-поставки установите оба адаптера из Proteus-modules.
 
@@ -236,7 +253,7 @@ probe. Сопоставимой пары native Codex/Flash в этой конф
 
 `result.json` хранит CLI command, binary hash, исходные/final file hashes,
 модель, effort, exit, timeout и метрики. Рядом лежат prompt, stdout/stderr,
-`grading.json`, private runtime без credentials и canonical journal Proteus.
+`grading.json`, private runtime без credentials и хранилище сессии Proteus.
 Конфигурация runtime содержит реальные выбранные слоты и benchmark overrides.
 Native OpenCode сохраняет registry proof и SQLite usage до очистки private DB.
 

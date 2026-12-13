@@ -10,7 +10,7 @@ use crate::{
         JournalEntry, JournalRecord, ModelResponseOutcome, SessionStore, ToolCallRecordPhase,
         TurnSettlementStatus,
     },
-    domain::{CallId, ToolCall, ToolCallResolution},
+    domain::{ToolCall, ToolCallResolution},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,30 +44,6 @@ impl EvalReport {
     }
 }
 
-#[derive(Debug, Default)]
-struct EvalAccumulator<'a> {
-    records: usize,
-    turns_started: usize,
-    turns_finished: usize,
-    settled_failures: usize,
-    timestamp_bounds_ms: Option<(i64, i64)>,
-    model_calls: usize,
-    tool_calls: usize,
-    tool_failures: usize,
-    approvals_requested: usize,
-    approvals_resolved: usize,
-    approvals_approved: usize,
-    approvals_denied: usize,
-    estimated_input_tokens: u64,
-    provider_input_tokens: u64,
-    provider_output_tokens: u64,
-    changed_files: BTreeSet<&'a str>,
-    failure_reason: Option<String>,
-    // The validated projection owns these facts for the whole report.
-    calls: BTreeMap<&'a CallId, &'a ToolCall>,
-    settled_tools: BTreeSet<&'a CallId>,
-}
-
 pub fn read_eval_report(
     storage: crate::core::StorageService,
     path: impl AsRef<Path>,
@@ -81,127 +57,133 @@ pub fn read_eval_report(
     })?;
     // Use the shared corruption/linkage gate without projecting unused state.
     let records = store.load_validated_records()?;
-    let mut accumulator = EvalAccumulator::default();
-    for record in &records {
-        accumulator.record_validated(record)?;
-    }
-    Ok(accumulator.finish(store.journal_path()))
+    let mut report = EvalReport {
+        journal_path: PathBuf::new(),
+        records: records.len(),
+        turns_started: 0,
+        turns_finished: 0,
+        turns_failed: 0,
+        model_calls: 0,
+        tool_calls: 0,
+        tool_failures: 0,
+        approvals_requested: 0,
+        approvals_resolved: 0,
+        approvals_approved: 0,
+        approvals_denied: 0,
+        estimated_input_tokens: 0,
+        provider_input_tokens: 0,
+        provider_output_tokens: 0,
+        changed_files: Vec::new(),
+        duration_ms: None,
+        failure_reason: None,
+    };
+    report.tally_validated(&records)?;
+    report.journal_path = store.journal_path();
+    Ok(report)
 }
 
-impl<'a> EvalAccumulator<'a> {
+impl EvalReport {
     // The shared journal gate has already guaranteed one open per turn and
     // at most one settlement of that previously opened root turn.
-    fn record_validated(&mut self, record: &'a JournalRecord) -> Result<()> {
-        self.records += 1;
-        let time = record.timestamp_ms;
-        let (first, last) = self.timestamp_bounds_ms.get_or_insert((time, time));
-        *first = (*first).min(time);
-        *last = (*last).max(time);
+    fn tally_validated(&mut self, records: &[JournalRecord]) -> Result<()> {
+        let mut timestamp_bounds_ms = None;
+        let mut changed_files = BTreeSet::new();
+        let mut calls = BTreeMap::new();
+        let mut settled_tools = BTreeSet::new();
 
-        match &record.entry {
-            JournalEntry::ContextRequestRecorded(_) | JournalEntry::ContextResponseRecorded(_) => {}
-            JournalEntry::TurnOpened(_) => self.turns_started += 1,
-            JournalEntry::ModelRequestRecorded(model) => {
-                self.model_calls += 1;
-                let bytes = crate::json_size::exact_encoded_len(&model.request)?;
-                self.estimated_input_tokens = self
-                    .estimated_input_tokens
-                    .saturating_add((bytes / 4).max(1) as u64);
-            }
-            JournalEntry::ModelResponseRecorded(model) => {
-                if let ModelResponseOutcome::Response { response } = &model.outcome
-                    && let Some(usage) = &response.usage
-                {
-                    self.provider_input_tokens = self
-                        .provider_input_tokens
-                        .saturating_add(u64::from(usage.input_tokens));
-                    self.provider_output_tokens = self
-                        .provider_output_tokens
-                        .saturating_add(u64::from(usage.output_tokens));
+        for record in records {
+            let time = record.timestamp_ms;
+            let (first, last) = timestamp_bounds_ms.get_or_insert((time, time));
+            *first = (*first).min(time);
+            *last = (*last).max(time);
+
+            match &record.entry {
+                JournalEntry::ContextRequestRecorded(_)
+                | JournalEntry::ContextResponseRecorded(_) => {}
+                JournalEntry::TurnOpened(_) => self.turns_started += 1,
+                JournalEntry::ModelRequestRecorded(model) => {
+                    self.model_calls += 1;
+                    let bytes = crate::json_size::exact_encoded_len(&model.request)?;
+                    self.estimated_input_tokens = self
+                        .estimated_input_tokens
+                        .saturating_add((bytes / 4).max(1) as u64);
                 }
-            }
-            JournalEntry::ToolCallRecorded(tool) => match &tool.phase {
-                ToolCallRecordPhase::Requested { .. } => {
-                    self.tool_calls += 1;
-                    self.calls.insert(&tool.call.id, &tool.call);
-                }
-                ToolCallRecordPhase::ApprovalRequested { .. } => {
-                    self.approvals_requested += 1;
-                }
-                ToolCallRecordPhase::Resolved { resolution } => {
-                    if resolution.permits_side_effect() {
-                        self.calls.insert(&tool.call.id, &tool.call);
+                JournalEntry::ModelResponseRecorded(model) => {
+                    if let ModelResponseOutcome::Response { response } = &model.outcome
+                        && let Some(usage) = &response.usage
+                    {
+                        self.provider_input_tokens = self
+                            .provider_input_tokens
+                            .saturating_add(u64::from(usage.input_tokens));
+                        self.provider_output_tokens = self
+                            .provider_output_tokens
+                            .saturating_add(u64::from(usage.output_tokens));
                     }
-                    if resolution.requested_approval() {
-                        self.approvals_resolved += 1;
-                        match resolution {
-                            ToolCallResolution::Approved => self.approvals_approved += 1,
-                            ToolCallResolution::ApprovalDenied { .. } => self.approvals_denied += 1,
-                            _ => {}
+                }
+                JournalEntry::ToolCallRecorded(tool) => match &tool.phase {
+                    ToolCallRecordPhase::Requested { .. } => {
+                        self.tool_calls += 1;
+                        calls.insert(&tool.call.id, &tool.call);
+                    }
+                    ToolCallRecordPhase::ApprovalRequested { .. } => {
+                        self.approvals_requested += 1;
+                    }
+                    ToolCallRecordPhase::Resolved { resolution } => {
+                        if resolution.permits_side_effect() {
+                            calls.insert(&tool.call.id, &tool.call);
+                        }
+                        if resolution.requested_approval() {
+                            self.approvals_resolved += 1;
+                            match resolution {
+                                ToolCallResolution::Approved => self.approvals_approved += 1,
+                                ToolCallResolution::ApprovalDenied { .. } => {
+                                    self.approvals_denied += 1
+                                }
+                                _ => {}
+                            }
                         }
                     }
+                },
+                JournalEntry::ToolEffectRecorded(tool) | JournalEntry::ToolResultRecorded(tool) => {
+                    if settled_tools.insert(&tool.result.call_id) && !tool.result.ok {
+                        self.tool_failures += 1;
+                    }
+                    if tool.result.ok
+                        && let Some(call) = calls.get(&tool.result.call_id)
+                    {
+                        record_changed_files(&mut changed_files, call, &tool.result.metadata);
+                    }
                 }
-            },
-            JournalEntry::ToolEffectRecorded(tool) | JournalEntry::ToolResultRecorded(tool) => {
-                if self.settled_tools.insert(&tool.result.call_id) && !tool.result.ok {
-                    self.tool_failures += 1;
+                JournalEntry::TurnSettled(settled) => {
+                    self.turns_finished += 1;
+                    let failed = settled.status != TurnSettlementStatus::Success;
+                    self.turns_failed += usize::from(failed);
+                    if failed && self.failure_reason.is_none() {
+                        self.failure_reason = settled.error.clone().or_else(|| {
+                            Some(format!("turn settled with status {:?}", settled.status))
+                        });
+                    }
                 }
-                if tool.result.ok
-                    && let Some(call) = self.calls.get(&tool.result.call_id)
-                {
-                    record_changed_files(&mut self.changed_files, call, &tool.result.metadata);
-                }
+                JournalEntry::HistoryMutated(_)
+                | JournalEntry::SubagentSessionBoundRecorded(_)
+                | JournalEntry::ModelMessageRecorded(_)
+                | JournalEntry::HookInvoked(_) => {}
             }
-            JournalEntry::TurnSettled(settled) => {
-                self.turns_finished += 1;
-                let failed = settled.status != TurnSettlementStatus::Success;
-                self.settled_failures += usize::from(failed);
-                if failed && self.failure_reason.is_none() {
-                    self.failure_reason = settled
-                        .error
-                        .clone()
-                        .or_else(|| Some(format!("turn settled with status {:?}", settled.status)));
-                }
-            }
-            JournalEntry::HistoryMutated(_)
-            | JournalEntry::SubagentSessionBoundRecorded(_)
-            | JournalEntry::ModelMessageRecorded(_)
-            | JournalEntry::HookInvoked(_) => {}
         }
-        Ok(())
-    }
 
-    fn finish(mut self, journal_path: PathBuf) -> EvalReport {
         let unfinished = self.turns_started - self.turns_finished;
+        self.turns_failed += unfinished;
         if unfinished > 0 && self.failure_reason.is_none() {
             self.failure_reason = Some(format!("{unfinished} unfinished turn(s)"));
         }
-
-        let duration_ms = self
-            .timestamp_bounds_ms
-            .map(|(first, last)| last.abs_diff(first));
-
-        EvalReport {
-            journal_path,
-            records: self.records,
-            turns_started: self.turns_started,
-            turns_finished: self.turns_finished,
-            turns_failed: self.settled_failures + unfinished,
-            model_calls: self.model_calls,
-            tool_calls: self.tool_calls,
-            tool_failures: self.tool_failures,
-            approvals_requested: self.approvals_requested,
-            approvals_resolved: self.approvals_resolved,
-            approvals_approved: self.approvals_approved,
-            approvals_denied: self.approvals_denied,
-            estimated_input_tokens: self.estimated_input_tokens,
-            provider_input_tokens: self.provider_input_tokens,
-            provider_output_tokens: self.provider_output_tokens,
-            changed_files: self.changed_files.into_iter().map(str::to_owned).collect(),
-            duration_ms,
-            failure_reason: self.failure_reason,
-        }
+        self.duration_ms = duration_ms(timestamp_bounds_ms);
+        self.changed_files = changed_files.into_iter().map(str::to_owned).collect();
+        Ok(())
     }
+}
+
+fn duration_ms(bounds: Option<(i64, i64)>) -> Option<u64> {
+    bounds.map(|(first, last)| last.abs_diff(first))
 }
 
 fn record_changed_files<'a>(
@@ -269,12 +251,9 @@ mod tests {
 
     #[test]
     fn duration_spans_the_full_signed_timestamp_range() {
-        let report = EvalAccumulator {
-            timestamp_bounds_ms: Some((i64::MIN, i64::MAX)),
-            ..EvalAccumulator::default()
-        }
-        .finish(PathBuf::new());
-        assert_eq!(report.duration_ms, Some(u64::MAX));
+        assert_eq!(duration_ms(None), None);
+        assert_eq!(duration_ms(Some((-1, -1))), Some(0));
+        assert_eq!(duration_ms(Some((i64::MIN, i64::MAX))), Some(u64::MAX));
     }
 
     #[tokio::test]

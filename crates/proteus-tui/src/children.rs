@@ -152,28 +152,18 @@ impl Child {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(100)
             .clamp(1, 200);
-        let page = api.latest(&self.bound.session_dir, limit).await?;
+        let dir = &self.bound.session_dir;
+        let page = api.latest(dir, limit).await?;
         let window = history::Window::new(qs, page.total, limit)?;
         let mut rows = Transcript::default();
-        let cursor = AppTranscriptCursor {
+        rows.cursor = Some(AppTranscriptCursor {
             revision: page.revision,
-            before: page.start.min(window.end),
+            before: page.start,
             base: page.base,
-        };
-        if window.end > page.start {
-            rows.rows = page
-                .messages
-                .into_iter()
-                .take(window.end - page.start)
-                .collect();
-        }
-        rows.cursor = Some(cursor);
-        while let Some(cursor) = rows.cursor.clone()
-            && cursor.before > window.start
-        {
-            let earlier = api.older(&self.bound.session_dir, &cursor).await?;
-            rows.prepend(&cursor, earlier);
-        }
+        });
+        rows.rows = page.messages;
+        rows.rows.truncate(window.end.saturating_sub(page.start));
+        let rows = window.load_older(api, dir, rows).await?;
         Ok(Some(history::page(id, &rows, &model, window, links)))
     }
 }
@@ -204,17 +194,35 @@ mod tests {
         let api = Client::new(listener.local_addr().unwrap(), "test".into());
         let mut transcript = Transcript::default();
         transcript.user("Agent work".into(), vec![]);
+        transcript.user("Earlier".into(), vec![]);
         let server = tokio::spawn(async move {
-            let mut context = json!({
+            let context = json!({
                 "session_id":uuid,"session_dir":"/view/child","workspace_path":"/project",
-                "history":{"messages":1,"user_messages":1,"assistant_messages":0,
+                "history":{"messages":2,"user_messages":2,"assistant_messages":0,
                     "system_messages":0,"tool_results":0,"estimated_tokens":1},
                 "tools":{"requested":0,"finished":0,"failed":0,"names":[]},"diagnostics":[]
             });
-            for (i, path) in ["/context?", "/context?", "/history/page?", "/context?"]
-                .iter()
-                .enumerate()
-            {
+            let mut foreign = context.clone();
+            foreign["session_id"] = json!(uuid::Uuid::new_v4());
+            let latest =
+                json!({"revision":"r1","start":1,"total":2,"messages":[transcript.rows[0]]});
+            let earlier =
+                json!({"revision":"r1","start":0,"total":2,"messages":[transcript.rows[1]]});
+            let mut stale = earlier.clone();
+            stale["revision"] = json!("r2");
+            let mut overlap = earlier.clone();
+            overlap["start"] = json!(1);
+            let older = "/history/page?session_dir=%2Fview%2Fchild&revision=r1&before=1&limit=100";
+            let mut replies = vec![("/context?", &context)];
+            for page in [&earlier, &stale, &overlap] {
+                replies.extend([
+                    ("/context?", &context),
+                    ("/history/page?", &latest),
+                    (older, page),
+                ]);
+            }
+            replies.push(("/context?", &foreign));
+            for (path, reply) in replies {
                 let (tcp, _) = listener.accept().await.unwrap();
                 let mut socket = BufReader::new(tcp);
                 let mut first = String::new();
@@ -224,15 +232,7 @@ mod tests {
                     let mut line = String::new();
                     socket.read_line(&mut line).await.unwrap() != 0 && line != "\r\n"
                 } {}
-                if i == 3 {
-                    context["session_id"] = json!(uuid::Uuid::new_v4());
-                }
-                let reply = if i == 2 {
-                    json!({"revision":"r1","start":0,"total":1,"messages":transcript.rows})
-                } else {
-                    context.clone()
-                }
-                .to_string();
+                let reply = reply.to_string();
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}",
                     reply.len()
@@ -260,11 +260,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(page["data"][0]["text"], "Agent work");
-        assert!(
-            view.read(&api, &links, &alias, &["message"], "", Value::Null)
-                .await
-                .is_err()
-        );
+        assert_eq!(page["data"][1]["text"], "Earlier");
+        for _ in 0..3 {
+            assert!(
+                view.read(&api, &links, &alias, &["message"], "", Value::Null)
+                    .await
+                    .is_err()
+            );
+        }
         server.await.unwrap();
     }
 

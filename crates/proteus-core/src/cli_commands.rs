@@ -7,23 +7,6 @@ use proteus_core::app_server::http::HttpServerConfig;
 mod dispatch;
 pub(crate) use dispatch::{CliCommand, parse_cli_command};
 
-pub(crate) fn is_modules_list_command(task: &[String]) -> bool {
-    matches!(task, [module, command] if module == "modules" && command == "list")
-}
-
-pub(crate) fn parse_eval_report_command(task: &[String]) -> Result<Option<&str>> {
-    match task {
-        [namespace, command, path] if namespace == "eval" && command == "report" => Ok(Some(path)),
-        [namespace, command, ..] if namespace == "eval" && command == "report" => {
-            bail!("usage: proteus eval report <session-dir-or-journal-path>")
-        }
-        [namespace, ..] if namespace == "eval" => {
-            bail!("usage: proteus eval report <session-dir-or-journal-path>")
-        }
-        _ => Ok(None),
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PromptReplayCommand {
     pub source: PathBuf,
@@ -108,14 +91,6 @@ pub(crate) fn prompt_replay_usage() -> &'static str {
     "usage: proteus replay prompt <session-dir-or-journal-path> [--exchange-id <id>] [--allow-hosted-tools] [--json]"
 }
 
-pub(crate) fn is_tools_list_command(task: &[String]) -> bool {
-    matches!(task, [tool, command] if tool == "tools" && command == "list")
-}
-
-pub(crate) fn is_app_server_stdio_command(task: &[String]) -> bool {
-    matches!(task, [server, transport] if server == "server" && transport == "stdio")
-}
-
 pub(crate) fn parse_app_server_http_command(task: &[String]) -> Result<Option<HttpServerConfig>> {
     let [server, transport, rest @ ..] = task else {
         return Ok(None);
@@ -192,56 +167,11 @@ pub(crate) enum InspectPlanFormat {
     Json,
 }
 
-pub(crate) fn parse_inspect_plan_command(task: &[String]) -> Result<Option<InspectPlanFormat>> {
-    let [namespace, command, args @ ..] = task else {
-        return Ok(None);
-    };
-    if namespace != "inspect" || command != "plan" {
-        return Ok(None);
-    }
-
-    parse_inspect_format(
-        args,
-        InspectPlanFormat::Text,
-        inspect_plan_usage(),
-        inspect_plan_format_value,
-    )
-    .map(Some)
-}
-
 fn inspect_plan_format_value(value: &str) -> Result<InspectPlanFormat> {
     match value {
         "text" | "table" => Ok(InspectPlanFormat::Text),
         "json" => Ok(InspectPlanFormat::Json),
         _ => bail!("unknown plan format '{value}', expected text or json"),
-    }
-}
-
-fn inspect_plan_usage() -> &'static str {
-    "usage: proteus inspect plan [--format text|json]"
-}
-
-pub(crate) fn parse_inspect_topology_command(
-    task: &[String],
-) -> Result<Option<InspectTopologyFormat>> {
-    let [namespace, rest @ ..] = task else {
-        return Ok(None);
-    };
-    if namespace != "inspect" {
-        return Ok(None);
-    }
-
-    match rest {
-        [] => Ok(Some(InspectTopologyFormat::Markdown)),
-        [command, ..] if command == "plan" => Ok(None),
-        [command, args @ ..] if command == "topology" => parse_inspect_format(
-            args,
-            InspectTopologyFormat::Markdown,
-            inspect_topology_usage(),
-            inspect_topology_format_value,
-        )
-        .map(Some),
-        _ => bail!("{}", inspect_topology_usage()),
     }
 }
 
@@ -279,8 +209,4 @@ fn inspect_topology_format_value(value: &str) -> Result<InspectTopologyFormat> {
             "unknown topology format '{value}', expected table, json, markdown, runtime, runtime-mermaid, map, or mermaid"
         ),
     }
-}
-
-fn inspect_topology_usage() -> &'static str {
-    "usage: proteus inspect [topology] [--format table|json|markdown|runtime|runtime-mermaid|map|mermaid]"
 }

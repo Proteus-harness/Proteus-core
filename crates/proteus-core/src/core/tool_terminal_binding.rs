@@ -12,83 +12,70 @@ use crate::{
     domain::{CallId, Event, EventContext, ToolCall, ToolResult},
 };
 
-pub(crate) type ToolTerminalFactory =
-    Arc<dyn Fn(&CallId) -> Arc<dyn ToolTerminalHost> + Send + Sync>;
-
-pub(crate) fn observer_for_turn(
-    events: Arc<EventEmitter>,
-    context: EventContext,
-) -> Arc<dyn super::ToolExecutionObserver> {
-    Arc::new(EventToolExecutionObserver { events, context })
+/// The turn owns the event stream even if it has no interactive terminal.
+pub(super) struct ToolTurnPresentation {
+    pub(super) events: Arc<EventEmitter>,
+    pub(super) context: EventContext,
+    pub(super) terminal_registry: Option<Arc<dyn ToolTerminalHost>>,
 }
 
-struct EventToolExecutionObserver {
-    events: Arc<EventEmitter>,
-    context: EventContext,
-}
-
-impl EventToolExecutionObserver {
-    async fn emit(&self, event: Event) -> Result<()> {
-        self.events.emit(self.context.clone(), event).await
+impl ToolTurnPresentation {
+    // Keep the event envelope out of every suspended tool invocation.
+    fn emit(&self, event: Event) -> impl Future<Output = Result<()>> {
+        Box::pin(self.events.emit(self.context.clone(), event))
     }
-}
 
-#[async_trait]
-impl super::ToolExecutionObserver for EventToolExecutionObserver {
-    async fn tool_call_requested(
+    pub(super) fn tool_call_requested(
         &self,
         call: &ToolCall,
         parent_call_id: Option<CallId>,
-    ) -> Result<()> {
+    ) -> impl Future<Output = Result<()>> {
         self.emit(Event::ToolCallRequested {
             call: call.clone(),
             parent_call_id,
         })
-        .await
     }
 
-    async fn tool_call_resolved(&self, call: &ToolCall) -> Result<()> {
+    pub(super) fn tool_call_resolved(&self, call: &ToolCall) -> impl Future<Output = Result<()>> {
         self.emit(Event::ToolCallResolved { call: call.clone() })
-            .await
     }
 
-    async fn approval_requested(&self, call: &ToolCall, reason: &str) -> Result<()> {
+    pub(super) fn approval_requested(
+        &self,
+        call: &ToolCall,
+        reason: &str,
+    ) -> impl Future<Output = Result<()>> {
         self.emit(Event::ApprovalRequested {
             call_id: call.id.clone(),
             reason: reason.to_owned(),
         })
-        .await
     }
 
-    async fn approval_resolved(&self, call: &ToolCall, approved: bool) -> Result<()> {
+    pub(super) fn approval_resolved(
+        &self,
+        call: &ToolCall,
+        approved: bool,
+    ) -> impl Future<Output = Result<()>> {
         self.emit(Event::ApprovalResolved {
             call_id: call.id.clone(),
             approved,
         })
-        .await
     }
 
-    async fn tool_finished(&self, result: &ToolResult) -> Result<()> {
+    pub(super) fn tool_finished(&self, result: &ToolResult) -> impl Future<Output = Result<()>> {
         self.emit(Event::ToolFinished {
             result: result.clone(),
         })
-        .await
     }
-}
 
-pub(crate) fn for_turn(
-    registry: Arc<dyn ToolTerminalHost>,
-    events: Arc<EventEmitter>,
-    context: EventContext,
-) -> ToolTerminalFactory {
-    Arc::new(move |call_id| {
-        Arc::new(EventTerminalHost {
-            registry: registry.clone(),
-            events: events.clone(),
-            context: context.clone(),
+    pub(super) fn terminal_host(&self, call_id: &CallId) -> Option<Arc<dyn ToolTerminalHost>> {
+        Some(Arc::new(EventTerminalHost {
+            registry: self.terminal_registry.clone()?,
+            events: self.events.clone(),
+            context: self.context.clone(),
             call_id: call_id.clone(),
-        })
-    })
+        }))
+    }
 }
 
 struct EventTerminalHost {

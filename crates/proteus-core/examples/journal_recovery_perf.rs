@@ -1,4 +1,4 @@
-//! Isolated synthetic cold-journal probe; no modules, models or user data.
+//! Legacy JSONL recovery with the non-shipping journal fixture, never the chat worker.
 use anyhow::{Result, ensure};
 use proteus_contracts::{
     domain::{ThreadId, new_session_id, new_thread_id},
@@ -10,6 +10,8 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
+
+const STORAGE_ID: &str = "jsonl";
 
 #[derive(Serialize, Deserialize)]
 struct Fixture {
@@ -37,7 +39,7 @@ async fn main() -> Result<()> {
         ensure!((1..=1024).contains(&snapshots) && (1..=1024).contains(&kib));
         std::fs::create_dir_all(root.join("workspace"))?;
         let store = SessionStore::new(
-            fixture_storage::service(&root.join("workspace"), "conversation")?,
+            fixture_storage::service(&root.join("workspace"), STORAGE_ID)?,
             &root.join("config"),
             &root.join("workspace"),
             new_session_id(),
@@ -72,7 +74,7 @@ async fn main() -> Result<()> {
     // Copies retain the encoded workspace identity but have their own writer lease.
     fixture.session = root.join(&fixture.session);
     let store = SessionStore::open(
-        fixture_storage::service(&std::env::current_dir()?, "conversation")?,
+        fixture_storage::service(&std::env::current_dir()?, STORAGE_ID)?,
         fixture.session.clone(),
     )?;
     let started = Instant::now();

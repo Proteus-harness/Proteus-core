@@ -4,9 +4,11 @@ use crate::{
     events::{error, stable, tokens},
     text::printable,
     transcript::Transcript,
+    transport::Client,
 };
 use proteus_contracts::app_protocol::{AppTranscriptMessage, AppTranscriptTool};
 use serde_json::{Value, json};
+use std::{collections::VecDeque, path::Path};
 
 pub fn total(rows: &Transcript) -> usize {
     rows.cursor.as_ref().map_or(0, |c| c.before) + rows.rows.len()
@@ -54,6 +56,31 @@ impl Window {
             total,
         })
     }
+
+    /// Only the response owns this cursor. Client::older checks the revision
+    /// and exact page boundary before we advance it. Grow at the front without
+    /// moving every newer row again for each page of a full export.
+    pub async fn load_older(
+        self,
+        api: &Client,
+        dir: &Path,
+        mut rows: Transcript,
+    ) -> anyhow::Result<Transcript> {
+        if let Some(cursor) = &mut rows.cursor {
+            cursor.before = cursor.before.min(self.end);
+            let mut messages = VecDeque::from(rows.rows);
+            while cursor.before > self.start {
+                let page = api.older(dir, cursor).await?;
+                cursor.before = page.start;
+                for row in page.messages.into_iter().rev() {
+                    messages.push_front(row);
+                }
+            }
+            rows.rows = messages.into();
+        }
+        Ok(rows)
+    }
+
     fn cursors(self) -> Value {
         let order = if self.asc { 'a' } else { 'd' };
         let older =
@@ -107,7 +134,9 @@ pub fn page(
     if window.asc {
         messages.reverse();
     }
-    json!({"data":messages,"cursor":window.cursors()})
+    let mut page = json!({"data":null,"cursor":window.cursors()});
+    page["data"] = Value::Array(messages);
+    page
 }
 
 pub fn tool_input(input: &Value) -> Value {

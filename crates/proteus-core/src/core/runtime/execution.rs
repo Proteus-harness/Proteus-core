@@ -119,15 +119,7 @@ impl AgentRuntime {
             snapshot.permission_mode,
             snapshot.model_ref.as_ref(),
         )?;
-        Ok(BoundTools::new(
-            execution.tools.clone(),
-            execution.policy.clone(),
-            execution.approval.clone(),
-            execution.permission_grants.clone(),
-            binding,
-        )
-        .with_hooks(execution.hooks.clone())
-        .with_operations(execution.operations.clone()))
+        Ok(BoundTools::from_execution(&execution, binding))
     }
 }
 

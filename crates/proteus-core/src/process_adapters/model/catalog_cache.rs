@@ -13,7 +13,8 @@ use anyhow::Result;
 use bytes::BufMut;
 
 use super::{
-    MODEL_DISCOVERY_BUDGET, MODEL_METADATA_BUDGET, ProcessExportClient, ProcessExportConfig,
+    CatalogRead, MODEL_DISCOVERY_BUDGET, MODEL_METADATA_BUDGET, ProcessExportClient,
+    ProcessExportConfig,
 };
 use crate::contracts::{ModelCatalog, PROCESS_MODEL_CONTRACT_VERSION};
 
@@ -117,40 +118,17 @@ impl ProcessExportConfig {
         });
     }
 
-    pub(crate) async fn interactive_model_catalog(
+    pub(crate) async fn read_model_catalog(
         &self,
         workspace: &Path,
         timeout_ms: u64,
+        mode: CatalogRead,
     ) -> Result<CachedCatalog> {
-        self.read_model_catalog(workspace, timeout_ms, MODEL_METADATA_BUDGET, false)
-            .await
-    }
-
-    pub(crate) async fn discover_model_catalog(
-        &self,
-        workspace: &Path,
-        timeout_ms: u64,
-    ) -> Result<CachedCatalog> {
-        self.read_model_catalog(workspace, timeout_ms, MODEL_DISCOVERY_BUDGET, false)
-            .await
-    }
-
-    pub(crate) async fn refresh_model_catalog(
-        &self,
-        workspace: &Path,
-        timeout_ms: u64,
-    ) -> Result<CachedCatalog> {
-        self.read_model_catalog(workspace, timeout_ms, MODEL_METADATA_BUDGET, true)
-            .await
-    }
-
-    async fn read_model_catalog(
-        &self,
-        workspace: &Path,
-        timeout_ms: u64,
-        budget: Duration,
-        refresh: bool,
-    ) -> Result<CachedCatalog> {
+        let (budget, refresh) = match mode {
+            CatalogRead::Interactive => (MODEL_METADATA_BUDGET, false),
+            CatalogRead::Discover => (MODEL_DISCOVERY_BUDGET, false),
+            CatalogRead::Refresh => (MODEL_METADATA_BUDGET, true),
+        };
         let Ok(key) = self.execution_key(workspace) else {
             return self
                 .fetch_model_catalog(workspace, timeout_ms, budget)
