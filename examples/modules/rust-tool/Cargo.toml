@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 anyhow = "1"
-proteus-module-sdk = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "59da60a35929b6ab73550ee39c4f07f3bfa513a1" }
+proteus-module-sdk = { git = "https://github.com/Proteus-harness/Proteus-core.git", rev = "4ea55a2ad91b7cdcf9e20d94cf11119c14cf5803" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

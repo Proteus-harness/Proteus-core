@@ -42,10 +42,12 @@ async fn shipped_restricted_profile_runs_search_callbacks_and_persists_a_file_tu
     config.agent_control.roles.clear();
     for component in config.components.values_mut() {
         let mut value = serde_json::to_value(&*component)?;
-        if !component
+        if component
             .exports()
             .any(|(slot, _, _)| slot == "session_storage")
         {
+            value["command"] = json!(std::env::var("PROTEUS_TEST_SESSION_STORAGE_MODULE")?);
+        } else {
             value["command"] = json!(test_model::reference_module());
         }
         if value.get("sandbox").is_none() {
@@ -92,7 +94,7 @@ async fn shipped_restricted_profile_runs_search_callbacks_and_persists_a_file_tu
     );
     drop(registry);
 
-    let runtime = AgentRuntime::builder(config, workspace.clone())
+    let runtime = AgentRuntime::builder(config.clone(), workspace.clone())
         .with_config_path(Some(&state.path().join("profile.toml")))
         .build_async()
         .await?;
@@ -104,8 +106,10 @@ async fn shipped_restricted_profile_runs_search_callbacks_and_persists_a_file_tu
     let history = runtime.history().await?;
     let session = runtime.session_dir().unwrap().to_owned();
     drop(runtime);
-    let store = SessionStore::open(session_storage_fixture::storage(Path::new(".")), session)?;
-    let journal = fs::read(store.journal_path())?;
+    // Reopen through the same shipped storage contract in a fresh worker.
+    let storage = proteus_core::core::configured_session_storage(&config, &workspace)?;
+    let store = SessionStore::open(storage, session)?;
+    let journal = serde_json::to_vec(&store.load_records()?)?;
     let projection = store.load_projection()?;
     assert_eq!(projection.history, history);
     assert!(projection.unsettled_turns.is_empty());
@@ -142,10 +146,7 @@ async fn shipped_restricted_profile_runs_search_callbacks_and_persists_a_file_tu
     assert!(turn.turn_id.is_some());
     assert_eq!(settlement.status, TurnSettlementStatus::Success);
     assert_eq!(settlement.output.as_ref().unwrap().text, output.text);
-    assert_eq!(fs::read(store.journal_path())?, journal);
+    assert_eq!(serde_json::to_vec(&store.load_records()?)?, journal);
     assert_eq!(fs::read_to_string(workspace.join("smoke.txt"))?, "smoke\n");
     Ok(())
 }
-
-#[path = "../support/model.rs"]
-mod session_storage_fixture;
