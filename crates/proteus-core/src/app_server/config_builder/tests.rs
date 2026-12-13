@@ -39,6 +39,27 @@ fn config_builder_uses_the_original_profile_directory_for_target_metadata() {
 }
 
 #[tokio::test]
+async fn profile_schema_version_blocks_saving_over_a_newer_file() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        ("profile.toml", "schema_version = 2\n[future]\nvalue = 42\n"),
+        (
+            "profile.json",
+            r#"{"schema_version":2,"future":{"value":42}}"#,
+        ),
+        ("config-builder.toml", "schema_version = '1'\n"),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, source).unwrap();
+        let error = persist_config_builder(&path, &AppConfig::default())
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("schema_version"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+    }
+}
+
+#[tokio::test]
 async fn directory_save_has_explicit_precedence_over_late_fragments() {
     let dir = tempfile::tempdir().unwrap();
     tokio::fs::write(dir.path().join("z-settings.toml"), "[permissions]\nmode='normal'\n[modules]\nworkflow='old'\n[module_config.workflow.old]\nvalue=1\n[tools]\nenabled=['old']\n").await.unwrap();
@@ -49,6 +70,8 @@ async fn directory_save_has_explicit_precedence_over_late_fragments() {
     config.tools.enabled = vec!["new".into()];
     let target = config_builder_target_path(Some(dir.path())).unwrap();
     persist_config_builder(&target, &config).await.unwrap();
+    let overlay: toml::Value = toml::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+    assert_eq!(overlay["schema_version"].as_integer(), Some(1));
     let loaded = AppConfig::load(Some(dir.path())).await.unwrap();
     assert_eq!(loaded.permissions.mode, PermissionMode::Plan);
     assert_eq!(loaded.tools.enabled, config.tools.enabled);

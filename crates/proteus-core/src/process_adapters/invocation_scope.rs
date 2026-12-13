@@ -1,6 +1,6 @@
 use std::sync::{Arc, Weak};
 
-use proteus_module_protocol::v3::{
+use proteus_module_protocol::v1::{
     AsyncHostRequestDispatcher, ComponentBroker, ComponentHostRequest, HostRequestFuture,
     InvocationRef,
 };

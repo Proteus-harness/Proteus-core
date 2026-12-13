@@ -1,43 +1,62 @@
-# Конфигурация
+# Конфигурация агента
 
-Proteus принимает TOML и JSON; init и Config Builder сохраняют формат явного
-файла профиля. Schema pre-release и strict: неизвестные поля
-должны приводить к ошибке, а не игнорироваться.
-
-Полный рабочий пример: [configs/config.toml](../../configs/config.toml).
-Рабочие профили `codex`, `pi` и `opencode` используют подключение OpenCode Go
-и preset `cheap` (`deepseek-v4.1-flash`, effort `high`). Поведение выбирается
-слотами, а не этим preset. ChatGPT OAuth выбирается отдельно через
-[codex-subscription.config.toml](../../configs/codex-subscription.config.toml).
-Профиль для пробы без API-ключа:
-[proteus.example.toml](../../examples/configs/proteus.example.toml).
-
-## Самодостаточный Конфиг Агента
-
-[configs/config.toml](../../configs/config.toml) — один файл основной
-experimental-сборки владельца. Сейчас она использует Codex-shaped slots
-и модель через OpenCode Go; её состав можно менять независимо от reference-профилей.
-В файле явно описаны provider,
-слоты, настройки tools/policy/context, process components и read-only роль explore.
-`include`, внешних child configs и файлов prompts для этой сборки не требуется:
-инструкции ролей находятся в `instructions.text`, а закреплённые базовые шаблоны
-поставляются внутри выбранного модуля. Поле `profile.name` не
-требуется и не выбирает поведение: реализации выбирают `modules` и `components`.
+Начните с [готового профиля](../../configs/config.toml). При обычной установке
+его копия находится в `~/.config/Proteus-harness/configs/config.toml`.
+Для проверки своей копии укажите путь явно.
 
 ```sh
-/path/to/Proteus/bin/proteus --config /path/to/config.toml --cwd /path/to/project
+proteus --config /path/to/config.toml inspect plan
+proteus --config /path/to/config.toml --cwd /path/to/project doctor
 ```
 
-Переносятся готовая поставка и этот файл. Process workers и их SDK принадлежат
-поставке, а не встраиваются в TOML. Авторизация OpenCode подключается на новом
-компьютере отдельно. Оформление Desktop, расположение виджетов и визуальные
-параметры расширений хранятся в отдельных JSON/TOML; стандартный файл —
-`~/.config/dev.proteus.native/desktop/default.json`. Каждое нативное окно
-выбирает свой визуальный конфиг без изменения агента. Метаданные приложения,
-default и необязательные привязки к путям agent configs находятся в
-`~/.config/dev.proteus.native/preferences.json`. При переносе на другой ПК
-визуальные файлы копируются отдельно, а привязки к локальным путям выбираются
-заново в приложении; подробнее — [запуск на другом ПК](second-pc-bootstrap.md).
+| Задача | Раздел |
+|---|---|
+| Выбрать агента | [Профили](#поведение-поставляемых-профилей), [поиск файла и include](#выбор-файла) |
+| Подключить модель | [Именованные настройки](#именованные-настройки-моделей), [OpenCode Go](#opencode-go), [ChatGPT](#chatgpt-subscription-через-oauth), [проба без ключа](#пример-с-тестовой-моделью) |
+| Настроить поведение | [Слоты](#выбор-behavior-modules), [процессы](#process-components-и-exports), [история](#хранение-сессий), [роли](#subagents) |
+| Управлять доступом | [Инструменты](#tools), [MCP](#mcp), [разрешения](#policy-и-permissions), [ограничения Linux](#ограниченный-запуск-под-linux) |
+| Сохранить изменения | [Конструктор настроек](#config-builder), [выбор модели в чате](#сохранение-выбора-модели-в-app-server) |
+
+## Формат файла
+
+Профили поддерживают TOML и JSON. Укажите `schema_version = 1` в начале
+TOML, до первой таблицы. В JSON это поле корневого объекта с целым числом
+`"schema_version": 1`. Пример начала профиля с именованной моделью приведён ниже.
+
+```toml
+schema_version = 1
+model = "cheap"
+
+[models.cheap]
+provider = "opencode"
+model = "deepseek-v4.1-flash"
+effort = "high"
+summary = true
+stream = true
+```
+
+Ранние файлы без номера читаются как версия 1. Core проверяет каждый файл
+до объединения настроек, включая файлы из `include`, части каталога и
+`config-builder.toml`. Другой номер или неверный тип, например строка
+`"1"`, приведёт к ошибке с путём к файлу. При сохранении конструктор
+явно записывает номер в изменяемый файл.
+
+Номер относится только к файлу. Во вложенной роли, в `AppConfig` и в запросе
+HTTP к конструктору это поле не задают. Неизвестные поля профиля отклоняются.
+См. [совместимость форматов](../compatibility.md).
+
+## Самодостаточный конфиг агента
+
+В [config.toml](../../configs/config.toml) собраны настройки моделей,
+слотов, инструментов, разрешений, команд запуска и роли `explore`
+с доступом на чтение. Дополнительные файлы профилей не нужны.
+Инструкции роли задаёт `instructions.text`, базовые шаблоны поставляет
+выбранный модуль. Состав агента определяют `modules` и `components`.
+Поле `profile.name` служит именем.
+
+На другой компьютер перенесите профиль вместе со сборкой, которая содержит
+его модули. Настройте авторизацию отдельно. Внешний вид Desktop и привязки
+окон к профилям хранятся [отдельно от агента](second-pc-bootstrap.md#оформление-desktop).
 
 В `[[agent_control.roles]]` поле `config` принимает путь, имя профиля или
 вложенную конфигурацию. Инструменты, политику, контекст и разрешения роли
@@ -65,25 +84,22 @@ references создаёт loader; вручную перечислять их в 
 проверяются уже при загрузке родителя. Inline-роли требуют одного исходного
 файла, а не directory mode.
 
-## Поведение Поставляемых Профилей
+## Поведение поставляемых профилей
 
-| Файл | Поведение | Модель по умолчанию |
+| Профиль | Назначение | Подключение по умолчанию |
 |---|---|---|
-| `config.toml` | Experimental default владельца, Codex-shaped slots, Code Mode и read-only collaboration | `cheap`, OpenCode Go DeepSeek/high; дополнительный preset `chatgpt` через подписку |
-| `codex.config.toml` | Независимая reference-сборка Codex: пять основных tools, compaction/base instructions; read-only collaboration | Тот же Go preset |
-| `codex-task.config.toml` | Та же основа; task-делегирование с отдельным worktree coder | Тот же preset; дети наследуют текущий выбор |
-| `pi.config.toml` | Pi 1.5.2 loop, четыре native tools, prompt builder и compactor | Тот же Go preset |
-| `opencode.config.toml` | OpenCode 2.0.22 tools, prompts, instructions, compaction и continuation | Тот же Go preset |
-| `codex-subscription.config.toml` | Вспомогательная OAuth-сборка Codex с пятью tools | Собственное ChatGPT-подключение |
+| [config.toml](../../configs/config.toml) | Основной агент с Code Mode, чтением файлов, поиском, Git и ролью `explore` | OpenCode Go. Также настроен вариант `chatgpt` |
+| [codex](../../configs/codex.config.toml) | Цикл Codex с пятью основными инструментами и ролью `explore` | OpenCode Go |
+| [codex-task](../../configs/codex-task.config.toml) | Делегирование задачи роли `coder` с отдельным Git worktree | OpenCode Go |
+| [pi](../../configs/pi.config.toml) | Цикл Pi, четыре инструмента, подготовка инструкций и сжатие истории | OpenCode Go |
+| [opencode](../../configs/opencode.config.toml) | Инструменты, инструкции, сжатие и продолжение задачи OpenCode | OpenCode Go |
+| [codex-subscription](../../configs/codex-subscription.config.toml) | Цикл Codex с пятью основными инструментами | ChatGPT через OAuth |
 
-Default и reference-профили — самостоятельные файлы без неявного наследования.
-Совпадающие сейчас настройки не связывают их дальнейшие изменения.
-Один preset не делает профили одинаковыми. Pi и OpenCode используют свои
-закреплённые upstream реализации; Core сохраняет порядок journal facts,
-подтверждение checkpoints и общую границу разрешений. Запись сессии выполняет
-выбранный storage module. Полная эквивалентность всего upstream session runtime
-этими сборками не заявляется. DCP, внешние plugins, MCP и subagents в Pi/OpenCode
-по умолчанию не подключаются.
+Профили самостоятельны. Изменение основного агента не затрагивает остальные.
+Для Go в них выбран набор `cheap`. Pi и OpenCode используют свои алгоритмы,
+а Core отвечает за разрешения, порядок записи событий и подтверждение
+контрольных точек. В этих двух профилях по умолчанию отключены сторонние
+плагины, MCP и дочерние агенты.
 
 Pi загружает SYSTEM/APPEND_SYSTEM через native resource loader с его правилами
 приоритета; загрузка этих инструкций не активирует сторонние пакеты или extensions.
@@ -102,19 +118,8 @@ partial-assistant/session recovery lifecycle остаются отдельным
 
 ## Именованные Настройки Моделей
 
-Имена произвольные: `cheap`, `main`, `fast-check` и другие непустые строки.
-Это ссылки на полный набор настроек модели, а не подстановка текста в TOML:
-
-```toml
-model = "cheap"
-
-[models.cheap]
-provider = "opencode"
-model = "deepseek-v4.1-flash"
-effort = "high"
-summary = true
-stream = true
-```
+Имя в `model` выбирает запись из `models`, например `cheap` в
+[начале профиля](#формат-файла). Ключом может быть любая непустая строка.
 
 `provider` — ID реализации model slot. Настройки её соединения и авторизации
 остаются в `components` и `module_config.model`. Определение поддерживает
@@ -152,37 +157,35 @@ stream = true
 из сохранённого профиля родителя, а не из текущего чата. Внешний профиль
 самостоятелен. Такой `task` не принимает `model`, `effort` или `task_id`.
 
-## Resolution
+## Выбор файла
 
-Без `--config` путь выбирается в таком порядке:
+Без `--config` Core использует первое заданное значение из списка.
+Порядок зависит от переменных окружения, а не от наличия файла.
 
-1. `PROTEUS_CONFIG_PATH`;
-2. `$PROTEUS_CONFIG_HOME/configs/config.toml`;
-3. `$HOME/.config/Proteus-harness/configs/config.toml`;
-4. `$XDG_CONFIG_HOME/Proteus-harness/configs/config.toml`, если `HOME` недоступен.
+1. `PROTEUS_CONFIG_PATH`
+2. `$PROTEUS_CONFIG_HOME/configs/config.toml`
+3. `$HOME/.config/Proteus-harness/configs/config.toml`
+4. `$XDG_CONFIG_HOME/Proteus-harness/configs/config.toml`, если `HOME` не задана
 
-`--config codex` означает named config
-`<config-dir>/codex.config.toml`. Явный путь с `/` или extension
-используется как путь. Config может быть одним файлом или directory; в
-directory файлы `.toml` / `.json` merge-ятся лексикографически, затем применяется
-управляемый `config-builder.toml`. Он имеет явный приоритет независимо от имени
-других fragments и заменяет целиком `modules`, `module_config`, `active_provider`.
-Config Builder определяет путь сохранения по исходному пути каталога,
-а не по тексту, который показывает пользователю.
+`--config codex` ищет `codex.config.toml` рядом с основным файлом.
+Значение с разделителем пути или расширением, например `./my.toml`,
+используется как путь. Папку с именем `my` укажите как `./my`.
 
-Directory mode предназначен для одного profile, разложенного на fragments.
-Каталог `configs/` в репозитории содержит альтернативные named profiles
-(`codex`, `pi`, `opencode`) и потому не должен передаваться
-целиком через `--config configs`: выбирайте конкретный файл или named config.
+Каталог подходит для **одного** профиля, разбитого на части. Файлы
+`.toml` и `.json` объединяются в лексикографическом порядке. Последним
+применяется `config-builder.toml` с полной заменой `modules`,
+`module_config` и `active_provider`, когда они в нём заданы. В репозитории
+папка `configs/` содержит разные профили. Выберите один из них.
 
 ```toml
+schema_version = 1
 include = "../../configs/proteus.provider.example.toml"
 ```
 
-`include` принимает строку или array строк. Пути относительны к текущему
-config file. Includes merge-ятся слева направо, затем текущий file
-перекрывает результат. Objects merge recursively; arrays и scalar values
-заменяются целиком. Include cycle — ошибка.
+`include` принимает строку или массив строк. Относительные пути считаются
+от файла с этим полем. Сначала применяются включённые файлы слева направо,
+потом текущий файл. Объекты объединяются рекурсивно, массивы и скалярные
+значения заменяются целиком. Циклические ссылки отклоняются.
 
 При сохранении обычного файла-обёртки с `include` Config Builder сохраняет
 исходную форму унаследованного выбора (`model` или `active_provider`) независимо
@@ -194,60 +197,18 @@ config file. Includes merge-ятся слева направо, затем те�
 overlay и локальные каталоги сохраняют свои правила. Эта проверка не создаёт
 транзакционный snapshot одновременно изменяемых includes.
 
-Основные Go-профили самостоятельны; fragments используются только в явно
-выбранных дополнительных сборках:
+Общие [фрагменты](../../configs/fragments) применяются только через
+`include`. Например, [тестовый профиль Linux](../../configs/fixtures/restricted.toml)
+подключает отдельно модель, поведение и параметры запуска процессов.
+Параметры `components` объединяются рекурсивно, поэтому можно добавить
+экспорт, сохранив исходные команды запуска.
 
-```text
-configs/config.toml                самостоятельная experimental-сборка, Go и ChatGPT, Code Mode
-configs/codex.config.toml           самостоятельная reference-сборка Codex
-configs/codex-task.config.toml      Go-сборка с изолированным coding task
-configs/pi.config.toml             самостоятельные Pi slots и Go model
-configs/opencode.config.toml       самостоятельные OpenCode slots и Go model
-configs/codex-subscription.config.toml самостоятельный OAuth Codex, 5 tools
-configs/fixtures/restricted.toml   тестовая Linux-сборка с частичной изоляцией
-configs/fragments/codex-behavior.toml общий выбор modules/tools и peer routing
-configs/fragments/codex-components.toml единая доверенная process-композиция root и peers
-configs/fragments/restricted-components.toml частично ограниченная композиция
-configs/fragments/openai-chatgpt.toml OAuth provider launch/capabilities
-configs/fragments/codex-runtime.toml behavior + trusted components
-configs/fragments/codex-profile.toml strict Codex policy/context overlay
-configs/fragments/codex-subscription.toml только отличия ролей, context и порядка tools подписки
-configs/fragments/codex-peer-runtime.toml workflow/runtime peers с include общих components
-configs/fragments/codex-{explore,coder}-peer.toml prompt/tools/policy конкретного peer
-configs/codex-{explore,coder}.config.toml подписочные named child configs
-configs/fragments/opencode-go.toml нативное подключение Go и автоматический каталог OpenCode
-```
+### OpenCode Go
 
-Fragment не является profile, module pack или неявным default: он не
-загружается без `include`, а итоговый config по-прежнему явно выбирает
-provider и каждый behavior slot. Массивы не append-ятся. `components` — map и
-merge-ится рекурсивно: например, profile может добавить новый exact export, не
-повторяя launch-параметры и остальные exports component-а.
+В поставляемых профилях Go параметры подключения уже есть.
+Для своей сборки можно использовать [фрагмент OpenCode Go](../../configs/fragments/opencode-go.toml).
 
-В основных Go и самостоятельных подписочных сборках роль explore описана
-inline и наследует модель родителя. В отдельном `codex-task` так же описан coder.
-Подписочные named child configs остаются самостоятельными примерами; они не
-нужны для переноса одного из основных файлов.
-
-Базовые параметры OAuth model export задаются в `openai-chatgpt.toml`,
-а process-композиция root и peers — в `codex-components.toml`.
-`codex-subscription.toml` сохраняет только отличающиеся значения, включая
-полные массивы ролей и tools: их порядок и role descriptions входят в сборку.
-`codex-peer-runtime.toml` включает общий список components, а параметры
-конкретного peer задаются его собственным фрагментом.
-
-Строгие Codex и подписочная сборки сохраняют пять Codex-shaped tools,
-`codex_base_instructions` и context providers `project_instructions`, `skills`,
-`environment`; transport определяет function/freeform patch. Основной
-`config.toml` дополнительно подключает `code_mode`, инструменты чтения и
-поиска по файлам, `git_status` и `git_diff`. В режиме «Только чтение»
-политика оставляет модели инструменты с категорией `ReadOnly`.
-`codex-profile.toml` и общий runtime также используются `proteus init codex`
-с его явно выбранным API-подключением.
-
-Подключение Go разделяет ответственности: сборка `codex` задаёт
-поведение и роли, `fragments/opencode-go.toml` — запуск нативного OpenCode
-model component, export и его настройки. Каталог моделей и точные варианты
+Каталог моделей и точные варианты
 effort предоставляет SDK OpenCode через `model.catalog.v1`; статический TOML
 с записью каждой модели не нужен. Каталог обновляется по запросу с кешем на
 пять минут и не выбирает workflow, context или policy. В самостоятельных
@@ -263,16 +224,19 @@ model = "deepseek-v4.1-flash"
 effort = "high"
 ```
 
-В Modules установите Node runtime командой
+При сборке вручную установите среду Node.js из Proteus-modules командой
 `python3 workflow/opencode-runtime/install.py --prefix /путь/к/Proteus`.
-Авторизация читается без изменений из штатной базы OpenCode 2
-`$XDG_DATA_HOME/opencode/opencode.db` (по умолчанию
-`~/.local/share/opencode/opencode.db`). Нужен сохранённый API key; OAuth refresh
-этот отдельный model export не выполняет. При отсутствии сохранённого ключа
-доступны переменные окружения, объявленные каталогом провайдера и разрешённые
-`env_allowlist` компонента. Базу авторизации не включайте в публикуемый config.
-Пути `database_path`, `models_file` и `models_url` при необходимости задаются
-в `[module_config.model.opencode]`. Запуск полного агента OpenCode не требуется.
+Для авторизации подключите OpenCode Go в OpenCode 2. Адаптер читает
+базу `$XDG_DATA_HOME/opencode/opencode.db` (обычно
+`~/.local/share/opencode/opencode.db`). Если запись отсутствует, доступны
+переменные окружения из каталога провайдера, разрешённые через
+`env_allowlist`. Неподходящая сохранённая запись вызывает ошибку.
+Поддерживаются ключи API, обновление OAuth здесь недоступно.
+
+Явный `api_key` в `[module_config.model.opencode]` имеет приоритет над
+базой и окружением. Он сохраняется в файле профиля. Не публикуйте такой
+файл. При необходимости здесь же задаются `database_path`, `models_file`
+и `models_url`. [Справка адаптера](https://github.com/Proteus-harness/Proteus-modules/blob/main/workflow/opencode-runtime/README.md).
 
 Общий model overlay может подключаться и родителем, и дочерними profiles;
 при этом роль продолжает владеть своими tools, permissions и instructions.
@@ -284,7 +248,7 @@ profile, его `prompts/` должен указывать на общую па�
 
 `~`, `$HOME` и `${HOME}` раскрываются в path fields.
 
-## Тестовая Сборка Restricted
+## Тестовая сборка Restricted
 
 [fixtures/restricted.toml](../../configs/fixtures/restricted.toml) проверяет
 частичную OS-изоляцию выбранных components на Linux. Она хранится вместе
@@ -368,9 +332,8 @@ Installer сохраняет существующие named configs, но обн
 `proteus-reference-module` и добавьте его в `PATH`: в штатную поставку он
 не входит. Для чатов по-прежнему нужен отдельный `proteus-session-storage-module`.
 
-`active_provider` необязателен. Если его нет, Core не создаёт model adapter;
-`providers` можно опустить или оставить с невыбранными profiles. Пустой или
-неизвестный заданный id — ошибка. Обращение workflow к отсутствующей модели
+Если не заданы ни `model`, ни `active_provider`, Core не создаёт адаптер модели.
+Пустой или неизвестный идентификатор выбранной модели вызывает ошибку. Обращение workflow к отсутствующей модели
 также даёт явную ошибку. Пример сборки без модели:
 [`proteus.project-check.example.toml`](../../examples/configs/proteus.project-check.example.toml).
 У неё ошибка тестов возвращается с выводом команды; для дополнительного
@@ -726,7 +689,7 @@ transport.max_frame_bytes = 134217728
 [components.session-storage.exports.session_storage.conversation]
 ```
 
-Секция `[modules]` объединяется с уже существующей в файле. Worker должен быть
+Если в файле уже есть `[modules]`, добавьте в неё строку `session_storage` без повторного заголовка. Worker должен быть
 доступен в `PATH` или указан абсолютным путём. Повышенный frame budget позволяет
 прочитать целиком большие ранее сохранённые records и blobs. Остальные
 components сохраняют собственные бюджеты. По умолчанию экспорт использует
@@ -1234,10 +1197,10 @@ disabled_mcp_servers = ["team.tools:database"]
 
 Отключённый skill отсутствует в доступном модели списке и не загружается
 инструментом `skill`. Каталог управления сохраняет его описание и состояние.
-Core не читает `SKILL.md`: любой `context_provider/v4` может предоставить
+Core не читает `SKILL.md`: любой `context_provider/v1` может предоставить
 typed skill catalog, либо вернуть `null`, если не поддерживает эту возможность.
 Одинаковые host-owned `SkillRuntimeSettings` передаются context provider и
-`tool/v7`; в reference skill-pack один фильтр используется для списка и загрузки.
+`tool/v1`; в reference skill-pack один фильтр используется для списка и загрузки.
 `name` ограничен 64 ASCII-символами без `--`, `description` — 1024 символами;
 дополнительные поля Agent Skills не предоставляют новых прав tools.
 
@@ -1328,7 +1291,7 @@ AgentControl facades определяются выбранной моделью 
 
 ### Собственный Process Tool
 
-Собственные tools предоставляются через component export `tool/v7`.
+Собственные tools предоставляются через component export `tool/v1`.
 Описание tool, входная схема, safety, parallel permission и исполнение
 принадлежат модулю; Core не разбирает его алгоритм или собственные настройки.
 Работающий пример, который запускает `rg`, —
@@ -1710,7 +1673,7 @@ Pi/OpenCode tool handlers (включая изменение args), JSON-stdin P
 `updatedInput` и Stop scripts Codex/Claude Code. Completion review сохраняет
 root turn, имеет общий workflow deadline и лимит 8 продолжений.
 Неподдержанные upstream действия отклоняются явно; это адаптер переноса,
-не загрузчик чужих plugins. Модуль использует тот же `hook/v8`, без отдельной
+не загрузчик чужих plugins. Модуль использует тот же `hook/v1`, без отдельной
 registration или authority surface в Core.
 
 ### DCP — Отложенный Эксперимент
@@ -1736,7 +1699,7 @@ prompt = "Review $ARGUMENTS carefully"
 строки, не shell expansion. Команда не запускает tools сама и не выдаёт новых прав.
 Имена проверяются; пустой prompt или результат expansion, дубли с host/module
 командами, зарезервированные `exit`/`quit` и неизвестные поля дают ошибку.
-Module-команды объявляются реализацией tool через `tool/v7`,
+Module-команды объявляются реализацией tool через `tool/v1`,
 а не этим блоком; отключение tool убирает его команду из каталога.
 
 Полный список текущей сборки — `/help`; [семантика и API](runtime-and-events.md#slash-команды).

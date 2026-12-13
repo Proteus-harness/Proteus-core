@@ -1,6 +1,6 @@
 [package]
 name = "proteus-module-protocol"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 edition = "2024"
 
 [features]
@@ -20,7 +20,7 @@ proteus-contracts = { path = "../proteus-contracts" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [[test]]
-name = "broker_v3"
+name = "broker_v1"
 required-features = ["host"]
 
 [[test]]

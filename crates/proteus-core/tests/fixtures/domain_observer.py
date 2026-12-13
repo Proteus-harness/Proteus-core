@@ -13,7 +13,7 @@ export_ref = {"slot": "domain_observer", "module_id": mode}
 
 
 def initialize(params):
-    if params["protocol_version"] != "v3" or len(params["exports"]) != 1:
+    if params["protocol_version"] != "proteus.component/v1" or len(params["exports"]) != 1:
         raise ProtocolError("unexpected observer component shape")
     export = params["exports"][0]
     expected = {**export_ref, "contract_version": "v1", "composition": "ordered_many"}
@@ -23,7 +23,7 @@ def initialize(params):
         with open(destination, "a", encoding="utf-8") as output:
             output.write(json.dumps(["unused component launched"]) + "\n")
     return {
-        "protocol_version": "v3",
+        "protocol_version": "proteus.component/v1",
         "component_id": params["component_id"],
         "exports": [{**expected, "module_features": [], "config_schema": None}],
     }

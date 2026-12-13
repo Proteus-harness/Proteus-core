@@ -19,7 +19,7 @@ use proteus_contracts::contracts::{
 use proteus_contracts::{record_store, standard_process_authority::process_contract_authority};
 use proteus_module_protocol::{
     ProcessContractAuthority, ProcessModuleRpcError, UnaryProcessFamily,
-    v3::{
+    v1::{
         ComponentFrame, ComponentTransportConfig, WireDirection, parse_component_frame,
         parse_wire_id,
     },

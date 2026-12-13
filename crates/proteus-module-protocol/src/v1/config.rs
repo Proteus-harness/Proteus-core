@@ -71,13 +71,13 @@ impl Default for ComponentBrokerOptions {
 impl ComponentBrokerOptions {
     pub(crate) fn validate(self) -> Result<()> {
         if self.handshake_timeout.is_zero() {
-            bail!("component-v3 handshake timeout must be greater than zero");
+            bail!("component-v1 handshake timeout must be greater than zero");
         }
         if self.cancel_grace.is_zero() {
-            bail!("component-v3 cancel grace must be greater than zero");
+            bail!("component-v1 cancel grace must be greater than zero");
         }
         if Instant::now().checked_add(self.cancel_grace).is_none() {
-            bail!("component-v3 cancel grace exceeds the platform instant range");
+            bail!("component-v1 cancel grace exceeds the platform instant range");
         }
         validate_receive("receive", self.receive_limits)?;
         validate_receive("notification", self.notification_limits)?;
@@ -107,24 +107,24 @@ impl ComponentBrokerOptions {
             ("max_callback_id_ranges", self.max_callback_id_ranges),
         ] {
             if value == 0 {
-                bail!("component-v3 {label} must be greater than zero");
+                bail!("component-v1 {label} must be greater than zero");
             }
         }
         if self.max_pending_roots < self.max_active_roots {
-            bail!("component-v3 max_pending_roots must cover max_active_roots");
+            bail!("component-v1 max_pending_roots must cover max_active_roots");
         }
         if self.max_active_total <= self.reserved_nested {
-            bail!("component-v3 max_active_total must exceed reserved_nested");
+            bail!("component-v1 max_active_total must exceed reserved_nested");
         }
         if self.max_active_roots > self.max_active_total - self.reserved_nested {
-            bail!("component-v3 roots must preserve reserved_nested capacity");
+            bail!("component-v1 roots must preserve reserved_nested capacity");
         }
         if self.max_active_nested > self.reserved_nested {
-            bail!("component-v3 max_active_nested must fit reserved_nested capacity");
+            bail!("component-v1 max_active_nested must fit reserved_nested capacity");
         }
         if self.max_callback_depth > self.max_active_nested {
             bail!(
-                "component-v3 max_active_nested must cover max_callback_depth to avoid nested admission deadlock"
+                "component-v1 max_active_nested must cover max_callback_depth to avoid nested admission deadlock"
             );
         }
         Ok(())
@@ -143,10 +143,10 @@ impl ComponentBrokerOptions {
 
 fn validate_receive(label: &str, limits: ReceiveLimits) -> Result<()> {
     if limits.max_buffered_frames() == 0 {
-        bail!("component-v3 {label} frame limit must be greater than zero");
+        bail!("component-v1 {label} frame limit must be greater than zero");
     }
     if limits.max_buffered_bytes() == 0 {
-        bail!("component-v3 {label} byte limit must be greater than zero");
+        bail!("component-v1 {label} byte limit must be greater than zero");
     }
     Ok(())
 }

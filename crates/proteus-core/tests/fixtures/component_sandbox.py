@@ -13,7 +13,7 @@ def initialize(params):
     if len(exports) != 1 or exports[0]["slot"] != "tool":
         raise ProtocolError("expected one tool export")
     export = exports[0]
-    return {"protocol_version": "v3", "component_id": params["component_id"],
+    return {"protocol_version": "proteus.component/v1", "component_id": params["component_id"],
             "exports": [{**{key: export[key] for key in
                             ("slot", "module_id", "contract_version", "composition")},
                          "module_features": [], "config_schema": None}]}

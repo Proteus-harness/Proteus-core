@@ -47,7 +47,7 @@ def profile(modules):
 
 
 def effort_profile(modules):
-    # A second, catalog-configurable model/v14 fixture. No provider,
+    # A second, catalog-configurable model/v1 fixture. No provider,
     # account, or change to the streaming and question fixture is needed.
     value = profile(modules)
     value["components"]["model"]["args"] = ["-B", str(FIXTURES / "process_model.py")]

@@ -1,4 +1,4 @@
-//! Общая грамматика component-v3 IDs для host и worker.
+//! Общая грамматика component-v1 IDs для host и worker.
 
 use anyhow::{Context, Result, bail};
 

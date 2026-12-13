@@ -1,4 +1,5 @@
 # OpenCode 2.0.22: штатные поведенческие слоты; модель через OpenCode Go, внешние plugins отключены.
+schema_version = 1
 model = "cheap"
 
 [models.cheap]

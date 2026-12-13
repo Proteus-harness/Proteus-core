@@ -32,7 +32,7 @@ app-server по HTTP/SSE. Разовые команды, построчный RE
 - `server acp` — editor transport поверх `AgentAppServer` с официальным ACP
   SDK и отдельным handle на session. Adapter переводит prompt/events/approval,
   переиспользует admission/cancellation/journal, не вводит slot и не исполняет
-  tools самостоятельно. Внутренний app-server JSONL и Component wire v3 не
+  tools самостоятельно. Внутренний app-server JSONL и Component wire v1 не
   становятся ACP; [поддержанная граница](../guides/runtime-and-events.md#acp-для-редакторов).
 - `AssemblyPlan` один раз разворачивает config в точные slot selections,
   components, export authority и preflight checks; процессные модули при этом не
@@ -269,7 +269,7 @@ Core mechanisms
 checkpoints и chat events требуют разговорного контекста; подготовка частного
 материала через hooks допускает отсутствие conversation и модели.
 
-Вход и результат текущего `workflow/v23` остаются agent-shaped: обязательны
+Вход и результат текущего `workflow/v1` остаются agent-shaped: обязательны
 `AgentTask`, аргумент history `Vec<CanonicalMessage>` и terminal `AgentOutput`.
 Отдельный вызов через `RuntimeRegistry::workflow_execution_context`
 использует нижние capabilities/process substrate, но публичный
@@ -301,7 +301,7 @@ Canonical journal и cold history принимают его Turn без model re
 
 `AppConfig` без `active_provider` собирается без model export. Ошибка тестов
 возвращается с выводом команды; при настроенной модели controller добавляет
-объяснение. `workflow/v23` использует общий `execution_id`, optional
+объяснение. `workflow/v1` использует общий `execution_id`, optional
 `conversation { session_id, thread_id, turn_id }` и optional `model_ref`.
 Самостоятельный workflow может передать пустую history. `AgentTask` и
 `AgentOutput` остаются общими task/result DTO этого slot.
@@ -530,7 +530,7 @@ export. Независимые вызовы могут завершаться в
 Core владеет provider-neutral `ModelService` и execution-bound `BoundModel`:
 canonical shaping/validation, deadline, attribution и journal. Provider
 HTTP adapters и secrets находятся в `Proteus-modules/model/model-pack`; runtime
-вызывает их через тот же `model/v14` contract, что и внешний модуль.
+вызывает их через тот же `model/v1` contract, что и внешний модуль.
 `describe({ model: ModelRef })` возвращает capabilities и hosted tools конкретной
 модели. Host кэширует описание по `(provider, model)` в пределах snapshot и
 проверяет стабильность adapter id. Execution binding собирает hosted tools

@@ -33,7 +33,7 @@ if sys.argv[1] == "hold-handshake":
         assert time.monotonic() < deadline, "test did not release handshake"
         time.sleep(0.002)
 reply(initialize, result={
-    "protocol_version": "v3", "component_id": config["component_id"],
+    "protocol_version": "proteus.component/v1", "component_id": config["component_id"],
     "exports": [{
         "slot": "calculations", "module_id": "fixture", "contract_version": "v1",
         "composition": "select_one", "module_features": ["typed_sums"], "config_schema": None,

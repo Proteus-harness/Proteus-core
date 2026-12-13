@@ -1,4 +1,5 @@
 # Явная подписочная сборка ChatGPT OAuth; default Go-профили её не включают.
+schema_version = 1
 active_provider = "chatgpt"
 instructions = []
 

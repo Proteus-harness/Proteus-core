@@ -1,4 +1,4 @@
-"""Offline model/v14 for scripts/test_tui.py. Never reads account configuration."""
+"""Offline model/v1 for scripts/test_tui.py. Never reads account configuration."""
 import sys
 import time
 import uuid
@@ -23,10 +23,10 @@ DESCRIPTOR = {
 
 def initialize(params):
     export = params["exports"][0]
-    if (export["slot"], export["contract_version"], export["composition"]) != ("model", "v14", "select_one"):
-        raise ProtocolError("expected model/v14")
+    if (export["slot"], export["contract_version"], export["composition"]) != ("model", "v1", "select_one"):
+        raise ProtocolError("expected model/v1")
     identity = {key: export[key] for key in ("slot", "module_id", "contract_version", "composition")}
-    return {"protocol_version": "v3", "component_id": params["component_id"], "exports": [
+    return {"protocol_version": "proteus.component/v1", "component_id": params["component_id"], "exports": [
         {**identity, "module_features": ["model.catalog.v1"], "config_schema": None}
     ]}
 

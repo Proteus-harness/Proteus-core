@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Result, ensure};
 use proteus_contracts::contracts::PROCESS_CONTEXT_PROVIDER_CONTRACT_VERSION;
 use proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES;
-use proteus_module_protocol::v3::{ComponentBroker, ComponentBrokerOptions};
+use proteus_module_protocol::v1::{ComponentBroker, ComponentBrokerOptions};
 use proteus_module_protocol::{ProcessComponentBinding, ProcessExportBinding};
 use proteus_process_host::ProcessSpec;
 use serde_json::json;

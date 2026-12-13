@@ -12,13 +12,13 @@ from component_runtime import run_component, ProtocolError
 def initialize(params):
     exports = []
     for item in params["exports"]:
-        expected = {"tool": ("probe.commands", "v7", "ordered_many"),
-                    "policy": ("probe.policy", "v2", "select_one")}.get(item["slot"])
+        expected = {"tool": ("probe.commands", "v1", "ordered_many"),
+                    "policy": ("probe.policy", "v1", "select_one")}.get(item["slot"])
         if expected != (item["module_id"], item["contract_version"], item["composition"]):
             raise ProtocolError("unexpected command fixture binding")
         exports.append({key: item[key] for key in ("slot", "module_id", "contract_version", "composition")}
                        | {"module_features": [], "config_schema": None})
-    return {"protocol_version": "v3", "component_id": params["component_id"], "exports": exports}
+    return {"protocol_version": "proteus.component/v1", "component_id": params["component_id"], "exports": exports}
 
 
 def invoke(context, method, params):

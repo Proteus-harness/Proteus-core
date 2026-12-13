@@ -277,7 +277,7 @@ mod tests {
     #[test]
     fn session_storage_is_selected_and_cannot_call_execution_services() {
         let authority = current_process_contract_authority("session_storage").unwrap();
-        assert_eq!(authority.contract_version, "v2");
+        assert_eq!(authority.contract_version, "v1");
         assert_eq!(authority.composition, ProcessModuleComposition::SelectOne);
         assert_eq!(authority.module_methods, ["execute"]);
         assert!(authority.host_methods.is_empty());
@@ -354,7 +354,7 @@ mod tests {
             Some(crate::contracts::MODEL_INPUT_ESTIMATE_FEATURE)
         );
         assert!(model.required_features.is_empty());
-        assert_eq!(model.contract_version, "v14");
+        assert_eq!(model.contract_version, "v1");
     }
 
     #[test]
@@ -385,13 +385,14 @@ mod tests {
     #[test]
     fn typed_boundaries_require_current_contract_versions() {
         for (slot, previous, current) in [
-            ("context", "v2", "v3"),
-            ("context_provider", "v3", "v4"),
-            ("model", "v13", "v14"),
-            ("workflow", "v22", "v23"),
-            ("hook", "v7", "v8"),
-            ("tool", "v6", "v7"),
-            ("policy", "v1", "v2"),
+            ("context", "v3", "v1"),
+            ("context_provider", "v4", "v1"),
+            ("model", "v14", "v1"),
+            ("workflow", "v23", "v1"),
+            ("hook", "v8", "v1"),
+            ("tool", "v7", "v1"),
+            ("policy", "v2", "v1"),
+            ("session_storage", "v2", "v1"),
         ] {
             assert!(process_contract_authority(slot, previous).is_none());
             assert!(process_contract_authority(slot, current).is_some());

@@ -14,7 +14,7 @@ version = None
 
 def initialize(params):
     global version
-    if params["protocol_version"] != "v3" or len(params["exports"]) != 1:
+    if params["protocol_version"] != "proteus.component/v1" or len(params["exports"]) != 1:
         raise ProtocolError("unexpected worker shape")
     export = params["exports"][0]
     expected = {**export_ref, "contract_version": "v1", "composition": "select_one"}
@@ -25,7 +25,7 @@ def initialize(params):
     if version == "broken":
         raise ProtocolError("synthetic replacement refuses startup")
     return {
-        "protocol_version": "v3",
+        "protocol_version": "proteus.component/v1",
         "component_id": params["component_id"],
         "exports": [{**expected, "module_features": [], "config_schema": None}],
     }

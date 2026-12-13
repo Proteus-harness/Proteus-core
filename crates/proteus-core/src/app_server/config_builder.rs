@@ -141,8 +141,11 @@ impl AppServerHandle {
         request: proteus_contracts::app_protocol::http::SetConfigBuilderRequest,
     ) -> Result<ConfigBuilderSnapshot> {
         let server = self.clone();
-        self.save_profile_then(request, async move { server.config_builder_snapshot().await })
-            .await
+        self.save_profile_then(
+            request,
+            async move { server.config_builder_snapshot().await },
+        )
+        .await
     }
 
     // Only the caller knows which response it will return. Poll its projection
@@ -285,7 +288,9 @@ impl AppServerHandle {
                 &target,
                 &next_config,
                 &component_ids,
-                model_edits.as_ref().and_then(|edits| edits.presets.as_ref()),
+                model_edits
+                    .as_ref()
+                    .and_then(|edits| edits.presets.as_ref()),
                 model_delta.as_deref(),
             )
             .await

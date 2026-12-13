@@ -10,14 +10,14 @@ settings = {}
 def initialize(params):
     exports = []
     for export in params["exports"]:
-        if (export["slot"], export["contract_version"], export["composition"]) != ("hook", "v8", "ordered_many"):
-            raise ProtocolError("expected hook/v8")
+        if (export["slot"], export["contract_version"], export["composition"]) != ("hook", "v1", "ordered_many"):
+            raise ProtocolError("expected hook/v1")
         settings[export["module_id"]] = export["module_config"]
         item = {key: export[key] for key in ("slot", "module_id", "contract_version", "composition")}
         item["module_features"] = []
         item["config_schema"] = None
         exports.append(item)
-    return {"protocol_version":"v3", "component_id":params["component_id"], "exports":exports}
+    return {"protocol_version":"proteus.component/v1", "component_id":params["component_id"], "exports":exports}
 
 def invoke(context, method, params):
     if method != "hook.invoke": raise ProtocolError("hook.invoke only")

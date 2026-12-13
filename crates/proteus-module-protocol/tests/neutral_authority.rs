@@ -5,7 +5,7 @@ use anyhow::{Result, ensure};
 use proteus_kernel_contracts::process_module::ProcessModuleComposition;
 use proteus_module_protocol::{
     ProcessComponentBinding, ProcessContractAuthority, ProcessExportBinding,
-    v3::{ComponentBroker, ComponentBrokerErrorKind, ComponentBrokerOptions, InvocationTerminal},
+    v1::{ComponentBroker, ComponentBrokerErrorKind, ComponentBrokerOptions, InvocationTerminal},
 };
 use proteus_process_host::ProcessSpec;
 use serde::{Deserialize, Serialize};

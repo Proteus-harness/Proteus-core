@@ -14,7 +14,7 @@ use proteus_contracts::contracts::{
     WORKFLOW_HOST_EXECUTE_TOOL_METHOD, WORKFLOW_HOST_NEXT_MODEL_STREAM_METHOD,
 };
 use proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES;
-use proteus_module_protocol::v3::{
+use proteus_module_protocol::v1::{
     AsyncHostRequestDispatcher, CancelCause, ComponentBroker, ComponentBrokerErrorKind,
     ComponentBrokerOptions, ComponentFailure, ComponentHostRequest, HostRequestFuture,
     InvocationHandle, InvocationTerminal, WeakComponentBroker,

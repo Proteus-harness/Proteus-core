@@ -1467,7 +1467,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-content-types"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "proteus-kernel-contracts",
  "serde",
@@ -1476,7 +1476,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-contracts"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1500,7 +1500,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-core"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -1536,7 +1536,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-kernel"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "proteus-kernel-contracts",
  "tokio",
@@ -1544,7 +1544,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-kernel-contracts"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1553,14 +1553,14 @@ dependencies = [
 
 [[package]]
 name = "proteus-model-contracts"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "proteus-module-protocol"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "proteus-contracts",
@@ -1573,7 +1573,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-module-sdk"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1587,7 +1587,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-process-host"
-version = "0.1.0-alpha.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -1596,7 +1596,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-session-semantics"
-version = "0.1.0-alpha.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "im",
@@ -1609,7 +1609,7 @@ dependencies = [
 
 [[package]]
 name = "proteus-tui"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-stream",

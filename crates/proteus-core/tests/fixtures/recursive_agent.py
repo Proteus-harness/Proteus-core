@@ -12,11 +12,11 @@ from component_runtime import ProtocolError, run_component
 def initialize(params):
     exports = []
     for export in params["exports"]:
-        if (export["slot"], export["module_id"], export["contract_version"]) != ("workflow", "recursive_probe", "v23"):
+        if (export["slot"], export["module_id"], export["contract_version"]) != ("workflow", "recursive_probe", "v1"):
             raise ProtocolError("unexpected recursive workflow")
         exports.append({key: export[key] for key in ("slot", "module_id", "contract_version", "composition")}
                        | {"module_features": [], "config_schema": None})
-    return {"protocol_version": "v3", "component_id": params["component_id"], "exports": exports}
+    return {"protocol_version": "proteus.component/v1", "component_id": params["component_id"], "exports": exports}
 
 
 def assistant(text):

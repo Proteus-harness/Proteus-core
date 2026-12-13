@@ -1,32 +1,32 @@
-# Документация Proteus
+# Документация Proteus Core
 
-Для первого запуска откройте [README](../README.md). Для конкретной задачи выберите строку в таблице.
-[Замысел](product/spec.md), [текущее состояние](product/scope.md) и [план](product/roadmap.md) описывают продукт.
+[Первый запуск](../README.md) · [Совместимость версий](compatibility.md) · [Возможности и ограничения](product/scope.md)
 
-## Куда Смотреть
+## Настройка и работа
 
-| Задача | Документ |
+| Задача | Где читать |
 |---|---|
-| Установить и запустить Proteus | [Главный README](../README.md), [запуск на другой машине](guides/second-pc-bootstrap.md) |
-| Работать с чатами из терминала | [Клиент `proteus tui`](guides/terminal.md) |
-| Собрать и использовать приложение | [Приложение и расширения клиента](https://github.com/Proteus-harness/Proteus-desktop/blob/main/README.md) |
-| Написать или обновить расширение приложения | [Пакеты](https://github.com/Proteus-harness/Proteus-desktop-extensions/blob/main/README.md), [протокол расширений](https://github.com/Proteus-harness/Proteus-desktop-extensions/blob/main/PROTOCOL.md) |
-| Настроить профиль, модель и инструменты | [Конфигурация](guides/configuration.md) |
-| Отправить изображение и понять его хранение | [Вход с изображениями](guides/images.md) |
-| Смотреть и управлять отдельными тестовыми окнами на Linux | [Background GUI](guides/background-gui.md) |
-| Разобраться в устройстве и ответственности частей системы | [Архитектура](architecture/architecture.md) |
-| Разобрать возможности и ограничения исполнения вне чата | [Исполнение вне чата](architecture/execution-runtime.md) |
-| Понять, как собирается и обновляется агент | [План сборки](architecture/assembly-plan.md), [обновление во время работы](architecture/hot-swap.md) |
-| Добавить модуль или изменить слот | [Слоты и модули](architecture/modules.md), [запуск модулей](architecture/process-module-architecture.md), [правила добавления слота](architecture/slot-governance.md) |
-| Написать внешний Rust tool | [Experimental Rust SDK](guides/rust-module-sdk.md), [самостоятельный starter](../examples/modules/rust-tool/README.md) |
-| Разобрать операции hooks/tools и подготовку контекста | [Операции hooks и tools](architecture/hook-tool-operations.md) — действующая граница, checkpoint и replay |
-| Проверить согласованность модулей | [Контракты между наборами модулей](architecture/pack-contracts.md) |
-| Разобрать взаимодействие агентов | [Взаимодействие агентов](architecture/subagents.md) |
-| Разобрать историю, события и повтор выполнения | [Работа во время выполнения](guides/runtime-and-events.md), [данные хода агента](architecture/canonical-turn-data.md) |
-| Разобрать инструменты и запросы разрешений | [Инструменты и разрешения](guides/security-and-policy.md) |
-| Проверить изменение | [Проверки](development/testing.md) |
-| Ограничить расход памяти и проверить оптимизацию | [Расход ОЗУ](development/memory.md) |
-| Сверить поведение с Codex | [База сравнения](development/codex-baseline.md) |
-| Найти причину сбоя при запуске | [Диагностика](guides/inspect.md), [ручная проверка](development/dogfood-gate.md) |
+| Запустить Proteus | [Сборка CLI и Forge](guides/cli-build.md), [терминальный чат](guides/terminal.md), [Desktop](https://github.com/Proteus-harness/Proteus-desktop), [перенос на другой компьютер](guides/second-pc-bootstrap.md) |
+| Настроить агента | [Профили и модели](guides/configuration.md), [формат файла](guides/configuration.md#формат-файла), [изображения](guides/images.md) |
+| Проверить доступ | [Инструменты и разрешения](guides/security-and-policy.md), [MCP](guides/configuration.md#mcp) |
+| Разобраться в истории | [Хранение чатов](guides/configuration.md#хранение-сессий), [события, HTTP и ACP](guides/runtime-and-events.md), [данные хода](architecture/canonical-turn-data.md) |
+| Найти причину сбоя | [Диагностика сборки](guides/inspect.md), [воспроизведение ошибки](development/dogfood-gate.md) |
 
-Правила работы с репозиторием — в [AGENTS.md](../AGENTS.md).
+## Модули и клиенты
+
+- [Архитектура](architecture/architecture.md), [сборка агента](architecture/assembly-plan.md)
+  и [смена настроек во время работы](architecture/hot-swap.md).
+- [Слоты](architecture/modules.md), [когда нужен новый слот](architecture/slot-governance.md),
+  [протокол процессов](architecture/process-module-architecture.md) и [совместимость модулей](architecture/pack-contracts.md).
+- [Rust SDK](guides/rust-module-sdk.md), [пример инструмента](../examples/modules/rust-tool/README.md)
+  и [взаимодействие обработчиков с инструментами](architecture/hook-tool-operations.md).
+- [Дочерние агенты](architecture/subagents.md) и [задачи без чата](architecture/execution-runtime.md).
+- [Расширения Desktop](https://github.com/Proteus-harness/Proteus-desktop-extensions)
+  и [их протокол](https://github.com/Proteus-harness/Proteus-desktop-extensions/blob/main/PROTOCOL.md).
+
+## Разработка
+
+- [Принципы работы](../AGENTS.md), [замысел](product/spec.md) и [направления развития](product/roadmap.md).
+- [Выбор тестов](development/testing.md), [синтетические чаты](development/testing.md#тестовые-длинные-чаты),
+  [замеры памяти](development/memory.md) и [проверка окон Linux](guides/background-gui.md).
+- [Сравнение с Codex](development/codex-baseline.md).

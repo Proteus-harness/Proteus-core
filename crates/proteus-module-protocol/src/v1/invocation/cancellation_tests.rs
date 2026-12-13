@@ -1,7 +1,7 @@
 use std::{future::poll_fn, task::Poll};
 
 use super::*;
-use crate::v3::signal;
+use crate::v1::signal;
 
 fn invocation(
     capacity: usize,

@@ -1,16 +1,15 @@
-# Experimental Rust Module SDK
+# Rust SDK для процессных модулей
 
-`proteus-module-sdk 0.1.0-alpha.2` — worker-side библиотека для самостоятельных
-Rust executable, реализующих процессные слоты Proteus. Это SDK модулей Core,
-а не SDK расширений Desktop. Готовый модуль работает без Python и исходников
-reference-модуля.
+[proteus-module-sdk](../../crates/proteus-module-sdk) помогает написать на Rust
+программу, которую Core запускает как модуль. Готовому модулю не нужны Python
+и исходники эталонной реализации. Для [расширений Desktop](https://github.com/Proteus-harness/Proteus-desktop-extensions)
+используется отдельный протокол.
 
-## Публичная Граница
+## Публичная граница
 
-Этот alpha фиксирует wire v3 и typed adapter `tool/v7`. Версия SDK, версия
-общего wire и версия slot-контракта — отдельные величины. Между alpha API
-может меняться; закрепляйте точную ревизию и проверяйте conformance при обновлении.
-Проект не обещает совместимость всех будущих SDK с любым старым Core.
+Версии SDK, общего протокола и контракта слота меняются независимо.
+Закрепите ревизию SDK, а после обновления проверьте обмен с Core.
+См. [совместимость](../compatibility.md).
 
 Публичные точки входа:
 
@@ -41,8 +40,7 @@ reference-модуля; reference использует этот же код, с�
 registry, конфигурацию и алгоритмы в Proteus-modules.
 
 Другие slots можно обслуживать через `Export`, используя их существующие
-canonical DTO и helpers. В этом alpha удобный typed adapter и самостоятельный
-starter поставляются для tool. Новый registry, ABI или самостоятельные
+canonical DTO и helpers. Для инструментов есть типизированный адаптер и готовый пример. Новый registry, ABI или самостоятельные
 language-specific контракты не вводятся.
 
 ### Внутренний Путь Workflow
@@ -73,7 +71,7 @@ metadata. Этот этап сознательно не объявляется �
 Typed helper API не меняет model failures, адресную cancellation, durable
 checkpoints, invocation identity и authority. Замена Rust helper сама по себе
 не требует нового wire; snapshot результата выбора tools относится к
-согласованному `workflow/v23` и требует обновления Core и worker вместе.
+согласованному `workflow/v1` и требует обновления Core и worker вместе.
 
 ## Начать Со Starter
 

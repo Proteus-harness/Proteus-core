@@ -1,22 +1,13 @@
 # Тестирование
 
-Выберите тест по [матрице изменений](#evidence-matrix). Обычно достаточно существующего
-сценария. Новый тест нужен, если он ловит конкретную ошибку, которую пропускают остальные.
+Запускайте сценарий, на который повлияла правка. Например, для строгой схемы
+проверьте отказ на неизвестном поле. Выбрать подходящую проверку поможет
+[таблица](#evidence-matrix). При разборе сбоя в приложении пригодится
+[ручная диагностика](dogfood-gate.md).
 
-## Стандарт Изменения
-
-Проверяйте поведение на границе, которую изменили. Например, для строгой схемы
-достаточно показать, что неизвестное поле отклоняется. Разбор описаний инструментов
-уже проверяет `conformance::aggregate_tool_module_lists_and_invokes_real_tools`.
-
-Полный прогон включает тесты отдельных пакетов. Если после него изменились только
-упавшие тесты или их данные, повторите эти тесты. При изменении общего кода
-заново выберите объём проверки по матрице.
-
-GitHub Actions запускаются вручную через `workflow_dispatch`; обычные push и PR
-не запускают CI. Тег `v*` в Proteus-desktop запускает те же gates для
-закреплённых исходников и общую Linux-поставку. Manual dogfood — добровольная
-[диагностика](dogfood-gate.md), без обязательного места в последовательности.
+В Core GitHub Actions запускаются вручную через `workflow_dispatch`.
+Для общей Linux-поставки есть отдельный
+[процесс сборки Desktop](https://github.com/Proteus-harness/Proteus-desktop/blob/main/.github/workflows/release.yml).
 
 ## Разбор падений
 
@@ -57,7 +48,7 @@ GitHub Actions запускаются вручную через `workflow_dispat
 | Component sandbox/OS launch | Реальные Rust/Python workers: grants, protected fixture вне grants, network deny, teardown descendants и fail-closed; config → registry/tool в `component_sandbox` |
 | Module implementation | Module target; реальный invocation при изменении process boundary или side effects |
 | Tool/policy | Поведение tool и общий registry/policy/approval path по изменённой ветке |
-| Session storage | Оба backend через один контракт; durable ACK/потеря ACK, lease/restart, fixed-prefix paging, corruption, metadata CAS; Core cold resume |
+| Session storage | Вызов `conversation`, подтверждение записи и потеря ответа, перезапуск, чтение страниц, повреждение данных и открытие сохранённой сессии через Core |
 | Workflow/runtime | Canonical journal и проверка живого исполнения; cold history/terminal при изменении recovery |
 | Agent control | Real process peers, адресная доставка/отмена и независимые child configs |
 | HTTP/session | Затронутые handlers; reconnect/cold history/auth/SSE при изменении этих границ |
@@ -66,15 +57,9 @@ GitHub Actions запускаются вручную через `workflow_dispat
 | Расширения клиента | Tests `declarative`/`extensions`; пример `Proteus-desktop/examples/extensions` в живом окне при изменении протокола |
 | Запуск приложения и portable | Запуск backend, завершение вместе с окном, portable build и запуск собранной папки |
 
-Для небольшой правки профиля используйте уже собранный актуальный executable.
-Подключение существующего модуля не является изменением runtime wiring:
-Cargo tests, пересборка reference-модуля, полный gate и portable build для
-такой правки не нужны. Расширяйте проверку только ради конкретной неразрешённой
-проблемы. Объясните причину необходимой долгой сборки. Расширение задачи согласуйте с владельцем.
-Несвязанные ошибки сообщайте отдельно, не исследуя и не исправляя без запроса.
-
-Полный Rust gate нужен для общих contracts, runtime wiring, зависимостей,
-изменений взаимодействующих crates, интеграции и release:
+Для проверки профиля можно использовать уже собранный совместимый CLI.
+Для изменений общих контрактов, взаимодействия пакетов и проверки релиза
+подходит полный прогон.
 
 ```bash
 cargo fmt --all --check
@@ -224,7 +209,7 @@ performance probes, описанные ниже, а не новый обязат
 | Framing, child lifecycle, bounded transport | `proteus-process-host`, включая собственный runner `tests/session.rs` |
 | Restricted Linux component launch | [`proteus-process-host --test sandbox`](../../crates/proteus-process-host/tests/sandbox.rs), [`proteus-core --test component_sandbox`](../../crates/proteus-core/tests/component_sandbox.rs); strict config — `proteus-core --lib process_adapters::sandbox` |
 | Restricted stdio MCP launch | [`proteus-core --test mcp_client`](../../crates/proteus-core/tests/mcp_client.rs): реальные discovery/invocation, явные filesystem/network grants, общий lifecycle нескольких remote tools, cancel/timeout/restart без trusted fallback |
-| RPC envelope, wire ID, handshake, export identity, callback authority, multiplexing | `proteus-module-protocol` (`v3::frame`, `v3::wire_id`), `tests/broker_v3.rs` |
+| RPC envelope, wire ID, handshake, export identity, callback authority, multiplexing | `proteus-module-protocol` (`v3::frame`, `v3::wire_id`), `tests/broker_v1.rs` |
 | Подмена implementation, structural absence, shared component и failure/restart | [`proteus-core --test module_swap`](../../crates/proteus-core/tests/module_swap.rs) |
 | Rust worker SDK: framing, typed tool, errors, reentrancy, cancellation и закрытие transport | `proteus-module-sdk --test worker`; внешний executable — [rust-tool smoke](../../examples/modules/rust-tool/README.md) |
 | Reference exports, descriptors, tools и callbacks | [`proteus-reference-module --test conformance`](https://github.com/Proteus-harness/Proteus-modules/blob/main/components/process-module/tests/conformance.rs) |
@@ -448,7 +433,7 @@ metadata, запрещённое восстановление ранее скр�
 Standalone selection
 проверяет отсутствие модели/conversation и общий policy/cancellation path.
 
-Для `hook/v8` проверяются strict DTO/response validation, одинаковая authority
+Для `hook/v1` проверяются strict DTO/response validation, одинаковая authority
 с общими model/tool callbacks по actionable phase, config order и отсутствие duplicate/unknown selection.
 Boundary chain покрывает A→B/B→A, pre-effect failure, actual tool outcome
 при post-effect failure, targeted cancellation и component restart. Config
@@ -519,3 +504,49 @@ PTY проверяются ввод и изменение размера окн�
 ошибке и SIGTERM.
 Тем же бинарником проверяются разовая задача и построчный REPL. Достаточно
 локальной связи через loopback, учётные записи и графическая сессия не нужны.
+
+## Тестовые длинные чаты
+
+Нужен `proteus-session-storage-module` в `PATH` или путь в
+`PROTEUS_TEST_SESSION_STORAGE_MODULE`. Для установленного CLI можно указать
+`export PROTEUS_TEST_SESSION_STORAGE_MODULE="$HOME/.proteus/current/bin/proteus-session-storage-module"`.
+
+Генератор создаёт отдельную синтетическую сессию в указанной папке рабочего
+проекта, не вызывая модель и инструменты. Сообщения имеют разную высоту,
+последний ответ содержит блок кода на 1000 строк. Каждый запуск создаёт новый
+чат; существующие сессии не меняются:
+
+```bash
+cargo run --locked --release -p proteus-core --example native_scroll_fixture -- \
+  "$HOME/.config/Proteus-harness" /absolute/workspace 5000
+```
+
+Для большого чата укажите `50000`. Запись идёт порциями по 1000 сообщений,
+после неё генератор полностью сверяет сохранённую историю. Для проверки
+короткого свёрнутого хвоста используйте `216 --folded-tail`: последние
+100 canonical сообщений превращаются в 50 строк инструментов, сворачиваемых
+клиентом в один заголовок. Счётчик строк интерфейса отличается от canonical.
+
+Для проверки параметров инструментов и встроенного diff используйте
+`12 --tool-details` (минимум 12 canonical сообщений). Этот режим содержит
+два `exec_command` с разными `cmd`, `cwd`, `timeout`, длинный многострочный
+параметр, неизвестный инструмент с вложенным Unicode JSON и `apply_patch`
+с двумя файлами и 176 строками patch. Три вводных сообщения идут перед
+четырьмя вызовами: они образуют одну цепочку с повторяющимся `exec_command ×2`.
+`ROWS` остаётся точным:
+большее значение добавляет текстовые сообщения перед этими примерами.
+Вызовы и результаты только записываются в canonical history; команды и patch
+не исполняются. `effective_args` этот fixture не имитирует: это отдельный
+runtime-факт исполнения, отсутствующий в canonical сообщениях.
+
+```bash
+cargo run --locked --release -p proteus-core --example native_scroll_fixture -- \
+  "$PWD/target/verification/tool-details/config" \
+  "$PWD/target/verification/tool-details/workspace" 12 --tool-details
+```
+
+Для произвольного синтетического ответа используйте `2 --content FILE.md`:
+последнее сообщение ассистента берётся побайтно из UTF-8 файла, остальные
+строки сохраняют обычный корпус разной высоты. Это позволяет держать native
+Markdown/Mermaid/JSON fixtures рядом с клиентом и не редактировать journal вручную.
+Все режимы сверяют сохранённую историю с исходными typed сообщениями.

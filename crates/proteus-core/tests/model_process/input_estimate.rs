@@ -50,7 +50,7 @@ async fn optional_estimate_method_preserves_exact_input_and_validates_results() 
     let cwd = tempfile::tempdir().unwrap();
     let request = estimate_request();
     let mut settings = settings();
-    // Legacy model/v14 workers do not acknowledge this optional feature.
+    // Legacy model/v1 workers do not acknowledge this optional feature.
     let adapter = model(&config("external", settings.clone()), cwd.path()).unwrap();
     assert!(
         adapter

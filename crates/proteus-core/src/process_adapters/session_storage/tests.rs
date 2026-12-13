@@ -14,7 +14,7 @@ exports = [{ 'slot': e['slot'], 'module_id': e['module_id'],
  'contract_version': e['contract_version'], 'composition': e['composition'],
  'module_features': [], 'config_schema': None } for e in binding['exports']]
 print(json.dumps({'jsonrpc':'2.0','id':init['id'],'result':{
- 'protocol_version':'v3','component_id':binding['component_id'],'exports':exports}}), flush=True)
+ 'protocol_version':'proteus.component/v1','component_id':binding['component_id'],'exports':exports}}), flush=True)
 bad = binding['exports'][0]['module_config'].get('bad_response',False)
 for line in sys.stdin:
     req = json.loads(line)

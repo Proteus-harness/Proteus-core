@@ -4,7 +4,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use proteus_module_protocol::{
     ProcessModuleRpcError,
-    v3::{AsyncHostRequestDispatcher, ComponentHostRequest, HostRequestFuture},
+    v1::{AsyncHostRequestDispatcher, ComponentHostRequest, HostRequestFuture},
 };
 use serde::Serialize;
 use serde_json::Value;

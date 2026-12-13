@@ -322,13 +322,25 @@ fn parse_status<T>(
                 let fields = status_fields::<11>(record)?;
                 let index =
                     Index::Unmerged(std::array::from_fn(|i| (fields[3 + i], fields[7 + i])));
-                (fields[10], None, Some(ChangeStatus::Conflict), Some(ChangeStatus::Conflict), index)
+                (
+                    fields[10],
+                    None,
+                    Some(ChangeStatus::Conflict),
+                    Some(ChangeStatus::Conflict),
+                    index,
+                )
             }
             Some(b'?') => {
                 let path = record
                     .strip_prefix("? ")
                     .context("invalid Git status record")?;
-                (path, None, None, Some(ChangeStatus::Untracked), Index::Empty)
+                (
+                    path,
+                    None,
+                    None,
+                    Some(ChangeStatus::Untracked),
+                    Index::Empty,
+                )
             }
             _ => continue,
         };

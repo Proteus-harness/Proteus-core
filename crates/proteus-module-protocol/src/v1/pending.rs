@@ -107,7 +107,8 @@ pub(super) struct LoopState {
     pub generation: u64,
     pub next_host_sequence: u64,
     pub worker: Option<WorkerGeneration>,
-    pub retired_manifest: Option<proteus_kernel_contracts::process_module::ProcessComponentManifest>,
+    pub retired_manifest:
+        Option<proteus_kernel_contracts::process_module::ProcessComponentManifest>,
     pub pending: HashMap<String, PendingInvocation>,
     pub queued_roots: VecDeque<String>,
     pub callbacks: HashMap<String, PendingCallback>,

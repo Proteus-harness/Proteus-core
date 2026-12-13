@@ -43,7 +43,7 @@ fn session_storage_is_optional_and_selected_by_exact_process_export() {
         .exports
         .first()
         .unwrap();
-    assert_eq!(export.contract_version, "v2");
+    assert_eq!(export.contract_version, "v1");
     assert_eq!(
         export.composition,
         crate::contracts::ProcessModuleComposition::SelectOne
@@ -113,7 +113,7 @@ fn plan_resolves_exact_component_export_without_starting_it() {
     let export = &plan.components[0].exports[0];
     assert_eq!(export.slot, "context");
     assert_eq!(export.use_state, AssemblyExportUse::Selected);
-    assert_eq!(export.contract_version, "v3");
+    assert_eq!(export.contract_version, "v1");
     assert_eq!(
         export.host_methods,
         [crate::contracts::CONTEXT_HOST_PROVIDER_METHOD]
@@ -181,7 +181,7 @@ fn plan_projects_only_matching_bindings_in_config_order() {
     let export = &plan.components[0].exports[0];
     assert_eq!(export.module_id, "external-search");
     assert_eq!(plan.components[0].exports[1].module_id, "z-backup-search");
-    assert_eq!(export.contract_version, "v3");
+    assert_eq!(export.contract_version, "v1");
     assert_eq!(
         export.host_methods,
         [crate::contracts::CONTEXT_HOST_PROVIDER_METHOD]

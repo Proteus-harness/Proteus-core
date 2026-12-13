@@ -21,7 +21,7 @@ def run_scheduler(module_id, schedule):
         if exports[0]["host_features"]:
             raise ProtocolError("coordinator must not have host features")
         return {
-            "protocol_version": "v3",
+            "protocol_version": "proteus.component/v1",
             "component_id": params["component_id"],
             "exports": [{**identity, "module_features": [], "config_schema": None}],
         }

@@ -80,7 +80,7 @@ fn binding() -> ProcessComponentExportInitialize {
     ProcessComponentExportInitialize::new(
         "tool",
         "probe",
-        "v7",
+        "v1",
         ProcessModuleComposition::OrderedMany,
         json!({}),
         Vec::<String>::new(),
@@ -141,7 +141,10 @@ impl Worker {
             "params":ProcessComponentInitialize::new("sdk-test", [binding()])}));
         let response = self.read();
         assert_eq!(response["id"], "h:7:0");
-        assert_eq!(response["result"]["protocol_version"], "v3");
+        assert_eq!(
+            response["result"]["protocol_version"],
+            "proteus.component/v1"
+        );
         assert_eq!(response["result"]["exports"][0]["module_id"], "probe");
     }
 
@@ -364,9 +367,10 @@ fn targeted_cancel_preserves_other_invocation_and_component() {
 #[test]
 fn old_wire_version_and_unrecognized_exports_fail_closed() {
     for (version, module_id, config) in [
-        ("v2", "probe", json!({})),
-        ("v3", "not-provided", json!({})),
-        ("v3", "probe", json!({"unknown": true})),
+        ("v3", "probe", json!({})),
+        ("v1", "probe", json!({})),
+        ("proteus.component/v1", "not-provided", json!({})),
+        ("proteus.component/v1", "probe", json!({"unknown": true})),
     ] {
         let mut requested = binding();
         requested.module_id = module_id.into();
@@ -669,7 +673,7 @@ fn manifest_is_validated_and_published_once_per_export() {
     let other = ProcessComponentExportInitialize::new(
         "tool",
         "other",
-        "v7",
+        "v1",
         ProcessModuleComposition::OrderedMany,
         json!({"fixture":{"value":"second export"}}),
         Vec::<String>::new(),

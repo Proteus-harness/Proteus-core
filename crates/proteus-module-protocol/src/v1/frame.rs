@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 use crate::ProcessModuleRpcError;
 
 #[derive(Debug)]
-/// A decoded component-v3 envelope, before routing and invocation validation.
+/// A decoded component-v1 envelope, before routing and invocation validation.
 pub enum ComponentFrame {
     Response {
         id: String,
@@ -94,7 +94,7 @@ fn method(value: Value) -> Result<String> {
 fn string_id(value: Value) -> Result<String> {
     match value {
         Value::String(id) => Ok(id),
-        _ => bail!("component-v3 JSON-RPC id must be a string"),
+        _ => bail!("component-v1 JSON-RPC id must be a string"),
     }
 }
 

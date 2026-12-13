@@ -1,4 +1,4 @@
-"""Explicit v22/v23 selection benchmark fixture; no model and no tool execution."""
+"""Explicit v22/v1 selection benchmark fixture; no model and no tool execution."""
 import json
 import sys
 from pathlib import Path
@@ -14,7 +14,7 @@ def initialize(params):
     exports = []
     for export in params["exports"]:
         variant = export["module_config"]["variant"]
-        expected = {"baseline": "v22", "candidate": "v23"}.get(variant)
+        expected = {"baseline": "v22", "candidate": "v1"}.get(variant)
         if expected is None or (export["slot"], export["module_id"], export["contract_version"]) != (
             "workflow", "perf.selection", expected
         ):
@@ -22,7 +22,7 @@ def initialize(params):
         exports.append({key: export[key] for key in (
             "slot", "module_id", "contract_version", "composition"
         )} | {"module_features": [], "config_schema": None})
-    return {"protocol_version": "v3", "component_id": params["component_id"], "exports": exports}
+    return {"protocol_version": "proteus.component/v1", "component_id": params["component_id"], "exports": exports}
 
 
 def wire_size(value):

@@ -12,7 +12,7 @@ use proteus_module_sdk::{
     },
     protocol::{
         ProcessComponentBinding, ProcessExportBinding,
-        v3::{
+        v1::{
             COMPONENT_MAX_FRAME_BYTES_ENV, ComponentBroker, ComponentBrokerOptions,
             ComponentTransportConfig, InvocationTerminal,
         },

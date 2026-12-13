@@ -9,7 +9,7 @@ use crate::{
 };
 use proteus_module_protocol::{
     ProcessModuleRpcError,
-    v3::{AsyncHostRequestDispatcher, ComponentHostRequest, HostRequestFuture},
+    v1::{AsyncHostRequestDispatcher, ComponentHostRequest, HostRequestFuture},
 };
 use std::sync::Arc;
 

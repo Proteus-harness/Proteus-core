@@ -1,4 +1,5 @@
 # Явная standalone OAuth-роль; основные Go-сборки наследуют модель inline.
+schema_version = 1
 model = "chatgpt"
 
 [module_config.hook.codex_compact]

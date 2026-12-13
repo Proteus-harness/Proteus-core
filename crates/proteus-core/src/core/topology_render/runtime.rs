@@ -182,8 +182,14 @@ fn runtime_mermaid_slot_label(snapshot: &TopologySnapshot, slot_id: &str) -> Str
         return format!("hook<br/>{chain}");
     }
     let (active, source) = match snapshot.slots.iter().find(|slot| slot.id == slot_id) {
-        Some(slot) => selected_module(slot, &snapshot.modules)
-            .unwrap_or((if slot.required { "missing" } else { "not configured" }, "-")),
+        Some(slot) => selected_module(slot, &snapshot.modules).unwrap_or((
+            if slot.required {
+                "missing"
+            } else {
+                "not configured"
+            },
+            "-",
+        )),
         None => ("missing", "-"),
     };
     format!("{slot_id}<br/>{active}<br/>{source}")

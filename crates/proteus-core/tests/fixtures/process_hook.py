@@ -10,7 +10,7 @@ for line in sys.stdin:
     if request['method'] == 'initialize':
         offered = request['params']['exports'][0]['host_features']
         features = [share_messages] if mode == 'shared_context' and share_messages in offered else []
-        result = dict(protocol_version='v3', component_id=component_id, exports=[dict(slot='hook', module_id=module_id, contract_version='v8', composition='ordered_many', module_features=features, config_schema=None)])
+        result = dict(protocol_version='proteus.component/v1', component_id=component_id, exports=[dict(slot='hook', module_id=module_id, contract_version='v1', composition='ordered_many', module_features=features, config_schema=None)])
     else:
         payload = request['params']['params']
         event = payload['event']['event']

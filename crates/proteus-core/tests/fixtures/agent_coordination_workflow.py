@@ -14,12 +14,12 @@ fixture_role = sys.argv[1]
 
 
 def initialize(params):
-    expected = {"slot": "workflow", "module_id": "coordination_probe", "contract_version": "v23"}
+    expected = {"slot": "workflow", "module_id": "coordination_probe", "contract_version": "v1"}
     exports = params.get("exports", [])
     if len(exports) != 1 or any(exports[0].get(key) != value for key, value in expected.items()):
         raise ProtocolError("unexpected probe workflow")
     return {
-        "protocol_version": "v3",
+        "protocol_version": "proteus.component/v1",
         "component_id": params["component_id"],
         "exports": [{**expected, "composition": "select_one", "module_features": [], "config_schema": None}],
     }

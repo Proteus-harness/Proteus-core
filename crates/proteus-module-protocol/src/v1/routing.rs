@@ -22,7 +22,7 @@ impl LoopState {
         let incoming = match parse_component_frame(frame) {
             Ok(incoming) => incoming,
             Err(error) => {
-                self.protocol_failure(format!("invalid component-v3 frame: {error:#}"));
+                self.protocol_failure(format!("invalid component-v1 frame: {error:#}"));
                 return;
             }
         };

@@ -76,8 +76,8 @@ impl ToolTerminalHost for TerminalRegistry {
             let removable = match response {
                 Ok(ToolTerminalResponse::Read(snapshot)) => snapshot.finished,
                 Ok(ToolTerminalResponse::Unavailable) => true,
-                Err(error) => error.downcast_ref::<proteus_module_protocol::v3::ComponentBrokerError>()
-                    .is_some_and(|error| error.kind == proteus_module_protocol::v3::ComponentBrokerErrorKind::RuntimeUnavailable),
+                Err(error) => error.downcast_ref::<proteus_module_protocol::v1::ComponentBrokerError>()
+                    .is_some_and(|error| error.kind == proteus_module_protocol::v1::ComponentBrokerErrorKind::RuntimeUnavailable),
                 _ => false,
             };
             if removable {

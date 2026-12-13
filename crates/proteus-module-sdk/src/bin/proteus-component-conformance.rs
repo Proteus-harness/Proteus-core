@@ -8,7 +8,7 @@ use proteus_contracts::{
 };
 use proteus_module_protocol::{
     ProcessComponentBinding, ProcessExportBinding,
-    v3::{ComponentBroker, ComponentBrokerOptions, InvocationTerminal},
+    v1::{ComponentBroker, ComponentBrokerOptions, InvocationTerminal},
 };
 use proteus_process_host::ProcessSpec;
 use serde::Deserialize;
@@ -17,12 +17,12 @@ use serde_json::{Value, json};
 #[derive(Debug, Parser)]
 #[command(
     name = "proteus-component-conformance",
-    about = "Run the strict Proteus process-component v3 handshake and an optional export probe"
+    about = "Run the strict Proteus process-component v1 handshake and an optional export probe"
 )]
 struct Cli {
     #[arg(long)]
     component_id: String,
-    /// Export binding as strict JSON: {"slot":"tool","module_id":"rg_search","contract_version":"v7","module_config":{}}.
+    /// Export binding as strict JSON: {"slot":"tool","module_id":"rg_search","contract_version":"v1","module_config":{}}.
     #[arg(long = "export", required = true)]
     exports: Vec<String>,
     #[arg(long, default_value_t = 30_000)]

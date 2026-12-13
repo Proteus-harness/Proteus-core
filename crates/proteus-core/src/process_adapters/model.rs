@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use futures_util::Stream;
 use proteus_module_protocol::{
     ProcessModuleRpcError,
-    v3::{
+    v1::{
         AsyncHostRequestDispatcher, CancelCause, ComponentBrokerErrorKind, ComponentHostRequest,
         HostRequestFuture, InvocationCancelHandle, InvocationHandle,
     },
@@ -134,7 +134,7 @@ impl ProcessExportClient {
             .start(
                 method,
                 Value::Null,
-                Arc::new(proteus_module_protocol::v3::NoAsyncHostRequests),
+                Arc::new(proteus_module_protocol::v1::NoAsyncHostRequests),
             )
             .await
         {
@@ -309,7 +309,7 @@ impl Model for ProcessModel {
             .start(
                 method,
                 serde_json::to_value(request)?,
-                Arc::new(proteus_module_protocol::v3::NoAsyncHostRequests),
+                Arc::new(proteus_module_protocol::v1::NoAsyncHostRequests),
             )
             .await;
         let mut handle = match start {

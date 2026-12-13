@@ -143,7 +143,7 @@ async fn batch_process_policy_cost() {
                     "nanoseconds":nanoseconds, "visibility_rpc":visibility,
                     "execution_policy_rpc":execution, "tool_invocations":actual_invocations,
                     "results_exact":true,
-                    "boundary":"warm v3 Python policy IPC and real WorkflowHostRuntime batch; noop tools/recorders; no model/storage/UI"
+                    "boundary":"warm v1 Python policy IPC and real WorkflowHostRuntime batch; noop tools/recorders; no model/storage/UI"
                 })
             );
         }

@@ -10,7 +10,7 @@ mod binding;
 mod handshake;
 mod message;
 mod unary;
-pub mod v3;
+pub mod v1;
 
 pub use binding::*;
 pub use message::*;

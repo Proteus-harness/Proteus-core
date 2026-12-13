@@ -106,7 +106,10 @@ impl Worker {
             hash.update(&buffer[..count]);
             output.write_all(&buffer[..count])?;
         }
-        ensure!(remaining.limit() > 0, "installed fixture grew beyond copy size");
+        ensure!(
+            remaining.limit() > 0,
+            "installed fixture grew beyond copy size"
+        );
         ensure!(
             hash.finish().as_ref() == self.sha256.as_slice(),
             "digest mismatch for installed fixture {}",
@@ -117,7 +120,11 @@ impl Worker {
     }
 }
 
-pub(super) fn stage(implementation: Implementation, host: &Path, scratch: &Path) -> Result<PathBuf> {
+pub(super) fn stage(
+    implementation: Implementation,
+    host: &Path,
+    scratch: &Path,
+) -> Result<PathBuf> {
     let install = host
         .parent()
         .context("aggregate host has no install directory")?;

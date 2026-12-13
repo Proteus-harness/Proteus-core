@@ -1,4 +1,5 @@
 # Отдельный профиль Go; все доступные модели выбираются в чате.
+schema_version = 1
 include = ["fragments/codex-runtime.toml", "fragments/codex-profile.toml", "fragments/opencode-go.toml"]
 active_provider = "go_glm_5_3_flash"
 

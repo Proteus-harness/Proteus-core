@@ -1,110 +1,34 @@
-# Текущее Состояние
+# Возможности и ограничения
 
-Замысел — в [spec.md](spec.md), ожидаемый результат — в
-[roadmap.md](roadmap.md). Здесь описана реализация.
+## Работа с агентом
 
-## Что Работает
-
-- Process-only Component Runtime v2 / wire v3: persistent multi-export
-  components, concurrent invocation, callbacks, cancellation и restart.
-- Slots для workflow, context/context providers, policy,
-  tools, hooks и model; отбор tools выполняется hooks.
-  Поиск, память и patch — process tools;
-  автоматическое чтение поиска/памяти — context providers.
-- AssemblyPlan, атомарный runtime snapshot и ExecutionScope.
-- Вход «текст + изображения»: canonical image refs, хранилище вложений,
-  process Workflow/Model, capability validation, OpenAI/Anthropic encoding,
-  прикрепление и миниатюры в приложении, cold history/resume;
-  [границы и использование](../guides/images.md).
-- Standalone process Workflow без conversation и модели; typed top-level
-  операция `execute_tool` без открытия Turn; `/remember` вызывает memory tool.
-- Opt-in typed `hook/v8` contributions: явная ordered chain, model instructions/
-  messages, отбор tools, подготовка working history, pre-tool block/args, post-tool output
-  и bounded completion review. Hooks/tools получают execution-bound model/tool
-  callbacks; выбранный preparation hook заменяет отдельный compactor slot.
-- Общий tool safety/approval path и execution-bound model/tools/context providers.
-- Canonical journal, history/resume и просмотр записанных вызовов.
-  Prompt replay используется для диагностики запросов модели
-  [в пределах сохранённых данных](../architecture/canonical-turn-data.md#prompt-replay-v0).
-- Workflow checkpoints и явные bindings tool results: выбранный прогресс
-  сохраняется при потере процесса, результат неизвестного side effect не
-  выдумывается. Используется `coding.single_loop`, `coding.codex_loop`,
-  `coding.plan_execute_review` и Python example.
-- AgentControl для полных local Proteus peers: lifecycle, bounded mailbox,
-  messaging, follow-up и адресная отмена.
-- CLI/REPL, [полноэкранный терминальный чат](../guides/terminal.md) и
-  HTTP/SSE/stdio app-server. Основной пользовательский клиент —
-  нативное приложение Proteus на GPUI в `Proteus-desktop`.
-- ACP v1 stdio agent для редакторов: независимые sessions, streamed responses,
-  tools/approval, отмена, селекторы модели/reasoning/прав, план выполнения
-  и editor stdio MCP через существующий runtime;
-  [возможности и ограничения](../guides/runtime-and-events.md#acp-для-редакторов).
-- Приложение на GPUI под Linux: клиент и backend в переносимой папке, запуск
-  сервера для проекта, выбор папки, вкладки и области, настройки профиля по
-  слотам, карта окна контекста и сводка объёма сессии.
-- Расширения клиента: значки у поля ввода и в полосах окна, панели и вкладки
-  документов; весь поставляемый набор — внешние процессы с `extension.json` без пересборки, установка
-  ZIP-архивом или из git-каталога, порядок и места значков; данные агента — через публичный API.
-  [Контракт и границы](https://github.com/Proteus-harness/Proteus-desktop/blob/main/README.md#расширения-без-пересборки).
-- OpenAI, OpenAI-compatible, ChatGPT subscription OAuth (`openai_codex`),
-  Anthropic и fake implementations в reference
-  `model-pack`; Core использует общий `model/v14` process adapter.
-- Doctor, inspect/topology, eval report и атомарная локальная установка.
-- Управление доступностью skills и MCP через `/addons`, локальная загрузка
-  Agent Plugins 1.0 (skills и stdio MCP), общий сервис расширений `agent.addons`.
-  Страницы MCP, Skills и Packages управляют подключениями через общий
-  черновик профиля; каталог из git показывает категории и README,
-  устанавливает расширения клиента, пакеты, навыки и MCP-конфигурации.
-  Пакеты также импортируются из ZIP; процессные components каталог не добавляет.
-- App-server подхватывает внешние изменения профиля во всех открытых сессиях:
-  проверенная сборка публикуется новым epoch, действующий ход сохраняет старый.
-
-Reference modules и profiles — поставляемые примеры без особых прав.
-
-## Что Пока Ограничено
-
-DCP отложен в [Proteus-modules/research/dcp](https://github.com/Proteus-harness/Proteus-modules/tree/main/research/dcp)
-и исключён из штатных профилей, поставки и общего test gate.
-
-| Граница | Ограничение |
+| Задача | Что поддерживается |
 |---|---|
-| Model | Descriptor запрашивается для конкретного `ModelRef` и сохраняется в runtime snapshot; обновление возможностей требует пересборки snapshot |
-| Workflow | Standalone invocation допускает пустую history, отсутствие conversation и модели; chat events и root history checkpoints требуют разговорного контекста; preparation частной истории возможна без модели и conversation |
-| Исполнение вне чата | `Workflow` сохраняет `AgentTask` с текстом и `cwd`, history и `AgentOutput`; отдельный вызов через registry не даёт публичного admission и durable settlement произвольной задачи в `AgentRuntime` |
-| Предметные контракты | `ModuleKind`, таблица process authority, config и adapters задают известный host набор; подключение нового семейства контрактов без согласованных изменений этих границ пока отсутствует |
-| Диагностика хода | Записанные model, tool, context и hook outcomes доступны через журнал. Открытие истории не исполняет прошлый ход заново. Prompt replay повторяет только записанный запрос модели для диагностики |
-| Collaboration | Spawn принимает только parallel_safe роли с isolation=none; настроенный coder с worktree в эту surface не входит |
-| Peer recovery | Resume зависит от живого process; durable tree, attach и reconnect отсутствуют |
-| Доверие к модулям | Trusted default сохраняет OS-права владельца. Opt-in Linux `restricted` ограничивает один configured export явными filesystem/network grants и optional executable file grant. Рабочий профиль `restricted` применяет это к шести процессам; model, skills и writable tools сохраняют прежние права. Stdio MCP server допускает ту же явную policy в `tools.mcp_servers[].sandbox` для всех remote tools процесса. LSP, peers и Desktop extensions сохраняют отдельные launch paths. Нет общей изоляции агента, resource quotas и гарантии очистки OS descendants после cooperative component invocation cancel |
-| Форматы | Config/API/DTO/wire/storage и Rust SDK имеют experimental-статус; alpha фиксирует воспроизводимую ревизию, совместимость между alpha-выпусками не обещана |
+| Запустить агента | [Разовый запрос и построчный чат](../../README.md), [полноэкранный терминал](../guides/terminal.md), [Desktop](https://github.com/Proteus-harness/Proteus-desktop), [редактор через ACP](../guides/runtime-and-events.md#acp-для-редакторов) |
+| Настроить поведение | [Профили](../guides/configuration.md), выбор модели, инструментов и разрешений, последовательные обработчики, [обновление профиля во время работы](../architecture/hot-swap.md) |
+| Подключить модель | OpenAI и совместимые API, ChatGPT по подписке, Anthropic, OpenCode Go, тестовая модель `fake`. [Изображения](../guides/images.md) доступны для моделей с заявленной поддержкой |
+| Продолжить задачу | [Хранение чатов](../guides/configuration.md#хранение-сессий), восстановление истории, контрольные точки, просмотр событий и [анализ записанного запроса](../architecture/canonical-turn-data.md#prompt-replay-v0) |
+| Делегировать работу | [Локальные агенты](../architecture/subagents.md), сообщения, продолжение задачи и адресная отмена |
+| Выполнить операцию без чата | Вызов инструмента, запуск алгоритма без модели и [агрегация данных через HTTP](../architecture/execution-runtime.md#контрольный-сценарий) |
 
-Состав рабочего Linux-профиля и его prerequisites — в
-[configuration.md](../guides/configuration.md#рабочий-linux-профиль-restricted).
-Callbacks сохраняют slot authority: разрешённые host effects не ограничиваются
-прямыми OS-grants worker.
+## Границы
 
-Точные границы: [modules.md](../architecture/modules.md),
-[architecture.md](../architecture/architecture.md),
-[subagents.md](../architecture/subagents.md).
-Это инвентарь ограничений, а не перечень обязательных следующих фич.
-Задел для исполнения вне чата, ограничения и возможное развитие — в
-[execution-runtime.md](../architecture/execution-runtime.md).
+- **Процессы.** По умолчанию модули запускаются с правами пользователя.
+  [Тестовая сборка Restricted](../guides/configuration.md#тестовая-сборка-restricted)
+  ограничивает шесть процессов на Linux. Для серверов stdio MCP ограничения
+  включаются отдельно. Ограничение прямого доступа процесса к файлам
+  не отменяет разрешённых обращений к Core.
+- **История.** Открытие чата не повторяет действия инструментов. После сбоя
+  Core опирается на подтверждённые записи. Если результат действия
+  неизвестен, восстановление не гарантирует его однократное выполнение.
+- **Дочерние агенты.** Через `spawn_agent` доступны роли с `parallel_safe`
+  и `isolation = "none"`. Для отдельного Git worktree есть профиль
+  `codex-task`. Подключение к прежнему дереву процессов после перезапуска
+  не поддерживается.
+- **Совместимость.** [Версии форматов](../compatibility.md) проверяются
+  отдельно. Проверка протокола подтверждает обмен данными. Совпадение
+  поведения с другим агентом требует сравнения на одних и тех же задачах.
+  [Для Codex](../development/codex-baseline.md) проверены отдельные сценарии.
+  Полного сравнения результатов и расхода на повседневных задачах пока нет.
 
-## Статус Примера Codex
-
-Codex profile существует. Ordered commentary/final messages сохраняются
-в canonical response/history/journal, live events и app transcript. Есть fixture и regression этого среза:
-[codex-baseline.md](../development/codex-baseline.md).
-
-Полного differential harness и сравнительного отчёта по обычным задачам
-и расходу нет. Близость сборки пока подтверждена отдельными срезами.
-Process conformance и module swap
-подтверждают техническую заменяемость; они не доказывают удобство любых
-комбинаций модулей или качество live агента.
-
-## Разработка
-
-Проект собирается и проверяется локально. GitHub Actions запускаются вручную;
-обычные push и PR не запускают CI. Тег общей поставки `v*` в Proteus-desktop
-запускает проверки закреплённого комплекта и сборку Linux-архивов.
-Применимые проверки описаны в [testing.md](../development/testing.md).
+[Замысел проекта](spec.md) · [Направления развития](roadmap.md) · [Проверки](../development/testing.md)

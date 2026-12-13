@@ -90,6 +90,7 @@ async fn saving_inline_role_changes_only_its_source_object_and_reloads_from_same
         child.tools.enabled = vec!["different-tool".into()];
         persist_config_builder(&target, &child).await.unwrap();
         let saved = read(&path).await;
+        assert_eq!(saved["schema_version"], 1);
         assert_eq!(saved["permissions"], initial["permissions"]);
         assert_eq!(saved["runtime"], initial["runtime"]);
         assert_eq!(
@@ -97,6 +98,7 @@ async fn saving_inline_role_changes_only_its_source_object_and_reloads_from_same
             initial["agent_control"]["roles"][1]
         );
         let edited = &saved["agent_control"]["roles"][0]["config"];
+        assert!(edited.get("schema_version").is_none());
         assert_eq!(
             edited["instructions"],
             initial["agent_control"]["roles"][0]["config"]["instructions"]

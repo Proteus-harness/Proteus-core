@@ -1,4 +1,4 @@
-"""Inert policy/v2 for the explicit batch IPC timing probe; no artificial waits."""
+"""Inert policy/v1 for the explicit batch IPC timing probe; no artificial waits."""
 import sys
 from pathlib import Path
 
@@ -10,13 +10,13 @@ def initialize(params):
     exports = []
     for export in params["exports"]:
         if (export["slot"], export["module_id"], export["contract_version"]) != (
-            "policy", "perf.policy", "v2"
+            "policy", "perf.policy", "v1"
         ):
             raise ProtocolError("unexpected timing policy binding")
         exports.append({key: export[key] for key in (
             "slot", "module_id", "contract_version", "composition"
         )} | {"module_features": [], "config_schema": None})
-    return {"protocol_version": "v3", "component_id": params["component_id"], "exports": exports}
+    return {"protocol_version": "proteus.component/v1", "component_id": params["component_id"], "exports": exports}
 
 
 def invoke(context, method, params):

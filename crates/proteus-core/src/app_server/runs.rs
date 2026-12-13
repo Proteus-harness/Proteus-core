@@ -66,7 +66,10 @@ impl RunRegistry {
     }
 
     fn is_idle(&self) -> bool {
-        !self.closed && self.active.is_none() && self.cleanup.is_none() && self.operations.is_empty()
+        !self.closed
+            && self.active.is_none()
+            && self.cleanup.is_none()
+            && self.operations.is_empty()
     }
 
     fn publish_worker_idle(&self) {
@@ -481,9 +484,10 @@ impl AppServerHandle {
         } else if let Some(operation) = runs.operations.get(target_id) {
             operation.cancellation.cancel();
         } else if runs.cleanup.is_some()
-            && runs.last.as_ref().is_some_and(|run| {
-                run.run_id == target_id && run.status == AppRunStatus::Canceled
-            })
+            && runs
+                .last
+                .as_ref()
+                .is_some_and(|run| run.run_id == target_id && run.status == AppRunStatus::Canceled)
         {
             return Ok(());
         } else {

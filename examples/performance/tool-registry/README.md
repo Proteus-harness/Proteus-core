@@ -39,7 +39,7 @@ python3 scripts/test.py -p proteus-core --lib core::workflow_host::batch_tests::
 ```
 
 Этот отдельный ignored probe вызывает настоящий `WorkflowHostRuntime`,
-`ProcessApprovalPolicy`, v3 broker и `policy.py` через pipe. В Python нет
+`ProcessApprovalPolicy`, v1 broker и `policy.py` через pipe. В Python нет
 искусственных задержек или файлового логирования каждого вызова. Два
 синтетических инструмента возвращают `done`; проверяется результат каждого
 вызова и отдельно считаются visibility RPC, execution policy RPC и реальные

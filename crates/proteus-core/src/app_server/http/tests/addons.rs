@@ -240,8 +240,7 @@ async fn pending_addons_catalog_does_not_retain_unrelated_profile_generation() {
     .unwrap();
     let reload = tokio::time::timeout(wait, async {
         let assembly =
-            crate::app_server::prepare_assembly(replacement.into(), workspace.path(), None)
-                .await?;
+            crate::app_server::prepare_assembly(replacement.into(), workspace.path(), None).await?;
         server
             .publish_profile(assembly, None, || async { Ok(()) })
             .await
@@ -258,19 +257,27 @@ async fn pending_addons_catalog_does_not_retain_unrelated_profile_generation() {
         .await
         .expect("catalogue returns after barrier opens")
         .unwrap();
-    let report = reload.expect("profile publishes while catalogue waits").unwrap();
+    let report = reload
+        .expect("profile publishes while catalogue waits")
+        .unwrap();
     assert_eq!(report.old_epoch, epoch.as_u64());
     assert_ne!(report.new_epoch, report.old_epoch);
     assert!(still_pending && old_provider_alive);
     assert!(old_snapshot_released, "old snapshot retained by catalogue");
-    assert!(old_inventory_released, "unrelated old tool inventory retained");
+    assert!(
+        old_inventory_released,
+        "unrelated old tool inventory retained"
+    );
     assert_eq!(old_response.settings.addons.disabled_skills, ["old-skill"]);
     let [old] = old_response.catalogs.as_slice() else {
         panic!("expected exactly one captured catalogue");
     };
     assert_eq!(old.provider, "skills-fixture");
     assert!(old.error.is_none());
-    let catalog = old.catalog.as_ref().expect("captured provider still readable");
+    let catalog = old
+        .catalog
+        .as_ref()
+        .expect("captured provider still readable");
     assert_eq!(catalog.skills.len(), 1);
     assert_eq!(catalog.skills[0].id, "old-skill");
     assert!(!catalog.skills[0].enabled);

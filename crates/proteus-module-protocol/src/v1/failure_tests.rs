@@ -9,7 +9,7 @@ use proteus_process_host::{NewlineJsonFraming, ProcessSpec, ProcessTransport};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::v3::{
+use crate::v1::{
     config::ComponentBrokerOptions,
     handshake::initialize_transport,
     invocation::{InvocationRef, NoAsyncHostRequests},
@@ -64,13 +64,13 @@ fn cancel_tree_defers_admission_failure_and_next_generation_remains_usable() -> 
     );
 
     let wake = proteus_process_host::ProcessWake::default();
-    let (control_tx, _) = crate::v3::signal::channel(options.control_command_capacity, &wake);
+    let (control_tx, _) = crate::v1::signal::channel(options.control_command_capacity, &wake);
     let mut state = LoopState::new(spec, binding.clone(), options, control_tx, wake);
     state.worker = Some(WorkerGeneration {
         pid: transport.pid(),
         transport,
         manifest: proteus_contracts::contracts::ProcessComponentManifest {
-            protocol_version: "v3".into(),
+            protocol_version: "proteus.component/v1".into(),
             component_id: binding.component_id().to_owned(),
             exports: vec![],
             metadata: Default::default(),
@@ -120,7 +120,7 @@ fn cancel_tree_defers_admission_failure_and_next_generation_remains_usable() -> 
     ensure!(state.generation == 2 && state.pending.is_empty() && state.worker.is_none());
 
     // Exercise another invocation on the same state after reset, using a real
-    // v3 handshake and response rather than only checking empty counters.
+    // v1 handshake and response rather than only checking empty counters.
     let fixture =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/multiplex_worker.py");
     let spec = ProcessSpec::new("python3").arg(fixture.to_string_lossy());
@@ -237,7 +237,7 @@ fn cancelled_queued_roots_do_not_accumulate_ids_while_active_capacity_is_full() 
     )?;
     let options = ComponentBrokerOptions::default();
     let wake = proteus_process_host::ProcessWake::default();
-    let (control, _) = crate::v3::signal::channel(options.control_command_capacity, &wake);
+    let (control, _) = crate::v1::signal::channel(options.control_command_capacity, &wake);
     let mut state = LoopState::new(
         ProcessSpec::new("unused"),
         binding.clone(),

@@ -14,22 +14,22 @@ use crate::{
     },
 };
 
-pub const PROCESS_POLICY_CONTRACT_VERSION: &str = "v2";
+pub const PROCESS_POLICY_CONTRACT_VERSION: &str = "v1";
 pub const PROCESS_POLICY_EVALUATE_METHOD: &str = "evaluate";
 pub const PROCESS_POLICY_VISIBILITY_METHOD: &str = "evaluate_visibility";
 
 pub const PROCESS_POLICY_VISIBILITY_BATCH_METHOD: &str = "evaluate_visibility_batch";
 pub const POLICY_VISIBILITY_BATCH_FEATURE: &str = "policy.visibility_batch.v1";
 
-pub const PROCESS_CONTEXT_CONTRACT_VERSION: &str = "v3";
+pub const PROCESS_CONTEXT_CONTRACT_VERSION: &str = "v1";
 pub const PROCESS_CONTEXT_BUILD_METHOD: &str = "build";
 pub const CONTEXT_HOST_PROVIDER_METHOD: &str = "host.context.provide";
 
-pub const PROCESS_CONTEXT_PROVIDER_CONTRACT_VERSION: &str = "v4";
+pub const PROCESS_CONTEXT_PROVIDER_CONTRACT_VERSION: &str = "v1";
 pub const PROCESS_CONTEXT_PROVIDER_METHOD: &str = "provide";
 pub const PROCESS_CONTEXT_PROVIDER_CATALOG_METHOD: &str = "catalog";
 
-pub const PROCESS_TOOL_CONTRACT_VERSION: &str = "v7";
+pub const PROCESS_TOOL_CONTRACT_VERSION: &str = "v1";
 pub const PROCESS_TOOL_LIST_METHOD: &str = "list";
 pub const PROCESS_TOOL_INVOKE_METHOD: &str = "invoke";
 
@@ -185,7 +185,7 @@ mod tests {
         };
         let value = serde_json::to_value(&input).expect("tool input");
         serde_json::from_value::<ProcessToolInvokeInput>(value.clone())
-            .expect("detached execution must cross tool v2");
+            .expect("detached execution must cross tool v1");
 
         let mut missing_attribution = value.clone();
         missing_attribution

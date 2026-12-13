@@ -1,4 +1,4 @@
-"""Inert context-provider/v4 catalogue gate for the addons snapshot lifetime test."""
+"""Inert context-provider/v1 catalogue gate for the addons snapshot lifetime test."""
 
 import sys
 import time
@@ -16,7 +16,7 @@ def initialize(params):
     identity_fields = ("slot", "module_id", "contract_version", "composition")
     if params["protocol_version"] != PROTOCOL_VERSION or tuple(
         export[key] for key in identity_fields
-    ) != ("context_provider", "skills-fixture", "v4", "ordered_many"):
+    ) != ("context_provider", "skills-fixture", "v1", "ordered_many"):
         raise ProtocolError("unexpected catalogue fixture export")
     marker = Path(export["module_config"]["marker"])
     release = Path(export["module_config"]["release"])

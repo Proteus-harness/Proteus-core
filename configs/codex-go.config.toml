@@ -1,4 +1,5 @@
 # Codex workflow, upstream-инструкции и инструменты; провайдер — OpenCode Go.
+schema_version = 1
 include = ["codex.config.toml", "fragments/codex-go-models.toml"]
 model = "go_deepseek_v4_1_flash"
 

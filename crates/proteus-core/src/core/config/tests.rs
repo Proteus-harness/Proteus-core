@@ -8,6 +8,37 @@ use super::{
     *,
 };
 
+#[tokio::test]
+async fn profile_schema_version_is_checked_per_file_before_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("main.toml");
+    let included = dir.path().join("base.json");
+    std::fs::write(&root, "schema_version = 1\ninclude = 'base.json'\n").unwrap();
+    for version in ["2", "0", "-1", "1.0", "null", r#""1""#, "false"] {
+        std::fs::write(&included, format!(r#"{{"schema_version":{version}}}"#)).unwrap();
+        let error = AppConfig::load(Some(&root)).await.unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("schema_version") && message.contains("base.json"),
+            "{message}"
+        );
+    }
+
+    std::fs::write(
+        &included,
+        r#"{"schema_version":1,"permissions":{"mode":"plan"}}"#,
+    )
+    .unwrap();
+    let config = AppConfig::load(Some(&root)).await.unwrap();
+    assert_eq!(config.permissions.mode, PermissionMode::Plan);
+    assert!(
+        serde_json::to_value(config)
+            .unwrap()
+            .get("schema_version")
+            .is_none()
+    );
+}
+
 #[test]
 fn process_environment_config_is_flat_and_defaults_to_empty() {
     let server = serde_json::from_value::<ConfiguredMcpServerConfig>(serde_json::json!({

@@ -5,11 +5,11 @@
 
 | Версия | Что определяет |
 |---|---|
-| Component Runtime v2 | Совместную работу exports в одном процессе, вложенные вызовы и общий перезапуск |
-| Wire v3 | Формат сообщений JSON-RPC, адресацию и идентификаторы запросов в каждом направлении |
+| Component Runtime | Совместную работу exports в одном процессе, вложенные вызовы и общий перезапуск |
+| Wire v1 | Формат сообщений JSON-RPC, адресацию и идентификаторы запросов в каждом направлении |
 | Версия контракта слота | Данные, методы, обратные вызовы и способ выбора реализаций |
 
-Точка подключения — `proteus-module-protocol::v3::ComponentBroker`. Он принимает wire v3.
+Точка подключения — `proteus-module-protocol::v1::ComponentBroker`. Он принимает wire v1.
 [Обмен при запуске](#strict-multi-export-handshake) и [пример подключения модуля](modules.md#как-подключить-модуль).
 
 ## Главный Инвариант
@@ -209,7 +209,7 @@ export в профиле не создаёт контракт. Обычный з
 `proteus-model-contracts` и доступны также из `proteus-contracts`.
 Для представления описаний инструментов у модели используйте
 `CanonicalModelRequest::tool_definitions()`. Он возвращает заимствованные
-поля по порядку без копирования описаний и без изменения формата Model/v14.
+поля по порядку без копирования описаний и без изменения формата Model/v1.
 
 ## Strict Multi-Export Handshake
 
@@ -222,13 +222,13 @@ export в профиле не создаёт контракт. Обычный з
   "id": "h:1:0",
   "method": "initialize",
   "params": {
-    "protocol_version": "v3",
+    "protocol_version": "proteus.component/v1",
     "component_id": "reference-capabilities",
     "exports": [
       {
         "slot": "context_provider",
         "module_id": "rg_search",
-        "contract_version": "v4",
+        "contract_version": "v1",
         "composition": "ordered_many",
         "module_config": {},
         "host_features": []
@@ -236,7 +236,7 @@ export в профиле не создаёт контракт. Обычный з
       {
         "slot": "tool",
         "module_id": "reference.tools",
-        "contract_version": "v7",
+        "contract_version": "v1",
         "composition": "ordered_many",
         "module_config": {},
         "host_features": []
@@ -253,13 +253,13 @@ export в профиле не создаёт контракт. Обычный з
   "jsonrpc": "2.0",
   "id": "h:1:0",
   "result": {
-    "protocol_version": "v3",
+    "protocol_version": "proteus.component/v1",
     "component_id": "reference-capabilities",
     "exports": [
       {
         "slot": "context_provider",
         "module_id": "rg_search",
-        "contract_version": "v4",
+        "contract_version": "v1",
         "composition": "ordered_many",
         "module_features": [],
         "config_schema": { "fields": [] }
@@ -267,7 +267,7 @@ export в профиле не создаёт контракт. Обычный з
       {
         "slot": "tool",
         "module_id": "reference.tools",
-        "contract_version": "v7",
+        "contract_version": "v1",
         "composition": "ordered_many",
         "module_features": [],
         "config_schema": null
@@ -396,7 +396,7 @@ ID имеет ровно три сегмента: `h:<generation>:<sequence>` д
 без знака, пробелов и ведущих нулей, кроме самого `0`.
 
 Rust host и модуль используют один
-`proteus_module_protocol::v3::parse_wire_id`, возвращающий `WireId` с
+`proteus_module_protocol::v1::parse_wire_id`, возвращающий `WireId` с
 `WireDirection`, generation и sequence. Parser сначала проверяет направление
 и число сегментов, затем числовые значения. Так же выбирается диагностика,
 если ID повреждён сразу несколькими способами.
@@ -409,7 +409,7 @@ Rust host и модуль используют один
 ### Форма JSON-RPC Envelope
 
 Rust host и модуль используют один
-`proteus_module_protocol::v3::parse_component_frame`. Он возвращает
+`proteus_module_protocol::v1::parse_component_frame`. Он возвращает
 `ComponentFrame` и принимает только object с `jsonrpc: "2.0"`:
 
 - request: ровно `jsonrpc`, строковый `id`, `method`, `params`;
@@ -433,17 +433,17 @@ Rust host и модуль используют один
 
 | Slot | Contract | Module methods | Host callbacks |
 |---|---|---|---|
-| session_storage | v2 | `execute` | — |
+| session_storage | v1 | `execute` | — |
 | aggregate | v1 | `aggregate.calculate` | — |
 | agent_coordination | v1 | `schedule_tasks` | — |
 | domain_observer | v1 | `observe` | — |
-| hook | v8 | `hook.invoke` | `host.model.complete`, `host.model.estimate_input`, `host.tools.execute` (по фазе invocation) |
-| policy | v2 | `evaluate`, `evaluate_visibility` | — |
-| context provider | v4 | `provide`, `catalog` | — |
-| tool | v7 | `list`, `invoke`, optional `terminal` | `host.model.complete`, `host.tools.execute`, `host.conversation.read`, `host.conversation.snapshot` |
-| context | v3 | `build` | `host.context.provide` |
-| model | v14 | `describe`, `stream`, optional `catalog`, `quota`, `estimate_input` | `host.model.emit` (acknowledged canonical events) |
-| workflow | v23 | `run` | runtime status, context, model, context preparation, history checkpoint, tool visibility/selection/execution, events |
+| hook | v1 | `hook.invoke` | `host.model.complete`, `host.model.estimate_input`, `host.tools.execute` (по фазе invocation) |
+| policy | v1 | `evaluate`, `evaluate_visibility` | — |
+| context provider | v1 | `provide`, `catalog` | — |
+| tool | v1 | `list`, `invoke`, optional `terminal` | `host.model.complete`, `host.tools.execute`, `host.conversation.read`, `host.conversation.snapshot` |
+| context | v1 | `build` | `host.context.provide` |
+| model | v1 | `describe`, `stream`, optional `catalog`, `quota`, `estimate_input` | `host.model.emit` (acknowledged canonical events) |
+| workflow | v1 | `run` | runtime status, context, model, context preparation, history checkpoint, tool visibility/selection/execution, events |
 
 Canonical source:
 `crates/proteus-contracts/src/standard_process_authority.rs`. Изменение таблицы требует
@@ -453,7 +453,7 @@ DTO, adapter, protocol/conformance и swap evidence в одном commit.
 описаны в [hook-tool-operations.md](hook-tool-operations.md). Отдельный
 compactor slot/export удалён; стратегия выбирается hook export.
 
-`tool/v7` возвращает из `list` definitions
+`tool/v1` возвращает из `list` definitions
 `{ spec: ToolSpec, model_visible: boolean, user_command: ToolUserCommand | null }`.
 Все поля обязательны, включая явный nullable `user_command`; bare ToolSpec и
 старые versions не принимаются. `ToolUserCommand` содержит `name`, `description`
@@ -488,15 +488,15 @@ canonical model request, workflow/preparation hooks, journal schema v21 и confi
 snapshot v8. Rust
 constructor задаёт `false`, модуль обязан передать поле в JSON явно. Selector
 сохраняет зарегистрированное значение; несовпадение отклоняется. Старые
-версии этих contracts и ToolSpec без поля не принимаются. Wire остаётся v3;
+версии этих contracts и ToolSpec без поля не принимаются. Wire остаётся v1;
 параллельность вызовов не меняет composition slot-а и его host authority.
 
-`workflow/v23` принимает `runtime.permission_mode = "full_access"` как отдельное
+`workflow/v1` принимает `runtime.permission_mode = "full_access"` как отдельное
 авторазрешение вызовов с сохранением явных policy denials и независимых sandbox
 ограничений. Прежний `auto` не меняет смысл. Модули с типизированным runtime
 должны использовать текущий контракт.
 
-`workflow/v23` возвращает из `host.tools.select` строгий
+`workflow/v1` возвращает из `host.tools.select` строгий
 `ToolSelectionSnapshot { output, candidates }`. `output` — проверенный результат
 selection hooks, `candidates` — созданные host пары `name`/`safety` из того же
 policy-visible набора. Workflow определяет наличие скрытых tools без второго
@@ -504,7 +504,7 @@ policy-visible набора. Workflow определяет наличие скр
 актуальные проверки policy. Это согласованное изменение host и modules: прежний
 `workflow/v22` отклоняется на handshake, старой формы ответа больше нет.
 
-`workflow/v23` использует обязательный `runtime.execution_id`, явные nullable
+`workflow/v1` использует обязательный `runtime.execution_id`, явные nullable
 `runtime.conversation` и `runtime.model_ref`. Conversation содержит полный
 набор session/thread/turn ids; частичная attribution не принимается. Standalone
 invocation передаёт `conversation: null` и может передать пустую history.
@@ -517,7 +517,7 @@ invocation modes используют один registry/policy/approval/safety p
 Ненастроенная модель отсутствует и в wire reference, и в ExecutionContext;
 `host.model.complete/stream` возвращает явную ошибку, без fake adapter.
 
-`workflow/v23` передаёт в `runtime` непрозрачный `intent: string | null` и
+`workflow/v1` передаёт в `runtime` непрозрачный `intent: string | null` и
 эффективный `permission_mode` запуска. Семантику имени определяет выбранный
 workflow; неподдерживаемое намерение должно давать явную ошибку, а не обычный
 запуск с проигнорированными параметрами. Поле не расширяет authority: host
@@ -546,7 +546,7 @@ Core восстанавливает их из journal либо памяти; в�
 `coding.codex_loop` представляет их request-only маркером `<turn_aborted>`
 из выбранного upstream; marker не становится новым принятым вводом пользователя.
 
-`workflow/v23` возвращает strict terminal envelope: `status = "success"` с
+`workflow/v1` возвращает strict terminal envelope: `status = "success"` с
 `result: WorkflowOutput` либо `status = "error"` с `failure: WorkflowFailure`.
 Ошибка алгоритма может содержать `history: WorkflowHistoryUpdate` — завершённые
 `new_messages`, optional `history_replacement` и `compactions`; `model_failure`
@@ -603,7 +603,7 @@ tools. Запрос без результата остаётся неизвес�
 
 ## Session Storage
 
-`session_storage/v2` — `select_one` export с единственным методом `execute`.
+`session_storage/v1` — `select_one` export с единственным методом `execute`.
 `ListCandidates` перечисляет descriptors по identity и файловым метаданным для
 предварительного выбора чата. `List` сохраняет проверку canonical journal и
 возвращает проверенные summaries. Кандидат сам по себе не разрешает execution.
@@ -727,7 +727,7 @@ HTTP server также проверяет эту привязку при отк�
 
 ## Model Stream В Workflow
 
-`workflow/v23` предоставляет всем exports два callbacks:
+`workflow/v1` предоставляет всем exports два callbacks:
 
 - `host.model.stream.start(WorkflowCompleteModelRequest) -> { stream_id }`;
 - `host.model.stream.next({ stream_id }) -> WorkflowModelStreamItem` с
@@ -867,7 +867,7 @@ Exports с callback-связями разрешено объединять; comp
   через callback-free blocking invocation, а не второй runtime.
 
 Runtime проверен Python-модулем с некорректными ответами в
-`tests/broker_v3.rs` и реальным reference-модулем: nested callback входит в
+`tests/broker_v1.rs` и реальным reference-модулем: nested callback входит в
 другой export того же PID, а
 targeted cancel сохраняет sibling и generation. Отдельный topology profile
 `examples/configs/proteus.one-component.example.toml` и test
@@ -966,7 +966,7 @@ ToolRegistry
   -> invoke
 ```
 
-Component не задаёт execution/chat ownership. В `tool/v7` host передаёт
+Component не задаёт execution/chat ownership. В `tool/v1` host передаёт
 `ExecutionAttribution` из активного execution binding: `ExecutionId` обязателен,
 а `SessionId`/`ThreadId`/`TurnId` существуют только как optional agent
 projection. Detached execution проходит wire без fake chat identities.
@@ -976,7 +976,7 @@ command-execution authority.
 Дополнительно `invoke` получает mandatory `skills: SkillRuntimeSettings`:
 `{ "disabled": [], "packages": [] }` допустим для сборки без навыков. Настройки
 захватываются adapter-ом из той же immutable сборки, а не из mutable UI state.
-`context/v3` принимает `{ task, attribution }`. `context_provider/v4` принимает
+`context/v1` принимает `{ task, attribution }`. `context_provider/v1` принимает
 `provide` как `{ input: ProcessContextProviderInput, attribution: ExecutionAttribution,
 skills: SkillRuntimeSettings }`. Callback `host.context.provide` передаёт только
 provider input; host добавляет attribution/settings активной execution и
@@ -1015,7 +1015,7 @@ Python examples доказывают независимость wire от Rust:
 - `examples/modules/agent-worker/agent.py`.
 
 JS/TS [`hook-process`](../../examples/modules/hook-process/README.md) использует
-тот же wire v3 с несколькими `hook/v8` exports, concurrent invocations и
+тот же wire v1 с несколькими `hook/v1` exports, concurrent invocations и
 адресной отменой через `AbortSignal`. SDK и porting helpers находятся внутри
 внешнего component; в Core нет language- или origin-specific пути исполнения.
 
@@ -1024,7 +1024,7 @@ JS/TS [`hook-process`](../../examples/modules/hook-process/README.md) испол
 ```bash
 cargo run -p proteus-module-sdk --features conformance-cli --bin proteus-component-conformance -- \
   --component-id python-search \
-  --export '{"slot":"tool","module_id":"python_rg","contract_version":"v7","module_config":{}}' \
+  --export '{"slot":"tool","module_id":"python_rg","contract_version":"v1","module_config":{}}' \
   --probe-export tool/python_rg \
   --probe-method list \
   --probe-params 'null' \
@@ -1040,7 +1040,7 @@ Host предлагает `host_features` отдельно каждому export
 только поддерживаемое пересечение в `module_features`; отсутствие optional
 feature допустимо, неизвестное или повторное подтверждение — ошибка handshake.
 Функция не добавляет callbacks: authority по-прежнему задаёт slot и invocation.
-В `model/v14` `describe` и `stream` составляют обязательное ядро;
+В `model/v1` `describe` и `stream` составляют обязательное ядро;
 `model.catalog.v1`, `model.quota.v1` и `model.input_estimate.v1` разрешают
 соответствующие optional вызовы. `estimate_input` — локальная оценка
 provider-owned Opaque parts, без inference или model/usage journal exchange.
@@ -1065,14 +1065,14 @@ routing или authority. Другие неизвестные поля по-пр
 
 ## Model Streaming
 
-`model/v14` использует canonical DTO из `proteus-contracts::contracts::process_model`:
+`model/v1` использует canonical DTO из `proteus-contracts::contracts::process_model`:
 
 `CanonicalModelRequest.operation` выбирает `Complete` (обычный default) или
 `Compact` (нативный checkpoint). Compact требует явного
 `ModelCapabilities.supports_compaction`; unsupported операция отклоняется host
 до model invocation. Это та же операция через существующие bound model callbacks
 workflow, hook и tool, а не отдельный HTTP path или привилегия конкретного export.
-Поэтому согласованный cut включает `workflow/v23`, `hook/v8` и `tool/v7`.
+Поэтому согласованный cut включает `workflow/v1`, `hook/v1` и `tool/v1`.
 В `BeforeContext.model_capabilities` host сообщает описание выбранной модели;
 отсутствие descriptor означает неизвестную capability, а не разрешение Compact.
 
@@ -1173,7 +1173,7 @@ checkpoint/registry/policy/safety path до retry или terminal Error; Core с
 этот DTO в JSON-RPC error `data` для workflow/hooks/tools; Rust helper сохраняет
 его в `ProcessModuleError.model_failure`. Неизвестные поля и отсутствие
 обязательных полей внутри `ModelFailure` отклоняются; обычная callback error
-без модельной причины остаётся общей ошибкой. Broker wire остаётся v3.
+без модельной причины остаётся общей ошибкой. Broker wire остаётся v1.
 
 `stream_disconnected` означает обрыв уже установленного потока до terminal
 event; это причина, а не команда Core повторить запрос. OpenAI adapter
@@ -1181,7 +1181,7 @@ event; это причина, а не команда Core повторить з�
 без завершения, сохраняя остальные
 ошибки данных и deadline отдельными. Codex workflow принимает решение о повторе
 с подтверждённой историей; preparation hook сохраняет свою политику повторов.
-Действуют `model/v14`, `workflow/v23`, `hook/v8`, `tool/v7` и journal schema v21,
+Действуют `model/v1`, `workflow/v1`, `hook/v1`, `tool/v1` и journal schema v21,
 без readers старых форм.
 Передача `ToolCall` в существующем `CanonicalMessage` не меняет wire/storage DTO.
 
@@ -1222,7 +1222,7 @@ Tracked reference crates — ordinary Rust libraries, линкуемые вну�
 Все behavior implementations, включая model providers, используют process
 exports. Core сохраняет canonical model service, execution binding и порядок
 фиксации journal facts. Физическое хранение сессии делегируется выбранному
-`session_storage/v2`; provider HTTP/SDK implementations находятся в model module.
+`session_storage/v1`; provider HTTP/SDK implementations находятся в model module.
 Для subagents действует другой process contract: полный Proteus соединяется с
 другим полным Proteus через root-owned `AgentControl`, а не становится
 Component Runtime export-ом. Это не скрытый extension mechanism и не основание
@@ -1235,7 +1235,7 @@ Protocol tests, runtime swap и conformance реального модуля пе
 Выбор focused или полного workspace gate определяется затронутой границей
 по [матрице изменений](../development/testing.md#evidence-matrix).
 
-## Не-Цели Component Runtime v2
+## Не-Цели Component Runtime
 
 - общая OS-изоляция всех launch paths, cgroups или resource quotas;
 - independent OS authority нескольких exports в общем process;
@@ -1244,7 +1244,7 @@ Protocol tests, runtime swap и conformance реального модуля пе
 - hot replacement внутри текущего turn;
 - direct component-to-component calls в обход host и authority table;
 - arbitrary hooks или general plugin-to-plugin imports;
-- стабильность draft config/wire schema между alpha-выпусками.
+- автоматическое согласование произвольных версий [форматов](../compatibility.md).
 
 Эти возможности могут строиться только поверх slot contracts, явной
 invocation authority и проверяемого lifecycle — без второго native path и без
@@ -1252,7 +1252,7 @@ invocation authority и проверяемого lifecycle — без второ
 
 ## Typed Hook Chain
 
-`hook/v8` имеет `composition=ordered_many`; host выбирает exact exports
+`hook/v1` имеет `composition=ordered_many`; host выбирает exact exports
 по `modules.hooks` в порядке config snapshot. Wire input содержит typed event,
 execution attribution и cwd; cancellation token остаётся host-only.
 Input также содержит обязательный nullable `conversation`: для
@@ -1285,7 +1285,7 @@ execution state в единственном shared mutable поле. Reload ме
 
 ### Completion Review И Workflow Continuation
 
-`hook/v8` включает `tool_arguments { args }` к before-tool и
+`hook/v1` включает `tool_arguments { args }` к before-tool и
 `continue_turn { reason }` к `before_stop`. Tool identity неизменна, изменённые
 args валидируются после каждого export до policy/approval; journal хранит
 исходный Requested и effective call в успешном trace/approval/resolution.
@@ -1298,7 +1298,7 @@ Root вызывает `before_stop { task, history, output, attempt, continuatio
 остаётся best-effort и не возобновляет execution. Replay исполняет тот же root
 review loop с записанными responses, без запуска hook executables.
 
-`workflow/v23` требует nullable `runtime.continuation`. Значение содержит
+`workflow/v1` требует nullable `runtime.continuation`. Значение содержит
 `attempt`, `reason`, `current_user_message_id`, `history: WorkflowHistoryUpdate`.
 При continuation input history включает прошлый кандидат и может заканчиваться
 assistant/tool; текущий user определяется явным anchor. Output/checkpoints/
@@ -1311,7 +1311,7 @@ Reference workflows и внешний Python example поддерживают э
 
 ### Интерактивный терминал существующего tool
 
-Optional feature `tool_terminal/v1` расширяет `tool/v7`: новый slot и отдельный
+Optional feature `tool_terminal/v1` расширяет `tool/v1`: новый slot и отдельный
 HTTP-сервис модуля не создаются. SDK `ToolModule::supports_terminal_control`
 включает feature только при согласованном `host_features`; обычные tool exports
 работают без неё. `ToolModuleHost::supports_terminal_publish()` явно отличает

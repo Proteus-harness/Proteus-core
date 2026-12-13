@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dependency-free out-of-tree Workflow v20 component for Proteus.
+"""Dependency-free out-of-tree Workflow v1 component for Proteus.
 
 The worker owns a small model/tool loop. Models, tools, policy, approvals,
 safety, events, and cancellation remain host capabilities reached only through
@@ -30,7 +30,7 @@ from checkpoint import accept_checkpoint  # noqa: E402
 
 SLOT = "workflow"
 MODULE_ID = "python_agent_loop"
-CONTRACT_VERSION = "v23"
+CONTRACT_VERSION = "v1"
 
 EXPORT_INITIALIZE_FIELDS = {
     "slot",
@@ -484,7 +484,7 @@ def invoke(context: InvocationContext, method: str, params: Any) -> dict[str, An
     if context.export != {"slot": SLOT, "module_id": MODULE_ID}:
         raise ProtocolError(f"unknown component export: {context.export!r}")
     if method != "run":
-        raise ProtocolError(f"workflow v20 does not support method {method!r}")
+        raise ProtocolError(f"workflow v1 does not support method {method!r}")
     return run_workflow(Peer(context), params, component_config)
 
 

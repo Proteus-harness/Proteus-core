@@ -18,7 +18,7 @@ Codex определяются в [roadmap.md](../product/roadmap.md).
 - `coding.codex_loop` берёт последнее непустое assistant message
   как terminal output.
 
-Действующие версии: `workflow/v23`, `hook/v8`, journal schema v21 и config snapshot v8.
+Действующие версии: `workflow/v1`, `hook/v1`, journal schema v21 и config snapshot v8.
 
 Upstream anchors среза: `codex-rs/protocol/src/models.rs`,
 `codex-rs/codex-api/src/sse/responses.rs`,
@@ -65,7 +65,7 @@ requests, прямое исполнение ранее скрытого tool, jo
 ### Применение Патчей
 
 Codex-family profiles используют reference export `tool/codex_patch` через общий
-`tool/v7`. Parser, default `NormalizeToLf` replacement algorithm, verification
+`tool/v1`. Parser, default `NormalizeToLf` replacement algorithm, verification
 и порядок записи адаптированы из `codex-rs/apply-patch/src/` pinned commit;
 [provenance и ограничения](https://github.com/Proteus-harness/Proteus-modules/blob/main/tool/codex-patch/UPSTREAM.md)
 перечисляют точные upstream files.
@@ -263,7 +263,7 @@ parser, все формы команд и event lifecycle этим срезом 
 
 ### Продолжение После Модельной Ошибки
 
-`coding.codex_loop` возвращает выполненные шаги через общий `workflow/v23`
+`coding.codex_loop` возвращает выполненные шаги через общий `workflow/v1`
 failure envelope. Core сохраняет их до `TurnSettled(Error)`: следующий turn
 получает завершённые assistant items и tool results с исходными call ids.
 
@@ -278,7 +278,7 @@ model items и tool calls, `core/src/session/turn.rs` — завершённые
 и в [Proteus](https://github.com/Proteus-harness/Proteus-modules/blob/main/workflow/coding-workflow/src/codex_sampling.rs).
 Codex при этом обновляет context accounting: [preflight следующего turn](https://github.com/openai/codex/blob/67cc3c318dc8b5532db6ade4182b1dc6f3870889/codex-rs/core/src/session/turn.rs#L1032-L1061)
 проверяет сохранённую оценку. Proteus передаёт факты предыдущих запросов через
-`runtime.model_context` общего `workflow/v23`. [Расчёт в модуле](https://github.com/Proteus-harness/Proteus-modules/blob/main/workflow/coding-workflow/src/model_context.rs)
+`runtime.model_context` общего `workflow/v1`. [Расчёт в модуле](https://github.com/Proteus-harness/Proteus-modules/blob/main/workflow/coding-workflow/src/model_context.rs)
 повторяет `fill_to_context_window`: при известном raw window usable равен 95%,
 новая last-оценка — `max(usable - cumulative, 0)`, cumulative становится usable.
 Повторное переполнение того же окна может дать нулевую last-оценку: это не
@@ -384,7 +384,7 @@ output ограничено 50 мс.
 [Unit fixtures](https://github.com/Proteus-harness/Proteus-modules/blob/main/tool/shell-tool/src/unified_exec/tests/pipe_exec.rs)
 проверяют эти ветки настоящими процессами, включая большой вывод и отмену
 группы команды. [Process fixtures](https://github.com/Proteus-harness/Proteus-modules/blob/main/components/process-module/tests/codex_model_resume/terminal.rs)
-проводят model-issued запуск, input/poll и exit через component-v3, следующие
+проводят model-issued запуск, input/poll и exit через component-v1, следующие
 HTTP requests, journal, cold history и matched workflow replay с закрытым
 provider и удалённым файлом-эффектом. Poll действительно длится больше 30 секунд:
 общий process tool adapter наследует timeout конкретного `ToolSpec`, а не
@@ -493,7 +493,7 @@ cargo test -p proteus-reference-module --test conformance
 stream retry, полного compaction lifecycle, filesystem/network permissions,
 deferred tool discovery и AgentControl semantics.
 
-Item identity и typed phase проходят через `model/v14`, live events и app
+Item identity и typed phase проходят через `model/v1`, live events и app
 transcript. Responses fixture отдаёт added/delta/done/completed, включая
 позднюю фазу и multipart текст; regression сверяет live ids/text/offsets
 с journal и cold app transcript. Проверка интерфейса проверяет соседние items

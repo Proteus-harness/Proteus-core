@@ -32,8 +32,8 @@ class Peer:
         self.reader.start()
         self.sequence = 0
         self.send({"id": "h:1:0", "method": "initialize", "params": {
-            "protocol_version": "v3", "component_id": "tgrep-test", "exports": [{
-                "slot": "tool", "module_id": "tgrep_search", "contract_version": "v7",
+            "protocol_version": "proteus.component/v1", "component_id": "tgrep-test", "exports": [{
+                "slot": "tool", "module_id": "tgrep_search", "contract_version": "v1",
                 "composition": "ordered_many", "host_features": [], "module_config": config,
             }],
         }})

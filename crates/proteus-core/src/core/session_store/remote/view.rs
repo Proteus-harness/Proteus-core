@@ -403,27 +403,25 @@ impl RemoteSessionStore {
         project: impl FnOnce(Option<Cow<'_, SessionUsageSnapshot>>) -> T + Send + 'static,
     ) -> Result<T> {
         let store = self.clone();
-        Ok(
-            tokio::task::spawn_blocking(move || {
-                let usage = if last_published {
-                    cache::header(&store)
-                        .map(|header| FreshUsage::Saved(header.usage))
-                        .or_else(|| {
-                            store.publishing_transcript(None).map(|pending| {
-                                FreshUsage::Publishing(pending.usage.clone())
-                            })
-                        })
-                } else {
-                    store.fresh_read_usage()
-                };
-                match usage {
-                    Some(FreshUsage::Publishing(usage)) => project(Some(Cow::Borrowed(&usage))),
-                    Some(FreshUsage::Saved(usage)) => project(Some(Cow::Owned(usage))),
-                    None => project(None),
-                }
-            })
-            .await?,
-        )
+        Ok(tokio::task::spawn_blocking(move || {
+            let usage = if last_published {
+                cache::header(&store)
+                    .map(|header| FreshUsage::Saved(header.usage))
+                    .or_else(|| {
+                        store
+                            .publishing_transcript(None)
+                            .map(|pending| FreshUsage::Publishing(pending.usage.clone()))
+                    })
+            } else {
+                store.fresh_read_usage()
+            };
+            match usage {
+                Some(FreshUsage::Publishing(usage)) => project(Some(Cow::Borrowed(&usage))),
+                Some(FreshUsage::Saved(usage)) => project(Some(Cow::Owned(usage))),
+                None => project(None),
+            }
+        })
+        .await?)
     }
 
     fn fresh_read_usage(&self) -> Option<FreshUsage> {

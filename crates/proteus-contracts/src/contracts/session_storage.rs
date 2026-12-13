@@ -15,7 +15,7 @@ use crate::{
     storage::journal::{JournalEntry, JournalRecord},
 };
 
-pub const PROCESS_SESSION_STORAGE_CONTRACT_VERSION: &str = "v2";
+pub const PROCESS_SESSION_STORAGE_CONTRACT_VERSION: &str = "v1";
 pub const PROCESS_SESSION_STORAGE_EXECUTE_METHOD: &str = "execute";
 pub const SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE: &str = "display_projection";
 pub const SESSION_STORAGE_DISPLAY_TAIL_FEATURE: &str = "display_tail";

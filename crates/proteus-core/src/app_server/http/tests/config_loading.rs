@@ -493,7 +493,10 @@ async fn model_setting_can_acknowledge_before_the_inactive_catalog() {
         .unwrap();
     assert_eq!(inactive.reasoning_efforts, ["high", "future"]);
     assert_eq!(active.reasoning.effort_options, ["low", "medium"]);
-    assert!(!marker.exists(), "active config reuses the inactive snapshot");
+    assert!(
+        !marker.exists(),
+        "active config reuses the inactive snapshot"
+    );
 
     let response = route_request(
         state.clone(),
@@ -516,7 +519,10 @@ async fn model_setting_can_acknowledge_before_the_inactive_catalog() {
         output["config"]["reasoning"]["effort_options"],
         json!(["high", "future"])
     );
-    assert!(!marker.exists(), "the switch uses the previously advertised catalog");
+    assert!(
+        !marker.exists(),
+        "the switch uses the previously advertised catalog"
+    );
     shutdown_test_servers(&state).await;
 }
 

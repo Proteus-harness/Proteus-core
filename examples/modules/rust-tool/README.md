@@ -1,7 +1,7 @@
 # Самостоятельный Rust Tool
 
 Это starter внешнего процессного модуля на experimental
-`proteus-module-sdk 0.1.0-alpha.2`: wire v3 и `tool/v7`. Он не зависит от
+`proteus-module-sdk 0.2.0`: wire v1 и `tool/v1`. Он не зависит от
 reference executable, исходников Proteus-modules, Desktop или Python SDK.
 Python используется только в необязательной команде проверки `smoke.py`.
 
@@ -18,7 +18,7 @@ Python используется только в необязательной к�
 cargo build --locked
 ```
 
-Starter закрепляет Rust/Cargo 1.95.0; нужен Git-доступ к ревизии SDK.
+Starter закрепляет Rust/Cargo 1.100.1; нужен Git-доступ к ревизии SDK.
 Готовый executable не требует Rust, Python или соседних репозиториев.
 Укажите абсолютный путь к нему в профиле Core:
 

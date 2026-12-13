@@ -19,7 +19,7 @@ use proteus_contracts::{
 use proteus_core::core::AppConfig;
 use proteus_module_protocol::{
     ProcessComponentBinding, ProcessExportBinding,
-    v3::{ComponentBroker, ComponentBrokerOptions, InvocationTerminal},
+    v1::{ComponentBroker, ComponentBrokerOptions, InvocationTerminal},
 };
 use proteus_process_host::{NewlineJsonFraming, ProcessTransport};
 use serde_json::{Value, json};

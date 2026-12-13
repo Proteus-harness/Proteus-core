@@ -11,11 +11,11 @@ with open(marker, "a", encoding="utf-8") as evidence:
         method = frame["method"]
         params = frame["params"]
         if method == "initialize":
-            assert params["protocol_version"] == "v3"
+            assert params["protocol_version"] == "proteus.component/v1"
             descriptor, = params["exports"]
             assert descriptor["host_features"] == ["typed_sums"]
             result = {
-                "protocol_version": "v3",
+                "protocol_version": "proteus.component/v1",
                 "component_id": params["component_id"],
                 "exports": [
                     {

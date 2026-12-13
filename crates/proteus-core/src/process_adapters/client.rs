@@ -1,7 +1,7 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
-use proteus_module_protocol::v3::{
+use proteus_module_protocol::v1::{
     AsyncHostRequestDispatcher, CancelCause, ComponentBroker, ComponentBrokerError,
     InvocationHandle, InvocationTerminal, NoAsyncHostRequests,
 };
@@ -377,7 +377,7 @@ mod tests {
 
     use proteus_module_protocol::{
         ProcessExportBinding, ProcessModuleRpcError,
-        v3::{
+        v1::{
             AsyncHostRequestDispatcher, ComponentFailure, ComponentHostRequest, HostRequestFuture,
             InvocationTerminal,
         },

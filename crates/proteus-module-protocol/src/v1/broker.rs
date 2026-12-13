@@ -198,7 +198,7 @@ impl ComponentBroker {
         let stopped = Arc::new(AtomicBool::new(false));
         let thread_stopped = Arc::clone(&stopped);
         let thread = thread::Builder::new()
-            .name(format!("component-v3-{}", binding.component_id()))
+            .name(format!("component-v1-{}", binding.component_id()))
             .spawn(move || {
                 let mut state =
                     LoopState::new(spec, thread_binding, options, thread_control_tx, wake);
@@ -384,13 +384,13 @@ impl ComponentBroker {
         let executor = Handle::try_current().map_err(|_| {
             ComponentBrokerError::new(
                 ComponentBrokerErrorKind::RuntimeUnavailable,
-                "component-v3 runtime invocation requires an active Tokio runtime",
+                "component-v1 runtime invocation requires an active Tokio runtime",
             )
         })?;
         let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
             ComponentBrokerError::new(
                 ComponentBrokerErrorKind::InvalidInput,
-                "component-v3 invocation deadline overflowed",
+                "component-v1 invocation deadline overflowed",
             )
         })?;
         let (terminal_tx, terminal_rx) = oneshot::channel();
@@ -424,7 +424,7 @@ impl ComponentBroker {
                 Err(TrySendError::Full(_)) => {
                     return Err(ComponentBrokerError::new(
                         ComponentBrokerErrorKind::Admission,
-                        "component-v3 nested admission queue is full",
+                        "component-v1 nested admission queue is full",
                     ));
                 }
                 Err(TrySendError::Disconnected(_)) => {
@@ -437,7 +437,7 @@ impl ComponentBroker {
                 Err(TrySendError::Full(_)) => {
                     return Err(ComponentBrokerError::new(
                         ComponentBrokerErrorKind::Admission,
-                        "component-v3 root admission queue is full",
+                        "component-v1 root admission queue is full",
                     ));
                 }
                 Err(TrySendError::Disconnected(_)) => {
@@ -536,7 +536,7 @@ impl ComponentBroker {
         let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
             ComponentBrokerError::new(
                 ComponentBrokerErrorKind::InvalidInput,
-                "component-v3 blocking invocation deadline overflowed",
+                "component-v1 blocking invocation deadline overflowed",
             )
         })?;
         let (terminal_tx, terminal_rx) = mpsc::channel();
@@ -564,7 +564,7 @@ impl ComponentBroker {
                 .map_err(|error| {
                     ComponentBrokerError::new(
                         ComponentBrokerErrorKind::Admission,
-                        format!("component-v3 blocking nested admission failed: {error}"),
+                        format!("component-v1 blocking nested admission failed: {error}"),
                     )
                 })?;
         } else {
@@ -574,7 +574,7 @@ impl ComponentBroker {
                 .map_err(|error| {
                     ComponentBrokerError::new(
                         ComponentBrokerErrorKind::Admission,
-                        format!("component-v3 blocking admission failed: {error}"),
+                        format!("component-v1 blocking admission failed: {error}"),
                     )
                 })?;
         }
@@ -595,7 +595,7 @@ impl ComponentBroker {
                     .saturating_add(COMMAND_ACK_SLACK),
             )
             .map_err(|_| {
-                ComponentBrokerError::stopped("component-v3 blocking invocation did not settle")
+                ComponentBrokerError::stopped("component-v1 blocking invocation did not settle")
             })
     }
 
@@ -651,13 +651,13 @@ fn validate_call(method: &str, timeout: Duration) -> Result<(), ComponentBrokerE
     if method.trim().is_empty() {
         return Err(ComponentBrokerError::new(
             ComponentBrokerErrorKind::InvalidInput,
-            "component-v3 method must not be empty",
+            "component-v1 method must not be empty",
         ));
     }
     if timeout.is_zero() {
         return Err(ComponentBrokerError::new(
             ComponentBrokerErrorKind::InvalidInput,
-            "component-v3 invocation timeout must be greater than zero",
+            "component-v1 invocation timeout must be greater than zero",
         ));
     }
     Ok(())

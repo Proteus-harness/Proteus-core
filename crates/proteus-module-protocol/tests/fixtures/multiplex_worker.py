@@ -9,7 +9,7 @@ minimum useful worker shape in plain Python:
 * a lock around complete JSON-lines writes; and
 * per-invocation cancellation and callback wait state.
 
-The fixture uses the strict v3 ``params.params`` wrapper and does not act as a
+The fixture uses the strict v1 ``params.params`` wrapper and does not act as a
 compatibility layer for production code.
 
     {"jsonrpc":"2.0", "id":"h:1:1", "method":"run",
@@ -106,7 +106,7 @@ class Worker:
                 time.sleep(self._milliseconds(self._input(frame)) or 60.0)
 
     def _initialize(self, frame: JSON) -> None:
-        """Answer the exact component-v3 manifest."""
+        """Answer the exact component-v1 manifest."""
         request_id = frame.get("id")
         params = frame.get("params")
         if not isinstance(request_id, str) or not request_id.startswith("h:"):
@@ -121,16 +121,16 @@ class Worker:
                 if barrier.recv(1) != b"1":
                     raise RuntimeError("restart handshake barrier was not released")
         protocol_version = params.get("protocol_version")
-        if protocol_version == "v3":
+        if protocol_version == "proteus.component/v1":
             component_id = params.get("component_id")
             exports = params.get("exports")
             if not isinstance(component_id, str) or not isinstance(exports, list):
-                self.send_error(request_id, -32602, "invalid component-v3 binding")
+                self.send_error(request_id, -32602, "invalid component-v1 binding")
                 return
             manifest_exports = []
             for export in exports:
                 if not isinstance(export, dict):
-                    self.send_error(request_id, -32602, "invalid component-v3 export")
+                    self.send_error(request_id, -32602, "invalid component-v1 export")
                     return
                 config = export.get("module_config", {})
                 features = config.get("features_by_generation", {}).get(
@@ -146,7 +146,7 @@ class Worker:
                 "jsonrpc": "2.0",
                 "id": request_id,
                 "result": {
-                    "protocol_version": "v3",
+                    "protocol_version": "proteus.component/v1",
                     "component_id": component_id,
                     "exports": manifest_exports,
                 },

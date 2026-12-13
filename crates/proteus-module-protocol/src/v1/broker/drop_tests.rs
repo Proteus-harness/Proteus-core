@@ -1,6 +1,6 @@
 //! Ownership-only regressions: no child process or Tokio runtime is started.
 use super::*;
-use crate::{ProcessExportBinding, v3::pending::PendingInvocation};
+use crate::{ProcessExportBinding, v1::pending::PendingInvocation};
 use proteus_contracts::contracts::PROCESS_WORKFLOW_CONTRACT_VERSION;
 use proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES;
 use serde_json::json;

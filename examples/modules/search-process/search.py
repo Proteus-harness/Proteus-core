@@ -27,7 +27,7 @@ from component_runtime import (
 )
 
 MODULE_ID = "python_rg"
-CONTRACTS = {"tool": "v7", "context_provider": "v4"}
+CONTRACTS = {"tool": "v1", "context_provider": "v1"}
 active_exports: list[dict[str, Any]] = []
 
 EXPORT_INITIALIZE_FIELDS = {

@@ -1,4 +1,4 @@
-"""Model/v14 fixture: request one named tool, then report its result."""
+"""Model/v1 fixture: request one named tool, then report its result."""
 import sys
 import uuid
 from pathlib import Path
@@ -15,13 +15,13 @@ settings = {}
 def initialize(params):
     global settings
     export = params["exports"][0]
-    if (export["slot"], export["contract_version"], export["composition"]) != ("model", "v14", "select_one"):
-        raise ProtocolError("expected model/v14")
+    if (export["slot"], export["contract_version"], export["composition"]) != ("model", "v1", "select_one"):
+        raise ProtocolError("expected model/v1")
     settings = export["module_config"]
     if TOOL == "fixture__echo":
         # The MCP fixture requires its descriptor at startup, not on first describe.
         settings = {"descriptor": settings["descriptor"]}
-    return {"protocol_version": "v3", "component_id": params["component_id"], "exports": [
+    return {"protocol_version": "proteus.component/v1", "component_id": params["component_id"], "exports": [
         {**{key: export[key] for key in ("slot", "module_id", "contract_version", "composition")},
          "module_features": [], "config_schema": None}
     ]}

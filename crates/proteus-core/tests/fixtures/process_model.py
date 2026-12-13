@@ -1,4 +1,4 @@
-"""Non-Rust model/v14 boundary fixture; all test behavior is export-configured."""
+"""Non-Rust model/v1 boundary fixture; all test behavior is export-configured."""
 import os
 import hashlib
 import json
@@ -15,12 +15,12 @@ settings = {}
 
 
 def initialize(params):
-    if params["protocol_version"] != "v3":
-        raise ProtocolError("expected component v3")
+    if params["protocol_version"] != "proteus.component/v1":
+        raise ProtocolError("expected component v1")
     exports = []
     for export in params["exports"]:
-        if (export["slot"], export["contract_version"], export["composition"]) != ("model", "v14", "select_one"):
-            raise ProtocolError("expected model/v14 select_one")
+        if (export["slot"], export["contract_version"], export["composition"]) != ("model", "v1", "select_one"):
+            raise ProtocolError("expected model/v1 select_one")
         settings[export["module_id"]] = export["module_config"]
         if "pid_marker" in export["module_config"]:
             with Path(export["module_config"]["pid_marker"]).open("a") as file:
@@ -29,7 +29,7 @@ def initialize(params):
         exports[-1]["module_features"] = [feature for feature in export["host_features"]
                                         if feature in export["module_config"].get("features", ["model.catalog.v1", "model.quota.v1"])]
         exports[-1]["config_schema"] = None
-    return {"protocol_version": "v3", "component_id": params["component_id"], "exports": exports}
+    return {"protocol_version": "proteus.component/v1", "component_id": params["component_id"], "exports": exports}
 
 
 def invoke(context, method, params):

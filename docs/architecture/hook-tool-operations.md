@@ -1,6 +1,6 @@
 # Операции Hooks И Tools
 
-Действующая граница: `hook/v8`, `tool/v7`, `workflow/v23`, journal schema v21.
+Действующая граница: `hook/v1`, `tool/v1`, `workflow/v1`, journal schema v21.
 
 Запрос модели явно задаёт `CanonicalModelRequest.operation`: обычный `Complete`
 или нативный `Compact`. Отсутствие operation означает обычный Complete;
@@ -70,7 +70,7 @@ policy-visible candidates из registry и передаёт их в `BeforeToolS
 которые удалил предыдущий. Input и authority не изменяются. Итог снова
 валидируется на host boundary и перед model request/tool execution.
 
-Ответ `host.tools.select` в `workflow/v23` — `ToolSelectionSnapshot`: проверенный
+Ответ `host.tools.select` в `workflow/v1` — `ToolSelectionSnapshot`: проверенный
 `output` и компактные `candidates` (`name`, `safety`) из того же policy-visible
 набора. Сводку создаёт Core; metadata hook не может её переопределить. Workflow
 использует её для решения о показе dynamic meta-tools, включая read-only фильтр
@@ -152,10 +152,10 @@ metadata. Opaque metadata не меняет типизированные пол�
 
 ## Локальная оценка opaque input
 
-`hook/v8` добавляет `host.model.estimate_input` с `ModelInputEstimateRequest`:
+`hook/v1` добавляет `host.model.estimate_input` с `ModelInputEstimateRequest`:
 выбранная `model` и уникальные canonical `Opaque` parts. Только selected bound
 model может оценить свой материал; Core не знает provider format или формулу.
-`model/v14` объявляет метод `estimate_input` опциональным feature
+`model/v1` объявляет метод `estimate_input` опциональным feature
 `model.input_estimate.v1`. Не поддерживается — `null`, а не нулевая оценка.
 Ответ `ModelInputEstimate` содержит subset уникальных `part_id` и `u32 tokens`;
 ноль допустим. Чужие/повторные ids и не-Opaque запросы отклоняются.
@@ -239,7 +239,7 @@ Workflow создаёт вход через `ContextPreparationInput::from_reque
 реализует тот же hook contract без model callback. Workflow и Core не знают
 имён этих стратегий. Настройки находятся в module_config.hook.<module_id>.
 
-Wire остаётся v3. Старые config/contract/journal формы отвергаются; aliases и
+Wire остаётся v1. Старые config/contract/journal формы отвергаются; aliases и
 совместимого compactor пути нет. Проверки этой границы описаны в
 [testing.md](../development/testing.md).
 

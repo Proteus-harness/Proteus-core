@@ -15,7 +15,7 @@ use proteus_contracts::{
 };
 use proteus_kernel::ExecutionScope;
 use proteus_module_protocol::{
-    ProcessComponentBinding, ProcessExportBinding, v3::NoAsyncHostRequests,
+    ProcessComponentBinding, ProcessExportBinding, v1::NoAsyncHostRequests,
 };
 use proteus_module_sdk::{Export, hosts::HostBridge};
 use serde_json::{Value, json};

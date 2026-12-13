@@ -18,6 +18,26 @@ use super::{
 mod connection_removal;
 
 impl AppConfig {
+    /// Per physical profile file, independent of the application and wire versions.
+    pub(crate) const PROFILE_SCHEMA_VERSION: i64 = 1;
+
+    /// Called only for an explicit field. An unmarked file uses the original schema.
+    pub(crate) fn check_profile_version(path: &Path, version: Option<i64>) -> Result<()> {
+        let Some(version) = version else {
+            bail!(
+                "invalid schema_version in {}: expected an integer",
+                path.display()
+            );
+        };
+        anyhow::ensure!(
+            version == Self::PROFILE_SCHEMA_VERSION,
+            "unsupported schema_version {version} in {}: expected {}",
+            path.display(),
+            Self::PROFILE_SCHEMA_VERSION,
+        );
+        Ok(())
+    }
+
     pub async fn load(path: Option<&Path>) -> Result<Self> {
         Self::load_observed(path, &mut ConfigInputs::default()).await
     }
@@ -608,7 +628,7 @@ fn load_config_value(path: &Path) -> Result<Value> {
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read config {}", path.display()))?;
 
-    match path.extension().and_then(|extension| extension.to_str()) {
+    let mut value: Value = match path.extension().and_then(|extension| extension.to_str()) {
         Some("json") => serde_json::from_str(&content)
             .with_context(|| format!("failed to parse JSON config {}", path.display())),
         _ => {
@@ -617,7 +637,16 @@ fn load_config_value(path: &Path) -> Result<Value> {
             serde_json::to_value(value)
                 .with_context(|| format!("failed to normalize TOML config {}", path.display()))
         }
+    }?;
+    // Check each source before merging. A parent must never mask an unsupported
+    // include, and file metadata must not become part of a runtime AppConfig.
+    if let Some(version) = value
+        .as_object_mut()
+        .and_then(|root| root.remove("schema_version"))
+    {
+        AppConfig::check_profile_version(path, version.as_i64())?;
     }
+    Ok(value)
 }
 
 fn merge_config_value(base: &mut Value, overlay: Value) {

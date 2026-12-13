@@ -1,6 +1,6 @@
 use std::{error::Error, fmt};
 
-use proteus_module_protocol::{ProcessModuleRpcError, v3::ComponentFailure};
+use proteus_module_protocol::{ProcessModuleRpcError, v1::ComponentFailure};
 
 /// Machine-readable terminal failure preserved at the process adapter boundary.
 #[derive(Clone, Debug, PartialEq)]

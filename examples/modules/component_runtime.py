@@ -1,4 +1,4 @@
-"""Dependency-free Component Runtime v3 helper for Python examples.
+"""Dependency-free Component Runtime v1 helper for Python examples.
 
 The helper is not a Proteus SDK dependency: it is small example code for the
 newline-JSON wire contract. One thread owns stdin, invocation work is bounded
@@ -16,7 +16,7 @@ from collections.abc import Callable
 from typing import Any, NoReturn
 
 
-PROTOCOL_VERSION = "v3"
+PROTOCOL_VERSION = "proteus.component/v1"
 CANCEL_METHOD = "$/cancelRequest"
 CANCELLED_CODE = -32800
 MAX_ACTIVE_INVOCATIONS = 32

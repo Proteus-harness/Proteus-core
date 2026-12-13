@@ -1,10 +1,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
-/// Текущая pre-release версия общего stdio component protocol.
-///
-/// `v3` добавляет multiplexing нескольких одновременных invocation поверх
-/// одного persistent component process и строгую invocation-scoped routing.
-pub const PROCESS_COMPONENT_PROTOCOL_VERSION: &str = "v3";
+/// Namespaced so pre-0.2 workers cannot mistake this for the old bare v1 handshake.
+pub const PROCESS_COMPONENT_PROTOCOL_VERSION: &str = "proteus.component/v1";
 pub const PROCESS_COMPONENT_INITIALIZE_METHOD: &str = "initialize";
 pub const PROCESS_MODULE_CANCEL_METHOD: &str = "$/cancelRequest";
 pub const PROCESS_MODULE_PROGRESS_METHOD: &str = "module.progress";
@@ -235,7 +232,7 @@ mod tests {
 
     #[test]
     fn namespaced_metadata_is_optional_without_weakening_required_manifest_fields() {
-        let mut value = serde_json::json!({"protocol_version":"v3", "component_id":"probe", "exports":[],
+        let mut value = serde_json::json!({"protocol_version":"proteus.component/v1", "component_id":"probe", "exports":[],
             "_meta":{"org.example/build":{"commit":"opaque", "future":[1,2]}}});
         let manifest: ProcessComponentManifest = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(serde_json::to_value(manifest).unwrap(), value);
@@ -252,14 +249,14 @@ mod tests {
         let export = ProcessComponentExportInitialize::new(
             "context_provider",
             "python_rg",
-            "v4",
+            "v1",
             ProcessModuleComposition::OrderedMany,
             serde_json::json!({ "roots": ["src"] }),
             ["branch_state"],
         );
         let initialize = ProcessComponentInitialize::new("python-search", [export]);
         let value = serde_json::to_value(&initialize).expect("initialize value");
-        assert_eq!(value["protocol_version"], "v3");
+        assert_eq!(value["protocol_version"], "proteus.component/v1");
         assert_eq!(value["component_id"], "python-search");
         assert_eq!(value["exports"][0]["composition"], "ordered_many");
         assert_eq!(value["exports"][0]["module_id"], "python_rg");
@@ -272,7 +269,7 @@ mod tests {
         serde_json::from_value::<ProcessComponentInitialize>(unknown)
             .expect_err("unknown handshake fields must be rejected");
         let mut manifest = serde_json::json!({
-            "slot":"context_provider", "module_id":"python_rg", "contract_version":"v4",
+            "slot":"context_provider", "module_id":"python_rg", "contract_version":"v1",
             "composition":"ordered_many", "module_features":[], "config_schema":null,
         });
         serde_json::from_value::<ProcessComponentExportManifest>(manifest.clone()).unwrap();

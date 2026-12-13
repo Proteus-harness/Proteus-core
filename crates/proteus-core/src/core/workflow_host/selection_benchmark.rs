@@ -197,7 +197,7 @@ async fn selection_process_policy_cost() {
                     "extra_visibility_callbacks":iterations * usize::from(baseline),
                     "response_body_bytes_per_invocation":expected["response_body_bytes"],
                     "semantics_exact":true,
-                    "boundary":"warm Python workflow and policy v3 RPC; real Core dispatcher and selection; no model, tool invoke, journal or UI"
+                    "boundary":"warm Python workflow and policy v1 RPC; real Core dispatcher and selection; no model, tool invoke, journal or UI"
                 })
             );
         }

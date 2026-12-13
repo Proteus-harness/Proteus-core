@@ -1,4 +1,5 @@
 # Дочерняя роль Codex с тем же подключением Go.
+schema_version = 1
 include = ["codex-coder.config.toml", "fragments/codex-go-models.toml"]
 model = "go_deepseek_v4_1_flash"
 

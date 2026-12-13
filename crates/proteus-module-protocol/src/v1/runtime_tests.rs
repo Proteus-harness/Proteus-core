@@ -18,7 +18,7 @@ use proteus_process_host::ProcessSpec;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use crate::v3::{
+use crate::v1::{
     broker::{StartAck, StartRequest},
     config::ComponentBrokerOptions,
     invocation::{
@@ -67,7 +67,7 @@ fn state(spec: ProcessSpec) -> Result<LoopState> {
     };
     options.validate()?;
     let wake = proteus_process_host::ProcessWake::default();
-    let (control_tx, _) = crate::v3::signal::channel(options.control_command_capacity, &wake);
+    let (control_tx, _) = crate::v1::signal::channel(options.control_command_capacity, &wake);
     Ok(LoopState::new(spec, binding, options, control_tx, wake))
 }
 

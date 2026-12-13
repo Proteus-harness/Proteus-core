@@ -141,8 +141,11 @@ async fn blocked_lookup(reply: Reply, reload: bool) -> Observation {
         // No provider in the replacement: only the pending read needs the old one.
         Some(
             timeout(WAIT, async {
-                let next =
-                    PreparedAssembly::from_config(model_free_config(), work.path().to_owned(), None)?;
+                let next = PreparedAssembly::from_config(
+                    model_free_config(),
+                    work.path().to_owned(),
+                    None,
+                )?;
                 runtime.reload_assembly(next, None).await
             })
             .await,
@@ -187,7 +190,10 @@ async fn quota_lookup_releases_unrelated_snapshot_before_provider_returns() {
         !observed.old_snapshot_alive,
         "quota kept the old runtime snapshot"
     );
-    assert!(!observed.old_inventory_alive, "quota kept the old tool inventory");
+    assert!(
+        !observed.old_inventory_alive,
+        "quota kept the old tool inventory"
+    );
 }
 
 #[tokio::test]

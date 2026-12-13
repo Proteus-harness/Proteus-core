@@ -46,10 +46,7 @@ fn fingerprint_matches_compact_json_across_buffer_boundaries() {
 }
 
 // Do not use reference processes here: none of the selected slots needs one.
-async fn isolated_observation_fixture(
-    workspace: &Path,
-    path: &Path,
-) -> (AppServerHandle, String) {
+async fn isolated_observation_fixture(workspace: &Path, path: &Path) -> (AppServerHandle, String) {
     let config = AppConfig {
         active_provider: None,
         ..AppConfig::default()
@@ -113,7 +110,10 @@ async fn dropped_session_is_not_owned_by_pending_profile_observation() {
     assert!(!second.scanned && !second.refresh_attempted);
     assert!(wait_again.await.is_err(), "an ownerless watcher read again");
     assert!(owner.upgrade().is_none());
-    assert!(!retained_during_read, "profile observation held the closed session");
+    assert!(
+        !retained_during_read,
+        "profile observation held the closed session"
+    );
 }
 
 #[tokio::test]
@@ -133,7 +133,11 @@ async fn controlled_profile_observation_keeps_error_and_recovery_debounced() {
             std::fs::write(&path, &original).unwrap();
         }
         let (done, wait_done) = tokio::sync::oneshot::channel();
-        assert!(ticks.send(polling::Poll::controlled(now, false, done)).is_ok());
+        assert!(
+            ticks
+                .send(polling::Poll::controlled(now, false, done))
+                .is_ok()
+        );
         now += Duration::from_secs(4);
         let report = tokio::time::timeout(Duration::from_secs(3), wait_done)
             .await
@@ -141,13 +145,20 @@ async fn controlled_profile_observation_keeps_error_and_recovery_debounced() {
             .unwrap();
         assert!(report.scanned && !report.refresh_attempted);
         assert_eq!(handle.runtime.module_epoch().await, epoch);
-        assert_eq!(handle.profile_error.lock().await.is_some(), (1..=3).contains(&index));
+        assert_eq!(
+            handle.profile_error.lock().await.is_some(),
+            (1..=3).contains(&index)
+        );
 
         let mut notifications = Vec::new();
         while let Ok(event) = events.try_recv() {
             match event {
-                AppServerEvent::ProfileReloadStatus { error } => notifications.push(error.is_some()),
-                AppServerEvent::ModulesReloaded { .. } => panic!("passive read reloaded the runtime"),
+                AppServerEvent::ProfileReloadStatus { error } => {
+                    notifications.push(error.is_some())
+                }
+                AppServerEvent::ModulesReloaded { .. } => {
+                    panic!("passive read reloaded the runtime")
+                }
                 _ => {}
             }
         }

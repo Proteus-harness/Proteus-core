@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use proteus_module_protocol::{ProcessExportBinding, v3::NoAsyncHostRequests};
+use proteus_module_protocol::{ProcessExportBinding, v1::NoAsyncHostRequests};
 use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
 use tokio::{
@@ -482,7 +482,7 @@ async fn bool_wait_returns_each_false_observation_to_the_outer_select() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn token_cancel_grace_preserves_uncanceled_sibling_component_loss() {
-    use proteus_module_protocol::v3::ComponentFailure;
+    use proteus_module_protocol::v1::ComponentFailure;
 
     let workspace = tempfile::tempdir().unwrap();
     let client = client(workspace.path(), json!({}));

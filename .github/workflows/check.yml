@@ -46,15 +46,15 @@ jobs:
           bwrap --unshare-all --die-with-parent --ro-bind / / --proc /proc --dev /dev -- /usr/bin/true
       - name: Install pinned Rust toolchain
         run: |
-          rustup toolchain install 1.95.0 --profile minimal --component rustfmt
-          rustup default 1.95.0
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+          rustup default 1.100.1
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: deps-${{ runner.os }}-${{ runner.arch }}-rust1.95-node22-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: deps-${{ runner.os }}-${{ runner.arch }}-rust1.95-node22-
+          key: deps-${{ runner.os }}-${{ runner.arch }}-rust1.100-node22-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: deps-${{ runner.os }}-${{ runner.arch }}-rust1.100-node22-
       - name: Formatting
         run: cargo fmt --all -- --check
       - name: Test runner feature selection

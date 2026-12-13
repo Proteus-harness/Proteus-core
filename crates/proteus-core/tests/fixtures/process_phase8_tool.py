@@ -18,14 +18,14 @@ POLICY_MODULE_ID = "phase8-allow-all"
 TOOL_EXPORT = {
     "slot": "tool",
     "module_id": TOOL_MODULE_ID,
-    "contract_version": "v7",
+    "contract_version": "v1",
     "composition": "ordered_many",
     "module_features": [], "config_schema": None,
 }
 POLICY_EXPORT = {
     "slot": "policy",
     "module_id": POLICY_MODULE_ID,
-    "contract_version": "v2",
+    "contract_version": "v1",
     "composition": "select_one",
     "module_features": [], "config_schema": None,
 }
@@ -34,8 +34,8 @@ POLICY_EXPORT = {
 def initialize(params):
     exports = params.get("exports")
     expected = {
-        ("tool", TOOL_MODULE_ID, "v7", "ordered_many"),
-        ("policy", POLICY_MODULE_ID, "v2", "select_one"),
+        ("tool", TOOL_MODULE_ID, "v1", "ordered_many"),
+        ("policy", POLICY_MODULE_ID, "v1", "select_one"),
     }
     actual = {
         (

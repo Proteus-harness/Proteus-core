@@ -266,7 +266,7 @@ impl LoopState {
         if request.bootstrap && (self.runtime_started || !self.pending.is_empty()) {
             request.ack.send(Err(ComponentBrokerError::new(
                 ComponentBrokerErrorKind::BootstrapClosed,
-                "component-v3 bootstrap is closed after runtime traffic starts",
+                "component-v1 bootstrap is closed after runtime traffic starts",
             )));
             return;
         }
@@ -326,7 +326,7 @@ impl LoopState {
                 {
                     request.ack.send(Err(ComponentBrokerError::new(
                         ComponentBrokerErrorKind::Admission,
-                        "component-v3 nested admission capacity is exhausted",
+                        "component-v1 nested admission capacity is exhausted",
                     )));
                     return;
                 }
@@ -349,7 +349,7 @@ impl LoopState {
                     request.ack.send(Err(ComponentBrokerError::new(
                         ComponentBrokerErrorKind::Admission,
                         format!(
-                            "component-v3 root pending capacity exhausted: max {}",
+                            "component-v1 root pending capacity exhausted: max {}",
                             self.options.max_pending_roots
                         ),
                     )));
@@ -387,7 +387,7 @@ impl LoopState {
             Err(error) => {
                 request.ack.send(Err(ComponentBrokerError::new(
                     ComponentBrokerErrorKind::RuntimeUnavailable,
-                    format!("component-v3 worker startup failed; next call may retry: {error:#}"),
+                    format!("component-v1 worker startup failed; next call may retry: {error:#}"),
                 )));
                 return;
             }

@@ -1,4 +1,4 @@
-"""Exercise workflow/v23 using execution capabilities without conversation state."""
+"""Exercise workflow/v1 using execution capabilities without conversation state."""
 import json
 import sys
 import uuid
@@ -10,12 +10,12 @@ from component_runtime import HostError, ProtocolError, run_component
 def initialize(params):
     exports = []
     for export in params["exports"]:
-        if (export["slot"], export["contract_version"], export["composition"]) != ("workflow", "v23", "select_one"):
-            raise ProtocolError("expected workflow/v23")
+        if (export["slot"], export["contract_version"], export["composition"]) != ("workflow", "v1", "select_one"):
+            raise ProtocolError("expected workflow/v1")
         exports.append({key: export[key] for key in ("slot", "module_id", "contract_version", "composition")})
         exports[-1]["module_features"] = []
         exports[-1]["config_schema"] = None
-    return {"protocol_version": "v3", "component_id": params["component_id"], "exports": exports}
+    return {"protocol_version": "proteus.component/v1", "component_id": params["component_id"], "exports": exports}
 
 
 def invoke(context, method, params):

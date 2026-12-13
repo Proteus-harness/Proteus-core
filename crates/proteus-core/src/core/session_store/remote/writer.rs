@@ -9,7 +9,7 @@ use proteus_contracts::{
     domain::new_record_id,
     storage::journal::{HistoryMutated, HistoryMutationKind, JournalEntry, JournalRecord},
 };
-use proteus_module_protocol::v3::ComponentFailure;
+use proteus_module_protocol::v1::ComponentFailure;
 use std::collections::HashMap;
 
 use crate::process_adapters::{ProcessInvocationError, ProcessInvocationFailure};

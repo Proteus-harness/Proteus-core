@@ -109,13 +109,8 @@ async fn cold_first_send_reuses_the_display_refresh_as_its_projection_base() {
         pause: Mutex::new(Some((entered, paused))),
         display_opens: AtomicUsize::new(0),
     });
-    let store = SessionStore::new(
-        storage.clone(),
-        root.path(),
-        cwd.path(),
-        new_session_id(),
-    )
-    .unwrap();
+    let store =
+        SessionStore::new(storage.clone(), root.path(), cwd.path(), new_session_id()).unwrap();
     store
         .append_history(
             new_thread_id(),
@@ -197,7 +192,10 @@ async fn next_input_is_acknowledged_while_the_previous_display_is_still_saving()
 
     let started = std::time::Instant::now();
     let next = start(&server, "next", "next input").await;
-    eprintln!("next admission during paused display: {:?}", started.elapsed());
+    eprintln!(
+        "next admission during paused display: {:?}",
+        started.elapsed()
+    );
     let snapshot = server.events.session_snapshot().unwrap();
     assert_eq!(snapshot.transcript.last().unwrap().text, "next input");
     assert_eq!(snapshot.execution.active.unwrap().run_id, "next");

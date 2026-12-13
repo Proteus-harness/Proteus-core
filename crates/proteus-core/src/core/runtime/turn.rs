@@ -106,7 +106,8 @@ impl AgentRuntime {
         capture_display: bool,
     ) -> Result<ReservedRunCompletion> {
         let completion = self
-            .run_reserved_completion_notifying(reserved, cancellation, capture_display, |_| async {})
+            .run_reserved_completion_notifying(reserved, cancellation, capture_display, |_| async {
+            })
             .await?;
         if capture_display {
             self.finish_run_display().await;

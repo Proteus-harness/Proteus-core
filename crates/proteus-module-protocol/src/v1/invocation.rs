@@ -27,7 +27,7 @@ const CONTROL_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 pub type HostRequestFuture =
     Pin<Box<dyn Future<Output = Result<Value, ProcessModuleRpcError>> + Send + 'static>>;
 
-/// Async, invocation-scoped host capability dispatcher for wire v3.
+/// Async, invocation-scoped host capability dispatcher for wire v1.
 pub trait AsyncHostRequestDispatcher: Send + Sync + 'static {
     fn dispatch(&self, request: ComponentHostRequest) -> HostRequestFuture;
 }

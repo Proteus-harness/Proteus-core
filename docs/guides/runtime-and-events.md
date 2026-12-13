@@ -29,10 +29,9 @@ cargo run --bin proteus -- --auto apply patch
 cargo run --bin proteus -- --permission-mode normal summarize project
 ```
 
-Диагностика окружения без запуска turn'а:
+Проверка окружения без обращения к модели
 
 ```bash
-cargo run --bin proteus -- init coding
 cargo run --bin proteus -- doctor
 ```
 
@@ -40,10 +39,11 @@ cargo run --bin proteus -- doctor
 
 ```bash
 cargo run --bin proteus -- --config codex replay prompt \
-  "/path/to/session-dir-or-journal.jsonl" \
+  "/path/to/session-dir" \
   [--exchange-id <id>] [--allow-hosted-tools] [--json]
 ```
 
+При повторном запуске `init` может перезаписать текущий профиль.
 `init [coding|codex|full|safe]` создаёт TOML profile в default config file
 (`~/.config/Proteus-harness/configs/config.toml`) или в путь, переданный через
 `--config` (явный `.json` получает JSON). Если `--config <name>` передан как bare name, init пишет строгий
@@ -385,7 +385,7 @@ history сохраняют раздельные commentary/final items. Клие
 
 ## Хуки Выполнения
 
-Opt-in `modules.hooks` задаёт упорядоченную цепочку process exports `hook/v8`.
+Opt-in `modules.hooks` задаёт упорядоченную цепочку process exports `hook/v1`.
 Core вызывает её в восьми точках: `turn_started`, `before_tool_selection`,
 `before_context`, `before_model`,
 `before_tool`, `after_tool`, `before_stop`, `turn_settled`. Это общая execution boundary: model/tool hooks
@@ -460,10 +460,10 @@ Hook traces доступны через [`GET /analysis`](inspect.md#анали�
 
 ## Файлы Сессии И Durable Snapshots
 
-Если runtime запущен с config path, рядом с config root создаётся дерево
-`sessions/<workspace>/<session>/` (подробно про layout, resume и lifecycle —
-раздел «Session Store» ниже). Source of truth — `journal.jsonl`, где одна
-строка является строгим record schema v21 с `record_id`, монотонным
+При выбранном [хранилище чатов](configuration.md#хранение-сессий)
+и профиле на диске Core записывает ход через модуль `session_storage`.
+[Каталог сессии](#session-store) содержит данные чата. Устройство журнала
+на диске определяет модуль. В контракте каждая запись содержит `record_id`, монотонный
 `session_seq`, timestamp, mandatory session id, optional execution/thread/turn
 ids, `kind` и payload. `TurnOpened`, context, model и tool facts требуют
 `ExecutionId`; history/settlement остаются chat facts без execution owner.
@@ -486,21 +486,14 @@ terminal system message `AppServer <status>: ...` (`AppServer error: ...`,
 эта запись не проецируется поверх in-memory progress, поэтому live event и
 durable readback не создают две одинаковые ошибки.
 
-Payload до 256 KiB хранится inline. Более крупный JSON до 64 MiB выносится в
-`blobs/<sha256>.json`; при чтении проверяются путь, размер и SHA-256. Оборванная
-последняя JSONL-строка отбрасывается и удаляется перед следующим append, а
-corruption в середине файла завершает load ошибкой. Sensitive JSON keys
-редактируются до записи.
+Хранилище отвечает за размещение крупных данных и проверку их целостности.
+Перед записью Core скрывает значения чувствительных полей JSON.
 
-`config_snapshot.json` — последний turn/persist snapshot resolved runtime
-config для этой сессии. Текущая `schema_version = 8`; неизвестные и старые
-формы отвергаются без compatibility reader-а. `active_provider`, если задан,
-содержит id точного профиля из `providers`.
-При его отсутствии сборка не создаёт model adapter; обращение к модели
-завершается явной ошибкой. Наличие невыбранных provider profiles само по себе
-не включает модель.
-Snapshot перезаписывается при открытии существующей сессии и при принятии user
-message. В snapshot входят profile name, active provider, актуальные model/ref
+Снимок настроек сессии содержит разрешённые значения на момент выполнения.
+Его схема независима от [версии файла профиля](configuration.md#формат-файла).
+Само наличие каталога моделей не включает модель без сделанного выбора.
+
+В snapshot входят profile name, active provider, актуальные model/ref
 и reasoning config, выбранные module ids, список зарегистрированных tools с
 source/spec, `agent_control_surface`, default permission mode и
 `approval_available` — фактическая возможность transport запросить approval.
@@ -1430,7 +1423,7 @@ settlement отображается как `error`.
 Shutdown закрывает admission и ждёт завершения runtime; удаление session
 выполняется после этого, чтобы поздний settlement не восстановил удалённые файлы.
 Resume и удаление сериализуются по каноническому пути одной session, включая
-ещё не созданный каталог и путь к её `journal.jsonl`. Ожидание settlement
+ещё не созданный каталог. Ожидание settlement
 этой session не блокирует создание, resume или удаление других sessions.
 Принятая операция удаления принадлежит серверу: отключение её HTTP-клиента
 не прерывает settlement и не освобождает путь до окончания удаления данных.
@@ -1480,47 +1473,33 @@ edit, delete, delivery, follow-up и очистку при отмене. `/pendi
 
 ## Session Store
 
-Если runtime знает путь пользовательского конфига, он создаёт session store
-рядом с config home (состав файлов внутри session directory — раздел «Файлы
-Сессии И Durable Snapshots» выше). Для default layout
-`~/.config/Proteus-harness/configs/config.toml` session store живёт в
-`~/.config/Proteus-harness/sessions`. Пустой старт app-server не создаёт session
-directory: она материализуется при первом canonical record (`turn_opened`).
-Поэтому repeated refresh/start UI не засоряет список пустыми sessions.
+Для сохранения чатов нужен профиль на диске и выбранный
+[модуль хранения](configuration.md#хранение-сессий). У штатной установки
+с профилем `~/.config/Proteus-harness/configs/config.toml` каталог сессий
+находится в `~/.config/Proteus-harness/sessions/`. Первый ход создаёт запись
+на диске. Запуск с пустым чатом не заполняет каталог черновиками.
 
 ```text
-<config-dir>/sessions/<encoded-workspace>/<10-digit-id>/session.json
-<config-dir>/sessions/<encoded-workspace>/<10-digit-id>/journal.jsonl
-<config-dir>/sessions/<encoded-workspace>/.<10-digit-id>.write.lock
-<config-dir>/sessions/<encoded-workspace>/<10-digit-id>/config_snapshot.json
-<config-dir>/sessions/<encoded-workspace>/<10-digit-id>/blobs/<sha256>.json
+<config-root>/sessions/<encoded-workspace>/<10-digit-id>/session.json
+<config-root>/sessions/<encoded-workspace>/<10-digit-id>/.conversation/
 ```
 
-`.<10-digit-id>.write.lock` — постоянный lock-файл рядом с каталогом сессии,
-а не признак живого owner сам по себе. При первой записи process берёт на нём
-exclusive advisory lock до материализации session directory и держит до конца
-writer lifetime; конкурентный writer той же session отказывает до изменения
-её файлов. `SessionStore` одной canonical session разделяют writer; реестр хранит
-только слабые ссылки. После закрытия последнего store и завершения всех
-допущенных blocking-транзакций освобождаются проверенная history и lock.
-Повторное открытие во время уничтожения прежнего writer ждёт освобождения
-его lock; другие sessions этим ожиданием не задерживаются. Отмена ожидающего
-caller не обрывает commit/rollback и не передаёт writer новому store раньше времени.
-ОС также освобождает владение при закрытии process, включая crash/kill, после
-чего другой writer может продолжить с проверенного cold state. Обычные
-`history`, inspect и replay lock не берут и файл не удаляют.
+Модуль `conversation` управляет содержимым `.conversation`, метаданными,
+кешами и блокировками. Наличие файла блокировки само по себе не означает,
+что сейчас кто-то пишет в сессию. Владелец записи удерживает исключительное
+право на изменение данных. При удалении открытой сессии сервер сначала
+запрещает новые операции и дожидается завершения принятых.
 
-Удаление собственной live session сначала закрывает admission и ждёт settlement,
-затем выводит прежний writer из обращения и удерживает его OS lease до физического
-удаления каталога. Оставшиеся handles этого writer больше не могут читать его
-write-state или писать и заново создавать сессию. Постоянный lock-файл остаётся
-снаружи каталога; удаление по одному пути не заимствует lease другого runtime.
-
-Пример:
+Для продолжения работы передайте `session_dir` из `GET /sessions`.
+Например, для проекта `/home/alice/game` каталог может выглядеть так.
 
 ```text
-/home/alice/.config/Proteus-harness/sessions/home|alice|game/1234567890/journal.jsonl
+/home/alice/.config/Proteus-harness/sessions/home|alice|game/1234567890/
 ```
+
+Штатный модуль не открывает и не конвертирует старые `journal.jsonl`
+или `journal.sqlite`. Перенос профиля не переносит эти чаты.
+[Журнал событий](#event-log) служит для диагностики.
 
 `encoded-workspace` строится из canonical path рабочего каталога:
 
@@ -1530,137 +1509,19 @@ write-state или писать и заново создавать сессию.
   percent-escape последовательностями (`моя игра` → `моя%20игра`);
 - корневой workspace `/` кодируется как `%2F`.
 
-Имя самой session directory не дублирует имя workspace и дату: workspace уже
-находится в parent directory, а время создания/изменения берётся из metadata
-файловой системы. Новая session получает 10-значный numeric basename,
-детерминированный из внутреннего UUID; полный `SessionId` сохраняется в
-`session.json` schema v4 вместе с `journal_schema_version = 21`. Перед записью runtime
-проверяет metadata, поэтому коллизия коротких имён завершается ошибкой и не
-смешивает histories.
+Имя каталога сессии состоит из десяти цифр, полный идентификатор
+хранится в `session.json`. При открытии модуль проверяет принадлежность
+сессии рабочему каталогу и согласованность метаданных. Чтение списка
+не переписывает несовместимые записи и не обновляет номера схем.
 
-Reader принимает только basename из 10 ASCII-цифр с обязательным
-`session.json` schema v4 и journal schema v21. UUID-basename directories,
-прежние session/journal schemas и неизвестные wire/storage формы
-отвергаются явно: pre-release cutover не содержит legacy decoder или dual-read.
-Обычный каталог и автоматический выбор последней session пропускают
-несовместимые или нечитаемые отдельные сессии, записывая причину в диагностический
-лог. Ошибки доступа к самому каталогу остаются явными. Такие session directories
-не показываются в обычном
-списке, остаются на диске без изменений и не блокируют создание новой session.
-Удалять или вручную перемещать историю при смене схемы не требуется.
-Непосредственное чтение журнала, audit и replay сохраняют полную строгую проверку;
-каталог не конвертирует records и не переписывает номера версий.
+### Чтение сохранённого чата
 
-На Unix обычный каталог хранит ограниченный кеш сводок в памяти процесса.
-Повторный просмотр неизменённых сессий проверяет metadata файлов вместо
-повторного чтения JSONL и восстановления всей истории. Изменение `session.json`,
-журнала или blob-файлов меняет версию источника; проверяются размер, inode, mtime и
-ctime с наносекундами. Изменившийся во время строгого чтения снимок не кешируется.
-Кеш ограничен 512 сессиями и 8192 файловыми отметками; каталоги с более чем
-256 blob-файлами обходят memory cache. Ошибки не кешируются. Workspace проверяется
-и при попадании в кеш. HTTP выполняет чтение каталога через blocking pool,
-не занимая поток async-обработчика файловым I/O.
-В session directory дополнительно сохраняются `.read-summary.sqlite` и
-`.read-view.sqlite`. Сводка, расход, context statistics, canonical conversation,
-UI transcript и model-context observations читаются независимо. Сообщения и
-observations хранятся отдельными строками с ключом позиции и SHA-256 payload;
-чтение одной страницы не декодирует остальные сообщения. Каждая запись
-ограничена 64 MiB; fingerprint допускает до 8192 blob-файлов источника.
-SQLite page cache ограничен 2 MiB на открытое соединение, mmap отключён.
-Индекс содержит версию формата, journal schema и общую версию источника.
-
-Это атомарно заменяемые read snapshots: сборка идёт транзакцией во временный
-SQLite-файл с правами 0600, `journal_mode=DELETE` и `synchronous=FULL`, затем
-файл устанавливается через rename после повторной проверки источника.
-Постоянные WAL/SHM для такого индекса не нужны. Это отличается от append-writer
-из эксперимента SQLite/Turso. Повреждённый индекс пересобирается из журнала;
-производные файлы можно удалить. Старые JSON read-cache не читаются.
-Schema и содержимое канонического журнала не меняются. Версию read-cache нужно
-увеличивать при изменении смысла проекции, даже без изменения DTO.
-
-При совпадении версии app-server resume сразу использует сохранённые данные.
-При расхождении он показывает последнее корректно сохранённое содержимое,
-а проверку и обновление выполняет в фоне, публикуя replacement session snapshot.
-Устаревшая сводка не помечается актуальной в memory cache. Фоновое обновление
-не захватывает writer lease и не затирает завершившийся за это время новый turn.
-Сводки закрытых сессий обновляет дедуплицированная очередь: до двух workers и
-128 ожидающих задач. После сохранения клиент получает глобальное SSE-событие
-`session_catalog_updated` и перечитывает список. Устаревшая пустая проекция
-не исключает последнюю сессию из автозагрузки: другой клиент мог её наполнить.
-Успешная очистка и завершение turn сохраняют новую проекцию сразу.
-Повреждённый или несовместимый кеш отбрасывается с переходом к строгой проекции.
-На платформах без Unix fingerprint сохраняется прямое строгое чтение.
-
-Полная SQLite-проекция обновляет только изменённые строки и удаляет лишний суффикс.
-В этом пути неизменённые строки проверяются по содержимому и checksum без нового
-Rust payload-буфера; полный обход и хеширование сохраняются. Повреждённая база или
-длительный reader приводят к атомарной замене проекции. Постоянный disposable
-`.read-view.lock` согласует обновление и замену: открытие reader фиксирует
-поколение под shared lock, replacement использует exclusive lock. Поэтому
-очистка rollback journal после сбоя не открывает читателю смешанное поколение.
-
-При завершении turn app-server дополнительно использует инкрементальный путь.
-Вместе со строками сохраняется checkpoint проекции: точная граница complete
-prefix JSONL, последний `session_seq`, SHA-256 префикса и привязка к header
-сохранённого поколения. Следующее обновление сначала полностью и строго
-проверяет канонический журнал, включая все старые blobs. Только после этого
-renderer проверяет независимость новых фактов от сохранённого transcript.
-Для обычного нового turn и workflow checkpoint без compaction допускается
-добавление строк: сохранённая canonical history должна остаться точным
-префиксом checkpoint. Её сообщения сверяются потоковыми SHA-256, взятыми из
-валидатора на прежней границе; повторённый префикс не рендерится заново.
-Его parts должны быть уже явно зафиксированы прежними `HistoryMutated.messages`:
-первый явный commit неявно захваченного tool result требует полной проекции,
-поскольку способен сделать видимым более ранний model response.
-Старые display rows не декодируются и не сериализуются целиком. Обновлённые
-conversation/transcript rows, usage/context, header и новый cursor публикуются
-одной SQLite-транзакцией с повторной проверкой источника и поколения.
-
-Поздняя ссылка на старый message/part/call/turn, citation, replacement,
-compaction, неподходящий checkpoint или отказ публикации используют полную
-проверенную проекцию. При отказе кеша результат остаётся доступен из памяти.
-Отметки времени, visibility и tool lifecycle сохраняют прежний смысл; SQLite
-не разрешает восстановление execution state. Этот путь сокращает display work,
-но не обещает O(хвост) всей операции: строгая проверка, временные индексы
-идентичностей, usage и context statistics по-прежнему зависят от истории.
-
-При построении transcript строки до последнего видимого `Replace` без compaction
-не восстанавливаются: эта запись полностью сбрасывает display rows и dedup state.
-`Replace` текущего live turn не является такой границей, а compaction сохраняет
-прежнюю display history. Проверка журнала, root/tool visibility, final results и
-первые даты message/part/call по-прежнему охватывают все records, включая пропущенный
-render-префикс. Это сокращение replay после очистки/замены, не incremental disk
-recovery и не новый источник истины; при отсутствии границы replay начинается с нуля.
-После такой границы индекс дат удерживает только message/part identities исходных
-сообщений replay-суффикса; первые даты по-прежнему ищутся во всём журнале. Call dates
-остаются глобальными, в том числе при совпадении id с hosted card. Отдельной полной
-копии wanted identities нет.
-Usage и model context сворачиваются при строгом чтении. После его успеха renderer
-делает несколько проходов по тому же префиксу: сохраняет compact visibility/date
-indexes, затем строит строки. Каждый payload освобождается до следующей записи;
-raw records всего журнала одновременно не удерживаются. Повторные display-проходы
-не гидратируют hook/request/context payload, не нужные transcript. Canonical history
-перемещается в read model без второй копии. Summary по-прежнему читает workspace
-identity и timestamp файла после rendering. Выходные строки, текущая история,
-validation indexes и одна большая запись остаются реальными затратами памяти;
-это не фиксированный предел RAM и не утверждение об ускорении без замера.
-Каждый повторный проход сверяет SHA-256 зафиксированного JSONL-префикса перед
-успешным завершением; замена файла по path или новый append не расширяют snapshot.
-Ошибка любого прохода не публикует частично построенные строки.
-История, состоящая только из history mutations и открытия/завершения ходов,
-рендерится за два прохода, если нет видимого hard reset или hosted activity.
-Остальные журналы сохраняют общий путь. Индекс подтверждённых частей строится
-только при наличии model response с частями после границы replay; при этом
-подтверждения по-прежнему ищутся во всём зафиксированном префиксе.
-
-Внутри одного rendering временный lookup `call_id -> последняя строка` обновляется
-при добавлении каждой tool/hosted card и сбрасывается вместе с display rows.
-Поздний result и resolution находят карточку без обратного прохода по всем строкам;
-при повторном id обновляется последняя карточка, как и прежде. Lookup не хранится
-в session/cache, не меняет timestamp и не подменяет поиск карточки для citation:
-тот по-прежнему учитывает актуальные `name` и `metadata.provider_hosted`.
-Дополнительная память пропорциональна числу различных tool id текущего rendering;
-это не incremental projection между чтениями и не измеренный runtime-выигрыш.
+Core получает снимок и страницы истории через
+[контракт хранилища](../architecture/process-module-architecture.md).
+Пока клиент читает страницы одной ревизии, новые сообщения не должны
+подменять уже запрошенную часть истории. Кеши ленты, расхода и контекста
+можно перестроить из исходных записей. Они не дают права продолжать
+исполнение с непроверенными данными.
 
 Холодные HTTP `/history`, `/conversation`, `/context` и `/usage` используют
 одну свежую read-проекцию, не создавая runtime сессии и не получая writer lease.
@@ -1760,7 +1621,7 @@ turn, пока её индекс не заменён. Полный `/history` с
 snapshot/revision; периодический опрос не требуется. Отсутствующее/пустое `name`,
 control characters и некорректные query parameters возвращают HTTP 400.
 
-Открытие сохранённой app-server session читает из SQLite только metadata, usage
+При открытии сохранённой сессии сервер запрашивает у хранилища метаданные, расход
 и последнюю страницу transcript. Canonical conversation и model context не
 материализуются в idle runtime. Читатели актуальной conversation и полного
 read model отклоняют уже устаревшую generation до декодирования payload;
@@ -1905,7 +1766,7 @@ compactions должна завершаться сохранённым conversat
 resume используют сокращённое представление. Runtime атомарно заменяет историю
 этим snapshot-ом и затем дописывает `new_messages`.
 
-`workflow/v23` также позволяет вернуть `WorkflowFailure` с накопленным history
+`workflow/v1` также позволяет вернуть `WorkflowFailure` с накопленным history
 update. Core проверяет и сохраняет его до settlement со статусом `Error`.
 `coding.codex_loop` использует этот путь: если tool завершился, а следующий
 model call упал, новый turn получает прежний call/result и после перезапуска
@@ -1991,8 +1852,8 @@ call с `execution_call` с тем же id. Например, Codex-loop про�
 `SessionId` и `ThreadId` по умолчанию создаются при построении `AgentRuntime`.
 Builder умеет принять existing ids через `with_session_ids` или открыть
 существующую session directory через `resume_from_session_dir`. При resume
-runtime восстанавливает cwd из имени parent workspace directory, fold-ит
-`journal.jsonl` в in-memory history и следующие turns добавляют новые records.
+runtime восстанавливает рабочий каталог и историю через модуль хранения.
+Следующие ходы записываются в ту же сессию.
 
 Во внешнем UI resume picker является app-client командой, а не visual-layer
 логикой. HTTP app-server отдаёт список sessions через `GET /sessions`,
@@ -2012,17 +1873,9 @@ SSE до отправки первого сообщения. Первый turn �
 сессию, после чего она доступна в каталоге `/sessions`.
 Глобальный CLI `--new-session` одинаково выбирает новую сессию для HTTP и
 stdio; сочетание с явным `--resume-session` отклоняется.
-Клиент может читать директории из
-`<config-root>/sessions/<encoded-workspace>/`, фильтровать список по
-conversation title/branch/session id и затем перезапускать или переподключать
-transport с `--resume-session <session-dir>`. Runtime вызывает
-`resume_from_session_dir`, валидирует весь journal и продолжает append в эту же
-session directory. Путь прямо к `journal.jsonl` трактуется как указание на
-parent session directory.
-
-CLI тоже принимает `--resume-session <session-dir-or-journal.jsonl>` для
-single-turn и interactive mode; это тот же runtime builder path, без отдельной
-client-side slash-команды.
+В CLI параметр `--resume-session <session-dir>` работает и с разовым
+запросом, и в интерактивном режиме. Используйте путь к каталогу сессии
+целиком. Если в пути есть `|` или пробелы, заключите его в кавычки.
 
 Каждый исходный `run()` создаёт новый `TurnId`; автоматический follow-up из
 очереди получает следующий `TurnId` той же root-цепочки. Каждый такой Turn
@@ -2035,20 +1888,13 @@ HTTP app-server может вести их turns параллельно без �
 session directory. Для ещё не созданного каталога нормализуется ближайший
 существующий предок и оставшийся путь; опубликованный путь сразу абсолютный
 и не меняется после первой записи. Read-only lookup не создаёт каталоги.
-Это убирает ситуации, где один и тот же `journal.jsonl`
-открыт через разные path spellings и два runtime handles параллельно пишут в
-один journal без общего lock.
-
-При обычном построении runtime новая session directory создаётся заново, если
-session store подключён. Для восстановления нужно явно передать путь к старой
-session directory.
+Так разные написания пути приводят к одной блокировке сессии.
 
 ## Prompt Replay
 
 Команда `replay prompt` открывает session тем же строгим reader-ом, что resume
 и `eval report`, валидирует весь journal и извлекает сохранённый
-`model_request_recorded` после `RequestShaper`. Путь может указывать на session
-directory или прямо на `journal.jsonl`.
+`model_request_recorded` после `RequestShaper`. Укажите путь к каталогу сессии.
 
 Правило выбора fail-closed: явный `--exchange-id` должен существовать и иметь
 terminal `model_response_recorded`; без id разрешён только journal с одним

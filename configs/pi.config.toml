@@ -1,4 +1,5 @@
 # Pi 1.5.2: штатные поведенческие слоты; модель независимо подключена через OpenCode Go.
+schema_version = 1
 model = "cheap"
 
 [models.cheap]

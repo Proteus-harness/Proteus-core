@@ -961,9 +961,8 @@ durable process isolation boundary. Внешний `workdir` допустим т
 Первый режим задаётся явно в `components.<id>.sandbox`: `mode = "restricted"`,
 `read_only`, `read_write`, `network` и optional `read_executable` (по умолчанию
 `false`). Без настройки используется `trusted`; default и `codex` сохраняют
-доверенный запуск. Отдельный рабочий `restricted` ограничивает шесть выбранных
-процессов; его состав и trusted остаток описаны в
-[configuration.md](configuration.md#рабочий-linux-профиль-restricted).
+доверенный запуск. [Тестовая сборка Restricted](configuration.md#тестовая-сборка-restricted)
+ограничивает шесть процессов. Для запуска укажите путь к `configs/fixtures/restricted.toml`.
 Полная форма и пример общей launch policy — в
 [configuration.md](configuration.md#ограниченный-запуск-под-linux).
 

@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use proteus_module_protocol::{
     ProcessComponentBinding, ProcessExportBinding,
-    v3::{
+    v1::{
         COMPONENT_MAX_FRAME_BYTES_ENV, ComponentBroker, ComponentBrokerOptions,
         ComponentTransportConfig,
     },
@@ -701,7 +701,7 @@ mod tests {
         use crate::contracts::ProcessModuleComposition;
         use proteus_module_protocol::{
             ProcessContractAuthority,
-            v3::{ComponentBrokerErrorKind, InvocationTerminal},
+            v1::{ComponentBrokerErrorKind, InvocationTerminal},
         };
         use serde_json::json;
 

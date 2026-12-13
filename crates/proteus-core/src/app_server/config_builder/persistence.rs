@@ -135,6 +135,9 @@ pub(super) async fn persist_config_builder_with_components(
     } else {
         read_toml_document_or_empty(&physical).await?
     };
+    if let Some(version) = doc.get("schema_version") {
+        AppConfig::check_profile_version(&physical, version.as_integer())?;
+    }
     let mut outer = None;
     if !selection.is_empty() {
         let selected = super::inline_source::take_selected_toml_document(&mut doc, &selection)?;
@@ -305,12 +308,29 @@ pub(super) async fn persist_config_builder_with_components(
             }
         }
     }
-    if let Some(mut source) = outer {
+    let doc = if let Some(mut source) = outer {
         super::inline_source::replace_selected_toml_document(&mut source, &selection, doc)?;
-        atomic_write(&physical, source.to_string().as_bytes()).await?;
+        source
     } else {
-        atomic_write(&physical, doc.to_string().as_bytes()).await?;
+        doc
+    };
+    let mut rendered = doc.to_string();
+    if !doc.contains_key("schema_version") {
+        // A root key must precede any table. Preserve the user's file header.
+        let offset = rendered
+            .split_inclusive('\n')
+            .take_while(|line| {
+                line.ends_with('\n')
+                    && (line.trim().is_empty() || line.trim_start().starts_with('#'))
+            })
+            .map(str::len)
+            .sum();
+        rendered.insert_str(
+            offset,
+            &format!("schema_version = {}\n", AppConfig::PROFILE_SCHEMA_VERSION),
+        );
     }
+    atomic_write(&physical, rendered.as_bytes()).await?;
     Ok(())
 }
 
@@ -348,6 +368,17 @@ async fn persist_json_profile(
         }
         Err(error) => return Err(error.into()),
     };
+    if let Some(version) = document.get("schema_version") {
+        AppConfig::check_profile_version(&physical, version.as_i64())?;
+    } else {
+        document
+            .as_object_mut()
+            .context("config JSON root must be an object")?
+            .insert(
+                "schema_version".into(),
+                AppConfig::PROFILE_SCHEMA_VERSION.into(),
+            );
+    }
     let baseline = source_baseline(path).await?;
     let model_changes = model_source_changes(config, baseline.as_ref(), presets);
     let root = AppConfig::model_edit_target(&mut document, &selection, model_changes.choice)?

@@ -1,4 +1,4 @@
-//! Strict wire v3 and, with the host feature, the process-component broker.
+//! Strict wire v1 and, with the host feature, the process-component broker.
 
 #[cfg(feature = "host")]
 mod broker;

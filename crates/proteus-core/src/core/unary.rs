@@ -12,7 +12,7 @@ use proteus_contracts::{
 use proteus_kernel::ExecutionScope;
 use proteus_module_protocol::{
     ProcessComponentBinding, ProcessContractAuthority, UnaryProcessContract, UnaryProcessFamily,
-    v3::NoAsyncHostRequests,
+    v1::NoAsyncHostRequests,
 };
 
 use super::{AppConfig, RuntimeRegistry};
