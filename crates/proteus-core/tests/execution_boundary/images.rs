@@ -178,18 +178,13 @@ async fn sqlite_compaction_keeps_original_image_through_cold_resume() {
 #[derive(Clone, Copy)]
 enum StorageProfile {
     Ordinary,
-    Previous,
     Conversation,
 }
 
 #[cfg(unix)]
 #[tokio::test]
-#[ignore = "requires PROTEUS_TEST_LEGACY_SESSION_STORAGE_MODULE and the current Conversation module"]
-async fn attachment_retention_negotiates_old_and_conversation_processes() {
-    for backend in ["jsonl", "sqlite"] {
-        verify_cold_compacted_image(backend, StorageProfile::Previous).await;
-        verify_cold_compacted_image(backend, StorageProfile::Conversation).await;
-    }
+async fn stock_conversation_keeps_original_image_through_cold_resume() {
+    verify_cold_compacted_image("conversation", StorageProfile::Conversation).await;
 }
 
 async fn verify_cold_compacted_image(backend: &str, profile: StorageProfile) {
@@ -208,21 +203,9 @@ async fn verify_cold_compacted_image(backend: &str, profile: StorageProfile) {
         .as_object_mut()
         .unwrap()
         .remove("session_storage");
-    let upgraded = matches!(profile, StorageProfile::Previous)
-        .then(|| serde_json::from_value::<AppConfig>(value.clone()).unwrap());
-    match profile {
-        StorageProfile::Ordinary => {
-            #[cfg(unix)]
-            {
-                value["module_config"]["session_storage"] =
-                    json!({(backend):{"new_conversations":false}});
-            }
-        }
-        StorageProfile::Previous => {
-            value["components"]["test-session-storage"]["command"] =
-                json!(std::env::var("PROTEUS_TEST_LEGACY_SESSION_STORAGE_MODULE").unwrap());
-        }
-        StorageProfile::Conversation => {}
+    if matches!(profile, StorageProfile::Conversation) {
+        value["components"]["test-session-storage"]["command"] =
+            json!(std::env::var("PROTEUS_TEST_SESSION_STORAGE_MODULE").unwrap());
     }
     let config: AppConfig = serde_json::from_value(value).unwrap();
     let thread = new_thread_id();
@@ -274,22 +257,7 @@ async fn verify_cold_compacted_image(backend: &str, profile: StorageProfile) {
     assert_eq!(runtime.image_bytes(&image.id).unwrap().0, PNG);
     let session_dir = runtime.session_dir().unwrap().to_path_buf();
     drop(runtime);
-    if upgraded.is_some() {
-        let previous = configured_session_storage(&config, workspace.path()).unwrap();
-        assert!(!previous.supports_attachment_retention());
-        let old = SessionStore::open(previous, session_dir.clone()).unwrap();
-        assert_eq!(
-            old.attachment_retention().await,
-            AttachmentRetention::RetainAll {
-                reason: RetentionHold::Unsupported
-            }
-        );
-        assert_eq!(old.load_messages().unwrap(), working);
-    }
-    // Inspect sessions created by a previous worker with the new one. The
-    // original worker must still be able to resume the very same chat below.
-    let storage =
-        configured_session_storage(upgraded.as_ref().unwrap_or(&config), workspace.path()).unwrap();
+    let storage = configured_session_storage(&config, workspace.path()).unwrap();
     let cold = SessionStore::open(storage.clone(), session_dir.clone()).unwrap();
     let retention = cold.attachment_retention().await;
     let journal = cold.journal_snapshot().unwrap();

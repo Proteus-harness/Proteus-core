@@ -16,7 +16,7 @@ model = "fake-tool-model"
 stream = true
 
 [modules]
-session_storage = "jsonl"
+session_storage = "conversation"
 hooks = ["tool_selection.dynamic", "codex_compact"]
 workflow = "coding.codex_loop"
 context = "simple"
@@ -26,7 +26,7 @@ policy = "allow_all"
 command = "proteus-session-storage-module"
 transport.max_frame_bytes = 134217728
 
-[components.session-storage.exports.session_storage.jsonl]
+[components.session-storage.exports.session_storage.conversation]
 
 # Storage запускается отдельно. Callback-связанные exports собраны в один process.
 # Reference-agent сохраняет общий failure domain для P4 evidence.

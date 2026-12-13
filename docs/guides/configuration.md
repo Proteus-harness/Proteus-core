@@ -695,7 +695,7 @@ child profiles; запуск parent по явному пути не подхва
 
 ```toml
 [modules]
-session_storage = "jsonl"
+session_storage = "conversation"
 workflow = "coding.single_loop"
 context = "repo_aware"
 policy = "ask_write"
@@ -714,19 +714,18 @@ hooks = ["tool_selection.dynamic", "codex_compact"]
 
 ## Хранение Сессий
 
-Для сохранения и открытия чатов конфиг явно выбирает storage export. Основные
-поставляемые профили уже подключают JSONL. В собственный конфиг со старой
-поставки добавьте selection и component при обновлении executable.
+Штатный модуль сохраняет чаты в Conversation. Выберите в профиле его
+единственный экспорт и укажите команду запуска модуля.
 
 ```toml
 [modules]
-session_storage = "jsonl"
+session_storage = "conversation"
 
 [components.session-storage]
 command = "proteus-session-storage-module"
 transport.max_frame_bytes = 134217728
 
-[components.session-storage.exports.session_storage.jsonl]
+[components.session-storage.exports.session_storage.conversation]
 ```
 
 Секция `[modules]` объединяется с уже существующей в файле. Worker должен быть
@@ -735,11 +734,12 @@ transport.max_frame_bytes = 134217728
 components сохраняют собственные бюджеты. По умолчанию экспорт использует
 пустой объект `module_config`.
 
-Для SQLite замените `jsonl` на `sqlite` и в selection, и в имени export.
-JSONL читает существующие `journal.jsonl` schema 21 и `session.json` schema 4.
-SQLite хранит canonical journal в `journal.sqlite` с WAL и `synchronous=FULL`.
-Выбор другого backend требует совместимых с ним сессий или отдельного переноса
-данных. Автоматическая конверсия форматов отсутствует.
+Данные чата находятся в `.conversation`. Журналы старых чатов
+`journal.jsonl` и `journal.sqlite` не открываются и не конвертируются.
+При обновлении своего профиля замените имя экспорта и выбор в
+`modules.session_storage` на `conversation`. Удалите настройки формата
+из `module_config.session_storage`. Сохранение памяти и отчётов
+самостоятельных операций настраивается отдельно.
 
 Без `modules.session_storage` runtime работает с историей в памяти. Для нового
 persistent SessionStore также нужен file-backed config. Операции открытия
@@ -750,33 +750,6 @@ launch descriptor или module config требует открытия ново�
 сохраняет ту же привязку для своего каталога сессий и требует перезапуска после
 её изменения. Настройки модели и tools продолжают применяться через обычный
 reload при прежней storage-привязке.
-
-### Формат новых чатов в Desktop
-
-Если экспорт объявляет логическое поле `new_conversations`, в настройках
-хранилища можно назначить Conversation для новых чатов или вернуться к
-формату профиля. Изменение применяется при следующем запуске HTTP-агента.
-До запуска выбор можно отменить. Открытие ещё одного чата в работающем
-агенте оставляет прежний режим. Сохранённые чаты всегда открываются
-у своего владельца, без автоматического переноса истории и вложений.
-
-Исходное значение задаётся в профиле в
-`module_config.session_storage.<id>.new_conversations` и имеет приоритет
-над значением из схемы модуля. На Unix штатный модуль
-создаёт новые чаты в Conversation. Значение `false` явно выбирает исходный
-JSONL или SQLite для следующих чатов. Прежние версии модуля могут объявлять
-`false` по умолчанию. Desktop сохраняет выбор для HTTP-агента отдельно, в файле
-`.<имя профиля>.proteus-storage-launch` рядом с профилем или
-`.proteus-storage-launch` внутри каталога профиля. Для встроенной роли
-к имени добавляется хеш её пути. Обычные сохранения профиля и запуск
-через stdio по-прежнему используют исходные настройки.
-
-Переопределение действует и при последующих запусках с той же привязкой.
-После смены пути профиля, компонента, экспорта или его параметров
-несовпадающий выбор игнорируется. Повреждённая настройка не мешает
-запуску с исходным форматом. Чтобы восстановить управление, закройте
-агенты этого профиля и перенесите повреждённый файл настройки в резервную
-копию.
 
 ## Process Components И Exports
 

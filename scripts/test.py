@@ -198,7 +198,7 @@ def main(args):
             if not path.is_file():
                 raise SystemExit(f"Missing process fixture: {path}")
             env["PROTEUS_TEST_REFERENCE_MODULE"] = str(path)
-        elif not storage_pair and selected_test not in storage_tests:
+        elif selected_test != "storage_launch":
             env["PROTEUS_TEST_REFERENCE_MODULE"] = build(env=env)
     prepared = time.monotonic()
     print(f"Preparation: {prepared-start:.2f}s", file=sys.stderr, flush=True)

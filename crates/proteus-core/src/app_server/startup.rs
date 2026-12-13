@@ -3,7 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use super::{AgentAppServer, AppServerHandle, storage_launch::StorageLaunch};
+use super::{AgentAppServer, AppServerHandle};
 use crate::core::AppConfig;
 use anyhow::Result;
 
@@ -36,16 +36,16 @@ pub(super) async fn launch_http_selected(
     resume: Option<PathBuf>,
     fresh: bool,
     preferred: Option<PathBuf>,
-) -> Result<(AppServerHandle, PathBuf, Option<Arc<StorageLaunch>>)> {
+) -> Result<(AppServerHandle, PathBuf)> {
     anyhow::ensure!(
         !(fresh && resume.is_some()),
         "fresh session conflicts with explicit resume"
     );
     let config = Arc::new(config);
-    let (storage, launch) = StorageLaunch::start(config.clone(), &cwd, config_path).await?;
+    let storage = super::selected_storage(config.clone(), &cwd).await?;
     let use_session_workspace = |server: AppServerHandle| {
         let workspace = server.cwd.clone();
-        (server, workspace, launch.clone())
+        (server, workspace)
     };
     if let Some(path) = resume {
         // Explicit choices never consult the Desktop hint or its fallback.
@@ -123,7 +123,7 @@ pub(super) async fn launch_http_selected(
             .await?
         }
     };
-    Ok((server, cwd, launch))
+    Ok((server, cwd))
 }
 
 #[cfg(test)]

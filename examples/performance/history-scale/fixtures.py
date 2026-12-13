@@ -44,7 +44,7 @@ def write_json(path, value):
 
 
 def storage_executable(binary, module, storage):
-    candidate = (storage or binary.with_name("proteus-session-storage-module")).resolve(strict=True)
+    candidate = (storage or binary.with_name("proteus-journal-fixture")).resolve(strict=True)
     if not candidate.is_file() or not os.access(candidate, os.X_OK):
         raise ValueError("storage must be an executable file")
     if candidate in (binary, module):

@@ -22,11 +22,9 @@ host callbacks. Он обслуживает записи и чтения по fi
 передают изменения через свои текущие callbacks, а Core фиксирует их через
 выбранный storage service.
 
-Поставляемый `proteus-session-storage-module` предоставляет `jsonl` для
-существующих schema-21 журналов и самостоятельный `sqlite`. Backend выбирается
-явно. При отсутствии `modules.session_storage` persistent SessionStore не
-создаётся. Настройка, перенос старых конфигов и смена формата описаны в
-[configuration.md](../guides/configuration.md#хранение-сессий).
+Штатный `proteus-session-storage-module` предоставляет `conversation`.
+Без выбранного `modules.session_storage` история остаётся в памяти.
+Пример профиля приведён в [configuration.md](../guides/configuration.md#хранение-сессий).
 
 ## Словарь
 
@@ -59,7 +57,7 @@ host callbacks. Он обслуживает записи и чтения по fi
 
 | Слот | Правило выбора | Где выбирается | Процессный контракт | Примеры имён |
 |---|---|---|---|---|
-| `session_storage` | `select_one` | `modules.session_storage` | да, `session_storage/v2` | `jsonl`, `sqlite` |
+| `session_storage` | `select_one` | `modules.session_storage` | да, `session_storage/v2` | `conversation` |
 | `aggregate` | `select_one` | [`app_server.standalone_operations.aggregate`](execution-runtime.md#выбор-вычислителя-и-смена-поколения) | да, `aggregate/v1` | `numbers` |
 | `agent_coordination` | `select_one` | `agent_control.coordinator` | да, `agent_coordination/v1` | `serial_queue` |
 | `domain_observer` | `ordered_many` | `app_server.standalone_operations.observers` по точке | да, `domain_observer/v1` | `audit`, `metrics` |

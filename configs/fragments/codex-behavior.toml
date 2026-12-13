@@ -13,7 +13,7 @@ file = "prompts/codex-default.md"
 priority = 100
 
 [modules]
-session_storage = "jsonl"
+session_storage = "conversation"
 hooks = ["codex_compact"]
 hook_events.codex_compact = ["before_context"]
 workflow = "coding.codex_loop"
@@ -85,6 +85,4 @@ path = ".proteus/events.jsonl"
 command = "proteus-session-storage-module"
 transport.max_frame_bytes = 134217728
 
-[components.session-storage.exports.session_storage.jsonl]
-
-[components.session-storage.exports.session_storage.sqlite]
+[components.session-storage.exports.session_storage.conversation]

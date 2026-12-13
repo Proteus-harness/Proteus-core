@@ -297,28 +297,27 @@ admission, состояния и завершения.
 | Этап | Что проверяем | Где воспроизвести |
 |---|---|---|
 | P1–P3 | Идентификаторы, отмена и приём результата отделены от истории чата. Инструмент можно вызвать вне хода. | `scripts/test.py -p proteus-kernel -p proteus-kernel-contracts` и `scripts/test.py -p proteus-core --test execution_boundary` |
-| P4 | Новый чат наследует формат от модуля. Изменение предпочтения переживает перезапуск. Открытый чат сохраняет владельца. | `scripts/test.py -p proteus-core --test storage_launch --test session_storage_swap` |
+| P4 | Новый чат и повторное открытие используют Conversation. Старые настройки формата не влияют на запуск. | `scripts/test.py -p proteus-core --test storage_launch --test session_storage_swap` |
 | P5 | Хост задаёт [контракт одного метода](../../crates/proteus-module-protocol/src/unary.rs). Подписчики получают новые результаты, повторное чтение не вызывает их снова. | [Тесты смены сборки](../../crates/proteus-core/tests/standalone_operations/generations.rs) и [перенос состояния памяти](https://github.com/Proteus-harness/Proteus-modules/blob/main/tests/test_sqlite_memory_versions.py) |
 | P6 | Потоковый отчёт можно прочитать после остановки вычислителя. Сжатие истории сохраняет исходные вложения. | [Потоки отчётов](../../crates/proteus-core/tests/standalone_operations/reports.rs) и [изображения](../../crates/proteus-core/tests/execution_boundary/images.rs) |
 | P7 | Смена координатора действует на новые задачи. Дочерняя работа может завершиться без своего чата. | [Проверки координатора](../../crates/proteus-core/tests/agent_coordination/detached.rs) |
-| P8–P9 | Замена версии модуля оставляет активные вызовы прежней версии. Проверяем обновление, откат, повторное открытие и продолжение чата в собранной поставке. | [Проверки Desktop](https://github.com/Proteus-harness/Proteus-desktop/blob/main/BUILDING.md#обновление-модуля-во-время-работы) |
+| P8–P9 | Замена версии модуля оставляет активные вызовы прежней версии. Проверяем замену вычислителя, повторное открытие и продолжение чата в собранной поставке. | [Проверки Desktop](https://github.com/Proteus-harness/Proteus-desktop/blob/main/BUILDING.md#обновление-модуля-во-время-работы) |
 
 Дополнительные процессные проверки требуют собранных модулей. В `BIN`
-укажите абсолютный путь к каталогу `bin` поставки. Для проверки вложений
-нужна также версия хранилища без поддержки отчёта об удержании.
+укажите абсолютный путь к каталогу `bin` поставки. Для проверки вложений используйте обычный запуск `execution_boundary`.
 
 ```sh
 PROTEUS_TEST_PRIVATE_RECORD_STORE_MODULE="$BIN/proteus-session-storage-module" \
 PROTEUS_TEST_COORDINATOR_MODULE="$BIN/proteus-small-batches-module" \
 PROTEUS_TEST_SESSION_STORAGE_MODULE="$BIN/proteus-session-storage-module" \
-PROTEUS_TEST_LEGACY_SESSION_STORAGE_MODULE="$OLD_BIN/proteus-session-storage-module" \
 python3 scripts/test.py -p proteus-core --test standalone_operations \
-  --test agent_coordination --test execution_boundary -- --ignored
+  --test agent_coordination -- --ignored
 ```
 
 Границы совместимости остаются явными. Публичные пути типов в
-`proteus-contracts` используют внешние потребители SDK. Старые чаты по-прежнему
-доступны для записи в исходном формате до явного переноса. Отчёт об удержании
+`proteus-contracts` используют внешние потребители SDK. Штатный модуль
+принимает только Conversation. Физические журналы для тестов повреждения
+предоставляет отдельный тестовый процесс. Отчёт об удержании
 вложений не даёт права удалять файлы. Квитанция записи может оставаться у
 клиента вне истории чата.
 

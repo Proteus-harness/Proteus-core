@@ -14,7 +14,7 @@ model = "fake-tool-model"
 stream = true
 
 [modules]
-session_storage = "jsonl"
+session_storage = "conversation"
 hooks = ["tool_selection.dynamic", "codex_compact", "hook.instructions", "hook.output_budget"]
 workflow = "coding.codex_loop"
 context = "simple"
@@ -26,7 +26,7 @@ policy = "allow_all"
 command = "proteus-session-storage-module"
 transport.max_frame_bytes = 134217728
 
-[components.session-storage.exports.session_storage.jsonl]
+[components.session-storage.exports.session_storage.conversation]
 
 [components.coding-workflow]
 command = "proteus-coding-workflow-module"

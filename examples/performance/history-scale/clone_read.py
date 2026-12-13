@@ -439,7 +439,7 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--module", type=Path, required=True)
     parser.add_argument("--storage", type=Path,
-                        help="JSONL worker; defaults to proteus-session-storage-module beside --binary")
+                        help="JSONL worker; defaults to proteus-journal-fixture beside --binary")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--memory-trace", action="store_true")
     parser.add_argument("--idle-seconds", type=float, default=2)

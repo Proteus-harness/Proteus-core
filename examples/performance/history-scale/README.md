@@ -1,5 +1,7 @@
 # История в каждой из десяти сессий: память, запуск и работа peers
 
+Стенд проверяет фиксированный физический корпус JSONL. Нужен отдельный тестовый процесс из Proteus-modules, собранный командой `cargo build -p proteus-reference-module --bin proteus-journal-fixture`. Штатное приложение использует Conversation.
+
 Для журнала из нескольких записей передайте генератору `session_index_fixture`
 параметр `--append-chunk-rows 128`. Без этого параметра он записывает исходную историю одним Append.
 
@@ -107,7 +109,7 @@ python3 examples/performance/history-scale/run.py --help
 python3 examples/performance/history-scale/run.py \
   --mode resume-idle \
   --binary /absolute/before/bin/proteus \
-  --storage /absolute/before/bin/proteus-session-storage-module \
+  --storage /absolute/before/bin/proteus-journal-fixture \
   --module /absolute/before/bin/proteus-reference-module \
   --seeder /absolute/bin/session_index_fixture \
   --fixtures /absolute/performance/shared-history \
@@ -141,7 +143,7 @@ CoW недоступен. Стенд не удаляет и не подчища�
 python3 examples/performance/history-scale/run.py \
   --mode agent-control \
   --binary /absolute/after/bin/proteus \
-  --storage /absolute/after/bin/proteus-session-storage-module \
+  --storage /absolute/after/bin/proteus-journal-fixture \
   --module /absolute/after/bin/proteus-reference-module \
   --seeder /absolute/bin/session_index_fixture \
   --driver /absolute/bin/multiagent_perf \
@@ -161,7 +163,7 @@ python3 examples/performance/history-scale/run.py \
 python3 examples/performance/history-scale/run.py \
   --mode agent-control --model-history-rows 100 \
   --binary /absolute/after/bin/proteus \
-  --storage /absolute/after/bin/proteus-session-storage-module \
+  --storage /absolute/after/bin/proteus-journal-fixture \
   --module /absolute/after/bin/proteus-reference-module \
   --seeder /absolute/new/bin/session_index_fixture \
   --driver /absolute/bin/multiagent_perf \
@@ -176,7 +178,7 @@ python3 examples/performance/history-scale/run.py \
 IDs и digests display/model corpora. Следующие turns закономерно расширяют
 активную историю; дальнейшие автоматические compactions выключены.
 
-Оба стенда Core принимают `--storage /absolute/bin/proteus-session-storage-module`.
+Оба стенда Core принимают `--storage /absolute/bin/proteus-journal-fixture`.
 По умолчанию берётся одноимённый JSONL-воркер рядом с `--binary`.
 Путь проверяется до начала прогона; стенд записывает исходный SHA-256 файла.
 Новые синтетические корпуса сохраняют SHA-256 и путь воркера, создавшего журнал.
@@ -327,7 +329,7 @@ Timeout и memory limit сохраняют partial evidence и завершаю�
 `resume-idle --peers 2` запускает **два** Core. Для двух сессий на одном Core:
 ```sh
 python3 examples/performance/history-scale/sse_detach_probe.py \
-  --core /absolute/bin/proteus --storage /absolute/bin/proteus-session-storage-module \
+  --core /absolute/bin/proteus --storage /absolute/bin/proteus-journal-fixture \
   --reference /absolute/bin/proteus-reference-module --seeder /absolute/bin/session_index_fixture
 ```
 Стенд сам создаёт две временные синтетические истории (100 и 120 сообщений).
@@ -397,7 +399,7 @@ CARGO_BUILD_JOBS=2 cargo build --locked --release -p proteus-core \
 python3 examples/performance/history-scale/run.py \
   --mode resume-idle --memory-trace \
   --binary /absolute/diagnostic/proteus \
-  --storage /absolute/diagnostic/proteus-session-storage-module \
+  --storage /absolute/diagnostic/proteus-journal-fixture \
   --module /absolute/ready/proteus-reference-module \
   --seeder /absolute/diagnostic/session_index_fixture \
   --output /absolute/new-output --fixtures /absolute/new-fixtures \
@@ -442,7 +444,7 @@ runtime на запись. Используется только текущий 
 python3 examples/performance/history-scale/clone_read.py \
   --source-spec /absolute/private-source.json \
   --binary /absolute/diagnostic/proteus \
-  --storage /absolute/diagnostic/proteus-session-storage-module \
+  --storage /absolute/diagnostic/proteus-journal-fixture \
   --module /absolute/ready/proteus-reference-module \
   --output /absolute/new-private-output --memory-trace \
   --idle-seconds 2 --interval .05 --max-pss-mib 3072 --timeout 180

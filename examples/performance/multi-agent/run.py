@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import signal
+import sqlite3
+from contextlib import closing
 import statistics
 import subprocess
 import threading
@@ -33,11 +35,11 @@ stream = true
 workflow = "coding.codex_loop"
 context = "codex_context"
 policy = "allow_all"
-session_storage = "jsonl"
+session_storage = "conversation"
 hooks = ["codex_compact"]
 [components.session-storage]
 command = {json.dumps(str(storage))}
-[components.session-storage.exports.session_storage.jsonl]
+[components.session-storage.exports.session_storage.conversation]
 [components.reference-model]
 command = {command}
 [components.reference-model.exports.model.fake]
@@ -71,17 +73,18 @@ path = ".proteus/events.jsonl"
 
 
 def verified_journals(work, observations, peers, rounds, expected_payload):
-    journals = sorted((work/'config/sessions').rglob('journal.jsonl'))
+    journals = sorted((work/'config/sessions').rglob('conversation.sqlite'))
     assert len(journals) == peers, f'{len(journals)} journals, expected {peers}'
     result, seen_sessions, verified_turns = [], set(), set()
     expected_answer = f'Fake final answer after tool result:\n{expected_payload}'
     for journal in journals:
         original = hashlib.sha256()
         opened, settled, owners = set(), set(), set()
-        with journal.open('rb') as stream:
-            for line in stream:
-                original.update(line)
-                record = json.loads(line)
+        with closing(sqlite3.connect(journal.as_uri() + '?mode=ro', uri=True)) as db:
+            for (blob,) in db.execute('SELECT payload FROM journal ORDER BY sequence'):
+                original.update(blob)
+                record = json.loads(blob[48:])
+                record.update(record.pop('entry'))
                 owner = (record['session_id'], record['thread_id'])
                 owners.add(owner)
                 key = (*owner, record['turn_id'])
@@ -90,11 +93,7 @@ def verified_journals(work, observations, peers, rounds, expected_payload):
                     opened.add(key)
                 elif record['kind'] == 'turn_settled':
                     assert key in opened and key not in settled, 'settlement without one open turn'
-                    # The fixture response is <=128 KiB and the JSONL worker
-                    # stores these bounded settlements inline.
-                    stored = record['payload']
-                    assert stored['storage'] == 'inline', 'expected inline synthetic settlement'
-                    value = stored['value']
+                    value = record['payload']
                     assert value['status'] == 'success' and value['error'] is None
                     assert value['output']['text'] == expected_answer, 'incorrect persisted answer'
                     settled.add(key)
@@ -117,7 +116,11 @@ def verified_journals(work, observations, peers, rounds, expected_payload):
             assert events[-1][1]['output']['text'] == expected_answer, 'incorrect final answer'
         verified_turns.update(settled)
         before = original.hexdigest()
-        assert before == digest(journal), 'verification changed journal bytes'
+        with closing(sqlite3.connect(journal.as_uri() + '?mode=ro', uri=True)) as db:
+            reread = hashlib.sha256()
+            for (blob,) in db.execute('SELECT payload FROM journal ORDER BY sequence'):
+                reread.update(blob)
+            assert before == reread.hexdigest(), 'verification changed journal records'
         result.append(dict(bytes=journal.stat().st_size, sha256=before,
                            settled_turns=len(settled), recorded_round_trips=len(settled)))
     assert verified_turns == observations.keys(), 'runtime turns differ from journal settlements'

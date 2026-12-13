@@ -29,7 +29,7 @@ name = "pi"
 title = "Pi"
 
 [modules]
-session_storage = "jsonl"
+session_storage = "conversation"
 workflow = "pi_loop"
 context = "pi_context"
 policy = "codex_policy"
@@ -84,6 +84,4 @@ path = ".proteus/events.jsonl"
 command = "proteus-session-storage-module"
 transport.max_frame_bytes = 134217728
 
-[components.session-storage.exports.session_storage.jsonl]
-
-[components.session-storage.exports.session_storage.sqlite]
+[components.session-storage.exports.session_storage.conversation]

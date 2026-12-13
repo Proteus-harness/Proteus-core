@@ -15,37 +15,13 @@ pub fn reference_module() -> PathBuf {
 }
 
 #[allow(dead_code)]
-fn storage_module() -> PathBuf {
-    std::env::var_os("PROTEUS_TEST_SESSION_STORAGE_MODULE")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("PROTEUS_TEST_MODULE_BINARIES").and_then(|json| {
-                let map: std::collections::HashMap<String, PathBuf> =
-                    serde_json::from_str(json.to_str()?).ok()?;
-                map.get("proteus-session-storage-module")
-                    .or_else(|| map.get("session-storage"))
-                    .cloned()
-            })
-        })
-        .expect("use scripts/test.py to build and bind the session storage module")
-}
-
-#[allow(dead_code)]
 pub fn storage_config(config: &mut AppConfig) {
     config.modules.session_storage = Some("jsonl".into());
-    // This fixture supports byte-level mutation and corruption of journal.jsonl.
-    // storage_launch exercises unmodified worker defaults independently.
-    #[cfg(unix)]
-    config
-        .module_config
-        .entry("session_storage".into())
-        .or_default()
-        .entry("jsonl".into())
-        .or_insert_with(|| serde_json::json!({"new_conversations":false}));
+    // Only the test-only reference process exports mutable physical journals.
     config.components.insert(
         "test-session-storage".into(),
         serde_json::from_value(serde_json::json!({
-            "command": storage_module(), "exports": {"session_storage": {"jsonl": {}}},
+            "command": reference_module(), "exports": {"session_storage": {"jsonl": {}}},
             "transport": {"max_frame_bytes": 134217728},
         }))
         .unwrap(),
@@ -64,7 +40,7 @@ pub fn storage_config_file(path: &std::path::Path) {
         .insert("session_storage".into(), "jsonl".into());
     let component: toml::Value = toml::from_str(&format!(
         "command = {}\n[exports.session_storage.jsonl]\n[transport]\nmax_frame_bytes = 134217728\n",
-        serde_json::to_string(&storage_module()).unwrap()
+        serde_json::to_string(&reference_module()).unwrap()
     ))
     .unwrap();
     root.entry("components")
@@ -72,17 +48,6 @@ pub fn storage_config_file(path: &std::path::Path) {
         .as_table_mut()
         .unwrap()
         .insert("test-session-storage".into(), component);
-    #[cfg(unix)]
-    root.entry("module_config")
-        .or_insert_with(|| toml::Value::Table(Default::default()))
-        .as_table_mut()
-        .unwrap()
-        .entry("session_storage")
-        .or_insert_with(|| toml::Value::Table(Default::default()))
-        .as_table_mut()
-        .unwrap()
-        .entry("jsonl")
-        .or_insert_with(|| toml::from_str("new_conversations = false").unwrap());
     std::fs::write(path, toml::to_string(&config).unwrap()).unwrap();
 }
 

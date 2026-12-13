@@ -71,7 +71,7 @@ async fn main() -> Result<()> {
     ensure!(model_history_rows.is_none_or(|keep| keep > 0 && keep <= rows));
     std::fs::create_dir_all(&cwd)?;
     let store = SessionStore::new(
-        fixture_storage::service(&cwd)?,
+        fixture_storage::service(&cwd, "jsonl")?,
         &root,
         &cwd,
         new_session_id(),

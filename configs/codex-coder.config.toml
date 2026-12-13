@@ -140,7 +140,7 @@ env_allowlist = ["HOME", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "
 [components.reference-model.exports.model.openai_codex]
 
 [modules]
-session_storage = "jsonl"
+session_storage = "conversation"
 hooks = ["codex_compact", "codex_base_instructions"]
 hook_events.codex_compact = ["before_context"]
 hook_events.codex_base_instructions = ["before_model"]
@@ -197,6 +197,4 @@ entrypoint = false
 command = "proteus-session-storage-module"
 transport.max_frame_bytes = 134217728
 
-[components.session-storage.exports.session_storage.jsonl]
-
-[components.session-storage.exports.session_storage.sqlite]
+[components.session-storage.exports.session_storage.conversation]

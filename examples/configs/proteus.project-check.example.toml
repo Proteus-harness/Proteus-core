@@ -6,7 +6,7 @@ name = "deterministic-project-check"
 # соответствующий providers profile и model export обычного component.
 
 [modules]
-session_storage = "jsonl"
+session_storage = "conversation"
 workflow = "coding.project_check"
 policy = "ask_write"
 
@@ -16,7 +16,7 @@ policy = "ask_write"
 command = "proteus-session-storage-module"
 transport.max_frame_bytes = 134217728
 
-[components.session-storage.exports.session_storage.jsonl]
+[components.session-storage.exports.session_storage.conversation]
 
 [components.coding-workflow]
 command = "proteus-coding-workflow-module"

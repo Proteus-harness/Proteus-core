@@ -47,7 +47,7 @@ async fn main() -> Result<()> {
     );
     std::fs::create_dir_all(&cwd)?;
     let store = SessionStore::new(
-        fixture_storage::service(&cwd)?,
+        fixture_storage::service(&cwd, "conversation")?,
         &root,
         &cwd,
         new_session_id(),

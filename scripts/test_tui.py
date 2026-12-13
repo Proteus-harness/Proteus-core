@@ -31,12 +31,12 @@ def profile(modules):
         "models": {"test": {"provider": "tui_fixture", "model": "Atlas", "stream": True}},
         "agent_control": {"surface": "none", "roles": []},
         "modules": {"workflow": "coding.codex_loop", "context": "simple",
-                    "session_storage": "jsonl", "policy": "probe.policy"},
+                    "session_storage": "conversation", "policy": "probe.policy"},
         "permissions": {"mode": "normal"},
         "tools": {"enabled": ["request_user_input", "probe_command"]},
         "commands": {"hello": {"description": "Greeting", "prompt": "Привет $ARGUMENTS"}},
         "components": {
-            "storage": component("session-storage", "session_storage", "jsonl"),
+            "storage": component("session-storage", "session_storage", "conversation"),
             "workflow": component("coding-workflow", "workflow", "coding.codex_loop"),
             "context": component("context-pack", "context", "simple"),
             "model": fixture("tui_model.py", {"model": {"tui_fixture": {}}}),
@@ -231,7 +231,9 @@ def exercise_chat(t):
 
     t.text("/probe")
     t.wait("Command fixture")
-    t.keys("Tab", "Enter")
+    t.keys("Tab")
+    t.wait("/probe", absent=("Command fixture",))
+    t.keys("Enter")
     t.wait("Permission required", "probe_command", "Reject")
     assert not (t.work / "command-started").exists()
     t.keys("Right", "Enter")
@@ -377,7 +379,9 @@ def exercise_projects(t):
     t.wait("· 1 · Сигма", absent=("current directory ctrl+a",))
     t.text("/probe")
     t.wait("Command fixture")
-    t.keys("Tab", "Enter")
+    t.keys("Tab")
+    t.wait("/probe", absent=("Command fixture",))
+    t.keys("Enter")
     t.wait("Permission required", "probe_command", second.name)
     t.keys("Enter")
     result = t.wait("tui_fixture", absent=("Permission required", "esc interrupt"),

@@ -48,7 +48,6 @@ mod session_model;
 mod session_selection;
 mod session_settings;
 pub mod stdio;
-mod storage_launch;
 mod text_delta;
 mod transcript;
 mod turn_progress;

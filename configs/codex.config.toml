@@ -144,7 +144,7 @@ env_allowlist = ["HOME", "XDG_DATA_HOME", "PATH", "OPENCODE_API_KEY", "HTTP_PROX
 [components.opencode-model.exports.model.opencode]
 
 [modules]
-session_storage = "jsonl"
+session_storage = "conversation"
 hooks = ["codex_compact", "codex_base_instructions"]
 hook_events.codex_compact = ["before_context"]
 hook_events.codex_base_instructions = ["before_model"]
@@ -306,10 +306,10 @@ env_allowlist = ["HOME", "PROTEUS_HOME"]
 command = "proteus-session-storage-module"
 transport.max_frame_bytes = 134217728
 
-[agent_control.roles.config.components.session-storage.exports.session_storage.jsonl]
+[agent_control.roles.config.components.session-storage.exports.session_storage.conversation]
 
 [agent_control.roles.config.modules]
-session_storage = "jsonl"
+session_storage = "conversation"
 hooks = ["codex_compact", "codex_base_instructions"]
 hook_events.codex_compact = ["before_context"]
 hook_events.codex_base_instructions = ["before_model"]
@@ -360,6 +360,4 @@ title = "Codex"
 command = "proteus-session-storage-module"
 transport.max_frame_bytes = 134217728
 
-[components.session-storage.exports.session_storage.jsonl]
-
-[components.session-storage.exports.session_storage.sqlite]
+[components.session-storage.exports.session_storage.conversation]

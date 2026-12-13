@@ -37,7 +37,7 @@ async fn main() -> Result<()> {
         ensure!((1..=1024).contains(&snapshots) && (1..=1024).contains(&kib));
         std::fs::create_dir_all(root.join("workspace"))?;
         let store = SessionStore::new(
-            fixture_storage::service(&root.join("workspace"))?,
+            fixture_storage::service(&root.join("workspace"), "conversation")?,
             &root.join("config"),
             &root.join("workspace"),
             new_session_id(),
@@ -72,7 +72,7 @@ async fn main() -> Result<()> {
     // Copies retain the encoded workspace identity but have their own writer lease.
     fixture.session = root.join(&fixture.session);
     let store = SessionStore::open(
-        fixture_storage::service(&std::env::current_dir()?)?,
+        fixture_storage::service(&std::env::current_dir()?, "conversation")?,
         fixture.session.clone(),
     )?;
     let started = Instant::now();

@@ -109,8 +109,8 @@ class ConformanceSelection(unittest.TestCase):
                 self.assertEqual((packages, reference), (1, 1))
                 self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
 
-    def test_storage_only_targets_keep_storage_and_omit_reference(self):
-        for target in ("session_writer_lock", "session_ownership_slice", "storage_launch"):
+    def test_stock_launch_only_needs_the_packaged_worker(self):
+        for target in ("storage_launch",):
             for flags in (["--test", target], [f"--test={target}"]):
                 with (self.subTest(target=target, flags=flags),
                       patch.object(runner, "resolve", return_value=Path("/fixture/modules")) as resolve,
@@ -125,7 +125,7 @@ class ConformanceSelection(unittest.TestCase):
                     resolve.assert_called_once_with("modules")
                     package.assert_called_once()
 
-    def test_storage_only_pair_builds_only_storage_once(self):
+    def test_physical_journal_tests_also_bind_the_reference_process(self):
         for flags in (
             ["--test", "session_writer_lock", "--test", "session_ownership_slice"],
             ["--test=session_ownership_slice", "--test=session_writer_lock"],
@@ -139,9 +139,9 @@ class ConformanceSelection(unittest.TestCase):
                 args = ["-p", "proteus-core", *flags]
                 command, packages, reference, env = self.invoke(args)
                 self.assertEqual(command, ["cargo", "test", "--locked", *args])
-                self.assertEqual((packages, reference), (0, 0))
+                self.assertEqual((packages, reference), (0, 1))
                 self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
-                self.assertNotIn("PROTEUS_TEST_REFERENCE_MODULE", env)
+                self.assertIn("PROTEUS_TEST_REFERENCE_MODULE", env)
                 resolve.assert_called_once_with("modules")
                 package.assert_called_once()
 

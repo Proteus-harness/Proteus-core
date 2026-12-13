@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import secrets
+import sqlite3
+from contextlib import closing
 import sys
 import tempfile
 from urllib.parse import urlencode, urlsplit
@@ -20,7 +22,7 @@ def write_profile(path, modules, memory, mode="normal"):
         return {"command": str(binary), "exports": {slot: {name: {}}}}
 
     components = {
-        "storage": component("session-storage", "session_storage", "jsonl"),
+        "storage": component("session-storage", "session_storage", "conversation"),
         "policy": component("policy-pack", "policy", "allow_all"),
     }
     tool_config = {}
@@ -35,12 +37,11 @@ def write_profile(path, modules, memory, mode="normal"):
         tool_config["phase8-memory"] = {"record_path": str(path.parent / "probe.jsonl")}
     config = {
         "active_provider": None, "providers": {}, "agent_control": {"surface": "none", "roles": []},
-        "modules": {"session_storage": "jsonl", "policy": "allow_all"},
+        "modules": {"session_storage": "conversation", "policy": "allow_all"},
         "permissions": {"mode": mode},
         "tools": {"enabled": ["remember_fact"] if memory else []},
         "components": components,
-        # Compare raw legacy journal bytes over every reload.
-        "module_config": {"tool": tool_config, "session_storage": {"jsonl": {"new_conversations": False}}},
+        "module_config": {"tool": tool_config},
     }
     replacement = path.with_suffix(".next")
     replacement.write_text(json.dumps(config), encoding="utf-8")
@@ -96,13 +97,22 @@ def records(path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
+def chat_rows(session):
+    paths = list((session / ".conversation").rglob("conversation.sqlite"))
+    if not paths:
+        return []
+    [journal] = paths
+    with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True)) as db:
+        return [payload for payload, in db.execute("SELECT payload FROM journal ORDER BY sequence")]
+
+
 async def exercise(root, profile, modules, call):
-    session = journal = previous = None
+    session = previous = None
     expected = {"jsonl": [], "probe": []}
     stages = (("jsonl", "normal"), (None, "normal"), ("probe", "normal"),
               ("probe", "plan"), ("jsonl", "normal"))
     for step, (memory, mode) in enumerate(stages):
-        before = journal.read_bytes() if step else None
+        before = chat_rows(session) if step else []
         if step:
             write_profile(profile, modules, memory, mode)
         # Wait for actual publication instead of sleeping or forcing a reload.
@@ -115,7 +125,7 @@ async def exercise(root, profile, modules, call):
         if session is None:
             session = Path(info["session_dir"])
             assert session.is_relative_to(root)
-            journal = session / "journal.jsonl"
+            assert not (session / "journal.jsonl").exists()
         else:
             assert info["module_epoch"] == previous + 1
             assert Path(info["session_dir"]) == session
@@ -127,7 +137,7 @@ async def exercise(root, profile, modules, call):
         help_text = (await call("execute_command", "help", text="/help"))["output"]["text"]
         assert ("remember" in {row["name"] for row in catalog}) == installed
         assert ("/remember " in help_text) == installed
-        assert (journal.read_bytes() if journal.exists() else None) == before
+        assert chat_rows(session) == before
 
         fact = f"Факт {step}"
         preference = f"  Предпочтение {step}\nсо второй строкой  "
@@ -152,9 +162,9 @@ async def exercise(root, profile, modules, call):
         assert len({x["attribution"]["execution_id"] for x in probe}) == len(probe)
         history = await call("history_summary", "history")
         assert history["output"]["messages"] == 0
-    rows = records(journal)
+    rows = [json.loads(payload[48:]) for payload in chat_rows(session)]
     assert len({row["session_id"] for row in rows}) == 1
-    assert all(row["turn_id"] is None and row["kind"] != "model_request_recorded" for row in rows)
+    assert all(row["turn_id"] is None and row["entry"]["kind"] != "model_request_recorded" for row in rows)
 
 
 async def run(root, binary, modules, transport):
