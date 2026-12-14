@@ -39,15 +39,19 @@ proteus --config examples/configs/proteus.example.toml "Покажи приме�
 
 ## Выбор модели и запуск
 
-Основной профиль, `codex`, `pi` и `opencode` используют OpenCode Go.
-Для них нужен [ключ OpenCode Go](docs/guides/configuration.md#opencode-go).
-Для подписки ChatGPT есть отдельный профиль с входом через браузер.
+В основном профиле выбрана GPT-6.3 Astra через подписку ChatGPT. Для файлов
+агент использует Bash. Он может [управлять рабочим контекстом](docs/guides/configuration.md#рабочий-контекст)
+и возвращаться к результатам из прошлых чатов этого проекта.
 
 ```bash
 proteus-model-pack-module auth openai_codex login
 cd /path/to/project
-proteus --config codex-subscription "Расскажи о структуре проекта"
+proteus "Расскажи о структуре проекта"
 ```
+
+Для [OpenCode Go](docs/guides/configuration.md#opencode-go) выберите модель
+`cheap` в основном профиле или один из профилей `codex`, `pi`, `opencode`.
+У `codex-subscription` свои инструкции и инструменты Codex.
 
 Без текста запроса `proteus` открывает построчный чат. Для `proteus tui`
 нужен [отдельный терминальный клиент](docs/guides/terminal.md).

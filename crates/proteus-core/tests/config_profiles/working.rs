@@ -213,3 +213,73 @@ async fn standalone_default_moves_as_one_file_and_preserves_root_and_peer_behavi
     }
     assert_eq!(std::fs::read_dir(moved.path()).unwrap().count(), 1);
 }
+
+#[tokio::test]
+async fn default_uses_bash_and_request_only_working_memory_with_read_only_recall() {
+    let profile = AppConfig::load(Some(&workspace_root().join("configs/config.toml")))
+        .await
+        .unwrap();
+    assert_eq!(profile.active_provider.as_deref(), Some("chatgpt"));
+    assert_eq!(profile.providers["chatgpt"].model, "gpt-6.3-astra");
+    assert_eq!(profile.modules.hooks, ["working_context"]);
+    assert_eq!(
+        serde_json::to_value(&profile.modules.hook_events).unwrap(),
+        serde_json::json!({"working_context":["before_context","before_model"]})
+    );
+    assert_eq!(
+        profile.tools.enabled,
+        [
+            "exec_command",
+            "write_stdin",
+            "code_mode",
+            "skill",
+            "request_user_input",
+            "web_fetch"
+        ]
+    );
+    assert_eq!(
+        profile
+            .process_export_config("tool", "shell_tools")
+            .unwrap()["managed_context"],
+        true
+    );
+    assert_eq!(
+        profile
+            .process_export_config("workflow", "coding.codex_loop")
+            .unwrap()["manual_compact"],
+        true
+    );
+    assert_eq!(
+        profile.commands["compact"]
+            .prompt
+            .replace("$ARGUMENTS", "")
+            .trim(),
+        "/compact"
+    );
+    assert_eq!(profile.instructions.len(), 1);
+    assert!(
+        profile.instructions[0]
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("$PROTEUS_MEMORY")
+    );
+    let role = profile
+        .agent_control
+        .roles
+        .iter()
+        .find(|r| r.name == "explore")
+        .unwrap();
+    let child = AppConfig::load(Some(Path::new(&role.config)))
+        .await
+        .unwrap();
+    assert_eq!(
+        child.process_export_config("tool", "rg_search").unwrap()["project_archive"],
+        true
+    );
+    assert!(child.tools.enabled.iter().any(|tool| tool == "search"));
+    assert!(child.tools.enabled.iter().all(|tool| !matches!(
+        tool.as_str(),
+        "exec_command" | "shell" | "write_file" | "apply_patch"
+    )));
+}

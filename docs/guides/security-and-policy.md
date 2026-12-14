@@ -191,8 +191,10 @@ Wildcard CORS применяется только к публичному `/heal
 - `full_access` автоматически разрешает вызовы любых `ToolSafety`, если policy не вернула `Deny`;
 - `auto` — прежний отдельный режим для сохранённых конфигураций и клиентов: разрешает `ReadOnly` и `WritesFiles` без approval, но запрещает `RunsCommands`, `Network` и `Dangerous`.
 
-Основная experimental-сборка `configs/config.toml` в `normal` запрашивает
-подтверждение записи и shell. Codex, Pi и OpenCode reference profiles
+Поставляемый `configs/config.toml` в `normal` запрашивает подтверждение
+для Bash и веб-запросов. В режиме песочницы `exec_command` может также записать
+черновик памяти в `work/` текущей сессии. Индекс и архив проекта подключаются
+для чтения. Права на команды по-прежнему задаёт политика профиля. Codex, Pi и OpenCode reference profiles
 сохраняют свои правила. UI предлагает `plan`, `normal`, `full_access`;
 `auto` отображается только как текущее legacy значение и никогда не повышается
 до полного доступа. Режим не выдаёт sandbox grants и не изменяет OS launch
