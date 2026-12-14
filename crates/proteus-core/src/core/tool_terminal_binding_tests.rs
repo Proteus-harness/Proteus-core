@@ -207,6 +207,7 @@ fn registry(wait: bool, deny_leaf: bool) -> RuntimeRegistry {
         components: Arc::default(),
         unary: Arc::default(),
         model_exports: Arc::default(),
+        preset_efforts: Arc::default(),
         hook_subscriptions: Default::default(),
         hooks: vec![("fixture".into(), Arc::new(Hook))],
         cwd: "/workspace".into(),

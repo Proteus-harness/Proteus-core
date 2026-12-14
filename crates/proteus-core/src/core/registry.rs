@@ -3,6 +3,7 @@ use std::{collections::HashMap, future::Future, path::PathBuf, sync::Arc};
 use anyhow::{Context, Result};
 
 mod config_schemas;
+mod preset_efforts;
 
 use crate::{
     contracts::{
@@ -36,6 +37,7 @@ pub struct RuntimeRegistry {
     components: Arc<[Arc<ProcessComponentLauncher>]>,
     pub(super) unary: Arc<super::unary::UnaryExports>,
     model_exports: Arc<HashMap<String, ProcessExportConfig>>,
+    preset_efforts: Arc<preset_efforts::PresetEfforts>,
     pub hooks: Vec<(String, Arc<dyn crate::contracts::HookHandler>)>,
     hook_subscriptions: Arc<super::config::HookSubscriptions>,
     pub cwd: PathBuf,
@@ -149,10 +151,13 @@ impl RuntimeRegistry {
         mode: CatalogRead,
     ) -> Result<Option<ModelCatalog>> {
         let provider = explicit.or_else(|| self.model_config.as_ref().map(|m| m.provider.as_str()));
-        if let Some(export) = provider.and_then(|id| self.model_exports.get(id)) {
-            return export
+        if let Some(id) = provider
+            && let Some(export) = self.model_exports.get(id)
+        {
+            let catalog = export
                 .read_model_catalog(&self.cwd, self.runtime_config.model_timeout_ms, mode)
-                .await;
+                .await?;
+            return Ok(catalog.map(|catalog| self.preset_efforts.apply(id, catalog)));
         }
         match (explicit, &self.model_service) {
             (None, Some(model)) => model.catalog().await,
@@ -164,12 +169,14 @@ impl RuntimeRegistry {
         self.model_exports
             .get(provider)?
             .cached_model_catalog(&self.cwd)
+            .map(|catalog| catalog.map(|catalog| self.preset_efforts.shared(provider, catalog)))
     }
 
     pub(crate) fn model_catalog_for_display(&self, provider: &str) -> Option<Option<ModelCatalog>> {
         self.model_exports
             .get(provider)?
             .model_catalog_for_display(&self.cwd)
+            .map(|catalog| catalog.map(|catalog| self.preset_efforts.apply(provider, catalog)))
     }
 
     /// A choice the picker has already advertised remains usable while a
@@ -183,6 +190,7 @@ impl RuntimeRegistry {
         self.model_exports
             .get(provider)?
             .last_model_catalog(&self.cwd)
+            .map(|catalog| self.preset_efforts.shared(provider, catalog))
     }
 
     pub(crate) fn preload_model_catalog(&self, provider: &str) {
@@ -400,6 +408,7 @@ impl RuntimeRegistry {
             components: components.into(),
             unary: Arc::new(unary),
             model_exports: Arc::new(model_exports),
+            preset_efforts: Arc::new(preset_efforts::PresetEfforts::from_config(config)),
             session_storage,
             hooks,
             hook_subscriptions: Arc::new(config.modules.hook_events.clone()),

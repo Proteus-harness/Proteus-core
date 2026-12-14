@@ -1022,3 +1022,43 @@ async fn scoped_model_admission_accepts_equal_republish_but_rejects_changed_prof
     assert_eq!(after.value, before.value);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn id_only_provider_keeps_the_configured_effort_when_selected_from_the_picker() {
+    use proteus_contracts::app_protocol::config::ConfigSummary;
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut baseline = config();
+    let second = baseline
+        .module_config
+        .get_mut("model")
+        .unwrap()
+        .get_mut("second")
+        .unwrap();
+    for entry in second["catalog"]["models"].as_array_mut().unwrap() {
+        entry["reasoning_efforts"] = json!([]);
+        entry["default_reasoning_effort"] = serde_json::Value::Null;
+    }
+    let server = launch(baseline, root.path(), cwd.path()).await;
+    let full: ConfigSummary = serde_json::from_value(server.config_summary().await).unwrap();
+    let lookup = |id: &str| {
+        full.model_options
+            .iter()
+            .find(|row| row.provider == "second" && row.name == id)
+            .unwrap()
+    };
+    assert_eq!(lookup("second-default").reasoning_efforts, ["high"]);
+    assert!(lookup("second-other").reasoning_efforts.is_empty());
+    select(&server, ModelRef::new("second", "second-default"))
+        .await
+        .unwrap();
+    assert_eq!(
+        server.runtime.reasoning().await.effort.as_deref(),
+        Some("high")
+    );
+    select(&server, ModelRef::new("second", "second-other"))
+        .await
+        .unwrap();
+    assert!(server.runtime.reasoning().await.effort.is_none());
+    server.shutdown().await;
+}
