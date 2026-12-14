@@ -1,6 +1,6 @@
 """Aggregate the extended DeepSeek trials, retaining failures and missing evidence."""
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 import hashlib
 import importlib.util
 import json
@@ -327,12 +327,21 @@ def summarize(rows, arms, expected_cases):
     return stats
 
 
+def _primary_trials(rows):
+    primary = defaultdict(dict)
+    for row in rows:
+        if row['attempt'] == 1:
+            primary[row['case']].setdefault(row['arm'], row)
+    return primary
+
+
 def paired_rows(rows, cases):
+    primary = _primary_trials(rows)
     result = []
     for native, proteus in [('pi', 'proteus-pi'), ('opencode', 'proteus-opencode')]:
         for case in cases:
-            left = next((row for row in rows if row['case'] == case and row['attempt'] == 1 and row['arm'] == native), {})
-            right = next((row for row in rows if row['case'] == case and row['attempt'] == 1 and row['arm'] == proteus), {})
+            left = primary[case].get(native, {})
+            right = primary[case].get(proteus, {})
             known = left.get('state') == right.get('state') == 'graded'
             item = {'case': case, 'native': native, 'proteus': proteus, 'both_graded': known,
                     'native_pass': left.get('pass'), 'proteus_pass': right.get('pass')}
@@ -480,10 +489,11 @@ def write_markdown(report, output):
               'доступных значений, чтобы незавершённый или частично записанный запуск сохранялся в учёте.', '',
               '| Задача | ' + ' | '.join(arm_labels.get(arm, arm) for arm in report['arms']) + ' |',
               '|---|' + '---|' * len(report['arms'])]
+    primary = _primary_trials(rows)
     for case in report['cases']:
         cells = []
         for arm in report['arms']:
-            row = next((row for row in rows if row['case'] == case and row['arm'] == arm and row['attempt'] == 1), None)
+            row = primary[case].get(arm)
             if not row or row['state'] != 'graded':
                 cells.append('ожидается')
             else:
@@ -498,7 +508,9 @@ def write_markdown(report, output):
                   '| Задача | Агент | Полный PASS сначала / повтор | Тулы сначала / повтор | Input сначала / повтор | Continuity повтора |',
                   '|---|---|---|---:|---:|---|']
         for repeat in repeated:
-            first = next(row for row in rows if row['case'] == repeat['case'] and row['arm'] == repeat['arm'] and row['attempt'] == 1)
+            first = primary[repeat['case']].get(repeat['arm'])
+            if first is None:
+                raise StopIteration  # Like next(), reject a repeat without its original trial.
             if repeat['state'] == 'graded':
                 lines.append(f"| {repeat['case']} | {repeat['arm']} | {first.get('pass')} / {repeat['pass']} | "
                              f"{n(first.get('actions'))} / {n(repeat['actions'])} | "
@@ -506,6 +518,7 @@ def write_markdown(report, output):
                              f"{repeat.get('continuity_verified')} |")
             else:
                 lines.append(f"| {repeat['case']} | {repeat['arm']} | {first.get('pass')} / ожидается | — | — | — |")
+    del primary
     failed = [row for row in done if not row['pass']]
     if failed:
         lines += ['', '| Задача и попытка | Агент | Причина | Не пройденные требования |',

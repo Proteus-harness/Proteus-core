@@ -7,7 +7,7 @@ use proteus_contracts::app_protocol::settings::{
 
 use super::model_selection::{SelectionSummary, selection_summary};
 use super::session_selection::SelectionUpdate;
-use crate::core::{RuntimeRegistry, SessionStore};
+use crate::core::RuntimeRegistry;
 use crate::domain::{ModelRef, PermissionMode, ReasoningConfig};
 
 const MODEL_OPTION_PREFIX: &str = "model/";
@@ -230,8 +230,24 @@ async fn with_behavior(
     {
         settings.insert(0, setting);
     }
-    match provider_settings(server.runtime.session_store(), registry, model).await {
-        Ok(options) => settings.extend(options),
+    let (Some(store), Some(model)) = (server.runtime.session_store(), model) else {
+        return settings;
+    };
+    let resolved = match registry.model_session_options(model) {
+        Ok(options) => crate::core::model_session_options::effective(store, model, options).await,
+        Err(error) => Err(error),
+    };
+    match resolved {
+        Ok(Some(chosen)) => settings.extend(chosen.map(|(option, value)| {
+            select(
+                option_id(model, &option.id),
+                option.name,
+                "model_option",
+                value,
+                option.choices,
+            )
+        })),
+        Ok(None) => {}
         Err(error) => eprintln!("warning: cannot read model session options: {error:#}"),
     }
     settings
@@ -245,32 +261,6 @@ fn option_name<'a>(model: &ModelRef, id: &'a str) -> Option<&'a str> {
     id.strip_prefix(MODEL_OPTION_PREFIX)?
         .strip_prefix(model.provider.as_str())?
         .strip_prefix('/')
-}
-
-async fn provider_settings(
-    store: Option<&SessionStore>,
-    registry: &RuntimeRegistry,
-    model: Option<&ModelRef>,
-) -> Result<Vec<SessionSetting>> {
-    let (Some(model), Some(store)) = (model, store) else {
-        return Ok(Vec::new());
-    };
-    let options = registry.model_session_options(model)?;
-    let Some(chosen) = crate::core::model_session_options::effective(store, model, options).await?
-    else {
-        return Ok(Vec::new());
-    };
-    Ok(chosen
-        .map(|(option, value)| {
-            select(
-                option_id(model, &option.id),
-                option.name,
-                "model_option",
-                value,
-                option.choices,
-            )
-        })
-        .collect())
 }
 
 impl super::AppServerHandle {

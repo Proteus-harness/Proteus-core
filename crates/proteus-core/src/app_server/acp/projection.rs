@@ -1,8 +1,14 @@
 //! Append-only ACP projection of one canonical root turn.
 use super::super::text_delta::{OverlapError, matching_overlap};
 use crate::domain::{Event, EventEnvelope, MessageId, SessionId as RuntimeSessionId, ThreadId};
+use Channel::{Answer, Thought};
 use agent_client_protocol::{Result, schema::v1::*};
 use std::collections::{HashMap, HashSet};
+
+enum Channel {
+    Answer,
+    Thought,
+}
 
 pub(super) struct Projection {
     session: RuntimeSessionId,
@@ -45,36 +51,21 @@ impl Projection {
                 offset,
                 text,
                 ..
-            } => {
-                let current = self.texts.entry(message_id).or_default();
-                let suffix = append_delta(current, offset, text).map_err(|error| {
-                    super::internal(match error {
-                        OverlapError::Gap => "assistant stream has a gap",
-                        OverlapError::Conflict => "assistant stream changed already published text",
-                    })
-                })?;
-                self.message_chunk(message_id, suffix)
-            }
+            } => self.chunk(Answer, message_id, Some(offset), text)?,
             Event::AssistantMessageCompleted {
                 message_id, text, ..
-            } => {
-                let current = self.texts.entry(message_id).or_default();
-                let suffix = complete_text(current, text).ok_or_else(|| {
-                    super::internal("completed assistant message changed published text")
-                })?;
-                self.message_chunk(message_id, suffix)
-            }
+            } => self.chunk(Answer, message_id, None, text)?,
             Event::AssistantReasoningTextDelta {
                 message_id,
                 offset,
                 text,
-            } => self.thought_chunk(message_id, Some(offset), text)?,
+            } => self.chunk(Thought, message_id, Some(offset), text)?,
             Event::AssistantReasoningMessageCompleted { message_id, text } => {
-                self.thought_chunk(message_id, None, text)?
+                self.chunk(Thought, message_id, None, text)?
             }
-            Event::AssistantReasoningDelta { text } => Some(SessionUpdate::AgentThoughtChunk(
-                ContentChunk::new(ContentBlock::Text(TextContent::new(text))),
-            )),
+            Event::AssistantReasoningDelta { text } => {
+                Some(SessionUpdate::AgentThoughtChunk(text_chunk(text)))
+            }
             Event::ToolCallRequested { call, .. } => {
                 let id = ToolCallId::new(call.id.as_str());
                 self.tools.insert(call.id.into_boxed_str());
@@ -140,42 +131,46 @@ impl Projection {
         }
     }
 
-    fn thought_chunk(
+    // Both identified channels publish only the suffix; equal IDs still have
+    // independent prefixes. Only an answer can advance the message separator.
+    fn chunk(
         &mut self,
-        message_id: MessageId,
+        channel: Channel,
+        id: MessageId,
         offset: Option<usize>,
         text: String,
     ) -> Result<Option<SessionUpdate>> {
-        let current = self.thoughts.entry(message_id).or_default();
-        let suffix = if let Some(offset) = offset {
-            append_delta(current, offset, text).map_err(|error| {
-                super::internal(match error {
-                    OverlapError::Gap => "reasoning stream has a gap",
-                    OverlapError::Conflict => "reasoning stream changed published text",
-                })
-            })?
-        } else {
-            complete_text(current, text)
-                .ok_or_else(|| super::internal("completed reasoning changed published text"))?
-        };
-        Ok((!suffix.is_empty()).then(|| {
-            SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(
-                TextContent::new(suffix),
-            )))
-        }))
-    }
-
-    fn message_chunk(&mut self, id: MessageId, text: String) -> Option<SessionUpdate> {
-        if text.is_empty() {
-            return None;
+        let current = match channel {
+            Answer => &mut self.texts,
+            Thought => &mut self.thoughts,
+        }
+        .entry(id)
+        .or_default();
+        let suffix = advance(current, offset, text).map_err(|error| {
+            super::internal(match (&channel, offset, error) {
+                (Answer, None, _) => "completed assistant message changed published text",
+                (Thought, None, _) => "completed reasoning changed published text",
+                (Answer, _, OverlapError::Gap) => "assistant stream has a gap",
+                (Thought, _, OverlapError::Gap) => "reasoning stream has a gap",
+                (Answer, _, OverlapError::Conflict) => {
+                    "assistant stream changed already published text"
+                }
+                (Thought, _, OverlapError::Conflict) => "reasoning stream changed published text",
+            })
+        })?;
+        if suffix.is_empty() {
+            return Ok(None);
+        }
+        if let Thought = channel {
+            return Ok(Some(SessionUpdate::AgentThoughtChunk(text_chunk(suffix))));
         }
         let separated = self.last_message.is_some_and(|previous| previous != id);
         self.last_message = Some(id);
-        message(if separated {
-            format!("\n\n{text}")
+        Ok(message(if separated {
+            format!("\n\n{suffix}")
         } else {
-            text
-        })
+            suffix
+        }))
     }
 
     pub(super) fn settle_tools(&mut self) -> impl Iterator<Item = SessionUpdate> + '_ {
@@ -204,19 +199,24 @@ fn finished_tool_output(result: crate::domain::ToolResult) -> Result<(String, se
     Ok((text, raw))
 }
 
-/// Keep the complete prefix for later retries, not spare capacity from its producer.
-fn complete_text(current: &mut String, text: String) -> Option<String> {
-    let suffix = text.strip_prefix(current.as_str())?.to_owned();
-    *current = text.into_boxed_str().into_string();
-    Some(suffix)
+fn text_chunk(text: String) -> ContentChunk {
+    ContentChunk::new(ContentBlock::Text(TextContent::new(text)))
 }
 
-/// Verify the source offset before changing the published prefix; emit only new bytes.
-fn append_delta(
+/// Verify a delta offset or a complete prefix before publishing any suffix.
+fn advance(
     current: &mut String,
-    offset: usize,
+    offset: Option<usize>,
     text: String,
 ) -> std::result::Result<String, OverlapError> {
+    let Some(offset) = offset else {
+        let Some(suffix) = text.strip_prefix(current.as_str()) else {
+            return Err(OverlapError::Conflict);
+        };
+        let suffix = suffix.to_owned();
+        *current = text.into_boxed_str().into_string();
+        return Ok(suffix);
+    };
     let shared = matching_overlap(current, offset, &text)?;
     let suffix = &text[shared..];
     current.push_str(suffix);
@@ -229,11 +229,7 @@ fn append_delta(
 }
 
 pub(super) fn message(text: String) -> Option<SessionUpdate> {
-    (!text.is_empty()).then(|| {
-        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
-            text,
-        ))))
-    })
+    (!text.is_empty()).then(|| SessionUpdate::AgentMessageChunk(text_chunk(text)))
 }
 
 #[cfg(test)]
@@ -242,16 +238,16 @@ fn verified_delta_reuses_only_a_tight_whole_chunk() {
     let mut current = String::new();
     let whole = Box::<str>::from("é").into_string();
     let ptr = whole.as_ptr();
-    let first = append_delta(&mut current, 0, whole).unwrap();
+    let first = advance(&mut current, Some(0), whole).unwrap();
     assert_eq!(first.as_ptr(), ptr);
 
     let mut spare = String::with_capacity(1024);
     spare.push('界');
-    let next = append_delta(&mut current, "é".len(), spare).unwrap();
+    let next = advance(&mut current, Some("é".len()), spare).unwrap();
     assert_eq!(next, "界");
     assert!(next.capacity() < 1024);
 
-    let tail = append_delta(&mut current, "é".len(), "界!".to_owned()).unwrap();
+    let tail = advance(&mut current, Some("é".len()), "界!".to_owned()).unwrap();
     assert_eq!(tail, "!");
     assert_eq!(current, "é界!");
 }
