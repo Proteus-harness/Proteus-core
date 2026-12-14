@@ -101,7 +101,7 @@ pub(crate) fn changes_summary(root: &Path) -> Result<ChangesSummary> {
         _ if !repository(root)? => return Ok(ChangesSummary::default()),
         result => result?,
     };
-    let (scan, count) = parse_status::<()>(output, "", |_| None)?;
+    let (scan, count) = parse_status::<()>(output, "", MAX_ENTRIES, |_| None)?;
     let detached_head = if let (None, Some(oid)) = (&scan.branch, &scan.head_oid) {
         let head = run(root, &["rev-parse", "--short", oid])?.checked("rev-parse")?;
         Some(String::from_utf8(head.bytes)?.trim_end().to_owned())
@@ -133,6 +133,10 @@ struct PathChange {
     status: ChangeStatus,
 }
 
+// The lightweight tree poll can afford more paths than the detailed Git
+// panel. Both still stop at MAX_BYTES of Git output, even on huge worktrees.
+const MAX_DECORATION_PATHS: usize = 10_000;
+
 /// Paths and decoration states only, without reading diff stats or revisions.
 pub(crate) fn changes_paths(root: &Path) -> Result<ChangesPaths> {
     let Some(prefix) = worktree_prefix(root)? else {
@@ -141,7 +145,7 @@ pub(crate) fn changes_paths(root: &Path) -> Result<ChangesPaths> {
     // Files only needs entry decoration. Do not make Git walk the upstream
     // branch to calculate ahead/behind counts that this response never sends.
     let output = read_status(root, &[".".to_owned()], false)?;
-    let (scan, _) = parse_status(output, &prefix, |row| {
+    let (scan, _) = parse_status(output, &prefix, MAX_DECORATION_PATHS, |row| {
         Some(PathChange {
             path: row.path.to_owned(),
             status: combined(row.staged, row.unstaged),
@@ -201,7 +205,8 @@ pub(super) fn scan(root: &Path, pathspecs: &[String]) -> Result<Scan> {
 }
 
 fn scan_with_prefix(root: &Path, pathspecs: &[String], prefix: &str) -> Result<Scan> {
-    parse_status(read_status(root, pathspecs, true)?, prefix, |row| {
+    let output = read_status(root, pathspecs, true)?;
+    parse_status(output, prefix, MAX_ENTRIES, |row| {
         Some(Change {
             path: row.path.to_owned(),
             original: row.original.map(str::to_owned),
@@ -267,6 +272,7 @@ struct StatusRow<'a> {
 fn parse_status<T>(
     output: Output,
     prefix: &str,
+    limit: usize,
     mut project: impl FnMut(StatusRow<'_>) -> Option<T>,
 ) -> Result<(Scan<T>, usize)> {
     ensure!(
@@ -347,7 +353,7 @@ fn parse_status<T>(
         let Some(path) = path.strip_prefix(prefix) else {
             continue;
         };
-        if count == MAX_ENTRIES {
+        if count == limit {
             scan.truncated = true;
             break;
         }

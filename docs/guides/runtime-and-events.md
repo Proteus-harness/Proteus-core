@@ -1013,8 +1013,9 @@ store; stdio остаётся привязанным к одной session пр�
     пределом, что и список панели. Для detached HEAD возвращается короткий hash.
   - `GET /workspace/changes/refs?session_dir=<path>` — `{refs_revision}`: та же версия ссылок, что в полном статусе, без обхода файлов; вне Git-репозитория `null`.
   - `GET /workspace/changes/paths?session_dir=<path>` — `{repository, entries, truncated}`.
-    Записи содержат только `{path, status}` для подсветки дерева. Область и
-    лимиты такие же, как у полной выдачи; статистика diff и ревизии не вычисляются.
+    Записи содержат только `{path, status}` для подсветки дерева в cwd сессии.
+    Выдача ограничена 10 000 путей и 512 КиБ вывода Git. При превышении любого
+    предела `truncated` равен `true`. Статистика diff и ревизии не вычисляются.
   - `GET /workspace/changes?session_dir=<path>` — `{repository, branch,
     head, refs_revision, upstream, ahead, behind, added, deleted, entries, truncated}`.
     `branch` — имя текущей ветки или `null` при detached HEAD и вне

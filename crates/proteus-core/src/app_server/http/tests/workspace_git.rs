@@ -141,9 +141,23 @@ fn workspace_git_handles_unborn_nonrepo_binary_and_output_limits() {
     for i in 0..1001 {
         fs::write(root.path().join(format!("untracked-{i}")), "").unwrap();
     }
+    // A later directory still needs a tint after the detailed panel fills up.
+    fs::create_dir(root.path().join("z-last")).unwrap();
+    fs::write(root.path().join("z-last/new.rs"), "").unwrap();
     let status = changes(root.path());
     assert_eq!(status["truncated"], true);
     assert_eq!(status["entries"].as_array().unwrap().len(), 1000);
+    let paths = super::super::workspace::git::changes_paths(root.path()).unwrap();
+    let paths = serde_json::to_value(paths).unwrap();
+    assert_eq!(paths["truncated"], false);
+    assert_eq!(
+        paths["entries"].as_array().unwrap().last().unwrap(),
+        &json!({"path":"z-last/new.rs", "status":"untracked"})
+    );
+    let summary = super::super::workspace::git::changes_summary(root.path()).unwrap();
+    let summary = serde_json::to_value(summary).unwrap();
+    assert_eq!(summary["count"], 1000);
+    assert_eq!(summary["truncated"], true);
 }
 
 #[test]
