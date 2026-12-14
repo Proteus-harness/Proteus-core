@@ -25,6 +25,13 @@ fn in_memory_history_changed(history: &[CanonicalMessage], inserted: bool) -> bo
     inserted || history.iter().any(|message| !message.eq(message))
 }
 
+// Capture and cumulative report cursor advance at the same checkpoint.
+#[derive(Default)]
+pub(super) struct CheckpointState {
+    capture: HistoryCapture,
+    recorded_compactions: usize,
+}
+
 /// Per-invocation binding. The same object records tool facts and explicit
 /// workflow checkpoints; neither module identity nor component location matters.
 pub(super) struct TurnHistoryRecorder {
@@ -38,12 +45,11 @@ pub(super) struct TurnHistoryRecorder {
     pub(super) current_user: CanonicalMessage,
     pub(super) steering: Option<SteeringModel>,
     pub(super) tools: Arc<dyn ToolExecutionRecorder>,
-    pub(super) capture: Mutex<HistoryCapture>,
+    pub(super) recorded: Mutex<CheckpointState>,
     /// The journal admits requests durably when present. In-memory turns retain
     /// the same identity guard independently of compacted history checkpoints.
     pub(super) admitted_calls: Option<Mutex<std::collections::HashSet<String>>>,
     pub(super) recorded_changed_compactions: std::sync::atomic::AtomicUsize,
-    pub(super) recorded_compactions: Mutex<usize>,
     pub(super) pending_effects: Mutex<Vec<ToolResult>>,
 }
 
@@ -91,7 +97,7 @@ impl TurnHistoryRecorder {
         if self.store.is_some() {
             return Ok(());
         }
-        let mut capture = self.capture.lock().await;
+        let mut state = self.recorded.lock().await;
         let mut effects = self.pending_effects.lock().await;
         if effects.is_empty() {
             return Ok(());
@@ -99,7 +105,7 @@ impl TurnHistoryRecorder {
         let mut history = self.history.lock().await;
         let mut inserted = false;
         for result in effects.drain(..) {
-            inserted |= capture.record(&mut history, &result)?;
+            inserted |= state.capture.record(&mut history, &result)?;
         }
         if in_memory_history_changed(&history, inserted) {
             self.revision
@@ -125,8 +131,7 @@ impl WorkflowHistoryRecorder for TurnHistoryRecorder {
             &progress.compactions,
             &allowed,
         )?;
-        let mut capture = self.capture.lock().await;
-        let mut recorded_compactions = self.recorded_compactions.lock().await;
+        let mut state = self.recorded.lock().await;
         let mut history = self.history.lock().await;
         let current_revision = match &self.store {
             Some(store) => store.history_revision().await?,
@@ -140,7 +145,7 @@ impl WorkflowHistoryRecorder for TurnHistoryRecorder {
             );
         }
         ensure!(
-            progress.compactions.len() >= *recorded_compactions,
+            progress.compactions.len() >= state.recorded_compactions,
             "checkpoint discarded previously reported compactions"
         );
         // The acknowledgement still owns the reports. Borrow the latest
@@ -148,10 +153,10 @@ impl WorkflowHistoryRecorder for TurnHistoryRecorder {
         let compaction = progress
             .compactions
             .iter()
-            .skip(*recorded_compactions)
+            .skip(state.recorded_compactions)
             .rev()
             .find(|report| report.changed);
-        let (next_capture, next_history) = capture.rebase(
+        let (next_capture, next_history) = state.capture.rebase(
             &history,
             &prepared.final_messages,
             &checkpoint.tool_results,
@@ -191,8 +196,10 @@ impl WorkflowHistoryRecorder for TurnHistoryRecorder {
         self.revision
             .store(revision, std::sync::atomic::Ordering::SeqCst);
         *history = next_history;
-        *capture = next_capture;
-        *recorded_compactions = progress.compactions.len();
+        *state = CheckpointState {
+            capture: next_capture,
+            recorded_compactions: progress.compactions.len(),
+        };
         self.recorded_changed_compactions.store(
             progress
                 .compactions
@@ -240,7 +247,7 @@ impl ToolExecutionRecorder for TurnHistoryRecorder {
         call: &ToolCall,
     ) -> Result<()> {
         if attribution == self.attribution && owner == crate::contracts::OperationOwner::Workflow {
-            self.capture.lock().await.validate_call(call)?;
+            self.recorded.lock().await.capture.validate_call(call)?;
         }
         if let Some(admitted_calls) = &self.admitted_calls {
             ensure!(
@@ -281,12 +288,12 @@ impl ToolExecutionRecorder for TurnHistoryRecorder {
         attribution: ExecutionAttribution,
         result: &ToolResult,
     ) -> Result<()> {
-        let mut capture = self.capture.lock().await;
+        let mut state = self.recorded.lock().await;
         self.tools.tool_result_recorded(attribution, result).await?;
         if attribution == self.attribution {
             let mut effects = self.pending_effects.lock().await;
             let mut history = self.history.lock().await;
-            let inserted = capture.record(&mut history, result)?;
+            let inserted = state.capture.record(&mut history, result)?;
             if self.store.is_none() && in_memory_history_changed(&history, inserted) {
                 self.revision
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

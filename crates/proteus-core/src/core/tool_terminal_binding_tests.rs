@@ -223,7 +223,7 @@ fn registry(wait: bool, deny_leaf: bool) -> RuntimeRegistry {
         agent_control: None,
         workflow: Arc::new(NoWorkflow),
         session_storage: None,
-        context_providers: vec![],
+        context_providers: Default::default(),
         mcp_servers: vec![],
         plugins: vec![],
     }

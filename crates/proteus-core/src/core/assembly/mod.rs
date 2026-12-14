@@ -138,13 +138,7 @@ impl AssemblyPlan {
             ));
         }
 
-        let components = {
-            let (components, owners) = build_components(&config, &active_modules, catalog)?;
-            for slot in &mut slots {
-                slot.component_id = owners.get(slot.id.as_str()).map(|&owner| owner.to_owned());
-            }
-            components
-        };
+        let components = build_components(&config, &active_modules, catalog, &mut slots)?;
         let tools = AssemblyToolsPlan {
             requested: config.tools.enabled.clone(),
             mcp_servers: config
@@ -277,6 +271,20 @@ impl PreparedAssembly {
         &self.plan
     }
 
+    // Pair the effective plan with its own registry. Mode can be a session override.
+    pub(crate) fn session_config_snapshot(
+        &self,
+        mode: crate::domain::PermissionMode,
+        approval_available: bool,
+    ) -> super::SessionConfigSnapshot {
+        super::SessionConfigSnapshot::from_runtime_config(
+            self.plan.config(),
+            &self.registry,
+            mode,
+            approval_available,
+        )
+    }
+
     pub fn registry(&self) -> &RuntimeRegistry {
         &self.registry
     }
@@ -305,13 +313,13 @@ fn known_catalog_entry<'a>(
     ((entry.slot.as_str(), entry.id.as_str()) == key).then_some(entry)
 }
 
-fn build_components<'a>(
-    config: &'a AppConfig,
+fn build_components(
+    config: &AppConfig,
     active_modules: &BTreeMap<String, String>,
     catalog: &ModuleCatalog,
-) -> Result<(Vec<AssemblyComponentPlan>, BTreeMap<&'a str, &'a str>)> {
-    let mut owners = BTreeMap::new();
-    let components = config
+    slots: &mut [AssemblySlotPlan],
+) -> Result<Vec<AssemblyComponentPlan>> {
+    config
         .components
         .iter()
         .map(|(component_id, component)| {
@@ -329,7 +337,11 @@ fn build_components<'a>(
                     .is_some_and(|selected| selected == module_id)
                 {
                     // Match the slot owner view: the last configured export wins.
-                    owners.insert(authority.slot, component_id.as_str());
+                    if let Some(plan) = slots.iter_mut().find(|plan| plan.id == authority.slot) {
+                        plan.component_id
+                            .get_or_insert_default()
+                            .clone_from(component_id);
+                    }
                     AssemblyExportUse::Selected
                 } else if slot == "hook" {
                     if config.modules.hooks.iter().any(|id| id == module_id) {
@@ -421,8 +433,7 @@ fn build_components<'a>(
                 exports,
             })
         })
-        .collect::<Result<Vec<_>>>()?;
-    Ok((components, owners))
+        .collect()
 }
 
 fn check_duplicate_requested_tools(config: &AppConfig, checks: &mut Vec<AssemblyCheck>) {

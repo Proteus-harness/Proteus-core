@@ -12,8 +12,9 @@ pub(super) struct TranscriptRows {
     latest_tools: HashMap<String, usize>,
     // Every tool card is in this prefix, including cards with duplicate IDs.
     tool_rows_end: usize,
-    reasoning_rows: HashMap<crate::domain::MessageId, usize>,
-    answer_rows: HashMap<crate::domain::MessageId, usize>,
+    // A late thought goes before the first answer. Once a reasoning row
+    // exists, all later thoughts append there and need no answer position.
+    message_rows: HashMap<crate::domain::MessageId, usize>,
     // Only nonzero when the whole staged append is certified text-only.
     text_append_ceiling: usize,
 }
@@ -49,12 +50,12 @@ impl TranscriptRows {
         } else if row.role == "assistant"
             && let Some(id) = row.message_id
         {
-            self.answer_rows.entry(id).or_insert(self.rows.len());
+            self.message_rows.entry(id).or_insert(self.rows.len());
         }
         if row.role == "reasoning"
             && let Some(id) = row.message_id
         {
-            self.reasoning_rows.insert(id, self.rows.len());
+            self.message_rows.insert(id, self.rows.len());
         }
         if let Some(tool) = &row.tool {
             self.tool_rows_end = self.rows.len() + 1;
@@ -86,8 +87,7 @@ impl TranscriptRows {
         self.rows.clear();
         self.latest_tools.clear();
         self.tool_rows_end = 0;
-        self.reasoning_rows.clear();
-        self.answer_rows.clear();
+        self.message_rows.clear();
         self.text_append_ceiling = 0;
     }
 
@@ -102,8 +102,11 @@ impl TranscriptRows {
         if text.trim_start().is_empty() {
             return;
         }
-        if let Some(index) = self.reasoning_rows.get(&message_id) {
-            let row = &mut self.rows[*index];
+        let current = self.message_rows.get(&message_id).copied();
+        if let Some(index) = current
+            && self.rows[index].role == "reasoning"
+        {
+            let row = &mut self.rows[index];
             let capacity = row.text.capacity();
             if capacity >= 8
                 && row.text.len() == capacity
@@ -117,11 +120,7 @@ impl TranscriptRows {
             row.text.push_str(text);
             return;
         }
-        let index = self
-            .answer_rows
-            .get(&message_id)
-            .copied()
-            .unwrap_or(self.rows.len());
+        let index = current.unwrap_or(self.rows.len());
         // Inserted reasoning inherits its existing answer's date, even if
         // unknown. Reasoning produced before any answer uses the message date.
         let timestamp_ms = self
@@ -136,18 +135,19 @@ impl TranscriptRows {
             self.push(row);
         } else {
             self.shift_inserted_suffix(index);
-            self.reasoning_rows.insert(message_id, index);
             self.rows.insert(index, row);
         }
     }
 
+    // The inserted thought takes the first answer's exact position. Only
+    // later message slots move; no second insert or map growth is needed.
     fn shift_inserted_suffix(&mut self, start: usize) {
         let tool_end = self.tool_rows_end;
         if start < tool_end {
             self.tool_rows_end += 1;
         }
         let moved = self.rows.len() - start;
-        let indexed = self.latest_tools.len() + self.reasoning_rows.len() + self.answer_rows.len();
+        let indexed = self.latest_tools.len() + self.message_rows.len();
         if moved <= 16
             && indexed >= (moved * 8).max(64)
             && self.rows[start..tool_end.max(start)]
@@ -162,30 +162,29 @@ impl TranscriptRows {
                 if let Some(tool) = &row.tool {
                     shift_if_selected(self.latest_tools.get_mut(&tool.call_id), position);
                 }
-                if let Some(id) = &row.message_id {
-                    let slot = match row.role.as_str() {
-                        "assistant" => self.answer_rows.get_mut(id),
-                        "reasoning" => self.reasoning_rows.get_mut(id),
-                        _ => None,
-                    };
-                    shift_if_selected(slot, position);
+                if position != start
+                    && let Some(id) = &row.message_id
+                    && matches!(row.role.as_str(), "assistant" | "reasoning")
+                {
+                    shift_if_selected(self.message_rows.get_mut(id), position);
                 }
             }
             return;
         }
-        let shift = |position: &mut usize| {
-            if *position >= start {
-                *position += 1;
+        let shift_from = |first: usize| {
+            move |position: &mut usize| {
+                if *position >= first {
+                    *position += 1;
+                }
             }
         };
         // When the insertion follows every tool card, their indexes cannot move.
         if start < tool_end {
-            self.latest_tools.values_mut().for_each(shift);
+            self.latest_tools.values_mut().for_each(shift_from(start));
         }
-        self.reasoning_rows
+        self.message_rows
             .values_mut()
-            .chain(self.answer_rows.values_mut())
-            .for_each(shift);
+            .for_each(shift_from(start + 1));
     }
 
     pub(super) fn tool_cards_mut(

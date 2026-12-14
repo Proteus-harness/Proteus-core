@@ -35,9 +35,13 @@ pub(crate) struct ReportStream {
     generation: Arc<Generation>,
     root: PathBuf,
     report_id: Uuid,
-    replay_digest: Option<String>,
-    rows: Vec<Row>,
-    done: bool,
+    output: Option<Output>,
+}
+
+// Only a new report needs a second copy of rows delivered to the client.
+enum Output {
+    Collect(Vec<Row>),
+    Existing { count: u32, sha256: String },
 }
 
 fn invalid(message: &str) -> OperationError {
@@ -86,32 +90,26 @@ impl ReportStream {
             .try_acquire()
             .context("execution report limit reached")?;
         let root = resolve_root(&generation.settings, config_path)?;
-        let existing = artifact::read(&root, input.report_id)?;
-        if let Some(report) = &existing
-            && !report
-                .rows
-                .iter()
-                .map(|row| row.execution_id)
-                .eq(input.execution_ids.iter().copied())
-        {
-            return Err(OperationError::Conflict);
-        }
-        let replay_digest = existing.as_ref().map(|report| report.sha256.clone());
-        let rows = Vec::with_capacity(input.execution_ids.len());
+        let ids = input.execution_ids;
+        let (output, replay) = match artifact::read(&root, input.report_id)? {
+            Some(ExecutionReport { rows, sha256, .. }) => {
+                let stored = rows.iter().map(|row| row.execution_id);
+                if !stored.eq(ids.iter().copied()) {
+                    return Err(OperationError::Conflict);
+                }
+                let count = rows.len() as u32;
+                (Output::Existing { count, sha256 }, Some(rows.into_iter()))
+            }
+            None => (Output::Collect(Vec::with_capacity(ids.len())), None),
+        };
         let fifo = Fifo::default();
         let cursor = fifo
             .start(QUEUE_ROWS, QUEUE_BYTES, |sender| {
                 let generation = generation.clone();
                 let config_path = config_path.map(Path::to_owned);
                 tokio::spawn(async move {
-                    let result = produce(
-                        &sender,
-                        generation,
-                        config_path.as_deref(),
-                        input.execution_ids,
-                        existing,
-                    )
-                    .await;
+                    let result =
+                        produce(&sender, generation, config_path.as_deref(), ids, replay).await;
                     let _ = sender.send(Frame::End(result), 1).await;
                 })
             })
@@ -123,28 +121,30 @@ impl ReportStream {
             generation,
             root,
             report_id: input.report_id,
-            replay_digest,
-            rows,
-            done: false,
+            output: Some(output),
         })
     }
 
     pub(crate) async fn next(&mut self) -> Option<Update> {
-        if self.done {
-            return None;
-        }
+        self.output.as_ref()?;
         let outcome = match self.fifo.next(self.cursor).await {
             Ok(Frame::Item(row)) => {
-                self.rows.push(row.clone());
+                if let Some(Output::Collect(rows)) = &mut self.output {
+                    rows.push(row.clone());
+                }
                 return Some(Update::Row { row });
             }
             Ok(Frame::End(outcome)) => outcome,
             Err(_) => Err(Failure::Unavailable),
         };
-        self.done = true;
-        Some(match outcome {
-            Err(code) => Update::Failed { code },
-            Ok(()) => self.finish().await.unwrap_or_else(|error| {
+        Some(match (outcome, self.output.take()?) {
+            (Err(code), _) => Update::Failed { code },
+            (Ok(()), Output::Existing { count, sha256 }) => Update::Completed {
+                report_id: self.report_id,
+                count,
+                sha256,
+            },
+            (Ok(()), Output::Collect(rows)) => self.publish(rows).await.unwrap_or_else(|error| {
                 eprintln!("execution report unavailable: {error:#}");
                 Update::Failed {
                     code: Failure::Unavailable,
@@ -153,18 +153,10 @@ impl ReportStream {
         })
     }
 
-    async fn finish(&mut self) -> anyhow::Result<Update> {
+    async fn publish(&mut self, rows: Vec<Row>) -> anyhow::Result<Update> {
         let report_id = self.report_id;
-        let count = self.rows.len() as u32;
-        if let Some(sha256) = self.replay_digest.take() {
-            return Ok(Update::Completed {
-                report_id,
-                count,
-                sha256,
-            });
-        }
+        let count = rows.len() as u32;
         let root = self.root.clone();
-        let rows = std::mem::take(&mut self.rows);
         let staged =
             tokio::task::spawn_blocking(move || artifact::Staged::prepare(root, report_id, rows))
                 .await??;
@@ -195,9 +187,8 @@ async fn produce(
     generation: Arc<Generation>,
     config_path: Option<&Path>,
     ids: Vec<ExecutionId>,
-    existing: Option<ExecutionReport>,
+    mut replay: Option<std::vec::IntoIter<Row>>,
 ) -> Result<(), Failure> {
-    let mut replay = existing.map(|report| report.rows.into_iter());
     for id in ids {
         let row = if let Some(replay) = &mut replay {
             replay.next().ok_or(Failure::Unavailable)?

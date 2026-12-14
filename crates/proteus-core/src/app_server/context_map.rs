@@ -21,7 +21,7 @@ pub(super) enum HistorySource {
 
 pub(super) struct ContextMapInput {
     pub session_dir: Option<PathBuf>,
-    pub session_id: Option<SessionId>,
+    pub session_id: SessionId,
     pub workspace_path: Option<PathBuf>,
     pub activity: Option<AppSessionActivity>,
     pub history: HistorySource,
@@ -49,7 +49,7 @@ pub(super) fn stored_snapshot(
     let log = event_log_path(event_log_config_path, config_path, &workspace_path);
     build_context_map_snapshot(ContextMapInput {
         session_dir: Some(session_dir),
-        session_id: Some(store.session_id()),
+        session_id: store.session_id(),
         workspace_path: Some(workspace_path),
         activity,
         history: HistorySource::Summary(summary),
@@ -74,7 +74,7 @@ pub(super) fn latest_usage(
     event_log_path: &Path,
     session_id: SessionId,
 ) -> Result<Option<AppContextUsageSnapshot>> {
-    let telemetry = telemetry::read(event_log_path, Some(session_id), None)?;
+    let telemetry = telemetry::read(event_log_path, session_id)?;
     Ok(match std::sync::Arc::try_unwrap(telemetry) {
         Ok(telemetry) => telemetry.latest_usage,
         Err(telemetry) => telemetry.latest_usage.clone(),
@@ -95,18 +95,14 @@ pub(super) fn build_context_map_snapshot(input: ContextMapInput) -> Result<AppCo
         latest_usage,
         latest_compaction,
         mut diagnostics,
-    } = std::sync::Arc::unwrap_or_clone(telemetry::read(
-        &input.event_log_path,
-        input.session_id,
-        input.session_dir.as_deref(),
-    )?);
+    } = std::sync::Arc::unwrap_or_clone(telemetry::read(&input.event_log_path, input.session_id)?);
     if latest_usage.is_none() {
         // Other context diagnostics may still be available without a usage sample.
         diagnostics.push("token usage telemetry unavailable".to_owned());
     }
     Ok(AppContextMapSnapshot {
         session_dir: input.session_dir,
-        session_id: input.session_id,
+        session_id: Some(input.session_id),
         workspace_path: input.workspace_path,
         activity: input.activity,
         history,

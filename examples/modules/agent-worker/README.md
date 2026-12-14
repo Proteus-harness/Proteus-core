@@ -1,6 +1,6 @@
 # Process agent worker
 
-`agent.py` — минимальный внешний `Workflow` v20 worker. Он не импортирует
+`agent.py` — минимальный внешний `Workflow` v1 worker. Он не импортирует
 `proteus-core`, Rust crates или provider SDK: связь с runtime состоит только из
 strict JSON-RPC поверх stdin/stdout.
 
@@ -9,11 +9,11 @@ Worker делает настоящий цикл:
 ```text
 host.context.build
         ↓
-host.tools.select → host.model.complete
+host.tools.select → host.model.stream.start/next
                          ↓ tool_calls
                   host.tools.execute_batch
                          ↓
-                  host.model.complete → WorkflowOutput
+                  host.model.stream.start/next → WorkflowOutput
 ```
 
 `host.tools.execute_batch` не является прямым запуском команды. Core проводит
@@ -53,7 +53,7 @@ execution закрыт structural deny. Чтобы проверить tool loop 
 выберите нужные tool modules/tools и policy в своём профиле; менять worker для
 этого не требуется.
 
-## Contract v20
+## Contract v1
 
 `runtime.execution_id` идентифицирует общее выполнение. `conversation` и
 `model_ref` — явные nullable поля контракта; этот разговорный Python-loop

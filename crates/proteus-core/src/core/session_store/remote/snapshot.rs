@@ -445,9 +445,6 @@ impl RemoteValidatedRead {
     ) -> Vec<proteus_contracts::contracts::ModelContextObservation> {
         self.resume.conversation.model_context.clone()
     }
-    pub(crate) fn usage(&self) -> proteus_contracts::domain::SessionUsageSnapshot {
-        self.resume.usage.clone()
-    }
     pub(crate) fn take_prefix_history_fingerprints(&mut self) -> Option<Vec<[u8; 32]>> {
         self.prefix_history_fingerprints.take()
     }

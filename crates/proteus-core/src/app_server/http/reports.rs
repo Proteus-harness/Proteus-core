@@ -1,10 +1,9 @@
 //! Stream verified execution rows. Response ownership also owns the FIFO pump.
-use bytes::Bytes;
-use http_body_util::{BodyExt, StreamBody};
-use hyper::{Response, StatusCode, body::Frame, header};
+use hyper::{StatusCode, body::Frame, header};
 use proteus_contracts::app_protocol::execution::CreateExecutionReport;
 use uuid::Uuid;
 
+use super::responses::{ndjson_line, ndjson_response};
 use super::{
     HttpResponse, error_response, executions::operation_error, json_response, state::HttpAppState,
 };
@@ -53,7 +52,7 @@ pub(super) fn create(state: &HttpAppState, input: CreateExecutionReport) -> Http
         Err(error) => return operation_error(error),
     };
     let mut shutdown = state.shutdown.subscribe();
-    let body = StreamBody::new(async_stream::stream! {
+    ndjson_response(async_stream::stream! {
         loop {
             let update = tokio::select! {
                 biased;
@@ -61,23 +60,17 @@ pub(super) fn create(state: &HttpAppState, input: CreateExecutionReport) -> Http
                 update = stream.next() => update,
             };
             let Some(update) = update else { break; };
-            let mut line = serde_json::to_vec(&update).expect("execution report update serializes");
-            line.push(b'\n');
-            yield Ok(Frame::data(Bytes::from(line)));
+            let line = ndjson_line(&update).expect("execution report update serializes");
+            yield Ok(Frame::data(line));
         }
     })
-    .boxed_unsync();
-    Response::builder()
-        .header(header::CONTENT_TYPE, "application/x-ndjson")
-        .header(header::CACHE_CONTROL, "no-store")
-        .body(body)
-        .expect("valid execution report stream headers")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::app_server::http::read_json_limited;
+    use bytes::Bytes;
     use http_body_util::Full;
     use hyper::Request;
 

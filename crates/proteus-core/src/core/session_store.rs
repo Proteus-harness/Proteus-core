@@ -46,9 +46,12 @@ pub(crate) mod read_cache {
             Ok(Self { before, rows })
         }
 
-        pub(crate) fn range(self, total: usize) -> Option<std::ops::Range<usize>> {
+        // Report the position error only after the caller verifies the source.
+        pub(crate) fn range(self, total: usize) -> Result<std::ops::Range<usize>, &'static str> {
             let end = self.before.unwrap_or(total);
-            (end <= total).then(|| end.saturating_sub(self.rows)..end)
+            (end <= total)
+                .then(|| end.saturating_sub(self.rows)..end)
+                .ok_or("history position is outside the requested revision")
         }
     }
 

@@ -1,4 +1,4 @@
-//! Private cold-start row owner for one certified text-only append.
+//! Private text rows for cold-start pages and the bounded display preview.
 //! Do not change AppTranscriptMessage or the persisted page wire format.
 use proteus_contracts::{
     app_protocol::AppTranscriptMessage,
@@ -93,7 +93,7 @@ impl CompactTextRow {
         }
     }
 
-    fn into_full(self, timestamp_ms: i64) -> AppTranscriptMessage {
+    pub(crate) fn into_full(self, timestamp_ms: i64) -> AppTranscriptMessage {
         AppTranscriptMessage {
             turn_metrics: None,
             message_id: Some(self.message_id),

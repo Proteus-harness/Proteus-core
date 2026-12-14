@@ -21,7 +21,7 @@ pub(super) async fn launch_selected(
     if let Some(session_dir) = resume {
         AgentAppServer::launch_resumed_shared(config, cwd, config_path, session_dir).await
     } else if fresh {
-        AgentAppServer::launch_shared(config, cwd, config_path).await
+        AgentAppServer::launch_fresh(config, cwd, config_path, None).await
     } else {
         AgentAppServer::launch_or_resume_latest_shared(config, cwd, config_path).await
     }

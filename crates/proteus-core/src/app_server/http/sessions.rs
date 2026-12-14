@@ -265,26 +265,48 @@ fn context_usage_response(latest_usage: Option<AppContextUsageSnapshot>) -> Http
     json_response(StatusCode::OK, &Usage { latest_usage })
 }
 
-// Distinct views share only the right to attempt a cold repair, never a result.
-enum DisplayLookup<T> {
-    Ready(T),
-    #[cfg(unix)]
-    Cold(SessionStore),
-}
-
-#[cfg(unix)]
-async fn repair_current_display<T: Send + 'static>(
-    store: SessionStore,
+/// Probe without a lock. Only misses queue for repair, and each caller must
+/// check its own view again after acquiring the shared per-session guard.
+async fn read_display<T: Send + 'static>(
+    storage: crate::core::StorageService,
+    dir: PathBuf,
+    join_error: impl Fn(tokio::task::JoinError) -> anyhow::Error,
+    #[cfg(unix)] probe: impl FnOnce(&SessionStore) -> Result<Option<T>> + Send + 'static,
     read: impl FnOnce(&SessionStore) -> Result<T> + Send + 'static,
-) -> std::result::Result<Result<T>, tokio::task::JoinError> {
-    let guard = store.lock_display_repair().await;
-    tokio::task::spawn_blocking(move || {
-        // A disconnected request can leave blocking work running. Keep ownership
-        // here. Each reader must recheck its own cache before attempting a rebuild.
-        let _guard = guard;
-        read(&store)
-    })
-    .await
+) -> Result<T> {
+    #[cfg(not(unix))]
+    return tokio::task::spawn_blocking(move || read(&SessionStore::open(storage, dir)?))
+        .await
+        .map_err(join_error)?;
+
+    #[cfg(unix)]
+    {
+        enum Lookup<T> {
+            Ready(T),
+            Cold(SessionStore),
+        }
+        let lookup = tokio::task::spawn_blocking(move || -> Result<_> {
+            let store = SessionStore::open(storage, dir)?;
+            Ok(match probe(&store)? {
+                Some(value) => Lookup::Ready(value),
+                None => Lookup::Cold(store),
+            })
+        })
+        .await
+        .map_err(&join_error)??;
+        let store = match lookup {
+            Lookup::Ready(value) => return Ok(value),
+            Lookup::Cold(store) => store,
+        };
+        let guard = store.lock_display_repair().await;
+        tokio::task::spawn_blocking(move || {
+            // Disconnecting does not stop blocking work. Keep the guard until it ends.
+            let _guard = guard;
+            read(&store)
+        })
+        .await
+        .map_err(join_error)?
+    }
 }
 
 pub(super) async fn conversation_json(
@@ -300,43 +322,25 @@ pub(super) async fn conversation_json(
         return server.conversation_view().await;
     }
 
-    let storage = state.storage_service()?;
-    const TASK: &str = "cold conversation task failed";
-    let lookup = tokio::task::spawn_blocking(move || -> Result<_> {
-        let store = SessionStore::open(storage, session_dir)?;
+    use crate::app_server::conversation::project_view;
+    read_display(
+        state.storage_service()?,
+        session_dir,
+        |error| anyhow!("cold conversation task failed: {error}"),
         #[cfg(unix)]
-        {
-            Ok(match store.fresh_read_conversation() {
-                Some(snapshot) => DisplayLookup::Ready(
-                    crate::app_server::conversation::project_view(store.session_id(), snapshot),
-                ),
-                None => DisplayLookup::Cold(store),
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            Ok(DisplayLookup::Ready(
-                crate::app_server::conversation::project_view(
-                    store.session_id(),
-                    crate::app_server::read_model::current_conversation(&store)?,
-                ),
-            ))
-        }
-    })
-    .await
-    .map_err(|error| anyhow!("{TASK}: {error}"))??;
-    match lookup {
-        DisplayLookup::Ready(view) => Ok(view),
-        #[cfg(unix)]
-        DisplayLookup::Cold(store) => repair_current_display(store, |store| {
-            Ok(crate::app_server::conversation::project_view(
+        |store| {
+            Ok(store
+                .fresh_read_conversation()
+                .map(|snapshot| project_view(store.session_id(), snapshot)))
+        },
+        |store| {
+            Ok(project_view(
                 store.session_id(),
                 crate::app_server::read_model::current_conversation(store)?,
             ))
-        })
-        .await
-        .map_err(|error| anyhow!("{TASK}: {error}"))?,
-    }
+        },
+    )
+    .await
 }
 
 pub(super) async fn usage_response(
@@ -513,43 +517,28 @@ pub(super) async fn history_page_json(
         .transpose()?
         .unwrap_or(proteus_contracts::app_protocol::HISTORY_PAGE_ROWS);
     let window = crate::core::session_read_cache::TranscriptWindow::new(before, rows)?;
-    let storage = state.storage_service()?;
-    let join_error = |error| anyhow!("history page task failed: {error}");
-    let lookup = tokio::task::spawn_blocking(move || -> Result<_> {
-        let store = SessionStore::open(storage, dir)?;
+    read_display(
+        state.storage_service()?,
+        dir,
+        |error| anyhow!("history page task failed: {error}"),
         #[cfg(unix)]
-        {
-            if let Some(revision) = revision.as_deref() {
-                // Retained named revisions need not match the current journal.
-                return crate::app_server::read_model::transcript_page(
-                    &store,
-                    window,
-                    Some(revision),
-                )
-                .map(DisplayLookup::Ready);
+        move |store| match revision.as_deref() {
+            // Retained named revisions need not match the current journal.
+            Some(revision) => {
+                crate::app_server::read_model::transcript_page(store, window, Some(revision))
+                    .map(Some)
             }
-            Ok(match store.read_saved_transcript_page(window, None)? {
-                Some(page) => DisplayLookup::Ready(page),
-                None => DisplayLookup::Cold(store),
-            })
-        }
+            None => store.read_saved_transcript_page(window, None),
+        },
+        #[cfg(unix)]
+        move |store| crate::app_server::read_model::transcript_page(store, window, None),
         #[cfg(not(unix))]
-        {
+        move |store| {
             let _ = (store, window, revision);
             anyhow::bail!("paged history requires a source fingerprint on this platform")
-        }
-    })
+        },
+    )
     .await
-    .map_err(join_error)??;
-    match lookup {
-        DisplayLookup::Ready(page) => Ok(page),
-        #[cfg(unix)]
-        DisplayLookup::Cold(store) => repair_current_display(store, move |store| {
-            crate::app_server::read_model::transcript_page(store, window, None)
-        })
-        .await
-        .map_err(join_error)?,
-    }
 }
 
 /// Read the prompt positions in a named projection without opening a runtime.

@@ -134,7 +134,6 @@ async fn model_request_cannot_redefine_or_expose_policy_hidden_tools() {
         let mut registry = ToolRegistry::new();
         registry.register(ProbeTool(registered.clone())).unwrap();
         let scope = ExecutionScope::fresh(CancellationToken::new());
-        let attribution = ExecutionAttribution::detached(scope.execution_id);
         let tools = BoundTools::new(
             registry,
             Arc::new(ReadOnlyPolicy),
@@ -148,11 +147,7 @@ async fn model_request_cannot_redefine_or_expose_policy_hidden_tools() {
             0,
         )
         .with_tool_authority(tools)
-        .with_hooks(
-            Arc::new(crate::contracts::NoExecutionHooks),
-            attribution,
-            cwd.clone(),
-        );
+        .with_hooks(Arc::new(crate::contracts::NoExecutionHooks), cwd.clone());
         let request = CanonicalModelRequest::new(
             ModelRef::new("probe", "probe"),
             vec![CanonicalMessage::text(MessageRole::User, "probe")],

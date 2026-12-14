@@ -29,10 +29,10 @@ use super::{
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
-type ContextProviders = Arc<[(String, Arc<ProcessContextProvider>)]>;
+pub(crate) type ContextProviders = Arc<[(String, Arc<ProcessContextProvider>)]>;
 
 pub struct ProcessContextBuilder {
-    client: Arc<ProcessExportClient>,
+    client: ProcessExportClient,
     providers: ContextProviders,
 }
 
@@ -40,17 +40,17 @@ impl ProcessContextBuilder {
     pub fn new(
         config: ProcessExportConfig,
         workspace: &Path,
-        providers: Vec<(String, Arc<ProcessContextProvider>)>,
+        providers: ContextProviders,
     ) -> Result<Self> {
         Ok(Self {
-            client: Arc::new(ProcessExportClient::connect(
+            client: ProcessExportClient::connect(
                 "context",
                 PROCESS_CONTEXT_CONTRACT_VERSION,
                 config,
                 workspace,
                 DEFAULT_TIMEOUT_MS,
-            )?),
-            providers: providers.into(),
+            )?,
+            providers,
         })
     }
 }
@@ -128,7 +128,7 @@ impl AsyncHostRequestDispatcher for ContextDispatcher {
 }
 
 pub struct ProcessContextProvider {
-    client: Arc<ProcessExportClient>,
+    client: ProcessExportClient,
     skills: crate::domain::SkillRuntimeSettings,
 }
 
@@ -140,13 +140,13 @@ impl ProcessContextProvider {
     ) -> Result<Self> {
         Ok(Self {
             skills,
-            client: Arc::new(ProcessExportClient::connect(
+            client: ProcessExportClient::connect(
                 "context_provider",
                 PROCESS_CONTEXT_PROVIDER_CONTRACT_VERSION,
                 config,
                 workspace,
                 DEFAULT_TIMEOUT_MS,
-            )?),
+            )?,
         })
     }
 

@@ -39,7 +39,7 @@ impl BoundModel {
                     origin: current_model_call_origin(),
                     request,
                 },
-                attribution: self.hook_attribution,
+                attribution: self.binding.attribution(),
                 cwd: self.hook_cwd.clone(),
                 conversation,
             })

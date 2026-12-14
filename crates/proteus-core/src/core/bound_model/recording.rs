@@ -3,7 +3,8 @@ use super::{
     CompletedMessageProgress, ExchangeId, ExecutionRecorder, ModelEventStream, ModelStreamEvent,
     Result, anyhow, model_cancelled, model_timeout, record_failure, wait_for_deadline,
 };
-use futures_util::StreamExt;
+use crate::model_standard::ModelFailure;
+use futures_util::{FutureExt, StreamExt};
 use std::sync::Arc;
 
 // This stream accepts each completed message once, and validates/reconciles
@@ -42,33 +43,27 @@ pub(super) fn bound_recording_stream(
                 Next::Item(item) => item,
                 Next::Cancelled => {
                     drop(stream);
-                    let failure = progress.attach_to_failure(crate::model_standard::ModelFailure::from_error(&model_cancelled()));
-                    Err(anyhow::Error::new(record_failure(&recorder, exchange_id, failure).await?))?;
-                    unreachable!();
-                },
+                    let rejected = reject(
+                        &recorder, exchange_id, progress, ModelFailure::from_error(&model_cancelled()),
+                    );
+                    return rejected.await?;
+                }
                 Next::Deadline => {
                     drop(stream);
                     let error = model_timeout(model_timeout_ms);
-                    let failure = progress.attach_to_failure(
-                        crate::model_standard::ModelFailure::from_error(&error),
-                    );
-                    let failure = record_failure(&recorder, exchange_id, failure).await?;
-                    Err(anyhow::Error::new(failure))?;
-                    unreachable!();
+                    let failure = ModelFailure::from_error(&error);
+                    return reject(&recorder, exchange_id, progress, failure).await?;
                 }
             };
             let Some(item) = item else {
-                break;
+                let failure = ModelFailure::other("model stream ended without Response event");
+                return reject(&recorder, exchange_id, progress, failure).await?;
             };
             let event = match item {
                 Ok(event) => event,
                 Err(error) => {
-                    let failure = progress.attach_to_failure(
-                        crate::model_standard::ModelFailure::from_error(&error),
-                    );
-                    let failure = record_failure(&recorder, exchange_id, failure).await?;
-                    Err(anyhow::Error::new(failure))?;
-                    unreachable!();
+                    let failure = ModelFailure::from_error(&error);
+                    return reject(&recorder, exchange_id, progress, failure).await?;
                 }
             };
             match event {
@@ -77,12 +72,8 @@ pub(super) fn bound_recording_stream(
                         // Only accepted progress belongs to a failed exchange.
                         drop(response);
                         let error = anyhow!("model protocol error: {error}");
-                        let failure = progress.attach_to_failure(
-                            crate::model_standard::ModelFailure::from_error(&error),
-                        );
-                        let failure = record_failure(&recorder, exchange_id, failure).await?;
-                        Err(anyhow::Error::new(failure))?;
-                        unreachable!();
+                        let failure = ModelFailure::from_error(&error);
+                        return reject(&recorder, exchange_id, progress, failure).await?;
                     }
                     // The reconciled response now owns the accepted prefix.
                     // Release its scratch copy and request indexes before journaling.
@@ -111,24 +102,26 @@ pub(super) fn bound_recording_stream(
                         }
                         Ok(false) => {}
                         Err(error) => {
-                            let failure = progress.attach_to_failure(
-                                crate::model_standard::ModelFailure::other(format!(
-                                    "model protocol error: {error}"
-                                )),
-                            );
-                            let failure = record_failure(&recorder, exchange_id, failure).await?;
-                            Err(anyhow::Error::new(failure))?;
-                            unreachable!();
+                            let failure =
+                                ModelFailure::other(format!("model protocol error: {error}"));
+                            return reject(&recorder, exchange_id, progress, failure).await?;
                         }
                     }
                 }
                 event => yield event,
             }
         }
-        let failure = progress.attach_to_failure(
-            crate::model_standard::ModelFailure::other("model stream ended without Response event"),
-        );
-        let failure = record_failure(&recorder, exchange_id, failure).await?;
-        Err(anyhow::Error::new(failure))?;
     }))
+}
+
+// A rejected stream returns its accepted prefix as a typed error, unless the
+// journal write itself fails. Explicit error events are still yielded as events.
+fn reject(
+    recorder: &Arc<dyn ExecutionRecorder>,
+    exchange_id: ExchangeId,
+    progress: CompletedMessageProgress,
+    failure: ModelFailure,
+) -> impl Future<Output = Result<()>> + '_ {
+    record_failure(recorder, exchange_id, progress.attach_to_failure(failure))
+        .map(|recorded| Err(anyhow::Error::new(recorded?)))
 }

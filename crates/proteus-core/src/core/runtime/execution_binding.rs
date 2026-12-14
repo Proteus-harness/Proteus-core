@@ -59,9 +59,12 @@ impl AgentRuntime {
         ) {
             (Some(model), Some(store)) => {
                 let schema = snapshot.runtime.registry.model_session_options(model)?;
-                crate::core::model_session_options::effective(store, model, &schema)
+                crate::core::model_session_options::effective(store, model, schema)
                     .await?
-                    .map(|values| (model.clone(), values))
+                    .map(|options| {
+                        let values = options.map(|(option, value)| (option.id, value)).collect();
+                        (model.clone(), values)
+                    })
             }
             _ => None,
         };

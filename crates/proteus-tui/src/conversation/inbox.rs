@@ -382,8 +382,8 @@ impl Chat {
             state.user(out, &text, None);
         }
         if let Some(reply) = display {
-            let model = catalog::selection(&state.config);
-            state.live.finish(out, &model, Some(&reply));
+            let State { config, live, .. } = &mut *state;
+            live.finish(out, &|| catalog::selection(config), Some(&reply));
             if state.active.as_ref() == Some(&run) {
                 state.settle(out, AppRunStatus::Success, None);
             }

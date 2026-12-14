@@ -46,9 +46,7 @@ fn cold_display_reuses_the_validated_records_without_another_storage_traversal()
         backend.append(1);
     }
     let model = store
-        .project_read_model(|source, requests| {
-            crate::app_server::journal_transcript_from_source(source, None, requests)
-        })
+        .project_read_model(crate::app_server::journal_transcript_from_source)
         .unwrap();
     assert_eq!(model.transcript.len(), 80);
     assert_eq!(backend.0.lock().unwrap().record_reads, 2);

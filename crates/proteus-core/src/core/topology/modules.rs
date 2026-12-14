@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::core::{AssemblyModuleSource, ModuleCatalogEntrySummary, catalog_module_source};
 
@@ -7,53 +7,45 @@ use super::{ModuleSourceTopology, ModuleTopology};
 pub(super) fn build_modules(
     catalog_entries: &[ModuleCatalogEntrySummary],
     active_modules: &BTreeMap<String, String>,
+    hooks: &[String],
 ) -> Vec<ModuleTopology> {
-    let mut represented = BTreeSet::new();
+    let active = |slot: &str, id: &String| {
+        if slot == "hook" {
+            hooks.contains(id)
+        } else {
+            active_modules.get(slot) == Some(id)
+        }
+    };
     let mut modules = catalog_entries
         .iter()
-        .map(|entry| {
-            let active = active_modules
-                .get(&entry.slot)
-                .is_some_and(|id| id == &entry.id);
-            if active {
-                represented.insert(entry.slot.as_str());
-            }
-            ModuleTopology {
-                id: entry.id.clone(),
-                slot: entry.slot.clone(),
-                active,
-                source: entry.topology_source(),
-                version: entry.manifest.version.clone(),
-                api_version: entry.manifest.api_version.clone(),
-                capabilities: entry.manifest.capabilities.clone(),
-                description: entry.manifest.description.clone(),
-            }
+        .map(|entry| ModuleTopology {
+            id: entry.id.clone(),
+            slot: entry.slot.clone(),
+            active: active(&entry.slot, &entry.id),
+            source: entry.topology_source(),
+            version: entry.manifest.version.clone(),
+            api_version: entry.manifest.api_version.clone(),
+            capabilities: entry.manifest.capabilities.clone(),
+            description: entry.manifest.description.clone(),
         })
         .collect::<Vec<_>>();
+    modules.sort_by(|a, b| (&a.slot, &a.id).cmp(&(&b.slot, &b.id)));
 
-    // Keep only the selected slots that have a matching catalog row, not a
-    // second copy of every catalog identity. A different ID in the same slot
-    // still needs a placeholder for the selected, missing module.
+    // A different ID in the same slot does not represent a missing selection.
     for (slot, id) in active_modules {
-        if !represented.contains(slot.as_str()) {
-            modules.push(ModuleTopology {
-                id: id.clone(),
-                slot: slot.clone(),
-                active: true,
-                source: ModuleSourceTopology::Unknown,
-                version: String::new(),
-                api_version: String::new(),
-                capabilities: Vec::new(),
-                description: None,
-            });
+        if let Err(index) = modules.binary_search_by(|row| (&row.slot, &row.id).cmp(&(slot, id))) {
+            modules.insert(
+                index,
+                ModuleTopology {
+                    id: id.clone(),
+                    slot: slot.clone(),
+                    active: active(slot, id),
+                    source: ModuleSourceTopology::Unknown,
+                    ..Default::default()
+                },
+            );
         }
     }
-
-    modules.sort_by(|left, right| {
-        left.slot
-            .cmp(&right.slot)
-            .then_with(|| left.id.cmp(&right.id))
-    });
     modules
 }
 
@@ -98,13 +90,15 @@ mod tests {
             entry("context", "alternate"),
             entry("tools", "present"),
             entry("tools", "inactive"),
+            entry("hook", "enabled"),
+            entry("hook", "disabled"),
         ];
         let selected = BTreeMap::from([
             ("tools".to_owned(), "present".to_owned()),
             ("context".to_owned(), "missing".to_owned()),
             ("workflow".to_owned(), "present".to_owned()),
         ]);
-        let modules = build_modules(&catalog, &selected);
+        let modules = build_modules(&catalog, &selected, &["enabled".to_owned()]);
         let rows = modules
             .iter()
             .map(|module| {
@@ -121,6 +115,8 @@ mod tests {
             [
                 ("context", "alternate", false, "process"),
                 ("context", "missing", true, "unknown"),
+                ("hook", "disabled", false, "process"),
+                ("hook", "enabled", true, "process"),
                 ("tools", "inactive", false, "process"),
                 ("tools", "present", true, "process"),
                 ("tools", "present", true, "process"),

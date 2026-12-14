@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use proteus_contracts::app_protocol::{config::ConfigSummary, settings::SessionSettingControl};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet};
 
 pub fn selection(config: &ConfigSummary) -> Value {
     let Some(model) = config.model.as_ref() else {
@@ -12,67 +12,98 @@ pub fn selection(config: &ConfigSummary) -> Value {
         "variant":config.reasoning.effort.as_deref().unwrap_or("default")})
 }
 
-pub fn models(config: &ConfigSummary) -> Vec<Value> {
+// Cache only the selector fields. Preflight and rendering use the same
+// options without turning the frontend's JSON format into a lookup API.
+pub struct Model {
+    provider: String,
+    id: String,
+    name: String,
+    variants: Vec<String>,
+}
+
+impl Model {
+    pub fn current(&self, config: &ConfigSummary) -> bool {
+        config
+            .model
+            .as_ref()
+            .is_some_and(|m| m.provider == self.provider && m.name == self.id)
+    }
+
+    pub fn card(&self) -> Value {
+        let variants = self
+            .variants
+            .iter()
+            .map(|id| json!({"id":id}))
+            .collect::<Vec<_>>();
+        let mut card = json!({"id":self.id,"modelID":self.id,"providerID":self.provider,
+            "name":self.name,"package":"proteus",
+            "capabilities":{"input":["text"],"output":["text"],"tools":true},
+            "status":"active","time":{"released":0},"enabled":true,
+            "cost":[],"limit":{"context":0,"output":0},"variants":[]});
+        card["variants"] = Value::Array(variants);
+        card
+    }
+}
+
+pub fn models(config: &ConfigSummary) -> Vec<Model> {
     let mut rows = Vec::new();
     let mut seen = BTreeSet::new();
-    let selected = selection(config);
+    let selected = config.model.as_ref().map(|m| (&m.provider, &m.name));
+    let model = |provider: &str, id: &str, label: &str, levels: &[String], current: bool| {
+        let name = label
+            .strip_prefix(provider)
+            .and_then(|s| s.strip_prefix('/'))
+            .unwrap_or(label);
+        let levels = if current && levels.is_empty() {
+            &config.reasoning.effort_options
+        } else {
+            levels
+        };
+        // Keep the configured effort even when discovery omitted it.
+        let extra = config
+            .reasoning
+            .effort
+            .iter()
+            .filter(|effort| current && !levels.contains(effort));
+        let variants = levels
+            .iter()
+            .chain(extra)
+            .filter(|v| !v.is_empty() && *v != "default")
+            .cloned()
+            .collect();
+        Model {
+            provider: provider.to_owned(),
+            id: id.to_owned(),
+            name: if name.is_empty() { id } else { name }.to_owned(),
+            variants,
+        }
+    };
     for row in &config.model_options {
-        let current = selected["providerID"] == row.provider && selected["id"] == row.name;
-        if (!row.hidden || current) && seen.insert((&row.provider, &row.name)) {
-            let levels = if current && row.reasoning_efforts.is_empty() {
-                &config.reasoning.effort_options
-            } else {
-                &row.reasoning_efforts
-            };
-            let mut levels = levels.clone();
-            // Keep the actual choice selectable even when discovery returned a
-            // smaller catalog. Otherwise the frontend normalizes it to Default.
-            if current {
-                include_current_effort(config, &mut levels);
-            }
-            rows.push(model(&row.provider, &row.name, &row.label, &levels));
+        let key = (&row.provider, &row.name);
+        let current = selected == Some(key);
+        if (!row.hidden || current) && seen.insert(key) {
+            rows.push(model(
+                &row.provider,
+                &row.name,
+                &row.label,
+                &row.reasoning_efforts,
+                current,
+            ));
         }
     }
     if let Some(active) = &config.model
         && !seen.contains(&(&active.provider, &active.name))
     {
-        let mut levels = config.reasoning.effort_options.clone();
-        include_current_effort(config, &mut levels);
         rows.insert(
             0,
-            model(&active.provider, &active.name, &active.label, &levels),
+            model(&active.provider, &active.name, &active.label, &[], true),
         );
     }
     rows
 }
 
-fn include_current_effort(config: &ConfigSummary, levels: &mut Vec<String>) {
-    if let Some(level) = &config.reasoning.effort
-        && !levels.contains(level)
-    {
-        levels.push(level.clone());
-    }
-}
-
-fn model(provider: &str, name: &str, label: &str, levels: &[String]) -> Value {
-    let label = label
-        .strip_prefix(provider)
-        .and_then(|s| s.strip_prefix('/'))
-        .unwrap_or(label);
-    let variants: Vec<_> = levels
-        .iter()
-        .filter(|v| !v.is_empty() && *v != "default")
-        .map(|value| json!({"id":value}))
-        .collect();
-    json!({"id":name,"modelID":name,"providerID":provider,
-        "name":if label.is_empty(){name}else{label},"package":"proteus",
-        "capabilities":{"input":["text"],"output":["text"],"tools":true},
-        "status":"active","time":{"released":0},"enabled":true,
-        "cost":[],"limit":{"context":0,"output":0},"variants":variants})
-}
-
-pub fn providers(rows: &[Value]) -> Vec<Value> {
-    rows.iter().filter_map(|v|v["providerID"].as_str()).collect::<BTreeSet<_>>()
+pub fn providers(rows: &[Model]) -> Vec<Value> {
+    rows.iter().map(|v|&v.provider).collect::<BTreeSet<_>>()
         .into_iter().map(|id|json!({"id":id,"name":id,"activation":"enabled","package":"proteus","settings":{}})).collect()
 }
 
@@ -92,42 +123,42 @@ pub fn agent(config: &ConfigSummary) -> Value {
 pub async fn select(
     api: &crate::transport::Client,
     dir: &std::path::Path,
-    mut cfg: ConfigSummary,
+    cfg: &mut Cow<'_, ConfigSummary>,
     requested: &Value,
-) -> Result<ConfigSummary> {
+) -> Result<()> {
     let provider = requested["providerID"].as_str().context("нет провайдера")?;
     let name = requested["id"].as_str().context("нет модели")?;
-    let current = selection(&cfg);
+    let current = selection(cfg);
     let changed = current["providerID"] != provider || current["id"] != name;
     // ModelRef is a complete selection. The native client omits the
     // optional variant when Ctrl+T cycles back to the provider default.
     let level = requested["variant"].as_str().unwrap_or("default");
     if !changed && level == current["variant"] {
-        return Ok(cfg);
+        return Ok(());
     }
-    let catalog = if changed {
-        api.scoped::<ConfigSummary>(dir, "/config").await?
+    let rows = if changed {
+        models(&api.scoped::<ConfigSummary>(dir, "/config").await?)
     } else {
-        cfg.clone()
+        models(cfg)
     };
-    let offered = models(&catalog)
+    let offered = rows
         .into_iter()
-        .find(|m| m["providerID"] == provider && m["id"] == name)
+        .find(|m| m.provider == provider && m.id == name)
+        .map(|m| m.variants)
         .context("Модель недоступна в этом профиле")?;
     if level != "default" {
         ensure!(
-            offered["variants"]
-                .as_array()
-                .is_some_and(|opts| opts.iter().any(|v| v["id"] == level)),
+            offered.iter().any(|id| id == level),
             "Уровень рассуждений не поддерживается моделью"
         );
     }
     if changed {
-        cfg = api
-            .setting(dir, "model", json!({"provider":provider,"model":name}))
-            .await?;
+        *cfg = Cow::Owned(
+            api.setting(dir, "model", json!({"provider":provider,"model":name}))
+                .await?,
+        );
     }
-    if selection(&cfg)["variant"] != level {
+    if selection(cfg)["variant"] != level {
         let setting = cfg
             .session_settings
             .iter()
@@ -141,14 +172,15 @@ pub async fn select(
                         || (wanted.is_empty() && s.value == "_default")
                 })
                 .context("Уровень недоступен")?;
-            cfg = api
-                .setting(dir, "reasoning_effort", json!(value.value))
-                .await?;
+            *cfg = Cow::Owned(
+                api.setting(dir, "reasoning_effort", json!(value.value))
+                    .await?,
+            );
         } else if level != "default" {
             bail!("У модели нет настройки уровня рассуждений")
         }
     }
-    Ok(cfg)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -167,7 +199,7 @@ mod tests {
         };
         cfg.reasoning.effort = Some("future".into());
         cfg.reasoning.effort_options = vec!["high".into()];
-        assert_eq!(models(&cfg)[0]["variants"][1]["id"], "future");
+        assert_eq!(models(&cfg)[0].card()["variants"][1]["id"], "future");
         cfg.model_options = vec![ModelOption {
             provider: "test".into(),
             name: "one".into(),
@@ -175,7 +207,7 @@ mod tests {
             ..Default::default()
         }];
         assert_eq!(
-            models(&cfg)[0]["variants"],
+            models(&cfg)[0].card()["variants"],
             json!([{"id":"low"},{"id":"future"}])
         );
     }
@@ -198,7 +230,7 @@ mod tests {
             ..Default::default()
         };
         config.reasoning.effort_options = vec!["high".into(), "persistent".into()];
-        let list = models(&config);
+        let list: Vec<_> = models(&config).iter().map(Model::card).collect();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0]["name"], "one");
         assert_eq!(list[0]["variants"][1]["id"], "persistent");

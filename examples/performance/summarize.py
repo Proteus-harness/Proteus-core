@@ -10,6 +10,8 @@ from urllib.parse import quote
 
 from common.proc_sampler import PHASE_INTERVAL_POLICY, PhaseIntervals
 
+SIDES = {'before': 'до', 'after': 'после'}
+
 
 def get(value, *keys):
     for key in keys:
@@ -48,6 +50,16 @@ def table(headers, rows):
                 '| ' + ' | '.join(map(escape, row)) + ' |' for row in rows] + ['']
 
 
+def comparison_table(title, names, select, columns):
+    def rows():
+        for name in names:
+            for side, version in SIDES.items():
+                runs = select(name, side)
+                yield [name, version, len(runs)] + [
+                    cell((run.get(key) for run in runs), divisor) for key, divisor in columns.values()]
+    return table([title, 'Версия', 'n', *columns], rows())
+
+
 def profile(report):
     command = report.get('command', [])
     return command[command.index('--profile') + 1] if '--profile' in command else report.get('profile')
@@ -80,26 +92,23 @@ def observe_settled_peak(peaks, item):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for kind in ('native', 'idle', 'active', 'build'):
-        for side in ('before', 'after'):
-            parser.add_argument(f'--{kind}-{side}', type=Path,
-                                action='append' if kind in ('idle', 'active') else 'store')
+    inputs = [(kind, side) for kind in ('native', 'idle', 'active', 'build') for side in SIDES]
+    for kind, side in inputs:
+        parser.add_argument(f'--{kind}-{side}', type=Path,
+                            action='append' if kind in ('idle', 'active') else 'store')
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     if args.output.exists():
         parser.error(f'output already exists: {args.output}')
     memory, readiness, builds = defaultdict(lambda: defaultdict(list)), defaultdict(lambda: defaultdict(list)), {}
-    failed, notices, sources, settled = [], [], [], []
+    failed, notices, settled = [], [], []
     loaded = {}
-    for kind in ('native', 'idle', 'active', 'build'):
-        for side in ('before', 'after'):
-            paths = getattr(args, f'{kind}_{side}') or []
-            if isinstance(paths, Path):
-                paths = [paths]
-            for path in dict.fromkeys(path.resolve() for path in paths):
-                report = json.loads(path.read_text())
-                sources.append((kind, side, path))
-                loaded[(kind, side, path)] = report
+    for kind, side in inputs:
+        paths = getattr(args, f'{kind}_{side}') or []
+        if isinstance(paths, Path):
+            paths = [paths]
+        for path in dict.fromkeys(path.resolve() for path in paths):
+            loaded[kind, side, path] = json.loads(path.read_text())
     if not loaded:
         parser.error('provide at least one input report')
     build_profiles = {profile(report) for (kind, _, _), report in loaded.items() if kind == 'build'}
@@ -107,7 +116,7 @@ def main():
         parser.error(f'build profiles differ: {build_profiles}; compare fast/release separately')
     idle_sources = Counter(side for kind, side, _ in loaded if kind == 'idle')
     for (kind, side, path), report in loaded.items():
-        label = 'до' if side == 'before' else 'после'
+        label = SIDES[side]
         if report.get('status') == 'running':
             notices.append(f'{path}: прогон ещё выполняется; учтены только завершённые успешные кейсы.')
         if kind == 'build':
@@ -270,16 +279,11 @@ def main():
     if notices:
         lines += ['## Ограничения и неполные данные', ''] + [f'- {escape(item)}' for item in notices] + ['']
     lines += ['## Память и CPU', '']
-    memory_rows = []
-    for scenario, sides in sorted(memory.items()):
-        for side in ('before', 'after'):
-            rows = sides.get(side, [])
-            memory_rows.append([scenario, 'до' if side == 'before' else 'после', len(rows)] + [
-                cell([row.get(key) for row in rows], divisor) for key, divisor in (
-                    ('rss_kib', 1024), ('pss_kib', 1024), ('swap_pss_kib', 1024), ('pss_swap_kib', 1024),
-                    ('peak_rss', 1024), ('peak_pss_swap', 1024), ('cpu', 1))])
-    lines += table(['Сценарий', 'Версия', 'n', 'RSS MiB', 'PSS MiB', 'SwapPss MiB', 'PSS+Swap MiB',
-                    'Пик RSS MiB', 'Пик PSS+Swap MiB', 'CPU %'], memory_rows)
+    lines += comparison_table('Сценарий', sorted(memory), lambda name, side: memory[name].get(side, ()), {
+        'RSS MiB': ('rss_kib', 1024), 'PSS MiB': ('pss_kib', 1024), 'SwapPss MiB': ('swap_pss_kib', 1024),
+        'PSS+Swap MiB': ('pss_swap_kib', 1024), 'Пик RSS MiB': ('peak_rss', 1024),
+        'Пик PSS+Swap MiB': ('peak_pss_swap', 1024), 'CPU %': ('cpu', 1),
+    })
     if settled:
         lines += ['## Дерево AgentControl после хода', '',
                   'Каждая строка — один повтор и одна выборка на наибольшем PSS дерева '
@@ -299,17 +303,17 @@ def main():
         lines += ['## Сборка', '', f'Профиль: {next(iter(build_profiles)) or "н/д"}. '
                   'warmup и restore представлены отдельно от стоимости edit; target сохраняется. '
                   'rebuilt_artifacts — число Cargo targets, не число уникальных packages.', '']
-        build_rows = []
-        for phase in ('warmup', 'noop', 'edit', 'restore'):
-            for side in ('before', 'after'):
-                report = builds.get(side, {})
-                rows = [row for row in report.get('phases', []) if row.get('exit_code') == 0
-                        and (row.get('phase') == phase or row.get('phase', '').endswith('-' + phase))]
-                build_rows.append([phase, 'до' if side == 'before' else 'после', len(rows)] + [
-                    cell([row.get(key) for row in rows]) for key in ('wall_seconds', 'user_seconds', 'system_seconds', 'rebuilt_artifacts')])
-        lines += table(['Фаза', 'Версия', 'n', 'Wall с', 'User с', 'System с', 'Rebuilt artifacts'], build_rows)
+
+        def build_runs(phase, side):
+            return [row for row in builds.get(side, {}).get('phases', []) if row.get('exit_code') == 0
+                    and (row.get('phase') == phase or row.get('phase', '').endswith('-' + phase))]
+
+        lines += comparison_table('Фаза', ('warmup', 'noop', 'edit', 'restore'), build_runs, {
+            'Wall с': ('wall_seconds', 1), 'User с': ('user_seconds', 1),
+            'System с': ('system_seconds', 1), 'Rebuilt artifacts': ('rebuilt_artifacts', 1),
+        })
     lines += ['## Исключённые кейсы', ''] + ([f'- {escape(item)}' for item in failed] if failed else ['Нет в переданных отчётах.']) + ['']
-    lines += ['## Исходные отчёты', ''] + [f'- {kind}, {side}: {source_link(path)}' for kind, side, path in sources]
+    lines += ['## Исходные отчёты', ''] + [f'- {kind}, {side}: {source_link(path)}' for kind, side, path in loaded]
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open('x') as stream:
         stream.write('\n'.join(lines) + '\n')

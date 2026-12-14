@@ -8,16 +8,15 @@ fn role_list_mut(parent: &mut toml_edit::Item) -> Result<&mut toml_edit::Item> {
         .context("inline agent source must contain agent_control.roles")
 }
 
-fn matching_role_indices<'a>(
+pub(super) fn matching_role_indices<'a>(
     roles: &'a toml_edit::Item,
     name: &'a str,
-) -> Result<impl Iterator<Item = usize> + 'a> {
+) -> Option<impl Iterator<Item = usize> + 'a> {
     let count = roles
         .as_array_of_tables()
         .map(|roles| roles.len())
-        .or_else(|| roles.as_array().map(|roles| roles.len()))
-        .context("agent_control.roles must be an array")?;
-    Ok((0..count).filter(move |&index| {
+        .or_else(|| roles.as_array().map(|roles| roles.len()))?;
+    Some((0..count).filter(move |&index| {
         roles
             .get(index)
             .and_then(|role| role.get("name"))
@@ -34,7 +33,8 @@ fn selected_item_mut<'a>(
     for name in selection {
         let roles = role_list_mut(current)?;
         let index = {
-            let mut matches = matching_role_indices(roles, name)?;
+            let mut matches = matching_role_indices(roles, name)
+                .context("agent_control.roles must be an array")?;
             let index = matches
                 .next()
                 .with_context(|| format!("inline agent role is unavailable: {name}"))?;
@@ -67,7 +67,8 @@ pub(super) fn remove_selected_role_model(
     };
     let parent = selected_item_mut(document, parents)?;
     let roles = role_list_mut(parent)?;
-    let index = matching_role_indices(roles, name)?
+    let index = matching_role_indices(roles, name)
+        .context("agent_control.roles must be an array")?
         .next()
         .context("inline agent role is unavailable")?;
     roles

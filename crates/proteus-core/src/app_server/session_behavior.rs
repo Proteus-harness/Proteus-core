@@ -4,9 +4,9 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
 
-use super::{AppServerEvent, AppServerHandle, prepare_assembly};
+use super::{AppServerHandle, prepare_assembly};
 use crate::{
-    core::{AppConfig, InstructionSourceConfig, PreparedAssembly, SessionConfigSnapshot},
+    core::{AppConfig, InstructionSourceConfig, PreparedAssembly},
     domain::PermissionMode,
     model_standard::InstructionKind,
 };
@@ -269,15 +269,9 @@ async fn apply(server: &AppServerHandle, selected: Selection, write: bool) -> Re
     }
     let selected = resolved(selected, &baseline);
     let assembly = prepare(server, &baseline, &selected).await?;
-    let effective = assembly.plan().config();
-    let mode = effective.permissions.mode;
+    let mode = assembly.plan().config().permissions.mode;
     let (_, model, reasoning, _) = server.runtime.configuration_view().await;
-    let snapshot = SessionConfigSnapshot::from_runtime_config(
-        effective,
-        assembly.registry(),
-        mode,
-        server.runtime.approval_available(),
-    );
+    let snapshot = assembly.session_config_snapshot(mode, server.runtime.approval_available());
     let report = server
         .runtime
         .reload_assembly_with_commit(
@@ -295,11 +289,7 @@ async fn apply(server: &AppServerHandle, selected: Selection, write: bool) -> Re
         )
         .await?;
     *server.behavior.write().await = selected;
-    let _ = server.events.send(AppServerEvent::ModulesReloaded {
-        old_epoch: report.old_epoch,
-        new_epoch: report.new_epoch,
-        tool_names: report.tool_names,
-    });
+    server.emit_modules_reloaded(report);
     Ok(())
 }
 
@@ -434,50 +424,6 @@ pub(super) async fn restore(server: &AppServerHandle, fresh: bool) -> Result<()>
         }
     }
     Ok(())
-}
-
-pub(super) async fn setting(
-    server: &AppServerHandle,
-) -> Option<proteus_contracts::app_protocol::settings::SessionSetting> {
-    let (baseline, selected) = {
-        let baseline = server.config.read().await;
-        if baseline.modes.is_empty() {
-            return None;
-        }
-        let selection = current_selection(server, &baseline).await;
-        (baseline.clone(), selection.selected)
-    };
-    // The formatter works from an owned snapshot, not the live config lock.
-    Some(render_setting(&baseline.modes, selected))
-}
-
-fn render_setting(
-    modes: &std::collections::BTreeMap<String, crate::domain::BehaviorModeDefinition>,
-    selected: Option<String>,
-) -> proteus_contracts::app_protocol::settings::SessionSetting {
-    use proteus_contracts::app_protocol::settings::{
-        SessionSetting, SessionSettingChoice, SessionSettingControl,
-    };
-    let mut options = Vec::with_capacity(1 + modes.len());
-    options.push(SessionSettingChoice {
-        value: DEFAULT.into(),
-        name: "Из конфига".into(),
-        description: None,
-    });
-    options.extend(modes.iter().map(|(id, definition)| SessionSettingChoice {
-        value: id.clone(),
-        name: definition.title.clone().unwrap_or_else(|| id.clone()),
-        description: None,
-    }));
-    SessionSetting {
-        id: "behavior_mode".into(),
-        name: "Режим поведения".into(),
-        category: Some("behavior".into()),
-        control: SessionSettingControl::Select {
-            value: selected.unwrap_or_else(|| DEFAULT.into()),
-            options,
-        },
-    }
 }
 
 #[cfg(test)]

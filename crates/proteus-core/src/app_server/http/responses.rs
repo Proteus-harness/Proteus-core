@@ -1,11 +1,13 @@
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use futures_core::Stream;
+use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::{
     Request, Response, StatusCode,
+    body::Frame,
     header::{CONTENT_TYPE, HeaderValue},
 };
 
-use super::HttpResponse;
+use super::{HttpResponse, Infallible};
 
 pub(super) fn options_response<B>(
     request: &Request<B>,
@@ -37,6 +39,23 @@ pub(super) fn encoded_json_response(
         Ok(body) => response_with_body(status, "application/json", Bytes::from(body)),
         Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("{error:#}")),
     }
+}
+
+pub(super) fn ndjson_line(value: &impl serde::Serialize) -> serde_json::Result<Bytes> {
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    Ok(line.into())
+}
+
+// Producers keep their own order and error handling. Never buffer the stream here.
+pub(super) fn ndjson_response(
+    frames: impl Stream<Item = Result<Frame<Bytes>, Infallible>> + Send + 'static,
+) -> HttpResponse {
+    Response::builder()
+        .header(CONTENT_TYPE, "application/x-ndjson")
+        .header(hyper::header::CACHE_CONTROL, "no-store")
+        .body(StreamBody::new(frames).boxed_unsync())
+        .expect("valid NDJSON response headers")
 }
 
 pub(super) fn health_response() -> HttpResponse {

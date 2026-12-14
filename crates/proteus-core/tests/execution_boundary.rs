@@ -95,7 +95,8 @@ fn process_search_config() -> AppConfig {
     let component: ProcessComponentConfig = serde_json::from_value(json!({
         "command": "sh",
         "args": [
-            workspace_file("crates/proteus-core/tests/fixtures/process_search.sh"),
+            workspace_file("crates/proteus-core/tests/fixtures/process_swap.sh"),
+            "search",
             "static",
             "execution-boundary-search",
             "execution-boundary-component",

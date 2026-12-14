@@ -1,12 +1,17 @@
 """Synthetic identity and evidence guards; never signal an existing process."""
+from contextlib import closing
+from hashlib import sha256
 import importlib.util
 import json
 from pathlib import Path
+import sqlite3
+from struct import pack
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from uuid import UUID
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("legacy_proc", HERE / "proc.py")
@@ -17,21 +22,48 @@ sys.path.insert(0, str(HERE))
 from run import verified_journals
 
 
+def write_turn(journal, key, *answers):
+    """Seed only the journal read by verified_journals, not a resumable worker database."""
+    session, thread, turn = key
+    opened = dict(task=dict(text="read payload.txt", cwd="/synthetic"), intent=None,
+                  base_history_revision=0, module_epoch=0, config_snapshot={})
+    entries = [dict(kind="turn_opened", payload=opened)]
+    for text in answers:
+        entries.append(dict(kind="turn_settled", payload=dict(
+            status="success", output=dict(text=text, metadata=None), error=None)))
+
+    # sqlite_conversation/canonical.rs: empty base, no history mutation in this turn.
+    owner = (b"sqlite-conversation-canonical/v1" + UUID(journal.parents[1].name).bytes
+             + UUID(journal.parent.name).bytes + UUID(session).bytes + UUID(int=4).bytes)
+    with closing(sqlite3.connect(journal)) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS journal (
+                sequence INTEGER PRIMARY KEY CHECK(sequence>0), record_id TEXT UNIQUE NOT NULL, payload BLOB NOT NULL
+            )""")
+        db.execute("DELETE FROM journal")
+        for seq, entry in enumerate(entries, 1):
+            rid = UUID(int=10 + seq)
+            row = dict(schema_version=21, record_id=str(rid), session_seq=seq, timestamp_ms=seq,
+                       session_id=session, execution_id=str(UUID(int=5)) if seq == 1 else None,
+                       thread_id=thread, turn_id=turn, entry=entry)
+            body = json.dumps(row, separators=(",", ":")).encode()
+            previous_and_current = pack(">QQ", 0, 0)
+            bound = owner + rid.bytes + pack(">Q", 0) + sha256(b"").hexdigest().encode()
+            digest = sha256(bound + pack(">QQ", 0, seq) + previous_and_current + body).digest()
+            db.execute("INSERT INTO journal VALUES (?, ?, ?)", (seq, str(rid), previous_and_current + digest + body))
+
+
 class ControlsTests(unittest.TestCase):
     def test_canonical_journal_and_runtime_results_must_agree(self):
         with tempfile.TemporaryDirectory(dir=HERE) as temporary:
             work = Path(temporary)
-            journal = work / "config/sessions/peer/journal.jsonl"
+            journal = (work / "config/sessions/peer/.conversation" / str(UUID(int=1))
+                       / str(UUID(int=2)) / "conversation.sqlite")
             journal.parent.mkdir(parents=True)
-            key = ("session", "thread", "turn")
+            key = tuple(str(UUID(int=i)) for i in (3, 6, 7))
             expected = "SYNTHETIC_PAYLOAD_abc"
             answer = f"Fake final answer after tool result:\n{expected}"
-            common = dict(session_id=key[0], thread_id=key[1], turn_id=key[2])
-            opened = dict(common, kind="turn_opened")
-            settled = dict(common, kind="turn_settled", payload=dict(storage="inline",
-                value=dict(status="success", error=None, output=dict(text=answer))))
-            source = "".join(json.dumps(entry) + "\n" for entry in (opened, settled))
-            journal.write_text(source)
+            write_turn(journal, key, answer)
+            source = journal.read_bytes()
             events = [
                 ("ModelRequestPrepared", {}),
                 ("ToolCallRequested", {"call": {"id": "call", "name": "read_file", "args": {"path": "payload.txt"}}}),
@@ -43,7 +75,7 @@ class ControlsTests(unittest.TestCase):
             ]
             observations = {key: events}
             self.assertEqual(verified_journals(work, observations, 1, 1, expected)[0]["recorded_round_trips"], 1)
-            self.assertEqual(journal.read_text(), source)
+            self.assertEqual(journal.read_bytes(), source)
             with self.assertRaisesRegex(AssertionError, "unexpected model/tool/turn sequence"):
                 verified_journals(work, {("other", *key[1:]): events}, 1, 1, expected)
             events[2][1]["result"]["output"] = "incorrect"
@@ -53,12 +85,11 @@ class ControlsTests(unittest.TestCase):
             events[-1][1]["output"]["text"] = "incorrect"
             with self.assertRaisesRegex(AssertionError, "incorrect final answer"):
                 verified_journals(work, observations, 1, 1, expected)
-            settled["payload"]["value"]["output"]["text"] = "incorrect"
-            journal.write_text(json.dumps(opened) + "\n" + json.dumps(settled) + "\n")
+            events[-1][1]["output"]["text"] = answer
+            write_turn(journal, key, "incorrect")
             with self.assertRaisesRegex(AssertionError, "incorrect persisted answer"):
                 verified_journals(work, observations, 1, 1, expected)
-            journal.write_text(source + source.splitlines(keepends=True)[-1])
-            events[-1][1]["output"]["text"] = answer
+            write_turn(journal, key, answer, answer)
             with self.assertRaisesRegex(AssertionError, "settlement without one open turn"):
                 verified_journals(work, observations, 1, 1, expected)
 

@@ -31,7 +31,7 @@ use crate::{
 
 use super::{
     AppTranscriptMessage, TranscriptRows, append_delegated_tool_call,
-    append_owned_transcript_tool_result, append_transcript_parts, append_transcript_tool_result,
+    append_owned_transcript_tool_result, append_transcript_parts,
 };
 
 /// Строит завершённый web transcript из canonical journal. Active streaming
@@ -153,6 +153,9 @@ impl TranscriptReplay<'_> {
         replay.finish()
     }
 
+    // Independent borrowed reference for replay tests. Production consumes
+    // each hydrated payload once in render_payload.
+    #[cfg(test)]
     fn render_record(&mut self, record: &JournalRecord, live_turn_id: Option<TurnId>) {
         let Self {
             state,
@@ -246,78 +249,63 @@ impl TranscriptReplay<'_> {
     }
 
     fn render_payload(&mut self, record: &mut JournalRecord, live_turn_id: Option<TurnId>) {
-        if let JournalEntry::ToolEffectRecorded(tool) = &mut record.entry {
-            // Only the fallback effect, never one superseded by a final result.
-            if !self.final_results.contains(&tool.result.call_id) {
-                self.render_owned_result(
-                    record.thread_id,
-                    record.turn_id,
-                    live_turn_id,
-                    &mut tool.result,
-                );
+        let (thread, turn) = (record.thread_id, record.turn_id);
+        let state = &mut self.state;
+        let visibility = &self.visibility;
+        match &mut record.entry {
+            JournalEntry::HistoryMutated(mutation) => {
+                if live_turn_id.is_some() && turn == live_turn_id {
+                    return;
+                }
+                if resets_transcript(mutation) {
+                    state.reset();
+                }
+                let hide_compactor_parts = mutation.mutation != HistoryMutationKind::Append
+                    && mutation.compaction.is_some();
+                // Drop each hydrated message before rendering the next.
+                for mut message in std::mem::take(&mut mutation.messages) {
+                    state.append_owned_message(&mut message, hide_compactor_parts);
+                }
+                state.append_compaction_notice(mutation.compaction.as_ref(), record.timestamp_ms);
             }
-            return;
-        }
-        if let JournalEntry::HistoryMutated(mutation) = &mut record.entry {
-            if live_turn_id.is_some() && record.turn_id == live_turn_id {
-                return;
-            }
-            if resets_transcript(mutation) {
-                self.state.reset();
-            }
-            let hide_compactor_parts =
-                mutation.mutation != HistoryMutationKind::Append && mutation.compaction.is_some();
-            // These hydrated rows are consumed only by this display scan.
-            // Drop the remaining payload of each row before rendering the next.
-            for mut message in std::mem::take(&mut mutation.messages) {
-                self.state
-                    .append_owned_message(&mut message, hide_compactor_parts);
-            }
-            self.state
-                .append_compaction_notice(mutation.compaction.as_ref(), record.timestamp_ms);
-            return;
-        }
-        if let JournalEntry::ModelResponseRecorded(model) = &mut record.entry {
-            if self.visibility.displays_model_response(
-                record.thread_id,
-                record.turn_id,
-                live_turn_id,
-                model.exchange_id,
-            ) && let ModelResponseOutcome::Response { response } = &mut model.outcome
-            {
-                // Earlier scans already captured visibility and dates. Only
-                // this final display pass owns and consumes these messages.
-                for mut message in std::mem::take(&mut response.messages) {
-                    self.state.append_owned_message(&mut message, false);
+            JournalEntry::ModelResponseRecorded(model) => {
+                if visibility.displays_model_response(thread, turn, live_turn_id, model.exchange_id)
+                    && let ModelResponseOutcome::Response { response } = &mut model.outcome
+                {
+                    for mut message in std::mem::take(&mut response.messages) {
+                        state.append_owned_message(&mut message, false);
+                    }
                 }
             }
-            return;
-        }
-        let JournalEntry::ToolResultRecorded(tool) = &mut record.entry else {
-            self.render_record(record, live_turn_id);
-            return;
-        };
-        self.render_owned_result(
-            record.thread_id,
-            record.turn_id,
-            live_turn_id,
-            &mut tool.result,
-        );
-    }
-
-    fn render_owned_result(
-        &mut self,
-        thread_id: Option<ThreadId>,
-        turn_id: Option<TurnId>,
-        live_turn_id: Option<TurnId>,
-        result: &mut crate::domain::ToolResult,
-    ) {
-        if self
-            .visibility
-            .displays_tool_record(thread_id, turn_id, live_turn_id, &result.call_id)
-            && self.state.seen_results.insert(result.call_id.clone())
-        {
-            self.state.append_owned_tool_result(result);
+            JournalEntry::ToolCallRecorded(tool)
+                if visibility.displays_tool_record(thread, turn, live_turn_id, &tool.call.id) =>
+            {
+                match &tool.phase {
+                    ToolCallRecordPhase::Requested { owner } => state
+                        .append_tool_call(&tool.call, owner.parent_call_id().map(String::as_str)),
+                    ToolCallRecordPhase::Resolved { resolution } => {
+                        state.apply_resolution(&tool.call, resolution)
+                    }
+                    ToolCallRecordPhase::ApprovalRequested { .. } => {}
+                }
+            }
+            // A final result always supersedes the fallback effect.
+            JournalEntry::ToolEffectRecorded(tool)
+                if self.final_results.contains(&tool.result.call_id) => {}
+            JournalEntry::ToolEffectRecorded(tool) | JournalEntry::ToolResultRecorded(tool) => {
+                let call_id = &tool.result.call_id;
+                if visibility.displays_tool_record(thread, turn, live_turn_id, call_id)
+                    && state.seen_results.insert(call_id.clone())
+                {
+                    state.append_owned_tool_result(&mut tool.result);
+                }
+            }
+            JournalEntry::TurnSettled(settled)
+                if turn != live_turn_id && visibility.is_root_record(thread, turn) =>
+            {
+                state.append_turn_failure(settled, record.timestamp_ms);
+            }
+            _ => {}
         }
     }
 
@@ -587,8 +575,9 @@ impl TranscriptProjectionState {
         }
     }
 
+    #[cfg(test)]
     fn append_tool_result(&mut self, result: &crate::domain::ToolResult) {
-        append_transcript_tool_result(
+        super::append_transcript_tool_result(
             &mut self.transcript,
             result,
             self.timestamps.call(&result.call_id),

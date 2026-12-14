@@ -25,37 +25,36 @@ use super::{
 
 /// The caller must strictly validate the entire snapshot before invoking this
 /// renderer. A reset is only a render frontier, never a validation frontier.
+/// Stored projections do not filter a live turn; live replay is separate.
 pub(crate) fn journal_transcript_from_source(
     source: &mut JournalReadSnapshot,
-    live_turn_id: Option<TurnId>,
     requests: &[ModelRequestUsage],
 ) -> Result<Vec<AppTranscriptMessage>> {
-    render_source(source, live_turn_id, false, requests).map(DisplayRows::into_full)
+    render_source(source, false, requests).map(DisplayRows::into_full)
 }
 
 pub(crate) fn journal_transcript_for_startup(
     source: &mut JournalReadSnapshot,
     requests: &[ModelRequestUsage],
 ) -> Result<DisplayRows> {
-    render_source(source, None, true, requests)
+    render_source(source, true, requests)
 }
 
 fn render_source(
     source: &mut JournalReadSnapshot,
-    live_turn_id: Option<TurnId>,
     allow_compact: bool,
     requests: &[ModelRequestUsage],
 ) -> Result<DisplayRows> {
     if let Some((root_threads, single_record)) = source.take_staged_causal_roots() {
         return render_causal(
             &mut |visit| {
-                if allow_compact && live_turn_id.is_none() {
+                if allow_compact {
                     source.scan_display_capturing_prefix(visit)
                 } else {
                     source.scan_display(|record| visit(StagedRenderRecord::Journal(record)))
                 }
             },
-            live_turn_id,
+            None,
             single_record,
             allow_compact,
             TranscriptVisibility {
@@ -66,8 +65,7 @@ fn render_source(
             requests,
         );
     }
-    transcript_from_scan(|visit| source.scan_display(visit), live_turn_id, requests)
-        .map(DisplayRows::Full)
+    transcript_from_scan(|visit| source.scan_display(visit), None, requests).map(DisplayRows::Full)
 }
 
 pub(super) fn transcript_from_scan(
@@ -378,33 +376,43 @@ pub(crate) fn journal_transcript_preview(records: Vec<JournalRecord>) -> Vec<App
                 && m.messages.iter().all(|message| matches!(message.parts.as_slice(),
                     [part] if matches!(part.payload, ContentPart::Text { .. }))))
     }) {
-        let mut state = TranscriptProjectionState {
-            timestamps: TranscriptTimestamps::staged(records.len() == 1),
-            ..Default::default()
-        };
+        let mut state = TranscriptProjectionState::default();
+        let mut first_dates = (records.len() > 1).then(std::collections::HashMap::new);
         let mut tail = std::collections::VecDeque::new();
         for record in records {
-            // Keep first dates and part identities even for skipped rows.
-            state.timestamps.collect_record::<false>(&record);
+            let seq = std::num::NonZeroU64::new(record.session_seq)
+                .expect("validated journal sequences start at one");
             let JournalEntry::HistoryMutated(mutation) = record.entry else {
                 unreachable!()
             };
             for mut message in mutation.messages {
+                // Keep the first message date even for hidden or evicted rows.
+                // take_staged_text marks every part before filtering, so any
+                // visible part first occurs here. No second part index is needed.
+                let mut date = record.timestamp_ms;
+                if let Some(dates) = &mut first_dates {
+                    let (first_seq, first_date) = *dates.entry(message.id).or_insert((seq, date));
+                    if first_seq <= seq {
+                        date = first_date;
+                    }
+                }
                 if let Some(text) = state.take_staged_text(&mut message.parts[0]) {
                     if tail.len() == LIMIT {
                         tail.pop_front();
                     }
-                    tail.push_back((message, text));
+                    let row = CompactTextRow {
+                        message_id: message.id,
+                        phase: message.phase,
+                        role: message.role,
+                        text,
+                    };
+                    tail.push_back((row, date));
                 }
             }
         }
-        // All first occurrences are known. Materialize only surviving rows.
         return tail
             .into_iter()
-            .map(|(message, text)| {
-                let date = state.timestamps.message(&message);
-                super::super::content_row(&message, text, date)
-            })
+            .map(|(row, date)| row.into_full(date))
             .collect();
     }
     // ReadDisplayTail already checked record kinds and sequence. Unlike a

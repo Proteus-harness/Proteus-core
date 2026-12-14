@@ -62,10 +62,8 @@ impl PublishingTranscript {
         window: crate::core::session_read_cache::TranscriptWindow,
     ) -> CachedTranscriptPage {
         let total = self.rows.len();
-        let Some(range) = window.range(total) else {
-            return CachedTranscriptPage::Outside;
-        };
-        CachedTranscriptPage::Ready(AppTranscriptPage {
+        let range = window.range(total)?;
+        Ok(AppTranscriptPage {
             revision: self.revision.clone(),
             start: range.start,
             total,

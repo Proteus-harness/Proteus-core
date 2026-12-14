@@ -450,13 +450,13 @@ impl AppServerHandle {
         activity: Option<AppSessionActivity>,
     ) -> Result<AppContextMapSnapshot> {
         let session_dir = self.session_dir_path();
-        let session_id = Some(self.runtime.session_id());
+        let session_id = self.runtime.session_id();
         // Desktop refreshes context on each session snapshot. The preview
         // already has its rows, but its context is available on the next snapshot.
         if self.events.history_is_provisional() {
             let mut snapshot = AppContextMapSnapshot::new(
                 session_dir,
-                session_id,
+                Some(session_id),
                 Some(self.cwd.clone()),
                 Default::default(),
                 Default::default(),
@@ -537,19 +537,27 @@ async fn selected_storage(config: Arc<AppConfig>, cwd: &Path) -> Result<Option<S
 pub struct AgentAppServer;
 type ResumePreview = Box<dyn FnOnce(&Path, AppTranscriptPage) -> AppTranscriptPage + Send>;
 
+// Only child sessions can forward process-peer events. The child can still
+// use the ordinary session bridge when the parent did not request forwarding.
+struct StdioChild<'a> {
+    parent: SessionId,
+    peer_output: Option<&'a tokio::sync::mpsc::Sender<stdio::WriterOutput>>,
+}
+
 impl AgentAppServer {
     pub async fn launch(
         config: AppConfig,
         cwd: PathBuf,
         config_path: Option<&Path>,
     ) -> Result<AppServerHandle> {
-        Self::launch_shared(config.into(), cwd, config_path).await
+        Self::launch_fresh(config.into(), cwd, config_path, None).await
     }
 
-    async fn launch_shared(
+    async fn launch_fresh(
         config: Arc<AppConfig>,
         cwd: PathBuf,
         config_path: Option<&Path>,
+        child: Option<&StdioChild<'_>>,
     ) -> Result<AppServerHandle> {
         Box::pin(Self::launch_inner(
             config,
@@ -557,31 +565,8 @@ impl AgentAppServer {
             config_path,
             None,
             None,
+            child,
             None,
-            None,
-            None,
-            None,
-            false,
-        ))
-        .await
-    }
-
-    async fn launch_child(
-        config: Arc<AppConfig>,
-        cwd: PathBuf,
-        config_path: Option<&Path>,
-        parent_session_id: crate::domain::SessionId,
-        peer_output: Option<&tokio::sync::mpsc::Sender<stdio::WriterOutput>>,
-    ) -> Result<AppServerHandle> {
-        Box::pin(Self::launch_inner(
-            config,
-            cwd,
-            config_path,
-            None,
-            None,
-            Some(parent_session_id),
-            None,
-            peer_output,
             None,
             false,
         ))
@@ -640,7 +625,6 @@ impl AgentAppServer {
             None,
             storage,
             None,
-            None,
             interactive_http,
         ))
         .await
@@ -682,7 +666,6 @@ impl AgentAppServer {
             None,
             None,
             storage,
-            None,
             None,
             true,
         ))
@@ -753,7 +736,6 @@ impl AgentAppServer {
             Some(resumed),
             None,
             Some(storage),
-            None,
             preview,
             false,
         ))
@@ -776,7 +758,6 @@ impl AgentAppServer {
             None,
             None,
             None,
-            None,
             false,
         ))
         .await
@@ -788,9 +769,8 @@ impl AgentAppServer {
         config_path: Option<&Path>,
         module_catalog: Option<ModuleCatalog>,
         resumed_session: Option<crate::core::PreparedSession>,
-        parent_session_id: Option<crate::domain::SessionId>,
+        child: Option<&StdioChild<'_>>,
         storage: Option<StorageService>,
-        peer_output: Option<&tokio::sync::mpsc::Sender<stdio::WriterOutput>>,
         preview: Option<ResumePreview>,
         defer_fresh_session: bool,
     ) -> Result<AppServerHandle> {
@@ -819,8 +799,8 @@ impl AgentAppServer {
         if let Some(storage) = storage {
             builder = builder.with_session_storage(storage);
         }
-        if let Some(parent_session_id) = parent_session_id {
-            builder = builder.with_parent_session_id(parent_session_id);
+        if let Some(child) = child {
+            builder = builder.with_parent_session_id(child.parent);
         }
         let mut display_restore = None;
         let initial_transcript = if let Some(prepared) = resumed_session {
@@ -878,7 +858,7 @@ impl AgentAppServer {
         crate::memory_diagnostics::point("startup.runtime.built", &[]);
         let inherited_model =
             session_selection::restore(&runtime, &config, config_path, selection_is_new).await?;
-        let events = match peer_output {
+        let events = match child.and_then(|child| child.peer_output) {
             Some(output) => AppEventPublisher::for_process_peer(runtime.session_id(), output),
             None => {
                 let events = AppEventPublisher::new(

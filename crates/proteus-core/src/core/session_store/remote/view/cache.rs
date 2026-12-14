@@ -639,20 +639,10 @@ fn read_saved_view(
             header.base,
         )
     };
-    let end = section.rows;
-    let start = end.saturating_sub(PAGE_ROWS);
-    let transcript = CheckedSection(&section).read_range(store, start, end)?;
-    let view = SessionReadView {
-        summary,
-        revision,
-        transcript,
-        cursor: Some(AppTranscriptCursor {
-            revision: source.revision()?,
-            before: start,
-            base,
-        }),
-    };
-    Some((source, view))
+    // Startup uses the internal tail, not a client-selected window.
+    let tail = section.rows.saturating_sub(PAGE_ROWS)..section.rows;
+    let page = CheckedSection(&section).read_page(store, tail, base, &source, None)?;
+    Some((source, SessionReadView::from_page(summary, revision, page)))
 }
 
 pub(super) fn transcript_page(
@@ -703,18 +693,13 @@ fn page_from_header(
         (header.transcript, header.source, header.base)
     };
     let total = section.rows;
-    let Some(range) = window.range(total) else {
-        return Some(CachedTranscriptPage::Outside);
+    let range = match window.range(total) {
+        Ok(range) => range,
+        Err(error) => return Some(Err(error)),
     };
-    let start = range.start;
-    let messages = CheckedSection(&section).read_range(store, start, range.end)?;
-    Some(CachedTranscriptPage::Ready(AppTranscriptPage {
-        revision: verified_revision.or_else(|| source.revision())?,
-        start,
-        total,
-        messages,
-        base,
-    }))
+    CheckedSection(&section)
+        .read_page(store, range, base, &source, verified_revision)
+        .map(Ok)
 }
 
 pub(super) fn save_model(

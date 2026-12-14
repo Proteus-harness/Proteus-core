@@ -1,5 +1,5 @@
 //! Disposable display projections over immutable backend snapshots.
-use std::{borrow::Cow, sync::Arc};
+use std::borrow::Cow;
 
 use anyhow::Result;
 use proteus_contracts::{
@@ -48,20 +48,8 @@ pub(crate) struct SessionReadModel {
     pub(super) prefix: Option<PrefixIdentities>,
 }
 
-// A validated revision can prove a position invalid without permitting cache recovery.
-enum CachedTranscriptPage {
-    Ready(AppTranscriptPage),
-    Outside,
-}
-
-impl CachedTranscriptPage {
-    fn into_page(self) -> Option<AppTranscriptPage> {
-        match self {
-            Self::Ready(page) => Some(page),
-            Self::Outside => None,
-        }
-    }
-}
+// None from a lookup is a cache miss. A bad position in a verified revision is not.
+type CachedTranscriptPage = Result<AppTranscriptPage, &'static str>;
 
 #[derive(Debug)]
 pub(crate) struct SessionReadView {
@@ -84,11 +72,6 @@ impl SessionReadView {
             }),
         }
     }
-}
-
-enum FreshUsage {
-    Publishing(Arc<SessionUsageSnapshot>),
-    Saved(SessionUsageSnapshot),
 }
 
 #[derive(Debug)]
@@ -236,7 +219,6 @@ impl RemoteSessionStore {
             ));
             let page = pending
                 .page(None.into())
-                .into_page()
                 .expect("tail of validated transcript");
             *self.handles.publishing.lock().unwrap() = Some(pending.clone());
             let store = self.clone();
@@ -379,20 +361,20 @@ impl RemoteSessionStore {
         cache::read_saved_startup_view(self)
     }
 
-    pub(super) fn project_usage_blocking<T>(
-        &self,
-        project: impl FnOnce(Cow<'_, SessionUsageSnapshot>) -> T,
+    pub(crate) async fn project_usage<T: Send + 'static>(
+        self,
+        project: impl FnOnce(Cow<'_, SessionUsageSnapshot>) -> T + Send + 'static,
     ) -> Result<T> {
-        match self.fresh_read_usage() {
-            Some(FreshUsage::Publishing(usage)) => {
-                // The projection retains the report, not the display rows or publication permit.
-                return Ok(project(Cow::Borrowed(&usage)));
-            }
-            Some(FreshUsage::Saved(usage)) => return Ok(project(Cow::Owned(usage))),
-            None => {}
-        }
-        let usage = self.read_current_usage_blocking()?;
-        Ok(project(Cow::Owned(usage)))
+        tokio::task::spawn_blocking(move || {
+            self.with_cached_usage(false, |cached| {
+                let usage = match cached {
+                    Some(usage) => usage,
+                    None => Cow::Owned(self.read_current_usage_blocking()?),
+                };
+                Ok(project(usage))
+            })
+        })
+        .await?
     }
 
     /// An open session can reuse its published report while a turn appends to
@@ -403,32 +385,32 @@ impl RemoteSessionStore {
         project: impl FnOnce(Option<Cow<'_, SessionUsageSnapshot>>) -> T + Send + 'static,
     ) -> Result<T> {
         let store = self.clone();
-        Ok(tokio::task::spawn_blocking(move || {
-            let usage = if last_published {
-                cache::header(&store)
-                    .map(|header| FreshUsage::Saved(header.usage))
-                    .or_else(|| {
-                        store
-                            .publishing_transcript(None)
-                            .map(|pending| FreshUsage::Publishing(pending.usage.clone()))
-                    })
-            } else {
-                store.fresh_read_usage()
-            };
-            match usage {
-                Some(FreshUsage::Publishing(usage)) => project(Some(Cow::Borrowed(&usage))),
-                Some(FreshUsage::Saved(usage)) => project(Some(Cow::Owned(usage))),
-                None => project(None),
-            }
-        })
-        .await?)
+        Ok(
+            tokio::task::spawn_blocking(move || store.with_cached_usage(last_published, project))
+                .await?,
+        )
     }
 
-    fn fresh_read_usage(&self) -> Option<FreshUsage> {
-        if let Some(usage) = self.current_publishing_metadata(|pending| pending.usage.clone()) {
-            return Some(FreshUsage::Publishing(usage));
-        }
-        Some(FreshUsage::Saved(cache::fresh_header(self)?.usage))
+    fn with_cached_usage<T>(
+        &self,
+        last_published: bool,
+        project: impl FnOnce(Option<Cow<'_, SessionUsageSnapshot>>) -> T,
+    ) -> T {
+        // Keep only the report, not the display rows or publication permit, through projection.
+        let publishing = if last_published {
+            if let Some(usage) = cache::header(self).map(|header| header.usage) {
+                return project(Some(Cow::Owned(usage)));
+            }
+            self.publishing_transcript(None)
+                .map(|pending| pending.usage.clone())
+        } else {
+            self.current_publishing_metadata(|pending| pending.usage.clone())
+        };
+        project(match publishing.as_deref() {
+            Some(usage) => Some(Cow::Borrowed(usage)),
+            None if last_published => None,
+            None => cache::fresh_header(self).map(|header| Cow::Owned(header.usage)),
+        })
     }
 
     pub(crate) fn fresh_context_summary(&self) -> Option<AppContextHistorySummary> {
@@ -469,12 +451,9 @@ impl RemoteSessionStore {
         window: crate::core::session_read_cache::TranscriptWindow,
         revision: Option<&str>,
     ) -> Result<Option<AppTranscriptPage>> {
-        match self.lookup_saved_transcript_page(window, revision) {
-            Some(CachedTranscriptPage::Outside) => {
-                anyhow::bail!("history position is outside the requested revision")
-            }
-            page => Ok(page.and_then(CachedTranscriptPage::into_page)),
-        }
+        self.lookup_saved_transcript_page(window, revision)
+            .transpose()
+            .map_err(anyhow::Error::msg)
     }
 
     fn lookup_saved_transcript_page(
@@ -497,7 +476,7 @@ impl RemoteSessionStore {
                 self.publishing_transcript(None)
                     .map(|pending| pending.page(None.into()))
             })
-            .and_then(CachedTranscriptPage::into_page)
+            .and_then(Result::ok)
     }
 
     pub(crate) fn saved_transcript(&self, revision: &str) -> Option<Vec<AppTranscriptMessage>> {

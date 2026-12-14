@@ -4,29 +4,19 @@ use super::*;
 
 pub(in crate::app_server::config_builder) fn toml_roles<'a>(
     document: &mut toml_edit::DocumentMut,
-    edits: impl Iterator<Item = RoleModelEdit<'a>>,
+    edits: impl Iterator<Item = (&'a SourceModelRole, Option<&'a str>)>,
 ) -> Result<()> {
-    for edit in edits {
+    for (role, choice) in edits {
         let entries = document
             .get_mut("agent_control")
             .and_then(|v| v.get_mut("roles"))
             .context("agent role source is unavailable")?;
-        let len = entries
-            .as_array_of_tables()
-            .map(|v| v.len())
-            .or_else(|| entries.as_array().map(|v| v.len()))
-            .context("agent roles must be an array")?;
-        let index = (0..len)
-            .find(|&i| {
-                entries
-                    .get(i)
-                    .and_then(|v| v.get("name"))
-                    .and_then(toml_edit::Item::as_str)
-                    == Some(edit.name)
-            })
+        let index = inline_source::matching_role_indices(entries, &role.name)
+            .context("agent roles must be an array")?
+            .next()
             .context("agent role source is unavailable")?;
         let entry = entries.get_mut(index).unwrap();
-        let target = if edit.child_choice {
+        let target = if role.child_choice {
             entry
                 .get_mut("config")
                 .context("inline config source is unavailable")?
@@ -37,7 +27,7 @@ pub(in crate::app_server::config_builder) fn toml_roles<'a>(
             .as_table_like_mut()
             .context("agent role must be an object")?;
         target.remove("active_provider");
-        match edit.model {
+        match choice {
             Some(alias) => {
                 target.insert("model", toml_edit::value(alias));
             }
@@ -51,38 +41,17 @@ pub(in crate::app_server::config_builder) fn toml_roles<'a>(
 
 pub(in crate::app_server::config_builder) fn json_roles<'a>(
     source: &mut serde_json::Map<String, Value>,
-    edits: impl Iterator<Item = RoleModelEdit<'a>>,
+    edits: impl Iterator<Item = (&'a SourceModelRole, Option<&'a str>)>,
 ) -> Result<()> {
-    for edit in edits {
-        let entry = source
-            .get_mut("agent_control")
-            .and_then(|v| v.get_mut("roles"))
-            .and_then(Value::as_array_mut)
-            .and_then(|entries| {
-                entries
-                    .iter_mut()
-                    .find(|entry| entry.get("name").and_then(Value::as_str) == Some(edit.name))
+    use crate::core::RoleTargetError;
+    for (role, choice) in edits {
+        role.write_json_choice(source, choice).map_err(|error| {
+            anyhow::Error::msg(match error {
+                RoleTargetError::MissingRole => "agent role source is unavailable",
+                RoleTargetError::MissingConfig => "inline config source is unavailable",
+                RoleTargetError::NotAnObject => "agent role must be an object",
             })
-            .context("agent role source is unavailable")?;
-        let target = if edit.child_choice {
-            entry
-                .get_mut("config")
-                .context("inline config source is unavailable")?
-        } else {
-            entry
-        };
-        let target = target
-            .as_object_mut()
-            .context("agent role must be an object")?;
-        target.remove("active_provider");
-        match edit.model {
-            Some(alias) => {
-                target.insert("model".into(), Value::String(alias.to_owned()));
-            }
-            None => {
-                target.remove("model");
-            }
-        }
+        })?;
     }
     Ok(())
 }

@@ -88,79 +88,76 @@ async fn read(state: &HttpAppState, path: &str, query: Option<&str>) -> Result<H
         path if path.starts_with("/workspace/") => {
             super::workspace::routes::get(state, path, query).await?
         }
-        "/events"
-        | "/config"
-        | "/config/local"
-        | "/config/builder"
-        | "/model/quota"
-        | "/pending"
-        | "/sessions/current"
-        | "/inspect/topology"
-        | "/inspect/plan"
-        | "/inspect/topology.mmd"
-        | "/inspect/topology.map"
-        | "/inspect/topology.runtime"
-        | "/inspect/topology.runtime.mmd" => {
-            let server = server_for_query(state, query).await?;
-            match path {
-                "/events" => sse_response(state.clone(), server).await,
-                "/config" | "/config/local" => {
-                    let catalog = if path == "/config/local" {
-                        CatalogScope::Local
-                    } else if query
-                        .unwrap_or_default()
-                        .split('&')
-                        .any(|part| part == "catalog=active")
-                    {
-                        CatalogScope::Active
-                    } else {
-                        CatalogScope::All
-                    };
-                    json_response(
-                        StatusCode::OK,
-                        &config_summary_with_activity(state, &server, catalog).await,
-                    )
+        _ => {
+            enum View {
+                Events,
+                Config { local: bool },
+                Builder,
+                Pending,
+                Quota,
+                Current,
+                Plan,
+                Topology,
+                Text(fn(&crate::core::TopologySnapshot) -> String),
+            }
+            let view = match path {
+                "/events" => View::Events,
+                "/config" => View::Config { local: false },
+                "/config/local" => View::Config { local: true },
+                "/config/builder" => View::Builder,
+                "/pending" => View::Pending,
+                "/model/quota" => View::Quota,
+                "/sessions/current" => View::Current,
+                "/inspect/plan" => View::Plan,
+                "/inspect/topology" => View::Topology,
+                "/inspect/topology.mmd" => View::Text(render_topology_mermaid),
+                "/inspect/topology.map" => View::Text(render_topology_map),
+                "/inspect/topology.runtime" => View::Text(render_topology_runtime_path),
+                "/inspect/topology.runtime.mmd" => View::Text(render_topology_runtime_mermaid),
+                _ => {
+                    return Ok(error_response(
+                        StatusCode::NOT_FOUND,
+                        "unknown app-server HTTP endpoint",
+                    ));
                 }
-                "/config/builder" => {
+            };
+            let server = server_for_query(state, query).await?;
+            match view {
+                View::Events => sse_response(state.clone(), server).await,
+                View::Config { local } => {
+                    let scope = match (local, query) {
+                        (true, _) => CatalogScope::Local,
+                        (_, Some(q)) if q.split('&').any(|p| p == "catalog=active") => {
+                            CatalogScope::Active
+                        }
+                        _ => CatalogScope::All,
+                    };
+                    let summary = config_summary_with_activity(state, &server, scope).await;
+                    json_response(StatusCode::OK, &summary)
+                }
+                View::Builder => {
                     json_response(StatusCode::OK, &server.config_builder_snapshot().await)
                 }
-                "/pending" => server
+                View::Pending => server
                     .events
                     .with_pending_snapshot(|snapshot| json_response(StatusCode::OK, snapshot)),
-                "/model/quota" => match server.model_quota().await {
+                View::Quota => match server.model_quota().await {
                     Ok(quota) => json_response(StatusCode::OK, &quota),
                     Err(error) => error_response(StatusCode::BAD_GATEWAY, &format!("{error:#}")),
                 },
-                "/sessions/current" => {
+                View::Current => {
                     session_summaries_response(state, Some(server.cwd_path().to_path_buf())).await?
                 }
-                "/inspect/plan" => {
+                View::Plan => {
                     let snapshot = server.runtime.snapshot().await;
                     json_response(StatusCode::OK, &snapshot.assembly_plan)
                 }
-                path => {
-                    let snapshot = server.topology_snapshot().await;
-                    match path {
-                        "/inspect/topology" => json_response(StatusCode::OK, &snapshot),
-                        "/inspect/topology.mmd" => {
-                            text_response(StatusCode::OK, render_topology_mermaid(&snapshot))
-                        }
-                        "/inspect/topology.map" => {
-                            text_response(StatusCode::OK, render_topology_map(&snapshot))
-                        }
-                        "/inspect/topology.runtime" => {
-                            text_response(StatusCode::OK, render_topology_runtime_path(&snapshot))
-                        }
-                        "/inspect/topology.runtime.mmd" => text_response(
-                            StatusCode::OK,
-                            render_topology_runtime_mermaid(&snapshot),
-                        ),
-                        _ => unreachable!("validated session read route"),
-                    }
+                View::Topology => json_response(StatusCode::OK, &server.topology_snapshot().await),
+                View::Text(render) => {
+                    text_response(StatusCode::OK, render(&server.topology_snapshot().await))
                 }
             }
         }
-        _ => error_response(StatusCode::NOT_FOUND, "unknown app-server HTTP endpoint"),
     };
     Ok(response)
 }

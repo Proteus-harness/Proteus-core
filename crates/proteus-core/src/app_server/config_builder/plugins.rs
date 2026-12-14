@@ -1,6 +1,6 @@
 //! Process component inventory and tool provenance for the settings builder.
 //! Discovery stays separate from the executable ToolRegistry.
-use std::collections::{BTreeMap, HashSet, btree_map::Entry};
+use std::collections::{BTreeMap, HashSet};
 
 use proteus_contracts::app_protocol::config_builder::{
     ConfigBuilderPlugin, ConfigBuilderPluginExport, ConfigBuilderToolPack,
@@ -14,90 +14,33 @@ use crate::{
 
 use super::{ConfigBuilderTool, ConfigBuilderWarning};
 
-struct PendingTool<'a> {
-    source: &'a ToolSource,
-    spec: &'a ToolListing,
-    enabled: bool,
-    runtime_managed: bool,
-}
-
-impl<'a> PendingTool<'a> {
-    fn new(
-        source: &'a ToolSource,
-        spec: &'a ToolListing,
-        enabled: bool,
-        runtime_managed: bool,
-    ) -> Self {
-        Self {
-            source,
-            spec,
-            enabled,
-            runtime_managed,
-        }
-    }
-
-    fn into_row(self) -> ConfigBuilderTool {
-        ConfigBuilderTool {
-            name: self.spec.name.clone(),
-            source: self.source.label(),
-            owner: self.source.process_owner().cloned(),
-            safety: tool_safety_label(&self.spec.safety).to_owned(),
-            description: self.spec.description.clone(),
-            enabled: self.enabled,
-            runtime_managed: self.runtime_managed,
-            registered: self.enabled,
-        }
-    }
-}
-
 pub(super) fn builder_tools(
     inventory: &[(ToolSource, ToolListing)],
-    process_tool_specs: &[(ToolSource, ToolListing)],
+    initial_specs: &[(ToolSource, ToolListing)],
+    refreshed_specs: Option<&[(ToolSource, ToolListing)]>,
     enabled_tools: &[String],
 ) -> (Vec<ConfigBuilderTool>, Vec<ConfigBuilderWarning>) {
-    // Most profiles are cheaper to scan. For large inventories, also give
-    // managed tools and occasional membership checks a no-allocation path.
-    let use_index = inventory.len() >= 128 && enabled_tools.len() >= 128;
-    let mut linear_probes = 8usize;
-    let mut enabled_index = None;
+    // Initial discovery augments the inventory once per missing name. Refresh
+    // rows can warn about conflicts, but cannot enable a newly discovered tool.
     let mut tools = inventory
         .iter()
-        .map(|(source, spec)| {
-            let runtime_managed = runtime_managed_tool(source);
-            let enabled = runtime_managed
-                || if use_index && linear_probes == 0 {
-                    enabled_index
-                        .get_or_insert_with(|| {
-                            enabled_tools
-                                .iter()
-                                .map(String::as_str)
-                                .collect::<HashSet<_>>()
-                        })
-                        .contains(spec.name.as_str())
-                } else {
-                    linear_probes = linear_probes.saturating_sub(1);
-                    enabled_tools.contains(&spec.name)
-                };
-            (
-                spec.name.as_str(),
-                PendingTool::new(source, spec, enabled, runtime_managed),
-            )
-        })
+        .map(|(source, spec)| (spec.name.as_str(), (source, spec, true)))
         .collect::<BTreeMap<_, _>>();
+    for (source, spec) in initial_specs {
+        tools
+            .entry(spec.name.as_str())
+            .or_insert((source, spec, true));
+    }
+    let use_index = tools.len() >= 128 && enabled_tools.len() >= 128;
     let mut warnings = Vec::new();
-    for (source, spec) in process_tool_specs {
-        let occupied = match tools.entry(spec.name.as_str()) {
-            Entry::Vacant(slot) => {
-                slot.insert(PendingTool::new(source, spec, false, false));
-                continue;
-            }
-            Entry::Occupied(slot) => slot,
-        };
-        let registered = occupied.get();
+    for (source, spec) in refreshed_specs.unwrap_or(initial_specs) {
+        let (registered, _, _) = *tools
+            .entry(spec.name.as_str())
+            .or_insert((source, spec, false));
         let incoming_owner = source.process_owner();
-        let current_owner = registered.source.process_owner();
+        let current_owner = registered.process_owner();
         if current_owner != incoming_owner {
-            let current_label = registered.source.label();
+            let current_label = registered.label();
             let source_label = source.label();
             // The concatenated display label can hide where one owner field ends.
             let message = match (incoming_owner, current_owner) {
@@ -122,11 +65,40 @@ pub(super) fn builder_tools(
             });
         }
     }
-    // The ordered merge needs only provenance until the final rows are built.
-    (
-        tools.into_values().map(PendingTool::into_row).collect(),
-        warnings,
-    )
+    let mut linear_probes = 8usize;
+    let mut enabled_index = None;
+    let rows = tools
+        .into_values()
+        .map(|(source, spec, in_inventory)| {
+            let runtime_managed = in_inventory && runtime_managed_tool(source);
+            let enabled = runtime_managed
+                || (in_inventory
+                    && if use_index && linear_probes == 0 {
+                        enabled_index
+                            .get_or_insert_with(|| {
+                                enabled_tools
+                                    .iter()
+                                    .map(String::as_str)
+                                    .collect::<HashSet<_>>()
+                            })
+                            .contains(spec.name.as_str())
+                    } else {
+                        linear_probes = linear_probes.saturating_sub(1);
+                        enabled_tools.contains(&spec.name)
+                    });
+            ConfigBuilderTool {
+                name: spec.name.clone(),
+                source: source.label(),
+                owner: source.process_owner().cloned(),
+                safety: tool_safety_label(&spec.safety).to_owned(),
+                description: spec.description.clone(),
+                enabled,
+                runtime_managed,
+                registered: enabled,
+            }
+        })
+        .collect();
+    (rows, warnings)
 }
 
 fn pack_members(tools: &[ConfigBuilderTool]) -> BTreeMap<(&str, &str), (Vec<&str>, bool)> {
@@ -225,7 +197,8 @@ mod tests {
         );
         let (_, warnings) = builder_tools(
             &[(registered, spec.clone().into())],
-            &[(candidate, spec.into())],
+            &[],
+            Some(&[(candidate, spec.into())]),
             &["fixture".into()],
         );
         assert_eq!(warnings.len(), 1);

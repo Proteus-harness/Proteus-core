@@ -20,7 +20,7 @@ consumer, но сам по себе не вводит новый public contract
 | `# AGENTS.md instructions` | `context-pack` provider `project_instructions` в `codex_context` | model-facing context render | upstream-shaped текстовый envelope; не признак persistent/ephemeral history |
 | summary prefix (`SUMMARY_PREFIX`) | `codex-context-preparation` | `codex-context-preparation` | префикс текста (само-согласован, ок) |
 | `CanonicalPart.scope` | workflow/context construction | `codex-context-preparation`, Python `python_suffix`, `coding-workflow/history.rs` | непустое сообщение со всеми parts в `request` — ephemeral context; `message.name` не влияет на классификацию |
-| typed диагностика `ContextPreparationOutput` | preparation hooks | `HistoryCompactionReport`, workflow, replay | оценки, порог и описательные причины — явные поля; числа сообщений — фактические input/output; `metadata` переносится непрозрачно и не подменяет поля отчёта |
+| typed диагностика `ContextPreparationOutput` | preparation hooks | `HistoryCompactionReport`, workflow | оценки, порог и описательные причины — явные поля; числа сообщений — фактические input/output; `metadata` переносится непрозрачно и не подменяет поля отчёта |
 | `ContextChunk.render_mode` | context builders/providers и search modules | model adapters | обязательный `ContextRenderMode`: `source_annotated` или `verbatim`; metadata не управляет model-visible текстом |
 | chunk source `repo_aware:*` / `codex_context:*`, metadata `provider`/`reason`/`context_profile` | `context-pack` | app-server `context_map`, UI/debug views | строковые префиксы и metadata keys |
 | tool metadata `hot`, `category`, `tags`, `aliases` | tool implementations и MCP discovery | `tool-selection-hook` (`metadata_hot`) | metadata JSON у tool spec |

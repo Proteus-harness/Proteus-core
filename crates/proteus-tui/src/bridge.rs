@@ -87,7 +87,7 @@ pub struct Bridge {
     api: Client,
     initial: PathBuf,
     config: Arc<ConfigSummary>,
-    models: OnceCell<Vec<Value>>,
+    models: OnceCell<Vec<catalog::Model>>,
     aliases: Aliases,
     registry: Mutex<Registry>,
     children: crate::children::Children,
@@ -212,7 +212,7 @@ impl Bridge {
         chat
     }
 
-    async fn catalog(&self) -> Result<&[Value]> {
+    async fn catalog(&self) -> Result<&[catalog::Model]> {
         Ok(self
             .models
             .get_or_try_init(|| async {
@@ -281,13 +281,15 @@ impl Bridge {
             Start::Resumed => self.resume.clone(),
             Start::ById(id) => Some(id.to_owned()),
             Start::Latest => {
-                let rows = self
-                    .sessions(&format!(
-                        "limit=1&order=desc&parentID=null&project={}",
-                        self.project
-                    ))
-                    .await?;
-                rows["data"][0]["id"].as_str().map(str::to_owned)
+                let mut latest = None;
+                for chat in self.catalog_chats(Some(&self.project), None).await? {
+                    let updated = chat.updated().await;
+                    // Match the stable descending /session sort, including ties.
+                    if latest.as_ref().is_none_or(|(prior, _)| updated > *prior) {
+                        latest = Some((updated, chat.output.id.clone()));
+                    }
+                }
+                latest.map(|(_, id)| id)
             }
         };
         if let Some(id) = &selected {
@@ -342,6 +344,20 @@ impl Bridge {
         Ok(json!({"data":info}))
     }
 
+    async fn catalog_chats<'a>(
+        &self,
+        project: Option<&'a str>,
+        directory: Option<&'a str>,
+    ) -> Result<impl Iterator<Item = Arc<Chat>> + 'a> {
+        let current = project == Some(self.project.as_str())
+            || directory.is_some_and(|d| Path::new(d) == self.root);
+        self.refresh(!current).await?;
+        Ok(self.all().await.into_iter().filter(move |chat| {
+            project.is_none_or(|id| chat.project == id)
+                && directory.is_none_or(|dir| chat.output.location["directory"] == dir)
+        }))
+    }
+
     async fn sessions(&self, qs: &str) -> Result<Value> {
         // OpenCode represents a request for top-level sessions as
         // parentID=null. Only an actual parent selects a list of children.
@@ -350,21 +366,12 @@ impl Bridge {
         }
         let project = query(qs, "project");
         let directory = query(qs, "directory");
-        let current = project.as_deref() == Some(&self.project)
-            || directory
-                .as_deref()
-                .is_some_and(|d| Path::new(d) == self.root);
-        self.refresh(!current).await?;
+        let chats = self
+            .catalog_chats(project.as_deref(), directory.as_deref())
+            .await?;
         let mut list = vec![];
         let search = query(qs, "search").unwrap_or_default().to_lowercase();
-        for chat in self.all().await {
-            if project.as_ref().is_some_and(|id| id != &chat.project)
-                || directory
-                    .as_deref()
-                    .is_some_and(|dir| chat.output.location["directory"] != dir)
-            {
-                continue;
-            }
+        for chat in chats {
             let info = chat.info().await;
             if search.is_empty()
                 || info["title"]
@@ -387,10 +394,12 @@ impl Bridge {
         let skip = query(qs, "cursor")
             .and_then(|id| list.iter().position(|row| row["id"] == id))
             .map_or(0, |i| i + 1);
-        let mut list = list.split_off(skip);
-        let next = (list.len() > take).then(|| list[take - 1]["id"].clone());
-        list.truncate(take);
-        Ok(json!({"data":list,"cursor":{"previous":null,"next":next}}))
+        // Move just this page, without copying the whole suffix or
+        // serializing the rendered session cards into a second JSON tree.
+        let next = (list.len() - skip > take).then(|| &list[skip + take - 1]["id"]);
+        let mut page = json!({"data":null,"cursor":{"previous":null,"next":next}});
+        page["data"] = Value::Array(list.drain(skip..).take(take).collect());
+        Ok(page)
     }
 
     async fn all(&self) -> Vec<Arc<Chat>> {
@@ -408,7 +417,12 @@ impl Bridge {
         let parts: Vec<_> = path.split('/').collect();
         let location_hint = query(qs, "location[directory]");
         let workspace = self.workspace(location_hint.as_deref()).await?;
-        let local = |data: Value| json!({"location":{"directory":workspace},"data":data});
+        // Move the rendered data into the envelope; json!(data) rebuilds the entire tree.
+        let local = |data: Value| {
+            let mut reply = json!({"location":{"directory":workspace}});
+            reply["data"] = data;
+            reply
+        };
         let answer = match (method, parts.as_slice()) {
             ("GET", ["info"]) => {
                 json!({"version":VERSION,"pid":std::process::id(),"hostname":"Proteus","urls":[format!("http://{addr}")],"paths":{"tmp":std::env::temp_dir()},"capabilities":{"persistentPty":false}})
@@ -436,21 +450,23 @@ impl Bridge {
                     json!([{"type":"document","path":workspace.join("Proteus"),"info":{"model":{"providerID":selected["providerID"],"model":selected["id"],"variant":selected["variant"]}}}])
                 }
             }
-            ("GET", ["model"]) => local(json!(self.catalog().await?)),
+            ("GET", ["model"]) => local(Value::Array(
+                self.catalog()
+                    .await?
+                    .iter()
+                    .map(catalog::Model::card)
+                    .collect(),
+            )),
             ("GET", ["model", "default"]) => {
-                let selected = catalog::selection(&self.config);
+                let rows = self.catalog().await?;
                 local(
-                    self.catalog()
-                        .await?
-                        .iter()
-                        .find(|m| {
-                            m["id"] == selected["id"] && m["providerID"] == selected["providerID"]
-                        })
-                        .cloned()
+                    rows.iter()
+                        .find(|row| row.current(&self.config))
+                        .map(catalog::Model::card)
                         .unwrap_or_default(),
                 )
             }
-            ("GET", ["provider"]) => local(json!(catalog::providers(self.catalog().await?))),
+            ("GET", ["provider"]) => local(Value::Array(catalog::providers(self.catalog().await?))),
             ("GET", ["agent"]) => local(json!([catalog::agent(&self.config)])),
             ("GET", ["command"]) => {
                 let commands: Vec<UserCommand> = serde_json::from_value(

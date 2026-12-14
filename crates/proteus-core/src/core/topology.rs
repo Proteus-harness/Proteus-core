@@ -72,12 +72,7 @@ fn build_snapshot(
         .collect::<Vec<_>>();
 
     let slots = build_slots(plan.catalog_entries(), active_modules);
-    let mut modules = build_modules(plan.catalog_entries(), active_modules);
-    for module in &mut modules {
-        if module.slot == "hook" {
-            module.active = plan.hooks.contains(&module.id);
-        }
-    }
+    let modules = build_modules(plan.catalog_entries(), active_modules, &plan.hooks);
     let tools = build_tools(config, tools, &mut warnings);
     let mut edges = build_edges(active_modules, &modules, &tools);
     for (index, id) in plan.hooks.iter().enumerate() {

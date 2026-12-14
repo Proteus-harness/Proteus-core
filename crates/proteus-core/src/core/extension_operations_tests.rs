@@ -304,7 +304,7 @@ fn bind(
             ModelExecutionBinding::with_recorder(scope, facts),
             1_000,
         )
-        .with_hooks(hooks.clone(), tools.binding().attribution(), "/tmp".into()),
+        .with_hooks(hooks.clone(), "/tmp".into()),
     );
     let bound = tools.with_hooks(hooks).with_operations(Some(ops.clone()));
     (chain, ops, root, bound)
@@ -319,7 +319,7 @@ async fn auxiliary_model_skips_recursive_hook_and_records_actual_hook_owner() {
         calls: AtomicUsize::new(0),
         wait: false,
     });
-    let (_chain, _ops, root, _tools) = bind(
+    let (_chain, _ops, root, tools) = bind(
         ExecutionScope::fresh(CancellationToken::new()),
         provider.clone(),
         facts.clone(),
@@ -333,7 +333,11 @@ async fn auxiliary_model_skips_recursive_hook_and_records_actual_hook_owner() {
     root.complete(request()).await.unwrap();
     assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
     assert_eq!(hook.calls.load(Ordering::SeqCst), 1);
-    let invocation_id = facts.traces.lock().unwrap()[0].steps[0].invocation_id;
+    let invocation_id = {
+        let traces = facts.traces.lock().unwrap();
+        assert_eq!(traces[0].input.attribution, tools.binding().attribution());
+        traces[0].steps[0].invocation_id
+    };
     assert_eq!(
         *facts.requests.lock().unwrap(),
         vec![

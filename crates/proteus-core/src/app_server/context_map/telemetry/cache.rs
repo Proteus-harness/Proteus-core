@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-use super::{SessionFilter, Telemetry};
+use super::{SessionId, Telemetry};
 
 const MAX_LOGS: usize = 16;
 const MAX_ENTRIES: usize = 128;
@@ -13,25 +13,7 @@ const MAX_ENTRIES: usize = 128;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ENTRY_BYTES: usize = 1024 * 1024;
 
-type Scope<'a> = (&'a Path, &'a SessionFilter<'a>);
-
-struct Key {
-    path: PathBuf,
-    session: SessionFilter<'static>,
-}
-
-impl Key {
-    fn new((path, session): Scope<'_>) -> Self {
-        Self {
-            path: path.to_path_buf(),
-            session: session.owned(),
-        }
-    }
-
-    fn scope(&self) -> Scope<'_> {
-        (&self.path, &self.session)
-    }
-}
+type Scope<'a> = (&'a Path, SessionId);
 
 #[derive(PartialEq, Eq)]
 pub(super) struct SourceStamp {
@@ -71,10 +53,17 @@ impl SourceStamp {
 }
 
 struct Entry {
-    key: Key,
+    path: PathBuf,
+    session: SessionId,
     source: SourceStamp,
     telemetry: Arc<Telemetry>,
     bytes: usize,
+}
+
+impl Entry {
+    fn scope(&self) -> Scope<'_> {
+        (&self.path, self.session)
+    }
 }
 
 #[derive(Default)]
@@ -93,7 +82,7 @@ pub(super) fn get(scope: Scope<'_>, source: &SourceStamp) -> Option<Arc<Telemetr
     // The most recently used scope is already at the back; a repeated read
     // needs neither a roster scan nor queue mutation.
     if let Some(entry) = cache.entries.back()
-        && entry.key.scope() == scope
+        && entry.scope() == scope
         && entry.source == *source
     {
         return Some(Arc::clone(&entry.telemetry));
@@ -101,7 +90,7 @@ pub(super) fn get(scope: Scope<'_>, source: &SourceStamp) -> Option<Arc<Telemetr
     let index = cache
         .entries
         .iter()
-        .position(|entry| entry.key.scope() == scope)?;
+        .position(|entry| entry.scope() == scope)?;
     let entry = cache.entries.remove(index).unwrap();
     if entry.source != *source {
         cache.bytes -= entry.bytes;
@@ -122,11 +111,11 @@ pub(super) fn insert(scope: Scope<'_>, source: SourceStamp, telemetry: Arc<Telem
     // telemetry tree need not block readers of unrelated sessions.
     let _replaced;
     let mut evicted = Vec::new();
-    let key = Key::new(scope);
+    let path = scope.0.to_path_buf();
     let mut cache = cache().lock().unwrap_or_else(|poison| poison.into_inner());
     let mut known_log = false;
     if let Some(index) = cache.entries.iter().position(|entry| {
-        let (path, session) = entry.key.scope();
+        let (path, session) = entry.scope();
         if path != scope.0 {
             return false;
         }
@@ -139,7 +128,8 @@ pub(super) fn insert(scope: Scope<'_>, source: SourceStamp, telemetry: Arc<Telem
     }
     cache.bytes += bytes;
     cache.entries.push_back(Entry {
-        key,
+        path,
+        session: scope.1,
         source,
         telemetry,
         bytes,
@@ -161,7 +151,7 @@ pub(super) fn insert(scope: Scope<'_>, source: SourceStamp, telemetry: Arc<Telem
             .iter()
             .rev()
             .position(|entry| {
-                logs.insert(&entry.key.path);
+                logs.insert(&entry.path);
                 logs.len() > MAX_LOGS
             })
             .map_or(0, |keep| cache.entries.len() - keep)

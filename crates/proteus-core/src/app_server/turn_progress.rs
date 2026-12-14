@@ -149,15 +149,19 @@ impl TurnProgress {
                 }
             }
             Event::ApprovalRequested { call_id, .. } => {
-                self.set_tool_status(envelope.thread_id, call_id, "waiting_approval", None);
+                if let Some((tool, _)) = self.tool_mut(envelope.thread_id, call_id) {
+                    tool.status = "waiting_approval".to_owned();
+                }
             }
             Event::ApprovalResolved { call_id, approved } => {
-                let status = if *approved { "approved" } else { "denied" };
-                self.set_tool_status(envelope.thread_id, call_id, status, None);
+                if let Some((tool, _)) = self.tool_mut(envelope.thread_id, call_id) {
+                    tool.status = if *approved { "approved" } else { "denied" }.to_owned();
+                }
             }
             Event::ToolFinished { result } => {
-                let status = if result.ok { "done" } else { "failed" };
-                self.set_tool_status(envelope.thread_id, &result.call_id, status, Some(result));
+                if let Some((tool, compact)) = self.tool_mut(envelope.thread_id, &result.call_id) {
+                    finish_tool(tool, result, compact);
+                }
             }
             Event::SubagentStarted {
                 role,
@@ -189,20 +193,13 @@ impl TurnProgress {
             } => {
                 let mut key = ThreadId::encode_buffer();
                 let child_thread_id: &str = child_thread_id.hyphenated().encode_lower(&mut key);
-                for message in self
-                    .messages
-                    .iter_mut()
-                    .chain(self.background_subagents.iter_mut())
+                for subagent in child_cards(&mut self.messages, child_thread_id)
+                    .chain(child_cards(&mut self.background_subagents, child_thread_id))
                 {
-                    if let Some(subagent) = message.subagent.as_mut()
-                        && subagent.child_thread_id == child_thread_id
-                    {
-                        subagent.session =
-                            Some(proteus_contracts::app_protocol::AppSubagentSession {
-                                session_id: *session_id,
-                                session_dir: session_dir.clone(),
-                            });
-                    }
+                    subagent.session = Some(proteus_contracts::app_protocol::AppSubagentSession {
+                        session_id: *session_id,
+                        session_dir: session_dir.clone(),
+                    });
                 }
             }
             Event::SubagentFinished {
@@ -213,18 +210,14 @@ impl TurnProgress {
             } => {
                 let mut key = ThreadId::encode_buffer();
                 let child_thread_id: &str = child_thread_id.hyphenated().encode_lower(&mut key);
-                if !set_subagent_status_in(
-                    &mut self.messages,
-                    child_thread_id,
-                    status,
-                    Some(*iterations),
-                ) {
-                    set_subagent_status_in(
-                        &mut self.background_subagents,
-                        child_thread_id,
-                        status,
-                        Some(*iterations),
-                    );
+                if let Some(subagent) = child_cards(&mut self.messages, child_thread_id)
+                    .next_back()
+                    .or_else(|| {
+                        child_cards(&mut self.background_subagents, child_thread_id).next_back()
+                    })
+                {
+                    subagent.status = status.to_owned();
+                    subagent.iterations = Some(*iterations);
                 }
             }
             _ => {}
@@ -396,20 +389,6 @@ impl TurnProgress {
             .map(|tool| (tool, false))
     }
 
-    fn set_tool_status(
-        &mut self,
-        thread_id: ThreadId,
-        call_id: &str,
-        status: &str,
-        result: Option<&ToolResult>,
-    ) {
-        let Some((tool, compact)) = self.tool_mut(thread_id, call_id) else {
-            return;
-        };
-        let text = result.map(tool_result_text);
-        update_tool(tool, status, text, result.map(|r| &r.metadata), compact);
-    }
-
     fn background_agent_parent_is_running(&self, description: Option<&str>) -> bool {
         self.messages.iter().rev().any(|message| {
             message.tool.as_ref().is_some_and(|tool| {
@@ -455,6 +434,15 @@ impl TurnProgress {
     }
 }
 
+fn child_cards<'a>(
+    rows: &'a mut [AppTranscriptMessage],
+    thread_id: &'a str,
+) -> impl DoubleEndedIterator<Item = &'a mut AppTranscriptSubagent> {
+    rows.iter_mut()
+        .filter_map(|row| row.subagent.as_mut())
+        .filter(move |card| card.child_thread_id == thread_id)
+}
+
 fn append_subagent_tool(
     messages: &mut [AppTranscriptMessage],
     thread_id: &str,
@@ -462,11 +450,9 @@ fn append_subagent_tool(
     parent: Option<&str>,
     compact: bool,
 ) -> bool {
-    let Some(subagent) = messages
-        .iter_mut()
+    let Some(subagent) = child_cards(messages, thread_id)
         .rev()
-        .filter_map(|message| message.subagent.as_mut())
-        .find(|subagent| subagent.child_thread_id == thread_id && subagent.status == "running")
+        .find(|subagent| subagent.status == "running")
     else {
         return false;
     };
@@ -518,34 +504,25 @@ fn tool_result_text(result: &ToolResult) -> Cow<'_, str> {
         })
 }
 
-fn update_tool(
-    tool: &mut AppTranscriptTool,
-    status: &str,
-    result: Option<Cow<'_, str>>,
-    metadata: Option<&serde_json::Value>,
-    compact: bool,
-) {
-    tool.status = status.to_owned();
-    if let Some(result) = result {
-        tool.result = Some(match result {
-            Cow::Borrowed(text) => truncate_utf8(text, MAX_SUBAGENT_TOOL_RESULT_BYTES).to_owned(),
-            // The structured formatter already bounded this text. Move the
-            // prefix into the card without retaining the writer's spare space.
-            Cow::Owned(text) => text.into_boxed_str().into_string(),
-        });
+fn finish_tool(tool: &mut AppTranscriptTool, result: &ToolResult, compact: bool) {
+    let text = tool_result_text(result);
+    tool.status = if result.ok { "done" } else { "failed" }.to_owned();
+    tool.result = Some(match text {
+        Cow::Borrowed(text) => truncate_utf8(text, MAX_SUBAGENT_TOOL_RESULT_BYTES).to_owned(),
+        // The structured formatter already bounded this text. Move the
+        // prefix into the card without retaining the writer's spare space.
+        Cow::Owned(text) => text.into_boxed_str().into_string(),
+    });
+    if let Some(value) = result.metadata.get("tool_terminal") {
+        tool.terminal = serde::Deserialize::deserialize(value)
+            .ok()
+            .or(tool.terminal.take());
     }
-    if let Some(metadata) = metadata {
-        if let Some(value) = metadata.get("tool_terminal") {
-            tool.terminal = serde::Deserialize::deserialize(value)
-                .ok()
-                .or(tool.terminal.take());
-        }
-        tool.metadata = if compact {
-            compact_json(metadata, MAX_BACKGROUND_TOOL_JSON_BYTES)
-        } else {
-            metadata.clone()
-        };
-    }
+    tool.metadata = if compact {
+        compact_json(&result.metadata, MAX_BACKGROUND_TOOL_JSON_BYTES)
+    } else {
+        result.metadata.clone()
+    };
 }
 
 fn truncate_utf8(value: &str, max_bytes: usize) -> &str {
@@ -591,25 +568,6 @@ fn compact_json(value: &serde_json::Value, max_bytes: usize) -> serde_json::Valu
         }
         Err(error) => panic!("failed to serialize JSON value: {error}"),
     }
-}
-
-fn set_subagent_status_in(
-    messages: &mut [AppTranscriptMessage],
-    child_thread_id: &str,
-    status: &str,
-    iterations: Option<u32>,
-) -> bool {
-    if let Some(subagent) = messages
-        .iter_mut()
-        .rev()
-        .filter_map(|message| message.subagent.as_mut())
-        .find(|subagent| subagent.child_thread_id == child_thread_id)
-    {
-        subagent.status = status.to_owned();
-        subagent.iterations = iterations;
-        return true;
-    }
-    false
 }
 
 #[cfg(test)]

@@ -192,13 +192,22 @@ pub(in crate::core::session_store::remote::view) fn read_section<T: DeserializeO
 }
 
 impl super::CheckedSection<'_> {
-    pub(super) fn read_range<T: DeserializeOwned>(
+    pub(super) fn read_page(
         self,
         store: &RemoteSessionStore,
-        start: usize,
-        end: usize,
-    ) -> Option<Vec<T>> {
-        collect_section(store, self.0, start, end, true)
+        range: std::ops::Range<usize>,
+        base: Option<super::AppTranscriptBase>,
+        source: &RemoteCacheSource,
+        verified_revision: Option<String>,
+    ) -> Option<super::AppTranscriptPage> {
+        let messages = collect_section(store, self.0, range.start, range.end, true)?;
+        Some(super::AppTranscriptPage {
+            revision: verified_revision.or_else(|| source.revision())?,
+            start: range.start,
+            total: self.0.rows,
+            messages,
+            base,
+        })
     }
 
     pub(super) fn read_full<T: DeserializeOwned>(

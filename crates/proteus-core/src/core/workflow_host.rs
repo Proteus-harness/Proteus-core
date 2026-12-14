@@ -11,10 +11,10 @@ use anyhow::{Result, anyhow};
 
 use crate::{
     contracts::{
-        ContextBuildInput, ContextPreparationInput, ContextPreparationResult, ExecutionAttribution,
-        HookEvent, HookEventKind, HookInput, ModelCallOrigin, ToolSelectionCandidate,
-        ToolSelectionInput, ToolSelectionOutput, ToolSelectionRequest, ToolSelectionSnapshot,
-        WorkflowInvocationContext, WorkflowRuntimeStatus,
+        ContextBuildInput, ContextPreparation, ContextPreparationInput, ContextPreparationResult,
+        ExecutionAttribution, HookEvent, HookEventKind, HookInput, ModelCallOrigin,
+        ToolSelectionCandidate, ToolSelectionInput, ToolSelectionOutput, ToolSelectionRequest,
+        ToolSelectionSnapshot, WorkflowInvocationContext, WorkflowRuntimeStatus,
     },
     domain::{AgentTask, Event, HistoryCompactionReport, ToolCall, ToolResult, ToolSpec},
     model_standard::{CanonicalModelRequest, CanonicalModelResponse},
@@ -80,26 +80,30 @@ impl WorkflowHostRuntime {
         }
     }
 
+    fn attribution(&self) -> ExecutionAttribution {
+        match &self.ctx {
+            WorkflowInvocationContext::Agent(ctx) => ExecutionAttribution::for_turn(
+                ctx.execution.scope.execution_id,
+                ctx.session_id,
+                ctx.thread_id,
+                ctx.turn_id,
+            ),
+            WorkflowInvocationContext::Execution(ctx) => {
+                ExecutionAttribution::detached(ctx.execution.scope.execution_id)
+            }
+        }
+    }
+
     pub(crate) async fn build_context(
         &self,
         task: AgentTask,
     ) -> Result<crate::domain::ContextBundle> {
-        let ctx = &self.ctx;
-        let execution = ctx.execution();
-        let attribution = match ctx.agent() {
-            Ok(agent) => ExecutionAttribution::for_turn(
-                execution.scope.execution_id,
-                agent.session_id,
-                agent.thread_id,
-                agent.turn_id,
-            ),
-            Err(_) => ExecutionAttribution::detached(execution.scope.execution_id),
-        };
-        ctx.context()
+        self.ctx
+            .context()
             .build(ContextBuildInput {
                 task,
-                scope: execution.scope.clone(),
-                attribution,
+                scope: self.ctx.execution().scope.clone(),
+                attribution: self.attribution(),
             })
             .await
     }
@@ -160,33 +164,19 @@ impl WorkflowHostRuntime {
             !self.model_streams.is_active().await,
             "context preparation requires a closed model stream"
         );
-        let execution = self.ctx.execution();
-        let attribution = self
-            .ctx
-            .agent()
-            .map(|ctx| {
-                ExecutionAttribution::for_turn(
-                    ctx.execution.scope.execution_id,
-                    ctx.session_id,
-                    ctx.thread_id,
-                    ctx.turn_id,
-                )
-            })
-            .unwrap_or_else(|_| ExecutionAttribution::detached(execution.scope.execution_id));
-        let preparation: std::sync::Arc<dyn crate::contracts::ContextPreparation> =
-            match self.ctx.agent() {
-                Ok(ctx) => ctx.context_preparation.clone(),
-                Err(_) => {
-                    std::sync::Arc::new(super::context_preparation::RuntimeContextPreparation::new(
-                        execution.clone(),
-                        attribution,
-                        self.cwd.clone(),
-                        None,
-                    ))
-                }
-            };
+        let preparation: std::sync::Arc<dyn ContextPreparation> = match &self.ctx {
+            WorkflowInvocationContext::Agent(ctx) => ctx.context_preparation.clone(),
+            WorkflowInvocationContext::Execution(ctx) => {
+                std::sync::Arc::new(super::context_preparation::RuntimeContextPreparation::new(
+                    ctx.execution.clone(),
+                    self.attribution(),
+                    self.cwd.clone(),
+                    None,
+                ))
+            }
+        };
         self.run_active(async {
-            let report = if let Ok(ctx) = self.ctx.agent() {
+            let report = if let WorkflowInvocationContext::Agent(ctx) = &self.ctx {
                 let reason = input.reason.clone();
                 let input_messages = input.messages.len();
                 let token_estimate = input.token_estimate;
@@ -240,18 +230,7 @@ impl WorkflowHostRuntime {
         let candidates = self.visible_tools(request.cwd.clone()).await?;
         let input = ToolSelectionInput::new(request, candidates);
         let execution = self.ctx.execution();
-        let attribution = self
-            .ctx
-            .agent()
-            .map(|agent| {
-                ExecutionAttribution::for_turn(
-                    execution.scope.execution_id,
-                    agent.session_id,
-                    agent.thread_id,
-                    agent.turn_id,
-                )
-            })
-            .unwrap_or_else(|_| ExecutionAttribution::detached(execution.scope.execution_id));
+        let attribution = self.attribution();
         self.run_active(async {
             let conversation = if execution
                 .hooks

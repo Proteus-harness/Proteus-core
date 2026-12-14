@@ -1,5 +1,4 @@
 use std::{
-    borrow::Cow,
     collections::BTreeSet,
     fs::File,
     io::{BufRead, BufReader},
@@ -14,7 +13,7 @@ use serde_json::Value;
 use crate::{
     app_server::{
         AppContextBuildSnapshot, AppContextCompactionSnapshot, AppContextToolSummary,
-        AppContextUsageCategory, AppContextUsageSnapshot, paths_equal,
+        AppContextUsageCategory, AppContextUsageSnapshot,
     },
     domain::{Event, EventEnvelope, SessionId, TokenUsageSnapshot, TokenUsageSource, TurnId},
 };
@@ -31,18 +30,11 @@ pub(super) struct Telemetry {
     pub diagnostics: Vec<String>,
 }
 
-pub(super) fn read(
-    path: &Path,
-    session_id: Option<SessionId>,
-    session_dir: Option<&Path>,
-) -> Result<Arc<Telemetry>> {
+/// Both the live runtime and stored sessions supply the authoritative UUID.
+/// A directory is display metadata, not a fallback identity for log events.
+pub(super) fn read(path: &Path, session: SessionId) -> Result<Arc<Telemetry>> {
     let before = cache::SourceStamp::read(path);
-    let session = match (session_id, session_dir) {
-        (Some(id), _) => SessionFilter::Id(id),
-        (None, Some(path)) => SessionFilter::Directory(Cow::Borrowed(path)),
-        (None, None) => SessionFilter::Unspecified,
-    };
-    let scope = (path, &session);
+    let scope = (path, session);
     if let Some(source) = before.as_ref()
         && let Some(telemetry) = cache::get(scope, source)
     {
@@ -65,7 +57,7 @@ pub(super) fn read(
         .ok()
         .and_then(cache::SourceStamp::from_metadata);
     let telemetry = Arc::new(
-        parse(BufReader::new(file), &session)
+        parse(BufReader::new(file), session)
             .with_context(|| format!("failed to read {}", path.display()))?,
     );
     // Never label a mixed/replaced read as belonging to a newer source version.
@@ -78,7 +70,7 @@ pub(super) fn read(
     Ok(telemetry)
 }
 
-fn parse(mut reader: impl BufRead, session: &SessionFilter<'_>) -> Result<Telemetry> {
+fn parse(mut reader: impl BufRead, session: SessionId) -> Result<Telemetry> {
     let mut telemetry = Telemetry::default();
     let mut names = BTreeSet::new();
     let mut latest_usage = None;
@@ -87,7 +79,7 @@ fn parse(mut reader: impl BufRead, session: &SessionFilter<'_>) -> Result<Teleme
     while reader.read_line(&mut line)? != 0 {
         if !line.trim().is_empty() {
             match serde_json::from_str::<EventEnvelope>(&line) {
-                Ok(envelope) if session.matches(&envelope) => {
+                Ok(envelope) if envelope.session_id == session => {
                     telemetry.apply(envelope, &mut names, &mut latest_usage);
                 }
                 Ok(_) => {}
@@ -105,36 +97,6 @@ fn parse(mut reader: impl BufRead, session: &SessionFilter<'_>) -> Result<Teleme
             .push(format!("skipped {skipped} malformed event log lines"));
     }
     Ok(telemetry)
-}
-
-/// Parsing and cache lookup use the same selection. A directory hint is only
-/// meaningful without a UUID, and then matches SessionStarted itself.
-#[derive(PartialEq, Eq)]
-enum SessionFilter<'a> {
-    Id(SessionId),
-    Directory(Cow<'a, Path>),
-    Unspecified,
-}
-
-impl SessionFilter<'_> {
-    fn matches(&self, envelope: &EventEnvelope) -> bool {
-        match self {
-            Self::Id(id) => envelope.session_id == *id,
-            Self::Directory(dir) => matches!(
-                &envelope.event,
-                Event::SessionStarted { session_dir: Some(started), .. } if paths_equal(started, dir)
-            ),
-            Self::Unspecified => false,
-        }
-    }
-
-    fn owned(&self) -> SessionFilter<'static> {
-        match self {
-            Self::Id(id) => SessionFilter::Id(*id),
-            Self::Directory(dir) => SessionFilter::Directory(Cow::Owned(dir.to_path_buf())),
-            Self::Unspecified => SessionFilter::Unspecified,
-        }
-    }
 }
 
 impl Telemetry {

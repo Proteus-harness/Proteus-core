@@ -435,9 +435,8 @@ Workflow может предоставить поиск/описание/выз�
 `proteus_tool_*` operations; скрытие schema не меняет permission исполнения.
 Перед model request и фактическим tool call host снова проверяет registry/policy.
 
-Отбор не требует модели или conversation. Journal сохраняет точный typed trace,
-включая пустую chain; replay проверяет candidates и воспроизводит contributions
-без запуска алгоритма. Подробности — в
+Отбор не требует модели или conversation. Журнал сохраняет точную типизированную
+трассу, включая пустую цепочку. Её можно читать без запуска отбора. Подробности — в
 [hook-tool-operations.md](hook-tool-operations.md).
 
 ### Tool

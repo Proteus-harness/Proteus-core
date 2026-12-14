@@ -6,8 +6,6 @@ use proteus_module_protocol::{
     ProcessModuleRpcError,
     v1::{AsyncHostRequestDispatcher, ComponentHostRequest, HostRequestFuture},
 };
-use serde::Serialize;
-use serde_json::Value;
 
 use crate::{
     contracts::{
@@ -32,7 +30,7 @@ use crate::{
 
 use super::{
     ProcessExportClient, ProcessExportConfig,
-    host_rpc::{self, decode, encode},
+    host_rpc::{decode, encode, encode_operation},
 };
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
@@ -40,7 +38,7 @@ const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 /// One persistent external Workflow implementation selected through config.
 pub struct ProcessWorkflowAdapter {
     workflow_timeout_ms: u64,
-    client: Arc<ProcessExportClient>,
+    client: ProcessExportClient,
 }
 
 impl ProcessWorkflowAdapter {
@@ -64,7 +62,7 @@ impl ProcessWorkflowAdapter {
 
         Ok(Self {
             workflow_timeout_ms,
-            client: Arc::new(client),
+            client,
         })
     }
 }
@@ -137,7 +135,9 @@ impl AsyncHostRequestDispatcher for ProcessWorkflowDispatcher {
                     Err(error) => return Box::pin(async move { Err(error) }),
                 };
                 let $host = Arc::clone(&self.runtime);
-                Box::pin(async move { host_result($operation, &method) })
+                Box::pin(async move {
+                    encode_operation($operation, &method, "model failure serialization")
+                })
             }};
         }
         match method.as_str() {
@@ -208,25 +208,5 @@ impl AsyncHostRequestDispatcher for ProcessWorkflowDispatcher {
                 ))
             }),
         }
-    }
-}
-
-fn host_result<T: Serialize>(
-    result: Result<T>,
-    method: &str,
-) -> Result<Value, ProcessModuleRpcError> {
-    encode(
-        result.map_err(|error| callback_error(method, error))?,
-        method,
-    )
-}
-
-fn callback_error(method: &str, error: anyhow::Error) -> ProcessModuleRpcError {
-    let rpc = host_rpc::callback_error(method, &error);
-    match error.downcast_ref::<crate::model_standard::ModelFailure>() {
-        Some(failure) => {
-            rpc.with_data(serde_json::to_value(failure).expect("model failure serialization"))
-        }
-        None => rpc,
     }
 }

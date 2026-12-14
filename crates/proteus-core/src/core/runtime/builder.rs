@@ -10,8 +10,7 @@ use crate::{
     contracts::{ApprovalTransport, EventEmitter, EventSink, UserInputTransport},
     core::{
         AppConfig, CachedApprovalTransport, HeadlessApprovalTransport, HeadlessUserInputTransport,
-        JsonlEventStore, ModuleCatalog, PreparedAssembly, SessionConfigSnapshot, SessionStore,
-        StorageService,
+        JsonlEventStore, ModuleCatalog, PreparedAssembly, SessionStore, StorageService,
     },
     domain::{SessionId, ThreadId, new_session_id, new_thread_id},
 };
@@ -245,12 +244,7 @@ impl AgentRuntimeBuilder {
         };
         let storage = registry.session_storage.clone();
         let config_snapshot = session_store.as_ref().map(|_| {
-            SessionConfigSnapshot::from_runtime_config(
-                &config,
-                &registry,
-                permission_mode,
-                approval.can_request_approval(),
-            )
+            assembly.session_config_snapshot(permission_mode, approval.can_request_approval())
         });
         let history = match &session_store {
             Some(store) if resume_history && resumed_view.is_none() => store.load_messages()?,

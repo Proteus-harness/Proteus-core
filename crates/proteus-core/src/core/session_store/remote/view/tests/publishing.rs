@@ -66,7 +66,10 @@ async fn immediate_scroll_and_pinned_history_survive_publication_or_concurrent_a
             reader.fresh_context_summary().map(|s| s.messages),
             (!advance).then_some(4097)
         );
-        assert_eq!(reader.fresh_read_usage().is_some(), !advance);
+        assert_eq!(
+            reader.with_cached_usage(false, |usage| usage.is_some()),
+            !advance
+        );
         let tool = reader.saved_tool_state("plan");
         assert_eq!(
             tool.as_ref().map(|t| &t.revision),

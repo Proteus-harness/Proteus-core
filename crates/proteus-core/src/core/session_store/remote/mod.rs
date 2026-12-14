@@ -182,15 +182,6 @@ impl RemoteSessionStore {
         self.clone().project_usage(|usage| usage.into_owned()).await
     }
 
-    pub(crate) async fn project_usage<T: Send + 'static>(
-        self,
-        project: impl FnOnce(std::borrow::Cow<'_, proteus_contracts::domain::SessionUsageSnapshot>) -> T
-        + Send
-        + 'static,
-    ) -> Result<T> {
-        tokio::task::spawn_blocking(move || self.project_usage_blocking(project)).await?
-    }
-
     pub(crate) fn read_blob_by_hash(&self, sha256: String, max_bytes: u64) -> Result<Vec<u8>> {
         use base64::Engine as _;
         match self.request(Request::ReadBlobByHash {

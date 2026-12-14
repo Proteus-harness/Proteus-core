@@ -43,8 +43,12 @@ fn workspace_file(path: &str) -> PathBuf {
         .join(path)
 }
 
-fn component(slot: &str, module_id: &str, fixture: &str, args: &[&str]) -> ProcessComponentConfig {
-    let mut process_args = vec![workspace_file(fixture).display().to_string()];
+fn component(slot: &str, module_id: &str, args: &[&str]) -> ProcessComponentConfig {
+    let mut process_args = vec![
+        workspace_file("crates/proteus-core/tests/fixtures/process_swap.sh")
+            .display()
+            .to_string(),
+    ];
     process_args.extend(args.iter().map(|value| (*value).to_owned()));
     let mut slots = serde_json::Map::new();
     slots.insert(module_id.to_owned(), json!({"timeout_ms": 3_000}));
@@ -84,15 +88,14 @@ fn search_config(module_id: &str, mode: &str) -> AppConfig {
         component(
             "tool",
             module_id,
-            "crates/proteus-core/tests/fixtures/process_search.sh",
-            &[mode, module_id, "search-fixture"],
+            &["search", mode, module_id, "search-fixture"],
         ),
     );
     config
 }
 
 fn preparation_config(module_id: &str, mode: &str, marker: Option<&Path>) -> AppConfig {
-    let mut args = vec![mode, module_id, "preparation-fixture"];
+    let mut args = vec!["preparation", mode, module_id, "preparation-fixture"];
     let marker_text;
     if let Some(marker) = marker {
         marker_text = marker.display().to_string();
@@ -103,12 +106,7 @@ fn preparation_config(module_id: &str, mode: &str, marker: Option<&Path>) -> App
     config.modules.hooks = vec![module_id.to_owned()];
     config.components.insert(
         "preparation-fixture".to_owned(),
-        component(
-            "hook",
-            module_id,
-            "crates/proteus-core/tests/fixtures/process_preparation.sh",
-            &args,
-        ),
+        component("hook", module_id, &args),
     );
     config
 }
@@ -192,8 +190,7 @@ fn duplicate_component_export_identity_is_rejected_before_runtime_build() {
         component(
             "tool",
             "fixture",
-            "crates/proteus-core/tests/fixtures/process_search.sh",
-            &["static", "fixture", "duplicate-fixture"],
+            &["search", "static", "fixture", "duplicate-fixture"],
         ),
     );
 

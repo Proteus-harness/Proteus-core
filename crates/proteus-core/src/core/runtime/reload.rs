@@ -6,25 +6,9 @@ impl AgentRuntime {
         assembly: PreparedAssembly,
         config_snapshot: Option<SessionConfigSnapshot>,
     ) -> Result<RuntimeReloadReport> {
-        self.reload_assembly_with_effective_settings(assembly, config_snapshot, None, None)
-            .await
-    }
-
-    pub(crate) async fn reload_assembly_with_effective_settings(
-        &self,
-        assembly: PreparedAssembly,
-        config_snapshot: Option<SessionConfigSnapshot>,
-        model_ref: Option<ModelRef>,
-        permission_mode: Option<PermissionMode>,
-    ) -> Result<RuntimeReloadReport> {
-        self.reload_assembly_with_commit(
-            assembly,
-            config_snapshot,
-            model_ref,
-            permission_mode,
-            None,
-            || async { Ok(()) },
-        )
+        self.reload_assembly_with_commit(assembly, config_snapshot, None, None, None, || async {
+            Ok(())
+        })
         .await
     }
 

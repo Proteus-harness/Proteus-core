@@ -1,7 +1,7 @@
 //! Profile publication shared by UI saves, explicit reload and file refresh.
 use super::{AppServerEvent, AppServerHandle, prepare_assembly};
 use crate::{
-    core::{PreparedAssembly, RuntimeReloadReport, SessionConfigSnapshot},
+    core::{PreparedAssembly, RuntimeReloadReport},
     domain::{ModelRef, PermissionMode},
 };
 use anyhow::Result;
@@ -85,9 +85,7 @@ impl AppServerHandle {
                     .then_some(config.permissions.mode)
             })
         };
-        let snapshot = SessionConfigSnapshot::from_runtime_config(
-            effective,
-            assembly.registry(),
+        let snapshot = assembly.session_config_snapshot(
             mode.unwrap_or(self.permission_mode().await),
             self.runtime.approval_available(),
         );
@@ -111,12 +109,16 @@ impl AppServerHandle {
         *self.config.write().await = config;
         *self.behavior.write().await = behavior;
         self.set_profile_error(None).await;
+        self.emit_modules_reloaded(report.clone());
+        Ok(report)
+    }
+
+    pub(super) fn emit_modules_reloaded(&self, report: RuntimeReloadReport) {
         let _ = self.events.send(AppServerEvent::ModulesReloaded {
             old_epoch: report.old_epoch,
             new_epoch: report.new_epoch,
-            tool_names: report.tool_names.clone(),
+            tool_names: report.tool_names,
         });
-        Ok(report)
     }
 
     pub(super) async fn set_profile_error(&self, error: Option<String>) {

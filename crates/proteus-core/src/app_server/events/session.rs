@@ -32,15 +32,6 @@ pub(super) struct SessionView {
     pub(super) history: Result<Arc<CompletedTranscript>, Arc<String>>,
 }
 
-struct SnapshotParts {
-    session_id: SessionId,
-    stream_id: String,
-    seq: u64,
-    root_thread_id: Option<crate::domain::ThreadId>,
-    transcript: TranscriptParts,
-    execution: AppExecutionState,
-}
-
 pub(in crate::app_server) struct TranscriptParts {
     pub history: Arc<CompletedTranscript>,
     progress: Vec<AppTranscriptMessage>,
@@ -120,21 +111,6 @@ impl TranscriptSummaryParts {
     }
 }
 
-impl SnapshotParts {
-    fn into_snapshot(self) -> AppSessionSnapshot {
-        let history = self.transcript.history.cursor.clone();
-        AppSessionSnapshot {
-            session_id: self.session_id,
-            stream_id: self.stream_id,
-            seq: self.seq,
-            root_thread_id: self.root_thread_id,
-            transcript: self.transcript.into_rows(),
-            history,
-            execution: self.execution,
-        }
-    }
-}
-
 impl SessionView {
     pub(super) fn history_identity(&self) -> Option<Weak<CompletedTranscript>> {
         self.history.as_ref().ok().map(Arc::downgrade)
@@ -193,17 +169,6 @@ impl SessionView {
         Ok(TranscriptParts {
             history: self.transcript_history()?,
             progress: self.progress.snapshot(),
-        })
-    }
-
-    fn snapshot_parts(&self) -> Result<SnapshotParts> {
-        Ok(SnapshotParts {
-            session_id: self.session_id,
-            stream_id: self.stream_id.clone(),
-            seq: self.seq,
-            root_thread_id: self.progress.thread_id(),
-            transcript: self.transcript_parts()?,
-            execution: self.execution.clone(),
         })
     }
 }
@@ -333,9 +298,37 @@ impl AppEventPublisher {
         Ok(parts.finish(Default::default()))
     }
 
+    // Sample once. Only publication needs a weak ticket; both paths clone
+    // the cursor and render the captured rows after releasing the view lock.
+    fn capture_snapshot<T>(
+        &self,
+        ticket: impl FnOnce(&Arc<CompletedTranscript>) -> T,
+    ) -> Result<(AppSessionSnapshot, T)> {
+        let view = self.lock_view();
+        let session_id = view.session_id;
+        let stream_id = view.stream_id.clone();
+        let seq = view.seq;
+        let root_thread_id = view.progress.thread_id();
+        let transcript = view.transcript_parts()?;
+        let execution = view.execution.clone();
+        drop(view);
+
+        let ticket = ticket(&transcript.history);
+        let history = transcript.history.cursor.clone();
+        let snapshot = AppSessionSnapshot {
+            session_id,
+            stream_id,
+            seq,
+            root_thread_id,
+            transcript: transcript.into_rows(),
+            history,
+            execution,
+        };
+        Ok((snapshot, ticket))
+    }
+
     pub(in crate::app_server) fn session_snapshot(&self) -> Result<AppSessionSnapshot> {
-        let parts = self.lock_view().snapshot_parts()?;
-        Ok(parts.into_snapshot())
+        self.capture_snapshot(|_| ()).map(|(snapshot, ())| snapshot)
     }
 
     pub(in crate::app_server) fn publish_snapshot(&self) -> Result<()> {
@@ -343,10 +336,8 @@ impl AppEventPublisher {
             return Ok(());
         }
         loop {
-            let parts = self.lock_view().snapshot_parts()?;
-            let previous_seq = parts.seq;
-            let rendered_history = Arc::downgrade(&parts.transcript.history);
-            let mut snapshot = parts.into_snapshot();
+            let (mut snapshot, rendered_history) = self.capture_snapshot(Arc::downgrade)?;
+            let previous_seq = snapshot.seq;
             snapshot.seq = previous_seq.checked_add(1).expect("session sequence");
             // Render the snapshot before taking the event lock, then validate
             // the sampled revision.

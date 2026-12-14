@@ -22,7 +22,7 @@ mod model_settings;
 #[doc(hidden)]
 pub use behavior_modes::BehaviorSourceMetadata;
 mod models;
-pub(crate) use model_settings::ModelSourceEdits;
+pub(crate) use model_settings::{ModelSourceEdits, RoleTargetError};
 #[doc(hidden)]
 pub use model_settings::{ModelSourceMetadata, SourceModelRole};
 mod reference;

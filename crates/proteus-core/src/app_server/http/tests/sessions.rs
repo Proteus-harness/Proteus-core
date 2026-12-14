@@ -175,9 +175,7 @@ async fn session_summaries_join_durable_activity_and_scope_drafts() {
         .await
         .unwrap();
     store
-        .project_read_model(|source, requests| {
-            crate::app_server::journal_transcript_from_source(source, None, requests)
-        })
+        .project_read_model(crate::app_server::journal_transcript_from_source)
         .unwrap();
     let run = CancellationToken::new();
     stored_live.register_test_run("live-run", run.clone()).await;
@@ -193,10 +191,8 @@ async fn session_summaries_join_durable_activity_and_scope_drafts() {
     )
     .await
     .unwrap();
-    cold.project_read_model(|source, requests| {
-        crate::app_server::journal_transcript_from_source(source, None, requests)
-    })
-    .unwrap();
+    cold.project_read_model(crate::app_server::journal_transcript_from_source)
+        .unwrap();
 
     let draft = AgentAppServer::launch(
         crate::test_model::config(),
@@ -308,9 +304,7 @@ async fn sessions_route_lists_uncached_and_stale_candidates_without_replay() {
         .await
         .unwrap();
     cached
-        .project_read_model(|source, requests| {
-            crate::app_server::journal_transcript_from_source(source, None, requests)
-        })
+        .project_read_model(crate::app_server::journal_transcript_from_source)
         .unwrap();
     cached
         .append_history(thread_id, None, &[message("newest append")])

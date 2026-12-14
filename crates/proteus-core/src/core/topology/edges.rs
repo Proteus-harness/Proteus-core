@@ -35,28 +35,17 @@ pub(super) fn build_edges(
         edges.push(edge(from, to, "runtime", label));
     }
 
-    // Registered and unregistered edges have distinct sort keys. A shared
-    // config -> tool 'enables' edge has the same label in both cases.
+    // build_tools projects registry entries only. Missing selections are
+    // warnings, not extra tool nodes.
     for tool in tools {
         let node = ["tool:", &tool.name].concat();
-        if tool.enabled {
+        let label = if tool.enabled {
             edges.push(edge("config", node.clone(), "enables", "enabled"));
-        }
-        edges.push(if tool.registered {
-            let label = if tool.enabled {
-                "enabled"
-            } else {
-                "registered"
-            };
-            edge("tools", node, "registered_tool", label)
+            "enabled"
         } else {
-            let label = if tool.enabled {
-                "enabled but not registered"
-            } else {
-                "provided but disabled"
-            };
-            edge(node, "tools", "unregistered_tool", label)
-        });
+            "registered"
+        };
+        edges.push(edge("tools", node, "registered_tool", label));
     }
 
     edges.sort_by(|left, right| {
@@ -89,15 +78,12 @@ mod tests {
 
     #[test]
     fn repeated_tool_name_preserves_distinct_edges_and_label_order() {
-        let tools = [(false, false), (true, true), (false, true), (true, false)]
-            .into_iter()
-            .map(|(registered, enabled)| ToolTopology {
-                name: "same".into(),
-                registered,
-                enabled,
-                ..Default::default()
-            })
-            .collect::<Vec<_>>();
+        let tools = [true, true, false, false].map(|enabled| ToolTopology {
+            name: "same".into(),
+            registered: true,
+            enabled,
+            ..Default::default()
+        });
         let edges = build_edges(&BTreeMap::new(), &[], &tools);
         let tool_edges = edges
             .iter()
@@ -108,8 +94,6 @@ mod tests {
             tool_edges,
             [
                 ("enables", "enabled"),
-                ("unregistered_tool", "provided but disabled"),
-                ("unregistered_tool", "enabled but not registered"),
                 ("registered_tool", "enabled"),
                 ("registered_tool", "registered"),
             ]

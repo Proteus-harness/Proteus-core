@@ -9,6 +9,7 @@ use proteus_contracts::app_protocol::{
 };
 use serde_json::{Value, json};
 
+use super::responses::{ndjson_line, ndjson_response};
 use super::state::HttpAppState;
 use crate::{
     app_server::{AgentAppServer, AppServerHandle, ResumePreview, StdioOutput, command_response},
@@ -38,11 +39,10 @@ pub(super) fn stream_resume(
     state: HttpAppState,
     command: proteus_contracts::app_protocol::http::ResumeSessionRequest,
 ) -> super::HttpResponse {
-    use http_body_util::{BodyExt, StreamBody};
     use hyper::body::Frame;
     use proteus_contracts::app_protocol::http::ResumeUpdate;
 
-    let body = StreamBody::new(async_stream::stream! {
+    ndjson_response(async_stream::stream! {
         let (preview, mut page) = tokio::sync::oneshot::channel();
         let deliver: ResumePreview =
             Box::new(move |dir, page| send_resume_history(preview, dir, page));
@@ -65,20 +65,13 @@ pub(super) fn stream_resume(
                 result
             }
         };
-        let line = resume_line(&ResumeUpdate::Finished {
+        let line = ndjson_line(&ResumeUpdate::Finished {
             response: command_response(command.id, result.map(Some)),
         }).unwrap_or_else(|_| bytes::Bytes::from_static(
             b"{\"type\":\"finished\",\"response\":{\"type\":\"response\",\"ok\":false,\"error\":\"failed to serialize resume response\"}}\n",
         ));
         yield Ok(Frame::data(line));
     })
-    .boxed_unsync();
-
-    hyper::Response::builder()
-        .header(hyper::header::CONTENT_TYPE, "application/x-ndjson")
-        .header(hyper::header::CACHE_CONTROL, "no-store")
-        .body(body)
-        .expect("valid streamed resume headers")
 }
 
 fn send_resume_history(
@@ -97,21 +90,13 @@ fn send_resume_history(
         session_dir: dir.to_owned(),
         page,
     };
-    if let Ok(line) = resume_line(&update) {
+    if let Ok(line) = ndjson_line(&update) {
         let _ = sender.send(line);
     }
     let ResumeUpdate::History { page, .. } = update else {
         unreachable!("only a history envelope was built");
     };
     page
-}
-
-fn resume_line(
-    update: &proteus_contracts::app_protocol::http::ResumeUpdate,
-) -> serde_json::Result<bytes::Bytes> {
-    let mut payload = serde_json::to_vec(update)?;
-    payload.push(b'\n');
-    Ok(payload.into())
 }
 
 pub(super) async fn execute_new_session(

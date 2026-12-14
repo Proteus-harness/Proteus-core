@@ -44,21 +44,22 @@ pub async fn run_stdio_app_server(
     let original_config = Arc::new(config);
     let original_cwd = cwd.clone();
     let (output_tx, mut output_rx) = mpsc::channel::<WriterOutput>(256);
-    let peer_output = (parent_session_id.is_some()
-        && std::env::var_os(crate::core::PROCESS_PEER_EVENTS_ENV).as_deref()
+    let child = parent_session_id.map(|parent| super::StdioChild {
+        parent,
+        peer_output: (std::env::var_os(crate::core::PROCESS_PEER_EVENTS_ENV).as_deref()
             == Some(std::ffi::OsStr::new("1")))
-    .then_some(&output_tx);
-    let mut server = if let Some(parent_session_id) = parent_session_id {
+        .then_some(&output_tx),
+    });
+    let mut server = if child.is_some() {
         anyhow::ensure!(
             fresh_session && resume_session_dir.is_none(),
             "parent session requires a fresh stdio session"
         );
-        super::AgentAppServer::launch_child(
+        super::AgentAppServer::launch_fresh(
             original_config.clone(),
             cwd,
             config_path.as_deref(),
-            parent_session_id,
-            peer_output,
+            child.as_ref(),
         )
         .await?
     } else {
@@ -150,26 +151,13 @@ pub async fn run_stdio_app_server(
                 server.shutdown().await;
                 drop(server);
                 let replacement = async {
-                    let next = match parent_session_id {
-                        Some(parent) => {
-                            super::AgentAppServer::launch_child(
-                                original_config.clone(),
-                                original_cwd.clone(),
-                                config_path.as_deref(),
-                                parent,
-                                peer_output,
-                            )
-                            .await?
-                        }
-                        None => {
-                            super::AgentAppServer::launch_shared(
-                                original_config.clone(),
-                                original_cwd.clone(),
-                                config_path.as_deref(),
-                            )
-                            .await?
-                        }
-                    };
+                    let next = super::AgentAppServer::launch_fresh(
+                        original_config.clone(),
+                        original_cwd.clone(),
+                        config_path.as_deref(),
+                        child.as_ref(),
+                    )
+                    .await?;
                     let (bridge, identity) = session::start_bridge(&next, &output_tx).await?;
                     Ok::<_, anyhow::Error>((next, bridge, identity))
                 }
@@ -237,7 +225,7 @@ pub async fn run_stdio_app_server(
                     }
                     Ok(SendDispatch::Started(result)) => {
                         let tx = output_tx.clone();
-                        let pooled_child = parent_session_id.is_some().then(|| server.clone());
+                        let pooled_child = child.is_some().then(|| server.clone());
                         tokio::spawn(async move {
                             let result = match result.await {
                                 Ok(result) => result.and_then(to_payload),

@@ -142,27 +142,37 @@ pub(crate) fn parent_metadata(parent: &str) -> Value {
     json!({"proteus":{"parentCallId":parent}})
 }
 
+// Move each finished subtree into its parent. Passing a Value to json!
+// would serialize the entire tool input and result again at every level.
+fn tool_part(id: &str, name: &str, state: Value, time: Value) -> Value {
+    let mut part = json!({"type":"tool","id":id,"name":name,"state":null,"time":null});
+    part["state"] = state;
+    part["time"] = time;
+    part
+}
+
 fn tool(row: &AppTranscriptTool, at: u64) -> Value {
     let args = tool_input(row.effective_args.as_ref().unwrap_or(&row.args));
     let result = printable(row.result.as_deref().unwrap_or_default());
     let mut time = json!({"created":at,"ran":at});
     let mut state = match row.status.as_str() {
         "running" | "approved" | "waiting_approval" => {
-            json!({"status":"running","input":args,"metadata":{}})
+            json!({"status":"running","input":null,"metadata":{}})
         }
         "done" | "success" | "completed" => {
             time["completed"] = json!(at);
-            json!({"status":"completed","input":args,"content":[{"type":"text","text":result}]})
+            json!({"status":"completed","input":null,"content":[{"type":"text","text":result}]})
         }
         _ => {
             time["completed"] = json!(at);
-            json!({"status":"error","input":args,"error":error(if result.is_empty(){&row.status}else{&result})})
+            json!({"status":"error","input":null,"error":error(if result.is_empty(){&row.status}else{&result})})
         }
     };
+    state["input"] = args;
     if let Some(parent) = &row.parent_call_id {
         state["metadata"] = parent_metadata(parent);
     }
-    json!({"type":"tool","id":row.call_id,"name":row.name,"state":state,"time":time})
+    tool_part(&row.call_id, &row.name, state, time)
 }
 
 fn message(
@@ -219,7 +229,12 @@ fn message(
                 state["error"] = error(&agent.status);
             }
         }
-        json!({"type":"tool","id":stable("agent",&agent.child_thread_id),"name":"task","state":state,"time":{"created":at}})
+        tool_part(
+            &stable("agent", &agent.child_thread_id),
+            "task",
+            state,
+            json!({"created":at}),
+        )
     } else {
         json!({"type":if row.role=="reasoning"{"reasoning"}else{"text"},"text":text})
     };
@@ -227,7 +242,8 @@ fn message(
         content["state"]["metadata"]["sessionID"] = json!(child);
     }
     let mut info = json!({"id":key,"type":"assistant","agent":"proteus","time":{"created":at},
-        "model":model,"content":[content]});
+        "model":model,"content":null});
+    info["content"] = Value::Array(vec![content]);
     if !row.streaming {
         info["finish"] = json!("stop");
         info["time"]["completed"] = json!(at);

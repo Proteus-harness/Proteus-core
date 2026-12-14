@@ -191,7 +191,8 @@ fn turn_details(records: Vec<JournalRecord>, turn_id: TurnId) -> Result<AppTurnA
                 });
             }
             JournalEntry::HookInvoked(mut trace) => {
-                materialize_context_diagnostics(&mut trace)?;
+                trace.input.event =
+                    materialize_context_diagnostics(trace.input.event, &mut trace.steps)?;
                 let mut step = new_step(AppAnalysisStepData::Hook {
                     trace: Box::new(trace),
                 });
@@ -303,33 +304,36 @@ fn turn_details(records: Vec<JournalRecord>, turn_id: TurnId) -> Result<AppTurnA
     Ok(detail)
 }
 
-fn materialize_context_diagnostics(trace: &mut crate::contracts::HookTrace) -> Result<()> {
+fn materialize_context_diagnostics(
+    mut event: crate::contracts::HookEvent,
+    steps: &mut [crate::contracts::HookStep],
+) -> Result<crate::contracts::HookEvent> {
     use crate::contracts::{HookEvent, HookResponse, HookStepOutcome, apply_hook_response_owned};
 
-    if !matches!(trace.input.event, HookEvent::BeforeContext { .. })
-        || !trace.steps.iter().any(|step| {
-            matches!(
-                step.outcome,
-                HookStepOutcome::Accepted {
-                    response: HookResponse::ContextPreparationDiagnostics { .. }
-                }
-            )
-        })
-    {
-        return Ok(());
+    let HookEvent::BeforeContext { output, .. } = &event else {
+        return Ok(event);
+    };
+    if !steps.iter().any(|step| {
+        matches!(
+            step.outcome,
+            HookStepOutcome::Accepted {
+                response: HookResponse::ContextPreparationDiagnostics { .. }
+            }
+        )
+    }) {
+        return Ok(event);
     }
 
-    let mut accepted = trace
-        .steps
-        .iter_mut()
-        .filter_map(|step| match &mut step.outcome {
-            HookStepOutcome::Accepted { response } => Some(response),
-            _ => None,
-        });
+    // Accepted BeforeContext responses compose only the output. Keep its
+    // original value, not a second copy of all input messages and controls.
+    let original = output.clone();
+    let mut accepted = steps.iter_mut().filter_map(|step| match &mut step.outcome {
+        HookStepOutcome::Accepted { response } => Some(response),
+        _ => None,
+    });
     let last = accepted
         .next_back()
         .expect("an accepted context diagnostic was found");
-    let mut event = trace.input.event.clone();
     for response in accepted {
         event = apply_hook_response_owned(event, response)?;
         if matches!(response, HookResponse::ContextPreparationDiagnostics { .. }) {
@@ -341,16 +345,15 @@ fn materialize_context_diagnostics(trace: &mut crate::contracts::HookTrace) -> R
             };
         }
     }
-
-    let event = apply_hook_response_owned(event, last)?;
+    event = apply_hook_response_owned(event, last)?;
+    let HookEvent::BeforeContext { output, .. } = &mut event else {
+        unreachable!("validated diagnostics belong to context preparation");
+    };
+    let composed = std::mem::replace(output, original);
     if matches!(last, HookResponse::ContextPreparationDiagnostics { .. }) {
-        // The final accepted contribution has no successor that needs this scratch.
-        let HookEvent::BeforeContext { output, .. } = event else {
-            unreachable!("validated diagnostics belong to context preparation");
-        };
-        *last = HookResponse::ContextPreparation { output };
+        *last = HookResponse::ContextPreparation { output: composed };
     }
-    Ok(())
+    Ok(event)
 }
 
 #[cfg(test)]

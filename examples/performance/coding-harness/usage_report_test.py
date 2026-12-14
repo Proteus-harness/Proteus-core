@@ -13,14 +13,15 @@ import usage_report
 
 class UsageReportChecks(unittest.TestCase):
     def trial(self, root, case, attempt=1, *, pipeline=True, grade=True,
-              timed_out=False, tokens=None, partial=None, events=()):
-        path = root/f'fixture_{case}_{attempt}_pi'
+              timed_out=False, tokens=None, partial=None, events=(),
+              prefix='fixture', model='fixture'):
+        path = root/f'{prefix}_{case}_{attempt}_pi'
         path.mkdir()
         metrics = {'provider_usage': tokens or {}, 'model_requests': 1,
                    'all_tool_calls': 2, 'tool_names': {'read_file': 2}, 'errors': []}
         if partial is not None:
             metrics['partial_reported_usage_sums'] = partial
-        result = {'agent': 'pi', 'model': 'fixture', 'reasoning': 'high',
+        result = {'agent': 'pi', 'model': model, 'reasoning': 'high',
                   'pipeline_ok': pipeline, 'timed_out': timed_out,
                   'returncode': 124 if timed_out else 0, 'expected_turns': 1,
                   'wall_seconds': 1.0, 'prompt_sha256': 'prompt',
@@ -29,6 +30,10 @@ class UsageReportChecks(unittest.TestCase):
         (path/'grading.json').write_text(json.dumps({'passed': grade}))
         (path/'stdout.jsonl').write_text(''.join(json.dumps(event)+'\n' for event in events))
         return path, result
+
+    def flash_trial(self, root):
+        return self.trial(root, 'custom', prefix='flash', model='opencode-go/deepseek-v4.1-flash',
+                          tokens={'input_tokens': 10})
 
     def test_short_and_long_keep_same_complete_and_partial_row_evidence(self):
         tokens = {'input_tokens': 10, 'cached_input_tokens': 2, 'output_tokens': 3}
@@ -176,11 +181,7 @@ class UsageReportChecks(unittest.TestCase):
     def test_long_selected_axes_and_fixed_study_configuration(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            path, result = self.trial(root, 'custom', tokens={'input_tokens': 10})
-            selected = root/'flash_custom_1_pi'
-            path.rename(selected)
-            result['model'] = 'opencode-go/deepseek-v4.1-flash'
-            (selected/'result.json').write_text(json.dumps(result))
+            selected, result = self.flash_trial(root)
             with patch.object(long_report, 'DATA', root/'empty-history'):
                 document = long_report.build(root, [], ['custom'], ['pi'], root/'absent', [])
                 self.assertTrue(document['complete'])
@@ -211,10 +212,7 @@ class UsageReportChecks(unittest.TestCase):
             root = Path(directory)
             runs = root/'runs'
             runs.mkdir()
-            path, result = self.trial(runs, 'custom', tokens={'input_tokens': 10})
-            result['model'] = 'opencode-go/deepseek-v4.1-flash'
-            (path/'result.json').write_text(json.dumps(result))
-            path.rename(runs/'flash_custom_1_pi')
+            _, result = self.flash_trial(runs)
             baseline = root/'baseline.json'
             baseline.write_text(json.dumps({'rows': [{'attempt': 1, 'arm': 'pi',
                 'model': 'historical-other-model', 'effort': 'low'}]}))
@@ -244,10 +242,7 @@ class UsageReportChecks(unittest.TestCase):
             root = Path(directory)
             runs = root/'runs'
             runs.mkdir()
-            path, result = self.trial(runs, 'custom', tokens={'input_tokens': 10})
-            result['model'] = 'opencode-go/deepseek-v4.1-flash'
-            (path/'result.json').write_text(json.dumps(result))
-            path.rename(runs/'flash_custom_1_pi')
+            self.flash_trial(runs)
             cap, retry = root/'cap', root/'retry'
             cap.mkdir()
             retry.mkdir()

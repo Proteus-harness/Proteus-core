@@ -141,15 +141,15 @@ pub(super) fn transcript_page(
     }
     let (revision, page) = rebuild_transcript(store, expected, |messages| {
         let total = messages.len();
-        let range = window.range(total)?;
-        // Do not let the response reuse the full archive allocation.
-        let mut window = Vec::with_capacity(range.len());
-        window.extend(messages.into_iter().skip(range.start).take(range.len()));
-        Some((total, range.start, window))
+        window.range(total).map(|range| {
+            // Do not let the response reuse the full archive allocation.
+            let mut page = Vec::with_capacity(range.len());
+            page.extend(messages.into_iter().skip(range.start).take(range.len()));
+            (total, range.start, page)
+        })
     })?;
     // Preserve source errors ahead of a bad position, including on cache repair.
-    let (total, start, window) =
-        page.ok_or_else(|| anyhow::anyhow!("history position is outside the requested revision"))?;
+    let (total, start, window) = page.map_err(anyhow::Error::msg)?;
     Ok(proteus_contracts::app_protocol::AppTranscriptPage {
         revision,
         start,
@@ -181,10 +181,8 @@ fn rebuild_transcript<T>(
     } else {
         None
     };
-    let (source, transcript) = store
-        .project_sourced_transcript(named.as_ref(), |snapshot, requests| {
-            journal_transcript_from_source(snapshot, None, requests)
-        })?;
+    let (source, transcript) =
+        store.project_sourced_transcript(named.as_ref(), journal_transcript_from_source)?;
     // Only the requested result must survive the final storage round-trip.
     // Nothing is returned unless the source still matches.
     let result = project(transcript);
@@ -221,10 +219,8 @@ fn read_conversation_and_summary(
     if let Some(conversation) = store.fresh_read_conversation() {
         return Ok((conversation, None));
     }
-    let (_, model, published_context) = store
-        .project_sourced_read_model(None, |source, requests| {
-            journal_transcript_from_source(source, None, requests)
-        })?;
+    let (_, model, published_context) =
+        store.project_sourced_read_model(None, journal_transcript_from_source)?;
     Ok((model.conversation, published_context))
 }
 
@@ -242,9 +238,7 @@ pub(super) fn rebuild_current_transcript(
     store: &SessionStore,
 ) -> anyhow::Result<Vec<AppTranscriptMessage>> {
     store
-        .project_sourced_transcript(None, |source, requests| {
-            journal_transcript_from_source(source, None, requests)
-        })
+        .project_sourced_transcript(None, journal_transcript_from_source)
         .map(|(_, transcript)| transcript)
 }
 
@@ -271,7 +265,7 @@ pub(super) fn project_completed_transcript(
     // completed page. Uncertain dependencies use the full verified projector.
     let result = (|| {
         let view = store.project_read_view(
-            |source, requests| journal_transcript_from_source(source, None, requests),
+            journal_transcript_from_source,
             journal_transcript_append_from_source,
         )?;
         Ok(CompletedTranscript::from_projection(view, false))

@@ -206,7 +206,7 @@ async fn registry_compaction_callbacks_use_configured_hooks_without_a_strong_ref
         agent_control: None,
         workflow: Arc::new(NoWorkflow),
         session_storage: None,
-        context_providers: vec![],
+        context_providers: Default::default(),
         mcp_servers: vec![],
         plugins: vec![],
     };

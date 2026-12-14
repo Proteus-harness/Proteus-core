@@ -91,14 +91,10 @@ async fn native_auxiliary_compaction_runs_configured_hooks_without_reentering_pl
     let scope = ExecutionScope::fresh(CancellationToken::new());
     let model = BoundModel::new(
         Arc::new(ModelService::new(adapter.clone())),
-        ModelExecutionBinding::with_recorder(scope.clone(), recorder.clone()),
+        ModelExecutionBinding::with_recorder(scope, recorder.clone()),
         0,
     )
-    .with_hooks(
-        hooks.clone(),
-        ExecutionAttribution::detached(scope.execution_id),
-        ".".into(),
-    );
+    .with_hooks(hooks.clone(), ".".into());
     let cases = [
         (ModelCallOrigin::Direct, ModelOperation::Complete),
         (ModelCallOrigin::Auxiliary, ModelOperation::Complete),
@@ -135,14 +131,10 @@ async fn unsupported_native_compaction_is_rejected_before_hooks_and_provider_io(
     let scope = ExecutionScope::fresh(CancellationToken::new());
     let model = BoundModel::new(
         Arc::new(ModelService::new(adapter.clone())),
-        ModelExecutionBinding::detached(scope.clone()),
+        ModelExecutionBinding::detached(scope),
         0,
     )
-    .with_hooks(
-        hooks.clone(),
-        ExecutionAttribution::detached(scope.execution_id),
-        ".".into(),
-    );
+    .with_hooks(hooks.clone(), ".".into());
     let error = model
         .complete(request("native-probe", "unsupported").with_operation(ModelOperation::Compact))
         .await

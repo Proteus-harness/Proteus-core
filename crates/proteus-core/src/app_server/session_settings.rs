@@ -187,14 +187,48 @@ pub(super) async fn compose(
     .await
 }
 
+fn behavior_setting(
+    modes: &std::collections::BTreeMap<String, crate::domain::BehaviorModeDefinition>,
+    selected: Option<String>,
+) -> SessionSetting {
+    use super::session_behavior::DEFAULT;
+
+    let mut options = Vec::with_capacity(1 + modes.len());
+    options.push(choice(DEFAULT, "Из конфига", None));
+    options.extend(
+        modes
+            .iter()
+            .map(|(id, mode)| choice(id, mode.title.as_ref().unwrap_or(id), None)),
+    );
+    select(
+        "behavior_mode",
+        "Режим поведения",
+        "behavior",
+        selected.unwrap_or_else(|| DEFAULT.into()),
+        options,
+    )
+}
+
 async fn with_behavior(
     server: &super::AppServerHandle,
     registry: &RuntimeRegistry,
     model: Option<&ModelRef>,
     mut settings: Vec<SessionSetting>,
 ) -> Vec<SessionSetting> {
-    if let Some(behavior) = super::session_behavior::setting(server).await {
-        settings.insert(0, behavior);
+    // Capture the mode and its catalogue together, then render outside the lock.
+    let behavior = {
+        let baseline = server.config.read().await;
+        if baseline.modes.is_empty() {
+            None
+        } else {
+            let selection = super::session_behavior::current_selection(server, &baseline).await;
+            Some((baseline.clone(), selection.selected))
+        }
+    };
+    if let Some(setting) =
+        behavior.map(|(baseline, selected)| behavior_setting(&baseline.modes, selected))
+    {
+        settings.insert(0, setting);
     }
     match provider_settings(server.runtime.session_store(), registry, model).await {
         Ok(options) => settings.extend(options),
@@ -222,15 +256,12 @@ async fn provider_settings(
         return Ok(Vec::new());
     };
     let options = registry.model_session_options(model)?;
-    let Some(mut chosen) =
-        crate::core::model_session_options::effective(store, model, &options).await?
+    let Some(chosen) = crate::core::model_session_options::effective(store, model, options).await?
     else {
         return Ok(Vec::new());
     };
-    Ok(options
-        .into_iter()
-        .map(|option| {
-            let value = chosen.remove(&option.id).unwrap_or(option.default);
+    Ok(chosen
+        .map(|(option, value)| {
             select(
                 option_id(model, &option.id),
                 option.name,
@@ -427,6 +458,48 @@ impl super::AppServerHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn behavior_setting_renders_captured_modes_in_id_order() {
+        use super::super::session_behavior::DEFAULT;
+        use crate::domain::BehaviorModeDefinition;
+
+        let modes = std::collections::BTreeMap::from([
+            (
+                "quiet".into(),
+                BehaviorModeDefinition {
+                    title: Some("Тихий 🦀".into()),
+                    ..Default::default()
+                },
+            ),
+            ("inherit".into(), BehaviorModeDefinition::default()),
+        ]);
+        for (selected, expected) in [(None, DEFAULT), (Some("quiet".to_owned()), "quiet")] {
+            let setting = behavior_setting(&modes, selected);
+            assert_eq!(setting.id, "behavior_mode");
+            assert_eq!(setting.name, "Режим поведения");
+            assert_eq!(setting.category.as_deref(), Some("behavior"));
+            let SessionSettingControl::Select { value, options } = setting.control else {
+                panic!("behavior setting must be a select");
+            };
+            assert_eq!(value, expected);
+            let options = options
+                .iter()
+                .map(|choice| {
+                    assert!(choice.description.is_none());
+                    (choice.value.as_str(), choice.name.as_str())
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                options,
+                [
+                    (DEFAULT, "Из конфига"),
+                    ("inherit", "inherit"),
+                    ("quiet", "Тихий 🦀"),
+                ]
+            );
+        }
+    }
 
     #[test]
     fn model_option_id_matches_the_complete_active_provider() {

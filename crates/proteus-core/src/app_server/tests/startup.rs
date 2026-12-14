@@ -199,9 +199,7 @@ async fn clear_persists_empty_view_but_external_append_makes_it_a_resume_candida
     .unwrap();
     assert_eq!(prepared.session_dir(), store.session_dir());
     let (_, view, _) = prepared
-        .into_display_view(|source, requests| {
-            journal_transcript_from_source(source, None, requests)
-        })
+        .into_display_view(journal_transcript_from_source)
         .unwrap();
     assert_eq!(view.summary.message_count, 1);
     let reopened = AgentAppServer::launch_or_resume_latest_with_storage(

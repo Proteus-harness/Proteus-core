@@ -46,15 +46,14 @@ pub struct RuntimeRegistry {
     pub context: Arc<dyn ContextBuilder>,
     pub tools: ToolRegistry,
     tool_allowlist: Option<std::collections::BTreeSet<String>>,
-    /// Description-only inventory, shared cheaply by snapshots of this generation.
+    /// Registered and built-in descriptions. Process discovery is kept separately below.
     pub(crate) tool_inventory: Arc<Vec<(crate::contracts::ToolSource, super::ToolListing)>>,
     pub(crate) process_tool_specs: Vec<(crate::contracts::ToolSource, super::ToolListing)>,
     pub policy: Arc<dyn ApprovalPolicy>,
     pub agent_control: Option<Arc<dyn AgentControl>>,
     pub workflow: Arc<dyn Workflow>,
     pub session_storage: Option<Arc<dyn SessionStorage>>,
-    pub(crate) context_providers:
-        Vec<(String, Arc<crate::process_adapters::ProcessContextProvider>)>,
+    pub(crate) context_providers: crate::process_adapters::ContextProviders,
     pub(crate) mcp_servers: Vec<proteus_contracts::app_protocol::addons::AppMcpServerState>,
     pub(crate) plugins: Vec<proteus_contracts::app_protocol::addons::AppAgentPluginState>,
 }
@@ -112,31 +111,52 @@ impl RuntimeRegistry {
         }
     }
 
-    pub(crate) async fn model_catalog(&self) -> Result<Option<ModelCatalog>> {
-        self.active_model_catalog(CatalogRead::Refresh).await
+    pub(crate) fn model_catalog(&self) -> impl Future<Output = Result<Option<ModelCatalog>>> {
+        self.read_catalog(None, CatalogRead::Refresh)
     }
 
-    pub(crate) async fn interactive_model_catalog(&self) -> Result<Option<ModelCatalog>> {
-        self.active_model_catalog(CatalogRead::Interactive).await
+    pub(crate) fn interactive_model_catalog(
+        &self,
+    ) -> impl Future<Output = Result<Option<ModelCatalog>>> {
+        self.read_catalog(None, CatalogRead::Interactive)
     }
 
-    pub(crate) async fn discover_active_model_catalog(&self) -> Result<Option<ModelCatalog>> {
-        self.active_model_catalog(CatalogRead::Discover).await
+    pub(crate) fn discover_active_model_catalog(
+        &self,
+    ) -> impl Future<Output = Result<Option<ModelCatalog>>> {
+        self.read_catalog(None, CatalogRead::Discover)
     }
 
-    async fn active_model_catalog(&self, mode: CatalogRead) -> Result<Option<ModelCatalog>> {
-        if let Some(export) = self
-            .model_config
-            .as_ref()
-            .and_then(|model| self.model_exports.get(&model.provider))
-        {
+    pub(crate) fn refresh_inactive_model_catalog(
+        &self,
+        provider: &str,
+    ) -> impl Future<Output = Result<Option<ModelCatalog>>> {
+        self.read_catalog(Some(provider), CatalogRead::Refresh)
+    }
+
+    pub(crate) fn interactive_inactive_model_catalog(
+        &self,
+        provider: &str,
+    ) -> impl Future<Output = Result<Option<ModelCatalog>>> {
+        self.read_catalog(Some(provider), CatalogRead::Interactive)
+    }
+
+    // An explicit provider is export-only. Never substitute the bound model
+    // for a missing export, even if the requested id matches the active one.
+    async fn read_catalog(
+        &self,
+        explicit: Option<&str>,
+        mode: CatalogRead,
+    ) -> Result<Option<ModelCatalog>> {
+        let provider = explicit.or_else(|| self.model_config.as_ref().map(|m| m.provider.as_str()));
+        if let Some(export) = provider.and_then(|id| self.model_exports.get(id)) {
             return export
                 .read_model_catalog(&self.cwd, self.runtime_config.model_timeout_ms, mode)
                 .await;
         }
-        match &self.model_service {
-            Some(model) => model.catalog().await,
-            None => Ok(None),
+        match (explicit, &self.model_service) {
+            (None, Some(model)) => model.catalog().await,
+            _ => Ok(None),
         }
     }
 
@@ -220,40 +240,6 @@ impl RuntimeRegistry {
         first_error.map_or(Ok(released), Err)
     }
 
-    /// Reuse the configured component's metadata path without preparing an
-    /// assembly, binding a model, or calling the provider's describe method.
-    pub(crate) async fn refresh_inactive_model_catalog(
-        &self,
-        provider: &str,
-    ) -> Result<Option<ModelCatalog>> {
-        let Some(export) = self.model_exports.get(provider) else {
-            return Ok(None);
-        };
-        export
-            .read_model_catalog(
-                &self.cwd,
-                self.runtime_config.model_timeout_ms,
-                CatalogRead::Refresh,
-            )
-            .await
-    }
-
-    pub(crate) async fn interactive_inactive_model_catalog(
-        &self,
-        provider: &str,
-    ) -> Result<Option<ModelCatalog>> {
-        let Some(export) = self.model_exports.get(provider) else {
-            return Ok(None);
-        };
-        export
-            .read_model_catalog(
-                &self.cwd,
-                self.runtime_config.model_timeout_ms,
-                CatalogRead::Interactive,
-            )
-            .await
-    }
-
     pub(crate) fn model_session_options(
         &self,
         model: &ModelRef,
@@ -315,7 +301,7 @@ impl RuntimeRegistry {
 
         let context: Arc<dyn ContextBuilder> =
             match plan.module_id(crate::domain::ModuleKind::Context) {
-                Some(id) => catalog.build_context(id, &build_ctx)?,
+                Some(id) => catalog.build_context(id, cwd, Arc::clone(&context_providers))?,
                 None => Arc::new(EmptyContextBuilder),
             };
         let coordinator = config
@@ -365,14 +351,6 @@ impl RuntimeRegistry {
                 .any(|(_, existing)| existing.name == spec.name)
             {
                 tool_inventory.push((provided.source, spec.into()));
-            }
-        }
-        for (source, spec) in &surface.process_tool_specs {
-            if !tool_inventory
-                .iter()
-                .any(|(_, existing)| existing.name == spec.name)
-            {
-                tool_inventory.push((source.clone(), spec.clone()));
             }
         }
         let tool_inventory = Arc::new(tool_inventory);
@@ -516,7 +494,6 @@ impl RuntimeRegistry {
                     // callback. Keep this back-reference weak: the chain owns
                     // the auxiliary model through its operation facade.
                     weak_hooks.clone(),
-                    attribution,
                     self.cwd.clone(),
                 ),
             ) as Arc<dyn Model>
@@ -554,7 +531,7 @@ impl RuntimeRegistry {
                     model_binding,
                     self.runtime_config.model_timeout_ms,
                 )
-                .with_hooks(hooks.clone(), attribution, self.cwd.clone())
+                .with_hooks(hooks.clone(), self.cwd.clone())
                 .with_tool_authority(tools),
             ) as Arc<dyn Model>
         });

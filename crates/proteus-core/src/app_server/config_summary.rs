@@ -144,7 +144,7 @@ impl super::AppServerHandle {
         let config = snapshot.assembly_plan.config();
         use super::model_selection::{
             cached_inactive_model_options, configured_inactive_model_groups,
-            inactive_model_options, local_model_options, selection_summary,
+            inactive_model_options, selection_summary,
         };
         if matches!(catalog, CatalogScope::Local) {
             let snapshot = snapshot.clone();
@@ -179,7 +179,7 @@ impl super::AppServerHandle {
         let mut catalog_pending = false;
         let (mut selection, inactive_options) = match catalog {
             CatalogScope::Local | CatalogScope::Cached => {
-                let (local, inactive) = local_model_options(config, &model_ref, &reasoning);
+                let inactive = configured_inactive_model_groups(config, model_ref.as_ref());
                 let inactive = cached_inactive_model_options(inactive, last_catalog);
                 let display = model_ref
                     .as_ref()
@@ -187,13 +187,10 @@ impl super::AppServerHandle {
                 // A cached negative uses the same configured rows as a miss,
                 // but only a miss is pending discovery.
                 catalog_pending = model_ref.is_some() && display.is_none();
-                let active = match display.flatten() {
-                    Some(catalog) => {
-                        selection_summary(config, &model_ref, &reasoning, Ok(Some(catalog)))
-                    }
-                    None => local(),
-                };
-                (active, inactive)
+                (
+                    selection_summary(config, &model_ref, &reasoning, Ok(display.flatten())),
+                    inactive,
+                )
             }
             CatalogScope::Active => {
                 let inactive = configured_inactive_model_groups(config, model_ref.as_ref());

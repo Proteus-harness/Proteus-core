@@ -64,13 +64,11 @@ impl AppServerHandle {
             &runtime.assembly_plan,
             &baseline,
             tools,
+            &runtime.registry.process_tool_specs,
             available
                 .as_ref()
                 .and_then(|result| result.as_ref().ok())
-                .map_or(
-                    runtime.registry.process_tool_specs.as_slice(),
-                    |(specs, _)| specs,
-                ),
+                .map(|(specs, _)| specs.as_slice()),
         );
         if let Some(available) = available {
             let errors = match available {
@@ -346,7 +344,8 @@ fn config_builder_snapshot_from_plan(
     plan: &AssemblyPlan,
     config: &AppConfig,
     inventory: &[(crate::contracts::ToolSource, crate::core::ToolListing)],
-    process_tool_specs: &[(crate::contracts::ToolSource, crate::core::ToolListing)],
+    initial_specs: &[(crate::contracts::ToolSource, crate::core::ToolListing)],
+    refreshed_specs: Option<&[(crate::contracts::ToolSource, crate::core::ToolListing)]>,
 ) -> ConfigBuilderSnapshot {
     let target_path = config_builder_target_path(plan.config_path.as_deref());
     let config_path = plan
@@ -375,8 +374,12 @@ fn config_builder_snapshot_from_plan(
             .cmp(&right.order)
             .then_with(|| left.id.cmp(&right.id))
     });
-    let (tools, tool_warnings) =
-        plugins::builder_tools(inventory, process_tool_specs, &config.tools.enabled);
+    let (tools, tool_warnings) = plugins::builder_tools(
+        inventory,
+        initial_specs,
+        refreshed_specs,
+        &config.tools.enabled,
+    );
     let active_model_provider = config
         .active_provider
         .as_ref()
@@ -429,7 +432,10 @@ fn config_builder_snapshot_from_plan(
             .chain(
                 missing_enabled_tool_messages(
                     plan.config(),
-                    inventory.iter().map(|(_, tool)| tool.name.as_str()),
+                    inventory
+                        .iter()
+                        .chain(initial_specs)
+                        .map(|(_, tool)| tool.name.as_str()),
                 )
                 .map(|message| ConfigBuilderWarning {
                     severity: "warning".into(),

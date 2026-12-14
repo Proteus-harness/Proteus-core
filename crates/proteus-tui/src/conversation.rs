@@ -22,6 +22,7 @@ use proteus_contracts::{
 };
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     path::PathBuf,
     sync::{Arc, Weak},
@@ -75,11 +76,14 @@ impl State {
             return;
         }
         self.updated = now();
-        let model = catalog::selection(&self.config);
         let response = (!self.transcript.has_answer())
             .then_some(self.answer.take())
             .flatten();
-        self.live.finish(out, &model, response.as_deref());
+        self.live.finish(
+            out,
+            &|| catalog::selection(&self.config),
+            response.as_deref(),
+        );
         self.outcome = Some(match status {
             AppRunStatus::Success => {
                 self.advance = true;
@@ -154,7 +158,7 @@ impl State {
                     self.user(out, text, Some(*message_id))
                 }
                 self.live
-                    .apply(out, &catalog::selection(&self.config), &envelope.event);
+                    .apply(out, &|| catalog::selection(&self.config), &envelope.event);
                 self.transcript.apply(*envelope);
             }
             TurnOutput { output } => self.answer = Some(output.text.clone()),
@@ -299,8 +303,14 @@ impl Chat {
     pub async fn model(&self, requested: &Value) -> Result<()> {
         let _write = self.writes.lock().await;
         let cfg = self.state.lock().await.config.clone();
+        // Model and effort are separate writes. Publish the last acknowledged
+        // summary even if the following write failed.
+        let mut confirmed = Cow::Borrowed(cfg.as_ref());
+        let result = catalog::select(&self.api, &self.dir, &mut confirmed, requested).await;
+        let Cow::Owned(updated) = confirmed else {
+            return result;
+        };
         let prior = catalog::selection(&cfg);
-        let updated = catalog::select(&self.api, &self.dir, (*cfg).clone(), requested).await?;
         let next = catalog::selection(&updated);
         self.state.lock().await.config = Arc::new(updated);
         if next != prior {
@@ -309,7 +319,7 @@ impl Chat {
                 json!({"model":next,"previous":prior}),
             );
         }
-        Ok(())
+        result
     }
 
     pub async fn info(&self) -> Value {
@@ -330,6 +340,10 @@ impl Chat {
             info["outcome"] = json!(outcome)
         }
         info
+    }
+
+    pub async fn updated(&self) -> u64 {
+        self.state.lock().await.updated
     }
 
     pub async fn running(&self) -> bool {

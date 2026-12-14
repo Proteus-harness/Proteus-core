@@ -9,7 +9,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::{
     contracts::ModelCatalog,
-    core::{AppConfig, RuntimeRegistry},
+    core::{AppConfig, ProviderProfileConfig, RuntimeRegistry},
     domain::{ModelRef, ReasoningConfig},
 };
 
@@ -44,43 +44,6 @@ fn configured_option(provider: &str, model: &str) -> ModelOption {
 }
 
 pub(super) type ConfiguredModelGroups<'a> = BTreeMap<&'a str, Vec<&'a str>>;
-
-fn group_configured_models<'a>(
-    models: impl IntoIterator<Item = (&'a str, &'a str)>,
-) -> ConfiguredModelGroups<'a> {
-    let mut groups = BTreeMap::<_, Vec<_>>::new();
-    for (provider, model) in models {
-        groups.entry(provider).or_default().push(model);
-    }
-    groups
-}
-
-pub(super) fn local_model_options<'a>(
-    config: &'a AppConfig,
-    active: &'a Option<ModelRef>,
-    reasoning: &'a ReasoningConfig,
-) -> (
-    impl FnOnce() -> SelectionSummary + 'a,
-    ConfiguredModelGroups<'a>,
-) {
-    let mut groups = group_configured_models(configured_models(config));
-    let active_group = active.as_ref().map(|active| {
-        (
-            active,
-            groups.remove(active.provider.as_str()).unwrap_or_default(),
-        )
-    });
-    // A cached or discovered catalog can replace these local model rows.
-    let local = move || match active_group {
-        Some((active, models)) => configured_selection(config, active, reasoning, models),
-        None => SelectionSummary {
-            models: Vec::new(),
-            efforts: Vec::new(),
-            error: None,
-        },
-    };
-    (local, groups)
-}
 
 /// Catalogs are grouped by the configured model route, not by model names:
 /// different providers may offer the same model ID. Keep provider order stable
@@ -176,12 +139,7 @@ pub(super) fn selection_summary(
             models: discovered_options(&active.provider, catalog).collect(),
             error: None,
         },
-        Ok(None) => configured_selection(
-            config,
-            active,
-            reasoning,
-            configured_provider_models(config, &active.provider),
-        ),
+        Ok(None) => configured_selection(config, active, reasoning),
         Err(error) => SelectionSummary {
             models: Vec::new(),
             efforts: Vec::new(),
@@ -190,101 +148,81 @@ pub(super) fn selection_summary(
     }
 }
 
-fn configured_model_candidates(config: &AppConfig) -> impl Iterator<Item = (&str, &str)> {
-    // Match active_model_config's selected alias order without building an
-    // owned model configuration (including its unused reasoning settings).
-    let selected = config.selected_provider_profile().ok().flatten();
-    selected
-        .into_iter()
-        .chain(config.providers.values())
-        .map(|profile| (profile.provider.as_str(), profile.model.as_str()))
-}
-
-fn configured_models(config: &AppConfig) -> impl Iterator<Item = (&str, &str)> {
-    distinct_configured_models(configured_model_candidates(config))
-}
-
-fn distinct_configured_models<'a>(
-    models: impl Iterator<Item = (&'a str, &'a str)>,
-) -> impl Iterator<Item = (&'a str, &'a str)> {
-    let mut seen = BTreeSet::new();
-    models.filter(move |&model| seen.insert(model))
+// The selected alias contributes the first row, even when its key sorts last.
+// Both projections deduplicate physical models, not aliases.
+fn configured_profiles(
+    config: &AppConfig,
+) -> impl Iterator<Item = (&String, &ProviderProfileConfig)> {
+    let selected = config
+        .active_provider
+        .as_ref()
+        .zip(config.selected_provider_profile().ok().flatten());
+    selected.into_iter().chain(&config.providers)
 }
 
 pub(super) fn configured_inactive_model_groups<'a>(
     config: &'a AppConfig,
     active: Option<&ModelRef>,
 ) -> ConfiguredModelGroups<'a> {
-    // Exclude the active route before indexing duplicates or allocating a group.
-    let inactive = configured_model_candidates(config)
-        .filter(|(provider, _)| !active.is_some_and(|model| model.provider == *provider));
-    group_configured_models(distinct_configured_models(inactive))
-}
-
-fn configured_provider_models<'a>(
-    config: &'a AppConfig,
-    selected_provider: &'a str,
-) -> impl Iterator<Item = &'a str> {
-    // The provider is fixed, so only its distinct model names need an index.
     let mut seen = BTreeSet::new();
-    configured_model_candidates(config)
-        .filter(move |(provider, _)| *provider == selected_provider)
-        .map(|(_, model)| model)
-        .filter(move |&model| seen.insert(model))
+    let mut groups = ConfiguredModelGroups::new();
+    for (_, profile) in configured_profiles(config) {
+        let provider = profile.provider.as_str();
+        let model = profile.model.as_str();
+        if active.is_none_or(|m| m.provider != provider) && seen.insert((provider, model)) {
+            groups.entry(provider).or_default().push(model);
+        }
+    }
+    groups
 }
 
-fn configured_reasoning_effort_options(
+fn configured_selection(
     config: &AppConfig,
-    active_model: &ModelRef,
+    active: &ModelRef,
     reasoning: &ReasoningConfig,
-) -> Vec<String> {
-    let active_id = config.active_provider.as_deref();
-    let selected = active_id.and_then(|id| config.providers.get(id));
-    let matching = config.providers.iter().filter_map(|(id, profile)| {
-        (Some(id.as_str()) != active_id
-            && profile.provider == active_model.provider
-            && profile.model == active_model.model)
-            .then_some(profile)
-    });
-
-    let mut options = Vec::new();
+) -> SelectionSummary {
+    let mut efforts = Vec::new();
     let mut push_unique = |value: &str| {
         let value = value.trim();
-        if !value.is_empty() && !options.iter().any(|item| item == value) {
-            options.push(value.to_owned());
+        if !value.is_empty() && !efforts.iter().any(|item| item == value) {
+            efforts.push(value.to_owned());
         }
     };
-    // The selected alias has priority even when the session currently
-    // uses a different model. Never visit the same configured alias twice.
-    for profile in selected.into_iter().chain(matching) {
-        for effort in &profile.reasoning_efforts {
+    let mut add_efforts = |profile: &ProviderProfileConfig| {
+        for effort in profile
+            .reasoning_efforts
+            .iter()
+            .chain(&profile.reasoning.effort)
+        {
             push_unique(effort);
         }
-        if let Some(effort) = profile.reasoning.effort.as_deref() {
-            push_unique(effort);
+    };
+    // Efforts use the raw configured alias first, even if the session switched routes.
+    let selected = config.active_provider.as_ref();
+    if let Some(profile) = selected.and_then(|id| config.providers.get(id)) {
+        add_efforts(profile);
+    }
+    let mut seen = BTreeSet::new();
+    let mut models = Vec::new();
+    for (id, profile) in configured_profiles(config) {
+        if profile.provider != active.provider {
+            continue;
+        }
+        if seen.insert(profile.model.as_str()) {
+            models.push(configured_option(&active.provider, &profile.model));
+        }
+        // Distinct aliases for a single row can contribute different efforts.
+        if Some(id) != selected && profile.model == active.model {
+            add_efforts(profile);
         }
     }
     if let Some(effort) = reasoning.effort.as_deref() {
         push_unique(effort);
     }
-    options
-}
-
-fn configured_selection<'a>(
-    config: &AppConfig,
-    active: &ModelRef,
-    reasoning: &ReasoningConfig,
-    configured: impl IntoIterator<Item = &'a str>,
-) -> SelectionSummary {
-    let mut efforts = configured_reasoning_effort_options(config, active, reasoning);
     if !efforts.iter().any(|value| value == "none") {
         efforts.insert(0, "none".into());
     }
-    let mut models: Vec<_> = configured
-        .into_iter()
-        .map(|model| configured_option(&active.provider, model))
-        .collect();
-    if !models.iter().any(|model| model.name == active.model) {
+    if !seen.contains(active.model.as_str()) {
         models.insert(0, configured_option(&active.provider, &active.model));
     }
     SelectionSummary {
@@ -298,23 +236,44 @@ fn configured_selection<'a>(
 mod tests {
     use super::*;
 
-    #[test]
-    fn inactive_configured_groups_match_local_fallback_groups() {
-        let config: AppConfig = serde_json::from_value(serde_json::json!({
+    fn routed_models() -> AppConfig {
+        serde_json::from_value(serde_json::json!({
             "active_provider": "z-selected",
             "providers": {
                 "a-codex": {"provider": "codex", "model": "shared"},
-                "b-open": {"provider": "open", "model": "alternate"},
+                "b-alt": {"provider": "open", "model": "alternate"},
                 "c-alias": {"provider": "open", "model": "shared"},
                 "d-fake": {"provider": "fake", "model": "local"},
-                "z-selected": {"provider": "open", "model": "shared"}
+                "z-selected": {
+                    "provider": "open", "model": "shared", "reasoning_efforts": ["high"]
+                }
             }
         }))
-        .unwrap();
-        let reasoning = ReasoningConfig::default();
+        .unwrap()
+    }
+
+    fn row(provider: &str, name: &str) -> ModelOption {
+        ModelOption {
+            provider: provider.into(),
+            name: name.into(),
+            label: name.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn inactive_configured_groups_keep_order_and_exclude_only_the_active_route() {
+        let config = routed_models();
         for provider in [None, Some("open"), Some("codex"), Some("external")] {
             let active = provider.map(|provider| ModelRef::new(provider, "live-only"));
-            let (_, expected) = local_model_options(&config, &active, &reasoning);
+            let mut expected = BTreeMap::from([
+                ("codex", vec!["shared"]),
+                ("fake", vec!["local"]),
+                ("open", vec!["shared", "alternate"]),
+            ]);
+            if let Some(route) = provider {
+                expected.remove(route);
+            }
             assert_eq!(
                 configured_inactive_model_groups(&config, active.as_ref()),
                 expected
@@ -333,65 +292,78 @@ mod tests {
             }
         }))
         .unwrap();
-        let first = ("fake", "first");
-        let selected = ("fake", "chosen");
-        assert_eq!(
-            configured_models(&config).collect::<Vec<_>>(),
-            [selected, first]
-        );
         assert!(!config.active_model_config().unwrap().stream);
-
-        for alias in [None, Some(" "), Some("missing")] {
+        let active = Some(ModelRef::new("fake", "first"));
+        for (alias, expected) in [
+            (Some("z"), ["chosen", "first"]),
+            (None, ["first", "chosen"]),
+            (Some(" "), ["first", "chosen"]),
+            (Some("missing"), ["first", "chosen"]),
+        ] {
             config.active_provider = alias.map(str::to_owned);
+            let summary =
+                selection_summary(&config, &active, &ReasoningConfig::default(), Ok(None));
+            assert_eq!(summary.models, expected.map(|name| row("fake", name)));
             assert_eq!(
-                configured_models(&config).collect::<Vec<_>>(),
-                [first, selected]
+                configured_inactive_model_groups(&config, None)["fake"],
+                expected
             );
         }
     }
 
     #[test]
     fn configured_projection_preserves_alias_order_route_identity_and_live_model() {
-        let config: AppConfig = serde_json::from_value(serde_json::json!({
-            "active_provider": "z-selected",
+        let config = routed_models();
+        let active = Some(ModelRef::new("open", "live-only"));
+        let reasoning = ReasoningConfig::default();
+        let local = selection_summary(&config, &active, &reasoning, Ok(None));
+        let groups = configured_inactive_model_groups(&config, active.as_ref());
+        let mut calls = Vec::new();
+        let inactive = cached_inactive_model_options(groups, |provider| {
+            calls.push(provider.to_owned());
+            None
+        });
+        assert_eq!(calls, ["codex", "fake"]);
+        assert_eq!(
+            local.models,
+            [
+                row("open", "live-only"),
+                row("open", "shared"),
+                row("open", "alternate")
+            ]
+        );
+        assert_eq!(inactive, [row("codex", "shared"), row("fake", "local")]);
+        assert_eq!(local.efforts, ["none", "high"]);
+        assert_eq!(local.error, None);
+    }
+
+    #[test]
+    fn fallback_keeps_all_alias_efforts_but_an_empty_catalog_is_authoritative() {
+        let mut config: AppConfig = serde_json::from_value(serde_json::json!({
             "providers": {
-                "a-codex": {"provider": "codex", "model": "shared"},
-                "b-alt": {"provider": "open", "model": "alternate"},
-                "c-alias": {"provider": "open", "model": "shared"},
-                "d-fake": {"provider": "fake", "model": "local"},
-                "z-selected": {
-                    "provider": "open", "model": "shared", "reasoning_efforts": ["high"]
-                }
+                "a": {"provider": "open", "model": "live", "reasoning_efforts": [" low ", "", "high"]},
+                "b": {"provider": "open", "model": "live", "reasoning": {"effort":"medium"}},
+                "c": {"provider": "open", "model": "other", "reasoning_efforts": ["skip"]},
+                "z": {"provider": "other", "model": "live", "reasoning_efforts": ["high", "none"]},
+                "\u{3000}": {"provider": "open", "model": "other", "reasoning_efforts": ["high", "none"]}
             }
         }))
         .unwrap();
-        let active = Some(ModelRef::new("open", "live-only"));
-        let reasoning = ReasoningConfig::default();
-        let (local, inactive) = local_model_options(&config, &active, &reasoning);
-        let local = local();
-        let inactive = cached_inactive_model_options(inactive, |_| None);
-        let fallback = selection_summary(&config, &active, &reasoning, Ok(None));
-
-        assert_eq!(
-            local
-                .models
-                .iter()
-                .map(|model| model.name.as_str())
-                .collect::<Vec<_>>(),
-            ["live-only", "shared", "alternate"],
+        let active = Some(ModelRef::new("open", "live"));
+        let reasoning = ReasoningConfig::new(Some(" extra ".into()), false);
+        // A different route or a blank alias can supply efforts but not row priority.
+        for alias in ["z", "\u{3000}"] {
+            config.active_provider = Some(alias.into());
+            let local = selection_summary(&config, &active, &reasoning, Ok(None));
+            assert_eq!(local.models, [row("open", "live"), row("open", "other")]);
+            assert_eq!(local.efforts, ["high", "none", "low", "medium", "extra"]);
+        }
+        let empty = selection_summary(
+            &config,
+            &active,
+            &reasoning,
+            Ok(Some(ModelCatalog { models: vec![] })),
         );
-        assert_eq!(
-            inactive
-                .iter()
-                .map(|model| (model.provider.as_str(), model.name.as_str()))
-                .collect::<Vec<_>>(),
-            [("codex", "shared"), ("fake", "local")],
-        );
-        assert_eq!(local.efforts, ["none", "high"]);
-        assert_eq!(fallback.efforts, local.efforts);
-        assert_eq!(
-            serde_json::to_vec(&local.models).unwrap(),
-            serde_json::to_vec(&fallback.models).unwrap(),
-        );
+        assert!(empty.models.is_empty() && empty.efforts.is_empty() && empty.error.is_none());
     }
 }

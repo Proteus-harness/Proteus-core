@@ -13,28 +13,6 @@ const MAX_BYTES: usize = 16 * 1024;
 struct Values(Vec<(ModelRef, BTreeMap<String, String>)>);
 
 impl Values {
-    fn effective(
-        &self,
-        model: &ModelRef,
-        schema: &[ModelSessionOption],
-    ) -> BTreeMap<String, String> {
-        let stored = self
-            .0
-            .iter()
-            .find(|(owner, _)| owner == model)
-            .map(|(_, values)| values);
-        schema
-            .iter()
-            .map(|option| {
-                let value = stored
-                    .and_then(|stored| stored.get(&option.id))
-                    .filter(|value| option.allows(value))
-                    .unwrap_or(&option.default);
-                (option.id.clone(), value.clone())
-            })
-            .collect()
-    }
-
     fn set(&mut self, model: ModelRef, id: String, value: String) {
         if let Some((_, settings)) = self.0.iter_mut().find(|(owner, _)| owner == &model) {
             settings.insert(id, value);
@@ -49,13 +27,24 @@ impl Values {
 pub(crate) async fn effective(
     store: &super::SessionStore,
     model: &ModelRef,
-    schema: &[ModelSessionOption],
-) -> Result<Option<BTreeMap<String, String>>> {
+    schema: Vec<ModelSessionOption>,
+) -> Result<Option<impl Iterator<Item = (ModelSessionOption, String)> + use<>>> {
     if schema.is_empty() {
         return Ok(None);
     }
-    let (values, _) = read_version(store).await?;
-    Ok(Some(values.effective(model, schema)))
+    let (Values(values), _) = read_version(store).await?;
+    let mut stored = values
+        .into_iter()
+        .find_map(|(owner, values)| (owner == *model).then_some(values))
+        .unwrap_or_default();
+    // Descriptors have unique option IDs. Keep their order for display.
+    Ok(Some(schema.into_iter().map(move |option| {
+        let value = stored
+            .remove(&option.id)
+            .filter(|value| option.allows(value))
+            .unwrap_or_else(|| option.default.clone());
+        (option, value)
+    })))
 }
 
 async fn read_version(store: &super::SessionStore) -> Result<(Values, Option<String>)> {

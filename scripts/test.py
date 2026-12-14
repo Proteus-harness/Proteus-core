@@ -40,8 +40,7 @@ def selected_packages(args):
     return packages
 
 
-def core_lib_only(args):
-    cargo_args = args[:args.index("--")] if "--" in args else args
+def core_lib_only(cargo_args):
     other_targets = {
         "--all", "--workspace", "--all-targets", "--bin", "--bins", "--test", "--tests",
         "--example", "--examples", "--bench", "--benches", "--doc",
@@ -53,27 +52,27 @@ def core_lib_only(args):
     )
 
 
-def core_test_targets(args, *, selector="--test"):
-    """Return distinct test executables for one exact Core target selector."""
-    boundary = args.index("--") if "--" in args else len(args)
+def core_targets(cargo_args):
+    """Narrow setup only for one Core package and one kind of explicit Cargo target."""
     flags = {"--locked", "--offline", "--frozen", "--no-run", "--no-fail-fast",
              "--release", "-r", "-q", "--quiet", "-v", "-vv", "--verbose"}
     package = 0
-    targets = []
+    targets = {}
     filter_seen = False
-    cargo_args = iter(args[:boundary])
+    cargo_args = iter(cargo_args)
     for arg in cargo_args:
         if arg in ("-p", "--package"):
             arg = "--package=" + next(cargo_args, "")
-        elif arg == selector:
-            arg = selector + "=" + next(cargo_args, "")
+        elif arg in ("--test", "--bin"):
+            arg += "=" + next(cargo_args, "")
         if arg in ("--package=proteus-core", "-pproteus-core"):
             package += 1
-        elif arg.startswith(selector + "="):
-            target = arg.partition("=")[2]
-            if not target or target in targets:
-                return ()
-            targets.append(target)
+        elif arg.startswith(("--test=", "--bin=")):
+            kind, _, name = arg.partition("=")
+            names = targets.setdefault(kind, [])
+            if not name or len(targets) > 1 or name in names:
+                return {}
+            names.append(name)
         elif arg in flags:
             continue
         elif arg and not arg.startswith("-") and not filter_seen:
@@ -81,8 +80,8 @@ def core_test_targets(args, *, selector="--test"):
         else:
             # Foreign packages, broader target selectors and unknown options
             # all keep the standard fixture path.
-            return ()
-    return tuple(targets) if package == 1 else ()
+            return {}
+    return targets if package == 1 else {}
 
 
 def has_fixture_overrides(env):
@@ -142,7 +141,9 @@ def main(args):
         "proteus-core" in selected_packages(args)
         and not (core_lib_compile_scope(args) and compile_without_runtime_fixtures(args, env))
     )
-    selected_tests = core_test_targets(args) if core and not full else ()
+    cargo_args = args[:args.index("--")] if "--" in args else args
+    targets = core_targets(cargo_args) if core and not full else {}
+    selected_tests = targets.get("--test", ())
     selected_test = selected_tests[0] if len(selected_tests) == 1 else None
     storage_tests = {"session_ownership_slice", "session_writer_lock", "storage_launch"}
     storage_pair = (
@@ -169,12 +170,11 @@ def main(args):
             # A proven literal target owns the choice, not its flag spelling
             # or a positional libtest filter. Globs keep the conservative path.
             needs_inventory = selected_test in inventory_tests
-        elif (not full and core_test_targets(args, selector="--bin") == ("proteus",)
-              and not has_fixture_overrides(env)):
+        elif targets.get("--bin") == ["proteus"] and not has_fixture_overrides(env):
             # CLI unit tests use Storage and Reference, not the shipped inventory.
             needs_inventory = False
         else:
-            needs_inventory = full or (not core_lib_only(args) and (
+            needs_inventory = full or (not core_lib_only(cargo_args) and (
                 "--test" not in args or any(target in args for target in inventory_tests)
             ))
         if needs_inventory:
@@ -194,7 +194,6 @@ def main(args):
             env["PROTEUS_TEST_REFERENCE_MODULE"] = build(env=env)
     prepared = time.monotonic()
     print(f"Preparation: {prepared-start:.2f}s", file=sys.stderr, flush=True)
-    cargo_args = args[:args.index("--")] if "--" in args else args
     command = ["cargo", "test"]
     if "--locked" not in cargo_args:
         command.append("--locked")

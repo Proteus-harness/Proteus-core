@@ -581,7 +581,7 @@ async fn component_package_retained_snapshot_restarts_its_original_export_after_
     let home = tempfile::tempdir().unwrap();
     let profile = home.path().join("config.json");
     let script = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/process_search.sh"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/process_swap.sh"),
     )
     .unwrap();
     let worker = |version: &str, marker: &str| {
@@ -602,7 +602,7 @@ async fn component_package_retained_snapshot_restarts_its_original_export_after_
         "package-probe".into(),
         serde_json::from_value(json!({
             "command": old,
-            "args": ["static", "package_search", "package-probe"],
+            "args": ["search", "static", "package_search", "package-probe"],
             "release_when_idle": true,
             "exports": {"tool": {"package_search": {}}},
         }))

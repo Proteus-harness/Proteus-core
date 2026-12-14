@@ -20,7 +20,7 @@ impl AppServerHandle {
                 settings(snapshot.assembly_plan.config()),
                 registry.mcp_servers.clone(),
                 registry.plugins.clone(),
-                registry.context_providers.clone(),
+                registry.context_providers.to_vec(),
                 registry.cwd.clone(),
             )
         };

@@ -199,20 +199,19 @@ host.context.prepare callback у tools нет: запуском управляе
 batch. Typed edit proposal непосредственно в ToolResult пока не реализован;
 текст output не является скрытым способом изменить историю.
 
-## Journal И Replay
+## Журнал И Восстановление
 
 Model requests имеют origin Direct/Auxiliary и typed OperationOwner:
 Workflow, Hook с invocation_id или Tool с call_id. HookTrace сохраняет owner и
 отдельные invocation ids шагов; requested tool record сохраняет parent owner.
 Родителя назначает host, а не module metadata. Failed hook step сохраняет
-nullable ModelFailure, чтобы callback и replay не теряли typed ошибку модели.
+nullable ModelFailure, чтобы сохранить типизированную ошибку модели.
 
-Replay проверяет завершённость и связность дочерних операций перед построением
-последовательности workflow. Записанный hook/tool outcome потребляет его subtree
-ровно один раз без реальных tools или provider calls. Вложенные model outcomes
-не занимают место следующего workflow request. Журнал сохраняет изменённый
-отбор инструментов и ошибки подготовки, даже если следующего запроса к модели
-ещё нет. Cold resume читает принятый рабочий контекст из журнала.
+Журнал сохраняет изменённый отбор инструментов и ошибки подготовки, даже если
+следующего запроса к модели ещё нет. При возобновлении принятый рабочий контекст
+читается из журнала. Чтение истории и диагностики не выполняет записанные вызовы
+повторно. Отдельная команда `proteus replay prompt` отправляет один сохранённый
+запрос адаптеру модели, не запуская Workflow, хуки или локальные инструменты.
 
 ## Материал подготовки и размер трассы
 

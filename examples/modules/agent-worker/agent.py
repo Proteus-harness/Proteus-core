@@ -85,17 +85,6 @@ def parse_config(value: Any) -> dict[str, Any]:
     return {"max_tool_rounds": max_rounds, "system_instructions": instructions}
 
 
-class Peer:
-    def __init__(self, context: InvocationContext) -> None:
-        self.context = context
-
-    def host_call(self, method: str, params: Any) -> Any:
-        return self.context.host_call(method, params)
-
-    def ensure_active(self) -> None:
-        self.context.ensure_active()
-
-
 def uuid_string() -> str:
     return str(uuid.uuid4())
 
@@ -136,12 +125,12 @@ def tool_result_message(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def emit(peer: Peer, event: dict[str, Any]) -> None:
+def emit(peer: InvocationContext, event: dict[str, Any]) -> None:
     acknowledgement = peer.host_call("host.events.emit", {"event": event})
     require_object(acknowledgement, set(), "event acknowledgement")
 
 
-def runtime_status(peer: Peer) -> dict[str, Any]:
+def runtime_status(peer: InvocationContext) -> dict[str, Any]:
     status = require_object(
         peer.host_call("host.runtime.status", {}),
         {"cancelled", "queued_user_messages"},
@@ -152,7 +141,7 @@ def runtime_status(peer: Peer) -> dict[str, Any]:
     return status
 
 
-def select_tools(peer: Peer, task: dict[str, Any]) -> list[dict[str, Any]]:
+def select_tools(peer: InvocationContext, task: dict[str, Any]) -> list[dict[str, Any]]:
     snapshot = peer.host_call(
         "host.tools.select",
         {
@@ -214,7 +203,7 @@ def model_request(
     }
 
 
-def complete_model(peer: Peer, request: dict[str, Any]) -> dict[str, Any]:
+def complete_model(peer: InvocationContext, request: dict[str, Any]) -> dict[str, Any]:
     emit(peer, {"ModelRequestPrepared": {"model": request["model"]}})
     cursor = require_object(peer.host_call("host.model.stream.start", {"request": request}), {"stream_id"}, "model stream cursor")
     while True:
@@ -286,7 +275,7 @@ def validate_model_response(response: dict[str, Any]) -> None:
 
 
 def execute_tools(
-    peer: Peer, task: dict[str, Any], calls: list[dict[str, Any]]
+    peer: InvocationContext, task: dict[str, Any], calls: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     results = peer.host_call(
         "host.tools.execute_batch", {"task": task, "calls": calls}
@@ -321,7 +310,7 @@ def response_output_text(response: dict[str, Any]) -> str:
 
 
 def run_workflow(
-    peer: Peer, params: Any, config: dict[str, Any]
+    peer: InvocationContext, params: Any, config: dict[str, Any]
 ) -> dict[str, Any]:
     invocation = require_object(params, INPUT_FIELDS, "ProcessWorkflowInput")
     runtime = require_object(invocation["runtime"], RUNTIME_FIELDS, "workflow runtime")
@@ -485,7 +474,7 @@ def invoke(context: InvocationContext, method: str, params: Any) -> dict[str, An
         raise ProtocolError(f"unknown component export: {context.export!r}")
     if method != "run":
         raise ProtocolError(f"workflow v1 does not support method {method!r}")
-    return run_workflow(Peer(context), params, component_config)
+    return run_workflow(context, params, component_config)
 
 
 def main() -> int:

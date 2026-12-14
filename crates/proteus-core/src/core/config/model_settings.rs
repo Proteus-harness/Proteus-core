@@ -23,6 +23,46 @@ pub struct SourceModelRole {
     pub(crate) child_choice: bool,
 }
 
+pub(crate) enum RoleTargetError {
+    MissingRole,
+    MissingConfig,
+    NotAnObject,
+}
+
+impl SourceModelRole {
+    // Preview and persistence both write at the address recorded by the source.
+    pub(crate) fn write_json_choice(
+        &self,
+        source: &mut Map<String, Value>,
+        choice: Option<&str>,
+    ) -> Result<(), RoleTargetError> {
+        let role = source
+            .get_mut("agent_control")
+            .and_then(|control| control.get_mut("roles"))
+            .and_then(Value::as_array_mut)
+            .and_then(|roles| {
+                roles.iter_mut().find(|role| {
+                    role.get("name").and_then(Value::as_str) == Some(self.name.as_str())
+                })
+            })
+            .ok_or(RoleTargetError::MissingRole)?;
+        let target = if self.child_choice {
+            role.get_mut("config")
+                .ok_or(RoleTargetError::MissingConfig)?
+        } else {
+            role
+        };
+        let target = target.as_object_mut().ok_or(RoleTargetError::NotAnObject)?;
+        target.remove("active_provider");
+        if let Some(alias) = choice {
+            target.insert("model".into(), Value::String(alias.to_owned()));
+        } else {
+            target.remove("model");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ModelSourceEdits {
     pub selected: Option<Option<String>>,
@@ -173,34 +213,14 @@ impl ModelSourceMetadata {
                 "model role {name:?} is read-only: {}",
                 info.description
             );
-            let role = object
-                .get_mut("agent_control")
-                .and_then(|v| v.get_mut("roles"))
-                .and_then(Value::as_array_mut)
-                .and_then(|roles| {
-                    roles
-                        .iter_mut()
-                        .find(|r| r.get("name").and_then(Value::as_str) == Some(name))
-                })
-                .context("model role source is unavailable")?;
-            let target = if info.child_choice {
-                role.get_mut("config")
-                    .context("inline config is unavailable")?
-            } else {
-                role
-            };
-            let target = target
-                .as_object_mut()
-                .context("model role must be an object")?;
-            target.remove("active_provider");
-            match choice {
-                Some(alias) => {
-                    target.insert("model".into(), Value::String(alias.clone()));
-                }
-                None => {
-                    target.remove("model");
-                }
-            }
+            info.write_json_choice(object, choice.as_deref())
+                .map_err(|error| {
+                    anyhow::Error::msg(match error {
+                        RoleTargetError::MissingRole => "model role source is unavailable",
+                        RoleTargetError::MissingConfig => "inline config is unavailable",
+                        RoleTargetError::NotAnObject => "model role must be an object",
+                    })
+                })?;
         }
         Ok(())
     }

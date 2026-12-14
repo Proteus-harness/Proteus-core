@@ -57,7 +57,7 @@ pub use config::{
     StandaloneStorage, ToolsConfig, config_reference, config_selection, expand_user_path,
     physical_config_path, selected_config_value_mut,
 };
-pub(crate) use config::{ConfigInputs, ModelSourceEdits, with_config_selection};
+pub(crate) use config::{ConfigInputs, ModelSourceEdits, RoleTargetError, with_config_selection};
 pub use config_snapshot::{
     CONFIG_SNAPSHOT_FILE, SessionConfigModules, SessionConfigSnapshot, SessionConfigTool,
 };

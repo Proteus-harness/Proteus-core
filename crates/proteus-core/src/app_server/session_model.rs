@@ -4,10 +4,10 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use super::{AppServerEvent, AppServerHandle, prepare_assembly};
+use super::{AppServerHandle, prepare_assembly};
 use crate::{
     contracts::PROCESS_MODEL_DESCRIBE_METHOD,
-    core::{AppConfig, ModelConfig, PreparedAssembly, RuntimeRegistry, SessionConfigSnapshot},
+    core::{AppConfig, PreparedAssembly, RuntimeRegistry},
     domain::{ModelRef, ReasoningConfig},
     process_adapters::{ProcessInvocationError, ProcessInvocationFailure},
 };
@@ -132,23 +132,14 @@ async fn prepare_with_admission(
 ) -> Result<(PreparedAssembly, Configuration)> {
     // The caller may choose only a route configured for this session. Rebinding a
     // different adapter requires a real assembly, never just a changed ModelRef.
-    let alias = baseline
+    // Prefer the active alias on this route, then the first configured one.
+    let (alias, _) = baseline
         .active_provider
         .as_ref()
-        .filter(|alias| {
-            baseline
-                .providers
-                .get(*alias)
-                .is_some_and(|profile| profile.provider == selected.model.provider)
-        })
-        .cloned()
-        .or_else(|| {
-            baseline
-                .providers
-                .iter()
-                .find(|(_, profile)| profile.provider == selected.model.provider)
-                .map(|(alias, _)| alias.clone())
-        })
+        .and_then(|id| baseline.providers.get_key_value(id))
+        .into_iter()
+        .chain(&baseline.providers)
+        .find(|(_, profile)| profile.provider == selected.model.provider)
         .context("selected model provider is not configured for this agent")?;
     // A saved assembly already includes its behavior. For a live switch,
     // overlay once and rebind that copy, keeping the source providers for admission.
@@ -159,17 +150,12 @@ async fn prepare_with_admission(
     effective.active_provider = Some(alias.clone());
     let profile = effective
         .providers
-        .get_mut(&alias)
+        .get_mut(alias)
         .expect("configured alias");
     profile.model = selected.model.model.clone();
     profile.reasoning = selected.reasoning.clone();
     profile.stream = selected.stream;
-    effective.agent_control.model_defaults = Some(ModelConfig {
-        provider: selected.model.provider.clone(),
-        model: selected.model.model.clone(),
-        stream: selected.stream,
-        reasoning: selected.reasoning.clone(),
-    });
+    effective.agent_control.model_defaults = Some(profile.to_model_config()?);
     let assembly =
         prepare_assembly(effective.into(), &server.cwd, server.config_path.as_deref()).await?;
     let selected = validate(
@@ -462,9 +448,7 @@ async fn apply(
         preferred_effort,
     )
     .await?;
-    let snapshot = SessionConfigSnapshot::from_runtime_config(
-        assembly.plan().config(),
-        assembly.registry(),
+    let snapshot = assembly.session_config_snapshot(
         server.permission_mode().await,
         server.runtime.approval_available(),
     );
@@ -489,11 +473,7 @@ async fn apply(
     if let Some((model, effort)) = previous {
         transition.remember(model, effort);
     }
-    let _ = server.events.send(AppServerEvent::ModulesReloaded {
-        old_epoch: report.old_epoch,
-        new_epoch: report.new_epoch,
-        tool_names: report.tool_names,
-    });
+    server.emit_modules_reloaded(report);
     Ok(())
 }
 

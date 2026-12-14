@@ -1,18 +1,12 @@
 mod persistence;
 use super::*;
-use crate::core::{ModelSourceEdits, ProviderProfileConfig};
+use crate::core::{ModelSourceEdits, ProviderProfileConfig, SourceModelRole};
 pub(super) use persistence::{json_presets, json_roles, toml_presets, toml_roles};
-
-pub(super) struct RoleModelEdit<'a> {
-    name: &'a str,
-    model: Option<&'a str>,
-    child_choice: bool,
-}
 
 pub(super) fn changed_roles<'a>(
     config: &'a AppConfig,
     baseline: Option<&'a AppConfig>,
-) -> impl Iterator<Item = RoleModelEdit<'a>> {
+) -> impl Iterator<Item = (&'a SourceModelRole, Option<&'a str>)> {
     config.model_source.roles.iter().filter_map(move |role| {
         if !role.editable {
             return None;
@@ -22,11 +16,7 @@ pub(super) fn changed_roles<'a>(
             .roles
             .iter()
             .find(|old| old.name == role.name)?;
-        (previous.model != role.model).then_some(RoleModelEdit {
-            name: &role.name,
-            model: role.model.as_deref(),
-            child_choice: previous.child_choice,
-        })
+        (previous.model != role.model).then_some((previous, role.model.as_deref()))
     })
 }
 

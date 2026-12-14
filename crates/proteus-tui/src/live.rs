@@ -20,8 +20,10 @@ pub struct Live {
 }
 
 impl Live {
-    fn step(&mut self, out: &Output, model: &Value) -> String {
+    fn step(&mut self, out: &Output, model: &dyn Fn() -> Value) -> String {
         self.step.get_or_insert_with(||{
+            // The model is part of step.started, not of every display delta.
+            let model = model();
             let step=id("msg");
             out.emit("session.step.started",json!({"assistantMessageID":step,"model":model,"agent":"proteus","started":now()}));
             out.emit("session.step.first-token",json!({"assistantMessageID":step}));
@@ -42,7 +44,7 @@ impl Live {
     fn text(
         &mut self,
         out: &Output,
-        model: &Value,
+        model: &dyn Fn() -> Value,
         channel: &str,
         offset: Option<usize>,
         text: &str,
@@ -78,7 +80,7 @@ impl Live {
         }
     }
 
-    pub fn apply(&mut self, out: &Output, model: &Value, event: &Event) {
+    pub fn apply(&mut self, out: &Output, model: &dyn Fn() -> Value, event: &Event) {
         match event {
             Event::AssistantTextDelta { text, offset, .. } => {
                 self.text(out, model, "text", Some(*offset), text)
@@ -167,7 +169,7 @@ impl Live {
         }
     }
 
-    pub fn finish(&mut self, out: &Output, model: &Value, message: Option<&str>) {
+    pub fn finish(&mut self, out: &Output, model: &dyn Fn() -> Value, message: Option<&str>) {
         if let Some(text) = message.filter(|text| !text.is_empty()) {
             self.text(out, model, "text", None, text)
         }
@@ -204,7 +206,7 @@ mod tests {
         for (child, parent) in [("a", Some("left")), ("root", None), ("b", Some("right"))] {
             live.apply(
                 &out,
-                &Value::Null,
+                &|| Value::Null,
                 &Event::ToolCallRequested {
                     call: ToolCall::new(child, "read_file", json!({"path":"notes"})),
                     parent_call_id: parent.map(str::to_owned),
@@ -216,7 +218,7 @@ mod tests {
             ToolResult::ok("root".into(), "unrelated"),
             ToolResult::ok("a".into(), "ok"),
         ] {
-            live.apply(&out, &Value::Null, &Event::ToolFinished { result });
+            live.apply(&out, &|| Value::Null, &Event::ToolFinished { result });
         }
         let mut observed = Vec::new();
         while let Ok(bytes) = rx.try_recv() {

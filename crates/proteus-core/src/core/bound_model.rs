@@ -217,7 +217,6 @@ pub struct BoundModel {
     binding: ModelExecutionBinding,
     model_timeout_ms: u64,
     hooks: Arc<dyn crate::contracts::ExecutionHooks>,
-    hook_attribution: crate::contracts::ExecutionAttribution,
     hook_cwd: PathBuf,
     tool_authority: Option<crate::core::BoundTools>,
 }
@@ -228,13 +227,11 @@ impl BoundModel {
         binding: ModelExecutionBinding,
         model_timeout_ms: u64,
     ) -> Self {
-        let hook_attribution = binding.attribution();
         Self {
             service,
             binding,
             model_timeout_ms,
             hooks: Arc::new(crate::contracts::NoExecutionHooks),
-            hook_attribution,
             hook_cwd: PathBuf::new(),
             tool_authority: None,
         }
@@ -252,11 +249,9 @@ impl BoundModel {
     pub(crate) fn with_hooks(
         mut self,
         hooks: Arc<dyn crate::contracts::ExecutionHooks>,
-        attribution: crate::contracts::ExecutionAttribution,
         cwd: PathBuf,
     ) -> Self {
         self.hooks = hooks;
-        self.hook_attribution = attribution;
         self.hook_cwd = cwd;
         self
     }

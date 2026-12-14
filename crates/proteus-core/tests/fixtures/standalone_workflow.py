@@ -3,19 +3,11 @@ import json
 import sys
 import uuid
 from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "examples/modules"))
+
+here = Path(__file__).resolve()
+sys.path[:0] = [str(here.parents[4] / "examples/modules"), str(here.parent)]
 from component_runtime import HostError, ProtocolError, run_component
-
-
-def initialize(params):
-    exports = []
-    for export in params["exports"]:
-        if (export["slot"], export["contract_version"], export["composition"]) != ("workflow", "v1", "select_one"):
-            raise ProtocolError("expected workflow/v1")
-        exports.append({key: export[key] for key in ("slot", "module_id", "contract_version", "composition")})
-        exports[-1]["module_features"] = []
-        exports[-1]["config_schema"] = None
-    return {"protocol_version": "proteus.component/v1", "component_id": params["component_id"], "exports": exports}
+from workflow_fixture import initialize
 
 
 def invoke(context, method, params):

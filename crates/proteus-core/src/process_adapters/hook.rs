@@ -10,7 +10,7 @@ use serde::Serialize;
 use std::{path::Path, sync::Arc};
 
 pub struct ProcessHookAdapter {
-    client: Arc<ProcessExportClient>,
+    client: ProcessExportClient,
 }
 impl ProcessHookAdapter {
     pub fn new(
@@ -24,13 +24,13 @@ impl ProcessHookAdapter {
             workflow_timeout_ms.saturating_add(1_000)
         };
         Ok(Self {
-            client: Arc::new(ProcessExportClient::connect(
+            client: ProcessExportClient::connect(
                 "hook",
                 PROCESS_HOOK_CONTRACT_VERSION,
                 config,
                 workspace,
                 timeout_ms,
-            )?),
+            )?,
         })
     }
 }

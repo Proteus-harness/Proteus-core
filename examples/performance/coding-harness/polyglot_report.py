@@ -27,18 +27,16 @@ def number(value):
     return type(value) in (int, float)
 
 
-def totals(values):
+def totals(values, *, observed=None, seconds=False):
     known = [value for value in values if number(value)]
-    return {'total': sum(known) if values and len(known) == len(values) else None,
-            'observed_lower_bound': sum(known) if known else None,
-            'known_trials': len(known), 'unknown_trials': len(values) - len(known)}
-
-
-def timings(values):
-    known = [value for value in values if number(value)]
-    return {**totals(values),
-            'mean_seconds_observed': sum(known)/len(known) if known else None,
-            'median_seconds_observed': median(known) if known else None}
+    subtotal = sum(known) if known else None
+    stats = {'total': subtotal if len(known) == len(values) else None,
+             'observed_lower_bound': subtotal if observed is None else (sum(observed) if observed else None),
+             'known_trials': len(known), 'unknown_trials': len(values) - len(known)}
+    if seconds:
+        stats['mean_seconds_observed'] = subtotal/len(known) if known else None
+        stats['median_seconds_observed'] = median(known) if known else None
+    return stats
 
 
 def rate(successes, count):
@@ -97,15 +95,13 @@ def summarize(rows):
     n = len(attempted)
     passed = sum(row['passed'] for row in attempted)
     first = sum(row['first_pass'] for row in attempted)
-    token_totals = {key: totals([row['tokens'][key] for row in attempted]) for key in TOKENS}
-    for key in TOKENS:
-        observed = [row['observed_tokens'][key] for row in attempted
-                    if type(row['observed_tokens'][key]) is int]
-        token_totals[key]['observed_lower_bound'] = sum(observed) if observed else None
-    cost = totals([row['usage_cost_usd'] if row['usage_complete'] else None for row in attempted])
-    observed_costs = [row['observed_cost_usd_lower_bound'] for row in attempted
-                      if number(row['observed_cost_usd_lower_bound'])]
-    cost['observed_lower_bound'] = sum(observed_costs) if observed_costs else None
+    token_totals = {key: totals(
+        [row['tokens'][key] for row in attempted],
+        observed=[row['observed_tokens'][key] for row in attempted if type(row['observed_tokens'][key]) is int],
+    ) for key in TOKENS}
+    cost = totals([row['usage_cost_usd'] if row['usage_complete'] else None for row in attempted],
+                  observed=[row['observed_cost_usd_lower_bound'] for row in attempted
+                            if number(row['observed_cost_usd_lower_bound'])])
     cache_rows = [row for row in attempted if type(row['tokens']['input_tokens']) is int
                   and type(row['tokens']['cached_input_tokens']) is int]
     cache_input = sum(row['tokens']['input_tokens'] for row in cache_rows)
@@ -135,7 +131,8 @@ def summarize(rows):
                           'covers_all_attempted': bool(n) and len(cache_rows) == n},
             **{key: totals([row[key] for row in attempted]) for key in
                ('model_requests', 'primary_model_requests', 'all_tool_calls')},
-            **{key: timings([row[key] for row in attempted]) for key in ('wall_seconds', 'trial_wall_seconds')}}
+            **{key: totals([row[key] for row in attempted], seconds=True)
+               for key in ('wall_seconds', 'trial_wall_seconds')}}
 
 
 def percentile(values, fraction):

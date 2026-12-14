@@ -13,7 +13,7 @@ use crate::{
     core::{AppConfig, ModelConfig},
     domain::{ModuleKind, ModuleManifest, SlotId, slot},
     process_adapters::{
-        ProcessApprovalPolicy, ProcessComponentLauncher, ProcessContextBuilder,
+        ContextProviders, ProcessApprovalPolicy, ProcessComponentLauncher, ProcessContextBuilder,
         ProcessContextProvider, ProcessExportConfig, ProcessHookAdapter, ProcessModel,
         ProcessSessionStorage, ProcessWorkflowAdapter,
     },
@@ -198,7 +198,10 @@ impl ModuleCatalog {
         &self,
         cwd: &Path,
         skills: &crate::domain::SkillRuntimeSettings,
-    ) -> Result<Vec<(String, Arc<ProcessContextProvider>)>> {
+    ) -> Result<ContextProviders> {
+        if self.process_context_providers.is_empty() {
+            return Ok(Arc::default());
+        }
         self.process_context_providers
             .iter()
             .cloned()
@@ -265,7 +268,8 @@ impl ModuleCatalog {
     pub(crate) fn build_context(
         &self,
         module: &str,
-        ctx: &ModuleBuildContext<'_>,
+        cwd: &Path,
+        providers: ContextProviders,
     ) -> Result<Arc<dyn ContextBuilder>> {
         let entry = self.entry(slot::CONTEXT, module)?;
         #[cfg(test)]
@@ -274,8 +278,8 @@ impl ModuleCatalog {
         }
         Ok(Arc::new(ProcessContextBuilder::new(
             entry.process()?,
-            ctx.cwd,
-            ctx.context_providers.to_vec(),
+            cwd,
+            providers,
         )?))
     }
 
@@ -406,7 +410,7 @@ mod tests {
             context_providers: &[],
         };
         assert!(Arc::ptr_eq(
-            &catalog.build_context(id, &ctx).unwrap(),
+            &catalog.build_context(id, ctx.cwd, Arc::default()).unwrap(),
             &context
         ));
         assert!(Arc::ptr_eq(

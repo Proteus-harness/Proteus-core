@@ -35,7 +35,7 @@ fn write_events(path: &Path, events: &[EventEnvelope], append: bool) {
 fn input(path: &Path, session: SessionId) -> ContextMapInput {
     ContextMapInput {
         session_dir: Some(path.parent().unwrap().join("session")),
-        session_id: Some(session),
+        session_id: session,
         workspace_path: Some(path.parent().unwrap().into()),
         activity: None,
         history: HistorySource::Messages(vec![CanonicalMessage::text(
@@ -108,8 +108,8 @@ fn telemetry_cache_reuses_ready_state_but_keeps_caller_history_and_activity_curr
     let mut file = OpenOptions::new().append(true).open(&path).unwrap();
     // Valid unterminated final JSON is accepted, malformed tail is diagnosed as before.
     write!(file, "\n{{\"incomplete\"").unwrap();
-    let first = telemetry::read(&path, Some(session), None).unwrap();
-    let warm = telemetry::read(&path, Some(session), None).unwrap();
+    let first = telemetry::read(&path, session).unwrap();
+    let warm = telemetry::read(&path, session).unwrap();
     #[cfg(unix)]
     assert!(
         Arc::ptr_eq(&first, &warm),
@@ -121,16 +121,15 @@ fn telemetry_cache_reuses_ready_state_but_keeps_caller_history_and_activity_curr
     );
     #[cfg(unix)]
     {
-        let with_directory = telemetry::read(&path, Some(session), Some(directory.path())).unwrap();
-        assert!(
-            Arc::ptr_eq(&first, &with_directory),
-            "a known session UUID must reuse its telemetry irrespective of the directory hint"
-        );
-        let path_only = telemetry::read(&path, None, Some(directory.path())).unwrap();
-        let other_path = directory.path().join("unrelated");
-        let other_path_only = telemetry::read(&path, None, Some(&other_path)).unwrap();
-        assert!(!Arc::ptr_eq(&first, &path_only));
-        assert!(!Arc::ptr_eq(&path_only, &other_path_only));
+        // A different UUID in this same log must never share the cached result.
+        let foreign = telemetry::read(&path, events[6].session_id).unwrap();
+        assert!(!Arc::ptr_eq(&first, &foreign));
+        assert_eq!(foreign.latest_context.as_ref().unwrap().chunks, 999);
+        assert!(foreign.latest_usage.is_none());
+        assert!(Arc::ptr_eq(
+            &first,
+            &telemetry::read(&path, session).unwrap()
+        ));
 
         // A copied session UUID is not a cache identity across event logs.
         let other_log = directory.path().join("second.jsonl");
@@ -146,7 +145,7 @@ fn telemetry_cache_reuses_ready_state_but_keeps_caller_history_and_activity_curr
             )],
             false,
         );
-        let second = telemetry::read(&other_log, Some(session), Some(directory.path())).unwrap();
+        let second = telemetry::read(&other_log, session).unwrap();
         assert_eq!(second.latest_context.as_ref().unwrap().chunks, 88);
         assert!(!Arc::ptr_eq(&first, &second));
     }
@@ -171,6 +170,7 @@ fn telemetry_cache_reuses_ready_state_but_keeps_caller_history_and_activity_curr
     assert_eq!(first.diagnostics, ["skipped 1 malformed event log lines"]);
     let initial = build_context_map_snapshot(input(&path, session)).unwrap();
     let mut changed = input(&path, session);
+    changed.session_dir = Some(directory.path().join("moved"));
     changed.activity = Some(AppSessionActivity::from_counts(1, 2, 0));
     // A precomputed storage summary is the alternative to full messages,
     // not a second optional input that a caller has to keep in sync.
@@ -179,6 +179,8 @@ fn telemetry_cache_reuses_ready_state_but_keeps_caller_history_and_activity_curr
         CanonicalMessage::text(MessageRole::Assistant, "new history"),
     ]));
     let changed = build_context_map_snapshot(changed).unwrap();
+    assert_eq!(changed.session_id, Some(session));
+    assert_ne!(changed.session_dir, initial.session_dir);
     assert_eq!(changed.history.messages, 2);
     assert_eq!(initial.history.messages, 1);
     assert_eq!(changed.activity.unwrap().pending_approvals, 2);
@@ -201,7 +203,7 @@ fn telemetry_cache_invalidates_append_replacement_truncation_and_missing_log() {
         },
     );
     write_events(&path, &[original], false);
-    let initial = telemetry::read(&path, Some(session), None).unwrap();
+    let initial = telemetry::read(&path, session).unwrap();
     write_events(
         &path,
         &[
@@ -224,7 +226,7 @@ fn telemetry_cache_invalidates_append_replacement_truncation_and_missing_log() {
         ],
         true,
     );
-    let appended = telemetry::read(&path, Some(session), None).unwrap();
+    let appended = telemetry::read(&path, session).unwrap();
     assert!(!Arc::ptr_eq(&initial, &appended));
     assert_eq!(appended.latest_context.as_ref().unwrap().chunks, 2);
     let replacement = directory.path().join("replacement");
@@ -242,7 +244,7 @@ fn telemetry_cache_invalidates_append_replacement_truncation_and_missing_log() {
     );
     std::fs::rename(replacement, &path).unwrap();
     assert_eq!(
-        telemetry::read(&path, Some(session), None)
+        telemetry::read(&path, session)
             .unwrap()
             .latest_context
             .as_ref()
@@ -251,7 +253,7 @@ fn telemetry_cache_invalidates_append_replacement_truncation_and_missing_log() {
         3
     );
     std::fs::write(&path, "malformed\n\n{}").unwrap();
-    let truncated = telemetry::read(&path, Some(session), None).unwrap();
+    let truncated = telemetry::read(&path, session).unwrap();
     assert!(truncated.latest_context.is_none());
     assert_eq!(
         truncated.diagnostics,
@@ -259,21 +261,19 @@ fn telemetry_cache_invalidates_append_replacement_truncation_and_missing_log() {
     );
     std::fs::remove_file(&path).unwrap();
     assert_eq!(
-        telemetry::read(&path, Some(session), None)
-            .unwrap()
-            .diagnostics,
+        telemetry::read(&path, session).unwrap().diagnostics,
         ["event log not found; using session history only"]
     );
     // File recreation must not revive an old ready DTO under the same path.
     std::fs::write(&path, []).unwrap();
     assert!(
-        telemetry::read(&path, Some(session), None)
+        telemetry::read(&path, session)
             .unwrap()
             .latest_context
             .is_none()
     );
     std::fs::write(&path, [0xff, b'\n']).unwrap();
-    assert!(telemetry::read(&path, Some(session), None).is_err());
+    assert!(telemetry::read(&path, session).is_err());
 }
 
 #[cfg(unix)]
@@ -295,7 +295,7 @@ fn telemetry_cache_detects_same_size_rewrite_even_with_restored_mtime() {
         false,
     );
     let before = std::fs::metadata(&path).unwrap();
-    let initial = telemetry::read(&path, Some(session), None).unwrap();
+    let initial = telemetry::read(&path, session).unwrap();
     let original = std::fs::read_to_string(&path).unwrap();
     let changed = original.replace("\"chunks\":1", "\"chunks\":9");
     assert_ne!(original, changed);
@@ -309,13 +309,13 @@ fn telemetry_cache_detects_same_size_rewrite_even_with_restored_mtime() {
         .unwrap()
         .set_times(std::fs::FileTimes::new().set_modified(before.modified().unwrap()))
         .unwrap();
-    let changed = telemetry::read(&path, Some(session), None).unwrap();
+    let changed = telemetry::read(&path, session).unwrap();
     assert!(!Arc::ptr_eq(&initial, &changed));
     assert_eq!(changed.latest_context.as_ref().unwrap().chunks, 9);
 }
 
 #[test]
-fn telemetry_preserves_log_order_compaction_transitions_and_path_only_matching() {
+fn telemetry_preserves_log_order_compaction_transitions_and_session_identity() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("events.jsonl");
     let session = new_session_id();
@@ -402,7 +402,7 @@ fn telemetry_preserves_log_order_compaction_transitions_and_path_only_matching()
     // Valid JSON at EOF without a trailing newline remains a complete event.
     let bytes = std::fs::read(&path).unwrap();
     std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
-    let telemetry = telemetry::read(&path, Some(session), Some(&session_dir)).unwrap();
+    let telemetry = telemetry::read(&path, session).unwrap();
     assert_eq!(telemetry.latest_context.as_ref().unwrap().chunks, 5);
     assert_eq!(
         telemetry.latest_compaction.as_ref().unwrap().status,
@@ -415,15 +415,14 @@ fn telemetry_preserves_log_order_compaction_transitions_and_path_only_matching()
     assert_eq!(usage.timestamp_ms, Some(30));
     assert_eq!(telemetry.tools.failed, 1);
     assert!(telemetry.diagnostics.is_empty());
-    // The pre-existing path-only fallback matches SessionStarted itself; it must
-    // not silently widen selection to the rest of that session's envelopes.
-    let path_only = telemetry::read(&path, None, Some(&session_dir)).unwrap();
-    assert!(path_only.latest_context.is_none());
-    assert_eq!(path_only.tools.finished, 0);
-    assert!(
-        telemetry::read(&path, Some(new_session_id()), Some(&session_dir))
-            .unwrap()
-            .latest_context
-            .is_none()
-    );
+    // SessionStarted names this exact directory, but a different UUID must
+    // never inherit the logged session's usage, tools or context.
+    let other = new_session_id();
+    let snapshot = build_context_map_snapshot(input(&path, other)).unwrap();
+    assert_eq!(snapshot.session_dir, Some(session_dir));
+    assert_eq!(snapshot.session_id, Some(other));
+    assert!(snapshot.latest_context.is_none());
+    assert!(snapshot.latest_usage.is_none());
+    assert!(snapshot.latest_compaction.is_none());
+    assert_eq!(snapshot.tools.finished, 0);
 }

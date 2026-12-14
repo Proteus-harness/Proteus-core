@@ -68,14 +68,10 @@ async fn estimate_is_optional_and_does_not_record_model_exchanges() {
             invalid: false,
             pending: false,
         }))),
-        ModelExecutionBinding::with_recorder(scope.clone(), recorder.clone()),
+        ModelExecutionBinding::with_recorder(scope, recorder.clone()),
         0,
     )
-    .with_hooks(
-        Arc::new(NoEstimateHooks),
-        ExecutionAttribution::detached(scope.execution_id),
-        ".".into(),
-    );
+    .with_hooks(Arc::new(NoEstimateHooks), ".".into());
     let request = estimate_request();
     let result = model
         .estimate_input(request.clone())
