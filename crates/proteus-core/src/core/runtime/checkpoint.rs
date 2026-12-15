@@ -30,6 +30,7 @@ fn in_memory_history_changed(history: &[CanonicalMessage], inserted: bool) -> bo
 pub(super) struct CheckpointState {
     capture: HistoryCapture,
     recorded_compactions: usize,
+    has_bindings: bool,
     // Only a durable ACK with no carried suffix can certify an exact repeat.
     acknowledged_bindings: Option<(u64, String)>,
 }
@@ -165,20 +166,49 @@ impl WorkflowHistoryRecorder for TurnHistoryRecorder {
                     && bindings.as_ref() == Some(digest)
                     && *history == prepared.final_messages
             });
+        // A plain extension needs no rebase in storage. Binding changes must
+        // still reach the durable capture, even after the last result landed.
+        let has_bindings = !checkpoint.tool_results.is_empty();
+        let suffix = if self.store.is_some()
+            && !has_bindings
+            && !state.has_bindings
+            && compaction.is_none()
+            && checkpoint.preparation_target.is_none()
+            && progress.history_replacement.is_none()
+            && current_revision == self.revision.load(std::sync::atomic::Ordering::SeqCst)
+            && history.len() >= 32
+            && prepared.final_messages.len() > history.len()
+        {
+            prepared.final_messages.strip_prefix(history.as_slice())
+        } else {
+            None
+        };
         let prepared_ack = if repeated {
             Some(prepared.final_messages)
         } else if let Some(store) = &self.store {
             let agent = self.attribution.agent.expect("root turn attribution");
-            store
-                .checkpoint_history(
-                    agent.thread_id,
-                    agent.turn_id,
-                    prepared.final_messages,
-                    compaction.cloned(),
-                    checkpoint.tool_results,
-                )
-                .await?;
-            None
+            if let Some(suffix) = suffix {
+                store
+                    .append_checkpoint_suffix(
+                        agent.thread_id,
+                        agent.turn_id,
+                        current_revision,
+                        suffix,
+                    )
+                    .await?;
+                Some(prepared.final_messages)
+            } else {
+                store
+                    .checkpoint_history(
+                        agent.thread_id,
+                        agent.turn_id,
+                        prepared.final_messages,
+                        compaction.cloned(),
+                        checkpoint.tool_results,
+                    )
+                    .await?;
+                None
+            }
         } else {
             // Rebase preserves the proposed prefix and can only append carried
             // tool results. Without a store, reuse the prefix for an exact ACK.
@@ -203,6 +233,7 @@ impl WorkflowHistoryRecorder for TurnHistoryRecorder {
         *history = next_history;
         *state = CheckpointState {
             capture: next_capture,
+            has_bindings,
             acknowledged_bindings: bindings.map(|digest| (revision, digest)),
             recorded_compactions: progress.compactions.len(),
         };

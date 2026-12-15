@@ -2,6 +2,7 @@ use std::{path::Path, sync::Arc};
 
 use anyhow::Result;
 use async_trait::async_trait;
+use proteus_contracts::standard_process_authority::WORKFLOW_CHECKPOINT_TAIL;
 use proteus_module_protocol::{
     ProcessModuleRpcError,
     v1::{AsyncHostRequestDispatcher, ComponentHostRequest, HostRequestFuture},
@@ -84,6 +85,10 @@ impl Workflow for ProcessWorkflowAdapter {
         let cancellation = ctx.execution().scope.cancellation.clone();
         let runtime = Arc::new(WorkflowHostRuntime::new(ctx, cwd));
         let dispatcher: Arc<dyn AsyncHostRequestDispatcher> = Arc::new(ProcessWorkflowDispatcher {
+            prefix: (input.history.len() >= 32
+                && input.runtime.continuation.is_none()
+                && self.client.supports_feature(WORKFLOW_CHECKPOINT_TAIL))
+            .then(|| Arc::new(input.history.clone())),
             runtime: runtime.clone(),
         });
 
@@ -121,6 +126,7 @@ impl Workflow for ProcessWorkflowAdapter {
 }
 
 struct ProcessWorkflowDispatcher {
+    prefix: Option<Arc<Vec<CanonicalMessage>>>,
     runtime: Arc<WorkflowHostRuntime>,
 }
 
@@ -197,8 +203,14 @@ impl AsyncHostRequestDispatcher for ProcessWorkflowDispatcher {
                     .map(|()| WorkflowHostAck::default())
             }),
             WORKFLOW_HOST_CHECKPOINT_HISTORY_METHOD => {
+                let prefix = self.prefix.clone();
                 call!(WorkflowHistoryCheckpoint, |host, input| {
-                    host.checkpoint_history(input).await
+                    host.checkpoint_history(input).await.map(|mut ack| {
+                        if let Some(prefix) = prefix {
+                            compact_checkpoint(&mut ack, &prefix);
+                        }
+                        ack
+                    })
                 })
             }
             _ => Box::pin(async move {
@@ -209,4 +221,45 @@ impl AsyncHostRequestDispatcher for ProcessWorkflowDispatcher {
             }),
         }
     }
+}
+
+// An empty message vector with a revision is only meaningful on this
+// negotiated wire. Keep the full ACK for replacements and carried results.
+fn compact_checkpoint(
+    ack: &mut crate::contracts::WorkflowCheckpointAck,
+    prefix: &[CanonicalMessage],
+) {
+    if !prefix.is_empty()
+        && ack.revision.is_some()
+        && ack.history.history_replacement.is_none()
+        && ack.messages.strip_prefix(prefix) == Some(ack.history.new_messages.as_slice())
+    {
+        ack.messages.clear();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn compact_ack_requires_exact_invocation_history_and_acknowledged_tail() {
+    use crate::{
+        contracts::{WorkflowCheckpointAck, WorkflowHistoryUpdate},
+        model_standard::MessageRole,
+    };
+    let user = CanonicalMessage::text(MessageRole::User, "user");
+    let reply = CanonicalMessage::text(MessageRole::Assistant, "reply");
+    let mut ack = WorkflowCheckpointAck {
+        history: WorkflowHistoryUpdate::new(vec![reply.clone()]),
+        messages: vec![user.clone(), reply.clone()],
+        revision: Some(2),
+    };
+    let prefix = std::slice::from_ref(&user);
+    compact_checkpoint(&mut ack, std::slice::from_ref(&reply));
+    assert_eq!(ack.messages.len(), 2);
+    ack.messages
+        .push(CanonicalMessage::text(MessageRole::Tool, "carried"));
+    compact_checkpoint(&mut ack, prefix);
+    assert_eq!(ack.messages.len(), 3);
+    ack.messages.pop();
+    compact_checkpoint(&mut ack, prefix);
+    assert!(ack.messages.is_empty());
 }

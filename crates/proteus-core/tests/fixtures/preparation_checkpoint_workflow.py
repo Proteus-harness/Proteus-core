@@ -31,6 +31,8 @@ def invoke(context, method, params):
         raise ProtocolError("expected run")
     history = params["history"]
     mode = params["task"]["text"]
+    if mode == "large_seed":
+        return success("seeded", [message("seed " + str(i)) for i in range(40)])
     if mode == "seed":
         return success("seeded", [message("OLD ASSISTANT")])
     if mode == "repeat":

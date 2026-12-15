@@ -503,7 +503,7 @@ impl RemoteSessionStore {
         thread_id: ThreadId,
         turn_id: Option<TurnId>,
         messages: Vec<CanonicalMessage>,
-        mutation: HistoryMutationKind,
+        (mutation, expected): (HistoryMutationKind, Option<u64>),
         compaction: Option<HistoryCompactionReport>,
         tool_results: Vec<proteus_contracts::contracts::WorkflowToolResultBinding>,
     ) -> Result<()> {
@@ -511,6 +511,10 @@ impl RemoteSessionStore {
             Box::pin(async move {
                 writer.acquire().await?;
                 let previous_revision = writer.revision.history_revision;
+                ensure!(
+                    expected.is_none_or(|rev| rev == previous_revision),
+                    "history changed before checkpoint append"
+                );
                 let entry = JournalEntry::HistoryMutated(HistoryMutated {
                     previous_revision,
                     new_revision: previous_revision
@@ -536,6 +540,23 @@ impl RemoteSessionStore {
         })
         .await
     }
+    pub(crate) async fn append_checkpoint_suffix(
+        &self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        revision: u64,
+        suffix: &[CanonicalMessage],
+    ) -> Result<()> {
+        self.mutate_history(
+            thread_id,
+            Some(turn_id),
+            suffix.to_vec(),
+            (HistoryMutationKind::Append, Some(revision)),
+            None,
+            vec![],
+        )
+        .await
+    }
     pub(crate) async fn checkpoint_history(
         &self,
         thread_id: ThreadId,
@@ -548,7 +569,7 @@ impl RemoteSessionStore {
             thread_id,
             Some(turn_id),
             messages,
-            HistoryMutationKind::Checkpoint,
+            (HistoryMutationKind::Checkpoint, None),
             compaction,
             tool_results,
         )

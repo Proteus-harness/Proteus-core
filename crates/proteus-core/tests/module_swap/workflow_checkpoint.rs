@@ -100,6 +100,37 @@ fn preparation_probe_config() -> AppConfig {
 }
 
 #[tokio::test]
+async fn long_plain_checkpoints_commit_only_the_new_messages_and_replay_exactly() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config_path = workspace.path().join("config.toml");
+    let runtime = AgentRuntime::builder(preparation_probe_config(), workspace.path().into())
+        .with_config_path(Some(config_path.as_path()))
+        .build_async()
+        .await
+        .unwrap();
+    runtime.run("large_seed".into()).await.unwrap();
+    runtime.run("repeat".into()).await.unwrap();
+    let expected = runtime.history().await.unwrap();
+    let session = runtime.session_dir().unwrap().to_owned();
+    drop(runtime);
+    let store =
+        SessionStore::open(session_storage_fixture::storage(Path::new(".")), session).unwrap();
+    let projection = store.load_projection().unwrap();
+    assert_eq!(projection.history, expected);
+    let latest = projection.records.last().unwrap().turn_id;
+    let writes: Vec<_> = projection
+        .records
+        .iter()
+        .filter(|row| row.turn_id == latest)
+        .filter_map(|row| match &row.entry {
+            JournalEntry::HistoryMutated(change) => Some((change.mutation, change.messages.len())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(writes, vec![(HistoryMutationKind::Append, 1); 3]);
+}
+
+#[tokio::test]
 async fn terminal_repeat_preserves_revision_until_history_changes() {
     let workspace = tempfile::tempdir().unwrap();
     let config_path = workspace.path().join("config.toml");
