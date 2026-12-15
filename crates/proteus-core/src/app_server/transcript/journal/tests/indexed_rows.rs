@@ -22,7 +22,7 @@ fn resolution_targets_latest_hosted_collision_and_reset_forgets_it() {
         ),
         false,
     );
-    state.apply_resolution(&call, &ToolCallResolution::Allowed);
+    state.apply_resolution(&call.id, &ToolCallResolution::Allowed, || call.args.clone());
     assert!(
         state.transcript.rows[0]
             .tool
@@ -40,10 +40,11 @@ fn resolution_targets_latest_hosted_collision_and_reset_forgets_it() {
         Some(call.args.clone())
     );
     state.apply_resolution(
-        &call,
+        &call.id,
         &ToolCallResolution::PolicyDenied {
             reason: "denied".into(),
         },
+        || panic!("a rejected resolution has no effective arguments"),
     );
     assert_eq!(
         state.transcript.rows[0].tool.as_ref().unwrap().status,
@@ -64,7 +65,9 @@ fn resolution_targets_latest_hosted_collision_and_reset_forgets_it() {
         &CanonicalMessage::text(MessageRole::User, "after reset"),
         false,
     );
-    state.apply_resolution(&call, &ToolCallResolution::Allowed);
+    state.apply_resolution(&call.id, &ToolCallResolution::Allowed, || {
+        panic!("a missing card has no effective arguments")
+    });
     assert_eq!(state.transcript.rows.len(), 1);
     assert!(state.transcript.rows[0].tool.is_none());
     state.append_tool_result(&ToolResult::ok(call.id.clone(), "late"));

@@ -319,12 +319,13 @@ impl AgentRuntime {
                 state.model_ref.clone(),
             )
         };
-        super::topology::build_owned_topology_snapshot(
+        super::topology::build_snapshot(
             &runtime.assembly_plan,
-            runtime.registry.tools.entries(),
+            std::borrow::Cow::Owned(runtime.registry.tools.entries()),
             runtime.epoch,
             permission_mode,
             model_ref,
+            Vec::new(),
         )
     }
 

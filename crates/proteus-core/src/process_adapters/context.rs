@@ -27,7 +27,7 @@ use super::{
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
-pub(crate) type ContextProviders = Arc<[(String, Arc<ProcessContextProvider>)]>;
+pub(crate) type ContextProviders = Arc<[Arc<ProcessContextProvider>]>;
 
 pub struct ProcessContextBuilder {
     client: ProcessExportClient,
@@ -97,8 +97,8 @@ impl AsyncHostRequestDispatcher for ContextDispatcher {
                 let Some(provider) = self
                     .providers
                     .iter()
-                    .find(|(id, _)| id == &input.provider_id)
-                    .map(|(_, provider)| Arc::clone(provider))
+                    .find(|provider| provider.module_id() == input.provider_id.as_str())
+                    .cloned()
                 else {
                     let error = ProcessModuleRpcError::new(
                         -32602,
@@ -147,6 +147,10 @@ impl ProcessContextProvider {
                 DEFAULT_TIMEOUT_MS,
             )?,
         })
+    }
+
+    pub(crate) fn module_id(&self) -> &str {
+        self.client.module_id()
     }
 
     async fn provide(

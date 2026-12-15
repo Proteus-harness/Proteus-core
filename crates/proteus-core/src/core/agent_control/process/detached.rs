@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::json;
 use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 
-use super::{ProcessAgentControl, RoleState, reservation::SpawnReservation, status_label};
+use super::{ProcessAgentControl, RoleState, finished_event, reservation::SpawnReservation};
 use crate::{
     contracts::{
         AgentControlHandle, AgentControlRequest, AgentControlResult, AgentLifecycleStatus,
@@ -120,12 +120,7 @@ impl DetachedWorkflow {
         self.events
             .emit(
                 self.parent_event_context,
-                Event::SubagentFinished {
-                    role: role_name,
-                    status: status_label(status),
-                    iterations: 0,
-                    child_thread_id,
-                },
+                finished_event(role_name, status, 0, child_thread_id),
             )
             .await?;
         let summary = super::super::retain_summary(

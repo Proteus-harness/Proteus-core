@@ -575,14 +575,22 @@ pub(super) async fn restore(
             provider == selection.model.provider,
             "saved selection provider mismatch"
         );
-        runtime
-            .restore_model_selection(selection.model.clone(), selection.reasoning.clone())
-            .await?;
-        if is_new {
+        let (model, reasoning, inherited) = if is_new {
+            // Only a new session still needs the snapshot for a durable write.
+            (
+                selection.model.clone(),
+                selection.reasoning.clone(),
+                Some(selection),
+            )
+        } else {
+            (selection.model, selection.reasoning, None)
+        };
+        runtime.restore_model_selection(model, reasoning).await?;
+        if let Some(inherited) = inherited {
             // Freeze the inherited choice for this session. Subsequent changes
             // in another chat must never override it on resume.
             store
-                .write_metadata(FILE, serde_json::to_value(&selection)?)
+                .write_metadata(FILE, serde_json::to_value(&inherited)?)
                 .await?;
         }
     }

@@ -56,15 +56,9 @@ impl AgentRuntime {
         text: String,
         cancellation: CancellationToken,
     ) -> Result<AgentOutput> {
-        self.run_completion(text, cancellation).await?.into_result()
-    }
-
-    pub(crate) async fn run_completion(
-        &self,
-        text: String,
-        cancellation: CancellationToken,
-    ) -> Result<ReservedRunCompletion> {
-        self.run_input_completion(text.into(), cancellation).await
+        self.run_input_completion(text.into(), cancellation)
+            .await?
+            .into_result()
     }
 
     pub(super) async fn run_input_completion(
@@ -474,10 +468,7 @@ impl AgentRuntime {
             }
         };
         checkpoint_recorder.settle_in_memory_effects().await?;
-        let delivery_records = match &steering_model {
-            Some(model) => model.delivery_records().await,
-            None => Default::default(),
-        };
+        let delivery_records = SteeringModel::delivery_records(steering_model.as_ref()).await;
         let mut workflow_output = match workflow_result {
             Ok(output) => output,
             Err(error) => {

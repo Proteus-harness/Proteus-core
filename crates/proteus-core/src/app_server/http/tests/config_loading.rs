@@ -147,7 +147,7 @@ async fn local_config_remains_available_while_external_catalog_is_loading() {
     let local = read_local_config(&state, &local_uri).await;
     let mut expected_local = server.local_config_summary().await;
     expected_local["activity"] =
-        serde_json::to_value(state.activity_for_server(&server).await).unwrap();
+        serde_json::to_value(server.current_session_activity().await).unwrap();
     assert_eq!(serde_json::to_value(&local).unwrap(), expected_local);
     assert_eq!(local.model.as_ref().unwrap().name, "selected");
     assert_eq!(local.model_options[0].name, "selected");
@@ -199,7 +199,7 @@ async fn local_config_remains_available_while_external_catalog_is_loading() {
     let body = response_bytes(response).await;
     let mut expected_discovered = server.config_summary().await;
     expected_discovered["activity"] =
-        serde_json::to_value(state.activity_for_server(&server).await).unwrap();
+        serde_json::to_value(server.current_session_activity().await).unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&body).unwrap(),
         expected_discovered

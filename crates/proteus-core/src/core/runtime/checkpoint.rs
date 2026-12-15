@@ -73,24 +73,10 @@ impl TurnHistoryRecorder {
         &self,
         output: &mut crate::contracts::WorkflowOutput,
     ) -> Result<()> {
-        let deliveries = match &self.steering {
-            Some(model) => model.delivery_records().await,
-            None => Default::default(),
-        };
+        let deliveries = SteeringModel::delivery_records(self.steering.as_ref()).await;
         self.validate_accepted_preparations(&output.compactions)?;
         weave_deliveries_into_output(output, &deliveries)?;
         Ok(())
-    }
-
-    async fn normalize_progress(
-        &self,
-        history: &mut crate::contracts::WorkflowHistoryUpdate,
-    ) -> Result<std::collections::HashSet<crate::domain::MessageId>> {
-        let deliveries = match &self.steering {
-            Some(model) => model.delivery_records().await,
-            None => Default::default(),
-        };
-        weave_deliveries_into_failed_history(history, &deliveries)
     }
 
     pub(super) async fn settle_in_memory_effects(&self) -> Result<()> {
@@ -121,7 +107,10 @@ impl WorkflowHistoryRecorder for TurnHistoryRecorder {
         &self,
         mut checkpoint: WorkflowHistoryCheckpoint,
     ) -> Result<crate::contracts::WorkflowCheckpointAck> {
-        let allowed = self.normalize_progress(&mut checkpoint.history).await?;
+        let allowed = {
+            let deliveries = SteeringModel::delivery_records(self.steering.as_ref()).await;
+            weave_deliveries_into_failed_history(&mut checkpoint.history, &deliveries)?
+        };
         let progress = checkpoint.history;
         let prepared = prepare_progress(
             &self.initial_history,

@@ -71,7 +71,17 @@ impl AppServerHandle {
                 .await
                 .map(|_| Some(json!({ "enabled": enabled }))),
             StdioRequest::ConfigSummary { .. } => Ok(Some(self.config_summary().await)),
-            _ => Err(anyhow!("expected a command request")),
+            // Own stdio command admission here; HTTP keeps its separate route allowlist.
+            StdioRequest::Send { .. }
+            | StdioRequest::DeleteQueuedMessage { .. }
+            | StdioRequest::NewSession { .. }
+            | StdioRequest::Approval { .. }
+            | StdioRequest::UserInput { .. }
+            | StdioRequest::Cancel { .. }
+            | StdioRequest::SetPermissionMode { .. }
+            | StdioRequest::SetModelConfiguration { .. }
+            | StdioRequest::ReloadTools { .. }
+            | StdioRequest::Shutdown { .. } => Err(anyhow!("expected a command request")),
         }
     }
 

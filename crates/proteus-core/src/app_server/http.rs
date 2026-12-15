@@ -22,7 +22,7 @@ use crate::core::AppConfig;
 
 #[cfg(test)]
 use super::AgentAppServer;
-use super::{AppServerEvent, AppServerHandle, AppSessionActivity, StdioRequest, command_response};
+use super::{AppServerEvent, AppServerHandle, StdioRequest, command_response};
 
 mod analysis;
 mod commands;

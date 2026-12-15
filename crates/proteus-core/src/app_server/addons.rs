@@ -25,13 +25,13 @@ impl AppServerHandle {
             )
         };
         let mut catalogs = Vec::with_capacity(providers.len());
-        for (id, provider) in providers {
+        for provider in providers {
             let (catalog, error) = match provider.skill_catalog(&cwd).await {
                 Ok(catalog) => (catalog, None),
                 Err(error) => (None, Some(format!("{error:#}"))),
             };
             catalogs.push(AppSkillCatalog {
-                provider: id,
+                provider: provider.module_id().to_owned(),
                 catalog,
                 error,
             });

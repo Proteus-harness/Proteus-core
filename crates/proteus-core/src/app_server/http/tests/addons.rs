@@ -218,7 +218,7 @@ async fn pending_addons_catalog_does_not_retain_unrelated_profile_generation() {
             snapshot.epoch,
             Arc::downgrade(&snapshot),
             Arc::downgrade(&snapshot.registry.tool_inventory),
-            Arc::downgrade(&snapshot.registry.context_providers[0].1),
+            Arc::downgrade(&snapshot.registry.context_providers[0]),
         )
     };
     let reader = {

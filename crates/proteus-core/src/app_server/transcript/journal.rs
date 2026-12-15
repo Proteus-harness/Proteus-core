@@ -205,7 +205,8 @@ impl TranscriptReplay<'_> {
                     ToolCallRecordPhase::Requested { owner } => state
                         .append_tool_call(&tool.call, owner.parent_call_id().map(String::as_str)),
                     ToolCallRecordPhase::Resolved { resolution } => {
-                        state.apply_resolution(&tool.call, resolution)
+                        state
+                            .apply_resolution(&tool.call.id, resolution, || tool.call.args.clone());
                     }
                     ToolCallRecordPhase::ApprovalRequested { .. } => {}
                 }
@@ -284,7 +285,12 @@ impl TranscriptReplay<'_> {
                     ToolCallRecordPhase::Requested { owner } => state
                         .append_tool_call(&tool.call, owner.parent_call_id().map(String::as_str)),
                     ToolCallRecordPhase::Resolved { resolution } => {
-                        state.apply_resolution(&tool.call, resolution)
+                        state.apply_resolution(&tool.call.id, resolution, || {
+                            // This is an owned display record, separate from canonical state.
+                            let mut args = std::mem::take(&mut tool.call.args);
+                            super::compact_transcript_value(&mut args);
+                            args
+                        });
                     }
                     ToolCallRecordPhase::ApprovalRequested { .. } => {}
                 }
@@ -593,14 +599,15 @@ impl TranscriptProjectionState {
 
     fn apply_resolution(
         &mut self,
-        call: &crate::domain::ToolCall,
+        call_id: &str,
         resolution: &ToolCallResolution,
+        effective_args: impl FnOnce() -> serde_json::Value,
     ) {
-        let Some(tool) = self.transcript.tool_mut(&call.id) else {
+        let Some(tool) = self.transcript.tool_mut(call_id) else {
             return;
         };
         if resolution.permits_side_effect() {
-            tool.effective_args = Some(call.args.clone());
+            tool.effective_args = Some(effective_args());
             return;
         }
         let reason = match resolution {

@@ -30,24 +30,7 @@ pub fn build_topology_snapshot(input: TopologyBuildInput<'_>) -> TopologySnapsho
     )
 }
 
-pub(super) fn build_owned_topology_snapshot(
-    plan: &AssemblyPlan,
-    tools: Vec<(ToolSource, ToolSpec)>,
-    module_epoch: ModuleEpoch,
-    permission_mode: PermissionMode,
-    active_model: Option<ModelRef>,
-) -> TopologySnapshot {
-    build_snapshot(
-        plan,
-        Cow::Owned(tools),
-        module_epoch,
-        permission_mode,
-        active_model,
-        Vec::new(),
-    )
-}
-
-fn build_snapshot(
+pub(super) fn build_snapshot(
     plan: &AssemblyPlan,
     tools: Cow<'_, [(ToolSource, ToolSpec)]>,
     module_epoch: ModuleEpoch,
@@ -74,15 +57,7 @@ fn build_snapshot(
     let slots = build_slots(plan.catalog_entries(), active_modules);
     let modules = build_modules(plan.catalog_entries(), active_modules, &plan.hooks);
     let tools = build_tools(config, tools, &mut warnings);
-    let mut edges = build_edges(active_modules, &modules, &tools);
-    for (index, id) in plan.hooks.iter().enumerate() {
-        edges.push(TopologyEdge {
-            from: "config".to_owned(),
-            to: format!("module:hook:{id}"),
-            kind: "ordered_hook".to_owned(),
-            label: Some(format!("{}", index + 1)),
-        });
-    }
+    let edges = build_edges(active_modules, &modules, &tools, &plan.hooks);
 
     TopologySnapshot {
         profile: plan.profile.clone(),
@@ -222,7 +197,7 @@ mod tests {
             input_schema: json!({ "type": "object" }),
         });
 
-        let edges = build_edges(&active_modules, &modules, &tools);
+        let edges = build_edges(&active_modules, &modules, &tools, &[]);
 
         assert!(has_edge(
             &edges,

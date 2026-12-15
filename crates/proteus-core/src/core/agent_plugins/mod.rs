@@ -6,29 +6,18 @@ mod paths;
 #[cfg(test)]
 mod tests;
 
+use super::config::expand_user_path_from;
 use crate::domain::{
     AddonConfig, ConfiguredMcpServerConfig, SkillPackageRoot, SkillRuntimeSettings,
 };
 use anyhow::{Context, Result, bail};
 use proteus_contracts::app_protocol::addons::AppAgentPluginState;
-use std::{
-    collections::BTreeSet,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeSet, path::Path};
 
 pub(crate) struct ResolvedAddons {
     pub skills: SkillRuntimeSettings,
     pub servers: Vec<ConfiguredMcpServerConfig>,
     pub plugins: Vec<AppAgentPluginState>,
-}
-
-fn plugin_path(configured: &Path, cwd: &Path) -> PathBuf {
-    let path = crate::core::expand_user_path(configured);
-    if path.is_absolute() {
-        path
-    } else {
-        cwd.join(path)
-    }
 }
 
 /// Read only fixed package metadata, with the same containment as loading.
@@ -38,7 +27,7 @@ pub(crate) fn fingerprint_documents<'a>(
     cwd: &'a Path,
 ) -> impl Iterator<Item = Vec<serde_json::Value>> + 'a {
     config.plugins.iter().map(move |plugin| {
-        let path = plugin_path(&plugin.path, cwd);
+        let path = expand_user_path_from(Some(cwd), plugin.path.as_path());
         match path.canonicalize() {
             Ok(root) => ["plugin.json", "mcp.json"]
                 .iter()
@@ -68,7 +57,7 @@ pub(crate) fn resolve(config: &AddonConfig, cwd: &Path) -> ResolvedAddons {
     };
     let mut names = BTreeSet::new();
     for plugin in &config.plugins {
-        let path = plugin_path(&plugin.path, cwd);
+        let path = expand_user_path_from(Some(cwd), plugin.path.as_path());
         let mut state = AppAgentPluginState {
             path,
             name: None,

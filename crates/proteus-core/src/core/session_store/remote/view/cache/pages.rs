@@ -354,13 +354,9 @@ fn visit_section_pages<T: DeserializeOwned>(
         index += count;
         let upper = offset + pages.iter().map(|p| p.rows).sum::<usize>();
         if upper > start {
-            let (encoding, leaf, bodies) = match pack {
-                Some(pack) => {
-                    let (encoding, bodies) = pack.read(store, pages)?;
-                    (encoding, None, bodies)
-                }
+            let (leaf, bodies) = match pack {
+                Some(pack) => (None, pack.read(store, pages)?),
                 None => (
-                    packs::Encoding::Json,
                     Some(super::read_content_value(store, &pages[0].hash)?),
                     Vec::new(),
                 ),
@@ -368,10 +364,11 @@ fn visit_section_pages<T: DeserializeOwned>(
             for (page, body) in pages.iter().zip(leaf.into_iter().chain(bodies)) {
                 let next = offset + page.rows;
                 if next > start && offset < end {
-                    let body = encoding.decode(body, page.bytes)?;
-                    if pack.is_some() && super::hash(&body).as_deref() != Some(&page.hash) {
-                        return None;
-                    }
+                    let body = if pack.is_some() {
+                        packs::decode_leaf(body, page)?
+                    } else {
+                        body
+                    };
                     let rows: Vec<T> = serde_json::from_value(body).ok()?;
                     if rows.len() != page.rows {
                         return None;

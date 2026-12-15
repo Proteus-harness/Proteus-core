@@ -297,11 +297,12 @@ fn build_report(
 ) -> PromptReplayReport {
     let recorded_response = response_from_outcome(&exchange.outcome);
     let replay_response = response_from_outcome(&replay_outcome);
-    let recorded_text = text_from_outcome(&exchange.outcome);
-    let replay_text = text_from_outcome(&replay_outcome);
-    let text_equal = recorded_text
+    let recorded_parts = reply_parts(recorded_response);
+    let replay_parts = reply_parts(replay_response);
+    let text_equal = recorded_parts
+        .text
         .as_ref()
-        .zip(replay_text.as_ref())
+        .zip(replay_parts.text.as_ref())
         .map(|(recorded, replay)| recorded == replay);
     let local_tool_call_names = PromptReplayNames {
         recorded: local_tool_call_names(recorded_response),
@@ -321,8 +322,8 @@ fn build_report(
         recorded_model: exchange.model.clone(),
         replay_model: exchange.model,
         replay_adapter,
-        recorded_outcome: outcome_summary(&exchange.outcome, recorded_text),
-        replay_outcome: outcome_summary(&replay_outcome, replay_text),
+        recorded_outcome: outcome_summary(&exchange.outcome, recorded_parts.text),
+        replay_outcome: outcome_summary(&replay_outcome, replay_parts.text),
         usage: PromptReplayUsage {
             recorded: recorded_response.and_then(|response| response.usage.clone()),
             replay: replay_response.and_then(|response| response.usage.clone()),
@@ -334,12 +335,12 @@ fn build_report(
         },
         local_tool_call_names,
         hosted_activities: PromptReplayCounts {
-            recorded: count_parts(recorded_response, is_hosted_activity),
-            replay: count_parts(replay_response, is_hosted_activity),
+            recorded: recorded_parts.hosted_activities,
+            replay: replay_parts.hosted_activities,
         },
         citations: PromptReplayCounts {
-            recorded: count_parts(recorded_response, is_citation),
-            replay: count_parts(replay_response, is_citation),
+            recorded: recorded_parts.citations,
+            replay: replay_parts.citations,
         },
         request_hosted_tools,
         hosted_tools_allowed,
@@ -388,18 +389,29 @@ fn finish_reason_name(reason: &crate::model_standard::FinishReason) -> &'static 
     }
 }
 
-fn text_from_outcome(outcome: &ModelResponseOutcome) -> Option<String> {
-    response_from_outcome(outcome).map(|response| {
-        response
-            .messages
-            .iter()
-            .flat_map(|message| message.parts.iter())
-            .filter_map(|part| match &part.payload {
-                ContentPart::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<String>()
-    })
+#[derive(Default)]
+struct ReplyParts {
+    text: Option<String>,
+    hosted_activities: usize,
+    citations: usize,
+}
+
+fn reply_parts(response: Option<&CanonicalModelResponse>) -> ReplyParts {
+    let mut facts = ReplyParts::default();
+    if let Some(response) = response {
+        // An empty response has text Some(""), unlike a failed outcome.
+        let mut text = String::new();
+        for part in response.messages.iter().flat_map(|message| &message.parts) {
+            match &part.payload {
+                ContentPart::Text { text: chunk } => text.push_str(chunk),
+                ContentPart::HostedToolActivity { .. } => facts.hosted_activities += 1,
+                ContentPart::Citation { .. } => facts.citations += 1,
+                _ => {}
+            }
+        }
+        facts.text = Some(text);
+    }
+    facts
 }
 
 fn local_tool_call_names(response: Option<&CanonicalModelResponse>) -> Vec<String> {
@@ -408,28 +420,6 @@ fn local_tool_call_names(response: Option<&CanonicalModelResponse>) -> Vec<Strin
         .flat_map(|response| response.tool_calls.iter())
         .map(|call| call.name.clone())
         .collect()
-}
-
-fn count_parts(
-    response: Option<&CanonicalModelResponse>,
-    predicate: fn(&ContentPart) -> bool,
-) -> usize {
-    response.map_or(0, |response| {
-        response
-            .messages
-            .iter()
-            .flat_map(|message| message.parts.iter())
-            .filter(|part| predicate(&part.payload))
-            .count()
-    })
-}
-
-fn is_hosted_activity(part: &ContentPart) -> bool {
-    matches!(part, ContentPart::HostedToolActivity { .. })
-}
-
-fn is_citation(part: &ContentPart) -> bool {
-    matches!(part, ContentPart::Citation { .. })
 }
 
 fn hosted_tool_names(request: &CanonicalModelRequest) -> Vec<String> {

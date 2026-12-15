@@ -12,7 +12,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard, broadcast};
 use crate::{core::AppConfig, path_gates::PathGates};
 
 use super::super::profile_watch::operations::Operations;
-use super::{AppServerEvent, AppServerHandle, AppSessionActivity, security::HttpSecurity};
+use super::{AppServerEvent, AppServerHandle, security::HttpSecurity};
 
 const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -225,10 +225,6 @@ impl HttpAppState {
             .collect()
     }
 
-    pub(super) async fn activity_for_server(&self, server: &AppServerHandle) -> AppSessionActivity {
-        read_session_activity(server).await
-    }
-
     pub(super) async fn emit_session_activity_for_dir(&self, session_dir: &Path) {
         // Label the publication with the same key that selected the server.
         let key = session_key_ref(session_dir);
@@ -326,13 +322,6 @@ impl HttpAppState {
     }
 }
 
-/// Polling responses and change events read the same activity for one handle.
-async fn read_session_activity(server: &AppServerHandle) -> AppSessionActivity {
-    server
-        .session_activity(server.running_run_ids().await)
-        .await
-}
-
 /// One publication is shared by all SSE subscriptions. It needs no wire
 /// buffer unless a receiver actually polls it.
 pub(super) struct PublishedActivity {
@@ -351,7 +340,7 @@ async fn publish_activity(
     server: &AppServerHandle,
     session_dir: PathBuf,
 ) {
-    let activity = read_session_activity(server).await;
+    let activity = server.current_session_activity().await;
     let _ = activity_events.send(Arc::new(PublishedActivity {
         event: AppServerEvent::SessionActivityUpdated {
             session_dir,

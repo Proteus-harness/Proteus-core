@@ -26,6 +26,11 @@ impl AppServerHandle {
             .contains_key(request_id)
     }
 
+    /// Sample the same live activity for polling and change events.
+    pub(super) async fn current_session_activity(&self) -> AppSessionActivity {
+        self.session_activity(self.running_run_ids().await).await
+    }
+
     pub async fn session_activity(&self, running_run_ids: Vec<String>) -> AppSessionActivity {
         let pending_approvals = self.pending_approvals.lock().await.len();
         let pending_user_inputs = self.pending_user_inputs.lock().await.len();

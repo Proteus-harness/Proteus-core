@@ -120,11 +120,8 @@ impl Prompt {
     async fn event(&mut self, event: Arc<AppServerEvent>, cx: &ConnectionTo<Client>) -> Result<()> {
         match event.as_ref() {
             AppServerEvent::Runtime { .. } => {
-                let AppServerEvent::Runtime { envelope } = Arc::unwrap_or_clone(event) else {
-                    unreachable!("matched runtime event");
-                };
                 self.projection
-                    .event(*envelope, |update| Self::send(cx, &self.session, update))?;
+                    .event(event, |update| Self::send(cx, &self.session, update))?;
             }
             AppServerEvent::ApprovalRequested { request } => {
                 let mut content = vec![ToolCallContent::Content(Content::new(ContentBlock::Text(

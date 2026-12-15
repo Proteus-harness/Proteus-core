@@ -268,11 +268,12 @@ impl AppEventPublisher {
         ))
     }
 
-    pub(in crate::app_server) fn resident_catalog_summary(
-        &self,
-    ) -> Result<(usize, Option<String>)> {
+    // The catalogue is advisory: a failed projection has no resident summary.
+    pub(in crate::app_server) fn resident_catalog_summary(&self) -> (usize, Option<String>) {
         let view = self.lock_view();
-        let history = view.transcript_history()?;
+        let Ok(history) = view.history.as_ref().map(Arc::clone) else {
+            return (0, None);
+        };
         // A provisional catalogue row hides its excerpt. A validated paged
         // view already has one from the same source; its tail cannot replace it.
         if history.provisional || history.paged_catalog_preview.is_some() {
@@ -283,11 +284,11 @@ impl AppEventPublisher {
             } else {
                 history.paged_catalog_preview.as_deref().map(str::to_owned)
             };
-            return Ok((count, preview));
+            return (count, preview);
         }
         let parts = TranscriptSummaryParts::capture(history, &view.progress);
         drop(view);
-        Ok(parts.finish(Default::default()))
+        parts.finish(Default::default())
     }
 
     // Sample once. Only publication needs a weak ticket; both paths clone

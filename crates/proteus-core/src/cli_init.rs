@@ -131,23 +131,6 @@ fn codex_behavior_for_init(config_dir: &Path) -> Result<SupportFile> {
     })
 }
 
-pub(crate) fn parse_init_command(task: &[String]) -> Result<Option<InitProfile>> {
-    match task {
-        [command] if command == "init" => Ok(Some(InitProfile::Coding)),
-        [command, profile] if command == "init" => match profile.as_str() {
-            "coding" => Ok(Some(InitProfile::Coding)),
-            "codex" => Ok(Some(InitProfile::Codex)),
-            "full" => Ok(Some(InitProfile::Full)),
-            "safe" => Ok(Some(InitProfile::Safe)),
-            other => bail!("unknown init profile '{other}', expected coding, codex, full, or safe"),
-        },
-        [command, ..] if command == "init" => {
-            bail!("usage: proteus init [coding|codex|full|safe]")
-        }
-        _ => Ok(None),
-    }
-}
-
 pub(crate) fn run_init(profile: InitProfile, explicit_config: Option<&Path>) -> Result<()> {
     let config_path = explicit_config
         .map(init_config_path_from_arg)

@@ -253,21 +253,25 @@ fn removed_workflow_replay_does_not_fall_through_to_inference() {
 }
 
 #[test]
-fn init_command_defaults_to_coding_profile() {
-    assert_eq!(
-        parse_init_command(&args(&["init"])).unwrap(),
-        Some(InitProfile::Coding)
-    );
-    assert_eq!(
-        parse_init_command(&args(&["init", "safe"])).unwrap(),
-        Some(InitProfile::Safe)
-    );
-    assert_eq!(
-        parse_init_command(&args(&["init", "codex"])).unwrap(),
-        Some(InitProfile::Codex)
-    );
-    assert!(parse_init_command(&args(&["init", "bad"])).is_err());
-    assert_eq!(parse_init_command(&args(&["doctor"])).unwrap(), None);
+fn init_command_defaults_to_coding_profile_and_reserves_its_namespace() {
+    for (task, expected) in [
+        (&["init"][..], InitProfile::Coding),
+        (&["init", "coding"][..], InitProfile::Coding),
+        (&["init", "safe"][..], InitProfile::Safe),
+        (&["init", "codex"][..], InitProfile::Codex),
+        (&["init", "full"][..], InitProfile::Full),
+    ] {
+        assert!(matches!(
+            parse_cli_command(&args(task)),
+            Ok(CliCommand::Init(profile)) if profile == expected
+        ));
+    }
+    assert!(parse_cli_command(&args(&["init", "bad"])).is_err());
+    assert!(parse_cli_command(&args(&["init", "safe", "extra"])).is_err());
+    assert!(matches!(
+        parse_cli_command(&args(&["doctor"])).unwrap(),
+        CliCommand::Doctor(crate::cli_doctor::SessionScope::Workspace)
+    ));
 }
 
 #[test]

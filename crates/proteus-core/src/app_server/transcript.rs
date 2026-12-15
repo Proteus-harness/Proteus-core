@@ -187,16 +187,24 @@ fn append_hosted_tool_activity(
         // value in metadata.activity, not in the card's status label.
         _ => "unknown",
     };
+    // Reuse the serialized file queries in the card arguments.
+    let metadata = serde_json::json!({
+        "provider_hosted": true,
+        "activity": activity,
+        "citations": [],
+    });
     let args = match activity {
         HostedToolActivity::WebSearch { action, .. } => {
             serde_json::to_value(action).unwrap_or(Value::Null)
         }
-        HostedToolActivity::FileSearch {
-            queries, results, ..
-        } => serde_json::json!({
-            "queries": queries,
-            "result_count": results.len(),
-        }),
+        HostedToolActivity::FileSearch { results, .. } => Value::Object(
+            [
+                ("queries".into(), metadata["activity"]["queries"].clone()),
+                ("result_count".into(), Value::from(results.len())),
+            ]
+            .into_iter()
+            .collect(),
+        ),
         _ => Value::Null,
     };
     // Page actions carry requested URL/pattern even on failure. They become
@@ -243,11 +251,7 @@ fn append_hosted_tool_activity(
             args,
             status: status.to_owned(),
             result,
-            metadata: serde_json::json!({
-                "provider_hosted": true,
-                "activity": activity,
-                "citations": [],
-            }),
+            metadata,
         },
         timestamp_ms,
     ));
@@ -364,7 +368,7 @@ fn append_owned_transcript_tool_result(
         _ => result.text_or_status(),
     };
     let mut metadata = std::mem::take(&mut result.metadata);
-    compact_transcript_metadata(&mut metadata);
+    compact_transcript_value(&mut metadata);
     apply_transcript_tool_result(
         transcript,
         &result.call_id,
@@ -375,16 +379,16 @@ fn append_owned_transcript_tool_result(
     );
 }
 
-fn compact_transcript_metadata(value: &mut Value) {
+fn compact_transcript_value(value: &mut Value) {
     // The row outlives the decoded record. Reuse its payload, not the
     // spare capacity that a borrowed projection sheds when cloning.
     match value {
         Value::String(text) => text.shrink_to_fit(),
         Value::Array(items) => {
             items.shrink_to_fit();
-            items.iter_mut().for_each(compact_transcript_metadata);
+            items.iter_mut().for_each(compact_transcript_value);
         }
-        Value::Object(object) => object.values_mut().for_each(compact_transcript_metadata),
+        Value::Object(object) => object.values_mut().for_each(compact_transcript_value),
         _ => {}
     }
 }

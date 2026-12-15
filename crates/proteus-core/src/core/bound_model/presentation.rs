@@ -1,10 +1,12 @@
+use std::collections::HashMap;
+
 use super::{
     ModelEventStream, ModelStreamEvent, ModelTurnAttribution, RecordedModelStream,
     wait_for_deadline,
 };
 use crate::{
     contracts::CancellationToken,
-    domain::{Event, EventContext},
+    domain::{Event, EventContext, MessageId},
 };
 use futures_util::StreamExt;
 
@@ -16,9 +18,7 @@ pub(super) fn present_stream(
 ) -> ModelEventStream {
     let mut stream = stream.into_inner();
     Box::pin(async_stream::try_stream! {
-        let mut text_offsets = std::collections::HashMap::new();
-        let mut reasoning_offsets = std::collections::HashMap::new();
-        let mut completed = std::collections::HashMap::new();
+        let mut messages = HashMap::<MessageId, MessagePresentation>::new();
         let mut anonymous_summary_published = false;
 
         while let Some(event) = stream.next().await {
@@ -27,7 +27,7 @@ pub(super) fn present_stream(
                 ModelStreamEvent::Response { response } => {
                     for message in &response.messages {
                         if !turn
-                            .emit_message(message, &mut completed, anonymous_summary_published, deadline, &cancellation)
+                            .emit_message(message, &mut messages, anonymous_summary_published, deadline, &cancellation)
                             .await
                         {
                             break;
@@ -39,9 +39,9 @@ pub(super) fn present_stream(
                     phase,
                     text,
                 } => {
-                    let cursor = text_offsets.entry(*message_id).or_insert(0);
-                    let offset = *cursor;
-                    *cursor += text.len();
+                    let state = messages.entry(*message_id).or_default();
+                    let offset = state.text_bytes;
+                    state.text_bytes += text.len();
                     turn
                         .emit_delta_before_deadline(
                             Event::AssistantTextDelta {
@@ -56,10 +56,11 @@ pub(super) fn present_stream(
                         .await;
                 }
                 ModelStreamEvent::ReasoningDelta { message_id, text } => {
-                    let cursor = reasoning_offsets.entry(*message_id).or_insert(0);
-                    let offset = *cursor;
-                    *cursor += text.len();
-                    completed.entry(*message_id).or_insert_with(CompletedMessage::default).reasoning_streamed = true;
+                    let state = messages.entry(*message_id).or_default();
+                    let offset = state.reasoning_bytes;
+                    state.reasoning_bytes += text.len();
+                    // Even an empty identified delta affects completion.
+                    state.reasoning_streamed = true;
                     turn
                         .emit_delta_before_deadline(
                             Event::AssistantReasoningTextDelta {
@@ -74,7 +75,7 @@ pub(super) fn present_stream(
                 }
                 ModelStreamEvent::MessageCompleted { message } => {
                     turn
-                        .emit_message(message, &mut completed, anonymous_summary_published, deadline, &cancellation)
+                        .emit_message(message, &mut messages, anonymous_summary_published, deadline, &cancellation)
                         .await;
                 }
                 ModelStreamEvent::ToolCallDelta {
@@ -109,8 +110,11 @@ pub(super) fn present_stream(
     })
 }
 
+/// Independent channel cursors and completion decisions belong to one item.
 #[derive(Default)]
-struct CompletedMessage {
+struct MessagePresentation {
+    text_bytes: usize,
+    reasoning_bytes: usize,
     text_projected: bool,
     reasoning_attempted: bool,
     reasoning_streamed: bool,
@@ -140,12 +144,12 @@ impl ModelTurnAttribution {
     async fn emit_message(
         &self,
         message: &crate::model_standard::CanonicalMessage,
-        completed: &mut std::collections::HashMap<crate::domain::MessageId, CompletedMessage>,
+        messages: &mut HashMap<MessageId, MessagePresentation>,
         anonymous_summary_published: bool,
         deadline: Option<tokio::time::Instant>,
         cancellation: &CancellationToken,
     ) -> bool {
-        let state = completed.entry(message.id).or_default();
+        let state = messages.entry(message.id).or_default();
         // Anonymous summaries have already been published as progress, but cannot
         // be associated honestly with any canonical item. Identified reasoning
         // still owns its completion; terminal-only reasoning has no prior progress.

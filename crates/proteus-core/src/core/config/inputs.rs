@@ -78,12 +78,7 @@ impl ConfigInputs {
 
     pub(crate) fn observe_plugins(&mut self, config: &crate::domain::AddonConfig, cwd: &Path) {
         for plugin in &config.plugins {
-            let path = super::expand_user_path(&plugin.path);
-            let root = if path.is_absolute() {
-                path
-            } else {
-                cwd.join(path)
-            };
+            let root = super::expand_user_path_from(Some(cwd), plugin.path.as_path());
             self.observe(&root);
             self.observe(&root.join("plugin.json"));
             self.observe(&root.join("mcp.json"));

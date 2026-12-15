@@ -116,9 +116,7 @@ impl AgentRuntimeBuilder {
             self.config.modules.session_storage.as_deref(),
         ) {
             (Some(storage), _, _) => storage.clone(),
-            (None, Some(catalog), Some(id)) => {
-                catalog.build_bootstrap_storage(id, &self.config, &self.cwd)?
-            }
+            (None, Some(catalog), Some(id)) => catalog.build_storage(id, &self.cwd)?,
             // The stock resolver rejects a missing selection before building any catalog.
             (None, _, _) => crate::core::configured_session_storage(&self.config, &self.cwd)?,
         };

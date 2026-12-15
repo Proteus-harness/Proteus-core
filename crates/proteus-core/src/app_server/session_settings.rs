@@ -102,31 +102,30 @@ fn render_selection(
     effort_options: &[String],
     catalog_failed: bool,
 ) -> Vec<SessionSetting> {
-    let mut settings = vec![select(
-        "mode",
-        "Permissions",
-        "mode",
-        mode.as_str().to_owned(),
-        PermissionMode::SELECTABLE.into_iter().map(|mode| match mode {
+    // Preserve the active legacy value without advertising it as a new choice.
+    let mode_choices = PermissionMode::SELECTABLE
+        .into_iter()
+        .chain((mode == PermissionMode::Auto).then_some(PermissionMode::Auto))
+        .map(|mode| match mode {
             PermissionMode::Plan => choice(mode.as_str(), "Только чтение",
                 Some("Доступны только инструменты, объявленные как чтение. Остальные вызовы запрещены.".into())),
             PermissionMode::Normal => choice(mode.as_str(), "С подтверждением",
                 Some("Подтверждения и запреты определяются правилами выбранного профиля.".into())),
             PermissionMode::FullAccess => choice(mode.as_str(), "Полный доступ",
                 Some("Вызовы не требуют подтверждения. Явные запреты правил и ограничения среды сохраняются.".into())),
-            PermissionMode::Auto => unreachable!("legacy mode is not selectable"),
-        }).collect(),
+            PermissionMode::Auto => choice(
+                mode.as_str(),
+                "Автоматически (прежний режим)",
+                Some("Разрешены инструменты чтения и записи; команды, сеть и опасные инструменты запрещены.".into()),
+            ),
+        });
+    let mut settings = vec![select(
+        "mode",
+        "Permissions",
+        "mode",
+        mode.as_str().to_owned(),
+        mode_choices.collect(),
     )];
-    // Preserve the active legacy value without advertising it as a new choice.
-    if mode == PermissionMode::Auto
-        && let SessionSettingControl::Select { options, .. } = &mut settings[0].control
-    {
-        options.push(choice(
-            "auto",
-            "Автоматически (прежний режим)",
-            Some("Разрешены инструменты чтения и записи; команды, сеть и опасные инструменты запрещены.".into()),
-        ));
-    }
     if catalog_failed {
         return settings;
     }
@@ -537,7 +536,12 @@ mod tests {
             assert_eq!(value, mode.as_str());
             let values: Vec<_> = options.iter().map(|option| option.value.as_str()).collect();
             assert_eq!(&values[..3], ["plan", "normal", "full_access"]);
-            assert_eq!(values.contains(&"auto"), mode == PermissionMode::Auto);
+            let legacy: &[_] = if mode == PermissionMode::Auto {
+                &["auto"]
+            } else {
+                &[]
+            };
+            assert_eq!(&values[3..], legacy);
         }
     }
 }

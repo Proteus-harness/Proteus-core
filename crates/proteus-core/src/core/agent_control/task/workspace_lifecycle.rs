@@ -192,15 +192,8 @@ async fn finalize_workspace(
     let Some(workspace) = workspace else {
         return FinalizedWorkspace::default();
     };
-    if let Some(task_id) = workspace.resume_task_id.as_deref() {
-        remove_workspace(task_id, workspace.session_id);
-    }
+    let cleanup = cleanup_workspace(&workspace, cleanup_policy).await;
     let info = workspace.info;
-    let cleanup = if let Some(policy) = cleanup_policy {
-        cleanup_workspace(info.clone(), policy).await
-    } else {
-        Ok((info.clone(), retained_outcome(&info)))
-    };
     let mut resumable_task_id = None;
     let note = match cleanup {
         Ok((_, CleanupOutcome::Removed)) => {
@@ -253,15 +246,8 @@ async fn error_result_with_workspace(
     cleanup_policy: Option<CleanupPolicy>,
 ) -> ToolResult {
     if let Some(workspace) = workspace {
-        if let Some(task_id) = workspace.resume_task_id.as_deref() {
-            remove_workspace(task_id, workspace.session_id);
-        }
+        let cleanup = cleanup_workspace(&workspace, cleanup_policy).await;
         let info = workspace.info;
-        let cleanup = if let Some(policy) = cleanup_policy {
-            cleanup_workspace(info.clone(), policy).await
-        } else {
-            Ok((info.clone(), retained_outcome(&info)))
-        };
         match cleanup {
             Ok((_, CleanupOutcome::Removed)) => {}
             Ok((info, CleanupOutcome::Retained)) => message.push_str(&format!(
@@ -340,10 +326,19 @@ fn branch_retained_note(info: &WorkspaceInfo) -> String {
     )
 }
 
+// Both terminal paths first retire this session's old resume registration.
+// Passing no policy preserves the checkout and does not invoke git.
 async fn cleanup_workspace(
-    info: WorkspaceInfo,
-    policy: CleanupPolicy,
+    workspace: &PreparedWorkspace,
+    policy: Option<CleanupPolicy>,
 ) -> Result<(WorkspaceInfo, CleanupOutcome)> {
+    if let Some(task_id) = workspace.resume_task_id.as_deref() {
+        remove_workspace(task_id, workspace.session_id);
+    }
+    let info = workspace.info.clone();
+    let Some(policy) = policy else {
+        return Ok((info, retained_outcome(&workspace.info)));
+    };
     tokio::task::spawn_blocking(move || {
         let outcome = git_workspace::cleanup_worktree_if_unchanged(&info, || match &policy {
             CleanupPolicy::UnstartedPreparation => false,

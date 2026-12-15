@@ -47,3 +47,10 @@ pub(super) fn child_table<'a>(
     }
     parent.get_mut(key)?.as_table_like_mut()
 }
+
+/// Ordinary managed sections use an empty table when their old value is not a table.
+pub(super) fn ensure_table_shape(document: &mut DocumentMut, key: &str) {
+    if document.get(key).is_none_or(|item| !item.is_table_like()) {
+        document[key] = toml_edit::table();
+    }
+}

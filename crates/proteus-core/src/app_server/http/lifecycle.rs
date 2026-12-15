@@ -147,7 +147,7 @@ pub(super) async fn execute_new_session(
         )
         .await?;
         state.remember_server(next.clone()).await;
-        session_opened(state, &next).await
+        session_opened(&next).await
     }
     .await;
     command_response(id, result.map(Some))
@@ -218,7 +218,7 @@ async fn resume_session(
         .await?;
     let _lifecycle = state.lock_session_lifecycle(&session_dir).await;
     if let Some(existing) = state.server_for_session_dir(&session_dir).await {
-        return session_opened(state, &existing).await;
+        return session_opened(&existing).await;
     }
     let launch = &state.launch;
     let config = current_launch_config(state).await?;
@@ -234,33 +234,32 @@ async fn resume_session(
     )
     .await?;
     state.remember_server(next.clone()).await;
-    session_opened(state, &next).await
+    session_opened(&next).await
 }
 
-async fn session_opened(state: &HttpAppState, server: &AppServerHandle) -> Result<Value> {
+async fn session_opened(server: &AppServerHandle) -> Result<Value> {
     let session_dir = server
         .session_dir_path()
         .ok_or_else(|| anyhow!("live session has no session directory"))?;
     Ok(serde_json::to_value(SessionOpened {
         session_dir,
         workspace_path: server.cwd_path().to_path_buf(),
-        activity: state.activity_for_server(server).await,
+        activity: server.current_session_activity().await,
     })?)
 }
 
 pub(super) async fn config_summary_with_activity(
-    state: &HttpAppState,
     server: &AppServerHandle,
     catalog: crate::app_server::config_summary::CatalogScope,
 ) -> ConfigSummary {
-    let mut summary = server.config_summary_with_catalog(catalog).await;
+    let (mut summary, _) = server.project_config_summary(catalog).await;
     if !matches!(
         catalog,
         crate::app_server::config_summary::CatalogScope::Local
     ) {
         server.rearm_idle_worker_retirement().await;
     }
-    summary.activity = Some(state.activity_for_server(server).await);
+    summary.activity = Some(server.current_session_activity().await);
     summary
 }
 

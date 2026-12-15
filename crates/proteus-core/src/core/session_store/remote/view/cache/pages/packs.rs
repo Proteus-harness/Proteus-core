@@ -27,40 +27,26 @@ pub(super) struct PackRef {
     pub(super) hash: String,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Encoding {
-    Json,
-    DeflateV1,
-}
-
-impl Encoding {
-    /// Only inflate overlapping leaves. The manifest's declared logical size is
-    /// independently constrained by the physical pack cap before allocation.
-    pub(super) fn decode(self, body: Value, bytes: usize) -> Option<Value> {
-        match self {
-            Self::Json => Some(body),
-            Self::DeflateV1 => {
-                // Neither compressed representation is needed by the JSON parser.
-                let raw = {
-                    let data = STANDARD.decode(body.as_str()?).ok()?;
-                    drop(body);
-                    decompress_to_vec_with_limit(&data, bytes.min(MAX_BYTES)).ok()?
-                };
-                if raw.len() != bytes {
-                    return None;
-                }
-                serde_json::from_slice(&raw).ok()
-            }
+/// Only inflate overlapping leaves. Check the bounded logical length, then
+/// verify the decoded leaf independently of the physical pack hash.
+pub(super) fn decode_leaf(body: Value, page: &PageRef) -> Option<Value> {
+    let body = {
+        // Neither compressed representation is needed by the JSON parser.
+        let raw = {
+            let data = STANDARD.decode(body.as_str()?).ok()?;
+            drop(body);
+            decompress_to_vec_with_limit(&data, page.bytes.min(MAX_BYTES)).ok()?
+        };
+        if raw.len() != page.bytes {
+            return None;
         }
-    }
+        serde_json::from_slice(&raw).ok()?
+    };
+    (hash(&body).as_deref() == Some(&page.hash)).then_some(body)
 }
 
 impl PackRef {
-    pub(super) fn read(
-        &self,
-        store: &RemoteSessionStore,
-        pages: &[PageRef],
-    ) -> Option<(Encoding, Vec<Value>)> {
+    pub(super) fn read(&self, store: &RemoteSessionStore, pages: &[PageRef]) -> Option<Vec<Value>> {
         let mut value = read_value(store, &format!("display-data-{}", self.hash))?;
         let object = value.as_object()?;
         if object.len() != 1 {
@@ -81,7 +67,7 @@ impl PackRef {
         let Value::Array(leaves) = value.as_object_mut()?.remove("deflate_v1")? else {
             return None;
         };
-        Some((Encoding::DeflateV1, leaves))
+        Some(leaves)
     }
 }
 

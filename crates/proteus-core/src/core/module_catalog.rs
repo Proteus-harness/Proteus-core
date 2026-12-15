@@ -47,11 +47,6 @@ pub struct ModuleCatalogEntrySummary {
 pub struct ModuleBuildContext<'a> {
     pub config: &'a AppConfig,
     pub cwd: &'a Path,
-    pub context_providers: &'a [(String, Arc<ProcessContextProvider>)],
-}
-
-pub struct PolicyBuildContext<'a> {
-    pub cwd: &'a Path,
 }
 
 // Production entries are admitted exports. Only tests can inject local adapters.
@@ -205,11 +200,7 @@ impl ModuleCatalog {
         self.process_context_providers
             .iter()
             .cloned()
-            .map(|config| {
-                let id = config.module_id().to_owned();
-                let provider = Arc::new(ProcessContextProvider::new(config, cwd, skills.clone())?);
-                Ok((id, provider))
-            })
+            .map(|config| ProcessContextProvider::new(config, cwd, skills.clone()).map(Arc::new))
             .collect()
     }
 
@@ -292,24 +283,19 @@ impl ModuleCatalog {
         let Some(id) = config.modules.session_storage.as_deref() else {
             return Ok(None);
         };
-        Self::from_config(config)?
-            .build_bootstrap_storage(id, config, cwd)
-            .map(Some)
+        Self::from_config(config)?.build_storage(id, cwd).map(Some)
     }
 
-    /// This only instantiates the selected store from this catalog's admitted declarations.
-    pub(super) fn build_bootstrap_storage(
+    /// Instantiate one admitted storage export without building other slots.
+    pub(super) fn build_storage(
         &self,
-        id: &str,
-        config: &AppConfig,
+        module: &str,
         cwd: &Path,
     ) -> Result<Arc<dyn SessionStorage>> {
-        let ctx = ModuleBuildContext {
-            config,
+        Ok(Arc::new(ProcessSessionStorage::new(
+            self.entry(slot::SESSION_STORAGE, module)?.process()?,
             cwd,
-            context_providers: &[],
-        };
-        self.build_session_storage(id, &ctx)
+        )?))
     }
 
     pub fn build_session_storage(
@@ -317,26 +303,16 @@ impl ModuleCatalog {
         module: &str,
         ctx: &ModuleBuildContext<'_>,
     ) -> Result<Arc<dyn SessionStorage>> {
-        Ok(Arc::new(ProcessSessionStorage::new(
-            self.entry(slot::SESSION_STORAGE, module)?.process()?,
-            ctx.cwd,
-        )?))
+        self.build_storage(module, ctx.cwd)
     }
 
-    pub(crate) fn build_policy(
-        &self,
-        module: &str,
-        ctx: &PolicyBuildContext<'_>,
-    ) -> Result<Arc<dyn ApprovalPolicy>> {
+    pub(crate) fn build_policy(&self, module: &str, cwd: &Path) -> Result<Arc<dyn ApprovalPolicy>> {
         let entry = self.entry(slot::POLICY, module)?;
         #[cfg(test)]
         if let ModuleSource::Policy(policy) = &entry.source {
             return Ok(Arc::clone(policy));
         }
-        Ok(Arc::new(ProcessApprovalPolicy::new(
-            entry.process()?,
-            ctx.cwd,
-        )?))
+        Ok(Arc::new(ProcessApprovalPolicy::new(entry.process()?, cwd)?))
     }
 
     pub(crate) fn build_workflow(
@@ -407,7 +383,6 @@ mod tests {
         let ctx = ModuleBuildContext {
             config: &config,
             cwd: Path::new("."),
-            context_providers: &[],
         };
         assert!(Arc::ptr_eq(
             &catalog.build_context(id, ctx.cwd, Arc::default()).unwrap(),
@@ -419,7 +394,7 @@ mod tests {
         ));
         assert!(
             catalog
-                .build_policy(id, &PolicyBuildContext { cwd: ctx.cwd })
+                .build_policy(id, ctx.cwd)
                 .err()
                 .unwrap()
                 .to_string()

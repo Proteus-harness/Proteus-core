@@ -6,6 +6,7 @@ pub(super) fn build_edges(
     active_modules: &BTreeMap<String, String>,
     modules: &[ModuleTopology],
     tools: &[ToolTopology],
+    hooks: &[String],
 ) -> Vec<TopologyEdge> {
     let mut edges = Vec::new();
     for (slot, module) in active_modules {
@@ -53,15 +54,29 @@ pub(super) fn build_edges(
         (&left.from, &left.to, &left.kind).cmp(&(&right.from, &right.to, &right.kind))
     });
     edges.dedup();
+    // Hook edges remain in configured order, outside the sorted/deduped prefix.
+    for (index, id) in hooks.iter().enumerate() {
+        edges.push(edge(
+            "config",
+            format!("module:hook:{id}"),
+            "ordered_hook",
+            (index + 1).to_string(),
+        ));
+    }
     edges
 }
 
-fn edge(from: impl Into<String>, to: impl Into<String>, kind: &str, label: &str) -> TopologyEdge {
+fn edge(
+    from: impl Into<String>,
+    to: impl Into<String>,
+    kind: &str,
+    label: impl Into<String>,
+) -> TopologyEdge {
     TopologyEdge {
         from: from.into(),
         to: to.into(),
         kind: kind.to_owned(),
-        label: Some(label.to_owned()),
+        label: Some(label.into()),
     }
 }
 
@@ -77,7 +92,7 @@ mod tests {
             enabled,
             ..Default::default()
         });
-        let edges = build_edges(&BTreeMap::new(), &[], &tools);
+        let edges = build_edges(&BTreeMap::new(), &[], &tools, &[]);
         let tool_edges = edges
             .iter()
             .filter(|edge| edge.to == "tool:same" || edge.from == "tool:same")

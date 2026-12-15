@@ -118,7 +118,7 @@ pub(crate) use approval::{CachedApprovalTransport, ChannelApprovalTransport, Pen
 pub(crate) use assembly::catalog_module_source;
 pub(crate) use event_store::JsonlEventStore;
 pub(crate) use model_service::ModelService;
-pub(crate) use module_catalog::{ModuleBuildContext, PolicyBuildContext, ToolListing};
+pub(crate) use module_catalog::{ModuleBuildContext, ToolListing};
 pub(crate) use permission_mode::ModeAwarePolicy;
 pub(crate) use runtime::{
     ModelNameScope, PreparedUserMessage, QueuedMessagesSnapshot, RefreshedDisplay,

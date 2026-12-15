@@ -66,7 +66,7 @@ use super::{
 };
 use config::{ProcessRoleConfig, build_agent_profiles};
 use model_selection::ModelChoices;
-use outcome::status_label;
+use outcome::finished_event;
 use pool::{PooledChild, ProcessPool, ReleaseOutcome, ResumeReservation};
 #[cfg(test)]
 use turn::should_forward_child_event;
@@ -307,12 +307,7 @@ impl RunnerInner {
     ) -> Result<AgentControlResult> {
         ctx.emit(
             ctx.parent.thread_id,
-            Event::SubagentFinished {
-                role: profile.name.clone(),
-                status: status_label(status),
-                iterations: 0,
-                child_thread_id,
-            },
+            finished_event(profile.name.clone(), status, 0, child_thread_id),
         )
         .await?;
         Ok(AgentControlResult::new(String::new(), status)
@@ -387,6 +382,10 @@ impl RunnerInner {
             ),
         };
 
+        let finished = |status, iterations| {
+            finished_event(profile.name.clone(), status, iterations, child_thread_id)
+        };
+
         let mut leased = match self.lease_process(
             &profile.name,
             role,
@@ -402,12 +401,7 @@ impl RunnerInner {
                 let _ = ctx
                     .emit(
                         ctx.parent.thread_id,
-                        Event::SubagentFinished {
-                            role: profile.name.clone(),
-                            status: "errored".into(),
-                            iterations: 0,
-                            child_thread_id,
-                        },
+                        finished(AgentLifecycleStatus::Errored, 0),
                     )
                     .await;
                 return Err(error);
@@ -459,16 +453,8 @@ impl RunnerInner {
                     .await?;
                 drop(permit);
 
-                ctx.emit(
-                    ctx.parent.thread_id,
-                    Event::SubagentFinished {
-                        role: profile.name.clone(),
-                        status: status_label(status),
-                        iterations: tracker.iterations,
-                        child_thread_id,
-                    },
-                )
-                .await?;
+                ctx.emit(ctx.parent.thread_id, finished(status, tracker.iterations))
+                    .await?;
 
                 let mut metadata = json!({
                     "resumable": resumable,
@@ -492,12 +478,7 @@ impl RunnerInner {
                 let _ = ctx
                     .emit(
                         ctx.parent.thread_id,
-                        Event::SubagentFinished {
-                            role: profile.name.clone(),
-                            status: "errored".into(),
-                            iterations: tracker.iterations,
-                            child_thread_id,
-                        },
+                        finished(AgentLifecycleStatus::Errored, tracker.iterations),
                     )
                     .await;
                 Err(error)

@@ -12,8 +12,7 @@ use crate::{
     },
     core::{
         AgentControlRuntime, AppConfig, AssemblyPlan, BoundModel, ModeAwarePolicy,
-        ModelExecutionBinding, ModelService, ModuleBuildContext, ModuleCatalog, PolicyBuildContext,
-        PreparedAssembly,
+        ModelExecutionBinding, ModelService, ModuleBuildContext, ModuleCatalog, PreparedAssembly,
     },
     domain::ModelRef,
     process_adapters::{CatalogRead, ProcessComponentLauncher, ProcessExportConfig},
@@ -290,11 +289,7 @@ impl RuntimeRegistry {
         let cwd = plan.cwd();
         let addons = crate::core::agent_plugins::resolve(&config.addons, cwd);
         let context_providers = catalog.build_context_providers(cwd, &addons.skills)?;
-        let build_ctx = ModuleBuildContext {
-            config,
-            cwd,
-            context_providers: &context_providers,
-        };
+        let build_ctx = ModuleBuildContext { config, cwd };
         let hooks = catalog.build_hooks(&config.modules.hooks, &build_ctx)?;
         let model_config = config.selected_model_config()?;
         let model_service = model_config
@@ -377,10 +372,9 @@ impl RuntimeRegistry {
             tools = filter_tools(&tools, names)?;
         }
 
-        let policy_ctx = PolicyBuildContext { cwd };
         let policy: Arc<dyn ApprovalPolicy> =
             match plan.module_id(crate::domain::ModuleKind::Policy) {
-                Some(id) => catalog.build_policy(id, &policy_ctx)?,
+                Some(id) => catalog.build_policy(id, cwd)?,
                 None => Arc::new(DenyAllPolicy),
             };
         let workflow: Arc<dyn Workflow> = match plan.module_id(crate::domain::ModuleKind::Workflow)
@@ -392,7 +386,7 @@ impl RuntimeRegistry {
             Some(service) => Some(service),
             None => plan
                 .module_id(crate::domain::ModuleKind::SessionStorage)
-                .map(|id| catalog.build_session_storage(id, &build_ctx))
+                .map(|id| catalog.build_storage(id, cwd))
                 .transpose()?,
         };
         // Bootstrap validates every process tool and records its inventory,

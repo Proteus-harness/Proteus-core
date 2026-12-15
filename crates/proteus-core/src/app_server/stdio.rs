@@ -188,18 +188,6 @@ pub async fn run_stdio_app_server(
                     }
                 }
             }
-            StdioRequest::CommandCatalog { .. }
-            | StdioRequest::EditQueuedMessage { .. }
-            | StdioRequest::ClearHistory { .. }
-            | StdioRequest::UsageSummary { .. }
-            | StdioRequest::HistorySummary { .. }
-            | StdioRequest::SetModel { .. }
-            | StdioRequest::SetReasoningEffort { .. }
-            | StdioRequest::SetReasoningEnabled { .. }
-            | StdioRequest::ConfigSummary { .. } => {
-                let result = server.dispatch_command(request).await;
-                send_stdio_response(&output_tx, id, result).await;
-            }
             StdioRequest::ExecuteCommand { .. } | StdioRequest::Remember { .. } => {
                 let server = server.clone();
                 let tx = output_tx.clone();
@@ -334,6 +322,10 @@ pub async fn run_stdio_app_server(
                 server.shutdown().await;
                 send_stdio_response(&output_tx, id, Ok(None)).await;
                 break;
+            }
+            command => {
+                let result = server.dispatch_command(command).await;
+                send_stdio_response(&output_tx, id, result).await;
             }
         }
     }

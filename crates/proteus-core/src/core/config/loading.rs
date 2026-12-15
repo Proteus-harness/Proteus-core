@@ -143,7 +143,7 @@ impl AppConfig {
         let mut inputs = ConfigInputs::default();
         for include in includes {
             let included = load_config_path_value(
-                &resolve_config_include(base_dir, include),
+                &expand_user_path_from(Some(base_dir), include),
                 &mut BTreeSet::new(),
                 &mut inputs,
             )?;
@@ -349,12 +349,7 @@ impl AppConfig {
                 (None, None) => bail!("instructions entry must set text or file"),
                 (Some(_), None) => {}
                 (None, Some(file)) => {
-                    let mut path = expand_user_path(file);
-                    if path.is_relative()
-                        && let Some(base_dir) = base_dir
-                    {
-                        path = base_dir.join(path);
-                    }
+                    let path = expand_user_path_from(base_dir, file.as_path());
                     inputs.observe(&path);
                     let text = tokio::fs::read_to_string(&path).await.with_context(|| {
                         format!("failed to read instructions file {}", path.display())
@@ -504,7 +499,7 @@ fn merge_config_file_value(
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut merged = Value::Object(Map::new());
     for include in includes {
-        let include_path = resolve_config_include(base_dir, include);
+        let include_path = expand_user_path_from(Some(base_dir), include);
         let include_value = load_config_path_value(&include_path, stack, inputs)
             .with_context(|| format!("failed to include config {}", include_path.display()))?;
         merge_config_value(&mut merged, include_value);
@@ -530,15 +525,6 @@ fn take_config_includes(value: &mut Value) -> Result<Vec<PathBuf>> {
             })
             .collect(),
         other => bail!("config include must be a string or array of strings, got {other}"),
-    }
-}
-
-fn resolve_config_include(base_dir: &Path, include: PathBuf) -> PathBuf {
-    let include = expand_user_path_with_home(include, env::var_os("HOME").as_deref());
-    if include.is_absolute() {
-        include
-    } else {
-        base_dir.join(include)
     }
 }
 
@@ -658,6 +644,18 @@ fn merge_config_value(base: &mut Value, overlay: Value) {
 
 pub fn expand_user_path(path: impl AsRef<Path>) -> PathBuf {
     expand_user_path_with_home(path.as_ref(), env::var_os("HOME").as_deref())
+}
+
+/// Expand a user path relative to its source base without reading the filesystem.
+pub(in crate::core) fn expand_user_path_from(
+    base: Option<&Path>,
+    path: impl AsRef<Path> + Into<PathBuf>,
+) -> PathBuf {
+    let path = expand_user_path_with_home(path, env::var_os("HOME").as_deref());
+    match base {
+        Some(base) if path.is_relative() => base.join(path),
+        _ => path,
+    }
 }
 
 pub(super) fn expand_user_path_with_home(

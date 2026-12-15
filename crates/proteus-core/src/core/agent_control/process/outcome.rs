@@ -1,13 +1,29 @@
 //! Helpers for process-peer terminal results.
 
-use crate::contracts::AgentLifecycleStatus;
+use crate::{
+    contracts::AgentLifecycleStatus,
+    domain::{Event, ThreadId},
+};
 
-/// Canonical snake_case label для `Event::SubagentFinished`.
-pub(super) fn status_label(status: AgentLifecycleStatus) -> String {
-    serde_json::to_value(status)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_else(|| format!("{status:?}"))
+pub(super) fn finished_event(
+    role: String,
+    status: AgentLifecycleStatus,
+    iterations: u32,
+    child_thread_id: ThreadId,
+) -> Event {
+    Event::SubagentFinished {
+        role,
+        status: status_label(status),
+        iterations,
+        child_thread_id,
+    }
+}
+
+fn status_label(status: AgentLifecycleStatus) -> String {
+    match serde_json::to_value(status) {
+        Ok(serde_json::Value::String(label)) => label,
+        _ => format!("{status:?}"),
+    }
 }
 
 #[cfg(test)]

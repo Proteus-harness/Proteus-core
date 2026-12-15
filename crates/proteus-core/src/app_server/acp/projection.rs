@@ -1,9 +1,15 @@
 //! Append-only ACP projection of one canonical root turn.
 use super::super::text_delta::{OverlapError, matching_overlap};
-use crate::domain::{Event, EventEnvelope, MessageId, SessionId as RuntimeSessionId, ThreadId};
+use crate::app_server::AppServerEvent;
+#[cfg(test)]
+use crate::domain::EventEnvelope;
+use crate::domain::{Event, MessageId, SessionId as RuntimeSessionId, ThreadId};
 use Channel::{Answer, Thought};
 use agent_client_protocol::{Result, schema::v1::*};
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 enum Channel {
     Answer,
@@ -33,18 +39,26 @@ impl Projection {
 
     pub(super) fn event(
         &mut self,
-        envelope: EventEnvelope,
+        event: Arc<AppServerEvent>,
         mut emit: impl FnMut(SessionUpdate) -> Result<()>,
     ) -> Result<()> {
+        // Check the borrowed envelope before taking ownership of a shared payload.
+        let AppServerEvent::Runtime { envelope } = event.as_ref() else {
+            return Ok(());
+        };
         if envelope.session_id != self.session {
             return Ok(());
         }
-        if matches!(envelope.event, Event::TurnStarted { .. }) && self.root.is_none() {
-            self.root = Some(envelope.thread_id);
+        if matches!(envelope.event, Event::TurnStarted { .. }) {
+            self.root.get_or_insert(envelope.thread_id);
+            return Ok(());
         }
         if self.root != Some(envelope.thread_id) {
             return Ok(());
         }
+        let AppServerEvent::Runtime { envelope } = Arc::unwrap_or_clone(event) else {
+            unreachable!("matched runtime event");
+        };
         let update = match envelope.event {
             Event::AssistantTextDelta {
                 message_id,
@@ -115,7 +129,10 @@ impl Projection {
     #[cfg(test)]
     pub(super) fn collect_event(&mut self, envelope: EventEnvelope) -> Result<Vec<SessionUpdate>> {
         let mut updates = Vec::new();
-        self.event(envelope, |update| {
+        let event = Arc::new(AppServerEvent::Runtime {
+            envelope: Box::new(envelope),
+        });
+        self.event(event, |update| {
             updates.push(update);
             Ok(())
         })?;

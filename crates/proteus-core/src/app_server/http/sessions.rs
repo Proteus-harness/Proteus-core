@@ -62,9 +62,9 @@ pub(super) async fn session_summaries(
             let session_key = canonical_session_key(&summary.session_dir);
             if let Some((key, server)) = live.get_key_value(session_key.as_ref()) {
                 matched_live.insert(key);
-                summary.activity = Some(state.activity_for_server(server).await);
+                summary.activity = Some(server.current_session_activity().await);
                 if display_only && summary.message_count == 0 {
-                    let (count, preview) = resident_session_summary(server);
+                    let (count, preview) = server.events.resident_catalog_summary();
                     summary.message_count = count;
                     summary.preview = preview;
                 }
@@ -92,7 +92,7 @@ pub(super) async fn session_summaries(
         if server.fresh_http_session && !server.events.has_resident_transcript_rows() {
             continue;
         }
-        let activity = state.activity_for_server(server).await;
+        let activity = server.current_session_activity().await;
         summaries.push(known_session_summary(server, store, activity, display_only).await?);
     }
     summaries.sort_by(|left, right| {
@@ -104,10 +104,6 @@ pub(super) async fn session_summaries(
     Ok(summaries)
 }
 
-fn resident_session_summary(server: &AppServerHandle) -> (usize, Option<String>) {
-    server.events.resident_catalog_summary().unwrap_or_default()
-}
-
 async fn known_session_summary(
     server: &AppServerHandle,
     store: &SessionStore,
@@ -115,7 +111,7 @@ async fn known_session_summary(
     display_only: bool,
 ) -> Result<AppSessionSummary> {
     let (message_count, preview) = if display_only {
-        resident_session_summary(server)
+        server.events.resident_catalog_summary()
     } else {
         server.transcript_summary().await?
     };
@@ -221,7 +217,7 @@ pub(super) async fn context_response(
                 server.context_usage_snapshot().await?,
             ));
         }
-        let activity = state.activity_for_server(&server).await;
+        let activity = server.current_session_activity().await;
         return Ok(json_response(
             StatusCode::OK,
             &server.context_map_snapshot(Some(activity)).await?,

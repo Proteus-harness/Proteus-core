@@ -22,6 +22,7 @@ use crate::{
 
 use super::{
     agent_control::{TASK_TOOL, calls_are_parallel_eligible, owns_tool_source},
+    context_preparation::RuntimeContextPreparation,
     model_call_scope::with_model_call_origin,
 };
 
@@ -164,17 +165,6 @@ impl WorkflowHostRuntime {
             !self.model_streams.is_active().await,
             "context preparation requires a closed model stream"
         );
-        let preparation: std::sync::Arc<dyn ContextPreparation> = match &self.ctx {
-            WorkflowInvocationContext::Agent(ctx) => ctx.context_preparation.clone(),
-            WorkflowInvocationContext::Execution(ctx) => {
-                std::sync::Arc::new(super::context_preparation::RuntimeContextPreparation::new(
-                    ctx.execution.clone(),
-                    self.attribution(),
-                    self.cwd.clone(),
-                    None,
-                ))
-            }
-        };
         self.run_active(async {
             let report = if let WorkflowInvocationContext::Agent(ctx) = &self.ctx {
                 let reason = input.reason.clone();
@@ -191,7 +181,21 @@ impl WorkflowHostRuntime {
             } else {
                 None
             };
-            let result = preparation.prepare(input).await;
+            let result = match &self.ctx {
+                WorkflowInvocationContext::Agent(ctx) => {
+                    ctx.context_preparation.prepare(input).await
+                }
+                WorkflowInvocationContext::Execution(ctx) => {
+                    RuntimeContextPreparation::new(
+                        ctx.execution.clone(),
+                        self.attribution(),
+                        self.cwd.clone(),
+                        None,
+                    )
+                    .prepare(input)
+                    .await
+                }
+            };
             if let Some((ctx, reason, input_messages, token_estimate)) = report {
                 let event = match &result {
                     Ok(result) => Event::HistoryCompactionCompleted {

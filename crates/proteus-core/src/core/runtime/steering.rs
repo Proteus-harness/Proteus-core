@@ -483,8 +483,11 @@ impl SteeringModel {
         }
     }
 
-    pub(crate) async fn delivery_records(&self) -> SteeringDeliveries {
-        self.deliveries.lock().await.clone()
+    pub(super) async fn delivery_records(model: Option<&Self>) -> SteeringDeliveries {
+        match model {
+            Some(model) => model.deliveries.lock().await.clone(),
+            None => SteeringDeliveries::default(),
+        }
     }
 
     async fn prepare_request(

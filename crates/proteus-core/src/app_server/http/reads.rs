@@ -132,7 +132,7 @@ async fn read(state: &HttpAppState, path: &str, query: Option<&str>) -> Result<H
                         }
                         _ => CatalogScope::All,
                     };
-                    let summary = config_summary_with_activity(state, &server, scope).await;
+                    let summary = config_summary_with_activity(&server, scope).await;
                     json_response(StatusCode::OK, &summary)
                 }
                 View::Builder => {

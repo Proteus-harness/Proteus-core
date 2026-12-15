@@ -167,12 +167,7 @@ pub(super) async fn persist_config_builder_with_components(
         super::models::changed_roles(config, baseline.as_ref()),
     )?;
     super::behaviors::toml(&mut doc, &config.modes, baseline.as_ref().map(|b| &b.modes))?;
-    if doc
-        .get("permissions")
-        .is_none_or(|item| !item.is_table_like())
-    {
-        doc["permissions"] = toml_edit::table();
-    }
+    toml_fields::ensure_table_shape(&mut doc, "permissions");
     doc["permissions"]["mode"] = toml_edit::value(permission_mode_str(config.permissions.mode));
 
     // Keep authored filters in their original table. Copying resolved
@@ -199,12 +194,7 @@ pub(super) async fn persist_config_builder_with_components(
 
     doc["modules"]["hooks"] = toml_fields::string_array(&config.modules.hooks);
 
-    if doc
-        .get("agent_control")
-        .is_none_or(|item| !item.is_table_like())
-    {
-        doc["agent_control"] = toml_edit::table();
-    }
+    toml_fields::ensure_table_shape(&mut doc, "agent_control");
     doc["agent_control"]["surface"] = toml_edit::value(config.agent_control.surface.as_str());
 
     let mut module_config_doc = module_config_toml_document(&config.module_config)?;
@@ -242,9 +232,7 @@ pub(super) async fn persist_config_builder_with_components(
         .remove("module_config")
         .unwrap_or_else(toml_edit::table);
 
-    if doc.get("tools").is_none_or(|item| !item.is_table_like()) {
-        doc["tools"] = toml_edit::table();
-    }
+    toml_fields::ensure_table_shape(&mut doc, "tools");
     doc["tools"]["enabled"] = toml_fields::string_array(&config.tools.enabled);
 
     #[derive(serde::Serialize)]

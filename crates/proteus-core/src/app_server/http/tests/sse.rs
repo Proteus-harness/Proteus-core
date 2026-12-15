@@ -43,7 +43,7 @@ async fn activity_subscribers_share_the_same_event_bytes() {
     let expected = encode_sse_output(&StdioOutput::Event {
         event: Box::new(AppServerEvent::SessionActivityUpdated {
             session_dir: server.session_dir_path().unwrap(),
-            activity: state.activity_for_server(&server).await,
+            activity: server.current_session_activity().await,
         }),
     });
     assert_eq!(encodes.get(), 1);
@@ -69,7 +69,7 @@ async fn activity_uses_the_registered_directory_for_equivalent_ordinary_paths() 
     let expected = encode_sse_output(&StdioOutput::Event {
         event: Box::new(AppServerEvent::SessionActivityUpdated {
             session_dir: session_dir.clone(),
-            activity: state.activity_for_server(&server).await,
+            activity: server.current_session_activity().await,
         }),
     });
     for dir in [session_dir.clone(), session_dir.join(".")] {

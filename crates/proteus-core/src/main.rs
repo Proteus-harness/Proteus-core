@@ -47,7 +47,7 @@ use cli_doctor::{
 #[cfg(test)]
 use cli_init::{
     INIT_CONFIG_FILE, InitProfile, init_config_path_from_arg, init_destination_path,
-    mixed_config_files_warning, parse_init_command, single_config_file_for_warning,
+    mixed_config_files_warning, single_config_file_for_warning,
 };
 #[cfg(test)]
 use proteus_contracts::domain::ToolSafety;

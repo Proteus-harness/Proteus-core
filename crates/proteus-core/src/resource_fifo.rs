@@ -136,14 +136,10 @@ impl<T, E> Fifo<T, E> {
             _ = self.closing.cancelled() => return Err(FifoError::Closed),
             item = stream.items.recv() => item,
         };
-        let Some(item) = item else {
-            active.take();
-            return Err(FifoError::MissingOutcome);
-        };
-        if item.frame.is_end() {
+        if item.as_ref().is_none_or(|item| item.frame.is_end()) {
             active.take();
         }
-        Ok(item.frame)
+        item.map(|item| item.frame).ok_or(FifoError::MissingOutcome)
     }
 
     pub(super) async fn close(&self) -> bool {
