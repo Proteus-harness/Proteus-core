@@ -442,7 +442,7 @@ impl RemoteSessionStore {
         // and context counts across the live snapshot check.
         let (source, summary) =
             cache::header_for_append(self).map(|header| (header.source, header.context_summary))?;
-        (RemoteCacheSource::read(self)? == source).then_some(summary)
+        source.display_is_current(self).then_some(summary)
     }
 
     pub(crate) fn saved_transcript_page(

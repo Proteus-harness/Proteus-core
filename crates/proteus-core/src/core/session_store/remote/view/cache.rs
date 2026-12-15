@@ -59,6 +59,32 @@ impl RemoteCacheSource {
             && self.snapshot.content_sha256 == snapshot.content_sha256
     }
 
+    // Display checks cannot supply a snapshot handle for execution or writes.
+    fn confirmed_display(&self, store: &RemoteSessionStore) -> bool {
+        if !store.service.supports_display_tail() {
+            return false;
+        }
+        let request = Request::ReadDisplayTail {
+            session: store.descriptor.session.clone(),
+            source: Some(self.snapshot.clone()),
+        };
+        let Ok(response) = store.request(request.clone()) else {
+            return false;
+        };
+        request.validate_response(&response).is_ok()
+            && matches!(
+                response,
+                Response::DisplayTail {
+                    source_matches: true,
+                    ..
+                }
+            )
+    }
+
+    pub(super) fn display_is_current(&self, store: &RemoteSessionStore) -> bool {
+        self.confirmed_display(store) || Self::read(store).as_ref() == Some(self)
+    }
+
     pub(crate) fn read(store: &RemoteSessionStore) -> Option<Self> {
         Self::try_read(store).ok()
     }
@@ -392,7 +418,7 @@ pub(super) fn fresh_header(store: &RemoteSessionStore) -> Option<Header> {
 
 fn fresh_checked_header(store: &RemoteSessionStore) -> Option<CheckedHeader> {
     let checked = CheckedHeader::read(store, HEAD)?;
-    (RemoteCacheSource::read(store).as_ref() == Some(&checked.0.source)).then_some(checked)
+    (checked.0.source.display_is_current(store)).then_some(checked)
 }
 
 pub(super) fn publish<U: Borrow<SessionUsageSnapshot> + Serialize>(
@@ -441,7 +467,7 @@ fn confirm_cached_read<U>(
     message_count: usize,
 ) -> bool {
     SessionReadModel::matches_parts(store, &header.summary, usage_session_id, message_count)
-        && RemoteCacheSource::read(store).as_ref() == Some(&header.source)
+        && header.source.display_is_current(store)
 }
 
 fn read_conversation<U>(
@@ -614,7 +640,7 @@ pub(super) fn load_published_view(
     }
     let (_, view) = read_saved_view(store, checked)?;
     // Verify the journal only after reading all pages for this view.
-    (RemoteCacheSource::read(store).as_ref() == Some(expected)).then_some(view)
+    (expected.display_is_current(store)).then_some(view)
 }
 
 pub(super) fn load_startup_view(
@@ -623,7 +649,7 @@ pub(super) fn load_startup_view(
     let (source, view) = read_saved_startup_view(store)?;
     // Check after reading the tail: the journal can advance while the cache
     // pages are loading. Resume must never start at a known-older revision.
-    (RemoteCacheSource::read(store).as_ref() == Some(&source)).then_some((source, view))
+    (source.display_is_current(store)).then_some((source, view))
 }
 
 pub(super) fn read_saved_startup_view(
@@ -673,6 +699,9 @@ pub(super) fn transcript_page(
     // AFTER the read: an earlier probe adds no proof to a successful final check.
     let source = head.0.source.clone();
     let page = page_from_header(store, head, window, None);
+    if page.is_some() && source.confirmed_display(store) {
+        return page;
+    }
     let current = RemoteCacheSource::read(store)?;
     if source == current {
         return page;
@@ -1152,7 +1181,7 @@ pub(super) fn tool_state(store: &RemoteSessionStore, name: &str) -> Option<AppLa
         },
         None => None,
     };
-    (RemoteCacheSource::read(store).as_ref() == Some(&header.source)).then(|| {
+    (header.source.display_is_current(store)).then(|| {
         Some(AppLatestToolState {
             revision: header.source.revision()?,
             tool,

@@ -33,6 +33,7 @@ pub(super) struct State {
     pub(super) fail_head: bool,
     pub(super) append_on_cache_read: Option<String>,
     pub(super) handles: u64,
+    pub(super) display_tail: bool,
 }
 
 pub(super) struct Backend(pub(super) Mutex<State>);
@@ -60,6 +61,7 @@ impl Backend {
             cache_reads: vec![],
             record_reads: 0,
             handles: 0,
+            display_tail: false,
             fail_head: false,
             append_on_cache_read: None,
         })));
@@ -122,6 +124,9 @@ fn current(state: &State, source: &StorageSnapshot) -> bool {
 
 #[async_trait]
 impl SessionStorage for Backend {
+    fn supports_display_tail(&self) -> bool {
+        self.0.lock().unwrap().display_tail
+    }
     async fn execute(&self, request: Request) -> Result<Response> {
         self.execute_blocking(request)
     }
@@ -134,6 +139,10 @@ impl SessionStorage for Backend {
                     descriptor: state.descriptor.clone(),
                 })
             }
+            Request::ReadDisplayTail { source, .. } => Ok(Response::DisplayTail {
+                source_matches: source.is_some_and(|s| current(&state, &s)),
+                records: vec![],
+            }),
             Request::OpenSnapshot { .. } => Ok(Response::Snapshot {
                 snapshot: snapshot(&mut state),
             }),

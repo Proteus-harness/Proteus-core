@@ -26,6 +26,8 @@ pub(crate) struct PreparedSession {
 enum PreparedHistory {
     Validated(RemoteValidatedRead),
     Cached(RemoteCacheSource, SessionReadView),
+    // The storage module checked the source after reading the saved page.
+    Confirmed(SessionReadView),
     Preview(
         Vec<JournalRecord>,
         Option<Box<(RemoteCacheSource, SessionReadView)>>,
@@ -69,7 +71,7 @@ impl PreparedSession {
                 bail!("storage returned an unexpected display tail response");
             };
             let history = match cached {
-                Some((source, view)) if source_matches => PreparedHistory::Cached(source, view),
+                Some((_, view)) if source_matches => PreparedHistory::Confirmed(view),
                 candidate => PreparedHistory::Preview(records, candidate.map(Box::new)),
             };
             return Ok(Self { store, history });
@@ -101,7 +103,9 @@ impl PreparedSession {
     pub(crate) fn message_count(&self) -> usize {
         match &self.history {
             PreparedHistory::Validated(read) => read.history().len(),
-            PreparedHistory::Cached(_, view) => view.summary.message_count,
+            PreparedHistory::Cached(_, view) | PreparedHistory::Confirmed(view) => {
+                view.summary.message_count
+            }
             PreparedHistory::Preview(records, _) => preview_history_hint(records).0,
         }
     }
@@ -153,6 +157,9 @@ impl PreparedSession {
                 self.store.project_startup_view(read, true, true, render)?,
                 None,
             ),
+            // The runtime still validates canonical history under its writer
+            // lease before executing the next turn.
+            PreparedHistory::Confirmed(view) => (view, None),
             PreparedHistory::Cached(source, view) => (view, Some(DisplayRestore::Cached(source))),
             PreparedHistory::Preview(records, candidate) => {
                 let (count, revision) = preview_history_hint(&records);

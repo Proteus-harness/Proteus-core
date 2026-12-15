@@ -741,3 +741,24 @@ fn named_turns_cover_unloaded_pages_and_reuse_the_compact_index() {
     assert_eq!(store.saved_transcript_turns(&first.revision), Some(turns));
     assert!(store.saved_transcript_turns(&"a".repeat(64)).is_none());
 }
+
+#[test]
+fn confirmed_http_reopen_and_latest_page_do_not_open_history_snapshots() {
+    use super::super::prepared::PreparedSession;
+    let (backend, store) = Backend::store();
+    backend.append(65);
+    store.project_read_model(full).unwrap();
+    backend.0.lock().unwrap().display_tail = true;
+    let handles = backend.0.lock().unwrap().handles;
+    let prepared =
+        PreparedSession::from_dir_for_http(backend.clone(), store.session_dir().to_owned())
+            .unwrap();
+    let (_, view, restore) = prepared.into_display_view(full).unwrap();
+    assert!(restore.is_none());
+    assert_eq!(view.transcript.len(), 50);
+    assert!(cache::transcript_page(&store, None.into(), None, false).is_some());
+    assert!(cache::fresh_header(&store).is_some());
+    assert_eq!(backend.0.lock().unwrap().handles, handles);
+    backend.append(1);
+    assert!(cache::transcript_page(&store, None.into(), None, false).is_none());
+}
