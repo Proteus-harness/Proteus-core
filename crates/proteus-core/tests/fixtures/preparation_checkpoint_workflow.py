@@ -33,6 +33,15 @@ def invoke(context, method, params):
     mode = params["task"]["text"]
     if mode == "seed":
         return success("seeded", [message("OLD ASSISTANT")])
+    if mode == "repeat":
+        rows = [message("first")]
+        first = checkpoint(context, None, rows, [], None)
+        if checkpoint(context, None, rows, [], None) != first:
+            raise ProtocolError("exact repeat changed the acknowledged checkpoint")
+        rows.append(message("second"))
+        if checkpoint(context, None, rows, [], None)["revision"] <= first["revision"]:
+            raise ProtocolError("new content did not advance the checkpoint")
+        return success("accepted", rows)
     proposal = prepare(context, history)
     target = proposal["target"]
     if target is None:

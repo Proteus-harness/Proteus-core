@@ -100,6 +100,24 @@ fn preparation_probe_config() -> AppConfig {
 }
 
 #[tokio::test]
+async fn terminal_repeat_preserves_revision_until_history_changes() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config_path = workspace.path().join("config.toml");
+    let runtime = AgentRuntime::builder(preparation_probe_config(), workspace.path().into())
+        .with_config_path(Some(config_path.as_path()))
+        .build_async()
+        .await
+        .unwrap();
+    assert_eq!(runtime.run("repeat".into()).await.unwrap().text, "accepted");
+    let history = runtime.history().await.unwrap();
+    let session = runtime.session_dir().unwrap().to_owned();
+    drop(runtime);
+    let store =
+        SessionStore::open(session_storage_fixture::storage(Path::new(".")), session).unwrap();
+    assert_eq!(store.load_messages().unwrap(), history);
+}
+
+#[tokio::test]
 async fn preparation_checkpoint_rejects_stale_revision_and_unbound_tool_does_not_advance_it() {
     for persist in [false, true] {
         let workspace = tempfile::tempdir().unwrap();
