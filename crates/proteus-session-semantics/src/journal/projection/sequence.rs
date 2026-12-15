@@ -1,6 +1,48 @@
 //! Identical envelope/order checks for collected projections and streaming recovery.
 use super::*;
 
+/// A read-only check for journals made entirely of appends and replacements.
+/// A checkpoint or tool result can refer back to the actual messages, so this
+/// validator deliberately cannot become a writable or resumable projection.
+pub struct HistoryBatchValidator {
+    session: SessionId,
+    next_seq: Option<u64>,
+    state: JournalValidationState,
+}
+
+impl HistoryBatchValidator {
+    pub fn new(session: SessionId) -> Self {
+        Self {
+            session,
+            next_seq: Some(1),
+            state: JournalValidationState::default(),
+        }
+    }
+
+    /// Return the validated history revision. Discard the validator on error.
+    pub fn apply(&mut self, record: JournalRecord) -> Result<u64> {
+        let Some(mut next) = self.next_seq.take() else {
+            bail!("history batch validation already failed");
+        };
+        if !matches!(&record.entry, JournalEntry::HistoryMutated(m)
+            if matches!(m.mutation, HistoryMutationKind::Append | HistoryMutationKind::Replace))
+        {
+            bail!("expected a journal of history appends and replacements");
+        }
+        self.state
+            .apply_sequenced_for_read(self.session, record, &mut next, |_| {})?;
+        // The owned mutation path always builds or updates the complete active
+        // ID index. It and the lifetime part identities survive payload release.
+        debug_assert!(self.state.active_ids.is_some());
+        self.state.history = Arc::default();
+        self.next_seq = Some(next);
+        Ok(self.state.history_revision())
+    }
+}
+
+#[cfg(test)]
+mod batches;
+
 impl JournalValidationState {
     pub fn apply_sequenced(
         &mut self,

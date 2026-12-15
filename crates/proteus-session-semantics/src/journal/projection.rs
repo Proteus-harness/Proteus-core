@@ -7,6 +7,7 @@ mod part_identity;
 #[cfg(test)]
 mod retention_tests;
 mod sequence;
+pub use sequence::HistoryBatchValidator;
 mod shared_blocks;
 mod subagent;
 mod suspended;
