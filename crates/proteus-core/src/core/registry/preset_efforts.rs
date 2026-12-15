@@ -39,23 +39,23 @@ impl PresetEfforts {
         catalog: &ModelCatalog,
     ) -> Option<&HashMap<String, Vec<String>>> {
         let levels = self.0.get(provider)?;
-        if catalog
-            .models
-            .iter()
-            .any(|row| !row.reasoning_efforts.is_empty() || row.default_reasoning_effort.is_some())
-        {
-            return None;
-        }
         catalog
             .models
             .iter()
-            .any(|row| levels.contains_key(&row.id))
+            .any(|row| {
+                row.reasoning_efforts.is_empty()
+                    && row.default_reasoning_effort.is_none()
+                    && levels.contains_key(&row.id)
+            })
             .then_some(levels)
     }
 
     fn merge(levels: &HashMap<String, Vec<String>>, catalog: &mut ModelCatalog) {
         for row in &mut catalog.models {
-            if let Some(values) = levels.get(&row.id) {
+            if row.reasoning_efforts.is_empty()
+                && row.default_reasoning_effort.is_none()
+                && let Some(values) = levels.get(&row.id)
+            {
                 row.reasoning_efforts.clone_from(values);
             }
         }

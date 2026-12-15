@@ -1024,6 +1024,41 @@ async fn scoped_model_admission_accepts_equal_republish_but_rejects_changed_prof
 }
 
 #[tokio::test]
+async fn mixed_catalog_keeps_preset_choices_only_for_missing_levels() {
+    use proteus_contracts::app_protocol::config::ConfigSummary;
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut baseline = config();
+    baseline
+        .providers
+        .get_mut("cheap")
+        .unwrap()
+        .reasoning_efforts = vec!["medium".into(), "high".into(), "max".into()];
+    let entry = &mut baseline
+        .module_config
+        .get_mut("model")
+        .unwrap()
+        .get_mut("second")
+        .unwrap()["catalog"]["models"][0];
+    entry["reasoning_efforts"] = json!([]);
+    entry["default_reasoning_effort"] = serde_json::Value::Null;
+    let server = launch(baseline, root.path(), cwd.path()).await;
+    let full: ConfigSummary = serde_json::from_value(server.config_summary().await).unwrap();
+    let choices = |id: &str| {
+        &full
+            .model_options
+            .iter()
+            .find(|row| row.name == id)
+            .unwrap()
+            .reasoning_efforts
+    };
+    assert_eq!(choices("second-default"), &["medium", "high", "max"]);
+    assert_eq!(choices("second-other"), &["low", "high"]);
+    assert_eq!(choices("first-default"), &["low", "high"]);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn id_only_provider_keeps_the_configured_effort_when_selected_from_the_picker() {
     use proteus_contracts::app_protocol::config::ConfigSummary;
     let root = tempfile::tempdir().unwrap();
