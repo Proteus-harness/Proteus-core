@@ -228,13 +228,15 @@ pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     result.with_context(|| format!("persist selection {}", path.display()))
 }
 
-async fn persist_pair(
+/// Write the session preference first. On ordinary publication failure,
+/// restore its exact previous value only while our write still owns the etag.
+/// The caller owns locking, cancellation and the second publication itself.
+pub(super) async fn persist_then<Fut: Future<Output = Result<()>>>(
     store: &crate::core::SessionStore,
-    last: PathBuf,
-    selection: Selection,
     key: &'static str,
     value: serde_json::Value,
-    remember_effort: bool,
+    label: &'static str,
+    publish: impl FnOnce() -> Fut,
 ) -> Result<()> {
     let previous = store.read_metadata_document(key).await?;
     let written = store
@@ -244,15 +246,8 @@ async fn persist_pair(
             Some(value),
         )
         .await?
-        .context("session selection write did not return a document")?;
-    // Global last-used preferences are app-owned. On ordinary failure restore
-    // the exact session value only if our own write still owns its version.
-    if let Err(error) =
-        tokio::task::spawn_blocking(move || update_profile(&last, selection, remember_effort))
-            .await
-            .context("last-used selection writer failed")
-            .and_then(|result| result)
-    {
+        .with_context(|| format!("{label} write did not return a document"))?;
+    if let Err(error) = publish().await {
         let rollback = store
             .compare_exchange_metadata(
                 key.to_owned(),
@@ -262,9 +257,9 @@ async fn persist_pair(
             .await;
         return match rollback {
             Ok(_) => Err(error),
-            Err(rollback) => Err(error.context(format!(
-                "session selection rollback also failed: {rollback:#}"
-            ))),
+            Err(rollback) => {
+                Err(error.context(format!("{label} rollback also failed: {rollback:#}")))
+            }
         };
     }
     Ok(())
@@ -351,7 +346,7 @@ pub(super) async fn profile_effort(
 pub(super) enum SelectionUpdate {
     Model {
         model: String,
-        expected_provider: Option<String>,
+        scope: crate::core::ModelNameScope,
     },
     ReasoningEnabled(bool),
     ReasoningEffort(Option<String>),
@@ -369,10 +364,7 @@ impl super::AppServerHandle {
         tokio::spawn(async move {
             let mut transition = server.settings_transition.lock().await;
             match update {
-                SelectionUpdate::Model {
-                    model,
-                    expected_provider,
-                } => {
+                SelectionUpdate::Model { model, scope } => {
                     let (_, previous, reasoning, _) = server.runtime.configuration_view().await;
                     let target = previous
                         .as_ref()
@@ -392,7 +384,7 @@ impl super::AppServerHandle {
                         .runtime
                         .set_model_name_with_commit(
                             model,
-                            expected_provider.as_deref(),
+                            scope,
                             preferred.as_ref(),
                             |config, model, reasoning| {
                                 server.persist_selection(config, model, reasoning, false)
@@ -496,7 +488,14 @@ impl super::AppServerHandle {
                 let session = store.session_dir().join(FILE);
                 tokio::task::spawn_blocking(move || tests::pause_persistence(&session)).await?;
             }
-            persist_pair(&store, last, selection, key, value, remember_effort).await
+            persist_then(&store, key, value, "session selection", || async move {
+                tokio::task::spawn_blocking(move || {
+                    update_profile(&last, selection, remember_effort)
+                })
+                .await
+                .context("last-used selection writer failed")?
+            })
+            .await
         })
         .await
         .context("selection persistence task failed")?

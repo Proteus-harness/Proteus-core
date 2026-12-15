@@ -188,7 +188,15 @@ pub async fn run_stdio_app_server(
                     }
                 }
             }
-            StdioRequest::CommandCatalog { .. } => {
+            StdioRequest::CommandCatalog { .. }
+            | StdioRequest::EditQueuedMessage { .. }
+            | StdioRequest::ClearHistory { .. }
+            | StdioRequest::UsageSummary { .. }
+            | StdioRequest::HistorySummary { .. }
+            | StdioRequest::SetModel { .. }
+            | StdioRequest::SetReasoningEffort { .. }
+            | StdioRequest::SetReasoningEnabled { .. }
+            | StdioRequest::ConfigSummary { .. } => {
                 let result = server.dispatch_command(request).await;
                 send_stdio_response(&output_tx, id, result).await;
             }
@@ -246,19 +254,6 @@ pub async fn run_stdio_app_server(
                     Err(error) => send_stdio_response(&output_tx, id, Err(error)).await,
                 }
             }
-            StdioRequest::EditQueuedMessage {
-                message_id, text, ..
-            } => {
-                send_stdio_response(
-                    &output_tx,
-                    id,
-                    server
-                        .edit_queued_user_message(message_id, text)
-                        .await
-                        .map(|_| None),
-                )
-                .await;
-            }
             StdioRequest::DeleteQueuedMessage { message_id, .. } => {
                 send_stdio_response(
                     &output_tx,
@@ -269,18 +264,6 @@ pub async fn run_stdio_app_server(
                         .map(|_| None),
                 )
                 .await;
-            }
-            StdioRequest::ClearHistory { .. } => {
-                send_stdio_response(&output_tx, id, server.clear_history().await.map(|_| None))
-                    .await;
-            }
-            StdioRequest::UsageSummary { .. } => {
-                let result = server.usage_snapshot().await.and_then(to_payload);
-                send_stdio_response(&output_tx, id, result).await;
-            }
-            StdioRequest::HistorySummary { .. } => {
-                let result = to_payload(server.history_summary().await);
-                send_stdio_response(&output_tx, id, result).await;
             }
             StdioRequest::Approval {
                 approval_id,
@@ -325,19 +308,6 @@ pub async fn run_stdio_app_server(
                     .map(|()| Some(serde_json::json!({ "mode": mode })));
                 send_stdio_response(&output_tx, id, result).await;
             }
-            StdioRequest::SetModel { model, .. } => {
-                let result = server.set_model_with_summary(model).await.map(Some);
-                send_stdio_response(&output_tx, id, result).await;
-            }
-            StdioRequest::SetReasoningEffort { effort, .. } => {
-                let result = server.set_reasoning_effort(effort.clone()).await;
-                send_stdio_response(
-                    &output_tx,
-                    id,
-                    result.map(|_| Some(serde_json::json!({ "effort": effort }))),
-                )
-                .await;
-            }
             StdioRequest::SetModelConfiguration {
                 model,
                 reasoning,
@@ -354,18 +324,6 @@ pub async fn run_stdio_app_server(
                     ))
                 };
                 send_stdio_response(&output_tx, id, result.map(|_| None)).await;
-            }
-            StdioRequest::SetReasoningEnabled { enabled, .. } => {
-                let result = server.set_reasoning_enabled(enabled).await;
-                send_stdio_response(
-                    &output_tx,
-                    id,
-                    result.map(|_| Some(serde_json::json!({ "enabled": enabled }))),
-                )
-                .await;
-            }
-            StdioRequest::ConfigSummary { .. } => {
-                send_stdio_response(&output_tx, id, Ok(Some(server.config_summary().await))).await;
             }
             StdioRequest::ReloadTools { .. } => {
                 let result = server.reload_tools().await.and_then(to_payload);

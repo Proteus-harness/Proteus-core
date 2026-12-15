@@ -1,6 +1,10 @@
 use std::collections::BTreeMap;
 use toml_edit::{DocumentMut, InlineTable, Item, TableLike};
 
+pub(super) fn string_array(items: &[String]) -> Item {
+    toml_edit::value(items.iter().collect::<toml_edit::Array>())
+}
+
 // The previous value is about to be replaced; move its formatting rather than copying it.
 pub(super) fn assign(table: &mut dyn TableLike, key: &str, mut next: Item) {
     if let (Some(old), Some(next)) = (

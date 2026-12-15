@@ -93,12 +93,15 @@ def has_fixture_overrides(env):
 COMPILE_FLAGS = {"--no-run", "--offline", "--frozen", "--locked"}
 
 
-def core_lib_compile_scope(args):
-    """Admit only a literal Core library selection and plain compile flags."""
-    boundary = args.index("--") if "--" in args else len(args)
-    cargo_args = iter(args[:boundary])
+def compile_only(args, *, full, selected_test):
+    """Recognize only plain full/library builds or the proven config_profiles target."""
+    if args.count("--no-run") != 1:
+        return False
+    if selected_test == "config_profiles":
+        return True
+    cargo_args = iter(args)
     selection = set()
-    required = {"--package=proteus-core", "--lib"}
+    required = set() if full else {"--package=proteus-core", "--lib"}
     allowed = required | COMPILE_FLAGS
     for arg in cargo_args:
         if arg in ("-p", "--package"):
@@ -111,12 +114,6 @@ def core_lib_compile_scope(args):
     return required <= selection
 
 
-def compile_without_runtime_fixtures(args, env):
-    """Recognize the Cargo flag, not an argument forwarded to libtest."""
-    boundary = args.index("--") if "--" in args else len(args)
-    return args[:boundary].count("--no-run") == 1 and not has_fixture_overrides(env)
-
-
 def main(args):
     if not args or args == ["--help"]:
         print("Usage: scripts/test.py full [Cargo options]\n"
@@ -125,22 +122,13 @@ def main(args):
               "Use PROTEUS_MODULES_SOURCE or PROTEUS_TEST_REFERENCE_MODULE to override fixtures.")
         return 0 if args else 2
     full = args[0] == "full"
-    full_compile_flags = set(args[1:]) if full else set()
-    full_compile_scope = (
-        full and len(full_compile_flags) == len(args) - 1
-        and full_compile_flags <= COMPILE_FLAGS
-    )
-    if full:
-        args = ["--workspace", "--no-fail-fast",
-                "--features", "proteus-module-sdk/conformance-cli", *args[1:]]
-    elif not selected_packages(args):
+    packages = [] if full else selected_packages(args)
+    if not full and not packages:
         raise SystemExit("Select -p PACKAGE, or full for the harness workspace gate")
     env = test_env()
     start = time.monotonic()
-    core = full or (
-        "proteus-core" in selected_packages(args)
-        and not (core_lib_compile_scope(args) and compile_without_runtime_fixtures(args, env))
-    )
+    overrides = has_fixture_overrides(env)
+    core = full or "proteus-core" in packages
     cargo_args = args[:args.index("--")] if "--" in args else args
     targets = core_targets(cargo_args) if core and not full else {}
     selected_tests = targets.get("--test", ())
@@ -150,16 +138,17 @@ def main(args):
         len(selected_tests) == 2 and storage_tests.issuperset(selected_tests)
         and "PROTEUS_TEST_MODULE_BINARIES" not in env
     )
+    # Full requires plain flags across the entire invocation. For a named
+    # package only the Cargo side can request compilation without execution.
+    scope = args[1:] if full else cargo_args
     prepare_fixtures = core and selected_test != "cli_dispatch"
-    if (selected_tests and set(selected_tests) <= {"cli_dispatch", "model_process"}
-            and not has_fixture_overrides(env)):
-        # These targets use Cargo's own CLI or their source-controlled Python
-        # model, alone or together. Neither needs the separate Modules checkout.
-        prepare_fixtures = False
-    if ((full_compile_scope or selected_test == "config_profiles")
-            and compile_without_runtime_fixtures(args, env)):
-        prepare_fixtures = False
-    if selected_test == "capability_environment" and not has_fixture_overrides(env):
+    if not overrides:
+        if selected_tests and set(selected_tests) <= {"cli_dispatch", "model_process"}:
+            # These targets use Cargo's own CLI or their source-controlled Python model.
+            prepare_fixtures = False
+        elif compile_only(scope, full=full, selected_test=selected_test):
+            prepare_fixtures = False
+    if selected_test == "capability_environment" and not overrides:
         # Its isolated HOME scenarios launch only the skill-pack process.
         add_inventory(env, build_packages(env=env, package="skill-pack"))
     elif prepare_fixtures:
@@ -170,7 +159,7 @@ def main(args):
             # A proven literal target owns the choice, not its flag spelling
             # or a positional libtest filter. Globs keep the conservative path.
             needs_inventory = selected_test in inventory_tests
-        elif targets.get("--bin") == ["proteus"] and not has_fixture_overrides(env):
+        elif targets.get("--bin") == ["proteus"] and not overrides:
             # CLI unit tests use Storage and Reference, not the shipped inventory.
             needs_inventory = False
         else:
@@ -197,6 +186,9 @@ def main(args):
     command = ["cargo", "test"]
     if "--locked" not in cargo_args:
         command.append("--locked")
+    if full:
+        args = ["--workspace", "--no-fail-fast",
+                "--features", "proteus-module-sdk/conformance-cli", *args[1:]]
     status = subprocess.call([*command, *args], cwd=ROOT, env=env)
     print(f"Test phase: {time.monotonic()-prepared:.2f}s; total: {time.monotonic()-start:.2f}s", file=sys.stderr)
     return status

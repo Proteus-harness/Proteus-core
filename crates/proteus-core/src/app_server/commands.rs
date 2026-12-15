@@ -1,10 +1,11 @@
 //! Shared command catalog and interpretation. No module-specific algorithms.
-use super::{AppRememberResult, AppServerHandle, StdioRequest};
+use super::{AppRememberResult, AppServerHandle, StdioRequest, to_payload};
 use crate::domain::{ToolCall, new_call_id};
 use anyhow::{Result, anyhow, ensure};
 use proteus_contracts::app_protocol::commands::{
     CommandKind, CommandOutput, UserCommand, parse_command,
 };
+use serde_json::{Value, json};
 
 const REMEMBER_COMMAND: &str = "remember";
 const REMEMBER_TOOL: &str = "remember_fact";
@@ -29,24 +30,47 @@ const BUILTINS: &[(&str, &str, &str)] = &[
 ];
 
 impl AppServerHandle {
-    // HTTP and stdio use the same command and response contracts. A structured
-    // remember request must preserve its fields without parsing them as text.
-    pub(super) async fn dispatch_command(
-        &self,
-        request: StdioRequest,
-    ) -> Result<Option<serde_json::Value>> {
+    // Only commands with identical session effects and replies belong here. Each
+    // transport still decides which requests to admit, schedule or notify about.
+    // Keep ReloadTools separate: its large future would also bloat spawned commands.
+    pub(super) async fn dispatch_command(&self, request: StdioRequest) -> Result<Option<Value>> {
         match request {
             StdioRequest::CommandCatalog { .. } => {
-                self.command_catalog().await.and_then(super::to_payload)
+                self.command_catalog().await.and_then(to_payload)
             }
-            StdioRequest::ExecuteCommand { id, text } => self
-                .execute_command(id, &text)
+            StdioRequest::ExecuteCommand { id, text } => {
+                self.execute_command(id, &text).await.and_then(to_payload)
+            }
+            StdioRequest::Remember { id, kind, content } => {
+                self.remember(id, kind, content).await.and_then(to_payload)
+            }
+            StdioRequest::EditQueuedMessage {
+                message_id, text, ..
+            } => self
+                .edit_queued_user_message(message_id, text)
                 .await
-                .and_then(super::to_payload),
-            StdioRequest::Remember { id, kind, content } => self
-                .remember(id, kind, content)
+                .map(|_| None),
+            StdioRequest::ClearHistory { .. } => self.clear_history().await.map(|_| None),
+            StdioRequest::UsageSummary { .. } => self.usage_snapshot().await.and_then(to_payload),
+            StdioRequest::HistorySummary { .. } => to_payload(self.history_summary().await),
+            StdioRequest::SetModel { model, .. } => {
+                self.set_model_name(model.clone()).await?;
+                let config = self.config_summary().await;
+                Ok(Some(
+                    [("model", Value::String(model)), ("config", config)]
+                        .into_iter()
+                        .collect(),
+                ))
+            }
+            StdioRequest::SetReasoningEffort { effort, .. } => self
+                .set_reasoning_effort(effort.clone())
                 .await
-                .and_then(super::to_payload),
+                .map(|_| Some(json!({ "effort": effort }))),
+            StdioRequest::SetReasoningEnabled { enabled, .. } => self
+                .set_reasoning_enabled(enabled)
+                .await
+                .map(|_| Some(json!({ "enabled": enabled }))),
+            StdioRequest::ConfigSummary { .. } => Ok(Some(self.config_summary().await)),
             _ => Err(anyhow!("expected a command request")),
         }
     }

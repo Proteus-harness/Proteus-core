@@ -10,10 +10,11 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from component_runtime import (
-    require_initialize, require_features,  # noqa: E402
+    require_initialize, require_initialize_export, require_features,  # noqa: E402
     PROTOCOL_VERSION, InvocationContext, ProtocolError, require_object, run_component,
 )
 from backend import search, stop_all, validate_args  # noqa: E402
+from search_contract import search_tool_result  # noqa: E402
 
 MODULE_ID = "tgrep_search"
 EXPORT = {"slot": "tool", "module_id": MODULE_ID}
@@ -22,16 +23,10 @@ config: dict[str, str] = {}
 
 def initialize(params: Any) -> dict[str, Any]:
     global config
-    params = require_initialize(params)
-    if params["protocol_version"] != PROTOCOL_VERSION:
-        raise ProtocolError("unsupported component protocol")
-    if not isinstance(params["component_id"], str) or not params["component_id"].strip():
-        raise ProtocolError("component_id must be a non-empty string")
+    params = require_initialize(params, short_errors=True)
     if not isinstance(params["exports"], list) or len(params["exports"]) != 1:
         raise ProtocolError("tgrep component requires exactly one tool export")
-    export = require_object(params["exports"][0], {
-        "slot", "module_id", "contract_version", "composition", "module_config", "host_features",
-    }, "initialize export")
+    export = require_initialize_export(params["exports"][0])
     if (export["slot"] != "tool" or export["module_id"] != MODULE_ID
             or export["contract_version"] != "v1" or export["composition"] != "ordered_many"):
         raise ProtocolError("expected tool/tgrep_search v1 ordered_many")
@@ -78,12 +73,9 @@ def invoke(context: InvocationContext, method: str, params: Any) -> dict[str, An
         raise ProtocolError("cwd must be a string")
     args = validate_args(call["args"])
     chunks, limit_reached = search(args, request["cwd"], config, context)
-    output = "\n".join(f"{chunk['path']}:{chunk['metadata']['line']}: {chunk['content'].strip()}"
-                       for chunk in chunks)
-    return {"result": {"call_id": call["id"], "ok": True,
-                       "output": output or "(no matches)", "content": [], "error": None,
-                       "metadata": {"results": len(chunks), "chunks": chunks,
-                                    "freshness": args["freshness"], "limit_reached": limit_reached}}}
+    return search_tool_result(
+        call["id"], chunks, freshness=args["freshness"], limit_reached=limit_reached,
+    )
 
 
 def terminate(_signum: int, _frame: Any) -> None:

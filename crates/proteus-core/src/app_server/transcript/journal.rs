@@ -30,8 +30,8 @@ use crate::{
 };
 
 use super::{
-    AppTranscriptMessage, TranscriptRows, append_delegated_tool_call,
-    append_owned_transcript_tool_result, append_transcript_parts,
+    AppTranscriptMessage, TranscriptRows, append_owned_transcript_tool_result,
+    append_transcript_parts, requested_tool_row,
 };
 
 /// Строит завершённый web transcript из canonical journal. Active streaming
@@ -566,12 +566,11 @@ impl TranscriptProjectionState {
 
     fn append_tool_call(&mut self, call: &crate::domain::ToolCall, parent_call_id: Option<&str>) {
         if self.seen_calls.insert(call.id.clone()) {
-            append_delegated_tool_call(
-                &mut self.transcript,
+            self.transcript.push(requested_tool_row(
                 call,
-                self.timestamps.call(&call.id),
                 parent_call_id,
-            );
+                self.timestamps.call(&call.id),
+            ));
         }
     }
 

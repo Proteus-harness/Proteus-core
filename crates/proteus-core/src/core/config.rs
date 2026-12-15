@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::{
     domain::{ModelRef, ModuleKind, PermissionMode, ReasoningConfig},
@@ -37,6 +38,16 @@ pub(crate) use reference::with_config_selection;
 pub use reference::{
     config_reference, config_selection, physical_config_path, selected_config_value_mut,
 };
+
+// Create absent profile sections without overwriting a malformed entry.
+pub(crate) fn json_child<'a>(
+    map: &'a mut Map<String, Value>,
+    key: &str,
+) -> Option<&'a mut Map<String, Value>> {
+    map.entry(key)
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -284,6 +295,18 @@ impl AppConfig {
             .map(Some)
     }
 
+    /// Look up an exact (slot, id) in each component's export map. Keep all
+    /// owners in key order: callers differ on missing or ambiguous exports.
+    pub(crate) fn export_owners(
+        &self,
+        slot: &str,
+        id: &str,
+    ) -> impl Iterator<Item = (&String, &crate::process_adapters::ProcessComponentConfig)> {
+        self.components
+            .iter()
+            .filter(move |(_, component)| component.export(slot, id).is_some())
+    }
+
     /// Execution inputs shared by the two independent model preference bindings.
     pub(crate) fn model_route_identity<'a>(
         &'a self,
@@ -291,13 +314,7 @@ impl AppConfig {
     ) -> (Option<&'a serde_json::Value>, impl Serialize + 'a + use<'a>) {
         let route = self.module_config_entry("model", provider);
         let components = self
-            .components
-            .iter()
-            .filter(|(_, component)| {
-                component
-                    .exports()
-                    .any(|(slot, id, _)| slot == "model" && id == provider)
-            })
+            .export_owners("model", provider)
             .map(|(id, component)| (id, component.execution_identity()))
             .collect::<Vec<_>>();
         (route, components)

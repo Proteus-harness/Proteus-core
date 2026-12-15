@@ -1,19 +1,13 @@
 """Three longer tasks from the pinned Terminal-Bench 2 source checkout."""
 from pathlib import Path
-import hashlib
 import shutil
 import subprocess
 
-HERE = Path(__file__).resolve().parent
-CORE = HERE.parents[2]
-SOURCE = CORE / "target/performance/coding-harness/tb2"
-PIN = "2fd12b88aafdd04a52c298e3940bcb189f9766d6"
+import corpus
+
+SOURCE = corpus.DATA / "tb2"
+PIN = corpus.PINS["tb2"]
 CASES = ("write-compressor", "schemelike-metacircular-eval", "db-wal-recovery")
-
-
-def _manifest(path):
-    return {str(p.relative_to(path)): hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in sorted(path.rglob("*")) if p.is_file()}
 
 
 def prepare(case_id, repo: Path, private: Path):
@@ -78,10 +72,10 @@ def prepare(case_id, repo: Path, private: Path):
         "family": "terminal-bench-2-long",
         "source_rev": PIN,
         "source_url": f"https://github.com/harbor-framework/terminal-bench-2/tree/{PIN}/{case_id}",
-        "source_hashes": _manifest(source),
+        "source_hashes": corpus.manifest(source),
         "grader_files": [str(p.relative_to(private)) for p in sorted(private.rglob("*"))
                          if p.is_file() and p.name != "reference.sh"],
-        "immutable_files": ({"db-wal-recovery": [], "write-compressor": ["data.txt", "decomp.c"]}.get(case_id, list(_manifest(repo)))),
+        "immutable_files": ({"db-wal-recovery": [], "write-compressor": ["data.txt", "decomp.c"]}.get(case_id, list(corpus.manifest(repo)))),
         "adaptations": changes,
         "grader_timeout_seconds": 2400 if case_id == "schemelike-metacircular-eval" else 120,
         "environment": {"grader_python": "3.13.9", "pytest": "8.4.1", "network": False},

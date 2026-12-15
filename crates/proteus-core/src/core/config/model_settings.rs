@@ -2,7 +2,6 @@
 //! from their resolved values. Runtime configurations retain no source document.
 use super::*;
 use serde_json::{Map, Value};
-use std::collections::btree_map::Keys;
 
 #[derive(Debug, Clone, Default)]
 pub struct ModelSourceMetadata {
@@ -77,7 +76,7 @@ fn catalogue(source: &Value) -> Option<&Map<String, Value>> {
         .and_then(Value::as_object)
 }
 
-fn owns_catalogue<P>(source: &Value, aliases: Keys<'_, String, P>) -> bool {
+fn owns_catalogue<'a>(source: &Value, aliases: impl ExactSizeIterator<Item = &'a String>) -> bool {
     if source.get("include").is_some() {
         return false;
     }
@@ -165,10 +164,10 @@ impl ModelSourceMetadata {
     }
 
     /// Only the resolved alias set tells us whether the local file owns it all.
-    pub(super) fn with_catalogue<P>(
+    pub(super) fn with_catalogue<'a>(
         mut self,
         local: Option<&Value>,
-        aliases: Keys<'_, String, P>,
+        aliases: impl ExactSizeIterator<Item = &'a String>,
     ) -> Self {
         self.catalogue_writable = local.is_some_and(|source| owns_catalogue(source, aliases));
         self

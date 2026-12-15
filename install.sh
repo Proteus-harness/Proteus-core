@@ -32,15 +32,17 @@ release_tmp="${releases_dir}/.${release_id}.tmp"
 release_dir="${releases_dir}/${release_id}"
 current_tmp="${proteus_home}/.current.$$"
 release_published=0
-rm -f "${bin_tmp}" "${module_tmp}" "${current_tmp}"
-rm -rf "${release_tmp}"
+remove_staged_paths() {
+  rm -f "${bin_tmp}" "${module_tmp}" "${current_tmp}"
+  rm -rf "${release_tmp}"
+}
+remove_staged_paths
 
 cleanup_install() {
   status=$?
   trap - EXIT HUP INT TERM
   set +e
-  rm -f "${bin_tmp}" "${module_tmp}" "${current_tmp}"
-  rm -rf "${release_tmp}"
+  remove_staged_paths
   if [ "${release_published}" -eq 0 ]; then
     rm -rf "${release_dir}"
   fi
@@ -51,23 +53,21 @@ trap cleanup_install EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-cat > "${bin_tmp}" <<'WRAPPER'
+write_launcher() {
+  cat > "${1}" <<WRAPPER
 #!/usr/bin/env sh
 set -eu
-proteus_home="${PROTEUS_HOME:-${HOME}/.proteus}"
-export PATH="${proteus_home}/current/bin:${proteus_home}/current:${PATH}"
-exec "${proteus_home}/current/proteus" "$@"
+proteus_home="\${PROTEUS_HOME:-\${HOME}/.proteus}"
+${2}
 WRAPPER
-chmod 755 "${bin_tmp}"
+  chmod 755 "${1}"
+}
+
+write_launcher "${bin_tmp}" 'export PATH="${proteus_home}/current/bin:${proteus_home}/current:${PATH}"
+exec "${proteus_home}/current/proteus" "$@"'
 
 # The provider's management commands use the same atomically selected snapshot.
-cat > "${module_tmp}" <<'MODULE_WRAPPER'
-#!/usr/bin/env sh
-set -eu
-proteus_home="${PROTEUS_HOME:-${HOME}/.proteus}"
-exec "${proteus_home}/current/bin/proteus-model-pack-module" "$@"
-MODULE_WRAPPER
-chmod 755 "${module_tmp}"
+write_launcher "${module_tmp}" 'exec "${proteus_home}/current/bin/proteus-model-pack-module" "$@"'
 
 # Stage the host and independent modules before the atomic snapshot switch.
 mkdir -p "${release_tmp}"

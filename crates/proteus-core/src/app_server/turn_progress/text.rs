@@ -13,28 +13,56 @@ fn replace_final_text(current: &mut String, text: &str) {
 }
 
 impl TurnProgress {
-    fn text_row_index(
-        &self,
+    // Look at the trailing pair first, then earlier revisions. A missing
+    // reasoning row belongs just before its answer; new answers go last.
+    fn ensure_text_row(
+        &mut self,
         id: crate::domain::MessageId,
         role: &str,
-        mut other_role: impl FnMut(usize, &str),
+        initial: Option<&str>,
+        timestamp_ms: i64,
     ) -> Option<usize> {
-        // Look at the usual trailing pair first, then search earlier revisions.
-        let split = self.messages.len().saturating_sub(2);
+        let len = self.messages.len();
+        let split = len.saturating_sub(2);
+        let mut before_answer = None;
         let (earlier, tail) = self.messages.split_at(split);
-        let mut search = |rows: &[AppTranscriptMessage], start: usize| {
-            rows.iter().enumerate().find_map(|(i, row)| {
+        for (start, rows) in [(split, tail), (0, earlier)] {
+            for (i, row) in rows.iter().enumerate() {
                 if row.message_id != Some(id) {
-                    return None;
+                    continue;
                 }
                 if row.role == role {
                     return Some(start + i);
                 }
-                other_role(start + i, &row.role);
-                None
-            })
+                if row.role == "assistant" {
+                    before_answer.get_or_insert(start + i);
+                }
+            }
+        }
+        // An empty or invalid first delta must not interrupt another stream.
+        // Reserve the first chunk; the caller writes it like any subsequent one.
+        let initial = initial.filter(|text| !text.is_empty())?;
+        let text = String::with_capacity(initial.len());
+        self.clear_streaming();
+        let row = AppTranscriptMessage {
+            message_id: Some(id),
+            ..message_row(role, text, Some(timestamp_ms))
         };
-        search(tail, split).or_else(|| search(earlier, 0))
+        if let Some(index) = before_answer {
+            self.messages.insert(index, row);
+            Some(index)
+        } else {
+            self.messages.push(row);
+            Some(len)
+        }
+    }
+
+    fn set_streaming(&mut self, index: usize, streaming: bool) {
+        self.messages[index].streaming = streaming;
+        if streaming {
+            let first = self.first_possible_stream.get_or_insert(index);
+            *first = (*first).min(index);
+        }
     }
 
     pub(super) fn update_text(
@@ -45,37 +73,19 @@ impl TurnProgress {
         completed: bool,
         timestamp_ms: i64,
     ) {
-        if let Some(index) = self.text_row_index(message_id, "assistant", |_, _| {}) {
-            let message = &mut self.messages[index];
-            if completed {
-                replace_final_text(&mut message.text, text);
-            } else {
-                message.text.push_str(text);
-            }
-            message.phase = if completed {
-                phase
-            } else {
-                phase.or(message.phase)
-            };
-            message.streaming = !completed;
-            if !completed {
-                self.note_streaming(index);
-            }
+        let Some(index) = self.ensure_text_row(message_id, "assistant", Some(text), timestamp_ms)
+        else {
             return;
+        };
+        let message = &mut self.messages[index];
+        if completed {
+            replace_final_text(&mut message.text, text);
+            message.phase = phase;
+        } else {
+            message.text.push_str(text);
+            message.phase = phase.or(message.phase);
         }
-        if text.is_empty() {
-            return;
-        }
-        self.clear_streaming();
-        if !completed {
-            self.note_streaming(self.messages.len());
-        }
-        self.messages.push(AppTranscriptMessage {
-            message_id: Some(message_id),
-            phase,
-            streaming: !completed,
-            ..message_row("assistant", text.to_owned(), Some(timestamp_ms))
-        });
+        self.set_streaming(index, !completed);
     }
 
     pub(super) fn update_reasoning(
@@ -85,63 +95,36 @@ impl TurnProgress {
         text: &str,
         timestamp_ms: i64,
     ) {
-        // If this is the first reasoning row, it goes immediately before its
-        // answer. Remember that position in the same lookup.
-        let mut answer = None;
-        let existing = self.text_row_index(message_id, "reasoning", |index, role| {
-            if role == "assistant" {
-                answer.get_or_insert(index);
+        let blank_final = offset.is_none() && text.trim_start().is_empty();
+        let initial = (!blank_final && matches!(offset, None | Some(0))).then_some(text);
+        let Some(index) = self.ensure_text_row(message_id, "reasoning", initial, timestamp_ms)
+        else {
+            return;
+        };
+        if blank_final {
+            self.messages.remove(index);
+            if let Some(start) = &mut self.first_possible_stream
+                && index < *start
+            {
+                *start -= 1;
             }
-        });
-        if let Some(index) = existing {
-            if offset.is_none() && text.trim_start().is_empty() {
-                self.messages.remove(index);
-                if let Some(start) = &mut self.first_possible_stream
-                    && index < *start
-                {
-                    *start -= 1;
-                }
+            return;
+        }
+        let message = &mut self.messages[index];
+        if let Some(offset) = offset {
+            let Ok(overlap) =
+                crate::app_server::text_delta::matching_overlap(&message.text, offset, text)
+            else {
+                return;
+            };
+            if overlap == text.len() {
+                // A retransmission has no new text and cannot reopen a row.
                 return;
             }
-            let message = &mut self.messages[index];
-            if let Some(offset) = offset {
-                let Ok(overlap) =
-                    crate::app_server::text_delta::matching_overlap(&message.text, offset, text)
-                else {
-                    return;
-                };
-                if overlap == text.len() {
-                    // A retransmission has no new text and cannot reopen a row.
-                    return;
-                }
-                message.text.push_str(&text[overlap..]);
-            } else {
-                replace_final_text(&mut message.text, text);
-            }
-            message.streaming = offset.is_some();
-            if offset.is_some() {
-                self.note_streaming(index);
-            }
-            return;
+            message.text.push_str(&text[overlap..]);
+        } else {
+            replace_final_text(&mut message.text, text);
         }
-        if text.is_empty()
-            || (offset.is_none() && text.trim_start().is_empty())
-            || offset.is_some_and(|offset| offset != 0)
-        {
-            return;
-        }
-        self.clear_streaming();
-        let index = answer.unwrap_or(self.messages.len());
-        if offset.is_some() {
-            self.note_streaming(index);
-        }
-        self.messages.insert(
-            index,
-            AppTranscriptMessage {
-                message_id: Some(message_id),
-                streaming: offset.is_some(),
-                ..message_row("reasoning", text.to_owned(), Some(timestamp_ms))
-            },
-        );
+        self.set_streaming(index, offset.is_some());
     }
 }

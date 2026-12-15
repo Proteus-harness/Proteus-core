@@ -42,6 +42,7 @@ mod model_metadata;
 mod model_selection;
 mod path_utils;
 mod queued_messages;
+mod responders;
 mod runs;
 mod session_behavior;
 mod session_model;
@@ -262,7 +263,7 @@ impl AppServerHandle {
     pub async fn set_model_name(&self, model: String) -> Result<()> {
         self.update_selection(session_selection::SelectionUpdate::Model {
             model,
-            expected_provider: None,
+            scope: crate::core::ModelNameScope::Direct,
         })
         .await
     }

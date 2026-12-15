@@ -13,7 +13,7 @@ import subprocess
 import threading
 import time
 
-from proc import Tree, table
+from proc import Tree, matching_pids, table
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -161,9 +161,7 @@ def runtime_observations(work, peers):
 def cleanup(process, tree):
     tree.sample()
     for force in (False,True):
-        current = table()
-        alive = [pid for pid,start in tree.owned.items()
-                 if pid in current and current[pid]['start_ticks']==start]
+        alive = matching_pids(table(), tree.owned)
         if not alive:
             break
         for pid in reversed(alive):
@@ -230,8 +228,7 @@ def measure(args, peers, repeat):
             reader.join(timeout=5)
             assert process.returncode == 0, (work/'driver.stderr.log').read_text()[-3000:]
             current = table()
-            assert not any(pid in current and current[pid]['start_ticks']==ticks
-                           for pid,ticks in tree.owned.items()), 'owned descendants survived driver teardown'
+            assert not matching_pids(current, tree.owned), 'owned descendants survived driver teardown'
         finally:
             cleanup(process,tree)
             (work/'samples.json').write_text(json.dumps(samples,indent=2)+'\n')

@@ -106,15 +106,18 @@ pub(super) fn assistant_output_chunks(text: &str) -> impl Iterator<Item = (&str,
     })
 }
 
-pub(super) fn initial_footer(config: &Value) -> Result<String> {
-    let model = config_model_label(config)?.unwrap_or("not selected");
-    Ok(format!(
-        "? for shortcuts    model {model} · Context waiting"
-    ))
+// Keep only the configured fallback between prompts, not the full model and tool catalogs.
+pub(super) fn initial_footer(config: Value) -> Result<(String, String)> {
+    let label = config_model_label(&config)?.unwrap_or("not selected");
+    let model = format!("model {label}");
+    drop(config);
+    let footer = format!("? for shortcuts    {model} · Context waiting");
+    Ok((model, footer))
 }
 
-pub(super) fn footer_from_output(config: &Value, output: &AgentOutput) -> Result<String> {
-    let model = footer_model(config, output)?;
+pub(super) fn footer_from_output(configured_model: &str, output: &AgentOutput) -> String {
+    let reported = output_model(output);
+    let model = reported.as_deref().unwrap_or(configured_model);
     let context = footer_context(output);
     let session = output
         .metadata
@@ -122,30 +125,19 @@ pub(super) fn footer_from_output(config: &Value, output: &AgentOutput) -> Result
         .and_then(Value::as_str)
         .map(short_id)
         .unwrap_or("unknown");
-    Ok(format!(
-        "? for shortcuts    {model} · {context} · session {session}"
-    ))
+    format!("? for shortcuts    {model} · {context} · session {session}")
 }
 
-fn footer_model(config: &Value, output: &AgentOutput) -> Result<String> {
-    if let Some(model) = output.metadata.get("model") {
-        let provider = model.get("provider").and_then(Value::as_str);
-        let name = model
-            .get("name")
-            .and_then(Value::as_str)
-            .or_else(|| model.get("model").and_then(Value::as_str));
-        if let Some(name) = name {
-            return Ok(match provider {
-                Some(provider) if !provider.is_empty() => format!("model {provider}/{name}"),
-                _ => format!("model {name}"),
-            });
-        }
-    }
-
-    Ok(format!(
-        "model {}",
-        config_model_label(config)?.unwrap_or("not selected")
-    ))
+fn output_model(output: &AgentOutput) -> Option<String> {
+    let model = output.metadata.get("model")?;
+    let name = model
+        .get("name")
+        .and_then(Value::as_str)
+        .or_else(|| model.get("model").and_then(Value::as_str))?;
+    Some(match model.get("provider").and_then(Value::as_str) {
+        Some(provider) if !provider.is_empty() => format!("model {provider}/{name}"),
+        _ => format!("model {name}"),
+    })
 }
 
 fn config_model_label(config: &Value) -> Result<Option<&str>> {
@@ -276,14 +268,10 @@ mod tests {
                 .unwrap()
                 .contains("model: not selected")
         );
+        let (configured, footer) = initial_footer(config).unwrap();
+        assert!(footer.contains("model not selected"));
         assert!(
-            initial_footer(&config)
-                .unwrap()
-                .contains("model not selected")
-        );
-        assert!(
-            footer_from_output(&config, &AgentOutput::text("checked"))
-                .unwrap()
+            footer_from_output(&configured, &AgentOutput::text("checked"))
                 .contains("model not selected")
         );
     }
@@ -292,10 +280,16 @@ mod tests {
     fn present_model_is_kept_and_malformed_model_remains_an_error() {
         let config = json!({"profile":"chat", "model":{"label":"fake/test"}, "cwd":"/workspace"});
         assert!(repl_header(&config).unwrap().contains("model: fake/test"));
-        assert!(initial_footer(&config).unwrap().contains("model fake/test"));
-        assert_eq!(
-            footer_model(&config, &AgentOutput::text("done")).unwrap(),
-            "model fake/test"
+        let (configured, footer) = initial_footer(config).unwrap();
+        assert!(footer.contains("model fake/test"));
+        assert_eq!(configured, "model fake/test");
+        let reported = AgentOutput::new(
+            "ok",
+            json!({"model":{"provider":"other","name":"override"}}),
+        );
+        assert!(footer_from_output(&configured, &reported).contains("model other/override"));
+        assert!(
+            footer_from_output(&configured, &AgentOutput::text("done")).contains("model fake/test")
         );
         for model in [json!({}), json!(false), json!("fake/test")] {
             assert!(config_model_label(&json!({"model":model})).is_err());

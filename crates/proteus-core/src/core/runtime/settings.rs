@@ -98,14 +98,16 @@ impl AgentRuntime {
     }
 
     pub async fn set_model_name(&self, model: String) -> Result<()> {
-        self.set_model_name_with_commit(model, None, None, |_, _, _| async { Ok(()) })
-            .await
+        self.set_model_name_with_commit(model, ModelNameScope::Direct, None, |_, _, _| async {
+            Ok(())
+        })
+        .await
     }
 
     pub(crate) async fn set_model_name_with_commit<F, Fut>(
         &self,
         model: String,
-        expected_provider: Option<&str>,
+        scope: ModelNameScope,
         preferred_effort: Option<&Option<String>>,
         commit: F,
     ) -> Result<()>
@@ -121,10 +123,13 @@ impl AgentRuntime {
         let mut model_ref = admission
             .model_ref
             .ok_or_else(|| anyhow::anyhow!("no active model is configured"))?;
-        anyhow::ensure!(
-            expected_provider.is_none_or(|provider| provider == model_ref.provider),
-            "model provider changed during selection; retry selection"
-        );
+        let picker = matches!(scope, ModelNameScope::Picker(_));
+        if let ModelNameScope::Picker(provider) | ModelNameScope::Discovered(provider) = scope {
+            anyhow::ensure!(
+                provider == model_ref.provider,
+                "model provider changed during selection; retry selection"
+            );
+        }
         let current = model_ref.model == model;
         let config = snapshot.assembly_plan.config();
         let configured = config
@@ -133,7 +138,7 @@ impl AgentRuntime {
             .find(|profile| profile.provider == model_ref.provider && profile.model == model);
         // A cache hit must be selectable by the same rule as a refreshed row.
         let matches_selection = |entry: &crate::contracts::ModelCatalogEntry| {
-            entry.id == model && (expected_provider.is_none() || !entry.hidden || current)
+            entry.id == model && (!picker || !entry.hidden || current)
         };
         let catalog = snapshot
             .registry
@@ -141,7 +146,7 @@ impl AgentRuntime {
                 catalog.models.iter().any(matches_selection)
             })
             .await?;
-        if expected_provider.is_some() && catalog.is_none() {
+        if picker && catalog.is_none() {
             anyhow::ensure!(
                 current || configured.is_some(),
                 "model {model:?} is absent from the configured provider models"
@@ -163,11 +168,9 @@ impl AgentRuntime {
         let tools = snapshot.registry.tools_for_model(Some(&model_ref))?;
         let mut reasoning = admission.reasoning;
         if !current {
-            if let Some(profile) =
-                configured.filter(|_| selected.is_none() || expected_provider.is_some())
-            {
+            if let Some(profile) = configured.filter(|_| selected.is_none() || picker) {
                 reasoning = profile.reasoning.clone();
-            } else if expected_provider.is_some() {
+            } else if picker {
                 reasoning.effort = None;
             }
         }

@@ -26,24 +26,19 @@ pub(super) fn module_candidates<'a>(
     }
 }
 
-pub(super) fn selected_module<'a>(
+// Unselected slots and selected IDs absent from the catalogue are distinct.
+// Only ask for a group when a selection exists. Keep the first exact match.
+pub(super) fn selected_module<'a, 'm>(
     slot: &'a SlotTopology,
-    modules: &[ModuleTopology],
+    for_slot: impl FnOnce(&str) -> &'m [ModuleTopology],
+    missing_source: &'static str,
 ) -> Option<(&'a str, &'static str)> {
     let id = slot.active_module.as_deref()?;
-    let source = active_module_source_in(modules, &slot.id, id).unwrap_or("unknown");
-    Some((id, source))
-}
-
-pub(super) fn active_module_source_in(
-    modules: &[ModuleTopology],
-    slot_id: &str,
-    module_id: &str,
-) -> Option<&'static str> {
-    modules
+    let source = for_slot(&slot.id)
         .iter()
-        .find(|module| module.slot == slot_id && module.id == module_id)
-        .map(|module| module.source.kind())
+        .find(|module| module.slot == slot.id && module.id == id)
+        .map_or(missing_source, |module| module.source.kind());
+    Some((id, source))
 }
 
 pub(super) fn yes_no(value: bool) -> &'static str {

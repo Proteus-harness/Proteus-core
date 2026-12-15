@@ -126,14 +126,9 @@ fn encode_branches(current: Option<&str>, truncated: bool, mut bytes: Vec<u8>) -
             break;
         }
         let mut fields = line.split('\0');
-        let (Some(name), Some(upstream), Some(time), Some(author), Some(summary), None) = (
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-        ) else {
+        let (Some([name, upstream, time, author, summary]), None) =
+            (super::take_fields(&mut fields), fields.next())
+        else {
             anyhow::bail!("invalid Git branch record");
         };
         result.branches.push(Branch {

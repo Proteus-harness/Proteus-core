@@ -161,9 +161,11 @@ impl ExecutionHooks for RuntimeHookChain {
             let invocation_id = uuid::Uuid::new_v4();
             let host = Arc::new(super::extension_operations::InvocationOperations {
                 operations: self.operations.get().cloned(),
-                owner: crate::contracts::OperationOwner::Hook { invocation_id },
-                lineage: super::model_call_scope::current_tool_lineage(),
-                cancellation: cancellation.child_token(),
+                frame: super::model_call_scope::OperationFrame::new(
+                    crate::contracts::OperationOwner::Hook { invocation_id },
+                    super::model_call_scope::current_tool_lineage(),
+                    cancellation.child_token(),
+                ),
                 cwd: trace.input.cwd.clone(),
                 model_allowed: !notification,
                 tools_allowed: !notification
@@ -176,12 +178,10 @@ impl ExecutionHooks for RuntimeHookChain {
             let outcome = if cancellation.is_cancelled() {
                 Err(anyhow!("hook execution canceled"))
             } else {
-                let invocation = super::model_call_scope::with_operation_scope(
-                    crate::contracts::OperationOwner::Hook { invocation_id },
-                    host.lineage.clone(),
-                    host.cancellation.clone(),
-                    handler.invoke(invocation, host.clone()),
-                );
+                let invocation = host
+                    .frame
+                    .clone()
+                    .scope(handler.invoke(invocation, host.clone()));
                 tokio::pin!(invocation);
                 tokio::select! {
                     biased;

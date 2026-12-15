@@ -1,6 +1,7 @@
 """Adopt accepted workflow history without persisting request-only context."""
 from __future__ import annotations
 from typing import Any
+from canonical_messages import request_scopes_only
 from component_runtime import ProtocolError, require_object
 
 
@@ -25,6 +26,8 @@ def accept_checkpoint(
         raise ProtocolError("checkpoint revision must be a nonnegative integer or null")
     # This example builds request context once, as a prefix. Canonical ACK
     # replaces only its conversation projection, including host-added results.
-    context = [message for message in model_messages
-        if message.get("parts") and all(part.get("scope") == "request" for part in message["parts"])]
+    context = [
+        message for message in model_messages
+        if request_scopes_only(part.get("scope") for part in message.get("parts") or ())
+    ]
     return history, context + messages

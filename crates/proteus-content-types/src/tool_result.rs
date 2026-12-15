@@ -108,47 +108,59 @@ impl ToolResult {
         if let Some(text) = self.direct_text() {
             return text.to_owned();
         }
-        let mut items = self.display_items().map(|item| match item {
+        use fmt::Write as _;
+        let mut items = self.display_items();
+        // Keep exact sizing for short structured results.
+        let mut prefix = items.by_ref().map(|item| match item {
             ToolDisplayItem::Text(text) => Cow::Borrowed(text),
             item => Cow::Owned(item.to_string()),
         });
-        // Short structured results don't need a heap-backed scratch list.
-        // Longer results join incrementally.
-        match (items.next(), items.next(), items.next()) {
-            (None, _, _) => self.empty_status().to_owned(),
-            (Some(only), None, _) => only.into_owned().into_boxed_str().into_string(),
-            (Some(first), Some(second), None) => [first, second].join("\n"),
-            (Some(first), Some(second), Some(third)) => {
-                // Text is already sized. Do not retain all formatted JSON/media pieces
-                // just to determine the capacity of the joined result.
-                let known = self
-                    .display_items()
-                    .map(|item| {
-                        1 + match item {
-                            ToolDisplayItem::Text(text) => text.len(),
-                            ToolDisplayItem::Json(serde_json::Value::String(text)) => {
-                                2 + text.len()
-                            }
-                            ToolDisplayItem::Media(kind, mime) => {
-                                "[ tool content: ]".len() + kind.len() + mime.len()
-                            }
-                            ToolDisplayItem::Json(_) => 0,
-                        }
-                    })
-                    .sum::<usize>()
-                    - 1;
-                let mut text =
-                    String::with_capacity(known.max(first.len() + second.len() + third.len() + 2));
-                for part in [first, second, third].into_iter().chain(items) {
-                    if !text.is_empty() {
-                        text.push('\n');
+        let head = match (prefix.next(), prefix.next(), prefix.next()) {
+            (None, _, _) => return self.empty_status().to_owned(),
+            (Some(only), None, _) => return only.into_owned().into_boxed_str().into_string(),
+            (Some(first), Some(second), None) => return [first, second].join("\n"),
+            (Some(first), Some(second), Some(third)) => [first, second, third],
+        };
+        let known = self
+            .display_items()
+            .map(|item| {
+                1 + match item {
+                    ToolDisplayItem::Text(text) => text.len(),
+                    ToolDisplayItem::Json(serde_json::Value::String(text)) => text.len() + 2,
+                    ToolDisplayItem::Media(kind, mime) => {
+                        "[ tool content: ]".len() + kind.len() + mime.len()
                     }
-                    text.push_str(&part);
+                    ToolDisplayItem::Json(_) => 0,
                 }
-                text.shrink_to_fit();
-                text
+            })
+            .sum::<usize>()
+            - 1;
+        let mut text =
+            String::with_capacity(known.max(head.iter().map(|s| s.len()).sum::<usize>() + 2));
+        for part in head {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&part);
+        }
+        // Append each JSON value as one piece, reusing the same buffer.
+        // Streaming unknown-size JSON directly can repeatedly grow the result.
+        let mut scratch = String::new();
+        for item in items {
+            text.push('\n');
+            match item {
+                ToolDisplayItem::Text(part) => text.push_str(part),
+                item @ ToolDisplayItem::Json(_) => {
+                    scratch.clear();
+                    write!(scratch, "{item}").expect("write to String");
+                    text.push_str(&scratch);
+                }
+                item => write!(text, "{item}").expect("write to String"),
             }
         }
+        drop(scratch);
+        text.shrink_to_fit();
+        text
     }
 
     /// Stream the same text to a writer, propagating a byte limit or other

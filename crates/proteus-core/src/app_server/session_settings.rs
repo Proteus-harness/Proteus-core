@@ -7,7 +7,7 @@ use proteus_contracts::app_protocol::settings::{
 
 use super::model_selection::{SelectionSummary, selection_summary};
 use super::session_selection::SelectionUpdate;
-use crate::core::RuntimeRegistry;
+use crate::core::{ModelNameScope, RuntimeRegistry, RuntimeSnapshot};
 use crate::domain::{ModelRef, PermissionMode, ReasoningConfig};
 
 const MODEL_OPTION_PREFIX: &str = "model/";
@@ -285,13 +285,20 @@ impl super::AppServerHandle {
 
     pub async fn session_settings(&self) -> Vec<SessionSetting> {
         let (snapshot, active, reasoning, mode) = self.runtime.configuration_view().await;
+        self.settings_for(&snapshot, &active, &reasoning, mode)
+            .await
+    }
+
+    async fn settings_for(
+        &self,
+        snapshot: &RuntimeSnapshot,
+        active: &Option<ModelRef>,
+        reasoning: &ReasoningConfig,
+        mode: PermissionMode,
+    ) -> Vec<SessionSetting> {
         let catalog = snapshot.registry.interactive_model_catalog().await;
-        let summary = selection_summary(
-            snapshot.assembly_plan.config(),
-            &active,
-            &reasoning,
-            catalog,
-        );
+        let summary =
+            selection_summary(snapshot.assembly_plan.config(), active, reasoning, catalog);
         let active_name = active.as_ref().map(|model| model.model.as_str());
         let settings = render_selection(
             mode,
@@ -371,9 +378,9 @@ impl super::AppServerHandle {
                 })
                 .await;
         }
+        let (snapshot, active, reasoning, mode) = self.runtime.configuration_view().await;
         if matches!(update.id.as_str(), "model" | "reasoning_effort") {
-            let (snapshot, active, _, _) = self.runtime.configuration_view().await;
-            if let (Some(active), Some(value)) = (active, update.value.as_str()) {
+            if let (Some(active), Some(value)) = (&active, update.value.as_str()) {
                 if update.id == "reasoning_effort" && value == DEFAULT_EFFORT {
                     return self.set_reasoning_effort(None).await;
                 }
@@ -400,7 +407,7 @@ impl super::AppServerHandle {
                         return self
                             .update_selection(SelectionUpdate::Model {
                                 model: value.into(),
-                                expected_provider: Some(active.provider),
+                                scope: ModelNameScope::Picker(active.provider.clone()),
                             })
                             .await;
                     }
@@ -421,7 +428,10 @@ impl super::AppServerHandle {
                 }
             }
         }
-        let settings = self.session_settings().await;
+        let settings = self
+            .settings_for(&snapshot, &active, &reasoning, mode)
+            .await;
+        drop(snapshot);
         let setting = settings
             .iter()
             .find(|setting| setting.id == update.id)
@@ -434,7 +444,14 @@ impl super::AppServerHandle {
             return Err(InvalidSessionSetting::absent(&update.id).into());
         }
         match update.id.as_str() {
-            "model" => self.set_model_name(value).await?,
+            "model" => {
+                let model = active.ok_or_else(|| InvalidSessionSetting::unavailable(&update.id))?;
+                self.update_selection(SelectionUpdate::Model {
+                    model: value,
+                    scope: ModelNameScope::Discovered(model.provider),
+                })
+                .await?
+            }
             "reasoning_effort" => {
                 self.set_reasoning_effort(value.strip_prefix("effort:").map(str::to_owned))
                     .await?

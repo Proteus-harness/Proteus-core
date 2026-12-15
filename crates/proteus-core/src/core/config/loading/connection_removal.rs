@@ -55,15 +55,7 @@ impl AppConfig {
         let inherited = selected
             .get("components")
             .and_then(Value::as_object)
-            .is_some_and(|components| {
-                components.values().any(|component| {
-                    component
-                        .get("exports")
-                        .and_then(|exports| exports.get("model"))
-                        .and_then(Value::as_object)
-                        .is_some_and(|exports| exports.contains_key(id))
-                })
-            });
+            .is_some_and(|components| super::super::models::has_model_binding(components, id));
         anyhow::ensure!(
             !inherited,
             "model connection {id:?} is also inherited; edit its source configuration"

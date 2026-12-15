@@ -5,25 +5,36 @@ mod compacted_user;
 use anyhow::{Result, ensure};
 
 use crate::{
+    contracts::WorkflowHistoryUpdate,
     domain::{HistoryCompactionReport, MessageId, TurnId},
     model_standard::{CanonicalMessage, MessageRole},
 };
 
 #[derive(Debug)]
-pub(crate) struct PreparedHistoryUpdate {
-    pub(crate) final_messages: Vec<CanonicalMessage>,
-    pub(crate) replace: bool,
+pub(super) struct PreparedHistoryUpdate<'a> {
+    pub(super) final_messages: Vec<CanonicalMessage>,
+    pub(super) changed_count: usize,
+    latest_change: Option<(usize, &'a HistoryCompactionReport)>,
+}
+
+impl<'a> PreparedHistoryUpdate<'a> {
+    // Checkpoints count all reports, but the journal counts only actual changes.
+    pub(super) fn latest_since(&self, reported: usize) -> Option<&'a HistoryCompactionReport> {
+        self.latest_change
+            .filter(|(index, _)| *index >= reported)
+            .map(|(_, report)| report)
+    }
 }
 
 #[cfg(test)]
-fn prepare_history_update(
+fn prepare_history_update<'a>(
     current_history: &[CanonicalMessage],
     persisted_user_message: &CanonicalMessage,
     new_messages: &[CanonicalMessage],
     history_replacement: Option<&[CanonicalMessage]>,
-    compactions: &[HistoryCompactionReport],
+    compactions: &'a [HistoryCompactionReport],
     runtime_user_messages: &HashSet<MessageId>,
-) -> Result<PreparedHistoryUpdate> {
+) -> Result<PreparedHistoryUpdate<'a>> {
     prepare_owned_history_update(
         current_history.to_vec(),
         persisted_user_message,
@@ -34,14 +45,14 @@ fn prepare_history_update(
     )
 }
 
-pub(super) fn prepare_owned_history_update(
+pub(super) fn prepare_owned_history_update<'a>(
     current_history: Vec<CanonicalMessage>,
     persisted_user_message: &CanonicalMessage,
     new_messages: Vec<CanonicalMessage>,
     history_replacement: Option<Vec<CanonicalMessage>>,
-    compactions: &[HistoryCompactionReport],
+    compactions: &'a [HistoryCompactionReport],
     runtime_user_messages: &HashSet<MessageId>,
-) -> Result<PreparedHistoryUpdate> {
+) -> Result<PreparedHistoryUpdate<'a>> {
     ensure!(
         !new_messages.is_empty(),
         "workflow returned no new persistent turn messages"
@@ -56,25 +67,23 @@ pub(super) fn prepare_owned_history_update(
     )
 }
 
-/// A failed workflow can return a completed replacement without a later answer.
-pub(crate) fn prepare_failed_history_update(
+/// A checkpoint or failed workflow may contain a replacement without a later answer.
+pub(super) fn prepare_progress<'a>(
     current_history: &[CanonicalMessage],
     persisted_user_message: &CanonicalMessage,
-    new_messages: &[CanonicalMessage],
-    history_replacement: Option<&[CanonicalMessage]>,
-    compactions: &[HistoryCompactionReport],
+    progress: &'a WorkflowHistoryUpdate,
     runtime_user_messages: &HashSet<MessageId>,
-) -> Result<PreparedHistoryUpdate> {
+) -> Result<PreparedHistoryUpdate<'a>> {
     ensure!(
-        !new_messages.is_empty() || history_replacement.is_some(),
+        !progress.new_messages.is_empty() || progress.history_replacement.is_some(),
         "workflow failure returned an empty history update"
     );
     prepare_update(
         Cow::Borrowed(current_history),
         persisted_user_message,
-        Cow::Borrowed(new_messages),
-        history_replacement.map(Cow::Borrowed),
-        compactions,
+        Cow::Borrowed(&progress.new_messages),
+        progress.history_replacement.as_deref().map(Cow::Borrowed),
+        &progress.compactions,
         runtime_user_messages,
     )
 }
@@ -89,14 +98,14 @@ fn extend_history_messages(
     }
 }
 
-fn prepare_update(
+fn prepare_update<'a>(
     current_history: Cow<'_, [CanonicalMessage]>,
     persisted_user_message: &CanonicalMessage,
     new_messages: Cow<'_, [CanonicalMessage]>,
     history_replacement: Option<Cow<'_, [CanonicalMessage]>>,
-    compactions: &[HistoryCompactionReport],
+    compactions: &'a [HistoryCompactionReport],
     runtime_user_messages: &HashSet<MessageId>,
-) -> Result<PreparedHistoryUpdate> {
+) -> Result<PreparedHistoryUpdate<'a>> {
     ensure!(
         current_history.last() == Some(persisted_user_message),
         "runtime history does not end with the persisted current user message"
@@ -111,10 +120,13 @@ fn prepare_update(
         );
     }
 
-    let (prefix, replace) = match (
-        compactions.iter().any(|report| report.changed),
-        history_replacement,
-    ) {
+    let mut changes = compactions
+        .iter()
+        .enumerate()
+        .filter(|(_, report)| report.changed);
+    let latest_change = changes.next_back();
+    let replace = latest_change.is_some();
+    let prefix = match (replace, history_replacement) {
         (true, None) => {
             anyhow::bail!("workflow reported changed compaction without history replacement")
         }
@@ -128,9 +140,9 @@ fn prepare_update(
                 replacement.as_ref(),
                 compactions,
             )?;
-            (replacement, true)
+            replacement
         }
-        (false, None) => (current_history, false),
+        (false, None) => current_history,
     };
     let mut final_messages = match prefix {
         Cow::Borrowed(rows) => {
@@ -150,7 +162,8 @@ fn prepare_update(
     extend_history_messages(&mut final_messages, new_messages);
     Ok(PreparedHistoryUpdate {
         final_messages,
-        replace,
+        changed_count: usize::from(replace) + changes.count(),
+        latest_change,
     })
 }
 
@@ -158,22 +171,18 @@ impl super::AgentRuntime {
     pub(super) async fn commit_history_update(
         &self,
         turn_id: TurnId,
-        update: PreparedHistoryUpdate,
-        compactions: &[HistoryCompactionReport],
+        update: PreparedHistoryUpdate<'_>,
         preserve_completed_suffix: bool,
     ) -> Result<()> {
         let mut history = self.session.history.lock().await;
-        let mut changed = compactions.iter().filter(|report| report.changed);
-        let mut pending_compaction = changed.next_back();
+        let mut pending_compaction = update.latest_since(0);
         let had_compactions = pending_compaction.is_some();
         if let Some(store) = &self.session.session_store {
             // A callback can lose its acknowledgement after its journal append.
             let (committed_history, recorded_compactions) = store
                 .committed_history(self.session.thread_id, turn_id)
                 .await?;
-            // The latest changed report was already removed from the iterator.
-            let offered_compactions = usize::from(had_compactions) + changed.count();
-            if recorded_compactions > offered_compactions {
+            if recorded_compactions > update.changed_count {
                 // The journal has superseded this whole proposal.
                 drop(update);
                 refresh_committed_history(&mut history, committed_history)?;
@@ -183,7 +192,7 @@ impl super::AgentRuntime {
                 );
                 return Ok(());
             }
-            if recorded_compactions == offered_compactions {
+            if recorded_compactions == update.changed_count {
                 pending_compaction = None;
             }
             refresh_committed_history(&mut history, committed_history)?;
@@ -221,7 +230,7 @@ impl super::AgentRuntime {
             None
         };
         ensure!(
-            suffix.is_some() || update.replace,
+            suffix.is_some() || had_compactions,
             "workflow terminal history disagrees with committed checkpoints"
         );
         let replace_history = suffix.is_none() || pending_compaction.is_some();
@@ -533,7 +542,7 @@ mod tests {
         )
         .expect("append update");
 
-        assert!(!update.replace);
+        assert!(update.latest_since(0).is_none());
         assert_eq!(update.final_messages, vec![user, assistant]);
     }
 
@@ -562,7 +571,7 @@ mod tests {
             )
             .unwrap();
 
-            assert_eq!(update.replace, compacted);
+            assert_eq!(update.latest_since(0).is_some(), compacted);
             assert_eq!(update.final_messages.len(), if compacted { 3 } else { 2 });
             assert_eq!(update.final_messages[0], user);
             assert_eq!(
@@ -602,17 +611,18 @@ mod tests {
         let assistant = CanonicalMessage::text(MessageRole::Assistant, "answer");
         let replacement = vec![user.clone(), summary.clone()];
 
+        let reports = [changed_report()];
         let update = prepare_history_update(
             std::slice::from_ref(&user),
             &user,
             std::slice::from_ref(&assistant),
             Some(&replacement),
-            &[changed_report()],
+            &reports,
             &HashSet::new(),
         )
         .expect("compacted history update");
 
-        assert!(update.replace);
+        assert!(update.latest_since(0).is_some());
         assert_eq!(update.final_messages, vec![user, summary, assistant]);
     }
 
@@ -640,17 +650,23 @@ mod tests {
         let replacement = vec![user.clone(), summary];
         let allowed = HashSet::new();
         let original = std::slice::from_ref(&user);
-        let update = prepare_failed_history_update(
-            original,
-            &user,
-            &[],
-            Some(&replacement),
-            &[changed_report()],
-            &allowed,
-        )
-        .unwrap();
+        let unchanged = HistoryCompactionReport::unchanged(1, None);
+        let mut progress = WorkflowHistoryUpdate::new(vec![])
+            .with_history_replacement(replacement.clone())
+            .with_compactions(vec![
+                changed_report(),
+                unchanged.clone(),
+                changed_report(),
+                unchanged,
+            ]);
+        let update = prepare_progress(original, &user, &progress, &allowed).unwrap();
         assert_eq!(update.final_messages, replacement);
-        assert!(update.replace);
+        assert_eq!(update.changed_count, 2);
+        assert!(std::ptr::eq(
+            update.latest_since(2).unwrap(),
+            &progress.compactions[2]
+        ));
+        assert!(update.latest_since(3).is_none());
         assert!(
             prepare_history_update(
                 original,
@@ -662,15 +678,13 @@ mod tests {
             )
             .is_err()
         );
-        assert!(
-            prepare_failed_history_update(original, &user, &[], Some(&replacement), &[], &allowed)
-                .is_err()
-        );
-        assert!(prepare_failed_history_update(original, &user, &[], None, &[], &allowed).is_err());
-        let forged_user = CanonicalMessage::text(MessageRole::User, "injected");
-        assert!(
-            prepare_failed_history_update(original, &user, &[forged_user], None, &[], &allowed)
-                .is_err()
-        );
+        progress.compactions.clear();
+        assert!(prepare_progress(original, &user, &progress, &allowed).is_err());
+        progress.history_replacement = None;
+        assert!(prepare_progress(original, &user, &progress, &allowed).is_err());
+        progress
+            .new_messages
+            .push(CanonicalMessage::text(MessageRole::User, "injected"));
+        assert!(prepare_progress(original, &user, &progress, &allowed).is_err());
     }
 }

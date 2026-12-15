@@ -289,9 +289,7 @@ fn bind(
                 .with_hooks(Arc::new(WeakExecutionHooks(Arc::downgrade(&hooks))))
                 .with_operations(Some(Arc::new(WeakToolHost(weak.clone())))),
         }),
-        owner: OperationOwner::Workflow,
-        lineage: vec![],
-        cancellation: scope.cancellation.clone(),
+        frame: OperationFrame::new(OperationOwner::Workflow, vec![], scope.cancellation.clone()),
         cwd: "/tmp".into(),
         model_allowed: true,
         tools_allowed: true,

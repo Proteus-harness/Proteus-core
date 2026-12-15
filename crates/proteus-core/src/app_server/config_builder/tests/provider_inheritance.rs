@@ -129,3 +129,30 @@ async fn absent_standalone_profiles_still_seed_the_selected_provider() {
         assert_eq!(reloaded.providers[&active].model, "standalone-fixture");
     }
 }
+
+#[tokio::test]
+async fn json_wrapper_retains_local_filters() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("base.json");
+    let path = dir.path().join("profile.json");
+    let filters =
+        |event: &str| json!({"modules":{"hook_events":{"base":[event],"local.id":[event]}}});
+    write_document(&parent, &filters("before_model")).await;
+    let local = json!({"local.id":[]});
+    write_document(
+        &path,
+        &json!({"include":"base.json","modules":{"hook_events":local}}),
+    )
+    .await;
+    for _ in 0..2 {
+        let config = AppConfig::load(Some(&path)).await.unwrap();
+        persist_config_builder(&path, &config).await.unwrap();
+        assert_eq!(read_document(&path).await["modules"]["hook_events"], local);
+    }
+    write_document(&parent, &filters("before_context")).await;
+    let loaded = AppConfig::load(Some(&path)).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(loaded.modules.hook_events).unwrap(),
+        json!({"base":["before_context"],"local.id":[]})
+    );
+}

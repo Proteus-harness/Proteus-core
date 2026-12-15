@@ -25,13 +25,12 @@ pub(super) fn remove(
             "model connection {id:?} is used by model presets {}",
             users.join(", ")
         );
-        let mut owners = config
-            .components
-            .iter()
-            .filter_map(|(name, component)| component.export("model", id).map(|_| name));
-        let owner = match (owners.next(), owners.next()) {
-            (Some(owner), None) => owner,
-            _ => anyhow::bail!("model connection {id:?} is unavailable or ambiguous"),
+        let owner = {
+            let mut owners = config.export_owners("model", id);
+            match (owners.next(), owners.next()) {
+                (Some((owner, _)), None) => owner,
+                _ => anyhow::bail!("model connection {id:?} is unavailable or ambiguous"),
+            }
         };
         let target =
             config_builder_target_path(Some(source)).context("config source is unavailable")?;

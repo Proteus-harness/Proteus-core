@@ -39,20 +39,30 @@ impl TerminalSender {
     }
 }
 
+/// The writer claim is separate from admission: even an active frame may
+/// still be waiting to be written, and can still be canceled locally.
+pub(super) enum Dispatch {
+    Queued(Value),
+    Active(FrameDispatch),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Cancellation {
+    pub cause: CancelCause,
+    pub deadline: Instant,
+}
+
 pub(super) struct PendingInvocation {
     pub side_control: bool,
     pub invocation: InvocationRef,
     pub method: String,
-    pub params: Option<Value>,
     pub authority: ProcessContractAuthority,
     pub dispatcher: Arc<dyn AsyncHostRequestDispatcher>,
     pub executor: Option<Handle>,
-    pub terminal: Option<TerminalSender>,
+    pub terminal: TerminalSender,
     pub notifications: NotificationSink,
-    pub dispatch: Option<FrameDispatch>,
-    pub active: bool,
-    pub cancel: Option<CancelCause>,
-    pub cancel_deadline: Option<Instant>,
+    pub dispatch: Dispatch,
+    pub cancel: Option<Cancellation>,
     pub outstanding_callbacks: HashSet<String>,
 }
 
@@ -65,19 +75,15 @@ impl PendingInvocation {
     /// claimed its request. Queued root records already have host-visible ids,
     /// but the worker cannot legitimately know them yet.
     pub(super) fn is_visible_to_worker(&self) -> bool {
-        self.active
-            && self
-                .dispatch
-                .as_ref()
-                .is_some_and(FrameDispatch::is_started)
+        matches!(&self.dispatch, Dispatch::Active(frame) if frame.is_started())
     }
 
     pub(super) fn terminal_from_response(
         &self,
         result: Result<Value, ProcessModuleRpcError>,
     ) -> InvocationTerminal {
-        if let Some(cause) = self.cancel {
-            return InvocationTerminal::canceled(cause);
+        if let Some(cancel) = self.cancel {
+            return InvocationTerminal::canceled(cancel.cause);
         }
         match result {
             Ok(value) => InvocationTerminal::Success(value),

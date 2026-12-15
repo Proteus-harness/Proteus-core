@@ -195,8 +195,7 @@ class ConformanceSelection(unittest.TestCase):
                      [*scope, "--no-run", "--lib"],
                      ["-p", "--offline", "proteus-core", "--lib", "--no-run"]):
             with self.subTest(args=args):
-                self.assertFalse(runner.core_lib_compile_scope(args)
-                                 and runner.compile_without_runtime_fixtures(args, {}))
+                self.assertFalse(runner.compile_only(args, full=False, selected_test=None))
         overrides = {
             "PROTEUS_MODULES_SOURCE": "/fixture/modules",
             "PROTEUS_TEST_MODULE_BINARIES": json.dumps({"session-storage": STORAGE}),
@@ -449,6 +448,7 @@ class ConformanceSelection(unittest.TestCase):
                 self.assertFalse(any(key.startswith("PROTEUS_TEST_") for key in env))
         for arguments, env in (
             (["full", "--", "--no-run"], {}),
+            (["full", "--no-run", "--", "--list"], {}),
             (["full", "--no-run", "--no-run"], {}),
             (["full", "--no-run", "--release"], {}),
             (["full", "--no-run"], {"PROTEUS_MODULES_SOURCE": "/fixture/modules"}),

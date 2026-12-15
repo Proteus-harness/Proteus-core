@@ -45,7 +45,7 @@ fn cold_display_reuses_the_validated_records_without_another_storage_traversal()
     for _ in 0..80 {
         backend.append(1);
     }
-    let model = store
+    let (model, _) = store
         .project_read_model(crate::app_server::journal_transcript_from_source)
         .unwrap();
     assert_eq!(model.transcript.len(), 80);
@@ -58,7 +58,7 @@ fn tool_index_writes_only_the_latest_accepted_call() {
 
     let (backend, store) = Backend::store();
     backend.append(4);
-    let model = store.project_read_model(full).unwrap();
+    let (model, _) = store.project_read_model(full).unwrap();
     let source = RemoteCacheSource::read(&store).unwrap();
     let mut rows = model.transcript;
     for (row, (name, call, status)) in rows.iter_mut().zip([
@@ -170,7 +170,7 @@ fn acknowledged_turn_updates_saved_pages_without_reading_the_journal() {
 
     let (backend, store) = Backend::store();
     backend.append(75);
-    let baseline = store.project_read_model(full).unwrap();
+    let (baseline, _) = store.project_read_model(full).unwrap();
     let start = RemoteCacheSource::read(&store).unwrap().snapshot;
     let mut records = DisplayRecordWriter::new().unwrap();
     let mut messages = baseline.conversation.messages;
@@ -406,7 +406,7 @@ fn full_cache_reads_keep_physical_order_and_pinned_history() {
 
     let (backend, store) = Backend::store();
     backend.append(953);
-    let model = store.project_read_model(full).unwrap();
+    let (model, _) = store.project_read_model(full).unwrap();
     let header = cache::header(&store).unwrap();
     let revision = header.source.revision().unwrap();
     let records = backend.0.lock().unwrap().record_reads;
@@ -474,7 +474,7 @@ fn full_cache_reads_keep_physical_order_and_pinned_history() {
 fn conversation_projection_validates_every_transcript_page_without_reading_history() {
     let (backend, store) = Backend::store();
     backend.append(75);
-    let model = store.project_read_model(full).unwrap();
+    let (model, _) = store.project_read_model(full).unwrap();
     let reads = backend.0.lock().unwrap().record_reads;
     assert_eq!(store.fresh_read_conversation().unwrap(), model.conversation);
     assert_eq!(backend.0.lock().unwrap().record_reads, reads);
@@ -555,7 +555,7 @@ mod packs;
 fn full_reprojection_compares_changed_archived_leaf_and_preserves_pinned_history() {
     let (backend, store) = Backend::store();
     backend.append(953);
-    let original = store.project_read_model(full).unwrap();
+    let (original, _) = store.project_read_model(full).unwrap();
     let old_header = cache::header(&store).unwrap();
     let old_revision = old_header.source.revision().unwrap();
     let changed = 401usize;
@@ -608,7 +608,7 @@ mod startup_save;
 fn transcript_collection_keeps_order_across_whole_and_partial_pages() {
     let (backend, store) = Backend::store();
     backend.append(173);
-    let model = store.project_read_model(full).unwrap();
+    let (model, _) = store.project_read_model(full).unwrap();
     let header = cache::header(&store).unwrap();
     let revision = header.source.revision().unwrap();
 
@@ -631,7 +631,7 @@ fn transcript_collection_keeps_order_across_whole_and_partial_pages() {
 fn named_summary_does_not_stop_validation_after_it_finds_a_preview() {
     let (backend, store) = Backend::store();
     backend.append(121);
-    let model = store.project_read_model(full).unwrap();
+    let (model, _) = store.project_read_model(full).unwrap();
     let header = cache::header(&store).unwrap();
     let revision = header.source.revision().unwrap();
     let (count, preview) = store.saved_transcript_summary(&revision).unwrap();

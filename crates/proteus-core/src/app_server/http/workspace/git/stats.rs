@@ -113,10 +113,7 @@ pub(super) fn parse_matching_numstat(
         let Ok(record) = std::str::from_utf8(record) else {
             continue;
         };
-        let mut fields = record.splitn(3, '\t');
-        let (Some(added), Some(deleted), Some(path)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
+        let Some([added, deleted, path]) = super::take_fields(record.splitn(3, '\t')) else {
             continue;
         };
         let path = if path.is_empty() {

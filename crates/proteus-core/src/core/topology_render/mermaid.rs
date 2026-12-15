@@ -9,7 +9,7 @@ use super::helpers::{mermaid_label, ordered_slots};
 /// Diagnostic Mermaid map: slots по `category`/`order`, ToolRegistry как
 /// контейнер реальных tool нод и runtime/uses edges из snapshot.
 pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
-    let mut ids = MermaidIds::default();
+    let mut ids = BTreeMap::new();
     let mut classes = Vec::new();
     let mut out = String::from("flowchart LR\n");
     for def in [
@@ -25,7 +25,7 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
         writeln!(out, "    {def}").expect("writing to String cannot fail");
     }
 
-    let config_id = ids.get("config");
+    let config_id = node_id(&mut ids, NodeKey::Config);
     writeln!(
         out,
         "    {config_id}([\"{}\"])",
@@ -69,7 +69,7 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
             continue;
         }
         if in_registry {
-            ids.alias("tools", zone);
+            ids.insert(NodeKey::Tools, MermaidId::Static(zone));
             writeln!(
                 out,
                 "    subgraph {zone}[\"ToolRegistry · {count} registered\"]"
@@ -79,7 +79,7 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
             out.push_str("    subgraph sg_disabled[\"Provided · не в registry\"]\n");
         }
         for tool in tools.iter().filter(|tool| tool.registered == in_registry) {
-            let id = ids.get(format!("tool:{}", tool.name));
+            let id = node_id(&mut ids, NodeKey::Tool(&tool.name));
             writeln!(out, "        {id}[\"{}\"]", quoted_node_label(&tool.name))
                 .expect("writing to String cannot fail");
             let class = if in_registry && tool.enabled {
@@ -128,8 +128,8 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
     out
 }
 
-fn write_slot(out: &mut String, ids: &mut MermaidIds, slot: &SlotTopology) -> MermaidId {
-    let id = ids.get(format!("slot:{}", slot.id));
+fn write_slot<'a>(out: &mut String, ids: &mut NodeIds<'a>, slot: &'a SlotTopology) -> MermaidId {
+    let id = node_id(ids, NodeKey::Slot(&slot.id));
     let active = slot.active_module.as_deref().unwrap_or("missing");
     let label = format!("{}<br/>{active}", slot.id);
     writeln!(out, "        {id}[\"{}\"]", quoted_node_label(&label))
@@ -140,14 +140,26 @@ fn write_slot(out: &mut String, ids: &mut MermaidIds, slot: &SlotTopology) -> Me
 type EdgeKey<'a> = (&'a str, &'a str, &'a str);
 
 fn add_edge<'a>(
-    ids: &MermaidIds,
+    ids: &NodeIds<'_>,
     out: &mut String,
     edges: &mut BTreeMap<EdgeKey<'a>, ()>,
     from_key: &'a str,
     to_key: &'a str,
     label: &'a str,
 ) {
-    let (Some(from), Some(to)) = (ids.lookup(from_key), ids.lookup(to_key)) else {
+    let lookup = |key: &str| {
+        let node = match key {
+            "config" => NodeKey::Config,
+            "tools" => NodeKey::Tools,
+            _ => match key.split_once(':')? {
+                ("slot", id) => NodeKey::Slot(id),
+                ("tool", name) => NodeKey::Tool(name),
+                _ => return None,
+            },
+        };
+        ids.get(&node).copied()
+    };
+    let (Some(from), Some(to)) = (lookup(from_key), lookup(to_key)) else {
         return;
     };
     // Node keys have unique printed IDs: "tools" is the only key for
@@ -211,27 +223,20 @@ impl fmt::Display for MermaidId {
     }
 }
 
-#[derive(Default)]
-struct MermaidIds {
-    ids: BTreeMap<Cow<'static, str>, MermaidId>,
+// Keep the order of the original wire keys without allocating prefixed names.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum NodeKey<'a> {
+    Config,
+    Slot(&'a str),
+    Tool(&'a str),
+    Tools,
 }
 
-impl MermaidIds {
-    fn get(&mut self, key: impl Into<Cow<'static, str>>) -> MermaidId {
-        let next = self.ids.len() + 1;
-        *self
-            .ids
-            .entry(key.into())
-            .or_insert(MermaidId::Number(next))
-    }
+type NodeIds<'a> = BTreeMap<NodeKey<'a>, MermaidId>;
 
-    fn alias(&mut self, key: &'static str, id: &'static str) {
-        self.ids.insert(Cow::Borrowed(key), MermaidId::Static(id));
-    }
-
-    fn lookup(&self, key: &str) -> Option<MermaidId> {
-        self.ids.get(key).copied()
-    }
+fn node_id<'a>(ids: &mut NodeIds<'a>, key: NodeKey<'a>) -> MermaidId {
+    let next = ids.len() + 1;
+    *ids.entry(key).or_insert(MermaidId::Number(next))
 }
 
 #[cfg(test)]

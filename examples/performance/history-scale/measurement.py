@@ -11,7 +11,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "common"))
-from proc_sampler import PHASE_INTERVAL_POLICY, Recorder, Tree, table
+from proc_sampler import PHASE_INTERVAL_POLICY, Recorder, Tree, matching_pids, table
 
 
 def classifier(args):
@@ -101,12 +101,13 @@ def memory_trace_receipt(path, offset, case, ready=None):
 
 
 class Metrics:
+    _INTERVAL_COUNTERS = ("cpu_ticks", "read_bytes", "write_bytes", "rchar", "wchar")
     _PHASE_MEMORY = ("rss_kib", "pss_kib", "pss_swap_kib", "swap_pss_kib", "private_kib")
 
     def __init__(self, tree, case, args):
         self.tree, self.args = tree, args
         self.log = Recorder(tree, case / "samples.jsonl")
-        self.small = []
+        self.samples_by_phase = {}
         self.started = time.monotonic()
 
     def mark(self, phase, **details):
@@ -118,7 +119,7 @@ class Metrics:
         subject = dict(Tree._memory_totals(rows), process_count=len(rows),
                        cpu_percent_one_core=sum(row["interval_cpu_percent_one_core"] or 0 for row in rows))
         subject["interval_counters"] = {field: sum((row["interval_counters"] or {}).get(field, 0) for row in rows)
-                                        for field in ("cpu_ticks", "read_bytes", "write_bytes", "rchar", "wchar")}
+                                        for field in self._INTERVAL_COUNTERS}
         event["subject"] = subject
         self.log.write(event)
         # Only the exact configured controller root has a known exclusion
@@ -131,11 +132,11 @@ class Metrics:
             # Full observations stay in samples.jsonl and the return value.
             # Retain only the fields used by summary() across the whole run.
             sample = {field: subject[field] for field in self._PHASE_MEMORY}
-            sample.update(phase=event["phase"], interval_seconds=event["interval_seconds"],
+            sample.update(interval_seconds=event["interval_seconds"],
                           phase_interval_eligible=event["phase_interval_eligible"],
                           cpu_percent_one_core=subject["cpu_percent_one_core"],
                           interval_counters=subject["interval_counters"])
-            self.small.append(sample)
+            self.samples_by_phase.setdefault(event["phase"], []).append(sample)
         if subject["pss_swap_kib"] > self.args.max_pss_mib * 1024:
             raise MemoryError(f"subject PSS+SwapPss exceeded {self.args.max_pss_mib} MiB")
         if subject["memory_incomplete_pids"]:
@@ -155,9 +156,12 @@ class Metrics:
             time.sleep(min(self.args.interval, max(0, deadline - time.monotonic())))
 
     def summary(self):
+        def interval_totals(rows):
+            return {field: sum(row["interval_counters"][field] for row in rows)
+                    for field in self._INTERVAL_COUNTERS}
+
         phases = {}
-        for phase in sorted({sample["phase"] for sample in self.small}):
-            samples = [sample for sample in self.small if sample["phase"] == phase]
+        for phase, samples in sorted(self.samples_by_phase.items()):
             phases[phase] = dict(samples=len(samples))
             for key in self._PHASE_MEMORY:
                 values = [sample[key] for sample in samples]
@@ -170,23 +174,20 @@ class Metrics:
             phases[phase]["eligible_interval_samples"] = len(intervals)
             phases[phase]["excluded_interval_samples"] = len(excluded)
             phases[phase]["excluded_interval_seconds"] = sum(sample["interval_seconds"] or 0 for sample in excluded)
-            phases[phase]["excluded_interval_counters"] = {
-                field: sum(sample["interval_counters"][field] for sample in excluded)
-                for field in ("cpu_ticks", "read_bytes", "write_bytes", "rchar", "wchar")}
+            phases[phase]["excluded_interval_counters"] = interval_totals(excluded)
             elapsed = sum(sample["interval_seconds"] for sample in intervals)
-            phase_counters = {field: sum(sample["interval_counters"][field] for sample in intervals)
-                              for field in ("cpu_ticks", "read_bytes", "write_bytes", "rchar", "wchar")}
+            phase_counters = interval_totals(intervals)
             phases[phase]["observed_interval_counters"] = phase_counters
             phases[phase]["observed_interval_seconds"] = elapsed
             phases[phase]["cpu_percent_one_core_weighted_mean"] = (
                 100 * phase_counters["cpu_ticks"] / self.tree.clock_ticks / elapsed if elapsed else None)
         observed = [row for row in self.tree.last.values() if row["group"] in ("backend", "modules")]
         counters = {field: sum(row.get(field, 0) for row in observed)
-                    for field in ("cpu_ticks", "read_bytes", "write_bytes", "rchar", "wchar", "minor_faults", "major_faults")}
+                    for field in self._INTERVAL_COUNTERS + ("minor_faults", "major_faults")}
         counters["cpu_seconds"] = counters["cpu_ticks"] / self.tree.clock_ticks
         return dict(phases=phases, phase_interval_policy=PHASE_INTERVAL_POLICY, subject_observed_counters=counters,
-                    sampled_peak_pss_swap_kib=max((sample["pss_swap_kib"] for sample in self.small), default=0),
-                    sampled_peak_rss_kib=max((sample["rss_kib"] for sample in self.small), default=0),
+                    sampled_peak_pss_swap_kib=max((row["pss_swap_kib"]["peak"] for row in phases.values()), default=0),
+                    sampled_peak_rss_kib=max((row["rss_kib"]["peak"] for row in phases.values()), default=0),
                     sampling_scope="actual Core backends + reference and selected session-storage modules; Python/driver control overhead separately grouped",
                     full_tree=self.tree.totals())
 
@@ -196,12 +197,14 @@ class Metrics:
 
 def cleanup(processes, tree):
     """Only identities discovered under our measured root; never kill by name."""
+    def survivors():
+        current = table()
+        return [pid for pid in matching_pids(current, tree.owned)
+                if pid != os.getpid() and current[pid]["state"] not in ("Z", "X", "x")]
+
     tree.sample()
     for sig in (signal.SIGTERM, signal.SIGKILL):
-        current = table()
-        alive = [pid for pid, start in tree.owned.items() if pid != os.getpid()
-                 and pid in current and current[pid]["start_ticks"] == start
-                 and current[pid]["state"] not in ("Z", "X", "x")]
+        alive = survivors()
         for pid in sorted(alive, reverse=True):
             try:
                 os.kill(pid, sig)
@@ -216,11 +219,8 @@ def cleanup(processes, tree):
         if not alive:
             break
         time.sleep(0.05)
-    current = table()
-    survivors = [pid for pid, start in tree.owned.items() if pid != os.getpid() and pid in current
-                 and current[pid]["start_ticks"] == start and current[pid]["state"] not in ("Z", "X", "x")]
-    if survivors:
-        raise RuntimeError(f"owned process identities survived cleanup: {survivors}")
+    if remaining := survivors():
+        raise RuntimeError(f"owned process identities survived cleanup: {remaining}")
 
 
 def save_partial(case, metrics, error=None):

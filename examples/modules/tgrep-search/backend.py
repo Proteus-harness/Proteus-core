@@ -9,6 +9,7 @@ import threading
 from typing import Any
 
 from component_runtime import InvocationContext, ProtocolError
+from search_contract import normalize_prefix
 
 _active: set[subprocess.Popen[str]] = set()
 _lock = threading.Lock()
@@ -51,12 +52,6 @@ def validate_args(args: Any) -> dict[str, Any]:
             "freshness": args.get("freshness", "indexed"),
             "starts_with": args.get("starts_with", []),
             "ends_with": args.get("ends_with", [])}
-
-
-def normalize_prefix(prefix: str) -> str:
-    while prefix.startswith("./"):
-        prefix = prefix[2:]
-    return prefix
 
 
 def matches_path(path: str, args: dict[str, Any],

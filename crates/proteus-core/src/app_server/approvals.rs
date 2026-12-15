@@ -6,11 +6,11 @@
 //! прийти после Resolved. Watcher владеет runtime responder-ом и удаляет
 //! запрос при закрытии requester-а. Закрытие UI не закрывает requester.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::time::Duration;
 
-use super::events::AppEventPublisher;
+use super::{events::AppEventPublisher, responders};
 use anyhow::{Result, anyhow};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::{contracts::ApprovalResponse, core::PendingApproval};
@@ -18,13 +18,7 @@ use crate::{contracts::ApprovalResponse, core::PendingApproval};
 use super::approval_preview::approval_preview_for;
 use proteus_contracts::app_protocol::{AppApprovalId, AppApprovalRequest, AppServerEvent};
 
-pub(super) struct PendingApprovalEntry {
-    /// Канал к watcher-таске; отправка ответа сюда разрешает запрос.
-    resolve: oneshot::Sender<ApprovalResponse>,
-}
-
-pub(super) type PendingApprovalResponders =
-    Arc<Mutex<HashMap<AppApprovalId, PendingApprovalEntry>>>;
+pub(super) type PendingApprovalResponders = responders::Queue<ApprovalResponse>;
 
 /// Принимает approvals из `ChannelApprovalTransport`, присваивает id и
 /// монотонный `seq`, прокидывает attribution (`origin`) из contract-запроса
@@ -75,30 +69,25 @@ pub(super) async fn register_pending_approval(
     responder: oneshot::Sender<ApprovalResponse>,
 ) {
     let approval_id = app_request.approval_id.clone();
-    let (resolve_tx, resolve_rx) = oneshot::channel();
-    let mut pending = pending_approvals.lock().await;
-    pending.insert(
-        approval_id.clone(),
-        PendingApprovalEntry {
-            resolve: resolve_tx,
-        },
-    );
-    let delivered = events
-        .send_required(AppServerEvent::ApprovalRequested {
+    let Some(resolved) = responders::publish(pending_approvals, events, &approval_id, || {
+        AppServerEvent::ApprovalRequested {
             request: Box::new(app_request),
-        })
-        .await;
-    if delivered.is_err() {
-        pending.remove(&approval_id);
+        }
+    })
+    .await
+    else {
         return;
-    }
-    drop(pending);
-    tokio::spawn(watch_pending_approval(
+    };
+    tokio::spawn(responders::watch(
         approval_id,
         responder,
-        resolve_rx,
+        resolved,
         pending_approvals.clone(),
         events.clone(),
+        |approval_id| AppServerEvent::ApprovalResolved {
+            approval_id,
+            approved: false,
+        },
     ));
 }
 
@@ -111,7 +100,7 @@ pub(super) async fn resolve_pending_approval(
     response: ApprovalResponse,
 ) -> Result<()> {
     let mut pending = pending_approvals.lock().await;
-    let entry = pending
+    let resolve = pending
         .remove(approval_id)
         .ok_or_else(|| anyhow!("unknown approval id: {approval_id}"))?;
     let _ = events.send(AppServerEvent::ApprovalResolved {
@@ -119,8 +108,7 @@ pub(super) async fn resolve_pending_approval(
         approved: response.approved,
     });
     drop(pending);
-    entry
-        .resolve
+    resolve
         .send(response)
         .map_err(|_| anyhow!("approval response channel dropped"))?;
     Ok(())
@@ -134,12 +122,12 @@ pub(super) async fn deny_pending_approvals(
 ) {
     let mut guard = pending_approvals.lock().await;
     let pending = std::mem::take(&mut *guard);
-    for (approval_id, entry) in pending {
+    for (approval_id, resolve) in pending {
         let _ = events.send(AppServerEvent::ApprovalResolved {
             approval_id,
             approved: false,
         });
-        let _ = entry.resolve.send(ApprovalResponse::deny(note.clone()));
+        let _ = resolve.send(ApprovalResponse::deny(note.clone()));
     }
 }
 
@@ -160,36 +148,4 @@ fn spawn_approval_timeout(
         )
         .await;
     });
-}
-
-/// Владеет responder-ом оркестратора. Форвардит уже опубликованное решение
-/// либо удаляет осиротевший запрос и публикует отказ при закрытии requester-а.
-async fn watch_pending_approval(
-    approval_id: AppApprovalId,
-    mut responder: oneshot::Sender<ApprovalResponse>,
-    resolve_rx: oneshot::Receiver<ApprovalResponse>,
-    pending_approvals: PendingApprovalResponders,
-    events: AppEventPublisher,
-) {
-    tokio::select! {
-        biased;
-        resolved = resolve_rx => {
-            // Err означает, что resolve_tx дропнули без ответа; записи в map
-            // уже нет, событие эмитить не о чем.
-            if let Ok(response) = resolved {
-                let _ = responder.send(response);
-            }
-        }
-
-        _ = responder.closed() => {
-            let mut pending = pending_approvals.lock().await;
-            let removed = pending.remove(&approval_id).is_some();
-            if removed {
-                let _ = events.send(AppServerEvent::ApprovalResolved {
-                    approval_id,
-                    approved: false,
-                });
-            }
-        }
-    }
 }

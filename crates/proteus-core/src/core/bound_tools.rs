@@ -8,9 +8,10 @@ use serde_json::{Value, json};
 
 use crate::{
     contracts::{
-        ApprovalPolicy, ApprovalRequest, ApprovalTransport, ExecutionAttribution, ExecutionContext,
-        ExecutionPermissionGrants, ExecutionScope, NoopToolExecutionRecorder, PolicyContext,
-        RequestOrigin, ToolContext, ToolExecutionRecorder, ToolRegistry,
+        AgentTurnAttribution, ApprovalPolicy, ApprovalRequest, ApprovalTransport,
+        ExecutionAttribution, ExecutionContext, ExecutionPermissionGrants, ExecutionScope,
+        NoopToolExecutionRecorder, PolicyContext, RequestOrigin, ToolContext,
+        ToolExecutionRecorder, ToolRegistry,
     },
     domain::{PolicyDecision, ToolCall, ToolCallResolution, ToolResult, ToolSpec},
 };
@@ -33,21 +34,14 @@ const DEFAULT_MAX_OUTPUT_BYTES: usize = 200_000;
 pub struct ToolExecutionBinding {
     scope: ExecutionScope,
     attribution: ExecutionAttribution,
-    origin: RequestOrigin,
+    thread_label: Option<String>,
     recorder: Arc<dyn ToolExecutionRecorder>,
     presentation: Option<Arc<ToolTurnPresentation>>,
 }
 
 impl ToolExecutionBinding {
     pub fn detached(scope: ExecutionScope) -> Self {
-        let execution_id = scope.execution_id;
-        Self {
-            scope,
-            attribution: ExecutionAttribution::detached(execution_id),
-            origin: RequestOrigin::for_execution(execution_id),
-            recorder: Arc::new(NoopToolExecutionRecorder),
-            presentation: None,
-        }
+        Self::attributed(scope, None, None, Arc::new(NoopToolExecutionRecorder))
     }
 
     pub fn with_recorder(mut self, recorder: Arc<dyn ToolExecutionRecorder>) -> Self {
@@ -55,26 +49,33 @@ impl ToolExecutionBinding {
         self
     }
 
-    pub(crate) fn attributed(
+    pub(super) fn attributed(
         scope: ExecutionScope,
-        attribution: ExecutionAttribution,
-        origin: RequestOrigin,
+        agent: Option<AgentTurnAttribution>,
+        thread_label: Option<String>,
         recorder: Arc<dyn ToolExecutionRecorder>,
     ) -> Self {
-        debug_assert_eq!(scope.execution_id, attribution.execution_id);
-        debug_assert_eq!(scope.execution_id, origin.execution_id);
-        debug_assert_eq!(
-            attribution.agent.map(|agent| agent.thread_id),
-            origin.thread_id
-        );
-        debug_assert_eq!(attribution.agent.map(|agent| agent.turn_id), origin.turn_id);
         Self {
+            attribution: ExecutionAttribution {
+                execution_id: scope.execution_id,
+                agent,
+            },
             scope,
-            attribution,
-            origin,
+            thread_label,
             recorder,
             presentation: None,
         }
+    }
+
+    // Approval and user input must address the same owner as the recorded call.
+    pub(super) fn request_origin(&self) -> RequestOrigin {
+        let execution_id = self.attribution.execution_id;
+        let Some(turn) = self.attribution.agent else {
+            return RequestOrigin::for_execution(execution_id);
+        };
+        let mut origin = RequestOrigin::for_turn(execution_id, turn.thread_id, turn.turn_id);
+        origin.label = self.thread_label.clone();
+        origin
     }
 
     pub(super) fn with_presentation(mut self, presentation: Option<ToolTurnPresentation>) -> Self {
@@ -151,12 +152,6 @@ impl BoundTools {
 
     pub fn binding(&self) -> &ToolExecutionBinding {
         &self.binding
-    }
-
-    pub(crate) fn supports_parallel_tool_calls(&self, name: &str) -> bool {
-        self.registry
-            .get(name)
-            .is_some_and(|tool| tool.spec().supports_parallel_tool_calls)
     }
 
     pub fn with_hooks(mut self, hooks: Arc<dyn crate::contracts::ExecutionHooks>) -> Self {
@@ -354,14 +349,14 @@ impl BoundTools {
             .recorder
             .tool_call_requested(self.binding.attribution, owner, &call)
             .await?;
-        with_operation_scope(
+        OperationFrame::new(
             crate::contracts::OperationOwner::Tool {
                 call_id: call.id.clone(),
             },
             lineage,
             cancellation,
-            self.execute_requested(cwd, call, parent_call_id, enrich),
         )
+        .scope(self.execute_requested(cwd, call, parent_call_id, enrich))
         .await
     }
 
@@ -437,7 +432,7 @@ impl BoundTools {
                 }
                 let approval_request = self.approval.request_approval(
                     ApprovalRequest::new(call.clone(), cwd.clone(), reason.clone(), tool_spec)
-                        .with_origin(self.binding.origin.clone()),
+                        .with_origin(self.binding.request_origin()),
                 );
                 let parent_cancellation = super::model_call_scope::operation_cancellation(
                     &self.binding.scope.cancellation,

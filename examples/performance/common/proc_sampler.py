@@ -31,23 +31,43 @@ def read_stat(path: Path) -> dict:
     raw = (path / "stat").read_text()
     end = raw.rindex(")")
     values = raw[end + 2:].split()
+    parent = int(values[1])  # A truncated row must fail before parsing the command name.
     return {
         "pid": int(path.name), "name": raw[raw.index("(") + 1:end],
-        "state": values[0], "parent": int(values[1]),
+        "state": values[0], "parent": parent,
         "start_ticks": int(values[19]), "cpu_ticks": int(values[11]) + int(values[12]),
         "minor_faults": int(values[7]), "major_faults": int(values[9]),
     }
 
 
-def table(proc: Path = Path("/proc")) -> dict[int, dict]:
+def table(proc: Path = Path("/proc"), *, reject_short=False) -> dict[int, dict]:
     result = {}
     for path in proc.iterdir():
         if path.name.isdigit():
             try:
                 result[int(path.name)] = read_stat(path)
-            except (OSError, ValueError, IndexError):
+            except (OSError, ValueError):
                 pass
+            except IndexError:
+                if reject_short:
+                    raise
     return result
+
+
+def matching_pids(current, owned):
+    """Match generations first, preserving the caller's teardown order."""
+    return [pid for pid, start in owned.items()
+            if pid in current and current[pid]["start_ticks"] == start]
+
+
+def tree_pids(current, seeds):
+    """Include descendants of verified seeds only, never an unchecked root PID."""
+    roots = set(seeds)
+    while True:
+        more = {pid for pid, row in current.items() if row["parent"] in roots} - roots
+        if not more:
+            return roots
+        roots.update(more)
 
 
 def default_group(row: dict) -> str:
@@ -140,14 +160,7 @@ class Tree:
         except (OSError, ValueError, IndexError):
             boot_ticks = None
         current = table(self.proc)
-        roots = {pid for pid, start in self.owned.items()
-                 if pid in current and current[pid]["start_ticks"] == start}
-        # No unconditional root insertion: a recycled root PID must never be owned.
-        while True:
-            more = {pid for pid, row in current.items() if row["parent"] in roots} - roots
-            if not more:
-                break
-            roots.update(more)
+        roots = tree_pids(current, matching_pids(current, self.owned))
         for pid in roots:
             self.owned[pid] = current[pid]["start_ticks"]
         processes = []
@@ -194,9 +207,12 @@ class Tree:
             processes.append(row)
             alive.add(identity)
         cpu_percent = None if not elapsed else 100 * deltas["cpu_ticks"] / self.clock_ticks / elapsed
+        by_group = {group: [] for group in GROUPS}
+        for row in processes:
+            by_group.setdefault(row["group"], []).append(row)
         groups = {}
-        for group in sorted(set(GROUPS) | {row["group"] for row in processes}):
-            rows = [row for row in processes if row["group"] == group]
+        for group in sorted(by_group):
+            rows = by_group.pop(group)
             groups[group] = self._memory_totals(rows)
             groups[group]["process_count"] = len(rows)
             groups[group]["interval_counters"] = ({field: sum((row["interval_counters"] or {}).get(field, 0)
@@ -238,13 +254,12 @@ class Tree:
     def _memory_totals(rows: list[dict]) -> dict:
         def total(field):
             return sum(row.get(field) or 0 for row in rows)
+        rss, pss, swap = total("Rss"), total("Pss"), total("SwapPss")
+        clean, dirty = total("Private_Clean"), total("Private_Dirty")
         return {
-            "rss_kib": total("Rss"), "pss_kib": total("Pss"),
-            "pss_swap_kib": total("Pss") + total("SwapPss"),
-            "swap_pss_kib": total("SwapPss"),
-            "private_kib": total("Private_Clean") + total("Private_Dirty"),
-            "private_clean_kib": total("Private_Clean"),
-            "private_dirty_kib": total("Private_Dirty"),
+            "rss_kib": rss, "pss_kib": pss, "pss_swap_kib": pss + swap,
+            "swap_pss_kib": swap, "private_kib": clean + dirty,
+            "private_clean_kib": clean, "private_dirty_kib": dirty,
             # Older kernels may omit these fields. A partial sum would make
             # changed process coverage look like a change in resident memory.
             **{field.lower() + "_kib": total(field) if all(field in row for row in rows) else None

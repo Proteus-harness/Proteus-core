@@ -51,11 +51,7 @@ pub(super) fn json(
         source.remove("modes");
         return Ok(());
     }
-    let entries = source
-        .entry("modes")
-        .or_insert_with(|| serde_json::json!({}))
-        .as_object_mut()
-        .context("modes must be an object")?;
+    let entries = json_child(source, "modes").context("modes must be an object")?;
     entries.retain(|name, _| modes.contains_key(name));
     for (name, definition, _) in changed_modes(modes, baseline) {
         entries.insert(name.clone(), serde_json::to_value(definition)?);
@@ -124,12 +120,7 @@ pub(super) fn toml(
             };
             let next = match value {
                 ModeField::Text(text) => toml_edit::value(text),
-                ModeField::List(items) => toml_edit::value(
-                    items
-                        .iter()
-                        .map(String::as_str)
-                        .collect::<toml_edit::Array>(),
-                ),
+                ModeField::List(items) => toml_fields::string_array(items),
             };
             toml_fields::assign(table, key, next);
         }

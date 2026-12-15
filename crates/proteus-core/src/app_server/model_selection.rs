@@ -55,35 +55,33 @@ pub(super) async fn inactive_model_options(
 ) -> Vec<ModelOption> {
     let groups = configured_inactive_model_groups(config, active);
     let deadline = Instant::now() + INACTIVE_CATALOG_LIMIT;
-    let lookup = |(provider, configured)| async move {
-        if Instant::now() < deadline
-            && let Ok(Ok(catalog)) = timeout_at(
-                deadline,
-                registry.interactive_inactive_model_catalog(provider),
-            )
-            .await
-        {
-            return (provider, configured, catalog);
+    // Reserve each provider's place before discovery. Unordered completion
+    // can refill any slot immediately without reordering the picker.
+    let mut rows: Vec<_> = groups
+        .into_iter()
+        .map(|(provider, models)| (provider, models, None))
+        .collect();
+    let mut in_flight = FuturesUnordered::new();
+    for (provider, _, result) in &mut rows {
+        if in_flight.len() == INACTIVE_CATALOG_CONCURRENCY {
+            in_flight.next().await;
         }
-        (provider, configured, registry.last_model_catalog(provider))
-    };
-    // Refill a slot when *any* provider finishes. A slow provider must not
-    // spend the shared deadline on behalf of untouched independent providers.
-    let mut completed = Vec::with_capacity(groups.len());
-    let mut groups = groups.into_iter();
-    let mut lookups = FuturesUnordered::new();
-    for group in groups.by_ref().take(INACTIVE_CATALOG_CONCURRENCY) {
-        lookups.push(lookup(group));
+        in_flight.push(async move {
+            *result = if Instant::now() < deadline
+                && let Ok(Ok(catalog)) = timeout_at(
+                    deadline,
+                    registry.interactive_inactive_model_catalog(provider),
+                )
+                .await
+            {
+                catalog
+            } else {
+                registry.last_model_catalog(provider)
+            };
+        });
     }
-    while let Some(result) = lookups.next().await {
-        completed.push(result);
-        if let Some(group) = groups.next() {
-            lookups.push(lookup(group));
-        }
-    }
-    // Restore configured provider order, not the order of individual model rows.
-    completed.sort_unstable_by_key(|(provider, _, _)| *provider);
-    resolved_inactive_options(completed)
+    in_flight.collect::<()>().await;
+    resolved_inactive_options(rows)
 }
 
 pub(super) fn cached_inactive_model_options(

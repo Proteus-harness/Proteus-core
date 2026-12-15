@@ -239,29 +239,21 @@ pub struct JournalProjection {
 }
 
 fn required_turn_id(record: &JournalRecord) -> Result<TurnId> {
-    record.turn_id.ok_or_else(|| {
-        anyhow::anyhow!(
-            "journal record {} ({:?}) requires turn_id",
-            record.record_id,
-            record.entry.kind()
-        )
-    })
+    required_id(record, record.turn_id, "turn_id")
 }
 
 fn required_thread_id(record: &JournalRecord) -> Result<ThreadId> {
-    record.thread_id.ok_or_else(|| {
-        anyhow::anyhow!(
-            "journal record {} ({:?}) requires thread_id",
-            record.record_id,
-            record.entry.kind()
-        )
-    })
+    required_id(record, record.thread_id, "thread_id")
 }
 
 fn required_execution_id(record: &JournalRecord) -> Result<ExecutionId> {
-    record.execution_id.ok_or_else(|| {
+    required_id(record, record.execution_id, "execution_id")
+}
+
+fn required_id<T>(record: &JournalRecord, id: Option<T>, field: &'static str) -> Result<T> {
+    id.ok_or_else(|| {
         anyhow::anyhow!(
-            "journal record {} ({:?}) requires execution_id",
+            "journal record {} ({:?}) requires {field}",
             record.record_id,
             record.entry.kind()
         )

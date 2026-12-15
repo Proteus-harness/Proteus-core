@@ -12,6 +12,7 @@ use crate::{
 use anyhow::{Result, anyhow};
 use proteus_contracts::app_protocol::{AppExecutionState, AppSessionSnapshot};
 use proteus_session_semantics::session_preview::TextPreview;
+use std::ops::Range;
 use std::sync::{Arc, MutexGuard, OnceLock, Weak};
 
 #[derive(Clone)]
@@ -65,34 +66,30 @@ impl TranscriptParts {
 
 pub(in crate::app_server) struct TranscriptSummaryParts {
     pub history: Arc<CompletedTranscript>,
-    skip: usize,
-    progress_count: usize,
+    resident: Range<usize>,
     progress_preview: TextPreview,
 }
 
+// Apply the archive overlap once to the combined completed + live rows
+// for presence, catalogue and full-summary reads.
+fn resident_rows(history: &CompletedTranscript, progress: &TurnProgress) -> Range<usize> {
+    let end = history.messages.len() + progress.snapshot_len();
+    let skip = if cfg!(unix) && history.archived_revision().is_some() {
+        super::super::ARCHIVED_TRANSCRIPT_TAIL
+    } else {
+        0
+    };
+    skip.min(end)..end
+}
+
 impl TranscriptSummaryParts {
-    fn overlap_skip(history: &CompletedTranscript) -> usize {
-        if cfg!(unix) && history.archived_revision().is_some() {
-            super::super::ARCHIVED_TRANSCRIPT_TAIL
-        } else {
-            0
-        }
-    }
-
-    fn has_resident_rows(history: &CompletedTranscript, progress: &TurnProgress) -> bool {
-        let skip = Self::overlap_skip(history);
-        let completed = history.messages.len();
-        completed > skip || progress.snapshot_len() > skip.saturating_sub(completed)
-    }
-
     fn capture(history: Arc<CompletedTranscript>, progress: &TurnProgress) -> Self {
-        let skip = Self::overlap_skip(&history);
-        let (progress_count, progress_preview) =
-            progress.summary_after(skip.saturating_sub(history.messages.len()));
+        let resident = resident_rows(&history, progress);
+        let progress_preview =
+            progress.preview_after(resident.start.saturating_sub(history.messages.len()));
         Self {
             history,
-            skip,
-            progress_count,
+            resident,
             progress_preview,
         }
     }
@@ -101,13 +98,9 @@ impl TranscriptSummaryParts {
         self,
         (archive_count, mut preview): (usize, TextPreview),
     ) -> (usize, Option<String>) {
-        let completed = &self.history.messages[self.skip.min(self.history.messages.len())..];
-        preview.observe_rows(preview_rows(completed));
+        preview.observe_rows(preview_rows(&self.history.messages).skip(self.resident.start));
         preview.append(self.progress_preview);
-        (
-            archive_count + completed.len() + self.progress_count,
-            preview.finish(),
-        )
+        (archive_count + self.resident.len(), preview.finish())
     }
 }
 
@@ -264,7 +257,7 @@ impl AppEventPublisher {
         let view = self.lock_view();
         view.history
             .as_ref()
-            .is_ok_and(|history| TranscriptSummaryParts::has_resident_rows(history, &view.progress))
+            .is_ok_and(|history| !resident_rows(history, &view.progress).is_empty())
     }
 
     pub(in crate::app_server) fn transcript_summary_parts(&self) -> Result<TranscriptSummaryParts> {
@@ -283,8 +276,7 @@ impl AppEventPublisher {
         // A provisional catalogue row hides its excerpt. A validated paged
         // view already has one from the same source; its tail cannot replace it.
         if history.provisional || history.paged_catalog_preview.is_some() {
-            let count = (history.messages.len() + view.progress.snapshot_len())
-                .saturating_sub(TranscriptSummaryParts::overlap_skip(&history));
+            let count = resident_rows(&history, &view.progress).len();
             drop(view);
             let preview = if history.provisional {
                 None

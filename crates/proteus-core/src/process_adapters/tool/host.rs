@@ -1,11 +1,11 @@
-use super::super::host_rpc::{callback_error, decode, encode};
+use super::super::host_rpc::{callback_error, decode};
 use crate::{
     contracts::{
         CancellationToken, ConversationReader, ReadConversationRequest,
         SessionConversationSnapshot, TOOL_HOST_CONVERSATION_SNAPSHOT_METHOD,
         TOOL_HOST_READ_CONVERSATION_METHOD,
     },
-    domain::ToolCall,
+    domain::SessionId,
 };
 use proteus_module_protocol::{
     ProcessModuleRpcError,
@@ -16,12 +16,11 @@ use std::sync::Arc;
 pub(super) struct ToolHost {
     pub terminal_host: Option<Arc<dyn crate::contracts::ToolTerminalHost>>,
     pub terminal_client: Arc<super::super::client::ProcessExportClient>,
-    pub terminal_context: proteus_contracts::process_module::ToolModuleInvocationContext,
+    pub input: Arc<crate::contracts::ProcessToolInvokeInput>,
     pub terminal_ref: Arc<tokio::sync::Mutex<Option<crate::contracts::ToolTerminalRef>>>,
     pub operations: Option<Arc<dyn crate::contracts::ToolHost>>,
     pub conversation: Option<Arc<dyn ConversationReader>>,
-    pub session_id: Option<crate::domain::SessionId>,
-    pub call: ToolCall,
+    pub session_id: Option<SessionId>,
     pub cancellation: CancellationToken,
 }
 
@@ -30,7 +29,7 @@ impl AsyncHostRequestDispatcher for ToolHost {
         if request.method == crate::contracts::TOOL_HOST_PUBLISH_TERMINAL_METHOD {
             let host = self.terminal_host.clone();
             let client = self.terminal_client.clone();
-            let context = self.terminal_context.clone();
+            let input = self.input.clone();
             let terminal_ref = self.terminal_ref.clone();
             let cancellation = self.cancellation.clone();
             return Box::pin(async move {
@@ -48,7 +47,13 @@ impl AsyncHostRequestDispatcher for ToolHost {
                     );
                     let controller = Arc::new(TerminalController {
                         client,
-                        context,
+                        // A controller can outlive its call. Never retain arguments there.
+                        context: proteus_contracts::process_module::ToolModuleInvocationContext {
+                            cwd: input.cwd.clone(),
+                            attribution: input.attribution,
+                            skills: input.skills.clone(),
+                            config: serde_json::Value::Null,
+                        },
                         generation: request.invocation.generation(),
                         handle: descriptor.handle.clone(),
                     });
@@ -76,7 +81,7 @@ impl AsyncHostRequestDispatcher for ToolHost {
             };
         }
         let reader = self.conversation.clone();
-        let call = self.call.clone();
+        let input = self.input.clone();
         let cancellation = self.cancellation.clone();
         let session_id = self.session_id;
         Box::pin(async move {
@@ -96,7 +101,7 @@ impl AsyncHostRequestDispatcher for ToolHost {
                     reader.ok_or_else(|| anyhow::anyhow!("tool invocation has no conversation"))?;
                 let snapshot = reader.read().await?;
                 let snapshot = if method == TOOL_HOST_READ_CONVERSATION_METHOD {
-                    serde_json::to_value(snapshot.for_tool(&call)?)?
+                    serde_json::to_value(snapshot.for_tool(&input.call)?)?
                 } else {
                     serde_json::to_value(SessionConversationSnapshot {
                         session_id: session_id.ok_or_else(|| {
@@ -109,10 +114,8 @@ impl AsyncHostRequestDispatcher for ToolHost {
                 Ok(snapshot)
             }
             .await;
-            encode(
-                result.map_err(|error| callback_error(&method, &error))?,
-                &method,
-            )
+            // Both projections already return a JSON value. Do not rebuild the snapshot.
+            result.map_err(|error| callback_error(&method, &error))
         })
     }
 }

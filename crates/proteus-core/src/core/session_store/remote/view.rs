@@ -295,13 +295,18 @@ impl RemoteSessionStore {
         cache::visit_transcript(self, visit)
     }
 
-    #[cfg(test)]
-    pub(crate) fn project_read_model(
+    /// Keep the refreshed display rows, usage and source inside the store.
+    /// A cache hit returns only the conversation; a rebuild can also return
+    /// the exact context counts published for those messages.
+    pub(crate) fn read_conversation_and_summary(
         &self,
         render: impl FnOnce(&mut RemoteJournalSnapshot, &[ModelRequestUsage]) -> Result<Transcript>,
-    ) -> Result<SessionReadModel> {
-        self.project_sourced_read_model(None, render)
-            .map(|(_, model, _)| model)
+    ) -> Result<(ConversationSnapshot, Option<AppContextHistorySummary>)> {
+        if let Some(conversation) = self.fresh_read_conversation() {
+            return Ok((conversation, None));
+        }
+        let (model, published_context) = self.project_read_model(render)?;
+        Ok((model.conversation, published_context))
     }
 
     /// A transcript-only caller can let publication consume the unused
@@ -316,21 +321,13 @@ impl RemoteSessionStore {
         Ok((source, view.transcript))
     }
 
-    /// Report the source actually validated and rendered. If the caller is
-    /// repairing a named revision, do not publish a different projection.
-    /// A completed cache write returns the exact context counts it published.
-    pub(crate) fn project_sourced_read_model(
+    pub(crate) fn project_read_model(
         &self,
-        expected: Option<&RemoteCacheSource>,
         render: impl FnOnce(&mut RemoteJournalSnapshot, &[ModelRequestUsage]) -> Result<Transcript>,
-    ) -> Result<(
-        RemoteCacheSource,
-        SessionReadModel,
-        Option<AppContextHistorySummary>,
-    )> {
-        let (source, model) = self.prepare_sourced_read_model(expected, render)?;
+    ) -> Result<(SessionReadModel, Option<AppContextHistorySummary>)> {
+        let (source, model) = self.prepare_sourced_read_model(None, render)?;
         let published_context = cache::save_model(self, &source, &model, None);
-        Ok((source, model, published_context))
+        Ok((model, published_context))
     }
 
     fn prepare_sourced_read_model(

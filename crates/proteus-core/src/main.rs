@@ -291,24 +291,30 @@ async fn run_cli() -> Result<()> {
 }
 
 fn render_module_list(manifests: &[ModuleManifest]) -> String {
-    let rows = manifests
+    // Only the capability list needs formatting before the table's two passes.
+    let capabilities = manifests
         .iter()
-        .map(|manifest| {
-            let capabilities = match manifest.capabilities.as_slice() {
-                [] => Cow::Borrowed(""),
-                [capability] => Cow::Borrowed(capability.as_str()),
-                many => Cow::Owned(many.join(",")),
-            };
-            [
-                Cow::Borrowed(manifest.kind.as_str()),
-                Cow::Borrowed(manifest.id.as_str()),
-                capabilities,
-                Cow::Borrowed(manifest.description.as_deref().unwrap_or_default()),
-            ]
+        .map(|manifest| match manifest.capabilities.as_slice() {
+            [] => Cow::Borrowed(""),
+            [capability] => Cow::Borrowed(capability.as_str()),
+            many => Cow::Owned(many.join(",")),
         })
         .collect::<Vec<_>>();
-
-    render_table(["kind", "id", "capabilities", "description"], &rows)
+    let rows = manifests.iter().zip(&capabilities).map(|(manifest, caps)| {
+        [
+            manifest.kind.as_str(),
+            manifest.id.as_str(),
+            caps.as_ref(),
+            manifest.description.as_deref().unwrap_or_default(),
+        ]
+    });
+    let mut out = String::new();
+    diagnostic_table::write_table(
+        &mut out,
+        ["kind", "id", "capabilities", "description"],
+        rows,
+    );
+    out
 }
 
 fn build_tool_registry_for_listing(
@@ -445,13 +451,12 @@ fn render_tool_list(registry: &ToolRegistry) -> String {
         .map(|entry| {
             let spec = entry.tool.spec();
             [
-                spec.name,
-                entry.source.label(),
-                tool_safety_label(&spec.safety).to_owned(),
+                Cow::Owned(spec.name),
+                Cow::Owned(entry.source.label()),
+                Cow::Borrowed(tool_safety_label(&spec.safety)),
                 spec.timeout_ms
-                    .map(|timeout| timeout.to_string())
-                    .unwrap_or_else(|| "-".to_owned()),
-                spec.description,
+                    .map_or(Cow::Borrowed("-"), |ms| Cow::Owned(ms.to_string())),
+                Cow::Owned(spec.description),
             ]
         })
         .collect::<Vec<_>>();
@@ -541,10 +546,10 @@ fn resolve_permission_mode(cli: &Cli, configured: PermissionMode) -> Result<Perm
 }
 
 async fn run_repl(client: &mut CliAppClient) -> Result<()> {
-    let mut config = client.config_summary().await?;
+    let config = client.config_summary().await?;
     println!("{}", repl_header(&config)?);
     let tty_composer = io::stdin().is_terminal() && io::stdout().is_terminal();
-    let mut footer = initial_footer(&config)?;
+    let (mut configured_model, mut footer) = initial_footer(config)?;
 
     loop {
         print_composer_prompt(&footer, tty_composer)?;
@@ -571,8 +576,7 @@ async fn run_repl(client: &mut CliAppClient) -> Result<()> {
             match client.execute_command(input.to_owned()).await {
                 Ok(proteus_contracts::app_protocol::commands::CommandOutput::Display { text }) => {
                     println!("{text}");
-                    config = client.config_summary().await?;
-                    footer = initial_footer(&config)?;
+                    (configured_model, footer) = initial_footer(client.config_summary().await?)?;
                     continue;
                 }
                 Ok(proteus_contracts::app_protocol::commands::CommandOutput::Prompt { text }) => {
@@ -592,7 +596,7 @@ async fn run_repl(client: &mut CliAppClient) -> Result<()> {
         match run_with_spinner(client, prompt, tty_composer).await {
             Ok(output) => {
                 print_assistant_output(&output.text, tty_composer).await?;
-                footer = footer_from_output(&config, &output)?;
+                footer = footer_from_output(&configured_model, &output);
             }
             Err(error) => eprintln!("error: {error:#}"),
         }

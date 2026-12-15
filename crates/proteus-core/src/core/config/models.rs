@@ -8,11 +8,27 @@ use serde_json::{Map, Value};
 
 use super::{ModelConfig, ProviderProfileConfig};
 
+type SourceModelComponent<'a> = (&'a String, &'a Map<String, Value>, &'a Value);
+
+// Defer shape errors to inheritance: an independent child may never use this section.
+fn model_components(
+    components: &Map<String, Value>,
+) -> impl Iterator<Item = SourceModelComponent<'_>> {
+    components.iter().filter_map(|(name, component)| {
+        let fields = component.as_object()?;
+        Some((name, fields, fields.get("exports")?.get("model")?))
+    })
+}
+
+pub(super) fn has_model_binding(components: &Map<String, Value>, id: &str) -> bool {
+    model_components(components).any(|(_, _, models)| models.get(id).is_some())
+}
+
 #[derive(Default)]
 struct ModelScope<'a> {
     presets: Cow<'a, BTreeMap<String, ProviderProfileConfig>>,
     selected: Option<String>,
-    components: Vec<(&'a String, &'a Map<String, Value>, &'a Value)>,
+    components: Vec<SourceModelComponent<'a>>,
     settings: Option<&'a Map<String, Value>>,
 }
 
@@ -31,7 +47,7 @@ impl ModelScope<'_> {
 }
 
 pub(super) fn normalize_model_sources(source: &mut Value) -> Result<()> {
-    normalize(source, None).map(|_| ())
+    normalize(source, None, false).map(|_| ())
 }
 
 fn named_presets(value: Value) -> Result<BTreeMap<String, ProviderProfileConfig>> {
@@ -94,15 +110,15 @@ fn explicit_selection(value: &Value) -> bool {
             .is_some_and(|value| !value.is_null())
 }
 
-fn normalize<'a>(
-    source: &'a mut Value,
-    parent: Option<&'a ModelScope<'_>>,
-) -> Result<ModelScope<'a>> {
+// Keep the borrowed catalogue and bindings local. A parent needs only the
+// child's validated selection, never the child scope or serialized defaults.
+fn normalize(
+    source: &mut Value,
+    parent: Option<&ModelScope<'_>>,
+    project_role_model: bool,
+) -> Result<Option<ModelConfig>> {
+    let explicit = explicit_selection(source);
     let object = source.as_object_mut().context("config must be an object")?;
-    let explicit = object.get("model").is_some_and(|value| !value.is_null())
-        || object
-            .get("active_provider")
-            .is_some_and(|value| !value.is_null());
     ensure!(
         !(object.contains_key("model") && object.contains_key("active_provider")),
         "config must choose model or active_provider, not both"
@@ -170,21 +186,21 @@ fn normalize<'a>(
             _ => {}
         }
     }
-    let Some(control) = control else {
-        return Ok(scope);
+    let Some(control) = control.filter(|control| {
+        control
+            .get("roles")
+            .and_then(Value::as_array)
+            .is_some_and(|roles| !roles.is_empty())
+    }) else {
+        return Ok(selected.filter(|_| project_role_model));
     };
-    let has_roles = control
-        .get("roles")
-        .and_then(Value::as_array)
-        .is_some_and(|roles| !roles.is_empty());
-    if !has_roles {
-        return Ok(scope);
-    }
     control.insert(
         "model_presets".into(),
         serde_json::to_value(&scope.presets)?,
     );
-    control.insert("model_defaults".into(), serde_json::to_value(selected)?);
+    control.insert("model_defaults".into(), serde_json::to_value(&selected)?);
+    // Do not retain inherited or detached defaults while resolving descendants.
+    let selected = selected.filter(|_| project_role_model);
     let roles = control["roles"]
         .as_array_mut()
         .context("agent_control.roles must be an array")?;
@@ -192,15 +208,7 @@ fn normalize<'a>(
         .iter()
         .any(|role| role.get("config").is_some_and(Value::is_object))
     {
-        scope.components = components
-            .into_iter()
-            .flatten()
-            .filter_map(|(name, component)| {
-                let fields = component.as_object()?;
-                let models = fields.get("exports")?.get("model")?;
-                Some((name, fields, models))
-            })
-            .collect();
+        scope.components = components.into_iter().flat_map(model_components).collect();
     }
     for role in roles {
         let detached_workflow = is_detached_workflow(role);
@@ -235,9 +243,9 @@ fn normalize<'a>(
                     .unwrap()
                     .insert("model".into(), Value::String(name.clone()));
             }
-            let child_scope = normalize(child, Some(&scope))?;
-            if !detached_workflow && (child_explicit || role_choice.is_some()) {
-                let model = child_scope.selected_model()?;
+            let project = !detached_workflow && (child_explicit || role_choice.is_some());
+            let model = normalize(child, Some(&scope), project)?;
+            if project {
                 role.insert("model".into(), serde_json::to_value(model)?);
             }
         } else if let Some(name) = role_choice {
@@ -249,7 +257,7 @@ fn normalize<'a>(
             role.insert("model".into(), serde_json::to_value(model)?);
         }
     }
-    Ok(scope)
+    Ok(selected)
 }
 
 fn same_component_launch(left: &Map<String, Value>, right: &Map<String, Value>) -> bool {
@@ -281,14 +289,7 @@ fn inherit_bindings(
             .as_object()
             .context("model exports must be an object")?;
         for (id, export) in models.iter().filter(|(id, _)| wanted.contains(id.as_str())) {
-            let already_bound = components.values().any(|component| {
-                component
-                    .get("exports")
-                    .and_then(|exports| exports.get("model"))
-                    .and_then(|models| models.get(id))
-                    .is_some()
-            });
-            if already_bound {
+            if has_model_binding(&components, id) {
                 continue;
             }
             let target = components.entry(name.clone()).or_insert_with(|| {
@@ -296,7 +297,7 @@ fn inherit_bindings(
                 let mut launch = Map::new();
                 for (key, value) in inherited_launch {
                     let value = if key == "exports" {
-                        serde_json::json!({"model":{}})
+                        Value::Object(Map::new())
                     } else {
                         value.clone()
                     };
@@ -304,22 +305,16 @@ fn inherit_bindings(
                 }
                 Value::Object(launch)
             });
-            let target_launch = target.as_object().context("component must be an object")?;
+            let target = target
+                .as_object_mut()
+                .context("component must be an object")?;
             ensure!(
-                same_component_launch(target_launch, inherited_launch),
+                same_component_launch(target, inherited_launch),
                 "conflicting model component binding {name:?}"
             );
-            let exports = target
-                .as_object_mut()
-                .unwrap()
-                .entry("exports")
-                .or_insert_with(|| serde_json::json!({}))
-                .as_object_mut()
+            let exports = super::json_child(target, "exports")
                 .context("component exports must be an object")?;
-            exports
-                .entry("model")
-                .or_insert_with(|| serde_json::json!({}))
-                .as_object_mut()
+            super::json_child(exports, "model")
                 .context("model exports must be an object")?
                 .insert(id.clone(), export.clone());
         }
@@ -328,15 +323,9 @@ fn inherit_bindings(
         object.insert("components".into(), Value::Object(components));
     }
     if let Some(inherited) = parent.settings.filter(|s| !s.is_empty()) {
-        let module_config = object
-            .entry("module_config")
-            .or_insert_with(|| serde_json::json!({}))
-            .as_object_mut()
+        let module_config = super::json_child(object, "module_config")
             .context("module_config must be an object")?;
-        let settings = module_config
-            .entry("model")
-            .or_insert_with(|| serde_json::json!({}))
-            .as_object_mut()
+        let settings = super::json_child(module_config, "model")
             .context("model settings must be an object")?;
         for (id, value) in inherited {
             if wanted.contains(id.as_str()) {

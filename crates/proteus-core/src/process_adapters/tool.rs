@@ -117,34 +117,28 @@ impl Tool for ProcessTool {
         // The process request never includes the parent task. Release its
         // private copy before cloning the tool call.
         drop(ctx.task);
-        let request = ProcessToolInvokeInput {
+        // The wire request and host callbacks must describe the same invocation.
+        let input = Arc::new(ProcessToolInvokeInput {
             call: call.clone(),
             cwd: ctx.cwd,
             attribution: ctx.attribution,
             skills: self.skills.clone(),
-        };
-        let terminal_context = proteus_contracts::process_module::ToolModuleInvocationContext {
-            cwd: request.cwd.clone(),
-            attribution: request.attribution.clone(),
-            skills: request.skills.clone(),
-            config: serde_json::Value::Null,
-        };
+        });
         let terminal_ref = Arc::new(tokio::sync::Mutex::new(None));
         let cancellation = ctx.cancellation;
         let response: ProcessToolInvokeResponse = self
             .client
             .invoke_with_dispatcher_and_cancellation(
                 PROCESS_TOOL_INVOKE_METHOD,
-                request,
+                input.as_ref(),
                 Arc::new(host::ToolHost {
                     terminal_host: ctx.terminal_host,
                     terminal_client: self.client.clone(),
-                    terminal_context,
+                    input: input.clone(),
                     terminal_ref: terminal_ref.clone(),
                     operations: ctx.host,
                     conversation: ctx.conversation,
                     session_id: ctx.conversation_session_id,
-                    call: call.clone(),
                     cancellation: cancellation.clone(),
                 }),
                 &cancellation,

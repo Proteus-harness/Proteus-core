@@ -43,11 +43,10 @@ impl AppConfig {
         self.modules.validate_hooks()?;
         self.validate_observers(points)?;
         if let Some(id) = &self.agent_control.coordinator
-            && !self.components.values().any(|component| {
-                component.exports().any(|(slot, export, _)| {
-                    slot == proteus_contracts::contracts::agent_coordination::SLOT && export == id
-                })
-            })
+            && self
+                .export_owners(proteus_contracts::contracts::agent_coordination::SLOT, id)
+                .next()
+                .is_none()
         {
             bail!("unknown agent coordination export {id:?}");
         }
@@ -128,11 +127,7 @@ impl AppConfig {
 
     fn require_unary_export(&self, slot: &str, id: &str) -> Result<()> {
         ensure!(
-            !id.trim().is_empty()
-                && self
-                    .components
-                    .values()
-                    .any(|component| component.export(slot, id).is_some()),
+            !id.trim().is_empty() && self.export_owners(slot, id).next().is_some(),
             "unknown unary export {slot}/{id}"
         );
         Ok(())

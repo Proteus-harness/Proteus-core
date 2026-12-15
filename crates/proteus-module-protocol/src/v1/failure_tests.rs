@@ -77,8 +77,7 @@ fn cancel_tree_defers_admission_failure_and_next_generation_remains_usable() -> 
         },
     });
     let (mut parent, parent_result) = pending(&binding, &options, "h:1:1", None, 1, json!({}))?;
-    parent.active = true;
-    parent.dispatch = Some(blocked);
+    parent.dispatch = Dispatch::Active(blocked);
     state.pending.insert(parent.invocation.id.clone(), parent);
     state.active_roots = 1;
 
@@ -90,8 +89,7 @@ fn cancel_tree_defers_admission_failure_and_next_generation_remains_usable() -> 
             !dispatch.is_started(),
             "nested frame passed the blocked writer"
         );
-        child.active = true;
-        child.dispatch = Some(dispatch);
+        child.dispatch = Dispatch::Active(dispatch);
         state.pending.insert(id.to_owned(), child);
         state.active_nested += 1;
         nested_results.push(terminal);
@@ -207,16 +205,13 @@ fn pending(
                 deadline: Instant::now() + Duration::from_secs(3),
             },
             method: PROCESS_CONTEXT_PROVIDER_METHOD.into(),
-            params: Some(params),
             authority: binding.authority(&export.export_ref())?,
             dispatcher: std::sync::Arc::new(NoAsyncHostRequests),
             executor: None,
-            terminal: Some(TerminalSender::Blocking(terminal)),
+            terminal: TerminalSender::Blocking(terminal),
             notifications,
-            dispatch: None,
-            active: false,
+            dispatch: Dispatch::Queued(params),
             cancel: None,
-            cancel_deadline: None,
             outstanding_callbacks: Default::default(),
         },
         receiver,

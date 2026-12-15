@@ -8,8 +8,6 @@ use proteus_module_protocol::{
         AsyncHostRequestDispatcher, ComponentHostRequest, HostRequestFuture, NoAsyncHostRequests,
     },
 };
-use serde::Serialize;
-use serde_json::Value;
 
 use crate::{
     contracts::{
@@ -111,10 +109,11 @@ impl AsyncHostRequestDispatcher for ContextDispatcher {
                 let attribution = self.attribution;
                 let cancellation = self.cancellation.clone();
                 Box::pin(async move {
-                    host_result(
-                        provider.provide(input, attribution, &cancellation).await,
-                        &method,
-                    )
+                    let chunks = provider
+                        .provide(input, attribution, &cancellation)
+                        .await
+                        .map_err(|error| callback_error(&method, &error))?;
+                    encode(chunks, &method)
                 })
             }
             _ => Box::pin(async move {
@@ -195,14 +194,4 @@ impl ProcessContextProvider {
         }
         Ok(response.result)
     }
-}
-
-fn host_result<T: Serialize>(
-    result: Result<T>,
-    method: &str,
-) -> Result<Value, ProcessModuleRpcError> {
-    encode(
-        result.map_err(|error| callback_error(method, &error))?,
-        method,
-    )
 }

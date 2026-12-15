@@ -7,16 +7,15 @@ mod preset_efforts;
 
 use crate::{
     contracts::{
-        AgentControl, AgentWorkflowContext, ApprovalPolicy, ContextBuilder, ConversationReader,
-        EventEmitter, ExecutionContext, Model, ModelCatalog, SessionStorage, ToolRegistry,
-        UserInputTransport, Workflow,
+        AgentControl, ApprovalPolicy, ContextBuilder, ExecutionContext, Model, ModelCatalog,
+        SessionStorage, ToolRegistry, Workflow,
     },
     core::{
         AgentControlRuntime, AppConfig, AssemblyPlan, BoundModel, ModeAwarePolicy,
         ModelExecutionBinding, ModelService, ModuleBuildContext, ModuleCatalog, PolicyBuildContext,
         PreparedAssembly,
     },
-    domain::{ModelRef, ReasoningConfig, SessionId, ThreadId, TurnId},
+    domain::ModelRef,
     process_adapters::{CatalogRead, ProcessComponentLauncher, ProcessExportConfig},
     stubs::{DenyAllPolicy, EmptyContextBuilder, NoWorkflow},
 };
@@ -464,18 +463,10 @@ impl RuntimeRegistry {
             Arc::new(ModeAwarePolicy::new(permission_mode, self.policy.clone()));
         let selected_tools = self.tools_for_model(model_ref)?;
         let permission_grants: Arc<crate::contracts::ExecutionPermissionGrants> = Arc::default();
-        let origin = match attribution.agent {
-            Some(agent) => crate::contracts::RequestOrigin::for_turn(
-                scope.execution_id,
-                agent.thread_id,
-                agent.turn_id,
-            ),
-            None => crate::contracts::RequestOrigin::for_execution(scope.execution_id),
-        };
         let tool_binding = crate::core::ToolExecutionBinding::attributed(
             scope.clone(),
-            attribution,
-            origin,
+            attribution.agent,
+            None,
             model_binding.tool_recorder(),
         )
         .with_presentation(model_binding.tool_presentation());
@@ -518,9 +509,11 @@ impl RuntimeRegistry {
                             super::extension_operations::WeakToolHost(weak.clone()),
                         ))),
                 }),
-                owner: crate::contracts::OperationOwner::Workflow,
-                lineage: vec![],
-                cancellation: scope.cancellation.clone(),
+                frame: super::model_call_scope::OperationFrame::new(
+                    crate::contracts::OperationOwner::Workflow,
+                    vec![],
+                    scope.cancellation.clone(),
+                ),
                 cwd: self.cwd.clone(),
                 model_allowed: true,
                 tools_allowed: true,
@@ -611,56 +604,6 @@ impl RuntimeRegistry {
                 intent: None,
             },
         ))
-    }
-
-    /// Wraps an already-bound generic execution in the chat/application
-    /// dependencies required by the selected `Workflow`.
-    ///
-    /// Turn attribution, recorders, policy mode, model and context bindings are
-    /// resolved before this factory is called; this method must not create a second
-    /// `ExecutionScope` or re-read mutable runtime state.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn agent_workflow_context(
-        &self,
-        execution: ExecutionContext,
-        context: Arc<dyn ContextBuilder>,
-        session_id: SessionId,
-        thread_id: ThreadId,
-        turn_id: TurnId,
-        model_ref: Option<ModelRef>,
-        reasoning: ReasoningConfig,
-        events: Arc<EventEmitter>,
-        user_input: Arc<dyn UserInputTransport>,
-        conversation: Option<Arc<dyn ConversationReader>>,
-    ) -> AgentWorkflowContext {
-        let preparation = Arc::new(super::context_preparation::RuntimeContextPreparation::new(
-            execution.clone(),
-            crate::contracts::ExecutionAttribution::for_turn(
-                execution.scope.execution_id,
-                session_id,
-                thread_id,
-                turn_id,
-            ),
-            self.cwd.clone(),
-            conversation.clone(),
-        ));
-        let mut workflow = AgentWorkflowContext::new(
-            execution,
-            session_id,
-            thread_id,
-            turn_id,
-            model_ref,
-            reasoning,
-            self.runtime_config.context_timeout_ms,
-            events,
-            context,
-            user_input,
-            preparation,
-            self.agent_control.clone(),
-        )
-        .with_instructions(self.instructions.clone());
-        workflow.conversation = conversation;
-        workflow
     }
 
     #[cfg(test)]

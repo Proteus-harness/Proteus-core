@@ -9,7 +9,7 @@ use super::{
         CancelCause, ComponentBrokerError, ComponentBrokerErrorKind, ComponentFailure,
         InvocationTerminal,
     },
-    pending::LoopState,
+    pending::{Cancellation, Dispatch, LoopState},
     wire,
 };
 
@@ -28,14 +28,12 @@ impl LoopState {
         let Some(mut pending) = self.pending.remove(id) else {
             return false;
         };
-        if !pending.active && pending.is_root() {
-            self.queued_roots.retain(|queued| queued != id);
-        }
-        if pending.active {
-            if pending.is_root() {
-                self.active_roots = self.active_roots.saturating_sub(1);
-            } else {
-                self.active_nested = self.active_nested.saturating_sub(1);
+        match (&pending.dispatch, pending.is_root()) {
+            (Dispatch::Queued(_), true) => self.queued_roots.retain(|queued| queued != id),
+            (Dispatch::Queued(_), false) => {}
+            (Dispatch::Active(_), true) => self.active_roots = self.active_roots.saturating_sub(1),
+            (Dispatch::Active(_), false) => {
+                self.active_nested = self.active_nested.saturating_sub(1)
             }
         }
         for callback_id in pending.outstanding_callbacks.drain() {
@@ -43,9 +41,7 @@ impl LoopState {
                 callback.abort.abort();
             }
         }
-        if let Some(sender) = pending.terminal.take() {
-            sender.send(terminal);
-        }
+        pending.terminal.send(terminal);
         true
     }
 
@@ -69,24 +65,18 @@ impl LoopState {
         let abandoned = self
             .pending
             .iter()
-            .filter(|(_, pending)| {
-                pending.cancel.is_none()
-                    && pending
-                        .terminal
-                        .as_ref()
-                        .is_some_and(|sender| sender.receiver_dropped())
-            })
+            .filter(|(_, pending)| pending.cancel.is_none() && pending.terminal.receiver_dropped())
             .map(|(id, pending)| (id.clone(), pending.invocation.generation))
             .collect::<Vec<_>>();
         for (id, generation) in abandoned {
             let _ = self.cancel(&id, generation, CancelCause::User);
         }
         let now = Instant::now();
-        if self.pending.values().any(|pending| {
-            pending
-                .cancel_deadline
-                .is_some_and(|deadline| deadline <= now)
-        }) {
+        if self
+            .pending
+            .values()
+            .any(|pending| pending.cancel.is_some_and(|cancel| cancel.deadline <= now))
+        {
             self.reset_generation(ComponentFailure::CancelGrace);
             return;
         }
@@ -162,13 +152,14 @@ impl LoopState {
                 if pending.cancel.is_some() {
                     continue;
                 }
-                pending.cancel = Some(cause);
-                pending.cancel_deadline = Some(Instant::now() + self.options.cancel_grace);
-                !pending.active
-                    || pending
-                        .dispatch
-                        .as_ref()
-                        .is_some_and(|dispatch| dispatch.cancel_before_write())
+                pending.cancel = Some(Cancellation {
+                    cause,
+                    deadline: Instant::now() + self.options.cancel_grace,
+                });
+                match &pending.dispatch {
+                    Dispatch::Queued(_) => true,
+                    Dispatch::Active(frame) => frame.cancel_before_write(),
+                }
             };
             if should_finish_without_wire {
                 // Admission can fail and reset the whole generation. Finish
@@ -285,14 +276,13 @@ impl LoopState {
         self.pending_callback_counts.clear();
         self.active_roots = 0;
         self.active_nested = 0;
-        for (_, mut invocation) in pending {
-            let terminal = invocation.cancel.map_or(
-                InvocationTerminal::ComponentLost(failure),
-                InvocationTerminal::canceled,
-            );
-            if let Some(sender) = invocation.terminal.take() {
-                sender.send(terminal);
-            }
+        for (_, invocation) in pending {
+            let terminal = invocation
+                .cancel
+                .map_or(InvocationTerminal::ComponentLost(failure), |cancel| {
+                    InvocationTerminal::canceled(cancel.cause)
+                });
+            invocation.terminal.send(terminal);
         }
         self.last_failure = Some(failure);
         self.last_failure_reason = reason.map(bounded_failure_reason);

@@ -80,6 +80,44 @@ async fn directory_save_has_explicit_precedence_over_late_fragments() {
 }
 
 #[tokio::test]
+async fn config_builder_preserves_authored_hook_filters() {
+    for directory in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let input = home.path().join("base.toml");
+        let wrapper = home.path().join("profile.toml");
+        std::fs::write(&input, "[modules.hook_events]\nbase=['before_context']\n").unwrap();
+        let path = if directory {
+            home.path()
+        } else {
+            std::fs::write(
+                &wrapper,
+                "# profile\nmodules = { hook_events = { 'local.id' = [] } }\ninclude='base.toml'\n",
+            )
+            .unwrap();
+            wrapper.as_path()
+        };
+        let target = config_builder_target_path(Some(path)).unwrap();
+        let original = AppConfig::load(Some(path)).await.unwrap();
+        for _ in 0..2 {
+            persist_config_builder(&target, &original).await.unwrap();
+            let loaded = AppConfig::load(Some(path)).await.unwrap();
+            assert_eq!(
+                serde_json::to_value(loaded.modules.hook_events).unwrap(),
+                serde_json::to_value(&original.modules.hook_events).unwrap()
+            );
+        }
+        if !directory {
+            std::fs::write(input, "[modules.hook_events]\nbase=['before_model']\n").unwrap();
+            let loaded = AppConfig::load(Some(path)).await.unwrap();
+            assert_eq!(
+                serde_json::to_value(loaded.modules.hook_events).unwrap(),
+                serde_json::json!({"base": ["before_model"], "local.id": []})
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn concurrent_saves_publish_the_same_profile_as_disk() {
     let home = tempfile::tempdir().unwrap();
     let source = home.path().join("config.toml");

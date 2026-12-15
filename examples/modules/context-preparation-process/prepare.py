@@ -12,32 +12,23 @@ import json
 import sys
 from itertools import islice
 from pathlib import Path
-from types import MappingProxyType
-from collections.abc import Mapping
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from component_runtime import (
-    require_initialize, require_features,  # noqa: E402
+    require_initialize, require_initialize_export, require_features,  # noqa: E402
     PROTOCOL_VERSION,
     InvocationContext,
     ProtocolError,
     require_object,
     run_component,
 )
+from canonical_messages import request_scopes_only  # noqa: E402
 
 SLOT = "hook"
 MODULE_ID = "python_suffix"
 CONTRACT_VERSION = "v1"
 
-EXPORT_INITIALIZE_FIELDS = {
-    "slot",
-    "module_id",
-    "contract_version",
-    "composition",
-    "module_config",
-    "host_features",
-}
 INPUT_FIELDS = {
     "messages",
     "request",
@@ -46,7 +37,7 @@ INPUT_FIELDS = {
     "reason",
 }
 STRATEGY_FIELDS = {"trigger_messages", "retain_user_turns"}
-strategy_config: Mapping[str, int] | None = None
+strategy_config: tuple[int, int] | None = None
 
 
 def positive_int(value: Any, label: str) -> int:
@@ -70,17 +61,11 @@ def validate_strategy(strategy: Any) -> tuple[int, int]:
 
 def validate_initialize(params: Any) -> str:
     params = require_initialize(params)
-    if params["protocol_version"] != PROTOCOL_VERSION:
-        raise ProtocolError(f"unsupported component protocol: {params['protocol_version']!r}")
     component_id = params["component_id"]
-    if not isinstance(component_id, str) or not component_id.strip():
-        raise ProtocolError("initialize component_id must be a non-empty string")
     exports = params["exports"]
     if not isinstance(exports, list) or len(exports) != 1:
         raise ProtocolError("python preparation component requires exactly one export")
-    export = require_object(
-        exports[0], EXPORT_INITIALIZE_FIELDS, "initialize export"
-    )
+    export = require_initialize_export(exports[0])
     expected_identity = (
         SLOT,
         MODULE_ID,
@@ -101,11 +86,14 @@ def validate_initialize(params: Any) -> str:
     return component_id
 
 
-def validate_input(params: Any, strategy: Any) -> tuple[dict[str, Any], int, int]:
+def validate_input(params: Any) -> None:
     preparation = require_object(params, INPUT_FIELDS, "ContextPreparationInput")
     if preparation["request"] is not None and not isinstance(preparation["request"], dict):
         raise ProtocolError("ContextPreparationInput.request must be an object or null")
-    messages = preparation["messages"]
+    validate_messages(preparation["messages"])
+
+
+def validate_messages(messages: Any) -> list[dict[str, Any]]:
     if not isinstance(messages, list) or any(not isinstance(message, dict) for message in messages):
         raise ProtocolError("ContextPreparationInput.messages must contain canonical objects")
     for message in messages:
@@ -118,15 +106,11 @@ def validate_input(params: Any, strategy: Any) -> tuple[dict[str, Any], int, int
             for part in parts
         ):
             raise ProtocolError("canonical part scope must be conversation, request or trace")
-    trigger_messages, retain_user_turns = validate_strategy(strategy)
-    return preparation, trigger_messages, retain_user_turns
+    return messages
 
 
 def is_context_message(message: dict[str, Any]) -> bool:
-    # Match the common canonical scope contract, not a workflow's choice of
-    # message name. Empty messages are not request-only context.
-    parts = message["parts"]
-    return bool(parts) and all(part["scope"] == "request" for part in parts)
+    return request_scopes_only(part["scope"] for part in message["parts"] or ())
 
 
 def is_user_message(message: dict[str, Any]) -> bool:
@@ -135,26 +119,23 @@ def is_user_message(message: dict[str, Any]) -> bool:
 
 def unchanged(messages: list[dict[str, Any]], reason: str) -> dict[str, Any]:
     return {
-        "output": {
-            "messages": messages,
-            "user_message_replacements": [],
-            "changed": False,
-            "summary": None,
-            "token_estimate": None,
-            "original_token_estimate": None,
-            "trigger_tokens": None,
-            "summary_source": None,
-            "skipped_reason": reason,
-            "metadata": {
-                "strategy": MODULE_ID,
-            },
-        }
+        "messages": messages,
+        "user_message_replacements": [],
+        "changed": False,
+        "summary": None,
+        "token_estimate": None,
+        "original_token_estimate": None,
+        "trigger_tokens": None,
+        "summary_source": None,
+        "skipped_reason": reason,
+        "metadata": {
+            "strategy": MODULE_ID,
+        },
     }
 
 
-def compact(params: Any, strategy: Any) -> dict[str, Any]:
-    compaction, trigger_messages, retain_user_turns = validate_input(params, strategy)
-    messages = compaction["messages"]
+def compact(messages: list[dict[str, Any]], strategy: tuple[int, int]) -> dict[str, Any]:
+    trigger_messages, retain_user_turns = strategy
     if len(messages) <= trigger_messages:
         return unchanged(messages, "below_trigger_messages")
 
@@ -181,32 +162,26 @@ def compact(params: Any, strategy: Any) -> dict[str, Any]:
         f"turns and dropped {len(messages) - len(retained)} earlier messages."
     )
     return {
-        "output": {
-            "messages": retained,
-            "user_message_replacements": [],
-            "changed": True,
-            "summary": summary,
-            "token_estimate": None,
-            "original_token_estimate": None,
-            "trigger_tokens": None,
-            "summary_source": "deterministic_suffix",
-            "skipped_reason": None,
-            "metadata": {
-                "strategy": MODULE_ID,
-                "retained_user_turns": retained_users,
-            },
-        }
+        "messages": retained,
+        "user_message_replacements": [],
+        "changed": True,
+        "summary": summary,
+        "token_estimate": None,
+        "original_token_estimate": None,
+        "trigger_tokens": None,
+        "summary_source": "deterministic_suffix",
+        "skipped_reason": None,
+        "metadata": {
+            "strategy": MODULE_ID,
+            "retained_user_turns": retained_users,
+        },
     }
 
 
 def initialize(params: Any) -> dict[str, Any]:
     global strategy_config
     component_id = validate_initialize(params)
-    trigger_messages, retain_user_turns = validate_strategy(params["exports"][0]["module_config"])
-    strategy_config = MappingProxyType({
-        "trigger_messages": trigger_messages,
-        "retain_user_turns": retain_user_turns,
-    })
+    strategy_config = validate_strategy(params["exports"][0]["module_config"])
     return {
         "protocol_version": PROTOCOL_VERSION,
         "component_id": component_id,
@@ -227,7 +202,8 @@ def invoke(context: InvocationContext, method: str, params: Any) -> dict[str, An
         raise ProtocolError(f"unknown component export: {context.export!r}")
     if method != "hook.invoke":
         raise ProtocolError(f"unknown method: {method!r}")
-    if strategy_config is None:
+    strategy = strategy_config
+    if strategy is None:
         raise ProtocolError("python preparation export is not initialized")
     context.ensure_active()
     hook = require_object(params, {"event", "attribution", "cwd", "conversation"}, "HookInput")
@@ -240,9 +216,9 @@ def invoke(context: InvocationContext, method: str, params: Any) -> dict[str, An
     prior = event["output"]
     if not isinstance(prior, dict) or not isinstance(prior.get("messages"), list):
         raise ProtocolError("BeforeContext output must be a preparation candidate")
-    preparation = require_object(event["input"], INPUT_FIELDS, "ContextPreparationInput")
-    validate_input(preparation, dict(strategy_config))
-    result = compact({**preparation, "messages": prior["messages"]}, dict(strategy_config))["output"]
+    validate_input(event["input"])
+    candidate = validate_messages(prior["messages"])
+    result = compact(candidate, strategy)
     context.ensure_active()
     if prior.get("changed") and not result["changed"]:
         return {"result": {"action": "continue"}}

@@ -16,7 +16,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from component_runtime import (
-    require_initialize, require_features,  # noqa: E402
+    require_initialize, require_initialize_export, require_features,  # noqa: E402
     PROTOCOL_VERSION,
     HostError,
     InvocationCanceled,
@@ -32,14 +32,6 @@ SLOT = "workflow"
 MODULE_ID = "python_agent_loop"
 CONTRACT_VERSION = "v1"
 
-EXPORT_INITIALIZE_FIELDS = {
-    "slot",
-    "module_id",
-    "contract_version",
-    "composition",
-    "module_config",
-    "host_features",
-}
 INPUT_FIELDS = {"task", "history", "runtime"}
 RUNTIME_FIELDS = {
     "execution_id",
@@ -107,13 +99,15 @@ def context_message(chunk: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def tool_result_message(result: dict[str, Any]) -> dict[str, Any]:
+def tool_result_message(
+    result: dict[str, Any], message_id: str, part_id: str,
+) -> dict[str, Any]:
     return {
-        "id": uuid_string(),
+        "id": message_id,
         "role": "Tool",
         "parts": [
             {
-                "part_id": uuid_string(),
+                "part_id": part_id,
                 "provenance": "tool",
                 "scope": "conversation",
                 "payload": {"ToolResult": {"result": result}},
@@ -417,10 +411,8 @@ def run_workflow(
             raise ProtocolError("model returned tool calls after tools were disabled")
         results = execute_tools(peer, task, response["tool_calls"])
         for result in results:
-            message = tool_result_message(result)
             binding = bindings[result["call_id"]]
-            message["id"] = binding["message_id"]
-            message["parts"][0]["part_id"] = binding["part_id"]
+            message = tool_result_message(result, binding["message_id"], binding["part_id"])
             messages.append(message)
             persistent_new.append(message)
         tool_rounds += 1
@@ -432,17 +424,11 @@ component_config: dict[str, Any] = {}
 def initialize(raw: Any) -> dict[str, Any]:
     global component_config
     params = require_initialize(raw)
-    if params["protocol_version"] != PROTOCOL_VERSION:
-        raise ProtocolError(f"unsupported component protocol: {params['protocol_version']!r}")
     component_id = params["component_id"]
-    if not isinstance(component_id, str) or not component_id.strip():
-        raise ProtocolError("initialize component_id must be a non-empty string")
     exports = params["exports"]
     if not isinstance(exports, list) or len(exports) != 1:
         raise ProtocolError("python agent component requires exactly one export")
-    export = require_object(
-        exports[0], EXPORT_INITIALIZE_FIELDS, "initialize export"
-    )
+    export = require_initialize_export(exports[0])
     expected = (SLOT, MODULE_ID, CONTRACT_VERSION, "select_one")
     actual = (
         export["slot"],

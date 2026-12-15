@@ -11,6 +11,19 @@ use crate::{
 #[cfg(test)]
 use crate::core::JournalProjection;
 
+// These entries can contribute rows to the projected suffix. A separate
+// ModelMessageRecorded can supply an earlier date, but never requests a row.
+pub(super) fn projected_messages(entry: &JournalEntry) -> &[CanonicalMessage] {
+    match entry {
+        JournalEntry::HistoryMutated(history) => &history.messages,
+        JournalEntry::ModelResponseRecorded(item) => match &item.outcome {
+            ModelResponseOutcome::Response { response } => &response.messages,
+            ModelResponseOutcome::Error { .. } => &[],
+        },
+        _ => &[],
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct RecordedAt {
     // None is an explicitly vacant requested slot, not a guessed date. Validated
@@ -69,20 +82,8 @@ impl TranscriptTimestamps {
         }
         let mut index = Self::default();
         for record in &records[start..] {
-            match &record.entry {
-                JournalEntry::HistoryMutated(mutation) => {
-                    for message in &mutation.messages {
-                        index.require_message(message);
-                    }
-                }
-                JournalEntry::ModelResponseRecorded(item) => {
-                    if let ModelResponseOutcome::Response { response } = &item.outcome {
-                        for message in &response.messages {
-                            index.require_message(message);
-                        }
-                    }
-                }
-                _ => {}
+            for message in projected_messages(&record.entry) {
+                index.require_message(message);
             }
         }
         index.collect::<true>(records)
@@ -131,20 +132,8 @@ impl TranscriptTimestamps {
             return;
         }
         match &record.entry {
-            JournalEntry::HistoryMutated(mutation) => {
-                for message in &mutation.messages {
-                    self.record_message::<SCOPED>(message, at);
-                }
-            }
             JournalEntry::ModelMessageRecorded(item) => {
                 self.record_message::<SCOPED>(&item.message, at);
-            }
-            JournalEntry::ModelResponseRecorded(item) => {
-                if let ModelResponseOutcome::Response { response } = &item.outcome {
-                    for message in &response.messages {
-                        self.record_message::<SCOPED>(message, at);
-                    }
-                }
             }
             JournalEntry::ToolCallRecorded(item) => {
                 self.record_call(&item.call.id, at.timestamp_ms);
@@ -152,7 +141,11 @@ impl TranscriptTimestamps {
             JournalEntry::ToolResultRecorded(item) | JournalEntry::ToolEffectRecorded(item) => {
                 self.record_call(&item.result.call_id, at.timestamp_ms);
             }
-            _ => {}
+            entry => {
+                for message in projected_messages(entry) {
+                    self.record_message::<SCOPED>(message, at);
+                }
+            }
         }
     }
 

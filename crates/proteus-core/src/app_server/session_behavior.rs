@@ -178,31 +178,10 @@ where
         return Box::pin(commit()).await;
     };
     let value = selection_value(binding(server)?, selected)?;
-    let previous = store.read_metadata_document(FILE).await?;
-    let document = store
-        .compare_exchange_metadata(
-            FILE.to_owned(),
-            previous.as_ref().map(|document| document.etag.clone()),
-            Some(value),
-        )
-        .await?
-        .context("behavior selection write did not return a document")?;
-    if let Err(error) = Box::pin(commit()).await {
-        let rollback = store
-            .compare_exchange_metadata(
-                FILE.to_owned(),
-                Some(document.etag),
-                previous.map(|document| document.value),
-            )
-            .await;
-        return match rollback {
-            Ok(_) => Err(error),
-            Err(rollback) => Err(error.context(format!(
-                "behavior selection rollback also failed: {rollback:#}"
-            ))),
-        };
-    }
-    Ok(())
+    super::session_selection::persist_then(store, FILE, value, "behavior selection", || {
+        Box::pin(commit())
+    })
+    .await
 }
 
 fn permission_preference_path(

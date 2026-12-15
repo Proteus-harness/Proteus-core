@@ -18,6 +18,7 @@ import adapters
 import corpus
 import matrix
 import runner
+from corpus import write_json
 
 HERE = Path(__file__).resolve().parent
 CORE = HERE.parents[2]
@@ -30,10 +31,6 @@ COLD_PROMPT = ('Continue the original task in this same session using the record
                'Avoid repeating already completed mutations. You may run the checks needed to verify the result.')
 ENV_NAMES = ('LANG', 'LC_ALL', 'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY',
              'https_proxy', 'http_proxy', 'all_proxy', 'no_proxy')
-
-
-def write_json(path, value):
-    path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + '\n')
 
 
 def relative(path):
@@ -62,6 +59,12 @@ def runtime_snapshot():
                 if root.name == 'bin' or path.suffix == '.mjs' or path.name == 'package-lock.json':
                     hashes[str(path.relative_to(prefix))] = runner.digest(path)
     return {'prefix': str(prefix), 'hashes': hashes}
+
+
+def record_runtime_check(root):
+    after = runtime_snapshot()
+    before = json.loads((root/'runtime-snapshot.json').read_text())
+    write_json(root/'runtime-unchanged.json', {'unchanged': before == after, 'after': after})
 
 
 def journal_reader():
@@ -408,6 +411,9 @@ def regrade_samplers(root):
 
 
 def read_results(root):
+    def optional_json(path):
+        return json.loads(path.read_text()) if path.exists() else None
+
     selected = json.loads((root/'selection.json').read_text())['rows']
     fresh = []
     for row in selected:
@@ -431,7 +437,7 @@ def read_results(root):
                       'model_verified':result.get('model_verified'), 'reasoning_verified':result.get('reasoning_verified'),
                       'actions':metrics.get('all_tool_calls'), 'requests':metrics.get('model_requests'),
                       **usage_summary(result, metrics),
-                      'comparison':json.loads((path/'comparison.json').read_text()) if (path/'comparison.json').exists() else None,
+                      'comparison':optional_json(path/'comparison.json'),
                       'trace':trace_evidence(path),
                       'model_failures':[item for item in metrics.get('failures',[]) if item.get('kind')=='model'],
                       'failure_classes':classify(result,grade)})
@@ -444,11 +450,9 @@ def read_results(root):
                 'seconds':result.get('wall_seconds'), 'metrics':result.get('metrics'),
                 'auth_removed':result.get('auth_removed'),
                 **usage_summary(result, result['metrics']),
-                'grading_correction':json.loads((cold_root/'grading-correction.json').read_text())
-                                     if (cold_root/'grading-correction.json').exists() else None,
+                'grading_correction':optional_json(cold_root/'grading-correction.json'),
                 'continuation_evidence':result.get('continuation_evidence')}
-    audit_path = root/'grader-loader-audit/audit.json'
-    audit = json.loads(audit_path.read_text()) if audit_path.exists() else None
+    audit = optional_json(root/'grader-loader-audit/audit.json')
     pairs = {row['source']:row for row in audit['rows']} if audit else {}
     for row in fresh:
         pair = pairs.get(row['source'])
@@ -458,12 +462,9 @@ def read_results(root):
         row['corrected_baseline_grade'] = baseline_pair['corrected_grade'] if baseline_pair else row['baseline_grade']
     return {'model':MODEL,'effort':'high','source':relative(root), 'rows':fresh, 'cold':cold,
             'sampler_loader_audit':audit,
-            'credential_audit':json.loads((root/'credential-audit.json').read_text())
-                               if (root/'credential-audit.json').exists() else None,
-            'runtime_verification':json.loads((root/'runtime-unchanged.json').read_text())
-                                   if (root/'runtime-unchanged.json').exists() else None,
-            'cold_replay': json.loads((root/'cold-replay-new-turn/audit.json').read_text())
-                           if (root/'cold-replay-new-turn/audit.json').exists() else None,
+            'credential_audit':optional_json(root/'credential-audit.json'),
+            'runtime_verification':optional_json(root/'runtime-unchanged.json'),
+            'cold_replay': optional_json(root/'cold-replay-new-turn/audit.json'),
             'complete':all(row['state']=='graded' for row in fresh) and cold is not None}
 
 
@@ -615,9 +616,7 @@ def main():
         futures.extend(pool.submit(fresh_job,row,args.output,args.timeout) for row in rows)
         for future in concurrent.futures.as_completed(futures):
             future.result()
-    after=runtime_snapshot()
-    before=json.loads((args.output/'runtime-snapshot.json').read_text())
-    write_json(args.output/'runtime-unchanged.json',{'unchanged':before==after,'after':after})
+    record_runtime_check(args.output)
     return 0
 
 

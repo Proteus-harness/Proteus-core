@@ -251,6 +251,7 @@ fn context(
     if let Some(terminals) = &terminals {
         binding = binding.with_tool_terminal_registry(terminals.clone());
     }
+    let attribution = binding.attribution();
     let bound_context = registry.bind_context(&binding);
     let execution = registry
         .execution_context(
@@ -259,20 +260,28 @@ fn context(
             PermissionMode::Normal,
         )
         .unwrap();
-    let mut ctx = registry
-        .agent_workflow_context(
-            execution,
-            bound_context,
-            session,
-            thread,
-            turn,
-            None,
-            Default::default(),
-            events,
-            Arc::new(HeadlessUserInputTransport),
-            None,
-        )
-        .with_tool_recorder(facts);
+    let preparation = crate::core::context_preparation::RuntimeContextPreparation::new(
+        execution.clone(),
+        attribution,
+        registry.cwd.clone(),
+        None,
+    );
+    let mut ctx = AgentWorkflowContext::new(
+        execution,
+        session,
+        thread,
+        turn,
+        None,
+        Default::default(),
+        registry.runtime_config.context_timeout_ms,
+        events,
+        bound_context,
+        Arc::new(HeadlessUserInputTransport),
+        Arc::new(preparation),
+        registry.agent_control.clone(),
+    )
+    .with_instructions(registry.instructions.clone())
+    .with_tool_recorder(facts);
     ctx.terminal_registry = terminals.map(|host| host as Arc<dyn ToolTerminalHost>);
     ctx
 }

@@ -28,11 +28,11 @@ fn cite(rows: &mut TranscriptRows) {
 fn delayed_results_update_their_cards_across_interleaved_text() {
     let mut rows = TranscriptRows::default();
     for index in 0..128 {
-        append_transcript_tool_call(
-            &mut rows,
+        rows.push(requested_tool_row(
             &ToolCall::new(format!("call-{index}"), "probe", json!({"index": index})),
             None,
-        );
+            None,
+        ));
         rows.rows.last_mut().unwrap().timestamp_ms = Some(index);
         append_transcript_message(
             &mut rows,
@@ -62,7 +62,11 @@ fn delayed_results_update_their_cards_across_interleaved_text() {
 fn duplicate_hosted_ids_target_the_last_card_and_metadata_still_controls_citations() {
     let mut rows = TranscriptRows::default();
     append_hosted_tool_activity(&mut rows, &hosted("old"), None);
-    append_transcript_tool_call(&mut rows, &ToolCall::new("same", "probe", json!({})), None);
+    rows.push(requested_tool_row(
+        &ToolCall::new("same", "probe", json!({})),
+        None,
+        None,
+    ));
     append_hosted_tool_activity(&mut rows, &hosted("same"), None);
     append_transcript_tool_result(
         &mut rows,
@@ -131,11 +135,11 @@ fn duplicate_hosted_ids_target_the_last_card_and_metadata_still_controls_citatio
 #[test]
 fn reset_discards_lookup_and_standalone_results_become_indexed() {
     let mut rows = TranscriptRows::default();
-    append_transcript_tool_call(
-        &mut rows,
+    rows.push(requested_tool_row(
         &ToolCall::new("erased", "probe", json!({})),
         None,
-    );
+        None,
+    ));
     rows.clear();
     append_transcript_message(
         &mut rows,
@@ -158,11 +162,11 @@ fn late_reasoning_precedes_answer_and_keeps_shifted_tool_and_reasoning_indexes_v
     for (index, message) in [&first, &second].into_iter().enumerate() {
         append_transcript_message(&mut rows, message);
         rows.rows.last_mut().unwrap().timestamp_ms = Some((index as i64 + 1) * 100);
-        append_transcript_tool_call(
-            &mut rows,
+        rows.push(requested_tool_row(
             &ToolCall::new(format!("call-{index}"), "probe", json!({})),
             None,
-        );
+            None,
+        ));
     }
     rows.append_reasoning(second.id, "second thought", None);
     rows.append_reasoning(first.id, "first thought", None);

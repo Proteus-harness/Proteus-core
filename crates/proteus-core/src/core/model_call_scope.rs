@@ -77,26 +77,28 @@ mod tests {
         let expected_inner = (inner_owner.clone(), vec![4, 9], true);
         let expected_sibling = (sibling_owner.clone(), vec![8], false);
 
-        let primary = with_operation_scope(outer_owner, vec![4], outer_token.clone(), async {
+        let primary = OperationFrame::new(outer_owner, vec![4], outer_token.clone()).scope(async {
             assert_eq!(observed(&fallback), expected_outer);
-            with_operation_scope(inner_owner, vec![4, 9], inner_token.clone(), async {
-                tokio::task::yield_now().await;
-                assert_eq!(
-                    observed(&fallback),
-                    (expected_inner.0.clone(), vec![4, 9], false)
-                );
-                inner_token.cancel();
-                assert_eq!(observed(&fallback), expected_inner);
-                assert_eq!(current_model_call_origin(), ModelCallOrigin::Direct);
-            })
-            .await;
+            OperationFrame::new(inner_owner, vec![4, 9], inner_token.clone())
+                .scope(async {
+                    tokio::task::yield_now().await;
+                    assert_eq!(
+                        observed(&fallback),
+                        (expected_inner.0.clone(), vec![4, 9], false)
+                    );
+                    inner_token.cancel();
+                    assert_eq!(observed(&fallback), expected_inner);
+                    assert_eq!(current_model_call_origin(), ModelCallOrigin::Direct);
+                })
+                .await;
             assert_eq!(observed(&fallback), expected_outer);
         });
 
-        let sibling = with_operation_scope(sibling_owner, vec![8], sibling_token.clone(), async {
-            tokio::task::yield_now().await;
-            assert_eq!(observed(&fallback), expected_sibling);
-        });
+        let sibling =
+            OperationFrame::new(sibling_owner, vec![8], sibling_token.clone()).scope(async {
+                tokio::task::yield_now().await;
+                assert_eq!(observed(&fallback), expected_sibling);
+            });
         tokio::join!(primary, sibling);
         assert!(!outer_token.is_cancelled());
         assert!(!sibling_token.is_cancelled());
@@ -108,10 +110,29 @@ mod tests {
 }
 
 // These values belong to one host invocation and are always installed together.
-struct OperationFrame {
+#[derive(Clone)]
+pub(super) struct OperationFrame {
     owner: OperationOwner,
     lineage: Vec<usize>,
-    cancellation: CancellationToken,
+    pub(super) cancellation: CancellationToken,
+}
+
+impl OperationFrame {
+    pub(super) fn new(
+        owner: OperationOwner,
+        lineage: Vec<usize>,
+        cancellation: CancellationToken,
+    ) -> Self {
+        Self {
+            owner,
+            lineage,
+            cancellation,
+        }
+    }
+
+    pub(super) async fn scope<F: Future>(self, future: F) -> F::Output {
+        OPERATION_FRAME.scope(self, future).await
+    }
 }
 
 tokio::task_local! {
@@ -132,21 +153,4 @@ pub(crate) fn operation_cancellation(fallback: &CancellationToken) -> Cancellati
     OPERATION_FRAME
         .try_with(|frame| frame.cancellation.clone())
         .unwrap_or_else(|_| fallback.clone())
-}
-pub(crate) async fn with_operation_scope<F: Future>(
-    owner: OperationOwner,
-    lineage: Vec<usize>,
-    cancellation: CancellationToken,
-    future: F,
-) -> F::Output {
-    OPERATION_FRAME
-        .scope(
-            OperationFrame {
-                owner,
-                lineage,
-                cancellation,
-            },
-            future,
-        )
-        .await
 }

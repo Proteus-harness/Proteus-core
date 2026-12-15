@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use crate::{core::TopologySnapshot, diagnostic_table::write_table};
 
-use super::helpers::{active_module_source_in, module_candidates, ordered_slots, yes_no};
+use super::helpers::{module_candidates, ordered_slots, selected_module, yes_no};
 
 pub fn render_topology_table(snapshot: &TopologySnapshot) -> String {
     let mut out = String::from("Proteus topology\n");
@@ -24,17 +24,20 @@ pub fn render_topology_table(snapshot: &TopologySnapshot) -> String {
     out.push_str("\nActive slots:\n");
     {
         let slots = ordered_slots(snapshot);
-        let active = slots
-            .iter()
-            .filter_map(|slot| Some((slot.id.as_str(), slot.active_module.as_deref()?)));
         // A short catalogue is cheaper to scan than to range-search for each row.
         const LINEAR_MODULES: usize = 32;
-        let use_ranges = snapshot.modules.len() > LINEAR_MODULES && active.clone().nth(1).is_some();
+        let use_ranges = snapshot.modules.len() > LINEAR_MODULES
+            && slots
+                .iter()
+                .filter(|slot| slot.active_module.is_some())
+                .nth(1)
+                .is_some();
         let for_slot = module_candidates(&snapshot.modules, use_ranges);
-        let active_rows = active
-            .map(|(slot, active)| {
-                let source = active_module_source_in(for_slot(slot), slot, active).unwrap_or("-");
-                [slot, active, source]
+        let active_rows = slots
+            .iter()
+            .filter_map(|slot| {
+                let (active, source) = selected_module(slot, &for_slot, "-")?;
+                Some([slot.id.as_str(), active, source])
             })
             .collect::<Vec<_>>();
         write_table(

@@ -240,16 +240,18 @@ impl AppConfig {
             }
             let mut probe = value.clone();
             super::models::normalize_model_sources(&mut probe)?;
-            let probe = selected_config_value_mut(&mut probe, &selection)?;
-            let available: BTreeMap<String, super::ProviderProfileConfig> = serde_json::from_value(
-                probe
-                    .get_mut("providers")
-                    .map(Value::take)
-                    .unwrap_or_else(|| serde_json::json!({})),
-            )?;
+            // Normalization has already validated every profile. Ownership needs
+            // just the aliases of this scope, including any inherited presets.
+            let selected = selected_config_value_mut(&mut probe, &selection)?;
+            let available = match selected.get("providers") {
+                Some(Value::Object(entries)) => entries,
+                None => &Map::new(),
+                Some(_) => bail!("normalized providers must be an object"),
+            };
             let source = Self::model_edit_target(&mut value, &selection, edits.selected.is_some())?;
             let ownership = super::ModelSourceMetadata::capture_roles(source, local.as_ref())
                 .with_catalogue(local.as_ref(), available.keys());
+            drop(probe);
             ownership.apply(source, edits)?;
             if let Some(local) = &mut local {
                 ownership.apply(local, edits)?;
@@ -432,12 +434,12 @@ fn load_config_path_value(
 
     let metadata = std::fs::metadata(&canonical)
         .with_context(|| format!("failed to inspect config path {}", canonical.display()))?;
+    inputs.observe(&canonical);
     let value = if metadata.is_dir() {
-        inputs.observe(&canonical);
         load_config_dir_value(&canonical, stack, inputs)?
     } else {
-        inputs.observe(&canonical);
-        load_config_file_value(&canonical, stack, inputs)?
+        let local = load_config_value(&canonical)?;
+        merge_config_file_value(&canonical, local, stack, inputs)?
     };
 
     stack.remove(&canonical);
@@ -486,14 +488,6 @@ fn load_config_dir_value(
     }
 
     Ok(merged)
-}
-
-fn load_config_file_value(
-    path: &Path,
-    stack: &mut BTreeSet<PathBuf>,
-    inputs: &mut ConfigInputs,
-) -> Result<Value> {
-    merge_config_file_value(path, load_config_value(path)?, stack, inputs)
 }
 
 fn merge_config_file_value(

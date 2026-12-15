@@ -9,7 +9,8 @@ use crate::{
 };
 
 use super::{
-    AgentRuntime, prepare_failed_history_update,
+    AgentRuntime,
+    history::prepare_progress,
     steering::{SteeringDeliveryRecord, weave_deliveries_into_failed_history},
 };
 
@@ -51,16 +52,8 @@ impl AgentRuntime {
             } else {
                 weave_deliveries_into_failed_history(progress.to_mut(), deliveries)?
             };
-            let update = prepare_failed_history_update(
-                history,
-                current_user,
-                &progress.new_messages,
-                progress.history_replacement.as_deref(),
-                &progress.compactions,
-                &allowed,
-            )?;
-            self.commit_history_update(turn_id, update, &progress.compactions, true)
-                .await
+            let update = prepare_progress(history, current_user, &progress, &allowed)?;
+            self.commit_history_update(turn_id, update, true).await
         }
         .await;
         match persist {

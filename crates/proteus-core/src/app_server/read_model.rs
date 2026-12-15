@@ -200,28 +200,18 @@ fn rebuild_transcript<T>(
 
 /// Read the current conversation without retaining the cached display transcript.
 pub(super) fn current_conversation(store: &SessionStore) -> anyhow::Result<ConversationSnapshot> {
-    read_conversation_and_summary(store).map(|(conversation, _)| conversation)
+    store
+        .read_conversation_and_summary(journal_transcript_from_source)
+        .map(|(conversation, _)| conversation)
 }
 
 pub(super) fn current_context_summary(
     store: &SessionStore,
 ) -> anyhow::Result<AppContextHistorySummary> {
-    let (conversation, published_context) = read_conversation_and_summary(store)?;
+    let (conversation, published_context) =
+        store.read_conversation_and_summary(journal_transcript_from_source)?;
     // A complete projection already wrote the counts for these exact rows.
     Ok(published_context.unwrap_or_else(|| summarize_context_history(&conversation.messages)))
-}
-
-// Return the two owned sections. On a rebuild, unrelated display rows and
-// usage can be released before the caller scans the conversation.
-fn read_conversation_and_summary(
-    store: &SessionStore,
-) -> anyhow::Result<(ConversationSnapshot, Option<AppContextHistorySummary>)> {
-    if let Some(conversation) = store.fresh_read_conversation() {
-        return Ok((conversation, None));
-    }
-    let (_, model, published_context) =
-        store.project_sourced_read_model(None, journal_transcript_from_source)?;
-    Ok((model.conversation, published_context))
 }
 
 /// Read the current full transcript without retaining unrelated cached sections.

@@ -123,10 +123,10 @@ pub(super) async fn persist_config_builder_with_components(
         return persist_json_profile(path, config, component_ids, presets, model_delta).await;
     }
 
-    let mut doc = if !tokio::fs::try_exists(&physical).await?
-        && physical.file_name().and_then(|name| name.to_str())
-            != Some(crate::core::CONFIG_BUILDER_OVERLAY)
-    {
+    let missing = !tokio::fs::try_exists(&physical).await?;
+    let overlay = physical.file_name().and_then(|name| name.to_str())
+        == Some(crate::core::CONFIG_BUILDER_OVERLAY);
+    let mut doc = if missing && !overlay {
         anyhow::ensure!(selection.is_empty(), "inline-agent source is unavailable");
         super::inline_source::ensure_bootstrap_has_no_inline_references(config)?;
         toml::to_string_pretty(&initial_profile_source(config))
@@ -175,19 +175,29 @@ pub(super) async fn persist_config_builder_with_components(
     }
     doc["permissions"]["mode"] = toml_edit::value(permission_mode_str(config.permissions.mode));
 
-    doc["modules"] = toml_edit::table();
+    // Keep authored filters in their original table. Copying resolved
+    // subscriptions into an include wrapper would shadow its parent.
+    match doc.get_mut("modules") {
+        Some(toml_edit::Item::Table(table)) => table.retain(|key, _| key == "hook_events"),
+        Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(table))) => {
+            table.retain(|key, _| key == "hook_events");
+        }
+        _ => doc["modules"] = toml_edit::table(),
+    }
+    // Only a new directory overlay must take ownership of the merged map.
+    if missing && overlay {
+        let filters = toml::to_string_pretty(&config.modules.hook_events)?
+            .parse::<toml_edit::DocumentMut>()?
+            .into_table();
+        if !filters.is_empty() {
+            doc["modules"]["hook_events"] = toml_edit::Item::Table(filters);
+        }
+    }
     for (kind, id) in config.modules.iter() {
         doc["modules"][kind.as_str()] = toml_edit::value(id.to_owned());
     }
 
-    doc["modules"]["hooks"] = toml_edit::value(
-        config
-            .modules
-            .hooks
-            .iter()
-            .cloned()
-            .collect::<toml_edit::Array>(),
-    );
+    doc["modules"]["hooks"] = toml_fields::string_array(&config.modules.hooks);
 
     if doc
         .get("agent_control")
@@ -235,14 +245,7 @@ pub(super) async fn persist_config_builder_with_components(
     if doc.get("tools").is_none_or(|item| !item.is_table_like()) {
         doc["tools"] = toml_edit::table();
     }
-    doc["tools"]["enabled"] = toml_edit::value(
-        config
-            .tools
-            .enabled
-            .iter()
-            .cloned()
-            .collect::<toml_edit::Array>(),
-    );
+    doc["tools"]["enabled"] = toml_fields::string_array(&config.tools.enabled);
 
     #[derive(serde::Serialize)]
     struct AddonsToml<'a> {
@@ -419,6 +422,25 @@ async fn persist_json_profile(
             settings.remove("model");
         }
     }
+    // Include wrappers own only their authored filter keys. Saving the
+    // resolved map would pin parent entries after the next reload.
+    if selection.is_empty()
+        && root
+            .get("include")
+            .is_some_and(|v| v.as_array().is_none_or(|paths| !paths.is_empty()))
+    {
+        let modules = next["modules"]
+            .as_object_mut()
+            .context("modules must be an object")?;
+        if let Some(local) = root
+            .get_mut("modules")
+            .and_then(|m| m.get_mut("hook_events"))
+        {
+            modules.insert("hook_events".into(), local.take());
+        } else {
+            modules.retain(|key, _| key != "hook_events");
+        }
+    }
     for key in ["modules", "module_config", "addons"] {
         let value = next.get_mut(key).map(Value::take).unwrap_or(Value::Null);
         root.insert(key.into(), value);
@@ -428,9 +450,7 @@ async fn persist_json_profile(
         ("agent_control", &["surface"][..]),
         ("tools", &["enabled", "mcp_servers"][..]),
     ] {
-        let section_value = root.entry(section).or_insert_with(|| serde_json::json!({}));
-        let section_value = section_value
-            .as_object_mut()
+        let section_value = json_child(root, section)
             .with_context(|| format!("config JSON {section} must be an object"))?;
         for key in keys {
             let value = next
@@ -442,12 +462,8 @@ async fn persist_json_profile(
         }
     }
     if !component_ids.is_empty() {
-        let components = root
-            .entry("components")
-            .or_insert_with(|| serde_json::json!({}));
-        let components = components
-            .as_object_mut()
-            .context("config JSON components must be an object")?;
+        let components =
+            json_child(root, "components").context("config JSON components must be an object")?;
         for id in component_ids {
             match next
                 .get_mut("components")

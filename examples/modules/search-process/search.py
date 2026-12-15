@@ -18,26 +18,19 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from component_runtime import (
-    require_initialize, require_features,  # noqa: E402
+    require_initialize, require_initialize_export, require_features,  # noqa: E402
     PROTOCOL_VERSION,
     InvocationContext,
     ProtocolError,
     require_object,
     run_component,
 )
+from search_contract import normalize_prefix, search_tool_result  # noqa: E402
 
 MODULE_ID = "python_rg"
 CONTRACTS = {"tool": "v1", "context_provider": "v1"}
 active_exports: list[dict[str, Any]] = []
 
-EXPORT_INITIALIZE_FIELDS = {
-    "slot",
-    "module_id",
-    "contract_version",
-    "composition",
-    "module_config",
-    "host_features",
-}
 QUERY_FIELDS = {
     "text",
     "cwd",
@@ -60,17 +53,13 @@ def require_string_list(value: Any, label: str) -> list[str]:
 def validate_initialize(params: Any) -> str:
     global active_exports
     params = require_initialize(params)
-    if params["protocol_version"] != PROTOCOL_VERSION:
-        raise ProtocolError(f"unsupported component protocol: {params['protocol_version']!r}")
     component_id = params["component_id"]
-    if not isinstance(component_id, str) or not component_id.strip():
-        raise ProtocolError("initialize component_id must be a non-empty string")
     exports = params["exports"]
     if not isinstance(exports, list) or not exports:
         raise ProtocolError("python search component requires explicit exports")
     admitted = []
     for value in exports:
-        export = require_object(value, EXPORT_INITIALIZE_FIELDS, "initialize export")
+        export = require_initialize_export(value)
         slot = export["slot"]
         if (slot not in CONTRACTS or export["module_id"] != MODULE_ID
                 or export["contract_version"] != CONTRACTS[slot]
@@ -109,12 +98,6 @@ def validate_query(params: Any) -> dict[str, Any]:
         query["ends_with"], "SearchQuery.ends_with"
     )
     return query
-
-
-def normalize_prefix(prefix: str) -> str:
-    while prefix.startswith("./"):
-        prefix = prefix[2:]
-    return prefix
 
 
 def safe_search_roots(prefixes: list[str], cwd: str) -> list[str]:
@@ -295,9 +278,7 @@ def invoke(context: InvocationContext, method: str, params: Any) -> dict[str, An
                             "max_results": args.get("max_results", 20), "use_case": args.get("use_case"),
                             "starts_with": args.get("starts_with", []), "ends_with": args.get("ends_with", [])})
     chunks = search(query, context)
-    output = "\n".join(f"{chunk['path']}:{chunk['metadata']['line']}: {chunk['content'].strip()}" for chunk in chunks)
-    return {"result": {"call_id": call["id"], "ok": True, "output": output or "(no matches)",
-                       "content": [], "error": None, "metadata": {"results": len(chunks), "chunks": chunks}}}
+    return search_tool_result(call["id"], chunks)
 
 
 def terminate_from_signal(_signum: int, _frame: Any) -> None:

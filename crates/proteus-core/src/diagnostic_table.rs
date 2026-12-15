@@ -1,6 +1,8 @@
 //! Fixed-width CLI and topology tables. Both passes borrow repeatable rows.
 use std::fmt::Write as _;
 
+const COLUMN_SEPARATOR: &str = "  ";
+
 pub(crate) fn write_table<'a, const N: usize>(
     out: &mut String,
     headers: [&str; N],
@@ -22,7 +24,7 @@ pub(crate) fn write_table<'a, const N: usize>(
     }
 
     let capacity = utf8_extra.and_then(|extra| {
-        let separators = N.saturating_sub(1).checked_mul(2)?;
+        let separators = N.saturating_sub(1).checked_mul(COLUMN_SEPARATOR.len())?;
         let width = widths
             .iter()
             .try_fold(separators, |sum, width| sum.checked_add(*width))?;
@@ -37,12 +39,9 @@ pub(crate) fn write_table<'a, const N: usize>(
     }
     push_table_row(out, &headers, &widths);
     out.push('\n');
-    for (index, &width) in widths.iter().enumerate() {
-        if index != 0 {
-            out.push_str("  ");
-        }
+    push_columns(out, widths.iter().copied(), |out, width| {
         out.extend(std::iter::repeat_n('-', width));
-    }
+    });
     for row in rows {
         out.push('\n');
         push_table_row(out, &row, &widths);
@@ -50,10 +49,20 @@ pub(crate) fn write_table<'a, const N: usize>(
 }
 
 fn push_table_row<const N: usize>(out: &mut String, row: &[&str; N], widths: &[usize; N]) {
-    for (index, (&cell, &width)) in row.iter().zip(widths).enumerate() {
-        if index != 0 {
-            out.push_str("  ");
-        }
+    push_columns(out, row.iter().zip(widths), |out, (&cell, &width)| {
         write!(out, "{cell:width$}").expect("writing to a String cannot fail");
+    });
+}
+
+fn push_columns<T>(
+    out: &mut String,
+    columns: impl IntoIterator<Item = T>,
+    mut push: impl FnMut(&mut String, T),
+) {
+    for (index, column) in columns.into_iter().enumerate() {
+        if index != 0 {
+            out.push_str(COLUMN_SEPARATOR);
+        }
+        push(out, column);
     }
 }

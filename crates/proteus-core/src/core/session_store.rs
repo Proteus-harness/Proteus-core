@@ -81,13 +81,7 @@ pub(crate) fn session_storage_binding(config: &AppConfig) -> Result<Option<serde
     };
     let slot = "session_storage";
     let components = config
-        .components
-        .iter()
-        .filter(|(_, component)| {
-            component
-                .exports()
-                .any(|(kind, export, _)| kind == slot && export == id)
-        })
+        .export_owners(slot, id)
         .map(|(name, component)| serde_json::to_value((name, component.execution_identity())))
         .collect::<serde_json::Result<Vec<_>>>()?;
     // These values already own their JSON trees. Move them into the binding

@@ -296,7 +296,7 @@ async fn active_followup_reopen_preserves_completed_prefix_cursor_and_partial_on
             let store =
                 SessionStore::open(crate::test_support::storage(std::path::Path::new(".")), dir)
                     .unwrap();
-            let cold = store
+            let (cold, _) = store
                 .project_read_model(crate::app_server::journal_transcript_from_source)
                 .unwrap();
             assert_eq!(

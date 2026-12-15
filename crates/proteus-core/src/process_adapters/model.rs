@@ -7,23 +7,25 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use async_trait::async_trait;
 use futures_util::Stream;
 use proteus_module_protocol::{
     ProcessModuleRpcError,
     v1::{
         AsyncHostRequestDispatcher, CancelCause, ComponentBrokerErrorKind, ComponentHostRequest,
-        HostRequestFuture, InvocationCancelHandle, InvocationHandle,
+        HostRequestFuture, InvocationCancelHandle, NoAsyncHostRequests,
     },
 };
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::{Mutex, mpsc};
 
 use super::{ProcessExportClient, ProcessExportConfig};
 use crate::{
     contracts::{
-        MODEL_HOST_EMIT_METHOD, Model, PROCESS_MODEL_CONTRACT_VERSION,
+        MODEL_HOST_EMIT_METHOD, Model, ModelCatalog, ModelQuotaSnapshot,
+        PROCESS_MODEL_CATALOG_METHOD, PROCESS_MODEL_CONTRACT_VERSION,
         PROCESS_MODEL_DESCRIBE_METHOD, PROCESS_MODEL_STREAM_METHOD, ProcessModelDescriptor,
         ProcessModelEvent, ProcessModelInput, ProcessModelOutput, ProcessModelTerminal,
     },
@@ -124,53 +126,57 @@ impl ProcessModel {
 }
 
 impl ProcessExportClient {
-    async fn start_model_metadata(
+    // Only admission can signal a missing feature. Once admitted, even a
+    // provider error named "UnsupportedFeature" is a real invocation error.
+    async fn model_metadata<R: DeserializeOwned>(
         &self,
         method: &str,
-        budget: Duration,
-    ) -> Result<Option<InvocationHandle>> {
-        match self
-            .with_timeout_cap(budget)
-            .start(
-                method,
-                Value::Null,
-                Arc::new(proteus_module_protocol::v1::NoAsyncHostRequests),
-            )
+        params: Value,
+        label: &str,
+        validate: impl FnOnce(&R) -> Result<(), String>,
+    ) -> Result<Option<R>> {
+        let broker_error = |error| {
+            let error = anyhow::Error::new(error);
+            // Catalog discovery includes the export in broker diagnostics.
+            if method == PROCESS_MODEL_CATALOG_METHOD {
+                error.context(self.invocation_context(method))
+            } else {
+                error
+            }
+        };
+        let mut handle = match self
+            .start(method, params, Arc::new(NoAsyncHostRequests))
             .await
         {
-            Ok(handle) => Ok(Some(handle)),
-            Err(error) if error.kind == ComponentBrokerErrorKind::UnsupportedFeature => Ok(None),
-            Err(error) => Err(error.into()),
+            Ok(handle) => handle,
+            Err(error) if error.kind == ComponentBrokerErrorKind::UnsupportedFeature => {
+                return Ok(None);
+            }
+            Err(error) => return Err(broker_error(error)),
+        };
+        let mut guard = CancelOnDrop(Some(handle.cancel_handle()));
+        let terminal = handle.result().await.map_err(broker_error)?;
+        guard.disarm();
+        let result: Option<R> = self.decode(method, terminal)?;
+        if let Some(value) = &result
+            && let Err(error) = validate(value)
+        {
+            self.reset();
+            bail!("invalid model {label}: {error}");
         }
+        Ok(result)
     }
 
     /// Reads a catalog from the configured export without binding a model.
-    pub(crate) async fn model_catalog(
-        &self,
-        budget: Duration,
-    ) -> Result<Option<crate::contracts::ModelCatalog>> {
-        let method = crate::contracts::PROCESS_MODEL_CATALOG_METHOD;
-        let Some(mut handle) = self
-            .start_model_metadata(method, budget)
+    pub(crate) async fn model_catalog(&self, budget: Duration) -> Result<Option<ModelCatalog>> {
+        self.with_timeout_cap(budget)
+            .model_metadata(
+                PROCESS_MODEL_CATALOG_METHOD,
+                Value::Null,
+                "catalog",
+                ModelCatalog::validate,
+            )
             .await
-            .with_context(|| self.invocation_context(method))?
-        else {
-            return Ok(None);
-        };
-        let mut guard = CancelOnDrop(Some(handle.cancel_handle()));
-        let terminal = handle
-            .result()
-            .await
-            .with_context(|| self.invocation_context(method))?;
-        guard.disarm();
-        let result: Option<crate::contracts::ModelCatalog> = self.decode(method, terminal)?;
-        if let Some(catalog) = &result {
-            if let Err(error) = catalog.validate() {
-                self.reset();
-                bail!("invalid model catalog: {error}");
-            }
-        }
-        Ok(result)
     }
 }
 
@@ -271,31 +277,20 @@ impl Model for ProcessModel {
         self.describe_model(model, |descriptor| descriptor.session_options.clone())
     }
 
-    async fn catalog(&self) -> Result<Option<crate::contracts::ModelCatalog>> {
+    async fn catalog(&self) -> Result<Option<ModelCatalog>> {
         self.client.model_catalog(MODEL_METADATA_BUDGET).await
     }
 
-    async fn quota(&self) -> Result<Option<crate::contracts::ModelQuotaSnapshot>> {
-        let method = crate::contracts::PROCESS_MODEL_QUOTA_METHOD;
-        let Some(mut handle) = self
-            .client
-            .start_model_metadata(method, MODEL_METADATA_BUDGET)
-            .await?
-        else {
-            return Ok(None);
-        };
-        let mut guard = CancelOnDrop(Some(handle.cancel_handle()));
-        let terminal = handle.result().await?;
-        guard.disarm();
-        let result: Option<crate::contracts::ModelQuotaSnapshot> =
-            self.client.decode(method, terminal)?;
-        if let Some(quota) = &result {
-            if let Err(error) = quota.validate() {
-                self.client.reset();
-                bail!("invalid model quota: {error}");
-            }
-        }
-        Ok(result)
+    async fn quota(&self) -> Result<Option<ModelQuotaSnapshot>> {
+        self.client
+            .with_timeout_cap(MODEL_METADATA_BUDGET)
+            .model_metadata(
+                crate::contracts::PROCESS_MODEL_QUOTA_METHOD,
+                Value::Null,
+                "quota",
+                ModelQuotaSnapshot::validate,
+            )
+            .await
     }
 
     async fn estimate_input(
@@ -303,34 +298,14 @@ impl Model for ProcessModel {
         request: crate::contracts::ModelInputEstimateRequest,
     ) -> Result<Option<crate::contracts::ModelInputEstimate>> {
         let validation = request.validation_context().map_err(anyhow::Error::msg)?;
-        let method = crate::contracts::PROCESS_MODEL_ESTIMATE_METHOD;
-        let start = self
-            .client
-            .start(
-                method,
+        self.client
+            .model_metadata(
+                crate::contracts::PROCESS_MODEL_ESTIMATE_METHOD,
                 serde_json::to_value(request)?,
-                Arc::new(proteus_module_protocol::v1::NoAsyncHostRequests),
+                "input estimate",
+                |estimate| validation.validate_response(estimate),
             )
-            .await;
-        let mut handle = match start {
-            Ok(handle) => handle,
-            Err(error) if error.kind == ComponentBrokerErrorKind::UnsupportedFeature => {
-                return Ok(None);
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let mut guard = CancelOnDrop(Some(handle.cancel_handle()));
-        let terminal = handle.result().await?;
-        guard.disarm();
-        let result: Option<crate::contracts::ModelInputEstimate> =
-            self.client.decode(method, terminal)?;
-        if let Some(estimate) = &result {
-            if let Err(error) = validation.validate_response(estimate) {
-                self.client.reset();
-                bail!("invalid model input estimate: {error}");
-            }
-        }
-        Ok(result)
+            .await
     }
 
     async fn stream(

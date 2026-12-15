@@ -141,12 +141,7 @@ pub(in crate::app_server::config_builder) fn toml_presets(
             let item = match field {
                 PresetValue::Text(value) => toml_edit::value(value),
                 PresetValue::Flag(value) => toml_edit::value(value),
-                PresetValue::Choices(values) => toml_edit::value(
-                    values
-                        .iter()
-                        .map(String::as_str)
-                        .collect::<toml_edit::Array>(),
-                ),
+                PresetValue::Choices(values) => toml_fields::string_array(values),
             };
             toml_fields::assign(table, key, item);
         }
@@ -175,11 +170,7 @@ pub(in crate::app_server::config_builder) fn json_presets(
     presets: &BTreeMap<String, ProviderProfileConfig>,
     baseline: Option<&AppConfig>,
 ) -> Result<()> {
-    let entries = source
-        .entry(key)
-        .or_insert_with(|| serde_json::json!({}))
-        .as_object_mut()
-        .context("model catalogue must be an object")?;
+    let entries = json_child(source, key).context("model catalogue must be an object")?;
     entries.retain(|name, _| presets.contains_key(name));
     for (name, preset) in presets {
         let old = baseline.and_then(|b| b.providers.get(name));
@@ -211,11 +202,7 @@ pub(in crate::app_server::config_builder) fn json_presets(
             let target = if fields.contains_key(key) || (flat && !nested) {
                 &mut *fields
             } else {
-                fields
-                    .entry("reasoning")
-                    .or_insert_with(|| serde_json::json!({}))
-                    .as_object_mut()
-                    .context("model reasoning must be an object")?
+                json_child(fields, "reasoning").context("model reasoning must be an object")?
             };
             match value {
                 Some(value) => {

@@ -15,7 +15,10 @@ use crate::{
         AppContextBuildSnapshot, AppContextCompactionSnapshot, AppContextToolSummary,
         AppContextUsageCategory, AppContextUsageSnapshot,
     },
-    domain::{Event, EventEnvelope, SessionId, TokenUsageSnapshot, TokenUsageSource, TurnId},
+    domain::{
+        Event, EventEnvelope, HistoryCompactionReport, SessionId, TokenUsageSnapshot,
+        TokenUsageSource, TurnId,
+    },
 };
 
 mod cache;
@@ -106,6 +109,17 @@ impl Telemetry {
         names: &mut BTreeSet<String>,
         latest_usage: &mut Option<UsageSample>,
     ) {
+        let mut note_compaction = |status: &str, report: Option<HistoryCompactionReport>| {
+            let mut snapshot = AppContextCompactionSnapshot::new(status);
+            snapshot.turn_id = envelope.turn_id;
+            snapshot.timestamp_ms = Some(envelope.timestamp_ms);
+            if let Some(mut report) = report {
+                snapshot.summary_present = report.summary.take().is_some();
+                report.metadata = Value::Null;
+                snapshot.report = Some(report);
+            }
+            self.latest_compaction = Some(snapshot);
+        };
         match envelope.event {
             Event::ToolCallRequested { call, .. } => {
                 self.tools.requested += 1;
@@ -134,41 +148,13 @@ impl Telemetry {
                     timestamp_ms: envelope.timestamp_ms,
                 });
             }
-            Event::HistoryCompactionStarted { .. } => {
-                self.latest_compaction = Some(Self::compaction_snapshot(
-                    "started",
-                    envelope.turn_id,
-                    envelope.timestamp_ms,
-                ));
+            Event::HistoryCompactionStarted { .. } => note_compaction("started", None),
+            Event::HistoryCompactionCompleted { report } => {
+                note_compaction("completed", Some(report))
             }
-            Event::HistoryCompactionCompleted { mut report } => {
-                let mut snapshot =
-                    Self::compaction_snapshot("completed", envelope.turn_id, envelope.timestamp_ms);
-                snapshot.summary_present = report.summary.take().is_some();
-                report.metadata = Value::Null;
-                snapshot.report = Some(report);
-                self.latest_compaction = Some(snapshot);
-            }
-            Event::HistoryCompactionFailed { .. } => {
-                self.latest_compaction = Some(Self::compaction_snapshot(
-                    "failed",
-                    envelope.turn_id,
-                    envelope.timestamp_ms,
-                ));
-            }
+            Event::HistoryCompactionFailed { .. } => note_compaction("failed", None),
             _ => {}
         }
-    }
-
-    fn compaction_snapshot(
-        status: &str,
-        turn_id: Option<TurnId>,
-        timestamp: i64,
-    ) -> AppContextCompactionSnapshot {
-        let mut snapshot = AppContextCompactionSnapshot::new(status);
-        snapshot.turn_id = turn_id;
-        snapshot.timestamp_ms = Some(timestamp);
-        snapshot
     }
 }
 

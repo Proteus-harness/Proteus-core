@@ -26,7 +26,7 @@ use crate::v1::{
         InvocationRef, InvocationTerminal, NoAsyncHostRequests, StartMeta,
     },
     notification::NotificationSink,
-    pending::{LoopState, TerminalSender},
+    pending::{Dispatch, LoopState, TerminalSender},
 };
 use crate::{ProcessComponentBinding, ProcessExportBinding};
 
@@ -208,7 +208,7 @@ fn check_abandoned_restart(optional_method: bool) -> Result<()> {
     let dispatched = state
         .pending
         .values()
-        .any(|pending| pending.dispatch.is_some());
+        .any(|pending| matches!(pending.dispatch, Dispatch::Active(_)));
     let clean = assert_clean(&state);
     let generation = state.generation;
     state.reset_generation(ComponentFailure::Shutdown);
@@ -252,7 +252,7 @@ fn check_undeliverable_start_ack(asynchronous_ack: bool) -> Result<()> {
         !state
             .pending
             .values()
-            .any(|pending| pending.dispatch.is_some()),
+            .any(|pending| matches!(pending.dispatch, Dispatch::Active(_))),
         "undeliverable start ACK reached the frame writer (async={asynchronous_ack})"
     );
     assert_clean(&state).context("undeliverable start ACK retained invocation state")?;
@@ -289,7 +289,10 @@ fn check_queued_rejection(abandoned: bool) -> Result<()> {
     queued.terminal = TerminalSender::Async(sender);
     state.accept_start(queued);
     let queued = ack.recv_timeout(WAIT)??;
-    ensure!(!state.pending[queued.invocation.id()].active);
+    ensure!(matches!(
+        state.pending[queued.invocation.id()].dispatch,
+        Dispatch::Queued(_)
+    ));
     let (child, child_result) = admit(
         &mut state,
         json!({"op": "wait_cancel", "notify_started": true}),
@@ -297,7 +300,10 @@ fn check_queued_rejection(abandoned: bool) -> Result<()> {
     )?;
     let (follower, follower_result) =
         admit(&mut state, json!({"op": "echo", "value": "last"}), None)?;
-    ensure!(!state.pending[follower.invocation.id()].active);
+    ensure!(matches!(
+        state.pending[follower.invocation.id()].dispatch,
+        Dispatch::Queued(_)
+    ));
 
     // Hold the incumbent response so queue promotion cannot run yet.
     // The child progress frame proves that its writer claim already happened.
@@ -338,14 +344,18 @@ fn check_queued_rejection(abandoned: bool) -> Result<()> {
         "rejected queued parent reached activation (abandoned={abandoned})"
     );
     ensure!(
-        state.pending[child.invocation.id()].cancel == Some(cause),
+        state.pending[child.invocation.id()]
+            .cancel
+            .is_some_and(|cancel| cancel.cause == cause),
         "rejected queued parent orphaned its active child (abandoned={abandoned})"
     );
     ensure!(
-        state.pending[follower.invocation.id()].active,
+        matches!(
+            state.pending[follower.invocation.id()].dispatch,
+            Dispatch::Active(_)
+        ),
         "rejected queued parent blocked its live follower"
     );
-    ensure!(state.pending[follower.invocation.id()].dispatch.is_some());
     ensure!(state.active_roots == 1 && state.active_nested == 1);
     if let Some(mut receiver) = receiver {
         ensure!(receiver.try_recv()? == InvocationTerminal::TimedOut);

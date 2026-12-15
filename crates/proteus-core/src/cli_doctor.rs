@@ -168,10 +168,10 @@ pub(crate) fn check_module_config_tool_references(
     config: &AppConfig,
     registry: &ToolRegistry,
 ) {
+    // Use live spec names; membership needs neither sorted sources nor retained schemas.
     let known = registry
-        .entries()
-        .into_iter()
-        .map(|(_source, spec)| spec.name)
+        .iter()
+        .map(|entry| entry.tool.spec().name)
         .collect::<std::collections::HashSet<_>>();
     let mcp_servers = config
         .tools
@@ -181,38 +181,32 @@ pub(crate) fn check_module_config_tool_references(
         .collect::<std::collections::HashSet<_>>();
 
     let mut checked = 0usize;
-    let mut unknown = Vec::new();
+    let before = findings.entries.len();
     for (slot, modules) in &config.module_config {
         for (module_id, module_value) in modules {
-            collect_unknown_tool_references(
+            check_tool_references(
                 module_value,
                 &format!("module_config.{slot}.{module_id}"),
                 &known,
                 &mcp_servers,
                 &mut checked,
-                &mut unknown,
+                findings,
             );
         }
     }
 
-    if unknown.is_empty() {
-        if checked > 0 {
-            findings.ok(format!("module_config tool references: {checked} resolved"));
-        }
-        return;
-    }
-    for message in unknown {
-        findings.warn(message);
+    if checked > 0 && findings.entries.len() == before {
+        findings.ok(format!("module_config tool references: {checked} resolved"));
     }
 }
 
-fn collect_unknown_tool_references(
+fn check_tool_references(
     value: &Value,
     path: &str,
     known: &std::collections::HashSet<String>,
     mcp_servers: &std::collections::HashSet<&str>,
     checked: &mut usize,
-    unknown: &mut Vec<String>,
+    findings: &mut DoctorFindings,
 ) {
     let Some(object) = value.as_object() else {
         return;
@@ -235,17 +229,17 @@ fn collect_unknown_tool_references(
                 {
                     continue;
                 }
-                unknown.push(format!("{path}.{key} references unknown tool '{name}'"));
+                findings.warn(format!("{path}.{key} references unknown tool '{name}'"));
             }
             continue;
         }
-        collect_unknown_tool_references(
+        check_tool_references(
             child,
             &format!("{path}.{key}"),
             known,
             mcp_servers,
             checked,
-            unknown,
+            findings,
         );
     }
 }

@@ -275,8 +275,7 @@ def main():
                            cwd=CORE,stdout=log,stderr=subprocess.STDOUT,check=True)
         return evidence(case,root)
     with ThreadPoolExecutor(3)as pool:list(pool.map(launch,CASES))
-    after=reconnect.runtime_snapshot()
-    reconnect.write_json(root/'runtime-unchanged.json',{'unchanged':after==json.loads((root/'runtime-snapshot.json').read_text()),'after':after})
+    reconnect.record_runtime_check(root)
     reconnect.write_json(root/'frozen-sources-unchanged.json',{'unchanged':frozen_sources()==json.loads((root/'frozen-sources-before.json').read_text())})
     return 0
 

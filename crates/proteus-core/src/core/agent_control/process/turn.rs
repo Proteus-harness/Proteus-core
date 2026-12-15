@@ -344,10 +344,8 @@ pub(super) async fn drive_turn(
     tracker: &mut TurnTracker,
     mailbox: &ChildMailbox,
 ) -> Result<TurnEnd> {
-    let mut active_started_by_message = false;
-    let mut active_terminal_seen = false;
-    let mut pending_terminal = None;
-    let mut pending_from_message_turn = false;
+    let mut continuation = false;
+    let mut reply = SendReply::Waiting;
 
     loop {
         if forwarder.ctx.scope.cancellation.is_cancelled() {
@@ -359,15 +357,12 @@ pub(super) async fn drive_turn(
             drop(delivery_guard);
             return Ok(TurnEnd::Interrupted(AgentLifecycleStatus::Cancelled));
         }
-        if active_terminal_seen
-            && tracker.message_delivery.is_settled()
-            && pending_terminal.is_some()
+        if tracker.message_delivery.is_settled()
+            && let SendReply::Primary(text) | SendReply::Superseded(text) = reply
         {
             let messages = mailbox.drain_or_close()?;
             if messages.is_empty() {
-                return Ok(pending_terminal
-                    .take()
-                    .expect("terminal checked before mailbox close"));
+                return Ok(TurnEnd::Completed(text));
             }
             tracker.active_send_id = None;
             let continuation_id = tracker
@@ -375,10 +370,8 @@ pub(super) async fn drive_turn(
                 .start_continuation(child, messages)
                 .await?;
             tracker.active_send_id = Some(continuation_id);
-            active_started_by_message = true;
-            active_terminal_seen = false;
-            pending_terminal = None;
-            pending_from_message_turn = false;
+            continuation = true;
+            reply = SendReply::Waiting;
         } else {
             let messages = mailbox.drain()?;
             if !messages.is_empty() {
@@ -398,27 +391,7 @@ pub(super) async fn drive_turn(
             bail!("subagent child process exited unexpectedly");
         };
 
-        match handle_output(child, forwarder, tracker, output).await? {
-            OutputVerdict::Continue => {}
-            OutputVerdict::Finished(TurnEnd::Completed(text)) => {
-                active_terminal_seen = true;
-                if active_started_by_message {
-                    tracker.delivered_messages = tracker.delivered_messages.saturating_add(1);
-                }
-                if !pending_from_message_turn {
-                    pending_terminal = Some(TurnEnd::Completed(text));
-                }
-            }
-            OutputVerdict::MessageTurnCompleted(text) => {
-                tracker.delivered_messages = tracker.delivered_messages.saturating_add(1);
-                pending_terminal = Some(TurnEnd::Completed(text));
-                pending_from_message_turn = true;
-            }
-            OutputVerdict::Finished(end) => return Ok(end),
-            OutputVerdict::CancelRequested => {
-                return Ok(TurnEnd::Interrupted(AgentLifecycleStatus::Cancelled));
-            }
-        }
+        reply = handle_output(child, forwarder, tracker, output, reply, continuation).await?;
     }
 }
 
@@ -455,11 +428,13 @@ pub(super) async fn finish_interrupted(
     TurnEnd::Interrupted(status)
 }
 
-enum OutputVerdict {
-    Continue,
-    Finished(TurnEnd),
-    MessageTurnCompleted(String),
-    CancelRequested,
+/// A full message turn wins the text, but cannot replace the primary ACK.
+/// Only Primary and Superseded can close the mailbox once all receipts settle.
+enum SendReply {
+    Waiting,
+    EarlyMessage(String),
+    Primary(String),
+    Superseded(String),
 }
 
 async fn handle_output(
@@ -467,56 +442,51 @@ async fn handle_output(
     forwarder: &ChildEventForwarder<'_>,
     tracker: &mut TurnTracker,
     output: StdioOutput,
-) -> Result<OutputVerdict> {
+    reply: SendReply,
+    continuation: bool,
+) -> Result<SendReply> {
     match output {
-        StdioOutput::Event { event } => match *event {
-            AppServerEvent::Runtime { envelope } => {
-                if matches!(envelope.event, Event::TurnStarted { .. }) {
-                    forwarder.bind_session(child, tracker).await?;
-                }
-                tracker.observe(&envelope.event);
-                forwarder.forward_runtime_event(child, *envelope).await;
-                Ok(OutputVerdict::Continue)
-            }
-            AppServerEvent::SessionSnapshot { snapshot } => {
-                if snapshot.root_thread_id.is_some() {
-                    forwarder.bind_session(child, tracker).await?;
-                }
-                Ok(OutputVerdict::Continue)
-            }
-            AppServerEvent::ApprovalRequested { request } => {
-                let health = child.output_health();
-                let reply = tokio::select! {
-                    biased;
-                    error = health.stopped() => return Err(error),
-                    reply = forwarder.forward_approval(child, *request) => reply,
-                };
-                match reply {
-                    Some(reply) => {
-                        child.send(&reply).await?;
-                        Ok(OutputVerdict::Continue)
+        StdioOutput::Event { event } => {
+            let request = match *event {
+                AppServerEvent::Runtime { envelope } => {
+                    if matches!(envelope.event, Event::TurnStarted { .. }) {
+                        forwarder.bind_session(child, tracker).await?;
                     }
-                    None => Ok(OutputVerdict::CancelRequested),
+                    tracker.observe(&envelope.event);
+                    forwarder.forward_runtime_event(child, *envelope).await;
+                    return Ok(reply);
                 }
-            }
-            AppServerEvent::UserInputRequested { request } => {
-                let health = child.output_health();
-                let reply = tokio::select! {
-                    biased;
-                    error = health.stopped() => return Err(error),
-                    reply = forwarder.forward_user_input(child, *request) => reply,
-                };
-                match reply {
-                    Some(reply) => {
-                        child.send(&reply).await?;
-                        Ok(OutputVerdict::Continue)
+                AppServerEvent::SessionSnapshot { snapshot } => {
+                    if snapshot.root_thread_id.is_some() {
+                        forwarder.bind_session(child, tracker).await?;
                     }
-                    None => Ok(OutputVerdict::CancelRequested),
+                    return Ok(reply);
                 }
+                AppServerEvent::ApprovalRequested { request } => {
+                    let health = child.output_health();
+                    tokio::select! {
+                        biased;
+                        error = health.stopped() => return Err(error),
+                        reply = forwarder.forward_approval(child, *request) => reply,
+                    }
+                }
+                AppServerEvent::UserInputRequested { request } => {
+                    let health = child.output_health();
+                    tokio::select! {
+                        biased;
+                        error = health.stopped() => return Err(error),
+                        reply = forwarder.forward_user_input(child, *request) => reply,
+                    }
+                }
+                AppServerEvent::Shutdown => bail!("subagent child app-server shut down mid-turn"),
+                _ => return Ok(reply),
+            };
+            // None means the parent cancelled. drive_turn checks it before draining again.
+            if let Some(request) = request {
+                child.send(&request).await?;
             }
-            AppServerEvent::Shutdown => bail!("subagent child app-server shut down mid-turn"),
-            _ => Ok(OutputVerdict::Continue),
-        },
+            Ok(reply)
+        }
         StdioOutput::Response {
             id: Some(id),
             ok,
@@ -528,18 +498,22 @@ async fn handle_output(
                     .message_delivery
                     .confirm(&id, ok, &mut output, error.as_deref())?
             {
-                return Ok(match response {
-                    PeerMessageResponse::Queued => {
-                        tracker.delivered_messages = tracker.delivered_messages.saturating_add(1);
-                        OutputVerdict::Continue
-                    }
-                    PeerMessageResponse::TurnCompleted(output) => {
-                        OutputVerdict::MessageTurnCompleted(tracker.completed_text(output.text))
-                    }
-                });
+                tracker.delivered_messages = tracker.delivered_messages.saturating_add(1);
+                if let PeerMessageResponse::TurnCompleted(output) = response {
+                    let text = tracker.completed_text(output.text);
+                    return Ok(match reply {
+                        SendReply::Waiting | SendReply::EarlyMessage(_) => {
+                            SendReply::EarlyMessage(text)
+                        }
+                        SendReply::Primary(_) | SendReply::Superseded(_) => {
+                            SendReply::Superseded(text)
+                        }
+                    });
+                }
+                return Ok(reply);
             }
             if tracker.active_send_id.as_deref() != Some(id.as_str()) {
-                return Ok(OutputVerdict::Continue);
+                return Ok(reply);
             }
             if ok {
                 let output = output.context("subagent child returned an empty Send output")?;
@@ -548,14 +522,22 @@ async fn handle_output(
                     .text;
                 let text = tracker.completed_text(text);
                 forwarder.bind_session(child, tracker).await?;
-                return Ok(OutputVerdict::Finished(TurnEnd::Completed(text)));
+                if continuation {
+                    tracker.delivered_messages = tracker.delivered_messages.saturating_add(1);
+                }
+                return Ok(match reply {
+                    SendReply::Waiting | SendReply::Primary(_) => SendReply::Primary(text),
+                    SendReply::EarlyMessage(text) | SendReply::Superseded(text) => {
+                        SendReply::Superseded(text)
+                    }
+                });
             }
             bail!(
                 "subagent child turn failed: {}",
                 error.unwrap_or_else(|| "unknown error".to_owned())
             );
         }
-        StdioOutput::Response { .. } => Ok(OutputVerdict::Continue),
+        StdioOutput::Response { .. } => Ok(reply),
     }
 }
 

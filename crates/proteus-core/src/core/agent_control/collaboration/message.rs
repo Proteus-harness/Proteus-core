@@ -11,15 +11,15 @@ use serde_json::json;
 
 use super::{
     ToolBinding,
-    control::{FollowupRequest, RunningAgent},
+    control::{FollowupRequest, RunningAgent, child_name},
     host, json_result, required_string, session_id, spawn_monitor,
     spec::{followup_spec, send_message_spec},
     tool_error,
 };
 use crate::{
     contracts::{
-        AgentAddress, AgentControlMessage, AgentControlRequest, AgentDeliveryDisposition,
-        AgentMessageReceipt, MAX_AGENT_MESSAGE_BYTES, Tool, ToolContext,
+        AgentControlMessage, AgentControlRequest, AgentDeliveryDisposition, AgentMessageReceipt,
+        MAX_AGENT_MESSAGE_BYTES, Tool, ToolContext,
     },
     domain::{ToolCall, ToolResult, ToolSpec},
 };
@@ -85,8 +85,7 @@ impl Tool for FollowupTaskTool {
                         anyhow!("followup_task requires current AgentTask").to_string(),
                     ));
                 };
-                let target = AgentAddress::parse(&idle.path)?;
-                let message = match AgentControlMessage::from_root(target.clone(), message) {
+                let message = match AgentControlMessage::from_root(idle.path.clone(), message) {
                     Ok(message) => message,
                     Err(error) => {
                         drop(launch);
@@ -95,7 +94,7 @@ impl Tool for FollowupTaskTool {
                 };
                 let request =
                     AgentControlRequest::new(&idle.role, message.model_text(), parent_task)
-                        .with_description(idle.task_name.clone())
+                        .with_description(child_name(&idle.path))
                         .with_metadata(json!({
                             "control_plane_owned": true,
                             "agent_control_target": idle.path,
@@ -153,7 +152,7 @@ impl Tool for FollowupTaskTool {
                     call,
                     "followup_task",
                     serde_json::to_value(AgentMessageReceipt {
-                        path: target,
+                        path: idle.path,
                         delivery: AgentDeliveryDisposition::Resumed,
                         turn_started: true,
                         generation: Some(idle.generation),
@@ -170,8 +169,7 @@ async fn send_running_message(
     running: &RunningAgent,
     message: &str,
 ) -> Result<ToolResult> {
-    let target = AgentAddress::parse(&running.path)?;
-    let message = match AgentControlMessage::from_root(target.clone(), message) {
+    let message = match AgentControlMessage::from_root(running.path.clone(), message) {
         Ok(message) => message,
         Err(error) => return Ok(tool_error(call, operation, error.to_string())),
     };
@@ -182,7 +180,7 @@ async fn send_running_message(
         call,
         operation,
         serde_json::to_value(AgentMessageReceipt {
-            path: target,
+            path: running.path.clone(),
             delivery: AgentDeliveryDisposition::Queued,
             turn_started: false,
             generation: None,

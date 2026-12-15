@@ -8,10 +8,11 @@
 
 use std::{path::Path, process::Stdio};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use proteus_contracts::app_protocol::{
     AppServerEvent, AppSubagentSession, StdioOutput, StdioRequest,
 };
+use serde_json::Value;
 use tokio::{
     io::AsyncWriteExt,
     process::{Child, ChildStdin, Command},
@@ -86,6 +87,16 @@ impl ChildProcess {
             session: None,
             write_in_flight: false,
         })
+    }
+
+    pub(super) async fn send_text(&mut self, id: &str, text: String) -> Result<()> {
+        self.send(&StdioRequest::Send {
+            id: Some(id.to_owned()),
+            text,
+            images: Vec::new(),
+            options: Default::default(),
+        })
+        .await
     }
 
     pub async fn send(&mut self, request: &StdioRequest) -> Result<()> {
@@ -168,26 +179,52 @@ impl ChildProcess {
         }
     }
 
-    /// Bootstrap and rotation obey the same deadline/cancellation as Send.
-    async fn next_control_output(&mut self) -> Result<StdioOutput> {
+    /// Every setup wait observes SessionStarted in next_output and shares the Send budget.
+    async fn next_control_output(&mut self, operation: &str) -> Result<StdioOutput> {
         let cancellation = self.cancellation.clone();
         let deadline = self.deadline;
-        tokio::select! {
+        let output = tokio::select! {
             biased;
-            _ = async { match cancellation { Some(token) => token.cancelled().await, None => std::future::pending().await } } => anyhow::bail!("subagent session setup cancelled"),
-            _ = async { match deadline { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => anyhow::bail!("subagent session setup deadline exceeded"),
-            output = self.next_output() => output?.ok_or_else(|| anyhow!("subagent child exited during session setup")),
+            _ = async { match cancellation { Some(token) => token.cancelled().await, None => std::future::pending().await } } => bail!("subagent session setup cancelled"),
+            _ = async { match deadline { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => bail!("subagent session setup deadline exceeded"),
+            output = self.next_output() => output?.ok_or_else(|| anyhow!("subagent child exited during session setup"))?,
+        };
+        if let StdioOutput::Event { event } = &output
+            && matches!(**event, AppServerEvent::Shutdown)
+        {
+            bail!("subagent child shut down during {operation}");
+        }
+        Ok(output)
+    }
+
+    /// Only an acknowledgement for this exact request can finish a setup command.
+    async fn control_response(
+        &mut self,
+        request_id: &str,
+        operation: &str,
+    ) -> Result<Option<Value>> {
+        loop {
+            if let StdioOutput::Response {
+                id: Some(id),
+                ok,
+                output,
+                error,
+            } = self.next_control_output(operation).await?
+                && id == request_id
+            {
+                ensure!(
+                    ok,
+                    "subagent {operation} failed: {}",
+                    error.unwrap_or_else(|| "unknown error".into())
+                );
+                return Ok(output);
+            }
         }
     }
 
     pub(super) async fn ensure_session(&mut self) -> Result<AppSubagentSession> {
         while self.session.is_none() {
-            match self.next_control_output().await? {
-                StdioOutput::Event { event } if matches!(*event, AppServerEvent::Shutdown) => {
-                    anyhow::bail!("subagent child shut down during session setup")
-                }
-                _ => {}
-            }
+            self.next_control_output("session setup").await?;
         }
         Ok(self.session().cloned().expect("session checked"))
     }
@@ -206,24 +243,9 @@ impl ChildProcess {
             stream: model.stream,
         })
         .await?;
-        loop {
-            match self.next_control_output().await? {
-                StdioOutput::Response { id, ok, error, .. }
-                    if id.as_deref() == Some(request_id.as_str()) =>
-                {
-                    anyhow::ensure!(
-                        ok,
-                        "subagent model selection failed: {}",
-                        error.unwrap_or_else(|| "unknown error".into())
-                    );
-                    return Ok(());
-                }
-                StdioOutput::Event { event } if matches!(*event, AppServerEvent::Shutdown) => {
-                    anyhow::bail!("subagent child shut down during model selection")
-                }
-                _ => {}
-            }
-        }
+        self.control_response(&request_id, "model selection")
+            .await?;
+        Ok(())
     }
 
     pub(super) async fn new_session(&mut self) -> Result<AppSubagentSession> {
@@ -233,41 +255,23 @@ impl ChildProcess {
             id: Some(request_id.clone()),
         })
         .await?;
-        loop {
-            match self.next_control_output().await? {
-                StdioOutput::Response {
-                    id,
-                    ok,
-                    output,
-                    error,
-                } if id.as_deref() == Some(request_id.as_str()) => {
-                    anyhow::ensure!(
-                        ok,
-                        "subagent session rotation failed: {}",
-                        error.unwrap_or_else(|| "unknown error".into())
-                    );
-                    let session: AppSubagentSession = serde_json::from_value(
-                        output.context("new session response has no identity")?,
-                    )
-                    .context("invalid new session identity")?;
-                    anyhow::ensure!(
-                        self.session() == Some(&session),
-                        "new session response disagrees with SessionStarted"
-                    );
-                    anyhow::ensure!(
-                        previous
-                            .as_ref()
-                            .is_none_or(|(old, _)| old.session_id != session.session_id),
-                        "new session reused the previous identity"
-                    );
-                    return Ok(session);
-                }
-                StdioOutput::Event { event } if matches!(*event, AppServerEvent::Shutdown) => {
-                    anyhow::bail!("subagent child shut down during session rotation")
-                }
-                _ => {}
-            }
-        }
+        let output = self
+            .control_response(&request_id, "session rotation")
+            .await?;
+        let session: AppSubagentSession =
+            serde_json::from_value(output.context("new session response has no identity")?)
+                .context("invalid new session identity")?;
+        ensure!(
+            self.session() == Some(&session),
+            "new session response disagrees with SessionStarted"
+        );
+        ensure!(
+            previous
+                .as_ref()
+                .is_none_or(|(old, _)| old.session_id != session.session_id),
+            "new session reused the previous identity"
+        );
+        Ok(session)
     }
 
     pub fn is_alive(&mut self) -> bool {

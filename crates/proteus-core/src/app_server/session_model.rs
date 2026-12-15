@@ -334,7 +334,7 @@ pub(super) async fn select(server: &AppServerHandle, model: ModelRef) -> Result<
         return server
             .update_selection(super::session_selection::SelectionUpdate::Model {
                 model: model.model,
-                expected_provider: Some(model.provider),
+                scope: crate::core::ModelNameScope::Picker(model.provider),
             })
             .await;
     }

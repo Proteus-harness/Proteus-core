@@ -132,14 +132,18 @@ async fn known_session_summary(
     Ok(summary)
 }
 
+/// Resolve live and stored session aliases without requiring an active server.
+/// The provisional cached tail deliberately skips this lookup.
+async fn read_session_dir(state: &HttpAppState, query: Option<&str>) -> Result<PathBuf> {
+    let path = canonicalize_session_dir_path(required_session_query(query)?)?;
+    state.resolve_session_dir(path).await
+}
+
 pub(super) async fn history_response(
     state: &HttpAppState,
     query: Option<&str>,
 ) -> Result<HttpResponse> {
-    let session_dir = required_session_query(query)?;
-    let session_dir = state
-        .resolve_session_dir(canonicalize_session_dir_path(session_dir)?)
-        .await?;
+    let session_dir = read_session_dir(state, query).await?;
     if let Some(server) = state.server_for_session_dir(&session_dir).await {
         return Ok(encoded_json_response(
             StatusCode::OK,
@@ -210,10 +214,7 @@ pub(super) async fn context_response(
         .unwrap_or_default()
         .split('&')
         .any(|pair| pair == "view=usage");
-    let session_dir = required_session_query(query)?;
-    let session_dir = state
-        .resolve_session_dir(canonicalize_session_dir_path(session_dir)?)
-        .await?;
+    let session_dir = read_session_dir(state, query).await?;
     if let Some(server) = state.server_for_session_dir(&session_dir).await {
         if usage_only {
             return Ok(context_usage_response(
@@ -313,11 +314,7 @@ pub(super) async fn conversation_json(
     state: &HttpAppState,
     query: Option<&str>,
 ) -> Result<crate::contracts::ConversationView> {
-    let session_dir = state
-        .resolve_session_dir(canonicalize_session_dir_path(required_session_query(
-            query,
-        )?)?)
-        .await?;
+    let session_dir = read_session_dir(state, query).await?;
     if let Some(server) = state.server_for_session_dir(&session_dir).await {
         return server.conversation_view().await;
     }
@@ -371,10 +368,7 @@ async fn project_usage_json<T: Send + 'static>(
     cache_only: bool,
     project: impl FnOnce(Option<Cow<'_, crate::domain::SessionUsageSnapshot>>) -> T + Send + 'static,
 ) -> Result<T> {
-    let session_dir = required_session_query(query)?;
-    let session_dir = state
-        .resolve_session_dir(canonicalize_session_dir_path(session_dir)?)
-        .await?;
+    let session_dir = read_session_dir(state, query).await?;
     // After admission, storage can answer without retaining a live session owner.
     let (store, live) = match state.server_for_session_dir(&session_dir).await {
         Some(server) => {
@@ -505,11 +499,7 @@ pub(super) async fn history_page_json(
     state: &HttpAppState,
     query: Option<&str>,
 ) -> Result<AppTranscriptPage> {
-    let dir = state
-        .resolve_session_dir(canonicalize_session_dir_path(required_session_query(
-            query,
-        )?)?)
-        .await?;
+    let dir = read_session_dir(state, query).await?;
     let [before, revision, limit] = query_params(query, ["before", "revision", "limit"])?;
     let before = before.map(|value| value.parse::<usize>()).transpose()?;
     let rows = limit
@@ -546,11 +536,7 @@ pub(super) async fn history_turns_json(
     state: &HttpAppState,
     query: Option<&str>,
 ) -> Result<AppTranscriptTurns> {
-    let dir = state
-        .resolve_session_dir(canonicalize_session_dir_path(required_session_query(
-            query,
-        )?)?)
-        .await?;
+    let dir = read_session_dir(state, query).await?;
     let [revision] = query_params(query, ["revision"])?;
     let revision = revision.ok_or_else(|| anyhow!("missing required revision query parameter"))?;
     let storage = state.storage_service()?;
@@ -608,11 +594,7 @@ pub(super) async fn tool_state_json(
     state: &HttpAppState,
     query: Option<&str>,
 ) -> Result<proteus_contracts::app_protocol::AppLatestToolState> {
-    let dir = state
-        .resolve_session_dir(canonicalize_session_dir_path(required_session_query(
-            query,
-        )?)?)
-        .await?;
+    let dir = read_session_dir(state, query).await?;
     let [name] = query_params(query, ["name"])?;
     let name = name.ok_or_else(|| anyhow!("name query parameter is required"))?;
     anyhow::ensure!(

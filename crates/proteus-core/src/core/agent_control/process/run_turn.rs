@@ -11,7 +11,6 @@ use crate::{
     domain::new_call_id,
 };
 use anyhow::Result;
-use proteus_contracts::app_protocol::StdioRequest;
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
@@ -48,15 +47,7 @@ impl RunnerInner {
             if !is_resume && let Some(model) = model {
                 leased.child.set_model_configuration(model).await?;
             }
-            leased
-                .child
-                .send(&StdioRequest::Send {
-                    images: Vec::new(),
-                    options: Default::default(),
-                    id: Some(send_id.clone()),
-                    text: prompt,
-                })
-                .await?;
+            leased.child.send_text(&send_id, prompt).await?;
             tracker.active_send_id = Some(send_id);
             drive_turn(&mut leased.child, forwarder, tracker, mailbox).await
         };

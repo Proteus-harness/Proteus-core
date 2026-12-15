@@ -21,6 +21,7 @@ use crate::{
 use super::{
     AppTranscriptMessage, HistoryMutationKind, TranscriptProjectionState, TranscriptReplay,
     TranscriptSubagentLink, TranscriptTimestamps, TranscriptVisibility, resets_transcript,
+    timestamps::projected_messages,
 };
 
 /// The caller must strictly validate the entire snapshot before invoking this
@@ -170,41 +171,34 @@ pub(super) fn transcript_from_scan(
     let mut workflow_root_calls = std::collections::HashSet::new();
     let mut timestamps = TranscriptTimestamps::default();
     scan(&mut |record| {
-        match record.entry {
-            JournalEntry::ToolCallRecorded(tool) => {
-                if let ToolCallRecordPhase::Requested { owner } = tool.phase
-                    && visibility.is_root_record(record.thread_id, record.turn_id)
-                {
-                    if need_workflow_calls && matches!(owner, OperationOwner::Workflow) {
-                        workflow_root_calls.insert(tool.call.id.clone());
-                    }
-                    visibility
-                        .display_tool_calls
-                        .entry(record.turn_id.expect("root record has a turn"))
-                        .or_default()
-                        .insert(tool.call.id);
+        if let JournalEntry::ToolCallRecorded(tool) = record.entry {
+            if let ToolCallRecordPhase::Requested { owner } = tool.phase
+                && visibility.is_root_record(record.thread_id, record.turn_id)
+            {
+                if need_workflow_calls && matches!(owner, OperationOwner::Workflow) {
+                    workflow_root_calls.insert(tool.call.id.clone());
                 }
+                visibility
+                    .display_tool_calls
+                    .entry(record.turn_id.expect("root record has a turn"))
+                    .or_default()
+                    .insert(tool.call.id);
             }
-            JournalEntry::HistoryMutated(mutation) => {
-                for message in &mutation.messages {
-                    if need_commits {
-                        for part in &message.parts {
-                            committed_parts.insert(part.part_id);
-                        }
-                    }
-                    if record.session_seq >= start {
-                        timestamps.require_message(message);
+            return Ok(());
+        }
+        let commits = need_commits && matches!(record.entry, JournalEntry::HistoryMutated(_));
+        let suffix = record.session_seq >= start;
+        if commits || suffix {
+            for message in projected_messages(&record.entry) {
+                if commits {
+                    for part in &message.parts {
+                        committed_parts.insert(part.part_id);
                     }
                 }
-            }
-            JournalEntry::ModelResponseRecorded(item) if record.session_seq >= start => {
-                if let ModelResponseOutcome::Response { response } = &item.outcome {
-                    for message in &response.messages {
-                        timestamps.require_message(message);
-                    }
+                if suffix {
+                    timestamps.require_message(message);
                 }
             }
-            _ => {}
         }
         Ok(())
     })?;

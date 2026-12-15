@@ -150,6 +150,18 @@ impl VisibleFiles {
     }
 }
 
+/// Borrow one fixed-width group. Each Git format owns its delimiters,
+/// trailing-field rules and handling of incomplete records.
+fn take_fields<'a, const N: usize>(
+    mut fields: impl Iterator<Item = &'a str>,
+) -> Option<[&'a str; N]> {
+    let mut row = [""; N];
+    for field in &mut row {
+        *field = fields.next()?;
+    }
+    Some(row)
+}
+
 /// NUL-terminated records; an incomplete final record cut at the cap is dropped.
 fn complete_records(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     let complete = bytes.iter().rposition(|b| *b == 0).map_or(0, |i| i + 1);

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Real terminal and Core test, isolated from the user's tmux and profiles."""
+from contextlib import closing
 import argparse
 import json
 import os
@@ -456,8 +457,7 @@ def exercise_effort(root, binary, modules, client):
                                                        "payload": {"Text": {"text": "ok"}}}]}],
             "tool_calls": [], "finish_reason": "Stop", "usage": None, "end_turn": True, "provider_metadata": None,
         }})
-    t = Terminal(root, binary, settings, client)
-    try:
+    with closing(Terminal(root, binary, settings, client)) as t:
         t.start()
         t.wait("Atlas tui_fixture", "ctrl+p commands")
         t.keys("C-t")
@@ -474,22 +474,17 @@ def exercise_effort(root, binary, modules, client):
         efforts = [json.loads(r)["reasoning"]["effort"] for r in capture.read_text().splitlines()]
         assert efforts == ["future", None], efforts
         print("ok: selected and reset effort in actual model requests")
-    finally:
-        t.close()
 
 
 def run_scenario(root, binary, modules, client=None):
     if not shutil.which("tmux"):
         raise SystemExit("Install tmux to run the PTY test")
-    t = Terminal(root / "chat", binary, profile(modules), client)
-    try:
+    with closing(Terminal(root / "chat", binary, profile(modules), client)) as t:
         original = exercise_chat(t)
         exercise_resume(t, original)
         exercise_cli(t)
         exercise_projects(t)
         exercise_delivery(t)
-    finally:
-        t.close()
     exercise_effort(root / "effort", binary, modules, client)
 
 

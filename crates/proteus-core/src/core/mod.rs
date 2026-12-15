@@ -10,7 +10,7 @@ mod cancellation;
 mod config;
 mod context_preparation;
 pub(crate) mod model_session_options;
-pub(crate) use config::{CONFIG_BUILDER_OVERLAY, config_files};
+pub(crate) use config::{CONFIG_BUILDER_OVERLAY, config_files, json_child};
 mod config_snapshot;
 pub(crate) mod core_slots;
 mod eval_report;
@@ -121,8 +121,8 @@ pub(crate) use model_service::ModelService;
 pub(crate) use module_catalog::{ModuleBuildContext, PolicyBuildContext, ToolListing};
 pub(crate) use permission_mode::ModeAwarePolicy;
 pub(crate) use runtime::{
-    PreparedUserMessage, QueuedMessagesSnapshot, ReservedRunCompletion, SteeringQueueReceipt,
-    UserMessageReservation, UserMessageReservationAttempt,
+    ModelNameScope, PreparedUserMessage, QueuedMessagesSnapshot, ReservedRunCompletion,
+    SteeringQueueReceipt, UserMessageReservation, UserMessageReservationAttempt,
 };
 pub(crate) use user_input::{
     AttributedUserInputTransport, ChannelUserInputTransport, PendingUserInput,

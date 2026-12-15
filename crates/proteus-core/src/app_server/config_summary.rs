@@ -102,17 +102,6 @@ fn registered_tool_summaries(tools: &ToolRegistry) -> Vec<ConfigTool> {
 }
 
 impl super::AppServerHandle {
-    /// Both command transports return the chosen model and the same updated summary.
-    pub(super) async fn set_model_with_summary(&self, model: String) -> anyhow::Result<Value> {
-        self.set_model_name(model.clone()).await?;
-        Ok([
-            ("model", Value::String(model)),
-            ("config", self.config_summary().await),
-        ]
-        .into_iter()
-        .collect())
-    }
-
     pub async fn config_summary(&self) -> Value {
         let summary =
             serde_json::to_value(self.config_summary_with_catalog(CatalogScope::All).await)

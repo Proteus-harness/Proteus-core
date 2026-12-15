@@ -85,6 +85,8 @@ async fn queue_edit_validates_size_without_changing_order_or_budget_on_failure()
         .unwrap();
     assert_eq!(delivered.message.id, first.message_id);
     assert_eq!(delivered.text.as_str(), "short");
+    assert_eq!(queue.state.lock().unwrap().queued_bytes, "longer".len());
+    assert_eq!(queue.queued_count.load(Ordering::Acquire), 1);
     assert_eq!(snapshots.borrow().revision, 7);
     assert_eq!(
         snapshots.borrow().messages,
@@ -119,6 +121,13 @@ async fn canceled_promotion_and_tail_become_drafts_without_runtime_events() {
         panic!("follow-up expected");
     };
     assert_eq!(next.text, "follow-up");
+    assert_eq!(next.delivery, Some(SteeringDeliveryKind::FollowUp));
+    assert!(next.intent.is_none());
+    assert_eq!(queue.queued_count.load(Ordering::Acquire), 1);
+    assert_eq!(
+        queue.state.lock().unwrap().queued_bytes,
+        "follow-up".len() + "canceled".len()
+    );
     assert_eq!(snapshots.borrow().messages.len(), 1);
     assert!(snapshots.borrow().revision > revision);
     let revision = snapshots.borrow().revision;
@@ -182,13 +191,19 @@ async fn retained_attachment_requires_explicit_resend_and_survives_an_interrupte
     assert_eq!(snapshots.borrow().retained[0].0, id);
 
     let resend = || {
+        let options = crate::domain::RunOptions {
+            intent: Some("review".into()),
+            ..Default::default()
+        };
         let UserMessageReservationAttempt::Ready(UserMessageReservation::Start(resend)) = queue
-            .try_reserve_message_with_options(PreparedUserMessage::Retained(id), Default::default())
+            .try_reserve_message_with_options(PreparedUserMessage::Retained(id), options)
             .unwrap()
         else {
             panic!("explicit resend must start a turn");
         };
         assert_eq!(resend.message.id, id);
+        assert_eq!(resend.delivery, Some(SteeringDeliveryKind::FollowUp));
+        assert_eq!(resend.intent.as_deref(), Some("review"));
         assert_eq!(resend.message.image_refs().collect::<Vec<_>>(), [&image]);
         assert!(snapshots.borrow().retained.is_empty());
     };

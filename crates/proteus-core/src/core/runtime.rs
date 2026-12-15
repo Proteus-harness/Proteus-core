@@ -44,7 +44,6 @@ pub use builder::AgentRuntimeBuilder;
 pub use paths::{config_store_root, event_log_path};
 
 use execution::ExecutionAdmissionSnapshot;
-use history::prepare_failed_history_update;
 pub(crate) use steering::{
     PreparedUserMessage, QueuedMessagesSnapshot, SteeringQueueReceipt, UserMessageReservation,
     UserMessageReservationAttempt,
@@ -52,6 +51,15 @@ pub(crate) use steering::{
 use steering::{SessionSteering, SteeringRunGuard};
 
 mod terminals;
+
+/// A name read from a menu belongs to the provider that supplied it.
+/// Discovery retains the named setter's compatible effort; an explicit
+/// picker choice starts from the selected model's own settings.
+pub(crate) enum ModelNameScope {
+    Direct,
+    Discovered(String),
+    Picker(String),
+}
 
 pub struct AgentRuntime {
     services: RuntimeServices,

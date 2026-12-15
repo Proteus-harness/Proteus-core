@@ -163,7 +163,8 @@ fn render_runtime_slot(snapshot: &TopologySnapshot, slot_id: &str, label: &str, 
     let Some(slot) = snapshot.slots.iter().find(|slot| slot.id == slot_id) else {
         return;
     };
-    let (active, source) = selected_module(slot, &snapshot.modules).unwrap_or(("-", "-"));
+    let (active, source) =
+        selected_module(slot, |_| &snapshot.modules, "unknown").unwrap_or(("-", "-"));
     writeln!(
         out,
         "  {:<15} -> {:<24} [{:<20}] {}",
@@ -182,7 +183,7 @@ fn runtime_mermaid_slot_label(snapshot: &TopologySnapshot, slot_id: &str) -> Str
         return format!("hook<br/>{chain}");
     }
     let (active, source) = match snapshot.slots.iter().find(|slot| slot.id == slot_id) {
-        Some(slot) => selected_module(slot, &snapshot.modules).unwrap_or((
+        Some(slot) => selected_module(slot, |_| &snapshot.modules, "unknown").unwrap_or((
             if slot.required {
                 "missing"
             } else {

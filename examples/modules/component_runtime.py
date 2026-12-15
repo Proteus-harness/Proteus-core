@@ -21,6 +21,9 @@ CANCEL_METHOD = "$/cancelRequest"
 CANCELLED_CODE = -32800
 MAX_ACTIVE_INVOCATIONS = 32
 MAX_PENDING_CALLBACKS = 256
+EXPORT_INITIALIZE_FIELDS = {
+    "slot", "module_id", "contract_version", "composition", "module_config", "host_features",
+}
 
 
 class ProtocolError(Exception):
@@ -48,7 +51,7 @@ def require_object(value: Any, fields: set[str], label: str) -> dict[str, Any]:
     return value
 
 
-def require_initialize(value: Any) -> dict[str, Any]:
+def require_initialize(value: Any, *, short_errors: bool = False) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ProtocolError("initialize params must be an object")
     fields = {"protocol_version", "component_id", "exports"}
@@ -61,7 +64,20 @@ def require_initialize(value: Any) -> dict[str, Any]:
             for key in metadata
         ):
             raise ProtocolError("_meta requires namespaced object keys")
-    return require_object(value, fields, "initialize params")
+    params = require_object(value, fields, "initialize params")
+    version = params["protocol_version"]
+    if version != PROTOCOL_VERSION:
+        detail = "" if short_errors else f": {version!r}"
+        raise ProtocolError(f"unsupported component protocol{detail}")
+    component_id = params["component_id"]
+    if not isinstance(component_id, str) or not component_id.strip():
+        label = "component_id" if short_errors else "initialize component_id"
+        raise ProtocolError(f"{label} must be a non-empty string")
+    return params
+
+
+def require_initialize_export(value: Any) -> dict[str, Any]:
+    return require_object(value, EXPORT_INITIALIZE_FIELDS, "initialize export")
 
 
 def require_features(value: Any) -> list[str]:
@@ -72,18 +88,30 @@ def require_features(value: Any) -> list[str]:
     return value
 
 
-def parse_wire_id(value: Any, direction: str, generation: int, allow_zero: bool) -> int:
+def _wire_id_fields(
+    value: Any, direction: str, *, initializing: bool = False,
+) -> tuple[int, int]:
+    label = "initialize id" if initializing else "component wire id"
     if not isinstance(value, str):
-        raise ProtocolError("component wire id must be a string")
+        raise ProtocolError(f"{label} must be a string")
     parts = value.split(":")
     if len(parts) != 3 or parts[0] != direction:
-        raise ProtocolError(f"component wire id has wrong direction: {value!r}")
-    for part in parts[1:]:
-        if not part.isdigit() or str(int(part)) != part:
-            raise ProtocolError(f"component wire id is not canonical: {value!r}")
-    if int(parts[1]) != generation:
+        detail = "must be host-directed" if initializing else f"has wrong direction: {value!r}"
+        raise ProtocolError(f"{label} {detail}")
+    raw_generation, raw_sequence = parts[1:]
+    if (
+        raw_generation.isdigit() and str(generation := int(raw_generation)) == raw_generation
+        and raw_sequence.isdigit() and str(sequence := int(raw_sequence)) == raw_sequence
+    ):
+        return generation, sequence
+    detail = "must be canonical" if initializing else f"is not canonical: {value!r}"
+    raise ProtocolError(f"{label} {detail}")
+
+
+def parse_wire_id(value: Any, direction: str, generation: int, allow_zero: bool) -> int:
+    actual_generation, sequence = _wire_id_fields(value, direction)
+    if actual_generation != generation:
         raise ProtocolError(f"component wire id has stale generation: {value!r}")
-    sequence = int(parts[2])
     if sequence == 0 and not allow_zero:
         raise ProtocolError(f"component wire id sequence must be non-zero: {value!r}")
     return sequence
@@ -391,16 +419,10 @@ class ComponentRuntime:
             raise ProtocolError("nested invocation has inconsistent lineage")
 
     def _initialize_generation(self, request_id: Any) -> int:
-        if not isinstance(request_id, str):
-            raise ProtocolError("initialize id must be a string")
-        parts = request_id.split(":")
-        if len(parts) != 3 or parts[0] != "h":
-            raise ProtocolError("initialize id must be host-directed")
-        if not all(part.isdigit() and str(int(part)) == part for part in parts[1:]):
-            raise ProtocolError("initialize id must be canonical")
-        if int(parts[2]) != 0:
+        generation, sequence = _wire_id_fields(request_id, "h", initializing=True)
+        if sequence != 0:
             raise ProtocolError("initialize id sequence must be zero")
-        return int(parts[1])
+        return generation
 
     @staticmethod
     def _validate_jsonrpc(message: dict[str, Any]) -> None:

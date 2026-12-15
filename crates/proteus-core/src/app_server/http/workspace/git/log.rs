@@ -124,18 +124,7 @@ fn encode(log: &Log<'_>) -> Result<Bytes> {
 fn log_records(text: &str) -> impl Iterator<Item = [&str; FIELDS]> {
     // Keep split's final field, including an empty one. Ignore only short groups.
     let mut fields = text.split('\0');
-    std::iter::from_fn(move || {
-        Some([
-            fields.next()?,
-            fields.next()?,
-            fields.next()?,
-            fields.next()?,
-            fields.next()?,
-            fields.next()?,
-            fields.next()?,
-            fields.next()?,
-        ])
-    })
+    std::iter::from_fn(move || super::take_fields(&mut fields))
 }
 
 fn parent_list<S: Serializer>(text: &&str, serializer: S) -> Result<S::Ok, S::Error> {

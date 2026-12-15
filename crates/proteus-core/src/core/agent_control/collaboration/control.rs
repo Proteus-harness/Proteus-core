@@ -37,7 +37,7 @@ struct ControlState {
 struct SessionState {
     seq: u64,
     notify: Arc<Notify>,
-    agents: BTreeMap<String, AgentRecord>,
+    agents: BTreeMap<AgentAddress, AgentRecord>,
     completions: VecDeque<QueuedCompletion>,
 }
 
@@ -45,7 +45,6 @@ type OwnedHandle = (Arc<dyn AgentControlToolHost>, AgentControlHandle);
 
 struct AgentRecord {
     seq: u64,
-    task_name: String,
     role: String,
     owned_handle: Option<OwnedHandle>,
     interrupt_requested: bool,
@@ -82,7 +81,7 @@ enum AgentOutcome {
 }
 
 pub(super) struct AgentReservation {
-    pub path: String,
+    pub path: AgentAddress,
     pub generation: u64,
 }
 
@@ -90,7 +89,7 @@ pub(super) struct AgentReservation {
 pub(super) struct LaunchReservation {
     control: CollaborationControl,
     session: SessionId,
-    path: String,
+    path: AgentAddress,
     generation: Option<u64>,
     transferred: bool,
 }
@@ -126,14 +125,13 @@ impl Drop for LaunchReservation {
 }
 
 pub(super) struct RunningAgent {
-    pub path: String,
+    pub path: AgentAddress,
     pub owner: Arc<dyn AgentControlToolHost>,
     pub handle: AgentControlHandle,
 }
 
 pub(super) struct IdleFollowup {
-    pub path: String,
-    pub task_name: String,
+    pub path: AgentAddress,
     pub role: String,
     pub task_id: String,
     pub generation: u64,
@@ -145,7 +143,7 @@ pub(super) enum FollowupRequest {
 }
 
 pub(super) struct InterruptRequest {
-    pub path: String,
+    pub path: AgentAddress,
     pub owned_handle: Option<OwnedHandle>,
     pub terminal: bool,
 }
@@ -162,7 +160,7 @@ impl CollaborationControl {
         task_name: &str,
         role: &str,
     ) -> Result<AgentReservation> {
-        let path = AgentAddress::child(task_name)?.to_string();
+        let path = AgentAddress::child(task_name)?;
         let mut state = self.lock()?;
         state.ensure_session(session_id)?;
         let seq = state.next_seq;
@@ -180,7 +178,6 @@ impl CollaborationControl {
             path.clone(),
             AgentRecord {
                 seq,
-                task_name: task_name.to_owned(),
                 role: role.to_owned(),
                 owned_handle: None,
                 interrupt_requested: false,
@@ -201,7 +198,7 @@ impl CollaborationControl {
     pub(super) fn bind_history(
         &self,
         session_id: SessionId,
-        path: &str,
+        path: &AgentAddress,
         history: HistoryRetention,
     ) {
         if let Ok(mut state) = self.lock()
@@ -214,7 +211,11 @@ impl CollaborationControl {
         }
     }
 
-    pub(super) fn history_expired(&self, session_id: SessionId, path: &str) -> Result<bool> {
+    pub(super) fn history_expired(
+        &self,
+        session_id: SessionId,
+        path: &AgentAddress,
+    ) -> Result<bool> {
         let state = self.lock()?;
         Ok(state
             .sessions
@@ -227,7 +228,7 @@ impl CollaborationControl {
     pub(super) fn guard_launch(
         &self,
         session: SessionId,
-        path: &str,
+        path: &AgentAddress,
         generation: Option<u64>,
     ) -> LaunchReservation {
         LaunchReservation {
@@ -242,7 +243,7 @@ impl CollaborationControl {
     pub(super) fn attach(
         &self,
         session_id: SessionId,
-        path: &str,
+        path: &AgentAddress,
         generation: u64,
         handle: AgentControlHandle,
         owner: Arc<dyn AgentControlToolHost>,
@@ -266,7 +267,7 @@ impl CollaborationControl {
     pub(super) fn complete(
         &self,
         session_id: SessionId,
-        path: &str,
+        path: &AgentAddress,
         generation: u64,
         result: Result<AgentControlResult>,
     ) {
@@ -322,16 +323,23 @@ impl CollaborationControl {
         session_id: SessionId,
         path_prefix: Option<&str>,
     ) -> Result<Vec<AgentRecordSnapshot>> {
-        let prefix = normalize_prefix(path_prefix)?;
+        let prefix = match path_prefix {
+            None | Some("" | "/root" | "/root/") => None,
+            Some(target) => Some(normalize_target(target)?),
+        };
         let state = self.lock()?;
         let Some(session) = state.sessions.get(&session_id) else {
             return Ok(Vec::new());
         };
-        let root_prefix = prefix == "/root/";
+        if let Some(path) = prefix {
+            return Ok(match session.agents.get(&path) {
+                Some(record) => vec![view(&path, record)],
+                None => Vec::new(),
+            });
+        }
         let mut records = session
             .agents
             .iter()
-            .filter(|(path, _)| root_prefix || *path == &prefix)
             .map(|(path, record)| (record.seq, view(path, record)))
             .collect::<Vec<_>>();
         records.sort_by_key(|(seq, _)| *seq);
@@ -446,7 +454,6 @@ impl CollaborationControl {
         record.reserved_generation = Some(generation);
         Ok(FollowupRequest::Idle(IdleFollowup {
             path,
-            task_name: record.task_name.clone(),
             role: record.role.clone(),
             task_id: task_id.to_string(),
             generation,
@@ -568,7 +575,7 @@ impl SessionState {
                 Some(path) => {
                     self.agents.remove(&path);
                     self.completions
-                        .retain(|queued| queued.snapshot.path.as_str() != path);
+                        .retain(|queued| queued.snapshot.path != path);
                 }
                 None => bail!(
                     "collaboration agent capacity reached ({MAX_AGENTS_PER_SESSION}); active agents are not evicted"
@@ -593,7 +600,7 @@ impl SessionState {
     }
 }
 
-fn view(path: &str, record: &AgentRecord) -> AgentRecordSnapshot {
+fn view(path: &AgentAddress, record: &AgentRecord) -> AgentRecordSnapshot {
     let (status, child_thread_id) = match &record.outcome {
         _ if record.reserved_generation.is_some() => (AgentLifecycleStatus::Starting, None),
         Some(AgentOutcome::Result {
@@ -614,8 +621,8 @@ fn view(path: &str, record: &AgentRecord) -> AgentRecordSnapshot {
         child_thread_id
     };
     AgentRecordSnapshot {
-        path: AgentAddress::parse(path).expect("control stores canonical agent paths"),
-        task_name: record.task_name.clone(),
+        path: path.clone(),
+        task_name: child_name(path).into(),
         agent_type: record.role.clone(),
         generation: record.reserved_generation.unwrap_or(record.generation),
         status,
@@ -638,22 +645,16 @@ fn terminal_result(result: &AgentControlResult) -> AgentOutcome {
     }
 }
 
-fn normalize_target(target: &str) -> Result<String> {
-    let address = if target.starts_with('/') {
-        AgentAddress::parse(target)?
-    } else {
-        AgentAddress::child(target)?
-    };
-    if address == AgentAddress::root() {
-        bail!("collaboration target must be a child address");
-    }
-    Ok(address.to_string())
+// SessionState::agents is populated only by reserve, using AgentAddress::child.
+pub(super) fn child_name(path: &AgentAddress) -> &str {
+    path.task_name().expect("only child agents are registered")
 }
 
-fn normalize_prefix(prefix: Option<&str>) -> Result<String> {
-    match prefix {
-        None | Some("") | Some("/root") | Some("/root/") => Ok("/root/".to_owned()),
-        Some(prefix) => normalize_target(prefix),
+fn normalize_target(target: &str) -> Result<AgentAddress> {
+    match target {
+        "/root" => bail!("collaboration target must be a child address"),
+        path if path.starts_with('/') => AgentAddress::parse(path),
+        name => AgentAddress::child(name),
     }
 }
 

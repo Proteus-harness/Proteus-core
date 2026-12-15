@@ -552,7 +552,7 @@ impl AgentRuntime {
                     .await;
             }
         };
-        self.commit_history_update(turn_id, history_update, &workflow_output.compactions, false)
+        self.commit_history_update(turn_id, history_update, false)
             .await?;
         Ok(workflow_output.output)
     }

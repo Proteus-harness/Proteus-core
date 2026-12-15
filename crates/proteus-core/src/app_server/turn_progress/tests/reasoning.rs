@@ -242,3 +242,15 @@ fn removing_earlier_reasoning_and_appending_a_tool_closes_every_live_row() {
     assert_eq!(progress.snapshot().len(), 1);
     assert!(!progress.snapshot()[0].streaming);
 }
+
+#[test]
+fn invalid_first_reasoning_leaves_the_answer_streaming() {
+    let mut progress = TurnProgress::default();
+    apply(&mut progress, delta("still live"));
+    let id = uuid::Uuid::from_u128(1);
+    for (offset, text) in [(Some(1), "gap"), (Some(0), ""), (None, "   ")] {
+        progress.update_reasoning(id, offset, text, 1);
+        assert_eq!(progress.messages.len(), 1);
+        assert!(progress.messages[0].streaming);
+    }
+}

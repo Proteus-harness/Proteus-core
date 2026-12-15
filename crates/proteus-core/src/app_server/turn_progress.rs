@@ -6,7 +6,7 @@ use crate::domain::{Event, EventEnvelope, ThreadId, ToolCall, ToolResult};
 
 use super::transcript::{
     AppTranscriptMessage, AppTranscriptSubagent, AppTranscriptTool, message_row, preview_rows,
-    requested_tool, tool_row,
+    requested_tool, requested_tool_row,
 };
 
 mod text;
@@ -139,29 +139,29 @@ impl TurnProgress {
                 );
             }
             Event::ToolCallResolved { call } => {
-                if let Some((tool, _)) = self.tool_mut(envelope.thread_id, &call.id) {
+                self.update_tool(envelope.thread_id, &call.id, &|tool, _| {
                     tool.effective_args = Some(call.args.clone());
-                }
+                });
             }
             Event::ToolTerminalBound { call_id, terminal } => {
-                if let Some((tool, _)) = self.tool_mut(envelope.thread_id, call_id) {
+                self.update_tool(envelope.thread_id, call_id, &|tool, _| {
                     tool.terminal = Some(terminal.clone());
-                }
+                });
             }
             Event::ApprovalRequested { call_id, .. } => {
-                if let Some((tool, _)) = self.tool_mut(envelope.thread_id, call_id) {
+                self.update_tool(envelope.thread_id, call_id, &|tool, _| {
                     tool.status = "waiting_approval".to_owned();
-                }
+                });
             }
             Event::ApprovalResolved { call_id, approved } => {
-                if let Some((tool, _)) = self.tool_mut(envelope.thread_id, call_id) {
+                self.update_tool(envelope.thread_id, call_id, &|tool, _| {
                     tool.status = if *approved { "approved" } else { "denied" }.to_owned();
-                }
+                });
             }
             Event::ToolFinished { result } => {
-                if let Some((tool, compact)) = self.tool_mut(envelope.thread_id, &result.call_id) {
+                self.update_tool(envelope.thread_id, &result.call_id, &|tool, compact| {
                     finish_tool(tool, result, compact);
-                }
+                });
             }
             Event::SubagentStarted {
                 role,
@@ -272,7 +272,7 @@ impl TurnProgress {
             + self.background_subagents.len()
     }
 
-    pub(super) fn summary_after(&self, skip: usize) -> (usize, TextPreview) {
+    pub(super) fn preview_after(&self, skip: usize) -> TextPreview {
         // This is snapshot()'s row order; a submitted prompt is a virtual row.
         let rows = preview_rows(&self.messages)
             .chain(
@@ -283,7 +283,7 @@ impl TurnProgress {
             .chain(preview_rows(&self.background_subagents));
         let mut preview = TextPreview::default();
         preview.observe_rows(rows.skip(skip));
-        (self.snapshot_len().saturating_sub(skip), preview)
+        preview
     }
 
     /// Снимок прогресса для /history с теми же item ids и состоянием завершения.
@@ -300,11 +300,6 @@ impl TurnProgress {
     fn clear_turn_rows(&mut self) {
         self.messages.clear();
         self.first_possible_stream = None;
-    }
-
-    fn note_streaming(&mut self, index: usize) {
-        let first = self.first_possible_stream.get_or_insert(index);
-        *first = (*first).min(index);
     }
 
     fn clear_streaming(&mut self) {
@@ -334,59 +329,45 @@ impl TurnProgress {
         }
 
         self.clear_streaming();
-        self.messages.push(tool_row(
-            requested_tool(call, parent, call.args.clone()),
-            Some(timestamp_ms),
-        ));
+        self.messages
+            .push(requested_tool_row(call, parent, Some(timestamp_ms)));
     }
 
     // Only the owner can update a card. A missing child row (late or evicted)
     // never falls through to a root or sibling row with the same call id.
-    fn tool_mut(
+    fn update_tool(
         &mut self,
         thread_id: ThreadId,
         call_id: &str,
-    ) -> Option<(&mut AppTranscriptTool, bool)> {
+        update: &dyn Fn(&mut AppTranscriptTool, bool),
+    ) {
         if self.turn_thread_id != Some(thread_id) {
             let mut key = ThreadId::encode_buffer();
             let child: &str = thread_id.hyphenated().encode_lower(&mut key);
             let mut child_has_card = false;
-            let mut find_tool = |messages: &[AppTranscriptMessage]| {
-                messages.iter().enumerate().rev().find_map(|(index, row)| {
-                    let card = row
-                        .subagent
-                        .as_ref()
-                        .filter(|card| card.child_thread_id == child)?;
+            for (rows, compact) in [
+                (&mut self.messages, false),
+                (&mut self.background_subagents, true),
+            ] {
+                for card in child_cards(rows, child).rev() {
                     child_has_card = true;
-                    let tool = card
-                        .tools
-                        .iter()
-                        .rposition(|tool| tool.call_id == call_id)?;
-                    Some((index, tool))
-                })
-            };
-            if let Some((index, tool)) = find_tool(&self.messages) {
-                return Some((
-                    &mut self.messages[index].subagent.as_mut()?.tools[tool],
-                    false,
-                ));
-            }
-            if let Some((index, tool)) = find_tool(&self.background_subagents) {
-                return Some((
-                    &mut self.background_subagents[index].subagent.as_mut()?.tools[tool],
-                    true,
-                ));
+                    if let Some(tool) = card.tools.iter_mut().rfind(|t| t.call_id == call_id) {
+                        return update(tool, compact);
+                    }
+                }
             }
             if child_has_card || self.turn_thread_id.is_some() {
-                return None;
+                return;
             }
         }
-        self.messages
+        if let Some(tool) = self
+            .messages
             .iter_mut()
-            .rev()
             .filter_map(|message| message.tool.as_mut())
-            .find(|tool| tool.call_id == call_id)
-            .map(|tool| (tool, false))
+            .rfind(|t| t.call_id == call_id)
+        {
+            update(tool, false);
+        }
     }
 
     fn background_agent_parent_is_running(&self, description: Option<&str>) -> bool {

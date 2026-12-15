@@ -16,7 +16,7 @@ use super::{
         CancelCause, ComponentBrokerError, ComponentBrokerErrorKind, ComponentFailure,
         InvocationRef, InvocationTerminal, StartMeta,
     },
-    pending::{LoopState, PendingInvocation, WorkerGeneration},
+    pending::{Dispatch, LoopState, PendingInvocation, WorkerGeneration},
     signal::CommandReceiver,
     wire,
 };
@@ -99,8 +99,8 @@ impl LoopState {
                     .values()
                     .map(|pending| {
                         pending
-                            .cancel_deadline
-                            .unwrap_or(pending.invocation.deadline)
+                            .cancel
+                            .map_or(pending.invocation.deadline, |cancel| cancel.deadline)
                     })
                     .min();
                 self.wake.wait(
@@ -442,26 +442,21 @@ impl LoopState {
             invocation: invocation.clone(),
             pid,
         };
-        let is_root = invocation.parent_id.is_none() && !side_control;
-        self.pending.insert(
-            id.clone(),
-            PendingInvocation {
-                side_control,
-                invocation,
-                method: request.method,
-                params: Some(request.params),
-                authority,
-                dispatcher: request.dispatcher,
-                executor: request.executor,
-                terminal: Some(request.terminal),
-                notifications: request.notifications,
-                dispatch: None,
-                active: false,
-                cancel: None,
-                cancel_deadline: None,
-                outstanding_callbacks: Default::default(),
-            },
-        );
+        let pending = PendingInvocation {
+            side_control,
+            invocation,
+            method: request.method,
+            authority,
+            dispatcher: request.dispatcher,
+            executor: request.executor,
+            terminal: request.terminal,
+            notifications: request.notifications,
+            dispatch: Dispatch::Queued(request.params),
+            cancel: None,
+            outstanding_callbacks: Default::default(),
+        };
+        let is_root = pending.is_root();
+        self.pending.insert(id.clone(), pending);
         if !request.bootstrap {
             self.runtime_started = true;
         }
@@ -489,20 +484,18 @@ impl LoopState {
     pub(super) fn activate(&mut self, id: &str) {
         let pending = self
             .pending
-            .get(id)
+            .get_mut(id)
             .expect("pending invocation disappeared before activation");
-        assert!(!pending.active, "invocation activated twice");
-        if let Some(cause) = pending.cancel {
+        let Dispatch::Queued(params) = &mut pending.dispatch else {
+            panic!("invocation activated twice");
+        };
+        if let Some(cancel) = pending.cancel {
             // Cancellation already visited the tree; inactive records normally
             // settle immediately. Preserve its recorded cause if one remains.
-            self.finish_without_admission(id, InvocationTerminal::canceled(cause));
+            self.finish_without_admission(id, InvocationTerminal::canceled(cancel.cause));
             return;
         }
-        let cause = if pending
-            .terminal
-            .as_ref()
-            .is_some_and(|sender| sender.receiver_dropped())
-        {
+        let cause = if pending.terminal.receiver_dropped() {
             Some(CancelCause::User)
         } else if pending.invocation.deadline <= Instant::now() {
             Some(CancelCause::Timeout)
@@ -526,38 +519,28 @@ impl LoopState {
                 .and_then(serde_json::Value::as_bool)
                 == Some(true)
         });
-        let frame = {
-            let pending = self
-                .pending
-                .get_mut(id)
-                .expect("pending invocation disappeared before activation");
-            let params = pending
-                .params
-                .take()
-                .expect("invocation params were consumed twice");
-            match wire::invocation_request(
-                id,
-                &pending.method,
-                &pending.invocation.target,
-                &pending.invocation.root_id,
-                pending.invocation.parent_id.as_deref(),
-                pending.invocation.depth,
-                supports_budget.then(|| {
-                    let remaining = pending
-                        .invocation
-                        .deadline
-                        .saturating_duration_since(Instant::now());
-                    u64::try_from(remaining.as_millis())
-                        .unwrap_or(u64::MAX)
-                        .saturating_add(1)
-                }),
-                params,
-            ) {
-                Ok(frame) => frame,
-                Err(error) => {
-                    self.protocol_failure(format!("failed to encode invocation {id}: {error}"));
-                    return;
-                }
+        let frame = match wire::invocation_request(
+            id,
+            &pending.method,
+            &pending.invocation.target,
+            &pending.invocation.root_id,
+            pending.invocation.parent_id.as_deref(),
+            pending.invocation.depth,
+            supports_budget.then(|| {
+                let remaining = pending
+                    .invocation
+                    .deadline
+                    .saturating_duration_since(Instant::now());
+                u64::try_from(remaining.as_millis())
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(1)
+            }),
+            params.take(),
+        ) {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.protocol_failure(format!("failed to encode invocation {id}: {error}"));
+                return;
             }
         };
         let dispatch = self
@@ -574,12 +557,7 @@ impl LoopState {
                 return;
             }
         };
-        let pending = self
-            .pending
-            .get_mut(id)
-            .expect("pending invocation disappeared after dispatch");
-        pending.dispatch = Some(dispatch);
-        pending.active = true;
+        pending.dispatch = Dispatch::Active(dispatch);
         if pending.is_root() {
             self.active_roots += 1;
         } else {

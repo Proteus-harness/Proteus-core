@@ -4,7 +4,7 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use crate::{
-    contracts::{AgentWorkflowContext, ExecutionAttribution, RequestOrigin, ToolContext},
+    contracts::{AgentTurnAttribution, AgentWorkflowContext, RequestOrigin, ToolContext},
     core::{AttributedUserInputTransport, BoundTools, ToolExecutionBinding},
     domain::{AgentTask, ToolCall, ToolResult},
 };
@@ -17,20 +17,14 @@ pub(crate) async fn execute_agent_tool(
     if ctx.is_cancelled() {
         anyhow::bail!("turn canceled by client");
     }
-    let scope = &ctx.execution.scope;
-    let mut origin = RequestOrigin::for_turn(scope.execution_id, ctx.thread_id, ctx.turn_id);
-    if let Some(label) = &ctx.thread_label {
-        origin = origin.with_label(label.clone());
-    }
     let binding = ToolExecutionBinding::attributed(
-        scope.clone(),
-        ExecutionAttribution::for_turn(
-            scope.execution_id,
+        ctx.execution.scope.clone(),
+        Some(AgentTurnAttribution::new(
             ctx.session_id,
             ctx.thread_id,
             ctx.turn_id,
-        ),
-        origin.clone(),
+        )),
+        ctx.thread_label.clone(),
         ctx.tool_recorder.clone(),
     )
     .with_presentation(Some(super::tool_terminal_binding::ToolTurnPresentation {
@@ -41,7 +35,7 @@ pub(crate) async fn execute_agent_tool(
     let bound = BoundTools::from_execution(&ctx.execution, binding);
     bound
         .execute_enriched(task.cwd.clone(), call, |tool_ctx| {
-            enrich_agent_tool_context(ctx, task, origin, tool_ctx);
+            enrich_agent_tool_context(ctx, task, bound.binding().request_origin(), tool_ctx);
         })
         .await
 }

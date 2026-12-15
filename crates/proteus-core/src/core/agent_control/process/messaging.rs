@@ -3,7 +3,6 @@
 use std::collections::HashSet;
 
 use anyhow::{Context, Result, bail};
-use proteus_contracts::app_protocol::StdioRequest;
 use serde_json::Value;
 
 use super::child::ChildProcess;
@@ -30,19 +29,10 @@ impl PeerMessageDelivery {
     pub(super) async fn queue(
         &mut self,
         child: &mut ChildProcess,
-        messages: Vec<AgentControlMessage>,
+        messages: impl IntoIterator<Item = AgentControlMessage>,
     ) -> Result<()> {
         for message in messages {
-            message.validate()?;
-            let request_id = new_call_id();
-            child
-                .send(&StdioRequest::Send {
-                    images: Vec::new(),
-                    options: Default::default(),
-                    id: Some(request_id.clone()),
-                    text: message.model_text(),
-                })
-                .await?;
+            let request_id = send_envelope(child, message).await?;
             self.pending_receipts.insert(request_id);
         }
         Ok(())
@@ -60,17 +50,8 @@ impl PeerMessageDelivery {
         let first = messages
             .next()
             .expect("continuation requires at least one mailbox message");
-        first.validate()?;
-        let request_id = new_call_id();
-        child
-            .send(&StdioRequest::Send {
-                images: Vec::new(),
-                options: Default::default(),
-                id: Some(request_id.clone()),
-                text: first.model_text(),
-            })
-            .await?;
-        self.queue(child, messages.collect()).await?;
+        let request_id = send_envelope(child, first).await?;
+        self.queue(child, messages).await?;
         Ok(request_id)
     }
 
@@ -109,4 +90,12 @@ impl PeerMessageDelivery {
             .context("subagent child returned an invalid agent-control turn output")?;
         Ok(Some(PeerMessageResponse::TurnCompleted(output)))
     }
+}
+
+/// Primary and steering sends share a wire format, not receipt ownership.
+async fn send_envelope(child: &mut ChildProcess, message: AgentControlMessage) -> Result<String> {
+    message.validate()?;
+    let request_id = new_call_id();
+    child.send_text(&request_id, message.model_text()).await?;
+    Ok(request_id)
 }

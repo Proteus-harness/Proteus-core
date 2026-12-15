@@ -1,6 +1,9 @@
 //! Ownership-only regressions: no child process or Tokio runtime is started.
 use super::*;
-use crate::{ProcessExportBinding, v1::pending::PendingInvocation};
+use crate::{
+    ProcessExportBinding,
+    v1::pending::{Dispatch, PendingInvocation},
+};
 use proteus_contracts::contracts::PROCESS_WORKFLOW_CONTRACT_VERSION;
 use proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES;
 use serde_json::json;
@@ -60,6 +63,7 @@ fn final_owner_on_broker_thread(full: bool, reset: bool) {
         let broker = owner_rx.recv().unwrap();
         let (notifications, _receiver) = NotificationSink::channel(options.notification_limits);
         let id = "h:1:1".to_owned();
+        let (terminal, receiver) = mpsc::channel();
         state.pending.insert(
             id.clone(),
             PendingInvocation {
@@ -74,19 +78,16 @@ fn final_owner_on_broker_thread(full: bool, reset: bool) {
                     deadline: Instant::now() + Duration::from_secs(60),
                 },
                 method: "workflow.run".to_owned(),
-                params: None,
                 authority: state
                     .binding
                     .authority(&state.binding.exports()[0].export_ref())
                     .unwrap(),
                 dispatcher: Arc::new(RetainsBroker { _broker: broker }),
                 executor: None,
-                terminal: None,
+                terminal: TerminalSender::Blocking(terminal),
                 notifications,
-                dispatch: None,
-                active: false,
+                dispatch: Dispatch::Queued(Value::Null),
                 cancel: None,
-                cancel_deadline: None,
                 outstanding_callbacks: Default::default(),
             },
         );
@@ -96,6 +97,13 @@ fn final_owner_on_broker_thread(full: bool, reset: bool) {
             state.finish_without_admission(&id, InvocationTerminal::Canceled);
         }
         assert!(thread_stopped.load(Ordering::Acquire));
+        let expected = if reset {
+            InvocationTerminal::ComponentLost(ComponentFailure::Protocol)
+        } else {
+            InvocationTerminal::Canceled
+        };
+        assert_eq!(receiver.try_recv().unwrap(), expected);
+        assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected));
         // The same real loop must exit without attempting another initialization.
         state.run(root_rx, control_rx, &thread_stopped);
         assert!(state.pending.is_empty());

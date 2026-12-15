@@ -140,12 +140,12 @@ async fn estimate_uses_the_invocation_cancellation_without_canceling_the_executi
     );
     let cancellation = CancellationToken::new();
     cancellation.cancel();
-    let error = crate::core::model_call_scope::with_operation_scope(
+    let error = crate::core::model_call_scope::OperationFrame::new(
         crate::contracts::OperationOwner::Workflow,
         vec![],
         cancellation,
-        model.estimate_input(estimate_request()),
     )
+    .scope(model.estimate_input(estimate_request()))
     .await
     .unwrap_err();
     assert!(error.to_string().contains("canceled"));

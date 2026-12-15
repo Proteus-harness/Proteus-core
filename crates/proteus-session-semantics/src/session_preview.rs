@@ -42,13 +42,19 @@ pub fn from_text_rows<T>(
     from_text_row_iter(rows.iter(), is_user, text)
 }
 
-/// The same excerpt policy over a borrowed projection assembled from slices.
+/// Prefer user text, then try every borrowed row in its original order.
 pub fn from_text_row_iter<'a, T: 'a>(
     rows: impl Iterator<Item = &'a T> + Clone,
     is_user: impl Fn(&T) -> bool,
     text: impl Fn(&T) -> &str,
 ) -> Option<String> {
-    preferred_session_preview(rows, is_user, |row| session_preview_text(text(row)))
+    // Both drop before the text extractor, even if cloning fails.
+    let (source, authored_by_user) = (rows, is_user);
+    source
+        .clone()
+        .filter(|row| authored_by_user(row))
+        .chain(source)
+        .find_map(|row| session_preview_text(text(row)))
 }
 
 /// Bounded excerpt state for display rows that arrive one page at a time.
@@ -208,19 +214,6 @@ impl io::Write for PreviewPrefix {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
-}
-
-/// User text takes precedence; otherwise use the first usable entry in order.
-fn preferred_session_preview<'a, T: 'a>(
-    messages: impl Iterator<Item = &'a T> + Clone,
-    is_user: impl Fn(&T) -> bool,
-    preview: impl FnMut(&T) -> Option<String>,
-) -> Option<String> {
-    messages
-        .clone()
-        .filter(|message| is_user(message))
-        .chain(messages)
-        .find_map(preview)
 }
 
 fn session_preview_text(text: &str) -> Option<String> {

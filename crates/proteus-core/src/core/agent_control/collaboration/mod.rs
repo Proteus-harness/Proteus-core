@@ -33,7 +33,7 @@ pub(super) fn bind_history(
     target: &AgentAddress,
     history: super::history::HistoryRetention,
 ) {
-    CollaborationControl::shared().bind_history(session_id, target.as_str(), history);
+    CollaborationControl::shared().bind_history(session_id, target, history);
 }
 
 #[cfg(test)]
@@ -202,7 +202,7 @@ impl Tool for SpawnAgentTool {
 
         let receipt = AgentSpawnReceipt {
             schema_version: AGENT_CONTROL_SCHEMA_VERSION,
-            path: AgentAddress::parse(&reservation.path)?,
+            path: reservation.path,
             generation: reservation.generation,
             task_name: task_name.to_owned(),
             agent_type: agent_type.to_owned(),
@@ -210,7 +210,7 @@ impl Tool for SpawnAgentTool {
         };
         Ok(
             ToolResult::ok(call.id.clone(), serde_json::to_string(&receipt)?)
-                .with_metadata(json!({ "tool": "spawn_agent", "path": reservation.path })),
+                .with_metadata(json!({ "tool": "spawn_agent", "path": receipt.path })),
         )
     }
 }
@@ -319,7 +319,7 @@ impl Tool for InterruptAgentTool {
             call,
             "interrupt_agent",
             serde_json::to_value(AgentInterruptReceipt {
-                path: AgentAddress::parse(&interrupt.path)?,
+                path: interrupt.path,
                 status: if interrupt.terminal {
                     AgentInterruptStatus::AlreadyTerminal
                 } else {
@@ -334,7 +334,7 @@ fn spawn_monitor(
     control: CollaborationControl,
     host: Arc<dyn AgentControlToolHost>,
     session_id: SessionId,
-    path: String,
+    path: AgentAddress,
     generation: u64,
     handle: AgentControlHandle,
 ) {

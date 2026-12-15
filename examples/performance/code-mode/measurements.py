@@ -24,7 +24,7 @@ def measure_records(session, records):
     requests, responses, calls = {}, set(), {}
     usage_rows, usage_error = [], None
     spec_hashes = collections.defaultdict(set)
-    tools_by_owner = collections.Counter()
+    names_by_owner = collections.defaultdict(list)
     tool_names = collections.Counter()
     failures, settlements, compactions = [], [], 0
     opened_at, settled_at = None, None
@@ -74,13 +74,14 @@ def measure_records(session, records):
             if call["id"] in calls:
                 raise ValueError("duplicate canonical tool call")
             owner = payload["phase"]["owner"]["owner"]
-            calls[call["id"]] = {"name": call["name"], "owner": owner}
-            tools_by_owner[owner] += 1
-            tool_names[call["name"]] += 1
+            name = call["name"]
+            calls[call["id"]] = name
+            names_by_owner[owner].append(name)
+            tool_names[name] += 1
         elif kind == "tool_result_recorded" and not payload["result"]["ok"]:
             result = payload["result"]
             failures.append({"kind": "tool", "call_id": result["call_id"],
-                             "name": calls.get(result["call_id"], {}).get("name"),
+                             "name": calls.get(result["call_id"]),
                              "error": result.get("error")})
         elif kind == "turn_settled":
             settled_at = record["timestamp_ms"]
@@ -109,12 +110,10 @@ def measure_records(session, records):
             "model_refs": sorted({json.dumps(row["model"], sort_keys=True) for row in requests.values()}),
             "reasoning_refs": sorted({json.dumps(row["reasoning"], sort_keys=True) for row in requests.values()}),
             "tool_spec_sha256": {name: sorted(hashes) for name, hashes in spec_hashes.items()},
-            "model_visible_tool_calls": tools_by_owner["workflow"],
-            "nested_tool_calls": tools_by_owner["tool"], "all_tool_calls": len(calls),
-            "root_mcp_tool_calls": sum(call["owner"] == "workflow" and call["name"].startswith("lab__")
-                                       for call in calls.values()),
-            "nested_mcp_tool_calls": sum(call["owner"] == "tool" and call["name"].startswith("lab__")
-                                         for call in calls.values()),
+            "model_visible_tool_calls": len(names_by_owner["workflow"]),
+            "nested_tool_calls": len(names_by_owner["tool"]), "all_tool_calls": len(calls),
+            "root_mcp_tool_calls": sum(name.startswith("lab__") for name in names_by_owner["workflow"]),
+            "nested_mcp_tool_calls": sum(name.startswith("lab__") for name in names_by_owner["tool"]),
             "tool_names": dict(tool_names), "failures": failures, "compactions": compactions,
             "settlements": settlements, "model_tool_result_bytes_across_requests": model_tool_result_bytes,
             "turn_wall_seconds": ((settled_at - opened_at) / 1000

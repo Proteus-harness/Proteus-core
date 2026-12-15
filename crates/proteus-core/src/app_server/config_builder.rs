@@ -28,7 +28,7 @@ use crate::{
     core::{
         AppConfig, AssemblyPlan, ModuleCatalogEntrySummary, ModuleSourceTopology, ModulesConfig,
         core_slots::{CoreSlotSelection, core_slot_descriptor_by_id},
-        missing_enabled_tool_messages,
+        json_child, missing_enabled_tool_messages,
     },
     domain::{ModuleConfigSchema, PermissionMode},
 };
@@ -41,47 +41,48 @@ pub use proteus_contracts::app_protocol::config_builder::{
     ConfigBuilderWarning,
 };
 
+fn warning(message: String) -> ConfigBuilderWarning {
+    ConfigBuilderWarning {
+        severity: "warning".into(),
+        message,
+    }
+}
+
 impl AppServerHandle {
     pub async fn config_builder_snapshot(&self) -> ConfigBuilderSnapshot {
         let runtime = self.runtime.snapshot().await;
         let tools = &runtime.registry.tool_inventory;
         let baseline = self.config.read().await.clone();
-        let available = if baseline.tools.owners.is_empty() {
-            None
+        // None reuses the initial discovery; a successful empty refresh does not.
+        let (refreshed, errors) = if baseline.tools.owners.is_empty() {
+            (None, Vec::new())
         } else {
             let config = baseline.clone();
             let cwd = runtime.registry.cwd.clone();
-            Some(
-                tokio::task::spawn_blocking(move || {
-                    crate::core::ModuleCatalog::from_config(&config)?.discover_tool_specs(&cwd)
-                })
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|result| result),
-            )
+            match tokio::task::spawn_blocking(move || {
+                crate::core::ModuleCatalog::from_config(&config)?.discover_tool_specs(&cwd)
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result)
+            {
+                Ok((specs, errors)) => (Some(specs), errors),
+                Err(error) => (None, vec![error]),
+            }
         };
         let mut snapshot = config_builder_snapshot_from_plan(
             &runtime.assembly_plan,
             &baseline,
             tools,
             &runtime.registry.process_tool_specs,
-            available
-                .as_ref()
-                .and_then(|result| result.as_ref().ok())
-                .map(|(specs, _)| specs.as_slice()),
+            refreshed.as_deref(),
         );
-        if let Some(available) = available {
-            let errors = match available {
-                Ok((_, errors)) => errors,
-                Err(error) => vec![error],
-            };
-            snapshot
-                .warnings
-                .extend(errors.into_iter().map(|error| ConfigBuilderWarning {
-                    severity: "warning".into(),
-                    message: format!("{error:#}"),
-                }));
-        }
+        drop(refreshed);
+        snapshot.warnings.extend(
+            errors
+                .into_iter()
+                .map(|error| warning(format!("{error:#}"))),
+        );
         if let Some(message) = self.profile_error.lock().await.clone() {
             snapshot.warnings.push(ConfigBuilderWarning {
                 severity: "error".into(),
@@ -92,15 +93,7 @@ impl AppServerHandle {
         attach_config_schemas(&mut snapshot, descriptions.schemas);
         snapshot
             .warnings
-            .extend(
-                descriptions
-                    .errors
-                    .into_iter()
-                    .map(|message| ConfigBuilderWarning {
-                        severity: "warning".into(),
-                        message,
-                    }),
-            );
+            .extend(descriptions.errors.into_iter().map(warning));
         snapshot
     }
 
@@ -437,10 +430,7 @@ fn config_builder_snapshot_from_plan(
                         .chain(initial_specs)
                         .map(|(_, tool)| tool.name.as_str()),
                 )
-                .map(|message| ConfigBuilderWarning {
-                    severity: "warning".into(),
-                    message,
-                }),
+                .map(warning),
             )
             .chain(tool_warnings)
             .collect(),

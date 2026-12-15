@@ -3,7 +3,7 @@ use std::fmt::{self, Display, Write as _};
 use crate::core::TopologySnapshot;
 
 use super::{
-    helpers::{active_module_source_in, module_candidates, ordered_slots, yes_no},
+    helpers::{module_candidates, ordered_slots, selected_module, yes_no},
     map::write_topology_map,
     runtime::write_topology_runtime_path,
 };
@@ -11,27 +11,34 @@ use super::{
 pub fn render_topology_markdown(snapshot: &TopologySnapshot) -> String {
     let mut out = String::new();
     out.push_str("# Proteus Topology\n\n");
-    out.push_str(&format!("profile: {}\n", md_code_span(&snapshot.profile)));
-    out.push_str(&format!("cwd: {}\n", md_code_span(&snapshot.cwd)));
-    out.push_str(&format!("module_epoch: `{}`\n", snapshot.module_epoch));
-    out.push_str(&format!(
-        "permission_mode: {}\n",
+    writeln!(
+        out,
+        "profile: {}\ncwd: {}\nmodule_epoch: `{}`\npermission_mode: {}",
+        md_code_span(&snapshot.profile),
+        md_code_span(&snapshot.cwd),
+        snapshot.module_epoch,
         md_code_span(&snapshot.permission_mode)
-    ));
+    )
+    .expect("writing to a String cannot fail");
     if let Some(model) = &snapshot.model {
-        out.push_str(&format!(
-            "model: {}\n",
+        writeln!(
+            out,
+            "model: {}",
             md_code_span(&format!("{}/{}", model.provider, model.name))
-        ));
+        )
+        .expect("writing to a String cannot fail");
     }
     if let Some(path) = &snapshot.config_path {
-        out.push_str(&format!("config_path: {}\n", md_code_span(path)));
+        writeln!(out, "config_path: {}", md_code_span(path))
+            .expect("writing to a String cannot fail");
     }
 
-    out.push_str(&format!(
-        "\nhooks (ordered): {}\n",
+    writeln!(
+        out,
+        "\nhooks (ordered): {}",
         md_code_span(&snapshot.hooks.join(" -> "))
-    ));
+    )
+    .expect("writing to a String cannot fail");
     out.push_str("\n## Runtime Path\n\n");
     write_plain_block(&mut out, |out| write_topology_runtime_path(snapshot, out));
 
@@ -46,12 +53,7 @@ pub fn render_topology_markdown(snapshot: &TopologySnapshot) -> String {
     out.push_str("| Slot | Active Module | Source | Responsibility |\n");
     out.push_str("|---|---|---|---|\n");
     for slot in slots {
-        let active = slot.active_module.as_deref().unwrap_or("-");
-        let source = slot
-            .active_module
-            .as_deref()
-            .and_then(|active| active_module_source_in(for_slot(&slot.id), &slot.id, active))
-            .unwrap_or("-");
+        let (active, source) = selected_module(slot, &for_slot, "-").unwrap_or(("-", "-"));
         writeln!(
             out,
             "| {} | {} | {} | {} |",
@@ -137,16 +139,17 @@ fn md_cell(value: &str) -> impl Display + '_ {
     MarkdownCell(value)
 }
 
-fn md_code_span(value: &str) -> String {
-    // Code spans strip one space at each end, except for all-space content.
-    let padded_text =
-        value.starts_with(' ') && value.ends_with(' ') && !value.trim_matches(' ').is_empty();
-    if !value.contains('`') && !padded_text {
-        return format!("`{value}`");
-    }
-    let longest_run = value.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
-    let fence = "`".repeat(longest_run + 1);
-    format!("{fence} {value} {fence}")
+fn md_code_span(value: &str) -> impl Display + '_ {
+    fmt::from_fn(move |out| {
+        // Code spans strip one space at each end, except for all-space content.
+        let padded_text =
+            value.starts_with(' ') && value.ends_with(' ') && !value.trim_matches(' ').is_empty();
+        if !value.contains('`') && !padded_text {
+            return write!(out, "`{value}`");
+        }
+        let width = value.split(|ch| ch != '`').map(str::len).max().unwrap_or(0) + 1;
+        write!(out, "{:`>width$} {value} {:`>width$}", "", "")
+    })
 }
 
 #[cfg(test)]
@@ -162,7 +165,7 @@ mod tests {
             ("/tmp/a`b", "`` /tmp/a`b ``"),
             ("`a``b`", "``` `a``b` ```"),
         ] {
-            assert_eq!(md_code_span(value), markdown);
+            assert_eq!(md_code_span(value).to_string(), markdown);
         }
     }
 }

@@ -5,22 +5,21 @@
 //! под одним lock map; watcher запускается после публикации Requested.
 //! Он доставляет ответ tool-у или удаляет запрос при закрытии requester-а.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::time::Duration;
 
-use super::events::AppEventPublisher;
+use super::{events::AppEventPublisher, responders};
 use anyhow::{Result, anyhow};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     contracts::{UserInputRequest, UserInputResponse},
     core::PendingUserInput,
 };
 
-use proteus_contracts::app_protocol::{AppServerEvent, AppUserInputRequestId};
+use proteus_contracts::app_protocol::AppServerEvent;
 
 /// Канал к watcher-таске каждого ещё не разрешённого вопроса.
-pub(super) type PendingUserInputResponders =
-    Arc<Mutex<HashMap<AppUserInputRequestId, oneshot::Sender<UserInputResponse>>>>;
+pub(super) type PendingUserInputResponders = responders::Queue<UserInputResponse>;
 
 /// Принимает user inputs из `ChannelUserInputTransport`, присваивает id и
 /// монотонный `seq` (attribution — `origin` — уже проставлен orchestrator-ом)
@@ -56,19 +55,15 @@ pub(super) async fn register_pending_user_input(
     timeout: Duration,
 ) {
     let request_id = request.request_id.clone();
-    let (resolve_tx, resolve_rx) = oneshot::channel();
-    let mut pending = pending_user_inputs.lock().await;
-    pending.insert(request_id.clone(), resolve_tx);
-    let delivered = events
-        .send_required(AppServerEvent::UserInputRequested {
+    let Some(resolved) = responders::publish(pending_user_inputs, events, &request_id, || {
+        AppServerEvent::UserInputRequested {
             request: Box::new(request),
-        })
-        .await;
-    if delivered.is_err() {
-        pending.remove(&request_id);
+        }
+    })
+    .await
+    else {
         return;
-    }
-    drop(pending);
+    };
     // Keep the default watcher unchanged. Only timed requests need the extra
     // future, and it must not outlive the request that it can resolve.
     let expiry = (!timeout.is_zero()).then(|| {
@@ -81,12 +76,13 @@ pub(super) async fn register_pending_user_input(
                 .await;
         }
     });
-    let watch = watch_pending_user_input(
+    let watch = responders::watch(
         request_id,
         responder,
-        resolve_rx,
+        resolved,
         pending_user_inputs.clone(),
         events.clone(),
+        |request_id| AppServerEvent::UserInputResolved { request_id },
     );
     if let Some(expiry) = expiry {
         tokio::spawn(async move {
@@ -135,35 +131,6 @@ pub(super) async fn resolve_pending_user_inputs_empty(
     for (request_id, resolve) in pending {
         let _ = events.send(AppServerEvent::UserInputResolved { request_id });
         let _ = resolve.send(UserInputResponse::empty());
-    }
-}
-
-/// Доставляет уже опубликованное решение tool-у либо удаляет запрос и
-/// публикует его завершение при закрытии requester-а.
-async fn watch_pending_user_input(
-    request_id: AppUserInputRequestId,
-    mut responder: oneshot::Sender<UserInputResponse>,
-    resolve_rx: oneshot::Receiver<UserInputResponse>,
-    pending_user_inputs: PendingUserInputResponders,
-    events: AppEventPublisher,
-) {
-    tokio::select! {
-        biased;
-        resolved = resolve_rx => {
-            // Err означает, что resolve_tx дропнули без ответа; записи в map
-            // уже нет, событие эмитить не о чем.
-            if let Ok(response) = resolved {
-                let _ = responder.send(response);
-            }
-        }
-
-        _ = responder.closed() => {
-            let mut pending = pending_user_inputs.lock().await;
-            let removed = pending.remove(&request_id).is_some();
-            if removed {
-                let _ = events.send(AppServerEvent::UserInputResolved { request_id });
-            }
-        }
     }
 }
 

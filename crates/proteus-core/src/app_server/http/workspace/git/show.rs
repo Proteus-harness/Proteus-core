@@ -97,15 +97,8 @@ fn read_commit<P>(
         Ok(text) => text,
         Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
     };
-    let mut fields = body.splitn(6, '\0');
-    let [
-        Some(short),
-        Some(author),
-        Some(email),
-        Some(time),
-        Some(summary),
-        Some(message),
-    ] = std::array::from_fn(|_| fields.next())
+    let Some([short, author, email, time, summary, message]) =
+        super::take_fields(body.splitn(6, '\0'))
     else {
         bail!("invalid Git commit record");
     };

@@ -240,16 +240,24 @@ impl SessionSteering {
             .position(|item| item.message.id == message_id)
             .ok_or_else(|| anyhow::anyhow!("retained message is no longer pending"))?;
         let queued = state.retained.remove(index).expect("retained index");
-        let mut reserved = reserve_root(
-            &mut state,
-            queued.message.clone(),
-            queued.text.as_str().to_owned(),
-            options,
-        );
+        let reserved = self.promote(&mut state, queued, options);
+        Ok(UserMessageReservation::Start(reserved))
+    }
+
+    // Keep the original charged and recoverable until confirm_admitted.
+    fn promote(
+        &self,
+        state: &mut SteeringQueueState,
+        queued: QueuedUserMessage,
+        options: crate::domain::RunOptions,
+    ) -> ReservedUserMessage {
+        let message = queued.message.clone();
+        let text = queued.text.as_str().to_owned();
+        let mut reserved = reserve_root(state, message, text, options);
         reserved.delivery = Some(SteeringDeliveryKind::FollowUp);
         state.opening = Some(queued);
-        self.publish_queue_snapshot(&state);
-        Ok(UserMessageReservation::Start(reserved))
+        self.publish_queue_snapshot(state);
+        reserved
     }
 
     pub(crate) async fn validate_reservation(&self, turn_id: TurnId) -> Result<()> {
@@ -267,11 +275,19 @@ impl SessionSteering {
             state.active_turn_id == Some(turn_id),
             "steering delivery targeted a stale root turn"
         );
-        let queued = pop_front(&mut state, &self.queued_count);
-        if queued.is_some() {
+        let queued = self.pop_queued(&mut state);
+        if let Some(item) = &queued {
+            state.queued_bytes = state.queued_bytes.saturating_sub(item.text.len());
             self.publish_queue_snapshot(&state);
         }
         Ok(queued)
+    }
+
+    fn pop_queued(&self, state: &mut SteeringQueueState) -> Option<QueuedUserMessage> {
+        let queued = state.queued.pop_front()?;
+        self.queued_count
+            .store(state.queued.len(), Ordering::Release);
+        Some(queued)
     }
 
     pub(crate) async fn settle_and_take_followup(
@@ -284,21 +300,11 @@ impl SessionSteering {
             state.active_turn_id == Some(turn_id),
             "root turn settlement targeted a stale reservation"
         );
-        let Some(queued) = state.queued.pop_front() else {
+        let Some(queued) = self.pop_queued(&mut state) else {
             drop(state);
             return Ok(RootTurnSettlement::Complete(finalization_guard));
         };
-        self.queued_count
-            .store(state.queued.len(), Ordering::Release);
-        let mut followup = reserve_root(
-            &mut state,
-            queued.message.clone(),
-            queued.text.as_str().to_owned(),
-            Default::default(),
-        );
-        followup.delivery = Some(SteeringDeliveryKind::FollowUp);
-        state.opening = Some(queued);
-        self.publish_queue_snapshot(&state);
+        let followup = self.promote(&mut state, queued, Default::default());
         drop(state);
         drop(finalization_guard);
         Ok(RootTurnSettlement::FollowUp(followup))
@@ -415,16 +421,6 @@ fn validate_message(text: &str) -> Result<()> {
         "user message exceeds {MAX_MESSAGE_BYTES} byte limit"
     );
     Ok(())
-}
-
-fn pop_front(
-    state: &mut SteeringQueueState,
-    queued_count: &AtomicUsize,
-) -> Option<QueuedUserMessage> {
-    let queued = state.queued.pop_front()?;
-    state.queued_bytes = state.queued_bytes.saturating_sub(queued.text.len());
-    queued_count.store(state.queued.len(), Ordering::Release);
-    Some(queued)
 }
 
 #[derive(Debug, Clone)]

@@ -1062,3 +1062,46 @@ async fn id_only_provider_keeps_the_configured_effort_when_selected_from_the_pic
     assert!(server.runtime.reasoning().await.effort.is_none());
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn cold_name_stays_bound_to_the_provider_that_listed_it() {
+    use proteus_contracts::app_protocol::settings::SessionSettingUpdate;
+    use tokio::time::{Duration, sleep, timeout};
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let marker = root.path().join("started");
+    let release = root.path().join("ready");
+    let mut baseline = config();
+    let routes = baseline.module_config.get_mut("model").unwrap();
+    for provider in ["first", "second"] {
+        routes.get_mut(provider).unwrap()["catalog"]["models"][1]["id"] = json!("shared");
+    }
+    let first = routes.get_mut("first").unwrap();
+    first["catalog_wait"] = json!(true);
+    first["catalog_marker"] = json!(marker);
+    first["catalog_release"] = json!(release);
+    let server = launch(baseline, root.path(), cwd.path()).await;
+    let late = server.set_session_setting(SessionSettingUpdate {
+        id: "model".into(),
+        value: json!("shared"),
+    });
+    tokio::pin!(late);
+    tokio::select! {
+        result = &mut late => panic!("selection finished before discovery: {result:?}"),
+        wait = timeout(Duration::from_secs(5), async {
+            while !marker.exists() {
+                sleep(Duration::from_millis(2)).await;
+            }
+        }) => wait.unwrap(),
+    }
+    // Do not poll the pending name again until the new route is committed.
+    std::fs::write(release, "ready").unwrap();
+    let new = ModelRef::new("second", "second-default");
+    select(&server, new.clone()).await.unwrap();
+    assert_eq!(
+        late.await.unwrap_err().to_string(),
+        "model provider changed during selection; retry selection"
+    );
+    assert_eq!(server.runtime.model_ref().await, Some(new));
+    server.shutdown().await;
+}

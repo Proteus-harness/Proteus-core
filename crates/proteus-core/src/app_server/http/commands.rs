@@ -37,7 +37,15 @@ async fn execute_session_request(
     let result = match request {
         StdioRequest::CommandCatalog { .. }
         | StdioRequest::ExecuteCommand { .. }
-        | StdioRequest::Remember { .. } => server.dispatch_command(request).await,
+        | StdioRequest::Remember { .. }
+        | StdioRequest::EditQueuedMessage { .. }
+        | StdioRequest::ClearHistory { .. }
+        | StdioRequest::UsageSummary { .. }
+        | StdioRequest::HistorySummary { .. }
+        | StdioRequest::SetModel { .. }
+        | StdioRequest::SetReasoningEffort { .. }
+        | StdioRequest::SetReasoningEnabled { .. }
+        | StdioRequest::ConfigSummary { .. } => server.dispatch_command(request).await,
         StdioRequest::Send {
             id,
             text,
@@ -52,13 +60,6 @@ async fn execute_session_request(
         )
         .await
         .map(Some),
-        StdioRequest::UsageSummary { .. } => server.usage_snapshot().await.and_then(to_payload),
-        StdioRequest::EditQueuedMessage {
-            message_id, text, ..
-        } => server
-            .edit_queued_user_message(message_id, text)
-            .await
-            .map(|_| None),
         StdioRequest::DeleteQueuedMessage { message_id, .. } => {
             let server = server.clone();
             let result = server
@@ -68,11 +69,9 @@ async fn execute_session_request(
             state.emit_session_activity_for_server(&server).await;
             result
         }
-        StdioRequest::ClearHistory { .. } => server.clear_history().await.map(|_| None),
         StdioRequest::NewSession { .. } => Err(anyhow::anyhow!(
             "new_session is a stdio connection control; use the HTTP session API"
         )),
-        StdioRequest::HistorySummary { .. } => to_payload(server.history_summary().await),
         StdioRequest::Approval {
             approval_id,
             approved,
@@ -108,18 +107,6 @@ async fn execute_session_request(
             )
             .await
             .map(|()| Some(json!({ "mode": mode }))),
-        StdioRequest::SetModel { model, .. } => {
-            server.set_model_with_summary(model).await.map(Some)
-        }
-        StdioRequest::SetReasoningEffort { effort, .. } => server
-            .set_reasoning_effort(effort.clone())
-            .await
-            .map(|_| Some(json!({ "effort": effort }))),
-        StdioRequest::SetReasoningEnabled { enabled, .. } => server
-            .set_reasoning_enabled(enabled)
-            .await
-            .map(|_| Some(json!({ "enabled": enabled }))),
-        StdioRequest::ConfigSummary { .. } => Ok(Some(server.config_summary().await)),
         StdioRequest::ReloadTools { .. } => server.reload_tools().await.and_then(to_payload),
         _ => Err(anyhow!("unsupported StdioRequest variant")),
     };

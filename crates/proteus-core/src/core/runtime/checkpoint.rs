@@ -15,7 +15,7 @@ use crate::{
 };
 
 use super::{
-    prepare_failed_history_update,
+    history::prepare_progress,
     steering::{SteeringModel, weave_deliveries_into_failed_history, weave_deliveries_into_output},
 };
 
@@ -123,12 +123,10 @@ impl WorkflowHistoryRecorder for TurnHistoryRecorder {
     ) -> Result<crate::contracts::WorkflowCheckpointAck> {
         let allowed = self.normalize_progress(&mut checkpoint.history).await?;
         let progress = checkpoint.history;
-        let prepared = prepare_failed_history_update(
+        let prepared = prepare_progress(
             &self.initial_history,
             &self.current_user,
-            &progress.new_messages,
-            progress.history_replacement.as_deref(),
-            &progress.compactions,
+            &progress,
             &allowed,
         )?;
         let mut state = self.recorded.lock().await;
@@ -148,14 +146,7 @@ impl WorkflowHistoryRecorder for TurnHistoryRecorder {
             progress.compactions.len() >= state.recorded_compactions,
             "checkpoint discarded previously reported compactions"
         );
-        // The acknowledgement still owns the reports. Borrow the latest
-        // change until a validated storage checkpoint needs its own copy.
-        let compaction = progress
-            .compactions
-            .iter()
-            .skip(state.recorded_compactions)
-            .rev()
-            .find(|report| report.changed);
+        let compaction = prepared.latest_since(state.recorded_compactions);
         let (next_capture, next_history) = state.capture.rebase(
             &history,
             &prepared.final_messages,
@@ -200,14 +191,8 @@ impl WorkflowHistoryRecorder for TurnHistoryRecorder {
             capture: next_capture,
             recorded_compactions: progress.compactions.len(),
         };
-        self.recorded_changed_compactions.store(
-            progress
-                .compactions
-                .iter()
-                .filter(|report| report.changed)
-                .count(),
-            std::sync::atomic::Ordering::SeqCst,
-        );
+        self.recorded_changed_compactions
+            .store(prepared.changed_count, std::sync::atomic::Ordering::SeqCst);
         Ok(crate::contracts::WorkflowCheckpointAck {
             history: progress,
             messages: prepared_ack.unwrap_or_else(|| history.clone()),

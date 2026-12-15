@@ -1,6 +1,8 @@
 //! Queue identity belongs to the app-server, not to a local tool call.
 use super::*;
 use crate::{contracts::UserInputAnswer, domain::new_call_id};
+use std::{collections::HashMap, sync::Arc};
+use tokio::sync::Mutex;
 
 struct Queue {
     send: mpsc::Sender<PendingUserInput>,

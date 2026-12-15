@@ -6,8 +6,8 @@ use std::{
 use crate::core::{ModuleTopology, SlotTopology, ToolTopology, TopologyEdge, TopologySnapshot};
 
 use super::helpers::{
-    active_module_source_in, finish_plain_text, module_candidates, ordered_slots, plain_text,
-    selected_module, write_config_and_hooks, write_profile, write_warnings,
+    finish_plain_text, module_candidates, ordered_slots, plain_text, selected_module,
+    write_config_and_hooks, write_profile, write_warnings,
 };
 
 pub fn render_topology_map(snapshot: &TopologySnapshot) -> String {
@@ -29,10 +29,10 @@ pub(super) fn write_topology_map<'a>(
     writeln!(out, "cwd: {}", plain_text(&snapshot.cwd)).expect("writing to String cannot fail");
     write_config_and_hooks(out, snapshot);
     out.push_str("\nRuntime path\n");
-    for slot in slots.iter().filter(|slot| slot.active_module.is_some()) {
-        let active = slot.active_module.as_deref().unwrap_or("-");
-        let source =
-            active_module_source_in(for_slot(&slot.id), &slot.id, active).unwrap_or("unknown");
+    for slot in slots {
+        let Some((active, source)) = selected_module(slot, for_slot, "unknown") else {
+            continue;
+        };
         writeln!(
             out,
             "  config -> slot:{:<14} -> module:{:<24} [{}]",
@@ -44,7 +44,7 @@ pub(super) fn write_topology_map<'a>(
     out.push_str("\nSlot/module map\n");
     for slot in slots {
         let slot_modules = for_slot(&slot.id);
-        let selected = selected_module(slot, slot_modules);
+        let selected = selected_module(slot, |_| slot_modules, "unknown");
         let active = selected.map(|(id, _)| id);
         let source = selected.map_or("-", |(_, source)| source);
         let requirement = if slot.required {

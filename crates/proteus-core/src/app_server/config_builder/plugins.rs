@@ -59,10 +59,7 @@ pub(super) fn builder_tools(
                     spec.name, source_label, current_label,
                 ),
             };
-            warnings.push(ConfigBuilderWarning {
-                severity: "warning".into(),
-                message,
-            });
+            warnings.push(super::warning(message));
         }
     }
     let mut linear_probes = 8usize;

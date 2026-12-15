@@ -87,7 +87,7 @@ fn append_transcript_parts<'a>(
             }
             ContentPart::ToolCall { call } => {
                 flush_transcript_text(transcript, message, &mut text_parts, timestamp_ms);
-                append_transcript_tool_call(transcript, call, tool_date(&call.id));
+                transcript.push(requested_tool_row(call, None, tool_date(&call.id)));
             }
             ContentPart::ToolResult { result } => {
                 flush_transcript_text(transcript, message, &mut text_parts, timestamp_ms);
@@ -118,24 +118,15 @@ fn append_transcript_parts<'a>(
     }
 }
 
-fn append_transcript_tool_call(
-    transcript: &mut TranscriptRows,
+pub(super) fn requested_tool_row(
     call: &ToolCall,
-    timestamp_ms: Option<i64>,
-) {
-    append_delegated_tool_call(transcript, call, timestamp_ms, None);
-}
-
-fn append_delegated_tool_call(
-    transcript: &mut TranscriptRows,
-    call: &ToolCall,
-    timestamp_ms: Option<i64>,
     parent_call_id: Option<&str>,
-) {
-    transcript.push(tool_row(
+    timestamp_ms: Option<i64>,
+) -> AppTranscriptMessage {
+    tool_row(
         requested_tool(call, parent_call_id, call.args.clone()),
         timestamp_ms,
-    ));
+    )
 }
 
 pub(super) fn requested_tool(
@@ -175,7 +166,7 @@ pub(super) fn message_row(
     }
 }
 
-pub(super) fn tool_row(tool: AppTranscriptTool, timestamp_ms: Option<i64>) -> AppTranscriptMessage {
+fn tool_row(tool: AppTranscriptTool, timestamp_ms: Option<i64>) -> AppTranscriptMessage {
     AppTranscriptMessage {
         tool: Some(tool),
         ..message_row("system", String::new(), timestamp_ms)
@@ -614,7 +605,7 @@ mod tests {
                     .and_then(|value| serde_json::from_value(value.clone()).ok());
                 let mut rows = TranscriptRows::default();
                 if preexisting {
-                    append_transcript_tool_call(&mut rows, &call, None);
+                    rows.push(requested_tool_row(&call, None, None));
                     // Invalid or absent metadata still clears an existing terminal.
                     rows.rows[0].tool.as_mut().unwrap().terminal = Some(terminal.clone());
                 }
@@ -646,8 +637,8 @@ mod tests {
             let mut borrowed = TranscriptRows::default();
             if has_call {
                 let call = ToolCall::new("call-1", "tool_fixture", Value::Null);
-                append_transcript_tool_call(&mut owned, &call, None);
-                append_transcript_tool_call(&mut borrowed, &call, None);
+                owned.push(requested_tool_row(&call, None, None));
+                borrowed.push(requested_tool_row(&call, None, None));
             }
             // Recreate a generously reserved input independently each time.
             let mut donor = result.clone();

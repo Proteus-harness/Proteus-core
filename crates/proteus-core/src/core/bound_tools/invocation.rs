@@ -1,6 +1,12 @@
 //! Invocation timing, cancellation settlement, and bound extension callbacks.
 use super::*;
-use crate::core::cancellation::cancel_and_settle;
+use crate::{
+    contracts::{OperationOwner, ToolHost},
+    core::{cancellation::cancel_and_settle, model_call_scope::OperationFrame},
+    model_standard::{CanonicalModelRequest, CanonicalModelResponse},
+};
+use async_trait::async_trait;
+use futures_util::future::Either;
 use std::{
     future,
     time::{Duration, Instant},
@@ -49,22 +55,21 @@ impl BoundTools {
             .presentation
             .as_ref()
             .and_then(|turn| turn.terminal_host(&call.id));
-        tool_ctx.host = Some(Arc::new(
-            crate::core::extension_operations::DelegatingToolHost {
-                delegate: self.operations.clone(),
-                tools: self.clone().with_conversation(
-                    tool_ctx.conversation.clone(),
-                    tool_ctx.conversation_session_id,
-                ),
-                cwd: cwd.clone(),
-                owner: crate::contracts::OperationOwner::Tool {
+        tool_ctx.host = Some(Arc::new(DelegatingToolHost {
+            tools: self.clone().with_conversation(
+                tool_ctx.conversation.clone(),
+                tool_ctx.conversation_session_id,
+            ),
+            cwd: cwd.clone(),
+            frame: OperationFrame::new(
+                OperationOwner::Tool {
                     call_id: call.id.clone(),
                 },
-                lineage: crate::core::model_call_scope::current_tool_lineage(),
-                cancellation: tool_cancellation.clone(),
-                child_gate: Default::default(),
-            },
-        ));
+                crate::core::model_call_scope::current_tool_lineage(),
+                tool_cancellation.clone(),
+            ),
+            child_gate: Default::default(),
+        }));
         let timeout_future = async move {
             if timeout_ms == 0 {
                 future::pending::<()>().await;
@@ -119,5 +124,57 @@ impl BoundTools {
             json!(started.elapsed().as_millis() as u64),
         );
         self.finish(&cwd, call, result).await
+    }
+}
+
+/// The active tool supplies lineage and cancellation rather than trusting a module.
+struct DelegatingToolHost {
+    tools: BoundTools,
+    cwd: PathBuf,
+    frame: OperationFrame,
+    // Sibling callbacks share a gate; descendants receive their own facade so
+    // a serial parent can still await a child without acquiring its own lock.
+    child_gate: tokio::sync::RwLock<()>,
+}
+#[async_trait]
+impl ToolHost for DelegatingToolHost {
+    async fn complete_model(
+        &self,
+        request: CanonicalModelRequest,
+    ) -> Result<CanonicalModelResponse> {
+        let host = self
+            .tools
+            .operations
+            .as_ref()
+            .ok_or_else(|| anyhow!("model callbacks are not bound"))?;
+        self.frame.clone().scope(host.complete_model(request)).await
+    }
+    async fn execute_tool(&self, call: ToolCall) -> Result<ToolResult> {
+        let acquire = async {
+            if self
+                .tools
+                .registry
+                .get(&call.name)
+                .is_some_and(|tool| tool.spec().supports_parallel_tool_calls)
+            {
+                Either::Left(self.child_gate.read().await)
+            } else {
+                Either::Right(self.child_gate.write().await)
+            }
+        };
+        let _permit = tokio::select! {
+            biased;
+            _ = self.frame.cancellation.cancelled() => {
+                return Err(anyhow!("nested tool call canceled before scheduling"));
+            }
+            permit = acquire => permit,
+        };
+        self.frame
+            .clone()
+            .scope(self.tools.execute(self.cwd.clone(), call))
+            .await
+    }
+    fn is_cancelled(&self) -> bool {
+        self.frame.cancellation.is_cancelled()
     }
 }
