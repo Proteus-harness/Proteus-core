@@ -28,6 +28,18 @@ pub(in crate::core::session_store::remote::view) struct Section {
     packs: Vec<PackRef>,
 }
 
+impl Section {
+    /// A page sealed by either budget must keep its original reference.
+    fn take_partial_tail(&mut self) -> Option<PageRef> {
+        self.pages
+            .last()
+            .filter(|page| page.rows < PAGE_ROWS && page.bytes < NORMAL_PAGE_BYTES)?;
+        let page = self.pages.pop()?;
+        self.rows -= page.rows;
+        Some(page)
+    }
+}
+
 fn write_pages<T: Serialize>(
     store: &RemoteSessionStore,
     source: &RemoteCacheSource,
@@ -132,13 +144,7 @@ pub(in crate::core::session_store::remote::view) fn append_section<
         return Some(section);
     }
     let rows = section.rows.checked_add(added.len())?;
-    let partial: Vec<T> = if section
-        .pages
-        .last()
-        .is_some_and(|page| page.rows < PAGE_ROWS && page.bytes < NORMAL_PAGE_BYTES)
-    {
-        let page = section.pages.pop()?;
-        section.rows -= page.rows;
+    let partial: Vec<T> = if let Some(page) = section.take_partial_tail() {
         let values: Vec<T> = read_content(store, &page.hash)?;
         if values.len() != page.rows {
             return None;
@@ -171,13 +177,7 @@ pub(in crate::core::session_store::remote::view) fn extend_known_section<T: Seri
     if rows.len() == section.rows {
         return Some(section);
     }
-    if section
-        .pages
-        .last()
-        .is_some_and(|page| page.rows < PAGE_ROWS && page.bytes < NORMAL_PAGE_BYTES)
-    {
-        section.rows -= section.pages.pop()?.rows;
-    }
+    let _ = section.take_partial_tail();
     write_pages(store, source, rows[section.rows..].iter(), &mut section, 0)?;
     Some(section)
 }

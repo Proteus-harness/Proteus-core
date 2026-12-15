@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::fmt::{self, Write as _};
 
@@ -29,14 +28,14 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
     writeln!(
         out,
         "    {config_id}([\"{}\"])",
-        quoted_node_label(&format!(
-            "config<br/>{}",
+        quoted_node_label([
+            "config<br/>",
             if snapshot.profile.trim().is_empty() {
                 "default"
             } else {
                 snapshot.profile.as_str()
-            }
-        ))
+            },
+        ])
     )
     .expect("writing to String cannot fail");
     classes.push((config_id, "config"));
@@ -80,8 +79,8 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
         }
         for tool in tools.iter().filter(|tool| tool.registered == in_registry) {
             let id = node_id(&mut ids, NodeKey::Tool(&tool.name));
-            writeln!(out, "        {id}[\"{}\"]", quoted_node_label(&tool.name))
-                .expect("writing to String cannot fail");
+            let label = quoted_node_label([&tool.name]);
+            writeln!(out, "        {id}[\"{label}\"]").expect("writing to String cannot fail");
             let class = if in_registry && tool.enabled {
                 "tool"
             } else {
@@ -131,9 +130,8 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
 fn write_slot<'a>(out: &mut String, ids: &mut NodeIds<'a>, slot: &'a SlotTopology) -> MermaidId {
     let id = node_id(ids, NodeKey::Slot(&slot.id));
     let active = slot.active_module.as_deref().unwrap_or("missing");
-    let label = format!("{}<br/>{active}", slot.id);
-    writeln!(out, "        {id}[\"{}\"]", quoted_node_label(&label))
-        .expect("writing to String cannot fail");
+    let label = quoted_node_label([&slot.id, "<br/>", active]);
+    writeln!(out, "        {id}[\"{label}\"]").expect("writing to String cannot fail");
     id
 }
 
@@ -180,23 +178,32 @@ fn add_edge<'a>(
 }
 
 /// Mermaid quoted strings use entity codes, not backslash escapes. Protect
-/// literal entity introducers too, without re-encoding emitted codes.
-fn quoted_node_label(value: &str) -> Cow<'_, str> {
-    if !value.contains(['"', '#', '&']) {
-        return Cow::Borrowed(value);
-    }
-    let mut encoded = String::with_capacity(value.len());
-    for character in value.chars() {
-        match character {
-            '"' => encoded.push_str("#quot;"),
-            '#' => encoded.push_str("#35;"),
-            '&' => encoded.push_str("#38;"),
-            // An encoded label is literal text, not a style declaration.
-            ':' => encoded.push_str("#58;"),
-            other => encoded.push(other),
+/// literal entity introducers too, without re-encoding emitted codes. The
+/// trigger applies to the whole label, including colons in other parts.
+fn quoted_node_label<'a, const N: usize>(parts: [&'a str; N]) -> impl fmt::Display + 'a {
+    fmt::from_fn(move |formatter| {
+        let encode = parts.iter().any(|value| value.contains(['"', '#', '&']));
+        for value in parts {
+            if !encode {
+                formatter.write_str(value)?;
+                continue;
+            }
+            let mut start = 0;
+            for (index, token) in value.match_indices(['"', '#', '&', ':']) {
+                formatter.write_str(&value[start..index])?;
+                // An encoded label is literal text, not a style declaration.
+                formatter.write_str(match token {
+                    "\"" => "#quot;",
+                    "#" => "#35;",
+                    "&" => "#38;",
+                    _ => "#58;",
+                })?;
+                start = index + 1;
+            }
+            formatter.write_str(&value[start..])?;
         }
-    }
-    Cow::Owned(encoded)
+        Ok(())
+    })
 }
 
 #[derive(Clone, Copy)]

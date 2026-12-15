@@ -48,18 +48,11 @@ pub(super) fn build_edges(
         edges.push(edge("tools", node, "registered_tool", label));
     }
 
+    // Stable sort keeps different labels for one key in insertion order.
     edges.sort_by(|left, right| {
-        left.from
-            .cmp(&right.from)
-            .then_with(|| left.to.cmp(&right.to))
-            .then_with(|| left.kind.cmp(&right.kind))
+        (&left.from, &left.to, &left.kind).cmp(&(&right.from, &right.to, &right.kind))
     });
-    edges.dedup_by(|left, right| {
-        left.from == right.from
-            && left.to == right.to
-            && left.kind == right.kind
-            && left.label == right.label
-    });
+    edges.dedup();
     edges
 }
 
