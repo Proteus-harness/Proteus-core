@@ -1140,3 +1140,24 @@ async fn cold_name_stays_bound_to_the_provider_that_listed_it() {
     assert_eq!(server.runtime.model_ref().await, Some(new));
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn catalog_switch_preserves_the_providers_original_preset() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut baseline = config();
+    let preset = baseline.providers.remove("cheap").unwrap();
+    baseline.providers.insert("session-model".into(), preset);
+    let server = launch(baseline, root.path(), cwd.path()).await;
+    let target = ModelRef::new("second", "second-other");
+    select(&server, target.clone()).await.unwrap();
+    assert_eq!(server.runtime.model_ref().await, Some(target));
+    let preset = ModelRef::new("second", "second-default");
+    select(&server, preset.clone()).await.unwrap();
+    assert_eq!(server.runtime.model_ref().await, Some(preset));
+    assert_eq!(
+        server.runtime.reasoning().await.effort.as_deref(),
+        Some("high")
+    );
+    server.shutdown().await;
+}

@@ -132,14 +132,20 @@ async fn prepare_with_admission(
 ) -> Result<(PreparedAssembly, Configuration)> {
     // The caller may choose only a route configured for this session. Rebinding a
     // different adapter requires a real assembly, never just a changed ModelRef.
-    // Prefer the active alias on this route, then the first configured one.
-    let (alias, _) = baseline
+    // Prefer an exact preset. The provider's first alias is only a transport
+    // template: replacing it with a catalog-only choice would erase its model
+    // and reasoning settings from later same-provider picker transitions.
+    let routes = baseline
         .active_provider
         .as_ref()
         .and_then(|id| baseline.providers.get_key_value(id))
         .into_iter()
         .chain(&baseline.providers)
-        .find(|(_, profile)| profile.provider == selected.model.provider)
+        .filter(|(_, profile)| profile.provider == selected.model.provider);
+    let (alias, template) = routes
+        .clone()
+        .find(|(_, profile)| profile.model == selected.model.model)
+        .or_else(|| routes.into_iter().next())
         .context("selected model provider is not configured for this agent")?;
     // A saved assembly already includes its behavior. For a live switch,
     // overlay once and rebind that copy, keeping the source providers for admission.
@@ -147,11 +153,23 @@ async fn prepare_with_admission(
         Some(selection) => super::session_behavior::overlay(baseline, selection),
         None => baseline.clone(),
     };
+    let alias = if template.model == selected.model.model {
+        alias.clone()
+    } else {
+        // Private to this assembly. Never replace a user alias or write this
+        // transient binding back to the source profile.
+        let mut id = "session-model".to_owned();
+        while effective.providers.contains_key(&id) {
+            id.push('_');
+        }
+        id
+    };
     effective.active_provider = Some(alias.clone());
-    let profile = effective
-        .providers
-        .get_mut(alias)
-        .expect("configured alias");
+    let profile = effective.providers.entry(alias).or_insert_with(|| {
+        let mut profile = template.clone();
+        profile.reasoning_efforts.clear();
+        profile
+    });
     profile.model = selected.model.model.clone();
     profile.reasoning = selected.reasoning.clone();
     profile.stream = selected.stream;
