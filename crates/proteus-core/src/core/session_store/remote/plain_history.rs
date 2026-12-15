@@ -11,7 +11,7 @@ use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{Error, Visitor},
 };
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 // Match only JSON null even if a future caller uses a deserializer whose
 // deserialize_unit accepts other shapes (Serde Content can accept an empty map).
@@ -69,7 +69,45 @@ struct Part {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 enum Payload {
-    Text { text: String },
+    Text { text: TextBody },
+}
+
+// Canonical history and its display are checked independently. Only retain a
+// second reference when the exact text matches. Other reads stay allocation-free
+// beyond their original String, including the single-append decoder.
+#[derive(Clone, Deserialize)]
+#[serde(from = "String")]
+pub(crate) enum TextBody {
+    Owned(String),
+    Shared(Arc<String>),
+}
+
+impl From<String> for TextBody {
+    fn from(text: String) -> Self {
+        Self::Owned(text)
+    }
+}
+
+impl Serialize for TextBody {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl TextBody {
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Owned(s) => s,
+            Self::Shared(s) => s,
+        }
+    }
+
+    pub(super) fn into_string(self) -> String {
+        match self {
+            Self::Owned(s) => s,
+            Self::Shared(s) => Arc::unwrap_or_clone(s),
+        }
+    }
 }
 
 impl PlainHistoryMessage {
@@ -99,7 +137,7 @@ impl PlainHistoryMessage {
                 _provenance: part.provenance,
                 scope: part.scope,
                 payload: Payload::Text {
-                    text: std::mem::take(text),
+                    text: std::mem::take(text).into(),
                 },
             }],
             _name: None,
@@ -114,7 +152,26 @@ impl PlainHistoryMessage {
 
     pub(super) fn role_and_text(&self) -> (&MessageRole, &str) {
         let Payload::Text { text } = &self.parts[0].payload;
-        (&self.role, text)
+        (&self.role, text.as_str())
+    }
+
+    pub(super) fn share_matching_text(&mut self, row: &mut super::view::CompactTextRow) {
+        let Payload::Text { text } = &mut self.parts[0].payload;
+        if self.id == row.message_id
+            && self.role == row.role
+            && self.phase == row.phase
+            && let TextBody::Owned(canonical) = text
+            && canonical.len() >= 128
+            && canonical.as_str() == row.text.as_str()
+        {
+            // Retain the original buffer so each new decoded page can reuse
+            // the display reader's scratch allocations. Bound spare capacity
+            // even if a pending page outlives cache publication.
+            canonical.shrink_to_fit();
+            let body = Arc::new(std::mem::take(canonical));
+            *text = TextBody::Shared(body.clone());
+            row.text = TextBody::Shared(body);
+        }
     }
 
     pub(super) fn into_display_fields(
@@ -135,7 +192,7 @@ impl PlainHistoryMessage {
             self.phase,
             part.part_id,
             part.scope,
-            text,
+            text.into_string(),
         )
     }
 
@@ -163,6 +220,10 @@ impl PlainHistoryMessage {
             unreachable!("plain canonical digest scratch");
         };
         let Payload::Text { text } = &mut self.parts[0].payload;
+        let text = match text {
+            TextBody::Owned(s) => s,
+            TextBody::Shared(s) => Arc::make_mut(s),
+        };
         std::mem::swap(text, scratch);
     }
 }
@@ -170,6 +231,65 @@ impl PlainHistoryMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_equal_large_text_with_the_same_identity_shares_display_storage() {
+        use crate::core::CompactTextRow;
+        let original = CanonicalMessage::text(MessageRole::User, "🦀άб\n".repeat(192));
+        let mut donor = original.clone();
+        let mut history = PlainHistoryMessage::take_from(&mut donor);
+        let wire = serde_json::to_vec(&original).unwrap();
+        let digest = crate::core::history_message_sha256(&original).unwrap();
+        assert_eq!(
+            history
+                .with_typed_digest_row(&mut donor, crate::core::history_message_sha256)
+                .unwrap(),
+            digest
+        );
+        let matching = CompactTextRow {
+            message_id: original.id,
+            role: original.role.clone(),
+            timestamp_ms: -3,
+            phase: original.phase,
+            text: history.role_and_text().1.to_owned().into(),
+        };
+        for mut changed in [
+            CompactTextRow {
+                message_id: MessageId::nil(),
+                ..matching.clone()
+            },
+            CompactTextRow {
+                role: MessageRole::Assistant,
+                ..matching.clone()
+            },
+            CompactTextRow {
+                phase: Some(MessagePhase::Commentary),
+                ..matching.clone()
+            },
+            CompactTextRow {
+                text: format!("{} ", matching.text.as_str()).into(),
+                ..matching.clone()
+            },
+        ] {
+            let before = serde_json::to_vec(&changed).unwrap();
+            history.share_matching_text(&mut changed);
+            assert!(matches!(changed.text, TextBody::Owned(_)));
+            assert_eq!(serde_json::to_vec(&changed).unwrap(), before);
+            assert_eq!(serde_json::to_vec(&history).unwrap(), wire);
+        }
+        let mut display = matching;
+        let ptr = history.role_and_text().1.as_ptr();
+        let expected = serde_json::to_vec(&display).unwrap();
+        history.share_matching_text(&mut display);
+        assert_eq!(history.role_and_text().1.as_ptr(), ptr);
+        assert_eq!(display.text.as_str().as_ptr(), ptr);
+        assert_eq!(serde_json::to_vec(&history).unwrap(), wire);
+        assert_eq!(serde_json::to_vec(&display).unwrap(), expected);
+        let foreground = display.clone().into_full();
+        assert_eq!(serde_json::to_vec(&foreground).unwrap(), expected);
+        drop(history);
+        assert_eq!(display.into_full().text.as_ptr(), ptr);
+    }
 
     #[test]
     fn exact_wire_fingerprint_and_pointer_sharing_with_only_typed_scratch() {

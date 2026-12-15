@@ -830,20 +830,14 @@ pub(super) fn save_startup_model(
 #[derive(Clone, Copy)]
 pub(super) enum RowsRef<'a> {
     Full(&'a [AppTranscriptMessage]),
-    Text {
-        timestamp_ms: i64,
-        rows: &'a [CompactTextRow],
-    },
+    Text(&'a [CompactTextRow]),
 }
 
 impl DisplayRows {
     pub(super) fn for_cache(&self) -> RowsRef<'_> {
         match self {
             DisplayRows::Full(rows) => RowsRef::Full(rows),
-            DisplayRows::Text { timestamp_ms, rows } => RowsRef::Text {
-                timestamp_ms: *timestamp_ms,
-                rows,
-            },
+            DisplayRows::Text(rows) => RowsRef::Text(rows),
         }
     }
 }
@@ -963,9 +957,7 @@ fn save_model_sections(
     let (conversation, context_summary) = messages.write(store, source)?;
     let transcript = match rows {
         RowsRef::Full(rows) => write_transcript(store, source, rows)?,
-        RowsRef::Text { timestamp_ms, rows } => {
-            write_transcript_iter(store, source, rows.iter().map(|row| row.wire(timestamp_ms)))?
-        }
+        RowsRef::Text(rows) => write_transcript(store, source, rows)?,
     };
     let context = write_section(store, source, observations.as_ref())?;
     drop(observations);
@@ -978,9 +970,9 @@ fn save_model_sections(
                         rows.get(i)
                     })?
                 }
-                RowsRef::Text { timestamp_ms, rows } => {
+                RowsRef::Text(rows) => {
                     common_prefix(store, &old_transcript, &transcript, rows.len(), |i| {
-                        rows.get(i).map(|row| row.wire(timestamp_ms))
+                        rows.get(i)
                     })?
                 }
             },
@@ -1133,7 +1125,7 @@ fn accepted(name: &str, status: &str) -> bool {
 pub(super) fn tool_state(store: &RemoteSessionStore, name: &str) -> Option<AppLatestToolState> {
     if let Some(pending) = store.publishing_transcript(None) {
         let tool = match &pending.rows {
-            DisplayRows::Text { .. } => None,
+            DisplayRows::Text(_) => None,
             DisplayRows::Full(rows) => rows
                 .iter()
                 .rev()

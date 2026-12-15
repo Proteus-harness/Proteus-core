@@ -56,6 +56,7 @@ struct CausalStage {
     pending_text: Option<PartId>,
     saw_response: bool,
     plain_history: bool,
+    text_append_rows: Option<usize>,
 }
 
 impl CausalStage {
@@ -65,10 +66,26 @@ impl CausalStage {
             pending_text: None,
             saw_response: false,
             plain_history: true,
+            text_append_rows: Some(0),
         }
     }
 
     fn note<const CHECK_COMPACT: bool>(&mut self, record: &JournalRecord) -> Option<bool> {
+        // A size hint for the startup renderer. Only count consecutive simple
+        // appends. The typed reader verifies the shape again on the actual bytes.
+        if let Some(rows) = self.text_append_rows {
+            self.text_append_rows = match &record.entry {
+                JournalEntry::HistoryMutated(mutation)
+                    if mutation.mutation == HistoryMutationKind::Append
+                        && mutation.compaction.is_none()
+                        && mutation.tool_results.is_empty() =>
+                {
+                    rows.checked_add(mutation.messages.len())
+                        .filter(|&n| n <= MAX_ROWS)
+                }
+                _ => None,
+            };
+        }
         match &record.entry {
             JournalEntry::HistoryMutated(mutation) => {
                 if mutation.mutation == HistoryMutationKind::Replace
@@ -81,6 +98,9 @@ impl CausalStage {
                 // singleton shape during the causal walk already required.
                 // The stock plain-history bit establishes that every part is text.
                 for message in &mutation.messages {
+                    if message.parts.len() != 1 {
+                        self.text_append_rows = None;
+                    }
                     if compact {
                         compact = message.parts.len() == 1
                             && message.metadata.is_null()
@@ -237,6 +257,12 @@ impl DisplayRecordWriter {
 
     pub(in crate::core::session_store::remote) fn finish(self) -> Option<DisplayRecords> {
         let written = MAX_STAGING_BYTES - self.remaining;
+        let text_append_rows = self
+            .causal_stage
+            .as_ref()
+            .filter(|stage| self.count > 1 && stage.plain_history)
+            .and_then(|stage| stage.text_append_rows)
+            .filter(|&n| n >= MIN_ROWS);
         let causal_roots = self.causal_stage.and_then(CausalStage::finish);
         Some(DisplayRecords {
             file: self
@@ -247,6 +273,7 @@ impl DisplayRecordWriter {
                 })
                 .ok()?,
             count: self.count,
+            text_append_rows,
             multi_prefix_bytes: if self.count > 1
                 && causal_roots.is_some()
                 && self.saw_large_line
@@ -289,6 +316,7 @@ impl Write for DisplayRecordWriter {
 pub(crate) struct DisplayRecords {
     file: File,
     count: usize,
+    pub(super) text_append_rows: Option<usize>,
     multi_prefix_bytes: usize,
     single_record_reserve: usize,
     final_multi_line_reserve: usize,
@@ -649,6 +677,49 @@ mod tests {
     }
 
     #[test]
+    fn many_smaller_appends_bound_text_rows_and_keep_ordinary_prefix_checks() {
+        let mut first = large_text_append();
+        let JournalEntry::HistoryMutated(mutation) = &mut first.entry else {
+            unreachable!()
+        };
+        let tail = mutation.messages.split_off(MIN_ROWS / 2);
+        let mut second = first.clone();
+        second.session_seq = 2;
+        second.record_id = new_record_id();
+        let JournalEntry::HistoryMutated(mutation) = &mut second.entry else {
+            unreachable!()
+        };
+        mutation.messages = tail;
+        let last = mutation.messages.last().unwrap().parts[0].part_id;
+        let mut writer = DisplayRecordWriter::new_for_replay().unwrap();
+        writer.push(&first);
+        writer.push(&second);
+        assert!(!writer.saw_large_line);
+        let mut staged = writer.finish().unwrap();
+        assert_eq!(staged.text_append_rows, Some(MIN_ROWS));
+        assert_eq!(staged.multi_prefix_bytes, 0);
+        staged.scan_capturing_prefix(|_| Ok(())).unwrap();
+        assert!(staged.prefix_witness.is_none());
+        assert!(staged.scan_prefix().unwrap().has_explicit_part(&last));
+        staged.scan_capturing_prefix(|_| Ok(())).unwrap();
+        staged
+            .file
+            .set_len(staged.file.metadata().unwrap().len() - 1)
+            .unwrap();
+        assert_eq!(
+            staged.scan_prefix().unwrap_err().to_string(),
+            "incomplete transcript staging record"
+        );
+        let JournalEntry::HistoryMutated(mutation) = &mut second.entry else {
+            unreachable!()
+        };
+        mutation.messages.last_mut().unwrap().parts.clear();
+        let (mixed, _) = DisplayRecords::stage_for_test(&[first, second]);
+        assert_eq!(mixed.text_append_rows, None);
+        assert_eq!(mixed.multi_prefix_bytes, 0);
+    }
+
+    #[test]
     fn witnessed_large_stage_keeps_prefix_identities_and_fallback_errors() {
         let mut record = large_text_append();
         let first = PartId::from_u128(1);
@@ -774,6 +845,7 @@ mod tests {
         writer.push(&record);
         let mut staged = writer.finish().unwrap();
         assert_eq!(staged.count, 3);
+        assert_eq!(staged.text_append_rows, None);
         assert!(staged.take_causal_roots().is_some());
 
         let mut seqs = Vec::new();

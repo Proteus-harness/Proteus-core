@@ -52,16 +52,23 @@ impl AgentRuntime {
         let Some(store) = self.session.session_store.clone() else {
             return Ok(None);
         };
-        let (source, candidate) = match restore {
-            DisplayRestore::Cached(source) => (Some(source), None),
-            DisplayRestore::Preview(Some(candidate)) => {
+        let (source, candidate, prefer_records) = match restore {
+            DisplayRestore::Cached(source) => (Some(source), None, false),
+            DisplayRestore::Preview {
+                candidate: Some(candidate),
+                ..
+            } => {
                 let (source, view) = *candidate;
-                (Some(source), Some(view))
+                (Some(source), Some(view), false)
             }
-            DisplayRestore::Preview(None) => (None, None),
+            DisplayRestore::Preview {
+                candidate: None,
+                prefer_records,
+            } => (None, None, prefer_records),
         };
         let Some(read) = tokio::task::spawn_blocking(move || match source {
             Some(source) => ValidatedJournalRead::open_for_display_if_changed(store, &source),
+            None if prefer_records => ValidatedJournalRead::open_display_records(store).map(Some),
             None => ValidatedJournalRead::open_for_display(store).map(Some),
         })
         .await??

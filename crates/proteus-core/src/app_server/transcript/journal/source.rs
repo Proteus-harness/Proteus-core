@@ -14,7 +14,7 @@ use crate::{
         CompactTextRow, DisplayRows, JournalEntry, JournalReadSnapshot, JournalRecord,
         ModelResponseOutcome, StagedRenderRecord, StagedTextRow, ToolCallRecordPhase,
     },
-    domain::{ModelRequestUsage, SubagentSessionBinding, TurnId},
+    domain::{MessageId, ModelRequestUsage, SubagentSessionBinding, TurnId},
     model_standard::ContentPart,
 };
 
@@ -31,22 +31,33 @@ pub(crate) fn journal_transcript_from_source(
     source: &mut JournalReadSnapshot,
     requests: &[ModelRequestUsage],
 ) -> Result<Vec<AppTranscriptMessage>> {
-    render_source(source, false, requests).map(DisplayRows::into_full)
+    render_source(source, None, requests).map(DisplayRows::into_full)
 }
 
 pub(crate) fn journal_transcript_for_startup(
     source: &mut JournalReadSnapshot,
     requests: &[ModelRequestUsage],
+    share: &mut dyn FnMut(usize, &mut CompactTextRow),
 ) -> Result<DisplayRows> {
-    render_source(source, true, requests)
+    render_source(source, Some(share), requests)
 }
 
 fn render_source(
     source: &mut JournalReadSnapshot,
-    allow_compact: bool,
+    share: Option<&mut dyn FnMut(usize, &mut CompactTextRow)>,
     requests: &[ModelRequestUsage],
 ) -> Result<DisplayRows> {
     if let Some((root_threads, single_record)) = source.take_staged_causal_roots() {
+        let allow_compact = share.is_some();
+        if let Some(share) = share
+            && requests.is_empty()
+            && let Some(count) = source.staged_text_append_rows()
+            && let Some(rows) = collect_text_appends(count, share, |visit| {
+                source.scan_display_capturing_prefix(visit)
+            })?
+        {
+            return Ok(DisplayRows::Text(rows));
+        }
         return render_causal(
             &mut |visit| {
                 if allow_compact {
@@ -283,13 +294,14 @@ pub(super) fn render_causal(
                         reserve_text_append_tail(&mut rows, ceiling);
                         rows.push(CompactTextRow {
                             message_id: id,
+                            timestamp_ms,
                             phase,
                             role,
-                            text,
+                            text: text.into(),
                         });
                     }
                 }
-                compact = Some(DisplayRows::Text { timestamp_ms, rows });
+                compact = Some(DisplayRows::Text(rows));
                 return Ok(());
             }
         };
@@ -314,13 +326,14 @@ pub(super) fn render_causal(
                             reserve_text_append_tail(&mut rows, ceiling);
                             rows.push(CompactTextRow {
                                 message_id: message.id,
+                                timestamp_ms,
                                 phase: message.phase,
                                 role: message.role,
-                                text,
+                                text: text.into(),
                             });
                         }
                     }
-                    compact = Some(DisplayRows::Text { timestamp_ms, rows });
+                    compact = Some(DisplayRows::Text(rows));
                 } else {
                     if replay
                         .state
@@ -353,6 +366,94 @@ pub(super) fn render_causal(
     })
 }
 
+fn text_append_len(record: &JournalRecord) -> Option<usize> {
+    match &record.entry {
+        JournalEntry::HistoryMutated(m)
+            if m.mutation == HistoryMutationKind::Append
+                && m.compaction.is_none()
+                && m.tool_results.is_empty()
+                && m.messages.iter().all(|message| {
+                    matches!(message.parts.as_slice(),
+                    [part] if matches!(part.payload, ContentPart::Text { .. }))
+                }) =>
+        {
+            Some(m.messages.len())
+        }
+        _ => None,
+    }
+}
+
+struct TextAppends {
+    state: TranscriptProjectionState,
+    first_dates: Option<std::collections::HashMap<MessageId, (std::num::NonZeroU64, i64)>>,
+}
+
+impl TextAppends {
+    fn new(multiple: bool) -> Self {
+        Self {
+            state: TranscriptProjectionState::default(),
+            first_dates: multiple.then(std::collections::HashMap::new),
+        }
+    }
+
+    // Only for simple appends checked by text_append_len. Remember the first
+    // message date even for hidden or evicted rows. take_staged_text marks
+    // every part before filtering, so a visible part first occurs here.
+    fn append(&mut self, record: JournalRecord, mut push: impl FnMut(CompactTextRow)) {
+        let seq = std::num::NonZeroU64::new(record.session_seq)
+            .expect("validated journal sequences start at one");
+        let JournalEntry::HistoryMutated(mutation) = record.entry else {
+            unreachable!()
+        };
+        for mut message in mutation.messages {
+            let mut date = record.timestamp_ms;
+            if let Some(dates) = &mut self.first_dates {
+                let (first_seq, first_date) = *dates.entry(message.id).or_insert((seq, date));
+                if first_seq <= seq {
+                    date = first_date;
+                }
+            }
+            if let Some(text) = self.state.take_staged_text(&mut message.parts[0]) {
+                push(CompactTextRow {
+                    message_id: message.id,
+                    timestamp_ms: date,
+                    phase: message.phase,
+                    role: message.role,
+                    text: text.into(),
+                });
+            }
+        }
+    }
+}
+
+// The writer's row count is only a hint. Validate the actual records through
+// physical EOF and retry normal causal replay if the shape changed.
+fn collect_text_appends(
+    count: usize,
+    share: &mut dyn FnMut(usize, &mut CompactTextRow),
+    scan: impl FnOnce(&mut dyn FnMut(StagedRenderRecord) -> Result<()>) -> Result<()>,
+) -> Result<Option<Vec<CompactTextRow>>> {
+    let mut remaining = Some(count);
+    let mut appends = TextAppends::new(true);
+    let mut rows = Vec::new();
+    scan(&mut |input| {
+        let StagedRenderRecord::Journal(record) = input else {
+            remaining = None;
+            return Ok(());
+        };
+        remaining = remaining.and_then(|left| left.checked_sub(text_append_len(&record)?));
+        if remaining.is_some() {
+            appends.append(record, |mut row| {
+                share(rows.len(), &mut row);
+                reserve_text_append_tail(&mut rows, count);
+                rows.push(row);
+            });
+        }
+        Ok(())
+    })?;
+    Ok((remaining == Some(0)).then_some(rows))
+}
+
 /// Display only. The bounded storage tail does not establish a history cursor.
 pub(crate) fn journal_transcript_preview(records: Vec<JournalRecord>) -> Vec<AppTranscriptMessage> {
     const LIMIT: usize = 50;
@@ -362,51 +463,20 @@ pub(crate) fn journal_transcript_preview(records: Vec<JournalRecord>) -> Vec<App
     // For small batches the extra queue can cost more than the rows it saves.
     if records.iter().any(|record| {
         matches!(&record.entry, JournalEntry::HistoryMutated(m) if m.messages.len() >= 2 * LIMIT)
-    }) && records.iter().all(|record| {
-        matches!(&record.entry, JournalEntry::HistoryMutated(m)
-            if m.mutation == HistoryMutationKind::Append
-                && m.compaction.is_none()
-                && m.tool_results.is_empty()
-                && m.messages.iter().all(|message| matches!(message.parts.as_slice(),
-                    [part] if matches!(part.payload, ContentPart::Text { .. }))))
-    }) {
-        let mut state = TranscriptProjectionState::default();
-        let mut first_dates = (records.len() > 1).then(std::collections::HashMap::new);
+    }) && records.iter().all(|record| text_append_len(record).is_some()) {
+        let mut appends = TextAppends::new(records.len() > 1);
         let mut tail = std::collections::VecDeque::new();
         for record in records {
-            let seq = std::num::NonZeroU64::new(record.session_seq)
-                .expect("validated journal sequences start at one");
-            let JournalEntry::HistoryMutated(mutation) = record.entry else {
-                unreachable!()
-            };
-            for mut message in mutation.messages {
-                // Keep the first message date even for hidden or evicted rows.
-                // take_staged_text marks every part before filtering, so any
-                // visible part first occurs here. No second part index is needed.
-                let mut date = record.timestamp_ms;
-                if let Some(dates) = &mut first_dates {
-                    let (first_seq, first_date) = *dates.entry(message.id).or_insert((seq, date));
-                    if first_seq <= seq {
-                        date = first_date;
-                    }
+            appends.append(record, |row| {
+                if tail.len() == LIMIT {
+                    tail.pop_front();
                 }
-                if let Some(text) = state.take_staged_text(&mut message.parts[0]) {
-                    if tail.len() == LIMIT {
-                        tail.pop_front();
-                    }
-                    let row = CompactTextRow {
-                        message_id: message.id,
-                        phase: message.phase,
-                        role: message.role,
-                        text,
-                    };
-                    tail.push_back((row, date));
-                }
-            }
+                tail.push_back(row);
+            });
         }
         return tail
             .into_iter()
-            .map(|(row, date)| row.into_full(date))
+            .map(CompactTextRow::into_full)
             .collect();
     }
     // ReadDisplayTail already checked record kinds and sequence. Unlike a

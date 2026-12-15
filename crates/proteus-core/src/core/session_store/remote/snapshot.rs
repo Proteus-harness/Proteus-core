@@ -86,6 +86,10 @@ impl RemoteJournalSnapshot {
         Some((records.take_causal_roots()?, records.is_single_record()))
     }
 
+    pub(crate) fn staged_text_append_rows(&self) -> Option<usize> {
+        self.display_records.as_ref()?.text_append_rows
+    }
+
     pub(crate) fn scan_display(
         &mut self,
         consume: impl FnMut(JournalRecord) -> Result<()>,
@@ -243,6 +247,10 @@ impl RemoteValidatedRead {
         if let Some(read) = Self::projected_display(&store, purpose)? {
             return Ok(read);
         }
+        Self::open_display_records(store)
+    }
+
+    pub(crate) fn open_display_records(store: RemoteSessionStore) -> Result<Self> {
         Self::validate(store, None, DisplayRecordWriter::new_for_replay()).map(|(read, _)| read)
     }
 

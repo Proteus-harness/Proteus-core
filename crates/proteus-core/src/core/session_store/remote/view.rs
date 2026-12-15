@@ -156,7 +156,7 @@ impl RemoteSessionStore {
         paged: bool,
         render: impl FnOnce(&mut RemoteJournalSnapshot, &[ModelRequestUsage]) -> Result<Transcript>,
     ) -> Result<SessionReadView> {
-        self.project_startup_view(read, paged, false, |snapshot, requests| {
+        self.project_startup_view(read, paged, false, |snapshot, requests, _| {
             render(snapshot, requests).map(DisplayRows::Full)
         })
     }
@@ -166,7 +166,11 @@ impl RemoteSessionStore {
         read: RemoteValidatedRead,
         paged: bool,
         defer_publication: bool,
-        render: impl FnOnce(&mut RemoteJournalSnapshot, &[ModelRequestUsage]) -> Result<DisplayRows>,
+        render: impl FnOnce(
+            &mut RemoteJournalSnapshot,
+            &[ModelRequestUsage],
+            &mut dyn FnMut(usize, &mut CompactTextRow),
+        ) -> Result<DisplayRows>,
     ) -> Result<SessionReadView> {
         #[cfg(feature = "memory-diagnostics")]
         let trace = crate::memory_diagnostics::Scope::new("startup.display.cold");
@@ -176,11 +180,27 @@ impl RemoteSessionStore {
             let mut history = StartupHistory::prepare(state.conversation.messages, paged);
             #[cfg(feature = "memory-diagnostics")]
             trace.sample("startup.display.history_prepared", &[]);
-            let transcript = render(&mut snapshot, &state.usage.requests)?;
+            // Hash the independent canonical rows before sharing any equal
+            // strings. The typed digest scratch can still take each string.
+            let fingerprints = (matches!(history, StartupHistory::Plain { .. })
+                && snapshot.staged_text_append_rows().is_some()
+                && state.usage.requests.is_empty())
+            .then(|| history.fingerprints())
+            .transpose()?;
+            let transcript = render(&mut snapshot, &state.usage.requests, &mut |index, row| {
+                if let StartupHistory::Plain { rows, .. } = &mut history
+                    && let Some(donor) = rows.get_mut(index)
+                {
+                    donor.share_matching_text(row);
+                }
+            })?;
             #[cfg(feature = "memory-diagnostics")]
             trace.sample("startup.display.transcript_rendered", &[]);
             let mut prefix = snapshot.scan_display_prefix()?;
-            prefix.history = history.fingerprints()?;
+            prefix.history = match fingerprints {
+                Some(planned) => planned,
+                None => history.fingerprints()?,
+            };
             #[cfg(feature = "memory-diagnostics")]
             trace.sample("startup.display.prefix_ready", &[]);
             let summary = cache::summary_with(self, history.len(), || history.preview())?;

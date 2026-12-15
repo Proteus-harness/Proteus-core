@@ -1,5 +1,6 @@
 //! Private text rows for cold-start pages and the bounded display preview.
 //! Do not change AppTranscriptMessage or the persisted page wire format.
+use super::super::plain_history::TextBody;
 use proteus_contracts::{
     app_protocol::AppTranscriptMessage,
     domain::MessageId,
@@ -9,18 +10,14 @@ use serde::{Serialize, Serializer};
 
 pub(crate) enum DisplayRows {
     Full(Vec<AppTranscriptMessage>),
-    Text {
-        // The only producer proves one physical all-text Append.
-        timestamp_ms: i64,
-        rows: Vec<CompactTextRow>,
-    },
+    Text(Vec<CompactTextRow>),
 }
 
 impl DisplayRows {
     pub(super) fn len(&self) -> usize {
         match self {
             Self::Full(rows) => rows.len(),
-            Self::Text { rows, .. } => rows.len(),
+            Self::Text(rows) => rows.len(),
         }
     }
 
@@ -31,7 +28,7 @@ impl DisplayRows {
                 rows.iter()
                     .map(|row| (row.role == "user", row.text.as_str())),
             ),
-            Self::Text { rows, .. } => preview.observe_rows(
+            Self::Text(rows) => preview.observe_rows(
                 rows.iter()
                     .map(|row| (row.role == MessageRole::User, row.text.as_str())),
             ),
@@ -46,7 +43,7 @@ impl DisplayRows {
                 .enumerate()
                 .filter_map(|(ix, row)| (row.role == "user").then_some(ix))
                 .collect(),
-            Self::Text { rows, .. } => rows
+            Self::Text(rows) => rows
                 .iter()
                 .enumerate()
                 .filter_map(|(ix, row)| (row.role == MessageRole::User).then_some(ix))
@@ -57,10 +54,10 @@ impl DisplayRows {
     pub(super) fn copy_range(&self, range: std::ops::Range<usize>) -> Vec<AppTranscriptMessage> {
         match self {
             Self::Full(rows) => rows[range].to_vec(),
-            Self::Text { rows, timestamp_ms } => rows[range]
+            Self::Text(rows) => rows[range]
                 .iter()
                 .cloned()
-                .map(|row| row.into_full(*timestamp_ms))
+                .map(CompactTextRow::into_full)
                 .collect(),
         }
     }
@@ -68,9 +65,9 @@ impl DisplayRows {
     pub(crate) fn into_full(self) -> Vec<AppTranscriptMessage> {
         match self {
             Self::Full(rows) => rows,
-            Self::Text { timestamp_ms, rows } => {
+            Self::Text(rows) => {
                 let mut full = Vec::with_capacity(rows.len());
-                full.extend(rows.into_iter().map(|row| row.into_full(timestamp_ms)));
+                full.extend(rows.into_iter().map(CompactTextRow::into_full));
                 full
             }
         }
@@ -80,27 +77,21 @@ impl DisplayRows {
 #[derive(Clone)]
 pub(crate) struct CompactTextRow {
     pub(crate) message_id: MessageId,
+    pub(crate) timestamp_ms: i64,
     pub(crate) phase: Option<MessagePhase>,
     pub(crate) role: MessageRole,
-    pub(crate) text: String,
+    pub(crate) text: TextBody,
 }
 
 impl CompactTextRow {
-    pub(super) fn wire(&self, timestamp_ms: i64) -> impl Serialize + '_ {
-        TextRowWithDate {
-            row: self,
-            timestamp_ms,
-        }
-    }
-
-    pub(crate) fn into_full(self, timestamp_ms: i64) -> AppTranscriptMessage {
+    pub(crate) fn into_full(self) -> AppTranscriptMessage {
         AppTranscriptMessage {
             turn_metrics: None,
             message_id: Some(self.message_id),
-            timestamp_ms: Some(timestamp_ms),
+            timestamp_ms: Some(self.timestamp_ms),
             phase: self.phase,
             role: transcript_role(&self.role).to_owned(),
-            text: self.text,
+            text: self.text.into_string(),
             images: Vec::new(),
             tool: None,
             subagent: None,
@@ -133,20 +124,14 @@ struct TextWire<'a> {
     streaming: bool,
 }
 
-// Borrowed two-word item; only a page of these is retained by the writer.
-struct TextRowWithDate<'a> {
-    row: &'a CompactTextRow,
-    timestamp_ms: i64,
-}
-
-impl Serialize for TextRowWithDate<'_> {
+impl Serialize for CompactTextRow {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         TextWire {
-            message_id: Some(self.row.message_id),
+            message_id: Some(self.message_id),
             timestamp_ms: Some(self.timestamp_ms),
-            phase: self.row.phase,
-            role: transcript_role(&self.row.role),
-            text: &self.row.text,
+            phase: self.phase,
+            role: transcript_role(&self.role),
+            text: self.text.as_str(),
             images: [],
             tool: None,
             subagent: None,
@@ -181,17 +166,14 @@ mod tests {
         ] {
             let row = CompactTextRow {
                 message_id: MessageId::nil(),
+                timestamp_ms,
                 phase,
                 role,
-                text: "line\\n𝄞🦀\\u{0}\\\\".repeat(97),
+                text: "line\\n𝄞🦀\\u{0}\\\\".repeat(97).into(),
             };
-            let text_owner = row.text.as_ptr();
-            let compact = serde_json::to_vec(&row.wire(timestamp_ms)).unwrap();
-            let full = DisplayRows::Text {
-                timestamp_ms,
-                rows: vec![row],
-            }
-            .into_full();
+            let text_owner = row.text.as_str().as_ptr();
+            let compact = serde_json::to_vec(&row).unwrap();
+            let full = DisplayRows::Text(vec![row]).into_full();
             assert_eq!(full[0].text.as_ptr(), text_owner);
             assert_eq!(full[0].role, expected_role);
             assert_eq!(full[0].timestamp_ms, Some(timestamp_ms));

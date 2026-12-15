@@ -4,15 +4,18 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use proteus_contracts::{
     app_protocol::AppTranscriptMessage,
-    contracts::{SessionStorageRequest, SessionStorageResponse},
+    contracts::{
+        SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES, SessionStorageRequest, SessionStorageResponse,
+    },
     domain::ModelRequestUsage,
+    model_standard::ContentPart,
     storage::journal::{HistoryMutationKind, JournalEntry, JournalRecord},
 };
 
 use super::{
     RemoteSessionStore, StorageService, catalog,
     snapshot::{RemoteJournalSnapshot, RemoteValidatedRead},
-    view::{DisplayRows, RemoteCacheSource, SessionReadView},
+    view::{CompactTextRow, DisplayRows, RemoteCacheSource, SessionReadView},
 };
 
 pub(crate) struct PreparedSession {
@@ -33,7 +36,10 @@ pub(crate) enum DisplayRestore {
     Cached(RemoteCacheSource),
     // A bounded tail cannot prove the entire source. Only the background
     // snapshot comparison may promote this already decoded candidate.
-    Preview(Option<Box<(RemoteCacheSource, SessionReadView)>>),
+    Preview {
+        candidate: Option<Box<(RemoteCacheSource, SessionReadView)>>,
+        prefer_records: bool,
+    },
 }
 
 impl PreparedSession {
@@ -128,14 +134,18 @@ impl PreparedSession {
         ) -> Result<Vec<AppTranscriptMessage>>,
     ) -> Result<(RemoteSessionStore, SessionReadView, Option<DisplayRestore>)> {
         self.into_startup_view(
-            |snapshot, requests| render(snapshot, requests).map(DisplayRows::Full),
+            |snapshot, requests, _| render(snapshot, requests).map(DisplayRows::Full),
             |_| unreachable!("strict preparation uses no preview"),
         )
     }
 
     pub(crate) fn into_startup_view(
         self,
-        render: impl FnOnce(&mut RemoteJournalSnapshot, &[ModelRequestUsage]) -> Result<DisplayRows>,
+        render: impl FnOnce(
+            &mut RemoteJournalSnapshot,
+            &[ModelRequestUsage],
+            &mut dyn FnMut(usize, &mut CompactTextRow),
+        ) -> Result<DisplayRows>,
         render_preview: impl FnOnce(Vec<JournalRecord>) -> Vec<AppTranscriptMessage>,
     ) -> Result<(RemoteSessionStore, SessionReadView, Option<DisplayRestore>)> {
         let (view, cached_source) = match self.history {
@@ -146,13 +156,58 @@ impl PreparedSession {
             PreparedHistory::Cached(source, view) => (view, Some(DisplayRestore::Cached(source))),
             PreparedHistory::Preview(records, candidate) => {
                 let (count, revision) = preview_history_hint(&records);
+                let prefer_records = candidate.is_none() && prefer_record_pages(&records);
                 let transcript = render_preview(records);
                 let view = self.store.preview_view(count, revision, transcript)?;
-                (view, Some(DisplayRestore::Preview(candidate)))
+                (
+                    view,
+                    Some(DisplayRestore::Preview {
+                        candidate,
+                        prefer_records,
+                    }),
+                )
             }
         };
         Ok((self.store, view, cached_source))
     }
+}
+
+// Bulk imports are often split into many similar appends. If even the
+// smallest observed batch suggests a conversation beyond the response limit,
+// go straight to the canonical pages. This only selects a read strategy:
+// even an incomplete or outdated tail gets a full, independently pinned replay.
+fn prefer_record_pages(records: &[JournalRecord]) -> bool {
+    let Some(last) = records.last() else {
+        return false;
+    };
+    let Ok(count) = usize::try_from(last.session_seq) else {
+        return false;
+    };
+    if count == 0 {
+        return false;
+    }
+    let threshold = SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES.div_ceil(count);
+    records.iter().all(|record| {
+        let JournalEntry::HistoryMutated(change) = &record.entry else {
+            return false;
+        };
+        if change.mutation != HistoryMutationKind::Append
+            || change.new_revision != record.session_seq
+        {
+            return false;
+        }
+        let mut remaining = threshold;
+        for message in &change.messages {
+            let [part] = message.parts.as_slice() else {
+                return false;
+            };
+            let ContentPart::Text { text } = &part.payload else {
+                return false;
+            };
+            remaining = remaining.saturating_sub(text.len());
+        }
+        remaining == 0
+    })
 }
 
 fn preview_history_hint(records: &[JournalRecord]) -> (usize, u64) {
@@ -168,6 +223,57 @@ fn preview_history_hint(records: &[JournalRecord]) -> (usize, u64) {
         }
     }
     (count, revision)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proteus_contracts::{
+        domain::{new_record_id, new_session_id},
+        model_standard::{CanonicalMessage, MessageRole},
+        storage::journal::{HistoryMutated, JOURNAL_SCHEMA_VERSION},
+    };
+
+    fn batch(seq: u64, bytes: usize) -> JournalRecord {
+        JournalRecord {
+            schema_version: JOURNAL_SCHEMA_VERSION,
+            record_id: new_record_id(),
+            session_seq: seq,
+            timestamp_ms: 1,
+            session_id: new_session_id(),
+            execution_id: None,
+            thread_id: None,
+            turn_id: None,
+            entry: JournalEntry::HistoryMutated(HistoryMutated {
+                previous_revision: seq.saturating_sub(1),
+                new_revision: seq,
+                mutation: HistoryMutationKind::Append,
+                messages: vec![CanonicalMessage::text(MessageRole::User, "x".repeat(bytes))],
+                compaction: None,
+                tool_results: vec![],
+            }),
+        }
+    }
+
+    #[test]
+    fn only_consistently_large_append_tails_choose_record_pages() {
+        let n = 8192;
+        let min = SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES.div_ceil(n as usize);
+        assert!(prefer_record_pages(&[batch(n - 1, min), batch(n, min)]));
+        assert!(!prefer_record_pages(&[]));
+        assert!(!prefer_record_pages(&[batch(0, min)]));
+        assert!(!prefer_record_pages(&[batch(n, min - 1)]));
+        assert!(!prefer_record_pages(&[batch(n - 1, 12), batch(n, min * 3)]));
+        let mut item = batch(n, min);
+        item.session_seq += 1;
+        assert!(!prefer_record_pages(std::slice::from_ref(&item)));
+        item.session_seq = n;
+        let JournalEntry::HistoryMutated(m) = &mut item.entry else {
+            unreachable!()
+        };
+        m.mutation = HistoryMutationKind::Replace;
+        assert!(!prefer_record_pages(&[item]));
+    }
 }
 
 struct StartupCandidate {

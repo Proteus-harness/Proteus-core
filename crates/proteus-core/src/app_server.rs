@@ -844,7 +844,7 @@ impl AgentAppServer {
                 model,
                 matches!(
                     display_restore,
-                    Some(crate::core::DisplayRestore::Preview(_))
+                    Some(crate::core::DisplayRestore::Preview { .. })
                 ),
             ))
         } else {

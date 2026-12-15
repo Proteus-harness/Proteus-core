@@ -32,6 +32,96 @@ fn opened() -> JournalEntry {
     })
 }
 
+#[test]
+fn text_batches_keep_first_dates_hidden_parts_and_exact_page_wire() {
+    use crate::model_standard::{MessagePhase, PartScope};
+    let mut hidden = text("private");
+    hidden.parts[0].scope = PartScope::Trace;
+    let mut hidden_again = hidden.clone();
+    hidden_again.parts[0].scope = PartScope::Conversation;
+    let mut visible = text("visible 🦀").with_phase(MessagePhase::Commentary);
+    visible.id = hidden.id;
+    let duplicate = text("shown once");
+    let mut first = history(
+        HistoryMutationKind::Append,
+        vec![hidden, duplicate.clone(), text("  ")],
+    );
+    first.timestamp_ms = 99;
+    let mut next = history(
+        HistoryMutationKind::Append,
+        vec![
+            hidden_again,
+            visible,
+            duplicate,
+            CanonicalMessage::text(MessageRole::User, "new"),
+        ],
+    );
+    next.session_seq = 2;
+    next.timestamp_ms = -10;
+    let records = [first, next];
+    let (mut staged, _) = DisplayRecords::stage_for_test(&records);
+    let actual = collect_text_appends(7, &mut |_, _| {}, |visit| {
+        staged.scan(|r| visit(StagedRenderRecord::Journal(r)))
+    })
+    .unwrap()
+    .unwrap();
+    let expected = from_records(&records, None).unwrap();
+    assert_eq!(
+        actual
+            .iter()
+            .map(|r| (r.text.as_str(), r.timestamp_ms))
+            .collect::<Vec<_>>(),
+        [("shown once", 99), ("visible 🦀", 99), ("new", -10)]
+    );
+    assert_eq!(
+        serde_json::to_vec(&actual).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_vec(&DisplayRows::Text(actual).into_full()).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
+    );
+}
+
+#[test]
+fn text_batches_reject_different_counts_mixed_tails_and_scan_errors() {
+    let first = history(HistoryMutationKind::Append, vec![text("first")]);
+    for count in [0, 2] {
+        let result = collect_text_appends(count, &mut |_, _| {}, |visit| {
+            visit(StagedRenderRecord::Journal(first.clone()))
+        })
+        .unwrap();
+        assert!(result.is_none());
+    }
+    let mut multi = text("multi");
+    multi.parts.push(text("extra").parts.pop().unwrap());
+    for tail in [
+        history(HistoryMutationKind::Replace, vec![text("reset")]),
+        history(HistoryMutationKind::Append, vec![multi]),
+        history(
+            HistoryMutationKind::Append,
+            vec![CanonicalMessage::new(
+                MessageRole::Assistant,
+                vec![ContentPart::ReasoningSummary {
+                    text: "summary".into(),
+                }],
+            )],
+        ),
+    ] {
+        let result = collect_text_appends(2, &mut |_, _| {}, |visit| {
+            visit(StagedRenderRecord::Journal(first.clone()))?;
+            visit(StagedRenderRecord::Journal(tail))
+        })
+        .unwrap();
+        assert!(result.is_none());
+    }
+    let error = collect_text_appends(1, &mut |_, _| {}, |visit| {
+        visit(StagedRenderRecord::Journal(first))?;
+        anyhow::bail!("invalid tail")
+    });
+    assert_eq!(error.err().unwrap().to_string(), "invalid tail");
+}
+
 fn records(
     items: impl IntoIterator<Item = (TurnId, ThreadId, JournalEntry)>,
 ) -> Vec<JournalRecord> {
