@@ -20,6 +20,11 @@ async fn experimental_profile_confirms_writes_and_commands_and_full_access_keeps
     ))
     .await
     .unwrap();
+    for name in ["exec_command", "write_stdin"] {
+        assert!(profile.tools.enabled.iter().any(|enabled| enabled == name));
+    }
+    // The Bash-first profile exposes no duplicate file tools. The policy
+    // still classifies them when another tool catalog supplies them.
     for name in [
         "read_file",
         "read_many_files",
@@ -31,8 +36,8 @@ async fn experimental_profile_confirms_writes_and_commands_and_full_access_keeps
         "git_diff",
     ] {
         assert!(
-            profile.tools.enabled.iter().any(|enabled| enabled == name),
-            "read-only tool {name} is missing from the default profile"
+            !profile.tools.enabled.iter().any(|enabled| enabled == name),
+            "unexpected file tool {name} in the default profile"
         );
     }
     let mut config = test_model::config();
@@ -103,6 +108,7 @@ async fn experimental_profile_confirms_writes_and_commands_and_full_access_keeps
             ("write_file", ToolSafety::WritesFiles),
             ("shell", ToolSafety::RunsCommands),
             ("exec_command", ToolSafety::RunsCommands),
+            ("write_stdin", ToolSafety::RunsCommands),
             ("blocked", ToolSafety::ReadOnly),
         ] {
             let spec = ToolSpec::new(name, "fixture", json!({"type":"object"}), safety.clone());
