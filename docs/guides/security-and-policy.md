@@ -267,7 +267,7 @@ Process tools `search`, `recall_memory` и workflow-owned search/describe так
 | `search` | `ReadOnly` | process tool выполняет поиск и возвращает structured `metadata.chunks` |
 | `request_user_input` / `AskUserQuestion` | `ReadOnly` | запрашивает typed ответ через `UserInputTransport`; второй id — provider-compatible alias |
 | `task` | `WritesFiles` | foreground subagent facade; может запустить writing/worktree роль и потому проходит write approval boundary |
-| `spawn_agent` | `WritesFiles` | экспериментальный async subagent spawn; доступен только для `parallel_safe`, `isolation = none` ролей, но сохраняет консервативный safety floor |
+| `spawn_agent` | `WritesFiles` | экспериментальный async subagent spawn; роли `parallel_safe` и опциональный `shared_editor` без worktree; сохраняет консервативный safety floor |
 | `send_message` / `followup_task` | `WritesFiles` | сообщение способно направить активный child tool loop, а follow-up — запустить resumable turn; оба сохраняют тот же консервативный approval boundary |
 | `list_agents` / `wait_agent` / `interrupt_agent` | `ReadOnly` | session-owned collaboration control без прямой записи workspace; `interrupt_agent` меняет только lifecycle принадлежащего session ребёнка |
 
@@ -311,14 +311,16 @@ side-channel, поэтому mode-aware visibility, approval, timeout и result 
 остаются обязательными.
 
 Collaboration control скоупится по `SessionId`: path `/root/<task_name>` нельзя
-адресовать из другой session. Запуск допускает только явно `parallel_safe`
-роль без worktree isolation, а дочерний toolset лишён всех subagent facade
+адресовать из другой session. По умолчанию запуск допускает только явно `parallel_safe`
+роль без worktree isolation. Исключение — явно выбранный `agent_control.shared_editor`:
+одна непараллельная роль с одним процессом в общем workspace и собственной
+политикой подтверждений. Дочерний toolset лишён всех subagent facade
 tools, поэтому nesting в первом slice невозможен. Records и terminal payloads
 bounded, active records не вытесняются; состояние process-resident и теряется
 при restart. `send_message` и `followup_task` доступны у локального stdio
 process control plane, но не переносят grants: envelope меняет только
 history адресата, а его tools продолжают проходить собственные registry,
-policy и safety. Fork, прямой peer mesh и writer/worktree spawn в этом режиме
+policy и safety. Fork, прямой peer mesh и worktree spawn в этом режиме
 не реализованы.
 
 Обнаруженные через `tools.mcp_servers` tools считаются command execution boundary. Даже

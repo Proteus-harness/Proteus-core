@@ -156,6 +156,9 @@ pub struct AgentControlConfig {
     pub surface: AgentControlSurface,
     #[serde(default)]
     pub roles: Vec<AgentProfileConfig>,
+    /// Explicit opt-in to one serialized, non-parallel role on the collaboration surface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_editor: Option<String>,
     /// Optional approval-free scheduling choice for already eligible task batches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinator: Option<String>,
@@ -184,6 +187,7 @@ impl Default for AgentControlConfig {
         Self {
             surface: AgentControlSurface::default(),
             roles: Vec::new(),
+            shared_editor: None,
             coordinator: None,
             model_presets: BTreeMap::new(),
             model_defaults: None,

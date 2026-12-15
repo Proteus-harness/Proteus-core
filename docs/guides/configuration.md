@@ -1622,6 +1622,14 @@ legacy alias, fallback или dual-read. `agent_control` — отдельная 
   `send_message`/`followup_task` через единый process backend;
 - `none` — agent-control tools не регистрируются.
 
+В `collaboration` по умолчанию допускаются только роли `parallel_safe` без
+изоляции. Опциональное `agent_control.shared_editor = "editor"` допускает
+ещё одну именованную роль в общем workspace. Для неё нужны `execution =
+"session"`, `parallel_safe = false`, `max_processes = 1` и отсутствие
+`isolation`. Сам флаг не даёт прав на запись: в профиле этой роли отдельно
+настройте `apply_patch` и подтверждение правок. Не поручайте родителю и
+редактору одновременные изменения одних файлов.
+
 Инструменты выбранной facade управляются runtime: topology и редактор
 профиля показывают их включёнными и не добавляют их в `tools.enabled`.
 Их состав изменяется через `agent_control.surface` и настроенные роли.

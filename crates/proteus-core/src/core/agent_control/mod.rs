@@ -55,6 +55,7 @@ pub(crate) fn owns_tool_source(source: &ToolSource) -> bool {
 pub struct AgentControlRuntime {
     service: Option<Arc<dyn AgentControl>>,
     surface: AgentControlSurface,
+    shared_editor: Option<String>,
 }
 
 impl AgentControlRuntime {
@@ -66,6 +67,22 @@ impl AgentControlRuntime {
         config: &AgentControlConfig,
         coordinator: Option<coordination::TaskCoordinator>,
     ) -> Result<Self> {
+        if let Some(editor) = &config.shared_editor {
+            let role = config
+                .roles
+                .iter()
+                .find(|role| &role.name == editor)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("unknown agent_control.shared_editor role {editor:?}")
+                })?;
+            anyhow::ensure!(
+                !role.parallel_safe
+                    && role.isolation.is_none()
+                    && role.execution == super::AgentProfileExecution::Session
+                    && role.max_processes.unwrap_or(1) == 1,
+                "shared_editor must be a non-parallel session role without isolation and max_processes=1"
+            );
+        }
         let service = if config.roles.is_empty() {
             None
         } else {
@@ -78,6 +95,7 @@ impl AgentControlRuntime {
         Ok(Self {
             service,
             surface: config.surface,
+            shared_editor: config.shared_editor.clone(),
         })
     }
 
@@ -85,6 +103,7 @@ impl AgentControlRuntime {
         Self {
             service: None,
             surface: AgentControlSurface::None,
+            shared_editor: None,
         }
     }
 
@@ -102,9 +121,12 @@ impl AgentControlRuntime {
             AgentControlSurface::Task => {
                 task::register_task_tool(tools, service.profiles(), timeout_ms)
             }
-            AgentControlSurface::Collaboration => {
-                collaboration::register_collaboration_tools(tools, service.profiles(), timeout_ms)
-            }
+            AgentControlSurface::Collaboration => collaboration::register_collaboration_tools(
+                tools,
+                service.profiles(),
+                self.shared_editor.clone(),
+                timeout_ms,
+            ),
             AgentControlSurface::None => Ok(()),
         }
     }

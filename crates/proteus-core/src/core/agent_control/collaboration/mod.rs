@@ -52,6 +52,7 @@ const MAX_WAIT_MS: u64 = 300_000;
 pub(super) fn register_collaboration_tools(
     tools: &mut ToolRegistry,
     roles: Vec<AgentProfile>,
+    shared_editor: Option<String>,
     timeout_ms: u64,
 ) -> Result<()> {
     // Process runtime service: registry/config rebuilds receive the same
@@ -60,7 +61,10 @@ pub(super) fn register_collaboration_tools(
     let source = ToolSource::builtin(super::COLLABORATION_SOURCE);
     tools.register_with_source(
         source.clone(),
-        SpawnAgentTool::new(roles, timeout_ms, control.clone()),
+        SpawnAgentTool {
+            shared_editor,
+            ..SpawnAgentTool::new(roles, timeout_ms, control.clone())
+        },
     )?;
     let binding = ToolBinding::new(timeout_ms, control);
     tools.register_with_source(source.clone(), ListAgentsTool(binding.clone()))?;
@@ -86,7 +90,13 @@ impl ToolBinding {
     }
 }
 
+fn eligible(role: &AgentProfile, editor: Option<&str>) -> bool {
+    role.isolation == AgentIsolation::None
+        && (role.parallel_safe || editor == Some(role.name.as_str()))
+}
+
 struct SpawnAgentTool {
+    shared_editor: Option<String>,
     roles: Vec<AgentProfile>,
     timeout_ms: u64,
     control: CollaborationControl,
@@ -96,6 +106,7 @@ impl SpawnAgentTool {
     fn new(roles: Vec<AgentProfile>, timeout_ms: u64, control: CollaborationControl) -> Self {
         Self {
             roles,
+            shared_editor: None,
             timeout_ms,
             control,
         }
@@ -105,7 +116,7 @@ impl SpawnAgentTool {
 #[async_trait]
 impl Tool for SpawnAgentTool {
     fn spec(&self) -> ToolSpec {
-        spawn_spec(&self.roles, self.timeout_ms)
+        spawn_spec(&self.roles, self.shared_editor.as_deref(), self.timeout_ms)
     }
 
     async fn invoke(&self, call: &ToolCall, ctx: ToolContext) -> Result<ToolResult> {
@@ -140,12 +151,12 @@ impl Tool for SpawnAgentTool {
                 ),
             ));
         }
-        if !role.parallel_safe {
+        if !eligible(role, self.shared_editor.as_deref()) {
             return Ok(tool_error(
                 call,
                 "spawn_agent",
                 format!(
-                    "role '{agent_type}' is not parallel_safe; collaboration accepts only explicitly parallel-safe read-only roles (use surface=task for this role)"
+                    "role '{agent_type}' is not parallel_safe or the configured shared editor (use surface=task for this role)"
                 ),
             ));
         }

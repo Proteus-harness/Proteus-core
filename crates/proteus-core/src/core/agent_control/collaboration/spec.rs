@@ -5,22 +5,27 @@ use crate::{
     domain::{ToolSafety, ToolSpec},
 };
 
-fn role_schema(roles: &[AgentProfile]) -> serde_json::Value {
+fn role_schema(roles: &[AgentProfile], editor: Option<&str>) -> serde_json::Value {
     let names = roles
         .iter()
-        .filter(|role| {
-            role.parallel_safe && role.isolation == crate::contracts::AgentIsolation::None
-        })
+        .filter(|role| super::eligible(role, editor))
         .map(|role| role.name.clone())
         .collect::<Vec<_>>();
     json!({
         "type": "string",
         "enum": names,
-        "description": "Configured agent profile. Collaboration accepts only parallel_safe profiles with isolation=none."
+        "description": match editor {
+            Some(name) => format!("Configured profile. {name} edits the shared workspace, one task at a time; assign disjoint files and avoid concurrent edits. Other roles are parallel-safe."),
+            None => "Configured agent profile. Collaboration accepts only parallel_safe profiles with isolation=none.".to_owned(),
+        }
     })
 }
 
-pub(super) fn spawn_spec(roles: &[AgentProfile], timeout_ms: u64) -> ToolSpec {
+pub(super) fn spawn_spec(
+    roles: &[AgentProfile],
+    editor: Option<&str>,
+    timeout_ms: u64,
+) -> ToolSpec {
     ToolSpec::new(
         "spawn_agent",
         "Start one experimental Proteus collaboration agent. Returns a session-owned canonical /root/<task_name> handle immediately.",
@@ -35,7 +40,7 @@ pub(super) fn spawn_spec(roles: &[AgentProfile], timeout_ms: u64) -> ToolSpec {
                     "description": "Unique one-segment name within this session."
                 },
                 "message": { "type": "string", "description": "Task sent to the child agent." },
-                "agent_type": role_schema(roles),
+                "agent_type": role_schema(roles, editor),
                 "model": {
                     "type": "string", "minLength": 1,
                     "description": "Optional configured model alias or model ID. Defaults to the role choice, then the current parent model."

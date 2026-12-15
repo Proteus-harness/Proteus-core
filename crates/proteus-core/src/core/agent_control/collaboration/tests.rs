@@ -659,7 +659,7 @@ fn spawn_spec_advertises_only_eligible_roles_and_keeps_write_safety_floor() {
             .with_parallel_safe(true)
             .with_isolation(AgentIsolation::Worktree),
     ];
-    let spec = spawn_spec(&roles, 42);
+    let spec = spawn_spec(&roles, None, 42);
     assert_eq!(spec.safety, crate::domain::ToolSafety::WritesFiles);
     assert_eq!(spec.metadata["hot"], true);
     assert_eq!(spec.metadata["category"], "proteus_agent_control");
@@ -681,7 +681,7 @@ fn messaging_specs_keep_write_safety_floor() {
 #[test]
 fn collaboration_surface_registers_lifecycle_and_messaging_tools() {
     let mut tools = ToolRegistry::new();
-    register_collaboration_tools(&mut tools, vec![role()], 42).expect("collaboration tools");
+    register_collaboration_tools(&mut tools, vec![role()], None, 42).expect("collaboration tools");
     for name in COLLABORATION_TOOL_NAMES {
         assert!(tools.spec(name).is_ok(), "missing {name}");
     }
@@ -715,4 +715,61 @@ async fn dropped_spawn_clears_the_facade_starting_record() {
         next.output
     );
     host.finished.cancel();
+}
+
+#[tokio::test]
+async fn shared_editor_is_explicit_and_does_not_admit_other_writers() {
+    let mut tool = SpawnAgentTool::new(
+        vec![
+            role(),
+            AgentProfile::new("edit", "editor"),
+            AgentProfile::new("other", "writer"),
+        ],
+        10_000,
+        CollaborationControl::default(),
+    );
+    tool.shared_editor = Some("edit".into());
+    assert_eq!(
+        tool.spec().input_schema["properties"]["agent_type"]["enum"],
+        json!(["explore", "edit"])
+    );
+    let host = Arc::new(TestHost::new(new_session_id()));
+    for name in ["other", "edit"] {
+        let reply = tool
+            .invoke(
+                &call(
+                    "spawn_agent",
+                    json!({"task_name":name,"message":"patch","agent_type":name}),
+                ),
+                context(host.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.ok, name == "edit");
+    }
+    assert_eq!(host.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn shared_editor_must_be_a_single_non_parallel_session_role() {
+    use crate::core::{AgentControlConfig, AgentControlRuntime};
+    let base = json!({"surface":"collaboration","shared_editor":"edit","roles":[{"name":"edit","description":"edit","config":"child"}]});
+    let accepts = |value| {
+        AgentControlRuntime::from_config(
+            &serde_json::from_value::<AgentControlConfig>(value).unwrap(),
+        )
+        .is_ok()
+    };
+    assert!(accepts(base.clone()));
+    for (key, value) in [
+        ("name", json!("different")),
+        ("parallel_safe", json!(true)),
+        ("max_processes", json!(2)),
+        ("isolation", json!("worktree")),
+        ("execution", json!("workflow")),
+    ] {
+        let mut config = base.clone();
+        config["roles"][0][key] = value;
+        assert!(!accepts(config), "{key}");
+    }
 }
