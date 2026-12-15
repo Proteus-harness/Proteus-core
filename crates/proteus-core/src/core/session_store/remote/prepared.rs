@@ -164,6 +164,11 @@ impl PreparedSession {
             PreparedHistory::Preview(records, candidate) => {
                 let (count, revision) = preview_history_hint(&records);
                 let prefer_records = candidate.is_none() && prefer_record_pages(&records);
+                // A newer row rules out equality. Skip the extra full snapshot
+                // comparison, but still build a strictly verified projection.
+                let candidate = candidate.filter(|cached| {
+                    !tail_has_advanced(&records, cached.0.snapshot.revision.session_seq)
+                });
                 let transcript = render_preview(records);
                 let view = self.store.preview_view(count, revision, transcript)?;
                 (
@@ -177,6 +182,12 @@ impl PreparedSession {
         };
         Ok((self.store, view, cached_source))
     }
+}
+
+fn tail_has_advanced(records: &[JournalRecord], cached_seq: u64) -> bool {
+    records
+        .last()
+        .is_some_and(|record| record.session_seq > cached_seq)
 }
 
 // Bulk imports are often split into many similar appends. If even the
@@ -260,6 +271,15 @@ mod tests {
                 tool_results: vec![],
             }),
         }
+    }
+
+    #[test]
+    fn only_a_newer_tail_rules_out_the_saved_projection_before_validation() {
+        let tail = [batch(42, 32)];
+        assert!(tail_has_advanced(&tail, 41));
+        assert!(!tail_has_advanced(&tail, 42));
+        assert!(!tail_has_advanced(&tail, 43));
+        assert!(!tail_has_advanced(&[], 41));
     }
 
     #[test]
