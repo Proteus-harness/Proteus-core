@@ -20,6 +20,10 @@ use crate::contracts::{
 };
 pub use proteus_kernel_contracts::process_authority::ProcessContractAuthority;
 
+/// Permit a commit reply to identify an unchanged entry by its serialized digest.
+pub const SESSION_STORAGE_COMPACT_COMMIT_ACK_FEATURE: &str = "compact_commit_ack";
+
+pub const SESSION_STORAGE_COMMIT_PREFIX_FEATURE: &str = "commit_prefix_v1";
 const NO_HOST_METHODS: &[&str] = &[];
 const NO_PROTOCOL_FEATURES: &[&str] = &[];
 const HOOK_HOST_METHODS: &[&str] = &[
@@ -95,6 +99,8 @@ pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
             crate::contracts::SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
             crate::contracts::SESSION_STORAGE_DELETE_CLOSED_FEATURE,
             crate::contracts::SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE,
+            SESSION_STORAGE_COMPACT_COMMIT_ACK_FEATURE,
+            SESSION_STORAGE_COMMIT_PREFIX_FEATURE,
         ],
         required_features: NO_PROTOCOL_FEATURES,
     },
@@ -288,6 +294,8 @@ mod tests {
                 crate::contracts::SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
                 crate::contracts::SESSION_STORAGE_DELETE_CLOSED_FEATURE,
                 crate::contracts::SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE,
+                SESSION_STORAGE_COMPACT_COMMIT_ACK_FEATURE,
+                SESSION_STORAGE_COMMIT_PREFIX_FEATURE,
             ]
         );
         assert!(authority.required_features.is_empty());

@@ -1,8 +1,18 @@
 //! Callback-free persistence service selected by the host configuration.
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::contracts::{
+    StorageCommit, StorageCommitAck, StorageRecordAttribution, StorageRevision,
+};
+use crate::domain::{RecordId, SessionId};
+use proteus_contracts::standard_process_authority::SESSION_STORAGE_COMMIT_PREFIX_FEATURE;
+use proteus_contracts::standard_process_authority::SESSION_STORAGE_COMPACT_COMMIT_ACK_FEATURE;
+use proteus_contracts::storage::journal::{JournalEntry, JournalRecord};
 
 use crate::contracts::{
     PROCESS_SESSION_STORAGE_CONTRACT_VERSION, PROCESS_SESSION_STORAGE_EXECUTE_METHOD,
@@ -55,11 +65,46 @@ impl ProcessSessionStorage {
         request: &SessionStorageRequest,
     ) -> Result<SessionStorageResponse> {
         request.validate()?;
-        let response = self
-            .client_for(request)
-            .invoke(PROCESS_SESSION_STORAGE_EXECUTE_METHOD, request)
-            .await
-            .map_err(|error| storage_failure(error, request))?;
+        let client = self.client_for(request);
+        let method = PROCESS_SESSION_STORAGE_EXECUTE_METHOD;
+        let response = if let SessionStorageRequest::Commit { commit } = request {
+            let compact = if client.supports_feature(SESSION_STORAGE_COMMIT_PREFIX_FEATURE) {
+                prefix_request(request, commit)
+            } else {
+                None
+            };
+            let mut reply = None;
+            if let Some((params, digest)) = compact {
+                let value: Value = client
+                    .invoke(method, &params)
+                    .await
+                    .map_err(|error| storage_failure(error, request))?;
+                // A miss is a pre-admission response only. Retry with the
+                // original operation ID, so even a lost ACK stays idempotent.
+                if value != serde_json::json!({"result":"prefix_miss"}) {
+                    reply = Some(decode_commit_response(
+                        client,
+                        commit,
+                        value,
+                        Some(&digest),
+                    )?);
+                }
+            }
+            if let Some(response) = reply {
+                response
+            } else {
+                let value = client
+                    .invoke(method, request)
+                    .await
+                    .map_err(|error| storage_failure(error, request))?;
+                decode_commit_response(client, commit, value, None)?
+            }
+        } else {
+            client
+                .invoke(method, request)
+                .await
+                .map_err(|error| storage_failure(error, request))?
+        };
         request.validate_response(&response)?;
         Ok(response)
     }
@@ -120,13 +165,153 @@ impl SessionStorage for ProcessSessionStorage {
             response.validate_cache_write_ack(|| Ok(etag))?;
             return Ok(response);
         }
-        let response = self
-            .client_for(&request)
-            .invoke_blocking(PROCESS_SESSION_STORAGE_EXECUTE_METHOD, &request)
-            .map_err(|error| storage_failure(error, &request))?;
+        let client = self.client_for(&request);
+        let method = PROCESS_SESSION_STORAGE_EXECUTE_METHOD;
+        let response = if let SessionStorageRequest::Commit { commit } = &request {
+            let value = client
+                .invoke_blocking(method, &request)
+                .map_err(|error| storage_failure(error, &request))?;
+            decode_commit_response(client, commit, value, None)?
+        } else {
+            client
+                .invoke_blocking(method, &request)
+                .map_err(|error| storage_failure(error, &request))?
+        };
         request.validate_response(&response)?;
         Ok(response)
     }
+}
+
+// Keep the small mutable suffix. The service must reconstruct the exact
+// submitted entry from its leased projection before it may admit the write.
+fn prefix_request(
+    request: &SessionStorageRequest,
+    commit: &StorageCommit,
+) -> Option<(Value, String)> {
+    let (messages, path) = match &commit.entry {
+        JournalEntry::HistoryMutated(change)
+            if change.mutation
+                == proteus_contracts::storage::journal::HistoryMutationKind::Checkpoint
+                && change.compaction.is_none() =>
+        {
+            (&change.messages, "/commit/entry/payload/messages")
+        }
+        JournalEntry::ModelRequestRecorded(model) => (
+            &model.request.messages,
+            "/commit/entry/payload/request/messages",
+        ),
+        _ => return None,
+    };
+    let count = messages.len().checked_sub(2)?;
+    if count < 8 {
+        return None;
+    }
+    let bytes = serde_json::to_vec(&commit.entry).ok()?;
+    if bytes.len() < 64 * 1024 {
+        return None;
+    }
+    let digest = crate::digest_hex::sha256(&bytes);
+    drop(bytes);
+    let mut params = serde_json::to_value(request).ok()?;
+    // Providers may splice small instructions into the conversation.
+    // Refer to the immutable rows by ID, leaving user input and the current
+    // sample in place. Any substituted content forces a full resubmission.
+    let model = matches!(commit.entry, JournalEntry::ModelRequestRecorded(_));
+    let mut references = Vec::new();
+    let rows = params
+        .pointer_mut(path)?
+        .as_array_mut()?
+        .drain(..)
+        .enumerate()
+        .filter_map(|(index, row)| {
+            let msg = &messages[index];
+            if index < count && !(model && msg.role == crate::model_standard::MessageRole::User) {
+                references.push((index, msg.id));
+                None
+            } else {
+                Some(row)
+            }
+        })
+        .collect::<Vec<_>>();
+    if references.is_empty() {
+        return None;
+    }
+    *params.pointer_mut(path)?.as_array_mut()? = rows;
+    params["prefix"] = serde_json::json!({"references":references,"entry_sha256":digest});
+    Some((params, digest))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnchangedCommitAck {
+    operation_id: RecordId,
+    revision: StorageRevision,
+    schema_version: u32,
+    record_id: RecordId,
+    session_seq: u64,
+    timestamp_ms: i64,
+    session_id: SessionId,
+    attribution: StorageRecordAttribution,
+    entry_sha256: String,
+}
+
+impl UnchangedCommitAck {
+    fn restore(
+        self,
+        commit: &StorageCommit,
+        expected: Option<&str>,
+    ) -> Result<SessionStorageResponse> {
+        // The worker authenticates which entry was stored. Comparing the exact
+        // serialization also covers normalization when decoding the input.
+        ensure!(
+            match expected {
+                Some(digest) => self.entry_sha256 == digest,
+                None => self.entry_sha256 == crate::digest_hex::json_sha256_hex(&commit.entry)?,
+            },
+            "compact storage ACK entry differs from the submitted entry"
+        );
+        Ok(SessionStorageResponse::Committed {
+            ack: StorageCommitAck {
+                operation_id: self.operation_id,
+                revision: self.revision,
+                record: JournalRecord {
+                    schema_version: self.schema_version,
+                    record_id: self.record_id,
+                    session_seq: self.session_seq,
+                    timestamp_ms: self.timestamp_ms,
+                    session_id: self.session_id,
+                    execution_id: self.attribution.execution_id,
+                    thread_id: self.attribution.thread_id,
+                    turn_id: self.attribution.turn_id,
+                    entry: commit.entry.clone(),
+                },
+            },
+        })
+    }
+}
+
+fn decode_commit_response(
+    client: &ProcessExportClient,
+    commit: &StorageCommit,
+    mut value: Value,
+    expected: Option<&str>,
+) -> Result<SessionStorageResponse> {
+    if let Some(result) = value.as_object_mut()
+        && result.get("result").and_then(Value::as_str) == Some("committed_unchanged")
+    {
+        ensure!(
+            client.supports_feature(SESSION_STORAGE_COMPACT_COMMIT_ACK_FEATURE),
+            "unnegotiated compact storage ACK"
+        );
+        result.remove("result");
+        let ack = serde_json::from_value::<UnchangedCommitAck>(value)
+            .context("invalid compact storage ACK")?;
+        return ack.restore(commit, expected);
+    }
+    serde_json::from_value(value).map_err(|source| {
+        client.reset();
+        anyhow::Error::from(source).context("invalid storage commit response")
+    })
 }
 
 fn recovery_operation(request: &SessionStorageRequest) -> Option<&'static str> {
