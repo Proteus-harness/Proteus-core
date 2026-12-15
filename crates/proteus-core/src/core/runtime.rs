@@ -35,6 +35,7 @@ mod paths;
 mod reload;
 mod residency;
 mod resume;
+pub(crate) use resume::RefreshedDisplay;
 mod reviewed_workflow;
 mod settings;
 mod steering;

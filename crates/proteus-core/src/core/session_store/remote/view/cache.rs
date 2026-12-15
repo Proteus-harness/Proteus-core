@@ -589,10 +589,19 @@ pub(super) fn load_named_transcript_turns(
     drop(section);
     // A retained older revision can still be read if its pages survive.
     // Its source-bound cache write may be rejected after the journal advances.
-    if let Some(value) = bounded_value(&turns) {
-        let _ = write_value(store, &source, &key, value);
-    }
+    save_turns(store, &source, &turns);
     Some(turns)
+}
+
+pub(super) fn save_turns(
+    store: &RemoteSessionStore,
+    source: &RemoteCacheSource,
+    turns: &AppTranscriptTurns,
+) {
+    if let Some(value) = bounded_value(turns) {
+        let key = format!("display-turns-v1-{}", turns.revision);
+        let _ = write_value(store, source, &key, value);
+    }
 }
 
 pub(super) fn load_published_view(

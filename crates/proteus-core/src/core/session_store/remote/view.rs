@@ -165,7 +165,7 @@ impl RemoteSessionStore {
         &self,
         read: RemoteValidatedRead,
         paged: bool,
-        initial_open: bool,
+        defer_publication: bool,
         render: impl FnOnce(&mut RemoteJournalSnapshot, &[ModelRequestUsage]) -> Result<DisplayRows>,
     ) -> Result<SessionReadView> {
         #[cfg(feature = "memory-diagnostics")]
@@ -173,8 +173,6 @@ impl RemoteSessionStore {
         let source = RemoteCacheSource::from_cursor(read.cursor());
         let (history, transcript, prefix, summary, revision, context, usage) = {
             let (mut snapshot, state) = read.into_parts();
-            // A paged refresh owns the same validated history as a cold open.
-            // Only deferring publication depends on initial_open.
             let mut history = StartupHistory::prepare(state.conversation.messages, paged);
             #[cfg(feature = "memory-diagnostics")]
             trace.sample("startup.display.history_prepared", &[]);
@@ -207,7 +205,7 @@ impl RemoteSessionStore {
             prefix: Some(prefix),
         };
         if paged
-            && initial_open
+            && defer_publication
             && let Some((runtime, permit, revision_key)) = publishing::admit(&transcript, &source)
         {
             let pending = std::sync::Arc::new(PublishingTranscript::new(
@@ -238,6 +236,10 @@ impl RemoteSessionStore {
                 // If the cache filled up or the journal advanced, the old cursor
                 // still addresses its immutable rows for the life of the session.
                 if saved.is_some() {
+                    // The large transcript is still resident. Build the gutter
+                    // positions before releasing it so reopening the chat never
+                    // has to fetch each archive page just to find user rows.
+                    cache::save_turns(&store, &source, &pending.turns());
                     store.handles.publishing.lock().unwrap().take();
                 }
                 drop(pending);
@@ -492,11 +494,7 @@ impl RemoteSessionStore {
 
     pub(crate) fn saved_transcript_turns(&self, revision: &str) -> Option<AppTranscriptTurns> {
         if let Some(pending) = self.publishing_transcript(Some(revision)) {
-            return Some(AppTranscriptTurns {
-                revision: pending.revision.clone(),
-                total: pending.rows.len(),
-                user_rows: pending.rows.user_rows(),
-            });
+            return Some(pending.turns());
         }
         cache::load_named_transcript_turns(self, revision)
     }

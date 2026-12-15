@@ -58,6 +58,8 @@ async fn immediate_scroll_and_pinned_history_survive_publication_or_concurrent_a
         writing.recv_timeout(Duration::from_secs(15)).unwrap();
 
         let reader = RemoteSessionStore::open(service, path).unwrap();
+        let pending_turns = reader.saved_transcript_turns(&cursor.revision).unwrap();
+        assert_eq!(pending_turns.user_rows.len(), 4097);
         if advance {
             backend.append(1);
         }
@@ -140,6 +142,23 @@ async fn immediate_scroll_and_pinned_history_survive_publication_or_concurrent_a
             })
             .await
             .unwrap();
+            backend.0.lock().unwrap().cache_reads.clear();
+            let turns = reader.saved_transcript_turns(&cursor.revision).unwrap();
+            assert_eq!(turns.user_rows, pending_turns.user_rows);
+            assert_eq!(turns.total, pending_turns.total);
+            let state = backend.0.lock().unwrap();
+            assert!(
+                state
+                    .cache_reads
+                    .iter()
+                    .all(|key| !key.starts_with("display-data-"))
+            );
+            assert!(
+                state
+                    .cache_reads
+                    .iter()
+                    .any(|key| key.starts_with("display-turns-v1-"))
+            );
         }
         let first = reader
             .saved_transcript_page(Some(2), Some(&cursor.revision))

@@ -842,7 +842,10 @@ impl AgentAppServer {
             );
             Some(read_model::CompletedTranscript::from_projection(
                 model,
-                matches!(display_restore, Some(crate::core::DisplayRestore::Preview)),
+                matches!(
+                    display_restore,
+                    Some(crate::core::DisplayRestore::Preview(_))
+                ),
             ))
         } else {
             None
@@ -926,11 +929,7 @@ impl AgentAppServer {
         crate::memory_diagnostics::point("startup.runtime.settings_ready", &[]);
         profile_watch::start(&handle).await;
         if let Some((restore, ready)) = display_restore.zip(refresh_ready) {
-            let source = match restore {
-                crate::core::DisplayRestore::Cached(source) => Some(source),
-                crate::core::DisplayRestore::Preview => None,
-            };
-            read_model::refresh_in_background(&handle, source, ready);
+            read_model::refresh_in_background(&handle, restore, ready);
         }
         Ok(handle)
     }

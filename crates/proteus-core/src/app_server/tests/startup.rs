@@ -536,6 +536,99 @@ async fn http_resume_exposes_preview_while_strict_history_is_blocked() {
     handle.shutdown().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn unconfirmed_preview_reuses_only_a_snapshot_checked_display() {
+    use crate::contracts::{
+        SessionStorage, SessionStorageRequest as Request, SessionStorageResponse as Response,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Observed {
+        storage: crate::core::StorageService,
+        comparisons: AtomicUsize,
+        records: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl SessionStorage for Observed {
+        fn supports_display_tail(&self) -> bool {
+            true
+        }
+
+        async fn execute(&self, request: Request) -> Result<Response> {
+            self.execute_blocking(request)
+        }
+
+        fn execute_blocking(&self, request: Request) -> Result<Response> {
+            match &request {
+                Request::ReadDisplayTail { source, .. } => {
+                    assert!(source.is_some());
+                    return Ok(Response::DisplayTail {
+                        records: vec![],
+                        source_matches: false,
+                    });
+                }
+                Request::OpenSnapshot { .. } => {
+                    self.comparisons.fetch_add(1, Ordering::Relaxed);
+                }
+                Request::ReadRecords { .. } => {
+                    self.records.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+            self.storage.execute_blocking(request)
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let config = root.path().join("config.toml");
+    let store = saved_startup_store(root.path(), workspace.path(), "first").await;
+    let projected = store.clone();
+    tokio::task::spawn_blocking(move || read_model::project_completed_transcript(&projected))
+        .await
+        .unwrap()
+        .unwrap();
+    for changed in [false, true] {
+        if changed {
+            store
+                .append_history(
+                    new_thread_id(),
+                    None,
+                    &[CanonicalMessage::text(MessageRole::User, "next")],
+                )
+                .await
+                .unwrap();
+        }
+        let service = Arc::new(Observed {
+            storage: store.storage_service(),
+            comparisons: AtomicUsize::new(0),
+            records: AtomicUsize::new(0),
+        });
+        let handle = AgentAppServer::launch_resumed_with_preview(
+            crate::test_model::config().into(),
+            workspace.path().into(),
+            Some(&config),
+            store.session_dir().into(),
+            service.clone(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        let rows = handle.transcript().await.unwrap();
+        assert_eq!(rows.len(), 1 + usize::from(changed));
+        assert_eq!(
+            rows.last().unwrap().text,
+            if changed { "next" } else { "first" }
+        );
+        assert!(!handle.events.completed_history().unwrap().provisional);
+        assert!(service.comparisons.load(Ordering::Relaxed) > 0);
+        assert_eq!(service.records.load(Ordering::Relaxed) > 0, changed);
+        handle.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn launch_or_resume_latest_starts_fresh_when_all_persisted_sessions_are_unusable() {
     let cwd = tempfile::tempdir().unwrap();

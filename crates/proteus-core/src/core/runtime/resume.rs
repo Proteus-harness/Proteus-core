@@ -3,12 +3,17 @@
 use crate::{
     contracts::StorageResumeState,
     core::{
-        model_context::ModelContextState, session_journal::ValidatedJournalRead,
-        session_read_cache::SourceFingerprint,
+        DisplayRestore, SessionReadView, model_context::ModelContextState,
+        session_journal::ValidatedJournalRead,
     },
 };
 
 use super::AgentRuntime;
+
+pub(crate) enum RefreshedDisplay {
+    Cached(SessionReadView),
+    Project(ValidatedJournalRead),
+}
 
 impl AgentRuntime {
     #[cfg(test)]
@@ -38,8 +43,8 @@ impl AgentRuntime {
 
     pub(crate) async fn refresh_cached_resume(
         &self,
-        cached_source: Option<SourceFingerprint>,
-    ) -> anyhow::Result<Option<ValidatedJournalRead>> {
+        restore: DisplayRestore,
+    ) -> anyhow::Result<Option<RefreshedDisplay>> {
         let deferred = self.session.deferred_resume_validation.lock().await;
         if !*deferred {
             return Ok(None);
@@ -47,13 +52,32 @@ impl AgentRuntime {
         let Some(store) = self.session.session_store.clone() else {
             return Ok(None);
         };
-        let Some(read) = tokio::task::spawn_blocking(move || match cached_source {
+        let (source, candidate) = match restore {
+            DisplayRestore::Cached(source) => (Some(source), None),
+            DisplayRestore::Preview(Some(candidate)) => {
+                let (source, view) = *candidate;
+                (Some(source), Some(view))
+            }
+            DisplayRestore::Preview(None) => (None, None),
+        };
+        let Some(read) = tokio::task::spawn_blocking(move || match source {
             Some(source) => ValidatedJournalRead::open_for_display_if_changed(store, &source),
             None => ValidatedJournalRead::open_for_display(store).map(Some),
         })
         .await??
         else {
-            return Ok(None);
+            // The full fingerprint matched. As on a verified startup, only
+            // display counts are resident until the first writer admission.
+            return Ok(candidate.map(|view| {
+                self.session.history_count.store(
+                    view.summary.message_count,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                self.session
+                    .history_revision
+                    .store(view.revision, std::sync::atomic::Ordering::SeqCst);
+                RefreshedDisplay::Cached(view)
+            }));
         };
         let mut history = self.session.history.lock().await;
         let mut model_context = self.session.model_context.lock().await;
@@ -73,7 +97,7 @@ impl AgentRuntime {
             .store(read.history_revision(), std::sync::atomic::Ordering::SeqCst);
         *self.session.history_turn.lock().await = read.last_history_turn();
         // A refreshed display is still not a writer-authorized continuation.
-        Ok(Some(read))
+        Ok(Some(RefreshedDisplay::Project(read)))
     }
 
     async fn apply_resumed_state(&self, state: StorageResumeState) {

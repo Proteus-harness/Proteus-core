@@ -273,7 +273,7 @@ pub(super) type DisplayRefresh =
 
 pub(super) fn refresh_in_background(
     server: &AppServerHandle,
-    cached_source: Option<crate::core::session_read_cache::SourceFingerprint>,
+    restore: crate::core::DisplayRestore,
     ready: tokio::sync::watch::Sender<Option<Result<(), std::sync::Arc<str>>>>,
 ) {
     let server = server.clone();
@@ -285,18 +285,29 @@ pub(super) fn refresh_in_background(
             let Some(store) = server.runtime.session_store().cloned() else {
                 return Ok(());
             };
-            let Some(read) = server.runtime.refresh_cached_resume(cached_source).await? else {
+            let Some(display) = server.runtime.refresh_cached_resume(restore).await? else {
                 return Ok(());
             };
             let transcript = tokio::task::spawn_blocking(move || {
-                // Use the same compact display rows as a cold open. Finish the
-                // cache here before replacing the provisional transcript.
-                let view = store.project_startup_view(
-                    read,
-                    cfg!(unix),
-                    false,
-                    super::journal_transcript_for_startup,
-                )?;
+                use crate::core::RefreshedDisplay;
+                let view = match display {
+                    RefreshedDisplay::Cached(view) => Ok(view),
+                    RefreshedDisplay::Project(read) => {
+                        // A verified preview refresh can serve the same pinned
+                        // pages as initial startup while its disk cache fills.
+                        let large = read.history().len() >= 4_096;
+                        let result = store.project_startup_view(
+                            read,
+                            cfg!(unix),
+                            true,
+                            super::journal_transcript_for_startup,
+                        );
+                        if large {
+                            crate::release_unused_allocator_pages();
+                        }
+                        result
+                    }
+                }?;
                 Ok::<_, anyhow::Error>(CompletedTranscript::from_projection(view, false))
             })
             .await??;

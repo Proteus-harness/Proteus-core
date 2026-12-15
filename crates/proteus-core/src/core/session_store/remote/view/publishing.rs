@@ -1,7 +1,7 @@
 //! Serve verified startup rows while their disposable disk index is being written.
 use super::{
-    AppContextHistorySummary, AppTranscriptPage, CachedTranscriptPage, DisplayRows,
-    RemoteCacheSource, RemoteSessionStore, SessionUsageSnapshot,
+    AppContextHistorySummary, AppTranscriptPage, AppTranscriptTurns, CachedTranscriptPage,
+    DisplayRows, RemoteCacheSource, RemoteSessionStore, SessionUsageSnapshot,
 };
 use std::sync::Arc;
 use tokio::{
@@ -55,6 +55,14 @@ impl PublishingTranscript {
     // An unavailable live stamp is not evidence that a different revision is current.
     pub(super) fn revision_is_current(store: &RemoteSessionStore, revision: &str) -> Option<bool> {
         Some(RemoteCacheSource::read(store)?.revision()? == revision)
+    }
+
+    pub(super) fn turns(&self) -> AppTranscriptTurns {
+        AppTranscriptTurns {
+            revision: self.revision.clone(),
+            total: self.rows.len(),
+            user_rows: self.rows.user_rows(),
+        }
     }
 
     pub(super) fn page(

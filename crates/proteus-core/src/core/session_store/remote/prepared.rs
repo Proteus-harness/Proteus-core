@@ -23,12 +23,17 @@ pub(crate) struct PreparedSession {
 enum PreparedHistory {
     Validated(RemoteValidatedRead),
     Cached(RemoteCacheSource, SessionReadView),
-    Preview(Vec<JournalRecord>),
+    Preview(
+        Vec<JournalRecord>,
+        Option<Box<(RemoteCacheSource, SessionReadView)>>,
+    ),
 }
 
 pub(crate) enum DisplayRestore {
     Cached(RemoteCacheSource),
-    Preview,
+    // A bounded tail cannot prove the entire source. Only the background
+    // snapshot comparison may promote this already decoded candidate.
+    Preview(Option<Box<(RemoteCacheSource, SessionReadView)>>),
 }
 
 impl PreparedSession {
@@ -57,9 +62,9 @@ impl PreparedSession {
             else {
                 bail!("storage returned an unexpected display tail response");
             };
-            let history = match cached.filter(|_| source_matches) {
-                Some((source, view)) => PreparedHistory::Cached(source, view),
-                None => PreparedHistory::Preview(records),
+            let history = match cached {
+                Some((source, view)) if source_matches => PreparedHistory::Cached(source, view),
+                candidate => PreparedHistory::Preview(records, candidate.map(Box::new)),
             };
             return Ok(Self { store, history });
         }
@@ -91,7 +96,7 @@ impl PreparedSession {
         match &self.history {
             PreparedHistory::Validated(read) => read.history().len(),
             PreparedHistory::Cached(_, view) => view.summary.message_count,
-            PreparedHistory::Preview(records) => preview_history_hint(records).0,
+            PreparedHistory::Preview(records, _) => preview_history_hint(records).0,
         }
     }
 
@@ -99,7 +104,7 @@ impl PreparedSession {
         if self.message_count() > 0 {
             return Ok(Some(self));
         }
-        if !matches!(self.history, PreparedHistory::Preview(_)) {
+        if !matches!(self.history, PreparedHistory::Preview(..)) {
             return Ok(None);
         }
         // A bounded tail may omit even the newest mutation. Confirm emptiness
@@ -139,11 +144,11 @@ impl PreparedSession {
                 None,
             ),
             PreparedHistory::Cached(source, view) => (view, Some(DisplayRestore::Cached(source))),
-            PreparedHistory::Preview(records) => {
+            PreparedHistory::Preview(records, candidate) => {
                 let (count, revision) = preview_history_hint(&records);
                 let transcript = render_preview(records);
                 let view = self.store.preview_view(count, revision, transcript)?;
-                (view, Some(DisplayRestore::Preview))
+                (view, Some(DisplayRestore::Preview(candidate)))
             }
         };
         Ok((self.store, view, cached_source))
