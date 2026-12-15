@@ -79,6 +79,7 @@ allow_sandboxed = []
 ask_before = ["web_fetch", "apply_patch", "write_file", "write_stdin", "lsp_diagnostics", "shell", "exec_command", "request_permissions", "remember_fact"]
 
 [components.reference-workflow]
+transport.max_frame_bytes = 33554432
 command = "proteus-coding-workflow-module"
 release_when_idle = true
 
@@ -274,6 +275,7 @@ project_instruction_files = ["AGENTS.override.md", "AGENTS.md"]
 allow = ["skill", "search", "read_file", "read_many_files", "list_dir", "find_files", "grep", "git_status", "git_diff"]
 
 [agent_control.roles.config.components.reference-workflow]
+transport.max_frame_bytes = 33554432
 command = "proteus-coding-workflow-module"
 release_when_idle = true
 

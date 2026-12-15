@@ -1,6 +1,7 @@
 # Доверенная process-композиция общего Codex runtime.
 
 [components.reference-workflow]
+transport.max_frame_bytes = 33554432
 command = "proteus-coding-workflow-module"
 release_when_idle = true
 

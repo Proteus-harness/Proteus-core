@@ -37,6 +37,7 @@ supports_json_schema = true
 supports_reasoning_config = true
 
 [components.reference-workflow]
+transport.max_frame_bytes = 33554432
 command = "proteus-coding-workflow-module"
 release_when_idle = true
 
