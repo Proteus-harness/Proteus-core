@@ -346,6 +346,29 @@ impl Base {
         }
     }
 
+    /// A typed preparation caller still owns the exact rows used by begin().
+    /// Strip only the canonical identity delta for this particular exchange.
+    /// Partial, stale or malformed replies must go through normal decoding.
+    pub fn take_unchanged_preparation(&self, result: &mut Value) -> bool {
+        if self.export.slot != "workflow" || self.messages.is_empty() {
+            return false;
+        }
+        let Some(messages) = result.pointer_mut("/output/messages") else {
+            return false;
+        };
+        if messages
+            != &serde_json::json!({
+                "history_base": self.id,
+                "spans": [[0, 0, self.messages.len()]],
+                "added": [],
+            })
+        {
+            return false;
+        }
+        *messages = Value::Array(Vec::new());
+        true
+    }
+
     pub fn finish(&self, result: &mut Value, encode: bool) -> Result<()> {
         self.callback("host.context.prepare", true, result, encode)
     }
