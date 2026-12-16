@@ -35,10 +35,12 @@ def invoke(context, method, params):
         return success("seeded", [message("seed " + str(i)) for i in range(40)])
     if mode == "seed":
         return success("seeded", [message("OLD ASSISTANT")])
-    if mode == "bound_tools":
+    if mode in ("bound_tools", "growth_tools"):
         rows = []
-        for _ in range(2):
+        for step in range(12 if mode == "growth_tools" else 2):
             call = {"id": str(uuid.uuid4()), "name": "checkpoint_probe", "args": {}, "surface": "function", "raw_arguments": None}
+            if mode == "growth_tools":
+                call["args"] = {"payload": str(step) + "x" * 8192}
             binding = {"call_id": call["id"], "execution_call": call, "message_id": str(uuid.uuid4()), "part_id": str(uuid.uuid4())}
             assistant = message("")
             assistant["parts"][0]["payload"] = {"ToolCall": {"call": call}}

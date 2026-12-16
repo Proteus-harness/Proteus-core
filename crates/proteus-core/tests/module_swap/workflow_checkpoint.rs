@@ -130,11 +130,7 @@ async fn long_plain_checkpoints_commit_only_the_new_messages_and_replay_exactly(
     assert_eq!(writes, vec![(HistoryMutationKind::Append, 1); 3]);
 }
 
-#[tokio::test]
-async fn bound_checkpoints_write_only_the_following_rows_and_replay_exactly() {
-    let workspace = tempfile::tempdir().unwrap();
-    let config_path = workspace.path().join("config.toml");
-    let mut config = preparation_probe_config();
+fn with_conversation(mut config: AppConfig) -> AppConfig {
     config.modules.session_storage = Some("conversation".into());
     config.components.remove("test-session-storage");
     config.components.insert(
@@ -145,6 +141,56 @@ async fn bound_checkpoints_write_only_the_following_rows_and_replay_exactly() {
         }))
         .unwrap(),
     );
+    config
+}
+
+#[tokio::test]
+async fn doubling_tool_steps_keeps_logical_journal_growth_linear() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = with_conversation(preparation_probe_config());
+    let path = workspace.path().join("config.toml");
+    let runtime = AgentRuntime::builder(config.clone(), workspace.path().into())
+        .with_config_path(Some(&path))
+        .build_async()
+        .await
+        .unwrap();
+    runtime.run("large_seed".into()).await.unwrap();
+    runtime.run("growth_tools".into()).await.unwrap();
+    let session = runtime.session_dir().unwrap().to_owned();
+    let expected = runtime.history().await.unwrap();
+    drop(runtime);
+    let service =
+        proteus_core::core::configured_session_storage(&config, workspace.path()).unwrap();
+    let store = SessionStore::open(service, session).unwrap();
+    let projection = store.load_projection().unwrap();
+    assert_eq!(projection.history, expected);
+    // Count expanded records. SQLite shares blocks even when a checkpoint
+    // accidentally serializes the entire growing conversation on every step.
+    let turn = projection.records.last().unwrap().turn_id;
+    let mut bytes = 0;
+    let mut checkpoints = Vec::new();
+    for row in projection.records.iter().filter(|row| row.turn_id == turn) {
+        bytes += serde_json::to_vec(&row.entry).unwrap().len();
+        if let JournalEntry::HistoryMutated(change) = &row.entry
+            && !change.tool_results.is_empty()
+        {
+            checkpoints.push(bytes);
+        }
+    }
+    assert_eq!(checkpoints.len(), 12);
+    let (half, all) = (checkpoints[5], checkpoints[11]);
+    eprintln!("logical journal: 6 steps {half} bytes, 12 steps {all} bytes");
+    assert!(
+        all * 2 < half * 5,
+        "6 steps: {half} logical bytes, 12 steps: {all}"
+    );
+}
+
+#[tokio::test]
+async fn bound_checkpoints_write_only_the_following_rows_and_replay_exactly() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config_path = workspace.path().join("config.toml");
+    let config = with_conversation(preparation_probe_config());
     let runtime = AgentRuntime::builder(config.clone(), workspace.path().into())
         .with_config_path(Some(config_path.as_path()))
         .build_async()
@@ -314,3 +360,67 @@ async fn lost_preparation_acknowledgement_cannot_roll_back_committed_history() {
 
 #[path = "../support/model.rs"]
 mod session_storage_fixture;
+
+#[tokio::test]
+async fn working_context_does_not_journal_a_second_copy_of_the_prompt() {
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path().join("config.toml");
+    let mut config = with_conversation(test_model::config());
+    test_model::add_allow_all_policy(&mut config);
+    config.modules.workflow = Some("coding.codex_loop".into());
+    config.modules.context = Some("simple".into());
+    config.modules.hooks = vec!["working_context".into()];
+    config.modules.hook_events = serde_json::from_value(json!({
+        "working_context": ["before_context", "before_model"]
+    }))
+    .unwrap();
+    config.components.insert(
+        "loop".into(),
+        serde_json::from_value(json!({
+            "command": test_model::reference_module(),
+            "exports": {"context": {"simple": {}}, "workflow": {"coding.codex_loop": {}}}
+        }))
+        .unwrap(),
+    );
+    let binaries: std::collections::BTreeMap<String, PathBuf> = serde_json::from_str(
+        &std::env::var("PROTEUS_TEST_MODULE_BINARIES").expect("run scripts/test.py"),
+    )
+    .unwrap();
+    let home = workspace.path().join("working");
+    config.components.insert(
+        "working".into(),
+        serde_json::from_value(json!({
+            "command": binaries["codex-context-preparation"],
+            "env": {"PROTEUS_HOME": home},
+            "exports": {"hook": {"working_context": {}}}
+        }))
+        .unwrap(),
+    );
+    let runtime = AgentRuntime::builder(config.clone(), workspace.path().into())
+        .with_config_path(Some(&path))
+        .build_async()
+        .await
+        .unwrap();
+    runtime.run("probe ".repeat(128)).await.unwrap();
+    let session = runtime.session_dir().unwrap().to_owned();
+    drop(runtime);
+    assert!(home.is_dir(), "working_context must have run");
+    let service =
+        proteus_core::core::configured_session_storage(&config, workspace.path()).unwrap();
+    let store = SessionStore::open(service, session).unwrap();
+    let projection = store.load_projection().unwrap();
+    assert!(
+        projection
+            .records
+            .iter()
+            .any(|r| matches!(r.entry, JournalEntry::ModelRequestRecorded(_)))
+    );
+    let duplicated = projection.records.iter().any(|row| {
+        matches!(&row.entry, JournalEntry::HookInvoked(hook)
+            if matches!(hook.input.event, HookEvent::BeforeModel { .. }))
+    });
+    assert!(
+        !duplicated,
+        "check the working_context binary and hook.request_projection.v1 negotiation"
+    );
+}
