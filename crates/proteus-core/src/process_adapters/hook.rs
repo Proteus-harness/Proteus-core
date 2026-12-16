@@ -36,6 +36,11 @@ impl ProcessHookAdapter {
 }
 #[async_trait]
 impl HookHandler for ProcessHookAdapter {
+    fn projects_model_context(&self) -> bool {
+        self.client
+            .supports_feature(crate::contracts::HOOK_REQUEST_PROJECTION_FEATURE)
+    }
+
     fn needs_conversation(&self) -> bool {
         !self
             .client

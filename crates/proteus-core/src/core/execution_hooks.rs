@@ -237,10 +237,21 @@ impl ExecutionHooks for RuntimeHookChain {
             record |= host.started_child.load(Ordering::Relaxed);
             match validated {
                 Ok((response, next)) => {
-                    record |= !matches!(
-                        response,
-                        HookResponse::Continue | HookResponse::ContextPreparationDiagnostics { .. }
-                    );
+                    // A single request-only projection already has a durable
+                    // outcome in ModelRequestRecorded. Preserve intermediate
+                    // decisions when multiple handlers shape the same request.
+                    if !record
+                        && !matches!(
+                            response,
+                            HookResponse::Continue
+                                | HookResponse::ContextPreparationDiagnostics { .. }
+                        )
+                    {
+                        record = !(index == last
+                            && trace.steps.is_empty()
+                            && handler.projects_model_context()
+                            && request_projection(&trace.input.event, &response));
+                    }
                     trace.steps.push(HookStep {
                         invocation_id,
                         module_id: module_id.clone(),
@@ -300,6 +311,53 @@ impl ExecutionHooks for RuntimeHookChain {
         self.record_trace(&mut trace).await?;
         Ok(trace.output.expect("completed hook trace has an output"))
     }
+}
+
+// This is a recording policy, applied only after normal hook validation.
+// Only unchanged messages in original order and transient context insertions
+// qualify. Edits to instructions, user text, reasoning or tools retain the trace.
+fn request_projection(event: &HookEvent, response: &HookResponse) -> bool {
+    use crate::model_standard::{ContentPart, MessageRole, ModelOperation};
+    let (
+        HookEvent::BeforeModel {
+            origin: crate::contracts::ModelCallOrigin::Direct,
+            request,
+        },
+        HookResponse::ModelContext {
+            messages,
+            instructions,
+        },
+    ) = (event, response)
+    else {
+        return false;
+    };
+    if request.operation != ModelOperation::Complete || request.instructions != *instructions {
+        return false;
+    }
+    let mut original = request.messages.iter().peekable();
+    let mut inserted = false;
+    for message in messages {
+        if original.peek().is_some_and(|m| *m == message) {
+            original.next();
+            continue;
+        }
+        if !inserted
+            && message.role == MessageRole::User
+            && message.parts.len() == 1
+            && message
+                .parts
+                .iter()
+                .all(|part| matches!(part.payload, ContentPart::Context { .. }))
+            && !request.messages.iter().any(|m| m.id == message.id)
+        {
+            inserted = true;
+            continue;
+        }
+        if !original.any(|m| m == message) {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]

@@ -16,6 +16,7 @@ pub const HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE: &str =
     "hook.context_preparation_diagnostics.v1";
 pub const HOOK_SHARED_CONTEXT_MESSAGES_FEATURE: &str = "hook_shared_context_messages_v1";
 pub const HOOK_MODEL_INSTRUCTIONS_FEATURE: &str = "hook.model_instructions.v1";
+pub const HOOK_REQUEST_PROJECTION_FEATURE: &str = "hook.request_projection.v1";
 pub const HOOK_NO_CONVERSATION_FEATURE: &str = "hook.no_conversation.v1";
 pub const PROCESS_HOOK_INVOKE_METHOD: &str = "hook.invoke";
 
@@ -422,6 +423,12 @@ fn validate_model_context(
 
 #[async_trait]
 pub trait HookHandler: Send + Sync {
+    /// A successful context-only projection is recorded in the final model
+    /// request. Errors, child operations and full diagnostics keep the trace.
+    fn projects_model_context(&self) -> bool {
+        false
+    }
+
     fn needs_conversation(&self) -> bool {
         true
     }

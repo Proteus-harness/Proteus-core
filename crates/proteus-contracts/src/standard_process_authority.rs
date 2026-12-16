@@ -151,6 +151,7 @@ pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
             crate::contracts::HOOK_SHARED_CONTEXT_MESSAGES_FEATURE,
             crate::contracts::HOOK_MODEL_INSTRUCTIONS_FEATURE,
             crate::contracts::HOOK_NO_CONVERSATION_FEATURE,
+            crate::contracts::HOOK_REQUEST_PROJECTION_FEATURE,
         ],
         required_features: NO_PROTOCOL_FEATURES,
     },
@@ -342,6 +343,7 @@ mod tests {
                 crate::contracts::HOOK_SHARED_CONTEXT_MESSAGES_FEATURE,
                 crate::contracts::HOOK_MODEL_INSTRUCTIONS_FEATURE,
                 crate::contracts::HOOK_NO_CONVERSATION_FEATURE,
+                crate::contracts::HOOK_REQUEST_PROJECTION_FEATURE,
             ]
         );
         assert!(authority.required_features.is_empty());

@@ -595,3 +595,121 @@ async fn shared_subscriptions_keep_wildcard_empty_and_ordered_handlers_distinct(
         assert_eq!(calls.lock().unwrap().as_slice(), ["unlisted", "selected"]);
     }
 }
+
+#[tokio::test]
+async fn only_a_successful_single_request_projection_can_use_the_model_record() {
+    use crate::model_standard::{CanonicalMessage, ContentPart, MessageRole};
+    struct Projection {
+        enabled: bool,
+        fail: bool,
+        edit: bool,
+    }
+    #[async_trait]
+    impl HookHandler for Projection {
+        fn projects_model_context(&self) -> bool {
+            self.enabled
+        }
+        async fn invoke(
+            &self,
+            input: HookInput,
+            _: Arc<dyn crate::contracts::HookHost>,
+        ) -> Result<HookResponse> {
+            if self.fail {
+                anyhow::bail!("projection failed")
+            }
+            let HookEvent::BeforeModel { mut request, .. } = input.event else {
+                unreachable!()
+            };
+            request.messages.remove(0);
+            request.messages.push(CanonicalMessage::new(
+                MessageRole::User,
+                vec![ContentPart::Context {
+                    chunk: crate::domain::ContextChunk::new("test", "meter"),
+                }],
+            ));
+            if self.edit {
+                request.instructions.push(InstructionBlock::new(
+                    InstructionKind::Developer,
+                    "modified",
+                    1,
+                ));
+            }
+            Ok(HookResponse::ModelContext {
+                messages: request.messages,
+                instructions: request.instructions,
+            })
+        }
+    }
+    for (enabled, full, fail, edit, expected) in [
+        (true, false, false, false, 0),
+        (false, false, false, false, 1),
+        (true, true, false, false, 1),
+        (true, false, true, false, 1),
+        (true, false, false, true, 1),
+    ] {
+        let (mut chain, _) = chain(&[], CancellationToken::new());
+        let recorded = Arc::new(RecordedHooks::default());
+        chain.recorder = recorded.clone();
+        chain.full_trace = full;
+        chain.handlers = vec![(
+            "projection".into(),
+            Arc::new(Projection {
+                enabled,
+                fail,
+                edit,
+            }),
+        )];
+        let mut event = model_event();
+        let HookEvent::BeforeModel { request, .. } = &mut event else {
+            unreachable!()
+        };
+        request.messages = vec![
+            CanonicalMessage::text(MessageRole::User, "old"),
+            CanonicalMessage::text(MessageRole::User, "x".repeat(128 * 1024)),
+        ];
+        let keep = request.messages[1].clone();
+        let result = chain.apply(bound_input(&chain, event.clone())).await;
+        assert_eq!(result.is_err(), fail);
+        let traces = recorded.0.lock().unwrap();
+        assert_eq!(traces.len(), expected);
+        if let Some(trace) = traces.first() {
+            assert_eq!(trace.input.event, event);
+            assert_eq!(trace.output.as_ref(), result.as_ref().ok());
+        }
+        if let Ok(HookEvent::BeforeModel { request, .. }) = result {
+            assert_eq!(request.messages.len(), 2);
+            assert_eq!(request.messages[0], keep);
+            assert!(matches!(
+                request.messages[1].parts[0].payload,
+                ContentPart::Context { .. }
+            ));
+        }
+    }
+}
+
+#[test]
+fn projection_does_not_hide_edits_or_reordering() {
+    use crate::model_standard::{CanonicalMessage, MessageRole};
+    let mut event = model_event();
+    let HookEvent::BeforeModel { request, .. } = &mut event else {
+        unreachable!()
+    };
+    let a = CanonicalMessage::text(MessageRole::User, "question");
+    let b = CanonicalMessage::text(MessageRole::Assistant, "answer");
+    request.messages = vec![a.clone(), b.clone()];
+    let eligible = |messages| {
+        request_projection(
+            &event,
+            &HookResponse::ModelContext {
+                messages,
+                instructions: vec![],
+            },
+        )
+    };
+    assert!(eligible(vec![b.clone()]));
+    assert!(!eligible(vec![b, a]));
+    assert!(!eligible(vec![CanonicalMessage::text(
+        MessageRole::User,
+        "injected"
+    )]));
+}
