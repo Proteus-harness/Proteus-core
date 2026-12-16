@@ -402,6 +402,21 @@ async fn working_context_does_not_journal_a_second_copy_of_the_prompt() {
         .await
         .unwrap();
     runtime.run("probe ".repeat(128)).await.unwrap();
+    // Exercise the real two-marker projection as well as a fresh session.
+    let project = std::fs::read_dir(home.join("working-context"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let draft = project
+        .join(runtime.session_id().to_string())
+        .join("work/memory.json");
+    let mut memory: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&draft).unwrap()).unwrap();
+    memory["notes"] = json!("transient-projection-test-4242");
+    std::fs::write(&draft, serde_json::to_vec(&memory).unwrap()).unwrap();
+    runtime.run("probe with notes".into()).await.unwrap();
     let session = runtime.session_dir().unwrap().to_owned();
     drop(runtime);
     assert!(home.is_dir(), "working_context must have run");
@@ -413,7 +428,8 @@ async fn working_context_does_not_journal_a_second_copy_of_the_prompt() {
         projection
             .records
             .iter()
-            .any(|r| matches!(r.entry, JournalEntry::ModelRequestRecorded(_)))
+            .any(|r| matches!(&r.entry, JournalEntry::ModelRequestRecorded(model)
+                   if serde_json::to_string(&model.request).unwrap().contains("transient-projection-test-4242")))
     );
     let duplicated = projection.records.iter().any(|row| {
         matches!(&row.entry, JournalEntry::HookInvoked(hook)
