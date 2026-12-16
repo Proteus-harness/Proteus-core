@@ -176,8 +176,14 @@ async fn cold_turns_complete_while_the_initial_display_is_blocked() {
         assert_eq!(visible(&committed), expected);
         resume.send(()).unwrap();
         bounded(server.wait_for_display_refresh()).await.unwrap();
-        // An up-to-date repair may already have replaced the provisional window.
-        // Neither outcome may lose a completed turn or append the prefix twice.
+        // Even when a reader retains the old window, the newest ticket
+        // must eventually publish a complete view with both sends, once.
+        bounded(async {
+            while server.events.history_is_provisional() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
         let current = server.events.completed_history().unwrap();
         assert_eq!(visible(&current), expected);
         assert_eq!(server.runtime.history_len().await, 5);

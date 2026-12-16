@@ -417,11 +417,15 @@ impl AppServerHandle {
                 // A cache miss while the initial projection is pending would
                 // queue another complete scan behind it and block the next turn.
                 let provisional = server.events.settle_preview();
-                let history = if provisional.is_some() {
-                    drop(display);
-                    None
+                let (history, deferred) = if provisional.is_some() {
+                    (None, display)
                 } else {
-                    Some(completed_transcript_from_commit(server.runtime.clone(), display).await)
+                    (
+                        Some(
+                            completed_transcript_from_commit(server.runtime.clone(), display).await,
+                        ),
+                        None,
+                    )
                 };
                 let mut runs = server.runs.lock().await;
                 match history {
@@ -437,7 +441,7 @@ impl AppServerHandle {
                     None => {}
                 }
                 if let Some(ticket) = provisional {
-                    super::read_model::refresh_after_turn(&server, ticket);
+                    super::read_model::refresh_after_turn(&server, ticket, deferred);
                 }
                 if canceled_was_published {
                     server.events.drain_child_bindings();
@@ -463,6 +467,16 @@ impl AppServerHandle {
             }
         });
         Ok(SendDispatch::Started(rx))
+    }
+
+    /// Join a newer send only from a provisional display task. The run never
+    /// waits for this task. Its new ticket supersedes the older projection.
+    pub(super) async fn active_display_barrier(&self) -> Option<watch::Receiver<bool>> {
+        let runs = self.runs.lock().await;
+        runs.active
+            .as_ref()
+            .map(|run| run.settled.clone())
+            .or_else(|| runs.cleanup.clone())
     }
 
     pub(super) async fn usage_publication_pending(&self) -> bool {

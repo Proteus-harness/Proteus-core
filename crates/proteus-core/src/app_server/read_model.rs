@@ -276,11 +276,38 @@ pub(super) type DisplayRefresh =
 pub(super) fn refresh_after_turn(
     server: &AppServerHandle,
     ticket: std::sync::Weak<CompletedTranscript>,
+    mut committed: Option<crate::core::CommittedDisplay>,
 ) {
     let server = server.clone();
     tokio::spawn(async move {
+        // Don't retain multiple whole resume states behind a cold read.
+        if server
+            .display_refresh
+            .as_ref()
+            .is_some_and(|r| r.borrow().is_none())
+        {
+            committed = None;
+        }
         let _ = server.wait_for_display_refresh().await;
-        if ticket.strong_count() == 0 {
+        // Let an immediately following /send acquire its reservation. Never
+        // hold the display repair lock while waiting for a run to finish.
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        // Readers may still own an old window after the next turn superseded it.
+        let current = || {
+            server
+                .events
+                .completed_history_identity()
+                .is_some_and(|view| view.ptr_eq(&ticket))
+        };
+        while current()
+            && let Some(mut barrier) = server.active_display_barrier().await
+        {
+            committed = None;
+            if barrier.wait_for(|done| *done).await.is_err() {
+                break;
+            }
+        }
+        if !current() {
             return;
         }
         let Some(store) = server.runtime.session_store().cloned() else {
@@ -288,11 +315,12 @@ pub(super) fn refresh_after_turn(
         };
         #[cfg(unix)]
         let _repair = store.lock_display_repair().await;
-        if ticket.strong_count() == 0 {
+        if !current() {
             return;
         }
         let result =
-            tokio::task::spawn_blocking(move || project_completed_transcript(&store)).await;
+            tokio::task::spawn_blocking(move || project_committed_transcript(&store, committed))
+                .await;
         match result {
             Ok(Ok(history)) => {
                 let _ = server.events.refresh_idle_history(&ticket, history);
