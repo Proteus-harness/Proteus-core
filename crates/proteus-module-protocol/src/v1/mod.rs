@@ -1,4 +1,6 @@
 //! Strict wire v1 and, with the host feature, the process-component broker.
+#[doc(hidden)]
+pub mod history;
 
 #[cfg(feature = "host")]
 mod broker;

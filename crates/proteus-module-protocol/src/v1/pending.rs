@@ -53,6 +53,8 @@ pub(super) struct Cancellation {
 }
 
 pub(super) struct PendingInvocation {
+    pub read: Option<super::history::Read>,
+    pub history: Option<Arc<std::sync::Mutex<super::history::Base>>>,
     pub side_control: bool,
     pub invocation: InvocationRef,
     pub method: String,
@@ -99,6 +101,8 @@ pub(super) struct PendingCallback {
 }
 
 pub(super) struct WorkerGeneration {
+    pub stored: Option<super::history::Stored>,
+    pub history: Option<(FrameDispatch, super::history::Base)>,
     pub transport: ProcessTransport<NewlineJsonFraming>,
     pub pid: u32,
     pub manifest: proteus_kernel_contracts::process_module::ProcessComponentManifest,

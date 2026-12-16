@@ -20,7 +20,7 @@ use proteus_contracts::{record_store, standard_process_authority::process_contra
 use proteus_module_protocol::{
     ProcessContractAuthority, ProcessModuleRpcError, UnaryProcessFamily,
     v1::{
-        ComponentFrame, ComponentTransportConfig, WireDirection, parse_component_frame,
+        ComponentFrame, ComponentTransportConfig, WireDirection, history, parse_component_frame,
         parse_wire_id,
     },
 };
@@ -90,6 +90,7 @@ struct ActiveInvocation {
 }
 
 struct ModuleRuntime {
+    stored: Mutex<Option<history::Stored>>,
     component: ModuleExports,
     transport: Arc<ModuleTransport>,
     generation: u64,
@@ -362,10 +363,13 @@ fn serve_worker(
         protocol_version: PROCESS_COMPONENT_PROTOCOL_VERSION.to_owned(),
         component_id: binding.component_id.clone(),
         exports: manifests,
-        metadata: proteus_contracts::extension_metadata::ExtensionMetadata(BTreeMap::from([(
-            proteus_contracts::contracts::PROCESS_INVOCATION_BUDGET_METADATA.into(),
-            Value::Bool(true),
-        )])),
+        metadata: proteus_contracts::extension_metadata::ExtensionMetadata(BTreeMap::from([
+            (history::FEATURE.into(), Value::Bool(true)),
+            (
+                proteus_contracts::contracts::PROCESS_INVOCATION_BUDGET_METADATA.into(),
+                Value::Bool(true),
+            ),
+        ])),
     };
     let transport = Arc::new(ModuleTransport::new(
         initialize_wire_id.generation,
@@ -378,6 +382,7 @@ fn serve_worker(
     ))?;
 
     let runtime = Arc::new(ModuleRuntime {
+        stored: Mutex::new(None),
         component: ModuleExports {
             component_id: binding.component_id,
             exports,
@@ -390,10 +395,11 @@ fn serve_worker(
     // EOF and every `?` failure must release cooperative work and callbacks,
     // including when this library is embedded rather than the process exiting.
     let _shutdown = RuntimeShutdown(Arc::clone(&runtime));
+    let mut history = None;
     while let Some(value) = reader.read()? {
         match parse_component_frame(value)? {
             ComponentFrame::Request { id, method, params } => {
-                runtime.start_invocation(id, method, params)?;
+                runtime.start_invocation(id, method, params, &mut history)?;
             }
             ComponentFrame::Notification { method, params } => runtime.cancel(method, params)?,
             ComponentFrame::Response { id, result } => {
@@ -423,13 +429,26 @@ impl ModuleRuntime {
         request_id: String,
         method: String,
         params: Value,
+        previous: &mut Option<history::Base>,
     ) -> Result<()> {
         if method == PROCESS_COMPONENT_INITIALIZE_METHOD {
             bail!("invalid component invocation method {method:?}");
         }
         self.validate_invocation_id(&request_id)?;
-        let call: ProcessComponentInvocation = serde_json::from_value(params)
+        let mut call: ProcessComponentInvocation = serde_json::from_value(params)
             .context("invalid process component invocation params")?;
+        // Read order, not thread scheduling or completion order, defines the
+        // next base. This also covers a subsequent capacity rejection.
+        let history = history::Base::receive(
+            previous.as_ref(),
+            &request_id,
+            &call.export,
+            &method,
+            &mut call.params,
+        )?;
+        if let Some(base) = &history {
+            *previous = Some(base.clone());
+        }
         let cancellation = Arc::new(AtomicBool::new(false));
         {
             let mut active = self
@@ -472,6 +491,7 @@ impl ModuleRuntime {
             .spawn(move || {
                 runtime.execute_invocation(
                     invocation_id_for_thread,
+                    history,
                     method,
                     call,
                     cancellation,
@@ -497,17 +517,32 @@ impl ModuleRuntime {
     fn execute_invocation(
         self: Arc<Self>,
         invocation_id: String,
+        history: Option<history::Base>,
         method: String,
-        call: ProcessComponentInvocation,
+        mut call: ProcessComponentInvocation,
         cancellation: Arc<AtomicBool>,
         deadline: Option<Instant>,
     ) {
-        let bridge = HostBridge::new(
+        let mut bridge = HostBridge::new(
             Arc::clone(&self.transport),
             invocation_id.clone(),
             Arc::clone(&cancellation),
             deadline,
         );
+        if call.export.slot == "workflow" {
+            bridge.history = history.clone().map(|base| Arc::new(Mutex::new(base)));
+        }
+        let read = if call.export.slot == "session_storage" {
+            history::Read::negotiate(
+                self.stored.lock().unwrap().as_ref(),
+                &call.export,
+                &method,
+                &mut call.params,
+                false,
+            )
+        } else {
+            None
+        };
         let result = self.component.dispatch(call, &method, &bridge);
         let response = if cancellation.load(Ordering::SeqCst) {
             rpc_error(
@@ -516,7 +551,18 @@ impl ModuleRuntime {
             )
         } else {
             match result {
-                Ok(result) => rpc_success(&invocation_id, result),
+                Ok(mut result) => {
+                    if let Some(base) = &history {
+                        base.hook_reply(&mut result, true)
+                            .expect("encoding existing JSON");
+                    }
+                    if let Some(read) = read
+                        && let Some(stored) = read.send(&invocation_id, &mut result)
+                    {
+                        *self.stored.lock().unwrap() = Some(stored);
+                    }
+                    rpc_success(&invocation_id, result)
+                }
                 Err(error) => rpc_error(&invocation_id, terminal_error(&error)),
             }
         };

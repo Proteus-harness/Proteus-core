@@ -252,6 +252,8 @@ impl LoopState {
         };
         let pid = transport.pid();
         self.worker = Some(WorkerGeneration {
+            stored: None,
+            history: None,
             transport,
             pid,
             manifest,
@@ -443,6 +445,8 @@ impl LoopState {
             pid,
         };
         let pending = PendingInvocation {
+            read: None,
+            history: None,
             side_control,
             invocation,
             method: request.method,
@@ -519,6 +523,39 @@ impl LoopState {
                 .and_then(serde_json::Value::as_bool)
                 == Some(true)
         });
+        let history = self.worker.as_ref().and_then(|worker| {
+            if worker
+                .manifest
+                .metadata
+                .0
+                .get(super::history::FEATURE)?
+                .as_bool()
+                != Some(true)
+            {
+                return None;
+            }
+            pending.read = super::history::Read::negotiate(
+                worker.stored.as_ref(),
+                &pending.invocation.target,
+                &pending.method,
+                params,
+                true,
+            );
+            // An unclaimed frame can still be withdrawn. Never build a delta
+            // on it, even if it has already been admitted by the broker.
+            let previous = worker
+                .history
+                .as_ref()
+                .filter(|(dispatch, _)| dispatch.is_started())
+                .map(|(_, base)| base);
+            super::history::Base::send(
+                previous,
+                id,
+                &pending.invocation.target,
+                &pending.method,
+                params,
+            )
+        });
         let frame = match wire::invocation_request(
             id,
             &pending.method,
@@ -572,6 +609,12 @@ impl LoopState {
                 return;
             }
         };
+        if let Some(base) = history {
+            if matches!(pending.invocation.target.slot.as_str(), "workflow" | "hook") {
+                pending.history = Some(std::sync::Arc::new(std::sync::Mutex::new(base.clone())));
+            }
+            self.worker.as_mut().unwrap().history = Some((dispatch.clone(), base));
+        }
         pending.dispatch = Dispatch::Active(dispatch);
         if pending.is_root() {
             self.active_roots += 1;

@@ -31,6 +31,7 @@ use crate::transport::ModuleTransport;
 
 #[derive(Clone)]
 pub struct HostBridge {
+    pub(crate) history: Option<Arc<std::sync::Mutex<proteus_module_protocol::v1::history::Base>>>,
     transport: Arc<ModuleTransport>,
     invocation_id: String,
     canceled: Arc<AtomicBool>,
@@ -45,6 +46,7 @@ impl HostBridge {
         deadline: Option<Instant>,
     ) -> Self {
         Self {
+            history: None,
             transport,
             invocation_id,
             canceled,
@@ -59,9 +61,23 @@ impl HostBridge {
                 .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
-    fn call(&self, method: &str, params: Value) -> anyhow::Result<Value> {
-        self.transport
-            .call_host(&self.invocation_id, method, params)
+    fn call(&self, method: &str, mut params: Value) -> anyhow::Result<Value> {
+        // Never block an independent callback on a pending RPC. Only a
+        // single in-flight exchange can advance this invocation's base.
+        let Some(mut base) = self.history.as_ref().and_then(|b| b.try_lock().ok()) else {
+            return self
+                .transport
+                .call_host(&self.invocation_id, method, params);
+        };
+        let next = base.begin(method, &mut params, true)?;
+        let mut result = self
+            .transport
+            .call_host(&self.invocation_id, method, params)?;
+        if let Some(next) = next {
+            next.finish(&mut result, false)?;
+            *base = next;
+        }
+        Ok(result)
     }
 }
 

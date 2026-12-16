@@ -1,0 +1,456 @@
+//! Negotiated framing for repeated arrays of messages. Only the transport sees
+//! these references. A module still receives exactly the original JSON input.
+use anyhow::{Context, Result, ensure};
+use proteus_kernel_contracts::process_module::ProcessComponentExportRef;
+use serde::Deserialize;
+use serde_json::Value;
+use std::sync::Arc;
+
+pub const FEATURE: &str = "proteus/history_delta_v1";
+const MIN_BYTES: usize = 64 * 1024;
+const MAX_BYTES: usize = 32 * 1024 * 1024;
+
+// One base per worker generation. Workflow callbacks pin only their own input,
+// even if another invocation has since replaced the worker's current base.
+#[derive(Clone)]
+pub struct Base {
+    id: String,
+    export: ProcessComponentExportRef,
+    messages: Arc<[Arc<Value>]>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Delta {
+    history_base: String,
+    // [destination offset, source offset, length], ordered in both arrays.
+    spans: Vec<[usize; 3]>,
+    added: Vec<Value>,
+}
+
+fn path(slot: &str, method: &str, params: &Value) -> Option<&'static str> {
+    match (slot, method) {
+        ("workflow", "run") => Some("/history"),
+        ("model", "stream") => Some("/request/messages"),
+        ("session_storage", "execute")
+            if params["operation"] == "commit"
+                && params.pointer("/commit/entry/kind")?.as_str()? == "hook_invoked"
+                && params
+                    .pointer("/commit/entry/payload/input/event/event")?
+                    .as_str()?
+                    == "before_model" =>
+        {
+            Some("/commit/entry/payload/input/event/request/messages")
+        }
+        ("hook", "hook.invoke") => match params.pointer("/event/event")?.as_str()? {
+            "before_context" => Some("/event/input/messages"),
+            "before_model" => Some("/event/request/messages"),
+            "turn_started" => Some("/event/history"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// Limit retained strings and JSON nodes, including object allocation overhead.
+// Walk the tree without serializing the history merely to measure its size.
+fn weight(v: &Value) -> usize {
+    32usize
+        + match v {
+            Value::String(s) => s.len(),
+            Value::Array(a) => a.iter().map(weight).sum(),
+            Value::Object(o) => o.iter().map(|(k, v)| 96 + k.len() + weight(v)).sum(),
+            _ => 0,
+        }
+}
+
+impl Base {
+    fn capture(
+        id: &str,
+        export: &ProcessComponentExportRef,
+        items: &[Value],
+        previous: Option<&Self>,
+        spans: &[[usize; 3]],
+    ) -> Self {
+        // Reuse the immutable rows, including when an older callback is
+        // in flight. Only new or changed rows need to be copied into the cache.
+        let mut rows = Vec::with_capacity(items.len());
+        let mut cursor = 0;
+        if let Some(base) = previous {
+            for &[at, start, n] in spans {
+                rows.extend(items[cursor..at].iter().cloned().map(Arc::new));
+                rows.extend_from_slice(&base.messages[start..start + n]);
+                cursor = at + n;
+            }
+        }
+        rows.extend(items[cursor..].iter().cloned().map(Arc::new));
+        Self {
+            id: id.to_owned(),
+            export: export.clone(),
+            messages: rows.into(),
+        }
+    }
+
+    /// Called in writer admission order. Only publish this candidate if the
+    /// frame is queued, and only reference it once the writer has claimed it.
+    pub fn send(
+        previous: Option<&Self>,
+        id: &str,
+        export: &ProcessComponentExportRef,
+        method: &str,
+        params: &mut Value,
+    ) -> Option<Self> {
+        let ptr = path(&export.slot, method, params)?;
+        let value = params.pointer_mut(ptr)?;
+        let next = Self::send_items(previous, id, export, value)?;
+        next.hook_trace(params, true)
+            .expect("encoding existing JSON");
+        Some(next)
+    }
+
+    fn send_items(
+        previous: Option<&Self>,
+        id: &str,
+        export: &ProcessComponentExportRef,
+        value: &mut Value,
+    ) -> Option<Self> {
+        let items = value.as_array()?;
+        // A short new run can grow into a long sequence of tool calls.
+        let minimum = if export.slot == "workflow" {
+            0
+        } else {
+            MIN_BYTES
+        };
+        if !(minimum..=MAX_BYTES).contains(&weight(value)) {
+            return None;
+        }
+        let previous = previous.filter(|b| b.export == *export);
+        let spans = previous.map(|b| b.matching(items)).unwrap_or_default();
+        let next = Self::capture(id, export, items, previous, &spans);
+        if let Some(base) = previous {
+            base.compact(value, &spans);
+        }
+        // A seed is explicit: a new SDK connected to an old host must never
+        // start emitting callback references on its own.
+        if value.is_array() {
+            let items = value.take();
+            *value = Value::Object(serde_json::Map::from_iter([("history_seed".into(), items)]));
+        }
+        Some(next)
+    }
+
+    /// Decode on the reader thread, before concurrent invocation dispatch.
+    pub fn receive(
+        previous: Option<&Self>,
+        id: &str,
+        export: &ProcessComponentExportRef,
+        method: &str,
+        params: &mut Value,
+    ) -> Result<Option<Self>> {
+        let Some(ptr) = path(&export.slot, method, params) else {
+            return Ok(None);
+        };
+        let Some(value) = params.pointer_mut(ptr).filter(|v| v.is_object()) else {
+            return Ok(None);
+        };
+        let base = Self::receive_items(previous, id, export, value)?;
+        base.hook_trace(params, false)?;
+        Ok(Some(base))
+    }
+
+    fn receive_items(
+        previous: Option<&Self>,
+        id: &str,
+        export: &ProcessComponentExportRef,
+        value: &mut Value,
+    ) -> Result<Self> {
+        let spans = if let Some(items) = value.get_mut("history_seed") {
+            let items = items.take();
+            ensure!(
+                value.as_object().unwrap().len() == 1,
+                "invalid history seed"
+            );
+            *value = items;
+            vec![]
+        } else {
+            previous
+                .filter(|b| b.export == *export)
+                .context("missing history base for export")?
+                .expand(value)?
+        };
+        ensure!(
+            weight(value) <= MAX_BYTES,
+            "history base exceeds retention budget"
+        );
+        Ok(Self::capture(
+            id,
+            export,
+            value.as_array().context("invalid history array")?,
+            previous,
+            &spans,
+        ))
+    }
+
+    // IDs only locate candidate rows. A change to content, tools, attachments
+    // or metadata with the same identity must still be sent in full.
+    fn matching(&self, items: &[Value]) -> Vec<[usize; 3]> {
+        let index: std::collections::HashMap<_, _> = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| Some((m.get("id")?.as_str()?, i)))
+            .collect();
+        let mut spans: Vec<[usize; 3]> = vec![];
+        let mut cursor = 0;
+        for (i, item) in items.iter().enumerate() {
+            let start = item
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|k| index.get(k))
+                .copied()
+                .unwrap_or(i);
+            if start < cursor || self.messages.get(start).map(AsRef::as_ref) != Some(item) {
+                continue;
+            }
+            if let Some([at, src, n]) = spans.last_mut()
+                && *at + *n == i
+                && *src + *n == start
+            {
+                *n += 1;
+            } else {
+                spans.push([i, start, 1]);
+            }
+            cursor = start + 1;
+        }
+        spans
+    }
+
+    fn compact(&self, value: &mut Value, spans: &[[usize; 3]]) {
+        if spans.is_empty() {
+            return;
+        }
+        let mut items = std::mem::take(value.as_array_mut().unwrap()).into_iter();
+        let mut added = Vec::new();
+        let mut cursor = 0;
+        for &[at, _, n] in spans {
+            added.extend(items.by_ref().take(at - cursor));
+            items.nth(n - 1);
+            cursor = at + n;
+        }
+        added.extend(items);
+        *value = serde_json::json!({"history_base":self.id,"spans":spans});
+        value["added"] = Value::Array(added);
+    }
+
+    fn expand(&self, value: &mut Value) -> Result<Vec<[usize; 3]>> {
+        if value.is_array() {
+            return Ok(vec![]);
+        }
+        let delta: Delta = serde_json::from_value(value.take())?;
+        ensure!(
+            delta.history_base == self.id && !delta.spans.is_empty(),
+            "wrong history base"
+        );
+        let mut messages = Vec::new();
+        let mut cursor = 0;
+        let mut added = delta.added.into_iter();
+        for &[at, start, n] in &delta.spans {
+            ensure!(
+                start >= cursor
+                    && n > 0
+                    && at >= messages.len()
+                    && at - messages.len() <= added.len(),
+                "invalid history span"
+            );
+            let shared = self
+                .messages
+                .get(start..)
+                .and_then(|m| m.get(..n))
+                .context("invalid history range")?;
+            messages.extend(added.by_ref().take(at - messages.len()));
+            messages.extend(shared.iter().map(|m| m.as_ref().clone()));
+            cursor = start + n;
+        }
+        messages.extend(added);
+        *value = Value::Array(messages);
+        Ok(delta.spans)
+    }
+
+    fn related(&self, value: &mut Value, encode: bool) -> Result<()> {
+        if encode {
+            if let Some(items) = value.as_array() {
+                self.compact(value, &self.matching(items));
+            }
+        } else {
+            self.expand(value)?;
+        }
+        Ok(())
+    }
+
+    // A before-model trace records the original input, each accepted rewrite
+    // and the final result. Reuse identical rows within this exact commit.
+    fn hook_trace(&self, params: &mut Value, encode: bool) -> Result<()> {
+        if self.export.slot != "session_storage" {
+            return Ok(());
+        }
+        if let Some(steps) = params
+            .pointer_mut("/commit/entry/payload/steps")
+            .and_then(Value::as_array_mut)
+        {
+            for step in steps {
+                if let Some(items) = step.pointer_mut("/outcome/response/messages") {
+                    self.related(items, encode)?;
+                }
+            }
+        }
+        if let Some(items) = params.pointer_mut("/commit/entry/payload/output/request/messages") {
+            self.related(items, encode)?;
+        }
+        Ok(())
+    }
+
+    pub fn hook_reply(&self, result: &mut Value, encode: bool) -> Result<()> {
+        if self.export.slot == "hook"
+            && let Some(items) = result.pointer_mut("/result/messages")
+        {
+            self.related(items, encode)?;
+        }
+        Ok(())
+    }
+
+    // The first user message of a long run may have been tiny. Advance the
+    // callback base on each successful preparation, so previous tool results
+    // do not get sent again until the next user turn.
+    pub fn begin(&self, method: &str, params: &mut Value, encode: bool) -> Result<Option<Self>> {
+        if method != "host.context.prepare" {
+            self.callback(method, false, params, encode)?;
+            return Ok(None);
+        }
+        let Some(items) = params.pointer_mut("/input/messages") else {
+            return Ok(None);
+        };
+        let (root, seq) = self.id.split_once('/').unwrap_or((&self.id, "0"));
+        let id = format!(
+            "{root}/{}",
+            seq.parse::<u64>()?
+                .checked_add(1)
+                .context("history step overflow")?
+        );
+        if encode {
+            Ok(Self::send_items(Some(self), &id, &self.export, items))
+        } else if items.is_object() {
+            Self::receive_items(Some(self), &id, &self.export, items).map(Some)
+        } else {
+            // Plain, concurrent calls do not participate in the rolling base.
+            Ok(None)
+        }
+    }
+
+    pub fn finish(&self, result: &mut Value, encode: bool) -> Result<()> {
+        self.callback("host.context.prepare", true, result, encode)
+    }
+
+    fn callback(
+        &self,
+        method: &str,
+        response: bool,
+        params: &mut Value,
+        encode: bool,
+    ) -> Result<()> {
+        if self.export.slot != "workflow" {
+            return Ok(());
+        }
+        let ptr = match (method, response) {
+            ("host.context.prepare", false) => "/input/messages",
+            ("host.context.prepare", true) => "/output/messages",
+            ("host.model.stream.start" | "host.model.complete", false) => "/request/messages",
+            _ => return Ok(()),
+        };
+        if let Some(value) = params.pointer_mut(ptr) {
+            self.related(value, encode)?;
+        }
+        Ok(())
+    }
+}
+
+// Storage answers can complete out of order. The host explicitly names the
+// reply it still has; a miss is a full response, never a second storage call.
+const REPLY: &str = "history_reply_v1";
+
+#[derive(Clone)]
+pub struct Stored {
+    session: Value,
+    base: Base,
+}
+
+pub struct Read {
+    session: Value,
+    export: ProcessComponentExportRef,
+    path: &'static str,
+    base: Option<Base>,
+}
+
+impl Read {
+    pub fn negotiate(
+        cache: Option<&Stored>,
+        export: &ProcessComponentExportRef,
+        method: &str,
+        params: &mut Value,
+        host: bool,
+    ) -> Option<Self> {
+        if export.slot != "session_storage" || method != "execute" {
+            return None;
+        }
+        let path = match params.get("operation")?.as_str()? {
+            "resume" => "/state/conversation/messages",
+            "read_committed_turn" => "/state/messages",
+            _ => return None,
+        };
+        let session = params.pointer("/lease/session")?.clone();
+        let base = cache
+            .filter(|s| s.session == session && s.base.export == *export)
+            .map(|s| s.base.clone());
+        let map = params.as_object_mut()?;
+        let base = if host {
+            map.insert(
+                REPLY.into(),
+                base.as_ref()
+                    .map(|s| Value::String(s.id.clone()))
+                    .unwrap_or_default(),
+            );
+            base
+        } else {
+            let requested = map.remove(REPLY)?;
+            base.filter(|s| Some(s.id.as_str()) == requested.as_str())
+        };
+        Some(Self {
+            session,
+            export: export.clone(),
+            path,
+            base,
+        })
+    }
+
+    pub fn send(&self, id: &str, result: &mut Value) -> Option<Stored> {
+        let value = result.pointer_mut(self.path)?;
+        let base = Base::send_items(self.base.as_ref(), id, &self.export, value)?;
+        Some(Stored {
+            session: self.session.clone(),
+            base,
+        })
+    }
+
+    pub fn receive(&self, id: &str, result: &mut Value) -> Result<Option<Stored>> {
+        let Some(value) = result.pointer_mut(self.path).filter(|v| v.is_object()) else {
+            return Ok(None);
+        };
+        let base = Base::receive_items(self.base.as_ref(), id, &self.export, value)?;
+        Ok(Some(Stored {
+            session: self.session.clone(),
+            base,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests;

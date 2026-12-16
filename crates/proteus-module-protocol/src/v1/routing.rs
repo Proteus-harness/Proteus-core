@@ -37,7 +37,7 @@ impl LoopState {
         }
     }
 
-    fn handle_response(&mut self, id: String, result: Result<Value, ProcessModuleRpcError>) {
+    fn handle_response(&mut self, id: String, mut result: Result<Value, ProcessModuleRpcError>) {
         let wire_id = match parse_wire_id(&id) {
             Ok(wire_id) => wire_id,
             Err(error) => {
@@ -71,6 +71,27 @@ impl LoopState {
                 "invocation {id} returned terminal response with live callbacks"
             ));
             return;
+        }
+        if pending.invocation.target.slot == "hook"
+            && let (Some(history), Ok(value)) = (&pending.history, &mut result)
+        {
+            let reply = history.lock().unwrap().hook_reply(value, false);
+            if let Err(error) = reply {
+                self.protocol_failure(format!("invalid hook history: {error}"));
+                return;
+            }
+        }
+        if let (Some(read), Ok(value)) = (&pending.read, &mut result) {
+            match read.receive(&id, value) {
+                Ok(Some(stored)) => {
+                    self.worker.as_mut().expect("live worker").stored = Some(stored)
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.protocol_failure(format!("invalid history reply: {error}"));
+                    return;
+                }
+            }
         }
         let terminal = pending.terminal_from_response(result);
         self.finish(&id, terminal);
@@ -208,7 +229,8 @@ impl LoopState {
             return;
         };
         let dispatcher = Arc::clone(&parent.dispatcher);
-        let request = ComponentHostRequest {
+        let history = parent.history.clone();
+        let mut request = ComponentHostRequest {
             invocation: parent.invocation.clone(),
             method,
             params: callback_params.params,
@@ -217,7 +239,22 @@ impl LoopState {
         let callback_id = id.clone();
         let control_tx = self.control_tx.clone();
         let task = executor.spawn(async move {
-            let result = dispatcher.dispatch(request).await;
+            let result = if let Some(history) = history {
+                let base = history.lock().unwrap().clone();
+                match base.begin(&request.method, &mut request.params, false) {
+                    Ok(next) => dispatcher.dispatch(request).await.and_then(|mut value| {
+                        if let Some(next) = next {
+                            next.finish(&mut value, true)
+                                .map_err(|e| ProcessModuleRpcError::new(-32603, e.to_string()))?;
+                            *history.lock().unwrap() = next;
+                        }
+                        Ok(value)
+                    }),
+                    Err(e) => Err(ProcessModuleRpcError::new(-32602, e.to_string())),
+                }
+            } else {
+                dispatcher.dispatch(request).await
+            };
             let command = ControlCommand::CallbackComplete {
                 generation,
                 callback_id,
