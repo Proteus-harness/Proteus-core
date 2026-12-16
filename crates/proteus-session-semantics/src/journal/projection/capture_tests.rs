@@ -135,6 +135,79 @@ impl Fixture {
 }
 
 #[test]
+fn checkpoint_suffix_preserves_captured_history_and_rebases_pending_results() {
+    let mut fixture = Fixture::new();
+    let prefix_len = fixture.state.history.len();
+    fixture.apply(JournalEntry::ToolResultRecorded(ToolResultRecorded {
+        result: ToolResult::ok("first".into(), "already captured"),
+    }));
+    assert_eq!(fixture.state.explicit_history_prefix_len(), prefix_len);
+    let staged = serde_json::to_value(&fixture.state).unwrap();
+    let restored = serde_json::from_value::<JournalValidationState>(staged.clone()).unwrap();
+    assert_eq!(restored.explicit_history_prefix_len(), prefix_len);
+    let mut old_checkpoint = staged;
+    old_checkpoint
+        .as_object_mut()
+        .unwrap()
+        .remove("explicit_history_prefix_len");
+    let restored = serde_json::from_value::<JournalValidationState>(old_checkpoint).unwrap();
+    assert_eq!(restored.explicit_history_prefix_len(), 0);
+    let added = WorkflowToolResultBinding::new(ToolCall::new("third", "probe", json!({})));
+    let assistant = CanonicalMessage::new(
+        MessageRole::Assistant,
+        vec![ContentPart::ToolCall {
+            call: added.execution_call.clone(),
+        }],
+    );
+    let mut messages = fixture.state.history.to_vec();
+    messages.push(assistant);
+    let previous_revision = fixture.state.history_revision;
+    let mut checkpoint = HistoryMutated {
+        previous_revision,
+        new_revision: previous_revision + 1,
+        mutation: HistoryMutationKind::Checkpoint,
+        messages,
+        compaction: None,
+        tool_results: vec![fixture.bindings[1].clone(), added],
+    };
+    let full = fixture.record(JournalEntry::HistoryMutated(checkpoint.clone()));
+    let mut expected = fixture.state.clone();
+    expected.apply(&full).unwrap();
+
+    checkpoint.mutation = HistoryMutationKind::CheckpointSuffix { prefix_len };
+    checkpoint.messages.drain(..prefix_len);
+    let mut malformed = checkpoint.clone();
+    malformed.messages.remove(0);
+    let missing_result = fixture.record(JournalEntry::HistoryMutated(malformed));
+    assert!(fixture.state.clone().apply(&missing_result).is_err());
+    let mut elided = checkpoint.clone();
+    elided.mutation = HistoryMutationKind::CheckpointSuffix {
+        prefix_len: prefix_len + 1,
+    };
+    elided.messages.remove(0);
+    let elided_result = fixture.record(JournalEntry::HistoryMutated(elided));
+    assert!(fixture.state.clone().apply(&elided_result).is_err());
+
+    let mut suffix = fixture.record(JournalEntry::HistoryMutated(checkpoint));
+    suffix.record_id = full.record_id;
+    fixture.state.apply(&suffix).unwrap();
+    assert_eq!(fixture.state.history, expected.history);
+    assert_eq!(fixture.state.history_revision, expected.history_revision);
+    assert_eq!(
+        fixture.state.explicit_history_prefix_len(),
+        fixture.state.history.len()
+    );
+
+    let pending = fixture.record(JournalEntry::ToolResultRecorded(ToolResultRecorded {
+        result: ToolResult::ok("second".into(), "accepted after checkpoint"),
+    }));
+    fixture.state.apply(&pending).unwrap();
+    expected.apply(&pending).unwrap();
+    assert_eq!(fixture.state.history, expected.history);
+    assert_eq!(fixture.state.history_revision, expected.history_revision);
+}
+
+#[test]
 fn capture_reports_the_inserted_index_not_the_last_message() {
     let fixture = Fixture::new();
     let mut capture = fixture.state.capture.as_ref().clone();

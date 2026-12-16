@@ -131,6 +131,83 @@ async fn long_plain_checkpoints_commit_only_the_new_messages_and_replay_exactly(
 }
 
 #[tokio::test]
+async fn bound_checkpoints_write_only_the_following_rows_and_replay_exactly() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config_path = workspace.path().join("config.toml");
+    let mut config = preparation_probe_config();
+    config.modules.session_storage = Some("conversation".into());
+    config.components.remove("test-session-storage");
+    config.components.insert(
+        "checkpoint-storage".into(),
+        serde_json::from_value(json!({
+            "command": std::env::var("PROTEUS_TEST_SESSION_STORAGE_MODULE").unwrap(),
+            "exports": {"session_storage": {"conversation": {}}}
+        }))
+        .unwrap(),
+    );
+    let runtime = AgentRuntime::builder(config.clone(), workspace.path().into())
+        .with_config_path(Some(config_path.as_path()))
+        .build_async()
+        .await
+        .unwrap();
+    runtime.run("large_seed".into()).await.unwrap();
+    let session = runtime.session_dir().unwrap().to_owned();
+    drop(runtime);
+    let runtime = AgentRuntime::builder(config.clone(), workspace.path().into())
+        .with_config_path(Some(config_path.as_path()))
+        .resume_from_session_dir(&session, proteus_contracts::domain::new_thread_id())
+        .unwrap()
+        .build_async()
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime.run("bound_tools".into()).await.unwrap().text,
+        "accepted"
+    );
+    let expected = runtime.history().await.unwrap();
+    drop(runtime);
+
+    let service =
+        proteus_core::core::configured_session_storage(&config, workspace.path()).unwrap();
+    assert!(service.supports_checkpoint_suffix());
+    let store = SessionStore::open(service, session).unwrap();
+    let projection = store.load_projection().unwrap();
+    assert_eq!(projection.history, expected);
+    let suffixes: Vec<_> = projection
+        .records
+        .iter()
+        .filter_map(|record| {
+            let JournalEntry::HistoryMutated(mutation) = &record.entry else {
+                return None;
+            };
+            let HistoryMutationKind::CheckpointSuffix { prefix_len } = mutation.mutation else {
+                return None;
+            };
+            Some((
+                prefix_len,
+                mutation.messages.as_slice(),
+                mutation.tool_results.len(),
+            ))
+        })
+        .collect();
+    let [first, second, terminal] = suffixes.as_slice() else {
+        panic!("expected a checkpoint suffix before each tool call and after both results");
+    };
+    assert!(first.0 >= 40);
+    assert_eq!((first.1.len(), first.2), (1, 1));
+    assert_eq!(first.1, &expected[first.0..first.0 + 1]);
+    assert_eq!((second.0, second.1.len(), second.2), (first.0 + 1, 2, 1));
+    assert_eq!(
+        (terminal.0, terminal.1.len(), terminal.2),
+        (second.0 + 2, 2, 0)
+    );
+    for suffix in [second, terminal] {
+        assert_eq!(suffix.1[0].role, MessageRole::Tool);
+        assert_eq!(suffix.1, &expected[suffix.0..suffix.0 + 2]);
+    }
+}
+
+#[tokio::test]
 async fn terminal_repeat_preserves_revision_until_history_changes() {
     let workspace = tempfile::tempdir().unwrap();
     let config_path = workspace.path().join("config.toml");

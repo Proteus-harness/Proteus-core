@@ -20,8 +20,7 @@ impl UsageProjection {
         match &record.entry {
             JournalEntry::TurnOpened(_) => self.latest_turn_id = record.turn_id,
             JournalEntry::ModelRequestRecorded(model) => {
-                self.pending.insert(model.exchange_id, self.requests.len());
-                self.requests.push(ModelRequestUsage {
+                self.record_request(ModelRequestUsage {
                     exchange_id: model.exchange_id,
                     turn_id: record.turn_id,
                     model: model.request.model.clone(),
@@ -35,6 +34,23 @@ impl UsageProjection {
                     tool_count: model.request.tools.len(),
                     reasoning_effort: model.request.reasoning.effort.clone(),
                     max_output_tokens: model.request.limits.max_output_tokens,
+                });
+            }
+            JournalEntry::ModelRequestSummaryRecorded(model) => {
+                self.record_request(ModelRequestUsage {
+                    exchange_id: model.exchange_id,
+                    turn_id: record.turn_id,
+                    model: model.model.clone(),
+                    origin: model.origin,
+                    started_at_ms: record.timestamp_ms,
+                    finished_at_ms: None,
+                    status: ModelUsageStatus::Unfinished,
+                    finish_reason: None,
+                    usage: None,
+                    message_count: model.message_count,
+                    tool_count: model.tool_count,
+                    reasoning_effort: model.reasoning.effort.clone(),
+                    max_output_tokens: model.limits.max_output_tokens,
                 });
             }
             JournalEntry::ModelResponseRecorded(model) => {
@@ -69,6 +85,12 @@ impl UsageProjection {
             _ => return,
         }
         self.revision = record.session_seq;
+    }
+
+    fn record_request(&mut self, request: ModelRequestUsage) {
+        self.pending
+            .insert(request.exchange_id, self.requests.len());
+        self.requests.push(request);
     }
 
     /// Finalize a temporary fold without duplicating its requests. Drop any

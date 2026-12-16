@@ -340,11 +340,6 @@ impl AppServerHandle {
             if let Some(mut previous_cleanup) = previous_cleanup {
                 let _ = previous_cleanup.wait_for(|done| *done).await;
             }
-            // Cache publication authenticates its source against the journal.
-            // Let the existing refresh publish its verified base before this
-            // run appends to that source. Execution still validates independently
-            // if display recovery failed.
-            let _ = server.wait_for_display_refresh().await;
             let capture_display = server.events.projects_transcript();
             // Keep the runtime reservation until its terminal state has been
             // published. The next user message can then be echoed immediately.
@@ -398,6 +393,13 @@ impl AppServerHandle {
             }
             #[cfg(test)]
             let pause = runs.pause_display_cleanup.take();
+            // Only the HTTP registry owns an idle deadline. Reuse the
+            // admitted session between consecutive messages until that deadline.
+            let keep_warm = result.is_ok()
+                && runs
+                    .worker_idle_since
+                    .as_ref()
+                    .is_some_and(|sender| sender.receiver_count() != 0);
             drop(runs);
 
             let snapshot = if capture_display {
@@ -405,12 +407,19 @@ impl AppServerHandle {
                 if let Some(pause) = pause {
                     let _ = pause.await;
                 }
-                let display = server.runtime.finish_run_display().await;
-                let history =
-                    completed_transcript_from_commit(server.runtime.clone(), display).await;
+                let display = server.runtime.finish_run_display(keep_warm).await;
+                // A cache miss while the initial projection is pending would
+                // queue another complete scan behind it and block the next turn.
+                let provisional = server.events.settle_preview();
+                let history = if provisional.is_some() {
+                    drop(display);
+                    None
+                } else {
+                    Some(completed_transcript_from_commit(server.runtime.clone(), display).await)
+                };
                 let mut runs = server.runs.lock().await;
                 match history {
-                    Err(error) if canceled_was_published => {
+                    Some(Err(error)) if canceled_was_published => {
                         // A later refresh can replace the readable prefix and live rows.
                         let _ = server.events.send(AppServerEvent::Error {
                             message: format!(
@@ -418,7 +427,11 @@ impl AppServerHandle {
                             ),
                         });
                     }
-                    history => server.events.finish_run_progress(history),
+                    Some(history) => server.events.finish_run_progress(history),
+                    None => {}
+                }
+                if let Some(ticket) = provisional {
+                    super::read_model::refresh_after_turn(&server, ticket);
                 }
                 if canceled_was_published {
                     server.events.drain_child_bindings();

@@ -381,6 +381,15 @@ impl RemoteSessionStore {
         }
         Some(pending.get(key).map(|draft| draft.document.clone()))
     }
+    // A running turn already has a current usage projection. Its published
+    // display page is generally one or more commits behind.
+    pub(crate) fn has_live_display_writer(&self) -> bool {
+        self.handles
+            .writer
+            .try_lock()
+            .is_ok_and(|writer| writer.display_capture.is_some() && writer.lease.is_some())
+    }
+
     pub(super) fn read_current_usage_blocking(
         &self,
     ) -> Result<crate::domain::SessionUsageSnapshot> {
@@ -575,6 +584,28 @@ impl RemoteSessionStore {
         )
         .await
     }
+    pub(crate) async fn checkpoint_history_suffix(
+        &self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        revision: u64,
+        prefix_len: usize,
+        messages: &[CanonicalMessage],
+        tool_results: Vec<proteus_contracts::contracts::WorkflowToolResultBinding>,
+    ) -> Result<()> {
+        self.mutate_history(
+            thread_id,
+            Some(turn_id),
+            messages.to_vec(),
+            (
+                HistoryMutationKind::CheckpointSuffix { prefix_len },
+                Some(revision),
+            ),
+            None,
+            tool_results,
+        )
+        .await
+    }
     pub(crate) async fn history_revision(&self) -> Result<u64> {
         let writer = self.handles.writer.lock().await;
         if writer.lease.is_some() {
@@ -602,6 +633,7 @@ impl RemoteSessionStore {
     ) -> Result<(
         u64,
         Vec<proteus_contracts::contracts::WorkflowHistoryInterruption>,
+        Option<usize>,
     )> {
         self.transaction(|writer| {
             Box::pin(async move {
@@ -612,9 +644,14 @@ impl RemoteSessionStore {
                     Response::ExecutionState {
                         revision,
                         interrupted_turns,
+                        explicit_history_prefix_len,
                     } => {
                         writer.revision = revision;
-                        Ok((revision.history_revision, interrupted_turns))
+                        Ok((
+                            revision.history_revision,
+                            interrupted_turns,
+                            explicit_history_prefix_len,
+                        ))
                     }
                     _ => bail!("storage returned an unexpected execution state"),
                 }

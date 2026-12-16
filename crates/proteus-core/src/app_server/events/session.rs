@@ -146,6 +146,14 @@ impl SessionView {
             AppServerEvent::UserMessageSubmitted { text, images } => {
                 self.progress.submit_input(text.clone(), images.clone())
             }
+            AppServerEvent::TurnOutput { output }
+                if self
+                    .history
+                    .as_ref()
+                    .is_ok_and(|history| history.provisional) =>
+            {
+                self.progress.complete_preview(&output.text);
+            }
             AppServerEvent::ExecutionUpdated { execution } => self.execution = execution.clone(),
             _ => {}
         }
@@ -185,28 +193,10 @@ impl AppEventPublisher {
         self.lock_view().history.as_ref().ok().cloned()
     }
 
-    pub(in crate::app_server) fn refresh_history(
+    pub(in crate::app_server) fn refresh_idle_history(
         &self,
         expected: &Weak<CompletedTranscript>,
         history: CompletedTranscript,
-    ) -> Result<()> {
-        self.publish_refreshed_history(expected, history, false)
-            .map(|_| ())
-    }
-
-    pub(super) fn refresh_idle_history(
-        &self,
-        expected: &Weak<CompletedTranscript>,
-        history: CompletedTranscript,
-    ) -> Result<bool> {
-        self.publish_refreshed_history(expected, history, true)
-    }
-
-    fn publish_refreshed_history(
-        &self,
-        expected: &Weak<CompletedTranscript>,
-        history: CompletedTranscript,
-        idle_only: bool,
     ) -> Result<bool> {
         // A dead ticket cannot win. While we hold the lock the current rows
         // are owned by the view, and the weak ticket prevents address reuse.
@@ -214,7 +204,7 @@ impl AppEventPublisher {
             return Ok(false);
         }
         let view = self.lock_view();
-        if (idle_only && view.run_is_active())
+        if view.run_is_active()
             || !view
                 .history
                 .as_ref()
@@ -365,15 +355,50 @@ impl AppEventPublisher {
         self.lock_view().progress.has_unstarted_input()
     }
 
+    /// Keep the visible turn when the archive is still being reconstructed.
+    /// This local window has no cursor and never authorizes a historical read.
+    pub(in crate::app_server) fn settle_preview(&self) -> Option<Weak<CompletedTranscript>> {
+        let mut view = self.lock_view();
+        view.progress.turn_identity()?;
+        let previous = view.history.as_ref().ok()?;
+        if !previous.provisional {
+            return None;
+        }
+        let mut messages = previous.messages.clone();
+        let rows = view.progress.take_completed_rows();
+        messages.extend(rows);
+        const WINDOW: usize = 50;
+        if messages.len() > WINDOW {
+            messages.drain(..messages.len() - WINDOW);
+        }
+        let history = Arc::new(CompletedTranscript {
+            messages,
+            provisional: true,
+            ..Default::default()
+        });
+        let ticket = Arc::downgrade(&history);
+        view.seq = view.seq.checked_add(1).expect("session sequence");
+        let old = std::mem::replace(&mut view.history, Ok(history));
+        drop(view);
+        drop(old);
+        Some(ticket)
+    }
+
     pub(in crate::app_server) fn finish_run_progress(&self, history: Result<CompletedTranscript>) {
         let mut view = self.lock_view();
         view.seq = view.seq.checked_add(1).expect("session sequence");
         if view.progress.turn_identity().is_none() && view.progress.has_unstarted_input() {
             // Admission echoed the input, but execution failed before TurnStarted
-            // could consume it. Keep that non-durable row and the last validated
-            // prefix; a corrupt/locked resume must still publish its terminal
-            // execution error and a usable snapshot. The next submission replaces
-            // this input, while explicit clear_history uses finish_progress.
+            // could consume it. Keep that non-durable row. Install a verified
+            // prefix over a provisional one if display recovery succeeded.
+            if view
+                .history
+                .as_ref()
+                .is_ok_and(|history| history.provisional)
+                && history.is_ok()
+            {
+                replace_history_and_unlock(view, history);
+            }
             return;
         }
         view.progress.finish_started_turn();

@@ -5,8 +5,9 @@ use proteus_contracts::contracts::{
     ProcessComponentExportInitialize, ProcessComponentExportManifest, ProcessModuleComposition,
     SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE, SESSION_STORAGE_DELETE_CLOSED_FEATURE,
     SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE, SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
-    SessionStorageRequest, SessionStorageResponse,
+    SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE, SessionStorageRequest, SessionStorageResponse,
 };
+use proteus_contracts::storage::journal::JournalEntry;
 use serde_json::Value;
 
 use crate::{Export, hosts::HostBridge};
@@ -15,6 +16,10 @@ use crate::{Export, hosts::HostBridge};
 /// operation id allows an ambiguous transport result to be reconciled later.
 /// No execution/model/tool callbacks are exposed to this implementation.
 pub trait SessionStorageModule: Send + Sync {
+    fn supports_model_request_summary(&self) -> bool {
+        false
+    }
+
     fn supports_display_projection(&self) -> bool {
         false
     }
@@ -62,6 +67,9 @@ impl<T: SessionStorageModule> SessionStorageExport<T> {
             SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE => {
                 self.storage.supports_attachment_retention()
             }
+            SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE => {
+                self.storage.supports_model_request_summary()
+            }
             _ => false,
         };
         supported
@@ -85,6 +93,7 @@ impl<T: SessionStorageModule> Export for SessionStorageExport<T> {
                 SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
                 SESSION_STORAGE_DELETE_CLOSED_FEATURE,
                 SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE,
+                SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE,
             ]
             .into_iter()
             .filter(|feature| self.negotiated(feature))
@@ -99,6 +108,12 @@ impl<T: SessionStorageModule> Export for SessionStorageExport<T> {
             bail!("unsupported session storage method: {method}");
         }
         let request: SessionStorageRequest = serde_json::from_value(params)?;
+        if let SessionStorageRequest::Commit { commit } = &request
+            && matches!(commit.entry, JournalEntry::ModelRequestSummaryRecorded(_))
+            && !self.negotiated(SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE)
+        {
+            bail!("session storage model request summaries were not negotiated");
+        }
         if matches!(
             request,
             SessionStorageRequest::OpenDisplaySnapshot { .. }

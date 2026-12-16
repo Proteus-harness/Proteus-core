@@ -172,7 +172,7 @@ struct PendingExchange {
     execution_id: ExecutionId,
     thread_id: Option<ThreadId>,
     turn_id: Option<TurnId>,
-    request: CanonicalModelRequest,
+    request: Option<CanonicalModelRequest>,
 }
 
 fn select_exchange(
@@ -182,27 +182,27 @@ fn select_exchange(
     let mut requests = Vec::new();
     let mut outcomes = HashMap::new();
     for record in records {
-        match record.entry {
+        let (exchange_id, request) = match record.entry {
             JournalEntry::ModelRequestRecorded(recorded) => {
-                let execution_id = record.execution_id.ok_or_else(|| {
-                    anyhow!(
-                        "model exchange {} request is missing execution_id",
-                        recorded.exchange_id
-                    )
-                })?;
-                requests.push(PendingExchange {
-                    exchange_id: recorded.exchange_id,
-                    execution_id,
-                    thread_id: record.thread_id,
-                    turn_id: record.turn_id,
-                    request: recorded.request,
-                });
+                (recorded.exchange_id, Some(recorded.request))
             }
+            JournalEntry::ModelRequestSummaryRecorded(recorded) => (recorded.exchange_id, None),
             JournalEntry::ModelResponseRecorded(recorded) => {
                 outcomes.insert(recorded.exchange_id, recorded.outcome);
+                continue;
             }
-            _ => {}
-        }
+            _ => continue,
+        };
+        let execution_id = record.execution_id.ok_or_else(|| {
+            anyhow!("model exchange {exchange_id} request is missing execution_id")
+        })?;
+        requests.push(PendingExchange {
+            exchange_id,
+            execution_id,
+            thread_id: record.thread_id,
+            turn_id: record.turn_id,
+            request,
+        });
     }
 
     if requests.is_empty() {
@@ -226,6 +226,12 @@ fn select_exchange(
         ),
     };
     let selected = requests.swap_remove(index);
+    let request = selected.request.ok_or_else(|| {
+        anyhow!(
+            "model exchange {} retained only a request summary and cannot be replayed. Enable PROTEUS_MODEL_REQUEST_TRACE=full before recording a new exchange",
+            selected.exchange_id
+        )
+    })?;
     let outcome = outcomes.remove(&selected.exchange_id).ok_or_else(|| {
         anyhow!(
             "model exchange {} is incomplete: model_request_recorded has no model_response_recorded",
@@ -238,10 +244,10 @@ fn select_exchange(
         execution_id: selected.execution_id,
         thread_id: selected.thread_id,
         turn_id: selected.turn_id,
-        model: selected.request.model.clone(),
+        model: request.model.clone(),
         outcome,
     };
-    Ok((selected.request, exchange))
+    Ok((request, exchange))
 }
 
 fn available_exchange_ids(
@@ -251,7 +257,9 @@ fn available_exchange_ids(
     requests
         .iter()
         .map(|exchange| {
-            if outcomes.contains_key(&exchange.exchange_id) {
+            if exchange.request.is_none() {
+                format!("{} (summary only)", exchange.exchange_id)
+            } else if outcomes.contains_key(&exchange.exchange_id) {
                 exchange.exchange_id.to_string()
             } else {
                 format!("{} (incomplete)", exchange.exchange_id)

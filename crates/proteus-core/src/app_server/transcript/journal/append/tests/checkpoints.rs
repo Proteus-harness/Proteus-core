@@ -96,6 +96,30 @@ fn validated_new_turn_with_two_retained_history_checkpoints_hits_fast_path() {
 }
 
 #[test]
+fn checkpoint_suffixes_match_full_transcript_without_repeating_the_prefix() {
+    let full = checkpoint_fixture();
+    let mut suffixes = full.clone();
+    for (record, prefix_len) in suffixes[3..5].iter_mut().zip([2, 3]) {
+        let JournalEntry::HistoryMutated(mutation) = &mut record.entry else {
+            unreachable!();
+        };
+        mutation.mutation = HistoryMutationKind::CheckpointSuffix { prefix_len };
+        mutation.messages.drain(..prefix_len);
+    }
+    let expected = super::super::super::source::from_records(&full, None).unwrap();
+    let actual = super::super::super::source::from_records(&suffixes, None).unwrap();
+    assert_eq!(
+        validated_history(&full).unwrap(),
+        validated_history(&suffixes).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(actual).unwrap(),
+        serde_json::to_value(expected).unwrap()
+    );
+    assert_split_equivalence(&suffixes);
+}
+
+#[test]
 fn committed_checkpoints_index_original_facts_in_the_render_scan() {
     let records = checkpoint_fixture();
     let previous = validated_history(&records[..1]).unwrap();

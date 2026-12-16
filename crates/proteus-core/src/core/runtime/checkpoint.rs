@@ -31,8 +31,20 @@ pub(super) struct CheckpointState {
     capture: HistoryCapture,
     recorded_compactions: usize,
     has_bindings: bool,
+    // A result persisted by capture after this boundary still needs to appear
+    // in an explicit history record for transcript replay.
+    explicit_prefix_len: Option<usize>,
     // Only a durable ACK with no carried suffix can certify an exact repeat.
     acknowledged_bindings: Option<(u64, String)>,
+}
+
+impl CheckpointState {
+    pub(super) fn at_turn_open(explicit_prefix_len: Option<usize>) -> Self {
+        Self {
+            explicit_prefix_len,
+            ..Self::default()
+        }
+    }
 }
 
 /// Per-invocation binding. The same object records tool facts and explicit
@@ -183,6 +195,14 @@ impl WorkflowHistoryRecorder for TurnHistoryRecorder {
         } else {
             None
         };
+        let explicit_prefix_len =
+            if repeated || (suffix.is_some() && state.explicit_prefix_len != Some(history.len())) {
+                state.explicit_prefix_len
+            } else {
+                self.store
+                    .is_some()
+                    .then_some(prepared.final_messages.len())
+            };
         let prepared_ack = if repeated {
             Some(prepared.final_messages)
         } else if let Some(store) = &self.store {
@@ -194,6 +214,27 @@ impl WorkflowHistoryRecorder for TurnHistoryRecorder {
                         agent.turn_id,
                         current_revision,
                         suffix,
+                    )
+                    .await?;
+                Some(prepared.final_messages)
+            } else if (has_bindings
+                || state.has_bindings
+                || checkpoint.preparation_target.is_some())
+                && compaction.is_none()
+                && let Some(prefix_len) = state.explicit_prefix_len
+                && prefix_len != 0
+                && prefix_len <= history.len()
+                && prepared.final_messages.starts_with(history.as_slice())
+                && store.service.supports_checkpoint_suffix()
+            {
+                store
+                    .checkpoint_history_suffix(
+                        agent.thread_id,
+                        agent.turn_id,
+                        current_revision,
+                        prefix_len,
+                        &prepared.final_messages[prefix_len..],
+                        checkpoint.tool_results,
                     )
                     .await?;
                 Some(prepared.final_messages)
@@ -234,6 +275,7 @@ impl WorkflowHistoryRecorder for TurnHistoryRecorder {
         *state = CheckpointState {
             capture: next_capture,
             has_bindings,
+            explicit_prefix_len,
             acknowledged_bindings: bindings.map(|digest| (revision, digest)),
             recorded_compactions: progress.compactions.len(),
         };

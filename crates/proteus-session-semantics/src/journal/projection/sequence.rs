@@ -115,6 +115,7 @@ impl JournalValidationState {
             } else {
                 super::facts::validate_history_append(mutation)?;
                 self.check_owned_append_ids(&mutation.messages)?;
+                self.note_explicit_append(mutation.messages.len());
             }
             self.finish_history_mutation(&record, mutation);
             observe(&record);

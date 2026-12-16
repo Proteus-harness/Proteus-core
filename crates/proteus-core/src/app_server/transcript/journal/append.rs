@@ -157,7 +157,7 @@ fn inspect_suffix(
             independent = false;
         }
         match mutation.mutation {
-            HistoryMutationKind::Append => {}
+            HistoryMutationKind::Append | HistoryMutationKind::CheckpointSuffix { .. } => {}
             HistoryMutationKind::Replace => independent = false,
             HistoryMutationKind::Checkpoint => {
                 if mutation.messages.len() < baseline.len() {

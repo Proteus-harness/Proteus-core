@@ -39,8 +39,16 @@ impl ModelContextState {
         origin: ModelCallOrigin,
         request: &CanonicalModelRequest,
     ) {
-        self.requests
-            .insert(exchange, (origin, request.limits.max_input_tokens));
+        self.request_limits(exchange, origin, request.limits.max_input_tokens);
+    }
+
+    pub(super) fn request_limits(
+        &mut self,
+        exchange: ExchangeId,
+        origin: ModelCallOrigin,
+        max_input_tokens: Option<u32>,
+    ) {
+        self.requests.insert(exchange, (origin, max_input_tokens));
     }
 
     pub fn response(&mut self, exchange: ExchangeId, response: &CanonicalModelResponse) {

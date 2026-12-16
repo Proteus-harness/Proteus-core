@@ -10,6 +10,7 @@ use proteus_contracts::{
         TurnId,
     },
     model_standard::{CanonicalModelRequest, CanonicalModelResponse, ModelFailure},
+    storage::journal::ModelRequestSummaryRecorded,
 };
 
 use crate::core::SessionStore;
@@ -19,6 +20,42 @@ use super::{
     ModelRequestRecorded, ModelResponseOutcome, ModelResponseRecorded, ToolCallRecordPhase,
     ToolCallRecorded, ToolResultRecorded,
 };
+
+const MODEL_REQUEST_SUMMARY_MIN_BYTES: usize = 1024 * 1024;
+
+fn model_request_entry(
+    exchange_id: ExchangeId,
+    origin: ModelCallOrigin,
+    owner: OperationOwner,
+    request: &CanonicalModelRequest,
+    summarize: bool,
+) -> Result<JournalEntry> {
+    if summarize {
+        let encoded_request_bytes = crate::json_size::exact_encoded_len(request)?;
+        if encoded_request_bytes >= MODEL_REQUEST_SUMMARY_MIN_BYTES {
+            return Ok(JournalEntry::ModelRequestSummaryRecorded(
+                ModelRequestSummaryRecorded {
+                    exchange_id,
+                    origin,
+                    owner,
+                    model: request.model.clone(),
+                    operation: request.operation,
+                    limits: request.limits.clone(),
+                    reasoning: request.reasoning.clone(),
+                    message_count: request.messages.len(),
+                    tool_count: request.tools.len(),
+                    encoded_request_bytes,
+                },
+            ));
+        }
+    }
+    Ok(JournalEntry::ModelRequestRecorded(ModelRequestRecorded {
+        exchange_id,
+        origin,
+        owner,
+        request: request.clone(),
+    }))
+}
 
 #[derive(Debug, Clone)]
 pub struct SessionExecutionRecorder {
@@ -124,12 +161,18 @@ impl ExecutionRecorder for SessionExecutionRecorder {
         owner: OperationOwner,
         request: &CanonicalModelRequest,
     ) -> Result<()> {
-        self.append(JournalEntry::ModelRequestRecorded(ModelRequestRecorded {
+        let summarize = self
+            .store
+            .storage_service()
+            .supports_model_request_summary()
+            && !std::env::var_os("PROTEUS_MODEL_REQUEST_TRACE").is_some_and(|mode| mode == "full");
+        self.append(model_request_entry(
             exchange_id,
             origin,
             owner,
-            request: request.clone(),
-        }))
+            request,
+            summarize,
+        )?)
         .await
         .map(drop)
     }
@@ -312,6 +355,121 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn large_request_summary_preserves_accounting_and_context_without_input() {
+        use crate::{
+            contracts::ModelContextObservation,
+            domain::{ModelRef, new_exchange_id, new_record_id},
+            model_standard::{CanonicalMessage, MessageRole, ModelFailureKind},
+        };
+        use proteus_session_semantics::{
+            JournalValidationState, ModelContextProjection, UsageProjection,
+        };
+
+        let exchange_id = new_exchange_id();
+        let mut request = CanonicalModelRequest::new(
+            ModelRef::new("fixture", "model"),
+            vec![CanonicalMessage::text(
+                MessageRole::User,
+                "large fixture".repeat(MODEL_REQUEST_SUMMARY_MIN_BYTES / 10),
+            )],
+        );
+        request.limits.max_input_tokens = Some(100_000);
+        request.limits.max_output_tokens = Some(100);
+        let entry = |request: &CanonicalModelRequest, summarize| {
+            model_request_entry(
+                exchange_id,
+                ModelCallOrigin::Direct,
+                OperationOwner::Workflow,
+                request,
+                summarize,
+            )
+            .unwrap()
+        };
+        let full = entry(&request, false);
+        let JournalEntry::ModelRequestRecorded(retained) = &full else {
+            panic!("expected full request");
+        };
+        assert_eq!(retained.request, request);
+        let compact = entry(&request, true);
+        let JournalEntry::ModelRequestSummaryRecorded(summary) = &compact else {
+            panic!("expected a request summary");
+        };
+        assert_eq!(
+            summary.encoded_request_bytes,
+            serde_json::to_vec(&request).unwrap().len()
+        );
+        let compact_bytes = serde_json::to_vec(&compact).unwrap();
+        assert!(compact_bytes.len() < 1024);
+        assert_eq!(
+            serde_json::from_slice::<JournalEntry>(&compact_bytes).unwrap(),
+            compact
+        );
+        assert!(matches!(
+            entry(
+                &CanonicalModelRequest::new(request.model.clone(), Vec::new()),
+                true
+            ),
+            JournalEntry::ModelRequestRecorded(_)
+        ));
+
+        let session_id = new_session_id();
+        let thread_id = new_thread_id();
+        let execution_id = new_execution_id();
+        let turn_id = new_turn_id();
+        let record = |session_seq, entry| JournalRecord {
+            schema_version: super::super::JOURNAL_SCHEMA_VERSION,
+            record_id: new_record_id(),
+            session_seq,
+            timestamp_ms: 1,
+            session_id,
+            execution_id: Some(execution_id),
+            thread_id: Some(thread_id),
+            turn_id: Some(turn_id),
+            entry,
+        };
+        let opening = record(
+            1,
+            JournalEntry::TurnOpened(crate::core::TurnOpened {
+                intent: None,
+                task: AgentTask::new("fixture", "/tmp".into()),
+                base_history_revision: 0,
+                module_epoch: 0,
+                config_snapshot: json!({}),
+            }),
+        );
+        let response = record(
+            3,
+            JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
+                exchange_id,
+                outcome: ModelResponseOutcome::Error {
+                    failure: ModelFailure::new(ModelFailureKind::ContextWindowExceeded, "fixture"),
+                },
+            }),
+        );
+        let project = |request| {
+            let records = [opening.clone(), record(2, request), response.clone()];
+            JournalValidationState::validate_records(session_id, &records).unwrap();
+            let mut context = ModelContextProjection::default();
+            let mut usage = UsageProjection::default();
+            for record in &records {
+                context.apply(record);
+                usage.apply(record);
+            }
+            (context.into_snapshot(), usage.into_snapshot(session_id))
+        };
+        let expected = project(full);
+        assert_eq!(
+            expected.0,
+            [ModelContextObservation::ContextWindowExceeded {
+                max_input_tokens: 100_000
+            }]
+        );
+        assert_eq!(expected.1.requests[0].message_count, 1);
+        assert_eq!(expected.1.requests[0].max_output_tokens, Some(100));
+        assert_eq!(project(compact), expected);
+    }
 
     #[tokio::test]
     async fn session_recorders_share_execution_owner_and_tools_keep_dynamic_threads() {

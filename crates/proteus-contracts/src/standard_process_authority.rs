@@ -102,6 +102,8 @@ pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
             crate::contracts::SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE,
             SESSION_STORAGE_COMPACT_COMMIT_ACK_FEATURE,
             SESSION_STORAGE_COMMIT_PREFIX_FEATURE,
+            crate::contracts::SESSION_STORAGE_CHECKPOINT_SUFFIX_FEATURE,
+            crate::contracts::SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE,
         ],
         required_features: NO_PROTOCOL_FEATURES,
     },
@@ -298,6 +300,8 @@ mod tests {
                 crate::contracts::SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE,
                 SESSION_STORAGE_COMPACT_COMMIT_ACK_FEATURE,
                 SESSION_STORAGE_COMMIT_PREFIX_FEATURE,
+                crate::contracts::SESSION_STORAGE_CHECKPOINT_SUFFIX_FEATURE,
+                crate::contracts::SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE,
             ]
         );
         assert!(authority.required_features.is_empty());

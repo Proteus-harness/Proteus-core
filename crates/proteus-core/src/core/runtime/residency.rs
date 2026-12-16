@@ -6,7 +6,7 @@ impl super::SessionState {
         let Some(store) = &self.session_store else {
             return;
         };
-        // Serialize with admission and stale-view refresh. A newly reserved run
+        // Serialize with admission and display hint updates. A newly reserved run
         // rechecks residency after acquiring the run lock.
         let _gate = self.deferred_resume_validation.lock().await;
         let mut history = self.history.lock().await;
@@ -48,6 +48,9 @@ impl super::AgentRuntime {
         let Ok(_run) = self.session.run_lock.try_lock() else {
             return Ok(0);
         };
+        if self.session.history_resident.load(Ordering::SeqCst) {
+            self.session.release_history().await;
+        }
         let state = self.services.execution_state.read().await;
         state
             .runtime

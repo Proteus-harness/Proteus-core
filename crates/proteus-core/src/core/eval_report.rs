@@ -108,6 +108,12 @@ impl EvalReport {
                         .estimated_input_tokens
                         .saturating_add((bytes / 4).max(1) as u64);
                 }
+                JournalEntry::ModelRequestSummaryRecorded(model) => {
+                    self.model_calls += 1;
+                    self.estimated_input_tokens = self
+                        .estimated_input_tokens
+                        .saturating_add((model.encoded_request_bytes / 4).max(1) as u64);
+                }
                 JournalEntry::ModelResponseRecorded(model) => {
                     if let ModelResponseOutcome::Response { response } = &model.outcome
                         && let Some(usage) = &response.usage

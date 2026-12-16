@@ -238,7 +238,7 @@ impl ExecutionHooks for RuntimeHookChain {
             match validated {
                 Ok((response, next)) => {
                     // A single request-only projection already has a durable
-                    // outcome in ModelRequestRecorded. Preserve intermediate
+                    // outcome in the request journal entry. Preserve intermediate
                     // decisions when multiple handlers shape the same request.
                     if !record
                         && !matches!(

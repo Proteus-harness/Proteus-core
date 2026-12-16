@@ -104,7 +104,7 @@ impl AgentRuntime {
             })
             .await?;
         if capture_display {
-            self.finish_run_display().await;
+            self.finish_run_display(false).await;
         }
         Ok(completion)
     }
@@ -207,13 +207,18 @@ impl AgentRuntime {
         }
     }
 
-    pub(crate) async fn finish_run_display(&self) -> Option<crate::core::CommittedDisplay> {
+    pub(crate) async fn finish_run_display(
+        &self,
+        keep_warm: bool,
+    ) -> Option<crate::core::CommittedDisplay> {
         let _run_guard = self.session.run_lock.lock().await;
         let display = match &self.session.session_store {
             Some(store) => store.finish_display_capture().await,
             None => None,
         };
-        self.session.release_history().await;
+        if !keep_warm {
+            self.session.release_history().await;
+        }
         display
     }
 
@@ -248,27 +253,42 @@ impl AgentRuntime {
             return Err(TurnAbort::Canceled.into());
         }
         let config_snapshot = snapshot.config_snapshot.as_deref();
-        let interrupted_turns = if let Some(session_store) = &self.session.session_store {
-            let (base_history_revision, interrupted_turns) =
-                session_store.execution_state().await?;
-            session_store
-                .append_execution_journal_entry(
-                    execution_attribution,
-                    crate::core::JournalEntry::TurnOpened(crate::core::TurnOpened {
-                        intent: reserved.intent.clone(),
-                        task: task.clone(),
-                        base_history_revision,
-                        module_epoch: snapshot.runtime.epoch.as_u64(),
-                        config_snapshot: serde_json::to_value(config_snapshot)?,
-                    }),
-                )
-                .await?;
-            interrupted_turns
-        } else {
-            self.session.interrupted_turns.lock().await.clone()
-        };
+        let (interrupted_turns, explicit_history_prefix_len) =
+            if let Some(session_store) = &self.session.session_store {
+                let (base_history_revision, interrupted_turns, explicit_history_prefix_len) =
+                    session_store.execution_state().await?;
+                session_store
+                    .append_execution_journal_entry(
+                        execution_attribution,
+                        crate::core::JournalEntry::TurnOpened(crate::core::TurnOpened {
+                            intent: reserved.intent.clone(),
+                            task: task.clone(),
+                            base_history_revision,
+                            module_epoch: snapshot.runtime.epoch.as_u64(),
+                            config_snapshot: serde_json::to_value(config_snapshot)?,
+                        }),
+                    )
+                    .await?;
+                // A cold resume and every admitted turn keep a revision alongside
+                // the live history. Never skip rows from an older live projection.
+                let prefix = explicit_history_prefix_len.filter(|_| {
+                    self.session
+                        .history_revision
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        == base_history_revision
+                });
+                (interrupted_turns, prefix)
+            } else {
+                (self.session.interrupted_turns.lock().await.clone(), None)
+            };
         let result = self
-            .run_opened_turn(reserved, &admission, task, interrupted_turns)
+            .run_opened_turn(
+                reserved,
+                &admission,
+                task,
+                interrupted_turns,
+                explicit_history_prefix_len,
+            )
             .await;
         let (status, output, error_text) = match &result {
             Ok(output) => (
@@ -347,6 +367,7 @@ impl AgentRuntime {
         admission: &ExecutionAdmission,
         task: AgentTask,
         interrupted_turns: Vec<WorkflowHistoryInterruption>,
+        explicit_history_prefix_len: Option<usize>,
     ) -> Result<AgentOutput> {
         let turn_id = reserved.turn_id;
         let snapshot = admission.binding();
@@ -421,6 +442,15 @@ impl AgentRuntime {
         if let Some(model) = &steering_model {
             workflow_context.execution.model = Some(Arc::new(model.clone()));
         }
+        let explicit_history_prefix_len = explicit_history_prefix_len.and_then(|prefix| {
+            let before_user = history.len() - 1;
+            if prefix == before_user {
+                // The just-persisted user message directly extends the explicit prefix.
+                Some(history.len())
+            } else {
+                (prefix < before_user).then_some(prefix)
+            }
+        });
         let checkpoint_recorder = Arc::new(super::checkpoint::TurnHistoryRecorder {
             attribution: ExecutionAttribution::for_turn(
                 workflow_context.execution.scope.execution_id,
@@ -437,7 +467,9 @@ impl AgentRuntime {
             current_user: user_message.clone(),
             steering: steering_model.clone(),
             tools: workflow_context.tool_recorder.clone(),
-            recorded: Default::default(),
+            recorded: tokio::sync::Mutex::new(super::checkpoint::CheckpointState::at_turn_open(
+                explicit_history_prefix_len,
+            )),
             admitted_calls: self.session.session_store.is_none().then(Default::default),
             recorded_changed_compactions: Default::default(),
             pending_effects: Default::default(),

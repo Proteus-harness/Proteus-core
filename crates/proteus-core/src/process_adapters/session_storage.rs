@@ -16,8 +16,9 @@ use proteus_contracts::storage::journal::{JournalEntry, JournalRecord};
 
 use crate::contracts::{
     PROCESS_SESSION_STORAGE_CONTRACT_VERSION, PROCESS_SESSION_STORAGE_EXECUTE_METHOD,
-    SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE, SESSION_STORAGE_DELETE_CLOSED_FEATURE,
-    SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE, SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
+    SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE, SESSION_STORAGE_CHECKPOINT_SUFFIX_FEATURE,
+    SESSION_STORAGE_DELETE_CLOSED_FEATURE, SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE,
+    SESSION_STORAGE_DISPLAY_TAIL_FEATURE, SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE,
     SessionStorage, SessionStorageFailure, SessionStorageRequest, SessionStorageResponse,
 };
 
@@ -112,6 +113,16 @@ impl ProcessSessionStorage {
 
 #[async_trait]
 impl SessionStorage for ProcessSessionStorage {
+    fn supports_model_request_summary(&self) -> bool {
+        self.client
+            .supports_feature(SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE)
+    }
+
+    fn supports_checkpoint_suffix(&self) -> bool {
+        self.client
+            .supports_feature(SESSION_STORAGE_CHECKPOINT_SUFFIX_FEATURE)
+    }
+
     fn supports_display_projection(&self) -> bool {
         self.client
             .supports_feature(SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE)
