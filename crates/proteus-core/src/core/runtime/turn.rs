@@ -362,18 +362,10 @@ impl AgentRuntime {
             };
             return Err(error.context(TurnAbort::SettlementNotPersisted));
         }
-        if result.is_err()
-            && let Some(store) = &self.session.session_store
-        {
+        if result.is_err() {
             // Settlement folds known effects whose after-hook was interrupted.
             // The next live turn must see the same progress as a cold resume.
-            let (committed, _) = store
-                .committed_history(self.session.thread_id, turn_id)
-                .await?;
-            super::history::refresh_committed_history(
-                &mut *self.session.history.lock().await,
-                committed,
-            )?;
+            self.session.refresh_failed_turn(turn_id).await?;
         }
         result
     }

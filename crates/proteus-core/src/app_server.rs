@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow};
-use tokio::sync::{Mutex, RwLock, broadcast};
+use tokio::sync::{Mutex, broadcast};
 
 use crate::{
     contracts::{CancellationToken, EventSink},
@@ -60,7 +60,7 @@ pub use config_builder::{
     ConfigBuilderModuleSelection, ConfigBuilderSlot, ConfigBuilderSnapshot, ConfigBuilderTool,
     ConfigBuilderWarning,
 };
-use context_map::{ContextMapInput, HistorySource};
+use context_map::ContextMapInput;
 use path_utils::paths_equal;
 #[cfg(test)]
 pub(crate) use transcript::journal_transcript_append_committed;
@@ -468,22 +468,28 @@ impl AppServerHandle {
         };
         #[cfg(not(unix))]
         let summary = None;
-        let history = match summary {
-            Some(summary) => HistorySource::Summary(summary),
-            None => HistorySource::Messages(self.runtime.history().await?),
+        let messages = if summary.is_none() {
+            self.runtime.history().await?
+        } else {
+            Vec::new()
         };
         let event_log_path = self.live_event_log_path.clone();
-        let input = ContextMapInput {
-            session_dir,
-            session_id,
-            workspace_path: Some(self.cwd.clone()),
-            activity,
-            history,
-            event_log_path,
-        };
-        tokio::task::spawn_blocking(move || context_map::build_context_map_snapshot(input))
-            .await
-            .map_err(|error| anyhow!("context map task failed: {error}"))?
+        let workspace_path = Some(self.cwd.clone());
+        tokio::task::spawn_blocking(move || {
+            let history =
+                summary.unwrap_or_else(|| crate::core::summarize_context_history(&messages));
+            drop(messages);
+            context_map::build_context_map_snapshot(ContextMapInput {
+                session_dir,
+                session_id,
+                workspace_path,
+                activity,
+                history,
+                event_log_path,
+            })
+        })
+        .await
+        .map_err(|error| anyhow!("context map task failed: {error}"))?
     }
 
     async fn context_usage_snapshot(&self) -> Result<Option<AppContextUsageSnapshot>> {

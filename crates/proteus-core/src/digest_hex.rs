@@ -8,7 +8,7 @@ pub(crate) fn sha256(bytes: &[u8]) -> String {
 
 // Feed long string fragments directly to SHA-256 and coalesce small JSON
 // tokens. Ordinary short documents use the same small initial buffer as to_vec.
-pub(crate) fn json_digest(value: &impl serde::Serialize) -> anyhow::Result<ring::digest::Digest> {
+pub(crate) fn json_digest(value: &impl serde::Serialize) -> anyhow::Result<[u8; 32]> {
     const CHUNK: usize = 4096;
     struct Writer {
         context: Digest,
@@ -38,11 +38,11 @@ pub(crate) fn json_digest(value: &impl serde::Serialize) -> anyhow::Result<ring:
     };
     serde_json::to_writer(&mut writer, value)?;
     writer.flush()?;
-    Ok(writer.context.finish())
+    Ok(writer.context.finish().as_ref().try_into().expect("SHA-256 length"))
 }
 
 pub(crate) fn json_sha256_hex(value: &impl serde::Serialize) -> anyhow::Result<String> {
-    Ok(encode(json_digest(value)?.as_ref()))
+    Ok(encode(&json_digest(value)?))
 }
 
 pub(crate) fn encode(bytes: &[u8]) -> String {

@@ -39,21 +39,16 @@ struct Fingerprint {
     packages: [u8; 32],
 }
 
-fn config_digest(config: &AppConfig) -> Result<[u8; 32]> {
-    let hash = json_digest(config)?;
-    Ok(hash.as_ref().try_into().expect("SHA-256 length"))
-}
-
 impl Fingerprint {
     fn new(config: &AppConfig, cwd: &Path) -> Result<Self> {
         let mut packages = Digest::new(&SHA256);
         for documents in agent_plugins::fingerprint_documents(&config.addons, cwd) {
             // Fixed-width digests preserve package order and boundaries. Only
             // one package's metadata is live while computing the fingerprint.
-            packages.update(json_digest(&documents)?.as_ref());
+            packages.update(&json_digest(&documents)?);
         }
         Ok(Self {
-            config: config_digest(config)?,
+            config: json_digest(config)?,
             packages: packages
                 .finish()
                 .as_ref()
@@ -190,7 +185,7 @@ async fn start_with_polling(handle: &AppServerHandle, path: PathBuf, mut polling
             let already_published = {
                 let current = handle.authored_profile().await;
                 expected.packages == applied.packages
-                    && config_digest(&current).is_ok_and(|digest| digest == expected.config)
+                    && json_digest(&current).is_ok_and(|digest| digest == expected.config)
             };
             if already_published {
                 // A UI save has already published this session; other sessions

@@ -31,7 +31,7 @@ impl ModuleCatalog {
 
         for (component_id, component) in &config.components {
             if !config.component_enabled(component_id) {
-                self.disabled_context_providers.extend(
+                catalog.disabled_context_providers.extend(
                     component
                         .exports()
                         .filter(|(slot, _, _)| *slot == "context_provider")

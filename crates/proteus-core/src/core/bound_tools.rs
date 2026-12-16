@@ -87,10 +87,6 @@ impl ToolExecutionBinding {
         &self.scope
     }
 
-    pub(crate) fn recorder(&self) -> Arc<dyn ToolExecutionRecorder> {
-        self.recorder.clone()
-    }
-
     pub fn attribution(&self) -> ExecutionAttribution {
         self.attribution
     }

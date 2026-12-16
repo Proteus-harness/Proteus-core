@@ -46,29 +46,17 @@ pub(crate) async fn run_doctor(
             findings.ok("config loaded");
             config
         }
-        Err(error) => {
-            findings.error(format!("config failed to load: {error:#}"));
-            findings.print();
-            bail!("doctor found errors");
-        }
+        Err(error) => return findings.finish_failed("config failed to load", error),
     };
 
     let catalog = match ModuleCatalog::from_config(&config) {
         Ok(catalog) => catalog,
-        Err(error) => {
-            findings.error(format!("process module catalog: {error:#}"));
-            findings.print();
-            bail!("doctor found errors");
-        }
+        Err(error) => return findings.finish_failed("process module catalog", error),
     };
 
     let plan = match AssemblyPlan::resolve(config, effective_config, cwd.to_path_buf(), &catalog) {
         Ok(plan) => plan,
-        Err(error) => {
-            findings.error(format!("assembly plan: {error:#}"));
-            findings.print();
-            bail!("doctor found errors");
-        }
+        Err(error) => return findings.finish_failed("assembly plan", error),
     };
 
     let config = plan.config();
@@ -97,11 +85,7 @@ pub(crate) async fn run_doctor(
         findings.warn("tool registry skipped because the assembly plan is blocked");
     }
 
-    findings.print();
-    if findings.has_errors() {
-        bail!("doctor found errors");
-    }
-    Ok(())
+    findings.finish()
 }
 
 pub(crate) fn check_model_config(findings: &mut DoctorFindings, config: &AppConfig) {
@@ -504,7 +488,12 @@ impl DoctorFindings {
         self.entries.iter().any(|entry| entry.level == "error")
     }
 
-    fn print(&self) {
+    fn finish_failed(mut self, stage: &str, error: anyhow::Error) -> Result<()> {
+        self.error(format!("{stage}: {error:#}"));
+        self.finish()
+    }
+
+    fn finish(self) -> Result<()> {
         let rows = self
             .entries
             .iter()
@@ -512,6 +501,10 @@ impl DoctorFindings {
         let mut out = String::new();
         crate::diagnostic_table::write_table(&mut out, ["status", "check"], rows);
         println!("{out}");
+        if self.has_errors() {
+            bail!("doctor found errors");
+        }
+        Ok(())
     }
 }
 

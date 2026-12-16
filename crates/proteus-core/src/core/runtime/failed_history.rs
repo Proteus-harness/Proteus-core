@@ -25,16 +25,8 @@ impl AgentRuntime {
     ) -> Result<AgentOutput> {
         // Only delivered steering needs an early refresh for deduplication.
         // The history update and settlement already reconcile committed progress.
-        if !deliveries.is_empty()
-            && let Some(store) = &self.session.session_store
-        {
-            let (committed, _) = store
-                .committed_history(self.session.thread_id, turn_id)
-                .await?;
-            super::history::refresh_committed_history(
-                &mut *self.session.history.lock().await,
-                committed,
-            )?;
+        if !deliveries.is_empty() {
+            self.session.refresh_failed_turn(turn_id).await?;
         }
         let progress = turn_error
             .downcast_ref::<WorkflowFailure>()

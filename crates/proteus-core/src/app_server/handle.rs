@@ -7,7 +7,7 @@ use crate::{
     core::{AgentRuntime, AppConfig},
 };
 use std::{ops::Deref, path::PathBuf, sync::Arc};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::Mutex;
 
 #[derive(Clone)]
 pub struct AppServerHandle {

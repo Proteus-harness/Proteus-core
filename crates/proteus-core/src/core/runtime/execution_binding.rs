@@ -1,14 +1,8 @@
 use std::sync::Arc;
 
 use crate::{
-    contracts::{
-        AgentWorkflowContext, ExecutionRecorder, NoopExecutionRecorder, NoopToolExecutionRecorder,
-        ToolExecutionRecorder,
-    },
-    core::{
-        ModelExecutionBinding, SessionExecutionRecorder, SessionToolExecutionRecorder,
-        context_preparation::RuntimeContextPreparation,
-    },
+    contracts::AgentWorkflowContext,
+    core::{ModelExecutionBinding, context_preparation::RuntimeContextPreparation},
     domain::TurnId,
 };
 
@@ -35,20 +29,10 @@ impl AgentRuntime {
         let model_context = self.session.model_context.lock().await.snapshot();
         let snapshot = admission.binding();
         let registry = &snapshot.runtime.registry;
-        let execution_id = admission.scope().execution_id;
-        let execution_recorder: Arc<dyn ExecutionRecorder> = match &self.session.session_store {
-            Some(store) => Arc::new(SessionExecutionRecorder::for_turn(
-                store.clone(),
-                execution_id,
-                self.session.thread_id,
-                turn_id,
-            )),
-            None => Arc::new(NoopExecutionRecorder),
-        };
-        let tool_recorder: Arc<dyn ToolExecutionRecorder> = match &self.session.session_store {
-            Some(store) => Arc::new(SessionToolExecutionRecorder::new(store.clone())),
-            None => Arc::new(NoopToolExecutionRecorder),
-        };
+        let execution_recorder = self
+            .session
+            .execution_recorder(admission.scope(), Some(turn_id));
+        let tool_recorder = self.session.tool_recorder();
         let execution_recorder = Arc::new(
             crate::core::model_context::recorder::ContextExecutionRecorder {
                 inner: execution_recorder,

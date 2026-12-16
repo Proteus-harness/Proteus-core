@@ -2,29 +2,24 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
-use crate::{domain::SessionId, model_standard::CanonicalMessage};
+use crate::domain::SessionId;
 
 use super::{
     AppContextHistorySummary, AppContextMapSnapshot, AppContextUsageSnapshot, AppSessionActivity,
 };
 
-use crate::core::{SessionStore, StorageService, event_log_path, summarize_context_history};
+use crate::core::{SessionStore, StorageService, event_log_path};
 
 mod telemetry;
 #[cfg(test)]
 mod tests;
-
-pub(super) enum HistorySource {
-    Summary(AppContextHistorySummary),
-    Messages(Vec<CanonicalMessage>),
-}
 
 pub(super) struct ContextMapInput {
     pub session_dir: Option<PathBuf>,
     pub session_id: SessionId,
     pub workspace_path: Option<PathBuf>,
     pub activity: Option<AppSessionActivity>,
-    pub history: HistorySource,
+    pub history: AppContextHistorySummary,
     pub event_log_path: PathBuf,
 }
 
@@ -51,7 +46,7 @@ pub(super) fn stored_snapshot(
         session_id: store.session_id(),
         workspace_path: Some(workspace_path),
         activity,
-        history: HistorySource::Summary(summary),
+        history: summary,
         event_log_path: log,
     })
 }
@@ -81,11 +76,6 @@ pub(super) fn latest_usage(
 }
 
 pub(super) fn build_context_map_snapshot(input: ContextMapInput) -> Result<AppContextMapSnapshot> {
-    // Drop canonical messages before decoding potentially large telemetry events.
-    let history = match input.history {
-        HistorySource::Summary(summary) => summary,
-        HistorySource::Messages(messages) => summarize_context_history(&messages),
-    };
     // Cache hits keep their immutable snapshot. Uncached reads can transfer
     // their freshly built buffers directly into the response.
     let telemetry::Telemetry {
@@ -104,7 +94,7 @@ pub(super) fn build_context_map_snapshot(input: ContextMapInput) -> Result<AppCo
         session_id: Some(input.session_id),
         workspace_path: input.workspace_path,
         activity: input.activity,
-        history,
+        history: input.history,
         tools,
         latest_context,
         latest_usage,

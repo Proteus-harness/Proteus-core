@@ -27,10 +27,7 @@ use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 
 use crate::{
-    core::{
-        AppConfig, AssemblyPlan, ModuleTopology, ModulesConfig,
-        json_child,
-    },
+    core::{AppConfig, AssemblyPlan, ModuleTopology, ModulesConfig, json_child},
     domain::{ModuleConfigSchema, PermissionMode},
     tool_diagnostics::missing_enabled_tool_message,
 };
@@ -378,8 +375,7 @@ fn config_builder_snapshot_from_plan(
             .then_with(|| left.id.cmp(&right.id))
     });
     let tools_enabled = config.available_tools().cloned().collect::<Vec<_>>();
-    let (tools, tool_warnings) =
-        plugins::builder_tools(inventory, refreshed_specs, &tools_enabled);
+    let (tools, tool_warnings) = plugins::builder_tools(inventory, refreshed_specs, &tools_enabled);
     let active_model_provider = config
         .active_provider
         .as_ref()
@@ -390,9 +386,7 @@ fn config_builder_snapshot_from_plan(
     // New display-only rows from the refresh cannot satisfy this warning.
     let missing_tools = plan
         .config()
-        .tools
-        .enabled
-        .iter()
+        .available_tools()
         .map(String::as_str)
         .filter(|name| inventory.by_name(name).is_none())
         .collect::<BTreeSet<_>>();

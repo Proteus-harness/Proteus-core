@@ -388,12 +388,19 @@ async fn execute_tool_batch(
     let mut results = Vec::with_capacity(calls.len());
     let mut queue = calls.into_iter().peekable();
     while let Some(call) = queue.next() {
-        if call.name == TASK_TOOL {
-            let mut group = vec![call];
-            while queue.peek().is_some_and(|call| call.name == TASK_TOOL) {
-                group.push(queue.next().expect("peeked task call"));
-            }
-            let mut parallel = false;
+        let task_group = call.name == TASK_TOOL;
+        if !task_group && !ordinary_parallel(&call) {
+            results.push(execute(call).await?);
+            continue;
+        }
+        let mut group = vec![call];
+        while queue.peek().is_some_and(|next| {
+            (task_group && next.name == TASK_TOOL) || (!task_group && ordinary_parallel(next))
+        }) {
+            group.push(queue.next().expect("peeked call"));
+        }
+        let mut parallel = !task_group;
+        if task_group {
             if let Some(control) = host
                 .ctx
                 .agent()
@@ -411,29 +418,15 @@ async fn execute_tool_batch(
                 parallel = !delegated_batch || control.permits_task_parallelism(group.len()).await;
             }
             host.ensure_active()?;
-            if parallel {
-                let outputs = futures_util::future::join_all(group.into_iter().map(execute)).await;
-                for output in outputs {
-                    results.push(output?);
-                }
-            } else {
-                for call in group {
-                    results.push(execute(call).await?);
-                }
-            }
-            continue;
         }
-        if ordinary_parallel(&call) {
-            let mut group = vec![call];
-            while queue.peek().is_some_and(&ordinary_parallel) {
-                group.push(queue.next().expect("peeked call"));
-            }
-            let outputs = futures_util::future::join_all(group.into_iter().map(execute)).await;
-            for output in outputs {
+        if parallel {
+            for output in futures_util::future::join_all(group.into_iter().map(execute)).await {
                 results.push(output?);
             }
         } else {
-            results.push(execute(call).await?);
+            for call in group {
+                results.push(execute(call).await?);
+            }
         }
     }
     Ok(results)

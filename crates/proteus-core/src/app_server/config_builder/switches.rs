@@ -11,7 +11,8 @@ pub(in crate::app_server) struct ComponentSwitch {
 
 impl AppServerHandle {
     pub(in crate::app_server) async fn component_switches(&self) -> BTreeMap<String, bool> {
-        let config = self.config.read().await;
+        let runtime = self.runtime.snapshot().await;
+        let config = runtime.assembly_plan.authored_config();
         config
             .components
             .keys()

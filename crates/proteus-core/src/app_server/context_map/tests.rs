@@ -1,4 +1,7 @@
-use crate::model_standard::MessageRole;
+use crate::{
+    core::summarize_context_history,
+    model_standard::{CanonicalMessage, MessageRole},
+};
 use std::{fs::OpenOptions, io::Write, path::Path, sync::Arc};
 
 use super::*;
@@ -38,7 +41,7 @@ fn input(path: &Path, session: SessionId) -> ContextMapInput {
         session_id: session,
         workspace_path: Some(path.parent().unwrap().into()),
         activity: None,
-        history: HistorySource::Messages(vec![CanonicalMessage::text(
+        history: summarize_context_history(&[CanonicalMessage::text(
             MessageRole::User,
             "current history",
         )]),
@@ -172,12 +175,10 @@ fn telemetry_cache_reuses_ready_state_but_keeps_caller_history_and_activity_curr
     let mut changed = input(&path, session);
     changed.session_dir = Some(directory.path().join("moved"));
     changed.activity = Some(AppSessionActivity::from_counts(1, 2, 0));
-    // A precomputed storage summary is the alternative to full messages,
-    // not a second optional input that a caller has to keep in sync.
-    changed.history = HistorySource::Summary(summarize_context_history(&[
+    changed.history = summarize_context_history(&[
         CanonicalMessage::text(MessageRole::User, "current history"),
         CanonicalMessage::text(MessageRole::Assistant, "new history"),
-    ]));
+    ]);
     let changed = build_context_map_snapshot(changed).unwrap();
     assert_eq!(changed.session_id, Some(session));
     assert_ne!(changed.session_dir, initial.session_dir);

@@ -88,31 +88,21 @@ impl AppConfig {
         if let Some(path) = &config_path {
             inputs.observe(physical_source(path));
         }
-        let should_load = match (path, config_path.as_deref()) {
-            (None, Some(path)) => {
-                !config_selection(path)?.is_empty()
-                    || tokio::fs::try_exists(physical_source(path)).await?
+        let load_path = match (path, config_path.as_deref()) {
+            (None, Some(path))
+                if config_selection(path)?.is_empty()
+                    && !tokio::fs::try_exists(physical_source(path)).await? =>
+            {
+                None
             }
-            (_, Some(_)) => true,
-            (_, None) => false,
+            (_, path) => path,
         };
-        let config = if should_load {
-            Self::load_path_settings(
-                config_path.as_ref().expect("config path"),
-                inputs,
-                None,
-                None,
-                families,
-                points,
-            )
-            .await?
+        let config = if let Some(path) = load_path {
+            Self::load_path_settings(path, inputs, None, None, families, points).await?
         } else {
             Self::default()
         };
-        let instructions_config_path = should_load.then_some(config_path.as_deref()).flatten();
-        config
-            .with_resolved_instructions(instructions_config_path, inputs)
-            .await
+        config.with_resolved_instructions(load_path, inputs).await
     }
 
     /// For a plain include wrapper, retain the inherited choice spelling before
@@ -670,23 +660,17 @@ pub(super) fn expand_user_path_with_home(
     path: impl AsRef<Path> + Into<PathBuf>,
     home: Option<&std::ffi::OsStr>,
 ) -> PathBuf {
-    let Some(path_str) = path.as_ref().to_str() else {
+    let (Some(path_str), Some(home)) = (path.as_ref().to_str(), home) else {
         return path.into();
     };
-    let Some(home) = home else {
-        return path.into();
-    };
-    if path_str == "~" || path_str == "$HOME" || path_str == "${HOME}" {
+    let tail = ["~", "$HOME", "${HOME}"]
+        .into_iter()
+        .find_map(|prefix| path_str.strip_prefix(prefix));
+    if tail == Some("") {
         return PathBuf::from(home);
     }
-    if let Some(stripped) = path_str.strip_prefix("~/") {
-        return PathBuf::from(home).join(stripped);
-    }
-    if let Some(stripped) = path_str.strip_prefix("$HOME/") {
-        return PathBuf::from(home).join(stripped);
-    }
-    if let Some(stripped) = path_str.strip_prefix("${HOME}/") {
-        return PathBuf::from(home).join(stripped);
+    if let Some(child) = tail.and_then(|tail| tail.strip_prefix('/')) {
+        return Path::new(home).join(child);
     }
     path.into()
 }

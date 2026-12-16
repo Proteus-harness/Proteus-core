@@ -268,6 +268,16 @@ impl super::AgentRuntime {
     }
 }
 
+impl super::SessionState {
+    pub(super) async fn refresh_failed_turn(&self, turn_id: TurnId) -> Result<()> {
+        let Some(store) = &self.session_store else {
+            return Ok(());
+        };
+        let (committed, _) = store.committed_history(self.thread_id, turn_id).await?;
+        refresh_committed_history(&mut *self.history.lock().await, committed)
+    }
+}
+
 /// Reload missing committed progress without replacing still-live values with
 /// their redacted disk representation. Changed checkpoint snapshots still win.
 pub(super) fn refresh_committed_history(

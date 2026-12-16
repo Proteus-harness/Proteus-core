@@ -37,10 +37,7 @@ fn fingerprint(config: &AppConfig) -> Result<Fingerprint> {
             }
         }
     }
-    Ok(json_digest(&(settings, components, exports))?
-        .as_ref()
-        .try_into()
-        .expect("SHA-256 length"))
+    json_digest(&(settings, components, exports))
 }
 
 #[derive(Clone)]

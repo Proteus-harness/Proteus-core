@@ -49,7 +49,9 @@ impl AppConfig {
     }
 
     pub(crate) fn tool_available(&self, name: &str) -> bool {
-        if self.disabled_components.is_empty() || crate::tools::is_builtin_tool_name(name) {
+        if self.disabled_components.is_empty()
+            || crate::tools::RequestUserInputTool::named(name).is_some()
+        {
             return true;
         }
         if let Some(owner) = self.tools.owners.get(name) {

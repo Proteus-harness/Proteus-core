@@ -129,7 +129,7 @@ impl LocalSettings {
             .collect();
         let legacy_key_shadowed = models.is_some() && providers.is_some();
         let mut roles = BTreeMap::new();
-        for role in source_roles(source).into_iter().flatten() {
+        for role in source_roles(source) {
             if let Some(name) = role.get("name").and_then(Value::as_str) {
                 roles
                     .entry(name.to_owned())
@@ -216,40 +216,34 @@ impl ModelSourceMetadata {
     /// resolves aliases and replaces inline configurations with references.
     pub(super) fn capture_roles(merged: &Value, local: Option<&LocalSettings>) -> Self {
         let roles = source_roles(merged)
-            .into_iter()
-            .flatten()
+            .iter()
             .map(|role| {
-                let name = role
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let owned = local.is_some_and(|local| local.roles.contains_key(&name));
+                let name = role.get("name").and_then(Value::as_str).unwrap_or_default();
+                let owned = local.is_some_and(|local| local.roles.contains_key(name));
                 let child = role.get("config").filter(|v| v.is_object());
-                let external = child.is_none();
-                let own_catalogue = child.and_then(catalogue).is_some();
                 let role_choice = role.get("model").filter(|v| !v.is_null());
                 let child_choice = child.and_then(profile_model_choice);
                 let choice = role_choice.or(child_choice);
-                let complex = choice.is_some_and(|v| !v.is_string());
-                let editable = owned && !external && !own_catalogue && !complex;
-                let description = if !owned {
-                    "Настройка роли унаследована из другого файла."
-                } else if external {
-                    "Роль использует отдельный конфиг; настройте её модель в этом файле."
-                } else if own_catalogue {
-                    "У роли собственный каталог моделей; настройте его в конфиге роли."
-                } else if complex {
-                    "У роли собственное полное определение модели."
+                let read_only = if !owned {
+                    Some("Настройка роли унаследована из другого файла.")
+                } else if child.is_none() {
+                    Some("Роль использует отдельный конфиг; настройте её модель в этом файле.")
+                } else if child.and_then(catalogue).is_some() {
+                    Some("У роли собственный каталог моделей; настройте его в конфиге роли.")
+                } else if choice.is_some_and(|v| !v.is_string()) {
+                    Some("У роли собственное полное определение модели.")
                 } else {
-                    "Без явного выбора роль наследует текущую модель и effort родителя."
-                }
-                .to_owned();
+                    None
+                };
+                let editable = read_only.is_none();
+                let description = read_only.unwrap_or(
+                    "Без явного выбора роль наследует текущую модель и effort родителя.",
+                );
                 SourceModelRole {
-                    name,
+                    name: name.to_owned(),
                     model: choice.and_then(Value::as_str).map(str::to_owned),
                     editable,
-                    description,
+                    description: description.to_owned(),
                     // A workflow has no outer model field, even on the first edit
                     // or after clearing an earlier choice.
                     child_choice: role_choice.is_none()
@@ -356,12 +350,12 @@ impl AppConfig {
     }
 }
 
-fn source_roles(source: &Value) -> Option<&[Value]> {
+fn source_roles(source: &Value) -> &[Value] {
     source
-        .get("agent_control")?
-        .get("roles")?
-        .as_array()
-        .map(Vec::as_slice)
+        .get("agent_control")
+        .and_then(|control| control.get("roles"))
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
 }
 
 /// The selected child's omitted choice is inheritance, not its resolved boot

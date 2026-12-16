@@ -4,12 +4,18 @@ use anyhow::Result;
 use proteus_kernel::{AdmittedExecution, CancellationToken, ExecutionScope};
 
 use crate::{
-    contracts::{ApprovalTransport, NoopToolExecutionRecorder, ToolExecutionRecorder},
-    core::{BoundTools, SessionConfigSnapshot, SessionToolExecutionRecorder, ToolExecutionBinding},
-    domain::{ModelRef, PermissionMode, ReasoningConfig, ToolCall, ToolResult},
+    contracts::{
+        ApprovalTransport, ExecutionRecorder, NoopExecutionRecorder, NoopToolExecutionRecorder,
+        ToolExecutionRecorder,
+    },
+    core::{
+        BoundTools, ModelExecutionBinding, SessionConfigSnapshot, SessionExecutionRecorder,
+        SessionToolExecutionRecorder, ToolExecutionBinding,
+    },
+    domain::{ModelRef, PermissionMode, ReasoningConfig, ToolCall, ToolResult, TurnId},
 };
 
-use super::{AgentRuntime, RuntimeSnapshot};
+use super::{AgentRuntime, RuntimeSnapshot, SessionState};
 
 /// Coherent effective runtime state captured once for one admitted execution.
 ///
@@ -93,33 +99,44 @@ impl AgentRuntime {
     }
 
     pub(super) fn bind_detached_tools(&self, admission: &ExecutionAdmission) -> Result<BoundTools> {
-        let recorder: Arc<dyn ToolExecutionRecorder> = match &self.session.session_store {
-            Some(store) => Arc::new(SessionToolExecutionRecorder::new(store.clone())),
-            None => Arc::new(NoopToolExecutionRecorder),
-        };
-        let binding =
-            ToolExecutionBinding::detached(admission.scope().clone()).with_recorder(recorder);
+        let scope = admission.scope();
+        let recorder = self.session.tool_recorder();
+        let binding = ToolExecutionBinding::attributed(scope.clone(), None, None, recorder.clone());
         let snapshot = admission.binding();
         let registry = &snapshot.runtime.registry;
-        let hook_recorder: Arc<dyn crate::contracts::ExecutionRecorder> =
-            match &self.session.session_store {
-                Some(store) => Arc::new(crate::core::SessionExecutionRecorder::detached(
-                    store.clone(),
-                    admission.scope().execution_id,
-                )),
-                None => Arc::new(crate::contracts::NoopExecutionRecorder),
-            };
+        let hook_recorder = self.session.execution_recorder(scope, None);
         let execution = registry.execution_context_for_model(
-            crate::core::ModelExecutionBinding::with_recorder(
-                admission.scope().clone(),
-                hook_recorder,
-            )
-            .with_tool_recorder(binding.recorder()),
+            ModelExecutionBinding::with_recorder(scope.clone(), hook_recorder)
+                .with_tool_recorder(recorder),
             self.services.approval.clone(),
             snapshot.permission_mode,
             snapshot.model_ref.as_ref(),
         )?;
         Ok(BoundTools::from_execution(&execution, binding))
+    }
+}
+
+impl SessionState {
+    pub(super) fn execution_recorder(
+        &self,
+        scope: &ExecutionScope,
+        turn_id: Option<TurnId>,
+    ) -> Arc<dyn ExecutionRecorder> {
+        let Some(store) = self.session_store.clone() else {
+            return Arc::new(NoopExecutionRecorder);
+        };
+        let id = scope.execution_id;
+        Arc::new(match turn_id {
+            Some(turn_id) => SessionExecutionRecorder::for_turn(store, id, self.thread_id, turn_id),
+            None => SessionExecutionRecorder::detached(store, id),
+        })
+    }
+
+    pub(super) fn tool_recorder(&self) -> Arc<dyn ToolExecutionRecorder> {
+        match &self.session_store {
+            Some(store) => Arc::new(SessionToolExecutionRecorder::new(store.clone())),
+            None => Arc::new(NoopToolExecutionRecorder),
+        }
     }
 }
 

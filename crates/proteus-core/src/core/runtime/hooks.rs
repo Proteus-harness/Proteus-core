@@ -1,13 +1,11 @@
 use super::{AgentRuntime, execution::ExecutionAdmission};
 use crate::{
     contracts::{
-        ExecutionAttribution, ExecutionHooks, ExecutionRecorder, HookEvent, HookEventKind,
-        HookInput, HookTurnStatus, NoopExecutionRecorder,
+        ExecutionAttribution, ExecutionHooks, HookEvent, HookEventKind, HookInput, HookTurnStatus,
     },
-    core::{SessionExecutionRecorder, TurnSettlementStatus},
+    core::TurnSettlementStatus,
     domain::{AgentOutput, TurnId},
 };
-use std::sync::Arc;
 
 impl AgentRuntime {
     pub(super) async fn notify_turn_started(
@@ -65,15 +63,9 @@ impl AgentRuntime {
             self.session.thread_id,
             turn_id,
         );
-        let recorder: Arc<dyn ExecutionRecorder> = match &self.session.session_store {
-            Some(store) => Arc::new(SessionExecutionRecorder::for_turn(
-                store.clone(),
-                execution_id,
-                self.session.thread_id,
-                turn_id,
-            )),
-            None => Arc::new(NoopExecutionRecorder),
-        };
+        let recorder = self
+            .session
+            .execution_recorder(admission.scope(), Some(turn_id));
         let status = match status {
             TurnSettlementStatus::Success => HookTurnStatus::Success,
             TurnSettlementStatus::Error => HookTurnStatus::Error,
