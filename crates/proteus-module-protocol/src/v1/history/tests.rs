@@ -255,3 +255,40 @@ fn before_model_trace_and_hook_reply_keep_rewrites_without_repeating_messages() 
     }
     Ok(())
 }
+
+#[test]
+fn preparation_reuse_requires_the_exact_current_delta() -> Result<()> {
+    let export = ProcessComponentExportRef::new("workflow", "test");
+    let base = Base::capture("one", &export, messages().as_array().unwrap(), None, &[]);
+    let mut params = json!({"input":{"messages":messages()}});
+    let next = base
+        .begin("host.context.prepare", &mut params, true)?
+        .unwrap();
+    let mut result = json!({"output":{"messages":messages(),"changed":false}});
+    next.finish(&mut result, true)?;
+    let wire = result.clone();
+    assert!(!base.take_unchanged_preparation(&mut result));
+    assert_eq!(wire, result);
+    for (key, bad) in [
+        ("spans", json!([[0, 0, 1]])),
+        ("spans", json!([[0, 1, 2]])),
+        ("added", json!([{"id":"tail"}])),
+        ("extra", json!(null)),
+    ] {
+        let mut candidate = wire.clone();
+        candidate["output"]["messages"][key] = bad;
+        let original = candidate.clone();
+        assert!(!next.take_unchanged_preparation(&mut candidate));
+        assert_eq!(candidate, original);
+    }
+    assert!(next.take_unchanged_preparation(&mut result));
+    assert_eq!(result, json!({"output":{"messages":[],"changed":false}}));
+    let mut edited = json!({"output":{"messages":messages()}});
+    edited["output"]["messages"][0]["text"] = json!("changed under same ID");
+    let expected = edited.clone();
+    next.finish(&mut edited, true)?;
+    assert!(!next.take_unchanged_preparation(&mut edited));
+    next.finish(&mut edited, false)?;
+    assert_eq!(edited, expected);
+    Ok(())
+}

@@ -259,6 +259,24 @@ pub fn validate_hook_response_owned(event: HookEvent, response: &HookResponse) -
     apply_or_validate_hook_response(event, response, false).map(drop)
 }
 
+/// Diagnostics cannot change messages or mappings. Validate those before
+/// mutation so a failed contribution leaves the journal input intact.
+pub fn apply_preparation_diagnostics(
+    input: &super::ContextPreparationInput,
+    output: &mut super::ContextPreparationOutput,
+    diagnostics: &super::ContextPreparationDiagnostics,
+) -> Result<()> {
+    super::validate_context_preparation_output(input, output)?;
+    let original_token_estimate = if output.changed {
+        output.original_token_estimate.or(input.token_estimate)
+    } else {
+        diagnostics.original_token_estimate
+    };
+    output.set_diagnostics(diagnostics);
+    output.original_token_estimate = original_token_estimate;
+    Ok(())
+}
+
 fn apply_or_validate_hook_response(
     mut event: HookEvent,
     response: &HookResponse,
@@ -287,14 +305,7 @@ fn apply_or_validate_hook_response(
             HookEvent::BeforeContext { input, output, .. },
             HookResponse::ContextPreparationDiagnostics { diagnostics },
         ) => {
-            let original_token_estimate = if output.changed {
-                output.original_token_estimate.or(input.token_estimate)
-            } else {
-                diagnostics.original_token_estimate
-            };
-            output.set_diagnostics(diagnostics);
-            output.original_token_estimate = original_token_estimate;
-            super::validate_context_preparation_output(input, output)?;
+            apply_preparation_diagnostics(input, output, diagnostics)?;
         }
         (
             HookEvent::BeforeModel { request, .. },

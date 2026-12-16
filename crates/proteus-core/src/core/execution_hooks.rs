@@ -192,6 +192,20 @@ impl ExecutionHooks for RuntimeHookChain {
                     result = &mut invocation => result,
                 }
             };
+            // A final diagnostics-only step has no trace or downstream
+            // subscriber to preserve the original for. Keep both history
+            // buffers in place. Errors still take the normal recording path.
+            record |= host.started_child.load(Ordering::Relaxed);
+            if index == last
+                && !record
+                && accepted.is_none()
+                && let Ok(HookResponse::ContextPreparationDiagnostics { diagnostics }) = &outcome
+                && let HookEvent::BeforeContext { input, output, .. } = &mut trace.input.event
+                && crate::contracts::apply_preparation_diagnostics(input, output, diagnostics)
+                    .is_ok()
+            {
+                return Ok(trace.input.event);
+            }
             let validated = outcome.and_then(|response| {
                 // A no-op contribution retains the accepted event. Model
                 // boundaries still run canonical request shaping below.
@@ -234,7 +248,6 @@ impl ExecutionHooks for RuntimeHookChain {
                 };
                 Ok((response, Some(next)))
             });
-            record |= host.started_child.load(Ordering::Relaxed);
             match validated {
                 Ok((response, next)) => {
                     // A single request-only projection already has a durable

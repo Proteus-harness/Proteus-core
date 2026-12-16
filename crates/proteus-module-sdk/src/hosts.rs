@@ -61,23 +61,37 @@ impl HostBridge {
                 .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
-    fn call(&self, method: &str, mut params: Value) -> anyhow::Result<Value> {
+    fn call(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        self.exchange(method, params, false).map(|(value, _)| value)
+    }
+
+    fn exchange(
+        &self,
+        method: &str,
+        mut params: Value,
+        reuse_preparation: bool,
+    ) -> anyhow::Result<(Value, bool)> {
         // Never block an independent callback on a pending RPC. Only a
         // single in-flight exchange can advance this invocation's base.
         let Some(mut base) = self.history.as_ref().and_then(|b| b.try_lock().ok()) else {
             return self
                 .transport
-                .call_host(&self.invocation_id, method, params);
+                .call_host(&self.invocation_id, method, params)
+                .map(|value| (value, false));
         };
         let next = base.begin(method, &mut params, true)?;
         let mut result = self
             .transport
             .call_host(&self.invocation_id, method, params)?;
+        let mut unchanged = false;
         if let Some(next) = next {
-            next.finish(&mut result, false)?;
+            unchanged = reuse_preparation && next.take_unchanged_preparation(&mut result);
+            if !unchanged {
+                next.finish(&mut result, false)?;
+            }
             *base = next;
         }
-        Ok(result)
+        Ok((result, unchanged))
     }
 }
 
@@ -394,10 +408,21 @@ impl WorkflowModuleHost for WorkflowHostBridge {
         &self,
         input: &ContextPreparationInput,
     ) -> Result<ContextPreparationResult, ProcessModuleError> {
-        self.call(
-            WORKFLOW_HOST_PREPARE_CONTEXT_METHOD,
-            single_param("input", workflow_value(input)?),
-        )
+        let (value, unchanged) = self
+            .0
+            .exchange(
+                WORKFLOW_HOST_PREPARE_CONTEXT_METHOD,
+                single_param("input", workflow_value(input)?),
+                true,
+            )
+            .map_err(model_callback_error)?;
+        // Keep the strict decoder for the entire envelope, including diagnostics.
+        // An exact delta refers to this call's typed input, even on a rolling base.
+        let mut result: ContextPreparationResult = workflow_response(value)?;
+        if unchanged {
+            result.output.messages.clone_from(&input.messages);
+        }
+        Ok(result)
     }
 
     fn visible_tools(&self, cwd: &std::path::Path) -> Result<Vec<ToolSpec>, ProcessModuleError> {

@@ -371,14 +371,25 @@ impl AgentRuntime {
         else {
             return;
         };
-        let result = match serde_json::to_value(snapshot) {
-            Ok(value) => {
-                session_store
-                    .write_metadata(crate::core::CONFIG_SNAPSHOT_FILE, value)
-                    .await
+        // TurnOpened already owns this turn's exact snapshot. Rewriting
+        // identical inspection metadata only creates another durable CAS receipt.
+        let result: Result<()> = async {
+            let key = crate::core::CONFIG_SNAPSHOT_FILE;
+            let value = serde_json::to_value(snapshot)?;
+            let previous = session_store.read_metadata_document(key).await?;
+            if previous.as_ref().is_some_and(|doc| doc.value == value) {
+                return Ok(());
             }
-            Err(error) => Err(error.into()),
-        };
+            session_store
+                .compare_exchange_metadata(
+                    key.to_owned(),
+                    previous.map(|doc| doc.etag),
+                    Some(value),
+                )
+                .await?;
+            Ok(())
+        }
+        .await;
         if let Err(error) = result {
             eprintln!("warning: failed to persist session config snapshot: {error:#}");
         }

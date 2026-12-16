@@ -458,14 +458,18 @@ async fn runtime_writes_config_snapshot_when_session_is_persisted() {
     replace_workflow_for_test(&runtime, Arc::new(DelayedWorkflow)).await;
     runtime.run("persist session".to_owned()).await.unwrap();
 
-    let value = runtime
-        .session_store()
-        .expect("session store")
-        .read_metadata_document(crate::core::CONFIG_SNAPSHOT_FILE)
-        .await
-        .expect("read config snapshot")
-        .expect("config snapshot persisted")
-        .value;
+    let store = runtime.session_store().unwrap();
+    let read_snapshot = || async {
+        store
+            .read_metadata_document(crate::core::CONFIG_SNAPSHOT_FILE)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let first = read_snapshot().await;
+    runtime.run("same config".to_owned()).await.unwrap();
+    assert_eq!(read_snapshot().await.etag, first.etag);
+    let value = first.value;
 
     assert_eq!(
         value["schema_version"],
@@ -532,6 +536,17 @@ async fn runtime_writes_config_snapshot_when_session_is_persisted() {
             _ => None,
         })
         .expect("latest turn_opened");
+    let refreshed = read_snapshot().await;
+    assert_ne!(refreshed.etag, first.etag);
+    assert_eq!(refreshed.value, opened.config_snapshot);
+    let snapshots: Vec<_> = records
+        .iter()
+        .filter_map(|record| match &record.entry {
+            crate::core::JournalEntry::TurnOpened(turn) => Some(&turn.config_snapshot),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(snapshots, [&value, &value, &refreshed.value]);
     let turn_snapshot: SessionConfigSnapshot =
         serde_json::from_value(opened.config_snapshot.clone()).expect("turn config snapshot");
     assert_eq!(module_epoch, 1);
