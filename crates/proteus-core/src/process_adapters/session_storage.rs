@@ -28,7 +28,7 @@ use super::{
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 // Cold snapshots and hibernated writers can require a complete journal fold
 // inside one call. Leave time for paging under Desktop's startup window.
-const JOURNAL_RECOVERY_TIMEOUT_MS: u64 = 60_000;
+const JOURNAL_RECOVERY_TIMEOUT_MS: u64 = 240_000;
 
 pub struct ProcessSessionStorage {
     client: ProcessExportClient,

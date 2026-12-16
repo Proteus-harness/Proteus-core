@@ -360,6 +360,13 @@ fn terminal_value(terminal: InvocationTerminal, module_id: &str, method: &str) -
         InvocationTerminal::ModuleError(error) => ProcessInvocationFailure::Module(error),
         InvocationTerminal::Canceled => ProcessInvocationFailure::Canceled,
         InvocationTerminal::TimedOut => ProcessInvocationFailure::TimedOut,
+        InvocationTerminal::FrameTooLarge {
+            bytes,
+            max_frame_bytes,
+        } => ProcessInvocationFailure::FrameTooLarge {
+            bytes,
+            max_frame_bytes,
+        },
         InvocationTerminal::ComponentLost(failure) => {
             ProcessInvocationFailure::ComponentLost(failure)
         }
@@ -408,6 +415,17 @@ mod tests {
                 InvocationTerminal::TimedOut,
                 ProcessInvocationFailure::TimedOut,
                 "timed out",
+            ),
+            (
+                InvocationTerminal::FrameTooLarge {
+                    bytes: 8498691,
+                    max_frame_bytes: 8388608,
+                },
+                ProcessInvocationFailure::FrameTooLarge {
+                    bytes: 8498691,
+                    max_frame_bytes: 8388608,
+                },
+                "8498691 bytes exceeds transport.max_frame_bytes=8388608",
             ),
             (
                 InvocationTerminal::ComponentLost(ComponentFailure::Protocol),

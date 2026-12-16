@@ -8,6 +8,10 @@ pub enum ProcessInvocationFailure {
     Module(ProcessModuleRpcError),
     Canceled,
     TimedOut,
+    FrameTooLarge {
+        bytes: usize,
+        max_frame_bytes: usize,
+    },
     ComponentLost(ComponentFailure),
 }
 
@@ -57,6 +61,13 @@ impl fmt::Display for ProcessInvocationError {
             }
             ProcessInvocationFailure::Canceled => write!(formatter, "{prefix} was canceled"),
             ProcessInvocationFailure::TimedOut => write!(formatter, "{prefix} timed out"),
+            ProcessInvocationFailure::FrameTooLarge {
+                bytes,
+                max_frame_bytes,
+            } => write!(
+                formatter,
+                "{prefix} request of {bytes} bytes exceeds transport.max_frame_bytes={max_frame_bytes}"
+            ),
             ProcessInvocationFailure::ComponentLost(failure) => {
                 write!(formatter, "{prefix} lost its component: {failure:?}")
             }
@@ -70,6 +81,7 @@ impl Error for ProcessInvocationError {
             ProcessInvocationFailure::Module(error) => Some(error),
             ProcessInvocationFailure::Canceled
             | ProcessInvocationFailure::TimedOut
+            | ProcessInvocationFailure::FrameTooLarge { .. }
             | ProcessInvocationFailure::ComponentLost(_) => None,
         }
     }

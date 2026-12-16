@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::Result;
-use proteus_process_host::{NewlineJsonFraming, ProcessTransport};
+use proteus_process_host::{NewlineJsonFraming, ProcessTransport, SendFrameError};
 
 use super::{
     broker::{ComponentBrokerSnapshot, ControlCommand, RootCommand, StartRequest},
@@ -552,6 +552,21 @@ impl LoopState {
             .queue_frame(frame);
         let dispatch = match dispatch {
             Ok(dispatch) => dispatch,
+            Err(SendFrameError::FrameTooLarge {
+                bytes,
+                max_frame_bytes,
+            }) => {
+                // No bytes or queue slots have been consumed. Keep the worker,
+                // its other invocations and the outer admission loop alive.
+                self.finish_without_admission(
+                    id,
+                    InvocationTerminal::FrameTooLarge {
+                        bytes,
+                        max_frame_bytes,
+                    },
+                );
+                return;
+            }
             Err(error) => {
                 self.resource_failure(format!("failed to queue invocation {id}: {error}"));
                 return;
