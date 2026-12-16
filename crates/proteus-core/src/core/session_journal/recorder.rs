@@ -21,7 +21,10 @@ use super::{
     ToolCallRecorded, ToolResultRecorded,
 };
 
-const MODEL_REQUEST_SUMMARY_MIN_BYTES: usize = 1024 * 1024;
+// The journal already owns the messages. Limit extra diagnostic copies
+// even while a conversation is still too short to fill its context window.
+const MODEL_REQUEST_SUMMARY_MIN_BYTES: usize = 16 * 1024;
+const MODEL_REQUEST_SUMMARY_MIN_MESSAGES: usize = 32;
 
 fn model_request_entry(
     exchange_id: ExchangeId,
@@ -32,7 +35,9 @@ fn model_request_entry(
 ) -> Result<JournalEntry> {
     if summarize {
         let encoded_request_bytes = crate::json_size::exact_encoded_len(request)?;
-        if encoded_request_bytes >= MODEL_REQUEST_SUMMARY_MIN_BYTES {
+        if encoded_request_bytes >= MODEL_REQUEST_SUMMARY_MIN_BYTES
+            || request.messages.len() >= MODEL_REQUEST_SUMMARY_MIN_MESSAGES
+        {
             return Ok(JournalEntry::ModelRequestSummaryRecorded(
                 ModelRequestSummaryRecorded {
                     exchange_id,
@@ -411,6 +416,24 @@ mod tests {
                 &CanonicalModelRequest::new(request.model.clone(), Vec::new()),
                 true
             ),
+            JournalEntry::ModelRequestRecorded(_)
+        ));
+
+        let mut short = CanonicalModelRequest::new(request.model.clone(), Vec::new());
+        for _ in 0..32 {
+            short
+                .messages
+                .push(CanonicalMessage::text(MessageRole::User, "ok"));
+        }
+        assert!(
+            crate::json_size::exact_encoded_len(&short).unwrap() < MODEL_REQUEST_SUMMARY_MIN_BYTES
+        );
+        assert!(matches!(
+            entry(&short, true),
+            JournalEntry::ModelRequestSummaryRecorded(_)
+        ));
+        assert!(matches!(
+            entry(&short, false),
             JournalEntry::ModelRequestRecorded(_)
         ));
 
