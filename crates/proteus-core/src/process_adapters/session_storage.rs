@@ -19,7 +19,8 @@ use crate::contracts::{
     SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE, SESSION_STORAGE_CHECKPOINT_SUFFIX_FEATURE,
     SESSION_STORAGE_DELETE_CLOSED_FEATURE, SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE,
     SESSION_STORAGE_DISPLAY_TAIL_FEATURE, SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE,
-    SessionStorage, SessionStorageFailure, SessionStorageRequest, SessionStorageResponse,
+    SESSION_STORAGE_WORKSPACE_HEALTH_FEATURE, SessionStorage, SessionStorageFailure,
+    SessionStorageRequest, SessionStorageResponse,
 };
 
 use super::{
@@ -131,6 +132,11 @@ impl SessionStorage for ProcessSessionStorage {
     fn supports_display_tail(&self) -> bool {
         self.client
             .supports_feature(SESSION_STORAGE_DISPLAY_TAIL_FEATURE)
+    }
+
+    fn supports_workspace_health(&self) -> bool {
+        self.client
+            .supports_feature(SESSION_STORAGE_WORKSPACE_HEALTH_FEATURE)
     }
 
     fn supports_attachment_retention(&self) -> bool {

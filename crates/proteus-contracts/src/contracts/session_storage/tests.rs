@@ -458,46 +458,56 @@ fn writer_model_context_request_roundtrips_and_accepts_only_model_context_respon
 }
 
 #[test]
-fn display_candidates_are_workspace_bound_and_cannot_substitute_verified_summaries() {
+fn descriptor_catalogs_are_workspace_bound_and_cannot_substitute_verified_summaries() {
+    let workspace = std::env::current_dir().unwrap().join("work");
     let descriptor = StorageSessionDescriptor {
         session: session(),
         parent_session_id: None,
-        workspace_path: "/work".into(),
+        workspace_path: workspace.clone(),
         local_path: Some("/sessions/one".into()),
         record_location: None,
         created_at_ms: 1,
         updated_at_ms: 2,
     };
-    let request = SessionStorageRequest::ListCandidates {
-        config_root: "/config".into(),
-        workspace_path: Some("/work".into()),
-    };
-    request
-        .validate_response(&SessionStorageResponse::Candidates {
-            sessions: vec![descriptor.clone()],
-        })
-        .unwrap();
-    assert!(
-        request
-            .validate_response(&SessionStorageResponse::Candidates {
-                sessions: vec![descriptor.clone(), descriptor.clone()],
-            })
-            .is_err()
-    );
-    let mut other = descriptor;
+    let mut other = descriptor.clone();
     other.workspace_path = "/other".into();
-    assert!(
+    for request in [
+        SessionStorageRequest::ListCandidates {
+            config_root: "/config".into(),
+            workspace_path: Some(workspace.clone()),
+        },
+        SessionStorageRequest::CheckWorkspace {
+            config_root: "/config".into(),
+            workspace_path: workspace,
+        },
+    ] {
+        request.validate().unwrap();
         request
             .validate_response(&SessionStorageResponse::Candidates {
-                sessions: vec![other],
+                sessions: vec![descriptor.clone()],
             })
-            .is_err()
-    );
-    assert!(
-        request
-            .validate_response(&SessionStorageResponse::Sessions { sessions: vec![] })
-            .is_err()
-    );
+            .unwrap();
+        for response in [
+            SessionStorageResponse::Candidates {
+                sessions: vec![descriptor.clone(), descriptor.clone()],
+            },
+            SessionStorageResponse::Candidates {
+                sessions: vec![other.clone()],
+            },
+            SessionStorageResponse::Sessions { sessions: vec![] },
+        ] {
+            assert!(request.validate_response(&response).is_err());
+        }
+    }
+}
+
+#[test]
+fn workspace_health_requires_an_absolute_workspace_path() {
+    let request = SessionStorageRequest::CheckWorkspace {
+        config_root: "/config".into(),
+        workspace_path: "workspace".into(),
+    };
+    assert!(request.validate().is_err());
 }
 
 #[test]

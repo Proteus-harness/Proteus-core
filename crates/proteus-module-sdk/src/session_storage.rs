@@ -5,7 +5,8 @@ use proteus_contracts::contracts::{
     ProcessComponentExportInitialize, ProcessComponentExportManifest, ProcessModuleComposition,
     SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE, SESSION_STORAGE_DELETE_CLOSED_FEATURE,
     SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE, SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
-    SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE, SessionStorageRequest, SessionStorageResponse,
+    SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE, SESSION_STORAGE_WORKSPACE_HEALTH_FEATURE,
+    SessionStorageRequest, SessionStorageResponse,
 };
 use proteus_contracts::storage::journal::JournalEntry;
 use serde_json::Value;
@@ -25,6 +26,10 @@ pub trait SessionStorageModule: Send + Sync {
     }
 
     fn supports_display_tail(&self) -> bool {
+        false
+    }
+
+    fn supports_workspace_health(&self) -> bool {
         false
     }
 
@@ -63,6 +68,7 @@ impl<T: SessionStorageModule> SessionStorageExport<T> {
                 self.storage.supports_display_projection()
             }
             SESSION_STORAGE_DISPLAY_TAIL_FEATURE => self.storage.supports_display_tail(),
+            SESSION_STORAGE_WORKSPACE_HEALTH_FEATURE => self.storage.supports_workspace_health(),
             SESSION_STORAGE_DELETE_CLOSED_FEATURE => self.storage.supports_delete_closed(),
             SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE => {
                 self.storage.supports_attachment_retention()
@@ -94,6 +100,7 @@ impl<T: SessionStorageModule> Export for SessionStorageExport<T> {
                 SESSION_STORAGE_DELETE_CLOSED_FEATURE,
                 SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE,
                 SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE,
+                SESSION_STORAGE_WORKSPACE_HEALTH_FEATURE,
             ]
             .into_iter()
             .filter(|feature| self.negotiated(feature))
@@ -126,6 +133,11 @@ impl<T: SessionStorageModule> Export for SessionStorageExport<T> {
             && !self.negotiated(SESSION_STORAGE_DISPLAY_TAIL_FEATURE)
         {
             bail!("session storage display tail was not negotiated");
+        }
+        if matches!(request, SessionStorageRequest::CheckWorkspace { .. })
+            && !self.negotiated(SESSION_STORAGE_WORKSPACE_HEALTH_FEATURE)
+        {
+            bail!("session storage workspace health was not negotiated");
         }
         if matches!(request, SessionStorageRequest::DeleteClosed { .. })
             && !self.negotiated(SESSION_STORAGE_DELETE_CLOSED_FEATURE)

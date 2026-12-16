@@ -3,6 +3,10 @@ use crate::storage::journal::{JOURNAL_SCHEMA_VERSION, JournalEntry};
 
 pub(super) fn validate_additional_request(request: &SessionStorageRequest) -> Result<()> {
     match request {
+        SessionStorageRequest::CheckWorkspace { workspace_path, .. } => ensure!(
+            workspace_path.is_absolute(),
+            "storage workspace health requires an absolute workspace path"
+        ),
         SessionStorageRequest::CompareSnapshots { snapshot, prefix } => {
             validate_snapshot(snapshot)?;
             validate_snapshot(prefix)?;
@@ -206,6 +210,16 @@ impl SessionStorageRequest {
                 workspace_path.as_deref(),
                 "storage candidates contain duplicate sessions",
                 "storage candidate belongs to another workspace",
+            )?,
+            (
+                Self::CheckWorkspace { workspace_path, .. },
+                SessionStorageResponse::Candidates { sessions },
+            ) => validate_catalog(
+                sessions,
+                |entry| entry,
+                Some(workspace_path),
+                "storage workspace health contains duplicate sessions",
+                "storage workspace health returned another workspace",
             )?,
             (Self::AcquireWriter { session }, SessionStorageResponse::Writer { lease, .. }) => {
                 ensure!(

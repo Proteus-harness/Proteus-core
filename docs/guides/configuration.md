@@ -2056,7 +2056,9 @@ PATH="$PWD/target/debug:$PATH" cargo run -p proteus-core -- --config configs/con
 Остальные selections он проверяет декларативно; полный strict handshake всех
 активных exports проверяют conformance gate и реальная сборка runtime snapshot.
 
-Сессии `doctor` проверяет только для выбранного `--cwd` (или текущего каталога).
-Для полного аудита используйте `proteus --config codex doctor --all-sessions`.
-Scope указывается в выводе; проверка остаётся строгой и не обновляет старые
-session formats автоматически.
+По умолчанию `doctor` проверяет каталог и метаданные сессий выбранного проекта
+(`--cwd` или текущий каталог). Если модуль хранения не поддерживает
+`workspace_health_v1`, сохраняется прежняя проверка журналов проекта.
+Для полного аудита журналов всех проектов используйте
+`proteus --config codex doctor --all-sessions`. Обе проверки оставляют
+историю без изменений.

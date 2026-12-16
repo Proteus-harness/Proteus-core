@@ -22,6 +22,7 @@ pub const SESSION_STORAGE_DISPLAY_TAIL_FEATURE: &str = "display_tail";
 pub const SESSION_STORAGE_DELETE_CLOSED_FEATURE: &str = "delete_closed";
 pub const SESSION_STORAGE_CHECKPOINT_SUFFIX_FEATURE: &str = "checkpoint_suffix_v1";
 pub const SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE: &str = "model_request_summary_v1";
+pub const SESSION_STORAGE_WORKSPACE_HEALTH_FEATURE: &str = "workspace_health_v1";
 pub const SESSION_STORAGE_MAX_DISPLAY_TAIL_RECORDS: usize = 128;
 pub const SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES: usize = 32 * 1024 * 1024;
 pub const SESSION_STORAGE_MAX_PAGE_RECORDS: u32 = 1024;
@@ -237,6 +238,11 @@ pub enum SessionStorageRequest {
     ListCandidates {
         config_root: PathBuf,
         workspace_path: Option<PathBuf>,
+    },
+    /// Strictly check persisted session descriptors in one workspace.
+    CheckWorkspace {
+        config_root: PathBuf,
+        workspace_path: PathBuf,
     },
     AcquireWriter {
         session: SessionLocator,
@@ -533,6 +539,10 @@ pub trait SessionStorage: Send + Sync {
     }
 
     fn supports_display_tail(&self) -> bool {
+        false
+    }
+
+    fn supports_workspace_health(&self) -> bool {
         false
     }
 

@@ -1,11 +1,13 @@
 use std::path::Path;
 
+use anyhow::{Result, bail};
+use proteus_contracts::contracts::{SessionStorage, SessionStorageRequest, SessionStorageResponse};
 #[cfg(test)]
 use proteus_contracts::{
     domain::{new_session_id, new_thread_id},
     model_standard::{CanonicalMessage, MessageRole},
 };
-use proteus_core::core::{SessionStore, config_store_root, list_session_summaries_for_audit};
+use proteus_core::core::{config_store_root, list_session_summaries_for_audit};
 
 use super::DoctorFindings;
 
@@ -39,51 +41,50 @@ pub(super) fn check_session_storage(
         }
     };
     let config_root = config_store_root(config_path);
-    let (label, summaries) = match scope {
-        SessionScope::Workspace => (
-            format!("workspace {}", cwd.display()),
-            list_session_summaries_for_audit(service.clone(), &config_root, Some(cwd)),
-        ),
-        SessionScope::All => (
-            "all workspaces".to_owned(),
-            list_session_summaries_for_audit(service.clone(), &config_root, None),
-        ),
+    let (label, workspace) = match scope {
+        SessionScope::Workspace => (format!("workspace {}", cwd.display()), Some(cwd)),
+        SessionScope::All => ("all workspaces".to_owned(), None),
     };
-    if matches!(scope, SessionScope::Workspace) {
+    if workspace.is_some() {
         findings.ok(
             "session storage scope: current workspace; use doctor --all-sessions for a full audit",
         );
     }
-    match summaries {
-        Ok(summaries) => {
-            let mut message_count = 0_usize;
-            for summary in &summaries {
-                let messages = SessionStore::open(service.clone(), summary.session_dir.clone())
-                    .and_then(|store| store.load_messages());
-                match messages {
-                    Ok(messages) => message_count += messages.len(),
-                    Err(error) => {
-                        findings.error(format!(
-                            "session storage ({label}) history failed to load: {error:#}"
-                        ));
-                        return;
-                    }
-                }
-            }
-            findings.ok(format!(
-                "session storage ({label}): {} compatible persisted sessions, {} message records",
-                summaries.len(),
-                message_count
-            ));
+    let count = match workspace {
+        Some(workspace) if service.supports_workspace_health() => {
+            count_workspace_sessions(service.as_ref(), &config_root, workspace)
         }
+        _ => list_session_summaries_for_audit(service, &config_root, workspace)
+            .map(|summaries| summaries.len()),
+    };
+    match count {
+        Ok(count) => findings.ok(format!(
+            "session storage ({label}): {count} compatible persisted sessions"
+        )),
         Err(error) => findings.error(format!("session storage ({label}): {error:#}")),
     }
+}
+
+fn count_workspace_sessions(
+    service: &dyn SessionStorage,
+    config_root: &Path,
+    workspace: &Path,
+) -> Result<usize> {
+    let response = service.execute_blocking(SessionStorageRequest::CheckWorkspace {
+        config_root: config_root.to_owned(),
+        workspace_path: workspace.canonicalize()?,
+    })?;
+    let SessionStorageResponse::Candidates { sessions } = response else {
+        bail!("storage returned an unexpected workspace health response");
+    };
+    Ok(sessions.len())
 }
 
 #[cfg(test)]
 mod tests {
     use proteus_core::core::{
-        encode_workspace_path, list_session_summaries, list_workspace_session_summaries,
+        SessionStore, encode_workspace_path, list_session_summaries,
+        list_workspace_session_summaries,
     };
 
     use super::*;
@@ -233,7 +234,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn accepts_short_session_and_strictly_loads_its_history() {
+    async fn counts_compatible_persisted_sessions() {
         let config_root = tempfile::tempdir().expect("config root");
         let workspace = tempfile::tempdir().expect("workspace");
         let config_path = config_root.path().join("configs").join("config.toml");
@@ -264,10 +265,7 @@ mod tests {
 
         assert!(!findings.has_errors());
         assert!(findings.entries.iter().any(|entry| {
-            entry.level == "ok"
-                && entry
-                    .message
-                    .ends_with(": 1 compatible persisted sessions, 1 message records")
+            entry.level == "ok" && entry.message.ends_with(": 1 compatible persisted sessions")
         }));
     }
 }
