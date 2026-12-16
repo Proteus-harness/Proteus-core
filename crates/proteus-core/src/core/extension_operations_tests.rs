@@ -257,12 +257,11 @@ fn bind(
     Arc<dyn Model>,
     BoundTools,
 ) {
-    let service = Arc::new(ModelService::new(provider));
     let chain = Arc::new(RuntimeHookChain::new(
         vec![("helper".into(), hook)],
         scope.clone(),
         facts.clone(),
-        Some(service.clone()),
+        Some(Arc::new(ModelService::new(provider.clone()))),
     ));
     let hooks: Arc<dyn ExecutionHooks> = chain.clone();
     let tools = BoundTools::new(
@@ -275,7 +274,7 @@ fn bind(
     .with_conversation(Some(Arc::new(Snapshot)), Some(new_session_id()));
     let model: Arc<dyn Model> = Arc::new(
         BoundModel::new(
-            service.clone(),
+            provider.clone(),
             ModelExecutionBinding::with_recorder(scope.clone(), facts.clone()),
             1_000,
         )
@@ -298,7 +297,7 @@ fn bind(
     chain.bind_operations(ops.operations.as_ref().unwrap().clone());
     let root: Arc<dyn Model> = Arc::new(
         BoundModel::new(
-            service,
+            provider,
             ModelExecutionBinding::with_recorder(scope, facts),
             1_000,
         )

@@ -1,6 +1,8 @@
 //! Host-owned registration of built packages, inside the profile transaction.
 use super::*;
+use crate::process_adapters::{ProcessComponentConfig, ProcessExportLaunchConfig};
 use proteus_contracts::app_protocol::http::ComponentPackageInstall;
+use std::collections::btree_map::Entry;
 
 mod executable;
 
@@ -27,23 +29,28 @@ pub(super) fn apply(
             anyhow::bail!("component package exports must not be empty");
         }
         let mut exports = BTreeMap::new();
-        for (slot, ids) in &package.exports {
-            validate_identity(slot, "component package slot")?;
+        for (slot, ids) in package.exports {
+            validate_identity(&slot, "component package slot")?;
             if ids.is_empty() {
                 anyhow::bail!("component package exports.{slot} must not be empty");
             }
             let mut entries = BTreeMap::new();
             for id in ids {
-                validate_identity(id, "component package export id")?;
+                validate_identity(&id, "component package export id")?;
                 anyhow::ensure!(
                     id != "*",
                     "component package export must name a concrete instance, not '*'"
                 );
-                if entries.insert(id.clone(), serde_json::json!({})).is_some() {
-                    anyhow::bail!("duplicate component package export {slot}/{id}");
+                match entries.entry(id) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(ProcessExportLaunchConfig::default());
+                    }
+                    Entry::Occupied(entry) => {
+                        anyhow::bail!("duplicate component package export {slot}/{}", entry.key());
+                    }
                 }
             }
-            exports.insert(slot.clone(), entries);
+            exports.insert(slot, entries);
         }
         anyhow::ensure!(
             package.replace.is_empty() || package.initial_config.is_empty(),
@@ -70,11 +77,13 @@ pub(super) fn apply(
             if !touched.insert(package.id.clone()) || config.components.contains_key(&package.id) {
                 anyhow::bail!("component already exists: {}", package.id);
             }
-            let component: crate::process_adapters::ProcessComponentConfig =
-                serde_json::from_value(serde_json::json!({
-                    "command": command, "args": args, "exports": exports,
-                    "env_allowlist": package.env_allowlist, "icon": package.icon,
-                }))?;
+            let component = ProcessComponentConfig::from_exports(
+                command.clone(),
+                args.to_vec(),
+                package.env_allowlist,
+                package.icon,
+                exports,
+            );
             component.validate_for(&package.id, &format!("components.{}", package.id))?;
             config.components.insert(package.id, component);
             for (slot, entries) in package.initial_config {

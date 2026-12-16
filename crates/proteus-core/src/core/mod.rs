@@ -30,7 +30,7 @@ mod session_journal;
 mod session_store;
 mod tool_terminal_binding;
 mod topology;
-pub(crate) use topology::{missing_enabled_tool_messages, runtime_managed_tool};
+pub(crate) use topology::runtime_managed_tool;
 mod topology_render;
 mod unary;
 pub use unary::UnaryProcessClient;
@@ -95,15 +95,17 @@ pub(crate) use session_store::read_cache as session_read_cache;
 pub(crate) use session_store::subscribe_catalog_updates;
 pub(crate) use session_store::{
     CommittedDisplay, CompactTextRow, DisplayRecords, DisplayRestore, DisplayRows,
-    PrefixIdentities, PreparedSession, SessionReadView, SessionTranscriptAppend,
+    PrefixIdentities, PreparedSession, RefreshedDisplay, SessionReadView, SessionTranscriptAppend,
     StagedRenderRecord, StagedTextRow, delete_stored_session, prepare_latest_workspace_session,
     session_storage_binding, transcript_role,
 };
 pub use session_store::{
     SessionStore, StorageService, canonicalize_session_dir_path, configured_session_storage,
-    decode_workspace_path, delete_workspace_session, encode_workspace_path, list_session_summaries,
-    list_session_summaries_for_audit, list_workspace_session_summaries,
+    decode_workspace_path, delete_workspace_session, encode_workspace_path,
+    list_session_locations_for_audit, list_session_summaries, list_session_summaries_for_audit,
+    list_workspace_session_summaries,
 };
+pub(crate) use topology::missing_catalog_module;
 pub use topology::{
     ModelTopology, ModuleSourceTopology, ModuleTopology, SlotTopology, ToolTopology,
     TopologyBuildInput, TopologyEdge, TopologySnapshot, TopologyWarning, build_topology_snapshot,
@@ -118,11 +120,11 @@ pub(crate) use approval::{CachedApprovalTransport, ChannelApprovalTransport, Pen
 pub(crate) use assembly::catalog_module_source;
 pub(crate) use event_store::JsonlEventStore;
 pub(crate) use model_service::ModelService;
-pub(crate) use module_catalog::{ModuleBuildContext, ToolListing};
+pub(crate) use module_catalog::{ModuleBuildContext, ToolInventory, ToolListing};
 pub(crate) use permission_mode::ModeAwarePolicy;
 pub(crate) use runtime::{
-    ModelNameScope, PreparedUserMessage, QueuedMessagesSnapshot, RefreshedDisplay,
-    ReservedRunCompletion, SteeringQueueReceipt, UserMessageReservation,
+    BehaviorSelection, ModelNameScope, PreparedUserMessage, QueuedMessagesSnapshot,
+    ReservedRunCompletion, RuntimeExecutionState, SteeringQueueReceipt, UserMessageReservation,
     UserMessageReservationAttempt,
 };
 pub(crate) use user_input::{

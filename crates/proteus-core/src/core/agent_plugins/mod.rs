@@ -6,7 +6,7 @@ mod paths;
 #[cfg(test)]
 mod tests;
 
-use super::config::expand_user_path_from;
+use super::{ConfigInputs, config::expand_user_path_from};
 use crate::domain::{
     AddonConfig, ConfiguredMcpServerConfig, SkillPackageRoot, SkillRuntimeSettings,
 };
@@ -14,10 +14,32 @@ use anyhow::{Context, Result, bail};
 use proteus_contracts::app_protocol::addons::AppAgentPluginState;
 use std::{collections::BTreeSet, path::Path};
 
+const MANIFEST_FILE: &str = "plugin.json";
+const MCP_FILE: &str = "mcp.json";
+const INPUT_DOCUMENTS: [&str; 2] = [MANIFEST_FILE, MCP_FILE];
+
 pub(crate) struct ResolvedAddons {
     pub skills: SkillRuntimeSettings,
     pub servers: Vec<ConfiguredMcpServerConfig>,
     pub plugins: Vec<AppAgentPluginState>,
+}
+
+pub(crate) fn configured_roots(config: &AddonConfig) -> impl Iterator<Item = &Path> {
+    config.plugins.iter().map(|plugin| plugin.path.as_path())
+}
+
+pub(crate) fn observe_inputs<'a>(
+    inputs: &mut ConfigInputs,
+    roots: impl IntoIterator<Item = &'a Path>,
+    cwd: &Path,
+) {
+    for root in roots {
+        let root = expand_user_path_from(Some(cwd), root);
+        inputs.observe(&root);
+        for name in INPUT_DOCUMENTS {
+            inputs.observe(&root.join(name));
+        }
+    }
 }
 
 /// Read only fixed package metadata, with the same containment as loading.
@@ -26,13 +48,13 @@ pub(crate) fn fingerprint_documents<'a>(
     config: &'a AddonConfig,
     cwd: &'a Path,
 ) -> impl Iterator<Item = Vec<serde_json::Value>> + 'a {
-    config.plugins.iter().map(move |plugin| {
-        let path = expand_user_path_from(Some(cwd), plugin.path.as_path());
+    configured_roots(config).map(move |path| {
+        let path = expand_user_path_from(Some(cwd), path);
         match path.canonicalize() {
-            Ok(root) => ["plugin.json", "mcp.json"]
-                .iter()
+            Ok(root) => INPUT_DOCUMENTS
+                .into_iter()
                 .map(|name| {
-                    if *name == "mcp.json" && std::fs::symlink_metadata(root.join(name)).is_err() {
+                    if name == MCP_FILE && std::fs::symlink_metadata(root.join(name)).is_err() {
                         return serde_json::Value::Null;
                     }
                     match paths::read_json(&root, name) {
@@ -80,7 +102,7 @@ pub(crate) fn resolve(config: &AddonConfig, cwd: &Path) -> ResolvedAddons {
                 bail!("plugin data_key must not be empty");
             }
             let manifest =
-                manifest::parse(paths::read_json(&root, "plugin.json")?, &mut state.warnings)?;
+                manifest::parse(paths::read_json(&root, MANIFEST_FILE)?, &mut state.warnings)?;
             if !names.insert(manifest.name.clone()) {
                 bail!("duplicate Agent Plugin name: {}", manifest.name);
             }
@@ -106,10 +128,10 @@ pub(crate) fn resolve(config: &AddonConfig, cwd: &Path) -> ResolvedAddons {
                             .push("invalid plugin skills directory".into()),
                     }
                 }
-                if std::fs::symlink_metadata(root.join("mcp.json")).is_ok() {
+                if std::fs::symlink_metadata(root.join(MCP_FILE)).is_ok() {
                     let loaded = (|| -> Result<mcp::McpFile> {
                         let file: mcp::McpFile =
-                            serde_json::from_value(paths::read_json(&root, "mcp.json")?)?;
+                            serde_json::from_value(paths::read_json(&root, MCP_FILE)?)?;
                         if file.schema != mcp::MCP_SCHEMA {
                             bail!("unsupported or mismatched Agent Plugins MCP schema");
                         }

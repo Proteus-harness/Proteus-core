@@ -107,17 +107,14 @@ async fn failed_load_tracks_missing_include_for_recovery() {
 #[test]
 fn tracks_new_plugin_metadata_and_does_not_hide_writes_during_a_load() {
     let root = tempfile::tempdir().unwrap();
-    let mut config = crate::domain::AddonConfig::default();
-    config
-        .plugins
-        .push(serde_json::from_value(serde_json::json!({"path":"plugin"})).unwrap());
+    let source = Path::new("plugin");
     let plugin = root.path().join("plugin");
     std::fs::create_dir(&plugin).unwrap();
     let mut inputs = ConfigInputs::watching();
-    inputs.observe_plugins(&config, root.path());
+    crate::core::agent_plugins::observe_inputs(&mut inputs, [source], root.path());
     assert!(inputs.is_current());
     std::fs::write(plugin.join("plugin.json"), "{}").unwrap();
-    inputs.observe_plugins(&config, root.path());
+    crate::core::agent_plugins::observe_inputs(&mut inputs, [source], root.path());
     assert!(
         !inputs.is_current(),
         "later observations must not mask concurrent writes"

@@ -141,13 +141,9 @@ async fn model_request_cannot_redefine_or_expose_policy_hidden_tools() {
             Arc::default(),
             ToolExecutionBinding::detached(scope.clone()),
         );
-        let model = BoundModel::new(
-            Arc::new(ModelService::new(adapter.clone())),
-            ModelExecutionBinding::detached(scope),
-            0,
-        )
-        .with_tool_authority(tools)
-        .with_hooks(Arc::new(crate::contracts::NoExecutionHooks), cwd.clone());
+        let model = BoundModel::new(adapter.clone(), ModelExecutionBinding::detached(scope), 0)
+            .with_tool_authority(tools)
+            .with_hooks(Arc::new(crate::contracts::NoExecutionHooks), cwd.clone());
         let request = CanonicalModelRequest::new(
             ModelRef::new("probe", "probe"),
             vec![CanonicalMessage::text(MessageRole::User, "probe")],

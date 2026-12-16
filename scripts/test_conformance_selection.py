@@ -14,22 +14,42 @@ STORAGE = str(Path("/fixture/session-storage").resolve())
 
 
 class ConformanceSelection(unittest.TestCase):
+    def test_sdk_smoke_uses_both_emitted_paths_without_resolving_modules(self):
+        env = {"CARGO_TARGET_DIR": "custom cache"}
+        with (patch.object(runner, "test_env", return_value=env),
+              patch.object(runner, "select_source", side_effect=AssertionError),
+              patch.object(runner, "build_binary", side_effect=["/custom/example", "/custom/checker"]),
+              patch.object(runner.subprocess, "call", return_value=17) as smoke):
+            self.assertEqual(runner.main(["sdk"]), 17)
+        self.assertEqual(env["CARGO_TARGET_DIR"], str(runner.ROOT / "custom cache"))
+        smoke.assert_called_once_with(
+            [sys.executable, str(runner.ROOT / "examples/modules/rust-tool/smoke.py"),
+             "--module", "/custom/example", "--conformance", "/custom/checker"], cwd=runner.ROOT, env=env)
+
     def invoke(self, arguments, env=None, *, single=None):
         source = Path("/fixture/modules")
         artifacts = ({"skill-pack": "/fixture/bin/skill-pack"} if single == "skill-pack"
                      else {"session-storage": STORAGE})
         with (patch.object(runner, "test_env", return_value={} if env is None else dict(env)),
-              patch.object(build_module, "resolve", return_value=source) as resolve,
+              patch.object(build_module, "resolve", return_value=source) as standalone,
+              patch.object(runner, "select_source", return_value=(source, None)) as resolve,
               patch.object(runner.subprocess, "check_output", return_value=json.dumps(artifacts)) as listing,
               patch.object(runner, "build", return_value="/fixture/reference") as reference,
               patch.object(runner.subprocess, "call", return_value=0) as cargo):
             self.assertEqual(runner.main(arguments), 0)
-        if single is not None or resolve.called or listing.called:
-            resolve.assert_called_once_with("modules")
+        if single is not None or listing.called:
+            (standalone if single == "skill-pack" else resolve).assert_called_once_with("modules")
+            self.assertEqual(standalone.call_count + resolve.call_count, 1)
             selection = ["--package", single] if single is not None else []
             listing.assert_called_once_with(
                 [sys.executable, str(source / "package.py"), "--profile", "dev",
                  *selection, "--print-artifacts"], cwd=source, env=cargo.call_args.kwargs["env"], text=True)
+        else:
+            resolve.assert_not_called()
+            standalone.assert_not_called()
+        if reference.called:
+            reference.assert_called_once_with(env=cargo.call_args.kwargs["env"],
+                                              modules=source if listing.called else None)
         inventories = sum("--package" not in call.args[0] for call in listing.call_args_list)
         return (cargo.call_args.args[0], inventories, reference.call_count, cargo.call_args.kwargs["env"])
 
@@ -43,6 +63,19 @@ class ConformanceSelection(unittest.TestCase):
     def assert_source_only(self, args):
         env = self.assert_locked_run(args, (0, 0))
         self.assertFalse(any(key.startswith("PROTEUS_TEST_") for key in env))
+
+    def test_managed_source_change_stops_before_reference_and_tests(self):
+        with (patch.object(runner, "test_env", return_value={}),
+              patch.object(runner, "select_source", return_value=(Path("/managed"), "pin")),
+              patch.object(runner, "build_packages", return_value={"session-storage": STORAGE}),
+              patch.object(runner, "check_pin", side_effect=SystemExit("changed")) as check,
+              patch.object(runner, "build") as reference,
+              patch.object(runner.subprocess, "call") as cargo):
+            with self.assertRaisesRegex(SystemExit, "changed"):
+                runner.main(["full"])
+            check.assert_called_once_with(Path("/managed"), "pin")
+            reference.assert_not_called()
+            cargo.assert_not_called()
 
     def test_full_preserves_conformance_binary_coverage(self):
         command, packages, reference, env = self.invoke(["full", "--", "--nocapture"])
@@ -195,7 +228,8 @@ class ConformanceSelection(unittest.TestCase):
                      [*scope, "--no-run", "--lib"],
                      ["-p", "--offline", "proteus-core", "--lib", "--no-run"]):
             with self.subTest(args=args):
-                self.assertFalse(runner.compile_only(args, full=False, selected_test=None))
+                options = list(runner.fixture_options(args))
+                self.assertFalse(runner.compile_only(options, full=False, selected_test=None))
         overrides = {
             "PROTEUS_MODULES_SOURCE": "/fixture/modules",
             "PROTEUS_TEST_MODULE_BINARIES": json.dumps({"session-storage": STORAGE}),
@@ -350,6 +384,26 @@ class ConformanceSelection(unittest.TestCase):
                 self.assertIn("PROTEUS_TEST_MODULE_BINARIES", env)
                 self.assertIn("PROTEUS_TEST_REFERENCE_MODULE", env)
                 self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
+
+    def test_inventory_cannot_depend_on_test_spelling_or_libtest_filters(self):
+        for flags in (["--test", "mod*"], ["--test=mod*"], ["--", "--test"],
+                      ["--test=module_swap", "--test", "permission_modes"],
+                      ["--test", "permission_modes", "--test=config_profiles"]):
+            with self.subTest(flags=flags):
+                env = self.assert_locked_run(["-p", "proteus-core", *flags], (1, 1))
+                self.assertIn("PROTEUS_TEST_MODULE_BINARIES", env)
+        self.assert_source_only(["-p", "proteus-module-sdk", "--", "-p", "proteus-core"])
+        with self.assertRaisesRegex(SystemExit, "Select -p"):
+            runner.main(["--", "-p", "proteus-core"])
+
+    def test_package_selectors_prepare_core_only_when_it_can_be_selected(self):
+        for package in ("proteus-*", "proteus-core@0.2.0", "proteus-core:0.2.0",
+                        "proteus-co?e", "=proteus-core", "*"):
+            with self.subTest(package=package):
+                self.assert_locked_run(["-p" + package, "--test", "module_swap"], (1, 1))
+        self.assert_locked_run(["-p", "proteus-module-sdk", "--workspace"], (1, 1))
+        for package in ("proteus-module-*", "proteus-module-sdk@0.2.0"):
+            self.assert_source_only(["-p", package])
 
     def test_capability_environment_uses_only_the_skill_pack(self):
         fixture = {"skill-pack": "/fixture/bin/skill-pack"}

@@ -7,26 +7,42 @@ use serde_json::{Value, json};
 
 use crate::{
     contracts::{
-        Tool, ToolContext, UserInputAnswer, UserInputQuestion, UserInputQuestionOption,
+        Tool, ToolContext, ToolSource, UserInputAnswer, UserInputQuestion, UserInputQuestionOption,
         UserInputRequest,
     },
     domain::{ToolCall, ToolResult, ToolSafety, ToolSpec},
 };
 
-#[derive(Clone)]
-pub struct RequestUserInputTool {
+#[derive(Clone, Copy)]
+pub(crate) struct RequestUserInputTool {
     name: &'static str,
 }
 
 impl RequestUserInputTool {
-    pub fn new(name: &'static str) -> Self {
-        Self { name }
-    }
-}
+    pub(crate) const ALL: [Self; 2] = [
+        Self {
+            name: "request_user_input",
+        },
+        Self {
+            name: "AskUserQuestion",
+        },
+    ];
+    pub(crate) const DESCRIPTION: &str = "Request user input for one to three short questions and wait for \
+             the response. Use in plan mode for meaningful choices, ambiguity, \
+             preferences, or requirements that cannot be discovered through \
+             read-only exploration.";
+    pub(crate) const SAFETY: ToolSafety = ToolSafety::ReadOnly;
 
-impl Default for RequestUserInputTool {
-    fn default() -> Self {
-        Self::new("request_user_input")
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tool| tool.name == name)
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        self.name
+    }
+
+    pub(crate) fn source() -> ToolSource {
+        ToolSource::builtin("builtin")
     }
 }
 
@@ -77,10 +93,7 @@ impl Tool for RequestUserInputTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             self.name,
-            "Request user input for one to three short questions and wait for \
-             the response. Use in plan mode for meaningful choices, ambiguity, \
-             preferences, or requirements that cannot be discovered through \
-             read-only exploration.",
+            Self::DESCRIPTION,
             json!({
                 "type": "object",
                 "properties": {
@@ -175,7 +188,7 @@ impl Tool for RequestUserInputTool {
                     }
                 }
             }),
-            ToolSafety::ReadOnly,
+            Self::SAFETY,
         )
         .with_timeout(600_000)
         .with_metadata(json!({

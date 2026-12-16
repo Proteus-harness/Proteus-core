@@ -5,7 +5,7 @@ use crate::{
         CancellationToken, EventEmitter, EventSink, ExecutionScope, Model, ModelEventStream,
         NoopExecutionRecorder,
     },
-    core::{BoundModel, ModelExecutionBinding, ModelService},
+    core::{BoundModel, ModelExecutionBinding},
     domain::ModelRef,
     model_standard::{
         CanonicalMessage, CanonicalModelRequest, CanonicalModelResponse, ContentPart, FinishReason,
@@ -88,13 +88,7 @@ async fn anonymous_progress_is_not_republished_as_identified_completed_thoughts(
             turn,
             Arc::new(NoopExecutionRecorder),
         );
-        let model = BoundModel::new(
-            Arc::new(ModelService::new(Arc::new(Scripted(StdMutex::new(Some(
-                events,
-            )))))),
-            binding,
-            0,
-        );
+        let model = BoundModel::new(Arc::new(Scripted(StdMutex::new(Some(events)))), binding, 0);
         model
             .complete(CanonicalModelRequest::new(
                 ModelRef::new("fixture", "fixture"),

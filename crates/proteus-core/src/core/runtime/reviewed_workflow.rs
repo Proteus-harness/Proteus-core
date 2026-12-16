@@ -2,8 +2,7 @@
 use crate::{
     contracts::{
         AgentWorkflowContext, EventSink, ExecutionAttribution, HookEvent, HookEventKind, HookInput,
-        Workflow, WorkflowContinuation, WorkflowHistoryCheckpoint, WorkflowHistoryUpdate,
-        WorkflowOutput,
+        Workflow, WorkflowContinuation, WorkflowHistoryUpdate, WorkflowOutput,
     },
     domain::{AgentTask, Event, EventEnvelope},
     model_standard::{CanonicalMessage, InstructionBlock, InstructionKind},
@@ -80,16 +79,11 @@ pub(super) async fn run(
         recorder.normalize_candidate(&mut output).await?;
         // Validate and commit the candidate before waiting on its review. A
         // timeout, failed reviewer or cancellation retains this known progress.
-        context
-            .history_recorder
-            .checkpoint(WorkflowHistoryCheckpoint {
-                history: WorkflowHistoryUpdate {
-                    new_messages: output.new_messages.clone(),
-                    history_replacement: output.history_replacement.clone(),
-                    compactions: output.compactions.clone(),
-                },
-                tool_results: vec![],
-                preparation_target: None,
+        recorder
+            .commit_review(WorkflowHistoryUpdate {
+                new_messages: output.new_messages.clone(),
+                history_replacement: output.history_replacement.clone(),
+                compactions: output.compactions.clone(),
             })
             .await?;
         let reason = match context

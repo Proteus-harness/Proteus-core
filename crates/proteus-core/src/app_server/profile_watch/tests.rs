@@ -416,7 +416,9 @@ async fn instruction_file_edits_reload_without_touching_the_profile() {
     next_reload(&mut events).await;
     assert!(server.runtime.module_epoch().await > epoch);
     assert_eq!(
-        server.config.read().await.instructions[0].text.as_deref(),
+        server.authored_profile().await.instructions[0]
+            .text
+            .as_deref(),
         Some("other rules")
     );
     server.shutdown().await;
@@ -471,7 +473,7 @@ async fn inline_role_watches_physical_source_and_ui_save_keeps_parent_and_siblin
     std::fs::write(&path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
     next_reload(&mut events).await;
     assert_eq!(
-        server.config.read().await.permissions.mode,
+        server.authored_profile().await.permissions.mode,
         PermissionMode::Auto
     );
     assert_eq!(server.permission_mode().await, PermissionMode::Auto);

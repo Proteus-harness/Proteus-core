@@ -33,7 +33,7 @@ mod tool_diagnostics;
 use cli_app::CliAppClient;
 use cli_commands::{CliCommand, InspectPlanFormat, InspectTopologyFormat, parse_cli_command};
 #[cfg(test)]
-use cli_commands::{parse_app_server_http_command, parse_prompt_replay_command};
+use cli_commands::parse_app_server_http_command;
 use cli_doctor::run_doctor;
 use cli_init::run_init;
 use cli_prompt_replay::run_prompt_replay;
@@ -182,50 +182,38 @@ async fn run_cli() -> Result<()> {
         println!("{}", run_prompt_replay(&config, &cwd, command).await?);
         return Ok(());
     }
-    config.permissions.mode = resolve_permission_mode(&cli, config.permissions.mode)?;
+    let permission_mode = resolve_permission_mode(&cli, config.permissions.mode)?;
+    config.permissions.mode = permission_mode;
     if cli.new_session && cli.resume_session.is_some() {
         anyhow::bail!("--new-session conflicts with --resume-session");
     }
     if let CliCommand::InspectPlan(format) = command {
-        let (plan, _) = resolve_cli_assembly(
-            &config,
-            config_path.as_deref(),
-            &cwd,
-            config.permissions.mode,
-        )?;
+        let (plan, _) = resolve_cli_assembly(config, config_path.as_deref(), &cwd)?;
         println!("{}", render_inspect_plan(&plan, format)?);
         plan.ensure_valid()?;
         return Ok(());
     }
     if let CliCommand::InspectTopology(format) = command {
-        let snapshot = build_cli_topology(
-            &config,
-            config_path.as_deref(),
-            &cwd,
-            config.permissions.mode,
-        )?;
+        let snapshot = build_cli_topology(config, config_path.as_deref(), &cwd)?;
         println!("{}", render_inspect_topology(&snapshot, format)?);
         return Ok(());
     }
     if matches!(command, CliCommand::ToolsList) {
-        let (plan, catalog) = resolve_cli_assembly(
-            &config,
-            config_path.as_deref(),
-            &cwd,
-            config.permissions.mode,
-        )?;
+        let (plan, catalog) = resolve_cli_assembly(config, config_path.as_deref(), &cwd)?;
         plan.ensure_valid()?;
         let registry = build_tool_registry_for_listing(&plan, &catalog)?;
         println!("{}", render_tool_list(&registry));
         return Ok(());
     }
     if let CliCommand::Tui(start) = command {
+        // The terminal launcher keeps the selected mode, not the loaded profile.
+        drop(config);
         return cli_tui::run(
             config_path.as_deref(),
             &cwd,
             cli.resume_session.as_deref(),
             start,
-            config.permissions.mode,
+            permission_mode,
         )
         .await;
     }
@@ -270,11 +258,13 @@ async fn run_cli() -> Result<()> {
         .await;
     }
 
+    // The stdio child loads and owns the runtime profile.
+    drop(config);
     let mut client = CliAppClient::launch(
         config_path.as_deref(),
         &cwd,
         cli.resume_session.as_deref(),
-        config.permissions.mode,
+        permission_mode,
     )
     .await?;
     let result = if cli.interactive || cli.task.is_empty() {
@@ -321,105 +311,117 @@ fn build_tool_registry_for_listing(
     plan: &AssemblyPlan,
     catalog: &ModuleCatalog,
 ) -> Result<ToolRegistry> {
-    let config = plan.config();
-    let cwd = plan.cwd();
-    let agent_control = AgentControlRuntime::from_config(&config.agent_control)?;
+    build_inspection_tool_registry(plan.config(), catalog, plan.cwd(), None)
+}
+
+fn build_inspection_tool_registry(
+    config: &AppConfig,
+    catalog: &ModuleCatalog,
+    cwd: &std::path::Path,
+    mut warnings: Option<&mut Vec<TopologyWarning>>,
+) -> Result<ToolRegistry> {
+    let control = inspection_step(
+        &mut warnings,
+        "build agent control",
+        AgentControlRuntime::from_config(&config.agent_control),
+    )?
+    .unwrap_or_else(AgentControlRuntime::disabled);
+
+    let discover_hosted = || -> Result<_> {
+        let Some(selected) = config.selected_model_config()? else {
+            return Ok(None);
+        };
+        let model = catalog.build_model_adapter(&selected, cwd)?;
+        Ok(Some((
+            model.id().into_owned(),
+            model.provider_hosted_tools(&selected.model_ref())?,
+        )))
+    };
+
+    // Topology reports provider errors even if building the registry later
+    // fails. Listing and doctor must stop at the first registry error instead.
+    let discovered = if warnings.is_some() {
+        Some(
+            inspection_step(&mut warnings, "build model-hosted tools", discover_hosted())?
+                .flatten(),
+        )
+    } else {
+        None
+    };
     let mut tools = catalog.build_tools_for_inspection(config, cwd)?;
-    agent_control.register_tools(&mut tools, config.runtime.workflow_timeout_ms)?;
-    if let Some(model_config) = config.selected_model_config()? {
-        let model = catalog.build_model_adapter(&model_config, cwd)?;
-        register_provider_hosted_tools(
-            &mut tools,
-            model.id().as_ref(),
-            model.provider_hosted_tools(&model_config.model_ref())?,
+    inspection_step(
+        &mut warnings,
+        "register agent-control tools",
+        control.register_tools(&mut tools, config.runtime.workflow_timeout_ms),
+    )?;
+    let hosted = match discovered {
+        Some(hosted) => hosted,
+        None => discover_hosted()?,
+    };
+    if let Some((source, specs)) = hosted {
+        inspection_step(
+            &mut warnings,
+            "register model-hosted tools",
+            register_provider_hosted_tools(&mut tools, &source, specs),
         )?;
     }
     Ok(tools)
 }
 
+fn inspection_step<T>(
+    warnings: &mut Option<&mut Vec<TopologyWarning>>,
+    action: &str,
+    result: Result<T>,
+) -> Result<Option<T>> {
+    match (result, warnings) {
+        (Err(error), Some(warnings)) => {
+            warnings.push(TopologyWarning::error(format!(
+                "inspect could not {action}: {error:#}"
+            )));
+            Ok(None)
+        }
+        (result, _) => result.map(Some),
+    }
+}
+
 fn build_cli_topology(
-    config: &AppConfig,
+    config: AppConfig,
     config_path: Option<&std::path::Path>,
     cwd: &std::path::Path,
-    permission_mode: PermissionMode,
 ) -> Result<TopologySnapshot> {
-    let (plan, catalog) = resolve_cli_assembly(config, config_path, cwd, permission_mode)?;
-    let config = plan.config();
+    let (plan, catalog) = resolve_cli_assembly(config, config_path, cwd)?;
     let mut extra_warnings = Vec::new();
-    let agent_control = match AgentControlRuntime::from_config(&config.agent_control) {
-        Ok(control) => control,
+    let tool_entries = match build_inspection_tool_registry(
+        plan.config(),
+        &catalog,
+        cwd,
+        Some(&mut extra_warnings),
+    ) {
+        Ok(tools) => tools.entries(),
         Err(error) => {
-            extra_warnings.push(TopologyWarning::error(format!(
-                "inspect could not build agent control: {error:#}"
-            )));
-            AgentControlRuntime::disabled()
-        }
-    };
-    let hosted_tools = config.selected_model_config().and_then(|model_config| {
-        model_config
-            .map(|model_config| {
-                let model = catalog.build_model_adapter(&model_config, cwd)?;
-                Ok((
-                    model.id().into_owned(),
-                    model.provider_hosted_tools(&model_config.model_ref())?,
-                ))
-            })
-            .transpose()
-    });
-    let hosted_tools = match hosted_tools {
-        Ok(hosted) => hosted,
-        Err(error) => {
-            extra_warnings.push(TopologyWarning::error(format!(
-                "inspect could not build model-hosted tools: {error:#}"
-            )));
-            None
-        }
-    };
-    let tool_entries = match catalog.build_tools_for_inspection(config, cwd) {
-        Ok(mut tools) => {
-            if let Err(error) =
-                agent_control.register_tools(&mut tools, config.runtime.workflow_timeout_ms)
-            {
-                extra_warnings.push(TopologyWarning::error(format!(
-                    "inspect could not register agent-control tools: {error:#}"
-                )));
-            }
-            if let Some((source, specs)) = hosted_tools {
-                if let Err(error) = register_provider_hosted_tools(&mut tools, &source, specs) {
-                    extra_warnings.push(TopologyWarning::error(format!(
-                        "inspect could not register model-hosted tools: {error:#}"
-                    )));
-                }
-            }
-            tools.entries()
-        }
-        Err(error) => {
+            // In diagnostic mode only absence of the registry itself is fatal.
             extra_warnings.push(TopologyWarning::error(format!(
                 "inspect could not build ToolRegistry: {error:#}"
             )));
             Vec::new()
         }
     };
-
     Ok(build_topology_snapshot(TopologyBuildInput {
         plan: &plan,
         tools: &tool_entries,
         module_epoch: ModuleEpoch::initial(),
-        permission_mode,
+        permission_mode: plan.permission_mode,
         extra_warnings,
     }))
 }
 
 fn resolve_cli_assembly(
-    config: &AppConfig,
+    config: AppConfig,
     config_path: Option<&std::path::Path>,
     cwd: &std::path::Path,
-    permission_mode: PermissionMode,
 ) -> Result<(AssemblyPlan, ModuleCatalog)> {
-    let mut resolved_config = config.clone();
-    resolved_config.permissions.mode = permission_mode;
-    let catalog = ModuleCatalog::from_config(&resolved_config)?;
-    let plan = AssemblyPlan::resolve(resolved_config, config_path, cwd.to_path_buf(), &catalog)?;
+    let catalog = ModuleCatalog::from_config(&config)?;
+    let plan = AssemblyPlan::resolve(config, config_path, cwd.to_path_buf(), &catalog)?;
     Ok((plan, catalog))
 }
 

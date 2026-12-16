@@ -265,9 +265,8 @@ impl LoopState {
 
     fn reset_generation_with_reason(&mut self, failure: ComponentFailure, reason: Option<String>) {
         self.retired_manifest = None;
-        if let Some(mut worker) = self.worker.take() {
-            let _ = worker.transport.terminate();
-        }
+        // Retire the transport before settling callbacks and invocations.
+        drop(self.worker.take());
         for (_, callback) in self.callbacks.drain() {
             callback.abort.abort();
         }

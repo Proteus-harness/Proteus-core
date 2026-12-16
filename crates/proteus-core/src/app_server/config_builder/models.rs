@@ -7,15 +7,15 @@ pub(super) fn changed_roles<'a>(
     config: &'a AppConfig,
     baseline: Option<&'a AppConfig>,
 ) -> impl Iterator<Item = (&'a SourceModelRole, Option<&'a str>)> {
+    let source = baseline.map(|old| {
+        old.model_source
+            .role_lookup(config.model_source.roles.len())
+    });
     config.model_source.roles.iter().filter_map(move |role| {
         if !role.editable {
             return None;
         }
-        let previous = baseline?
-            .model_source
-            .roles
-            .iter()
-            .find(|old| old.name == role.name)?;
+        let previous = source.as_ref().and_then(|find| find(&role.name))?;
         (previous.model != role.model).then_some((previous, role.model.as_deref()))
     })
 }
@@ -152,18 +152,9 @@ pub(super) fn proposal(
         })
         .transpose()?;
     let selected = selected.filter(|value| value.as_deref() != source_choice(baseline));
-    let roles = role_models
-        .into_iter()
-        .flatten()
-        .filter(|(name, value)| {
-            baseline
-                .model_source
-                .roles
-                .iter()
-                .find(|role| &role.name == name)
-                .is_none_or(|role| &role.model != value)
-        })
-        .collect::<BTreeMap<_, _>>();
+    let mut roles = role_models.unwrap_or_default();
+    let previous = baseline.model_source.role_lookup(roles.len());
+    roles.retain(|name, value| previous(name).is_none_or(|role| role.model != *value));
     if presets.is_none() && selected.is_none() && roles.is_empty() {
         return Ok(None);
     }

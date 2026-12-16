@@ -32,7 +32,19 @@ class InstallStagingTests(unittest.TestCase):
         (self.runtime / 'current').symlink_to('releases/previous')
         self.target = self.root / 'target'
         executable(self.target / 'release/proteus', '#!/bin/sh\nexit 0\n')
-        executable(self.commands / 'cargo', '#!/bin/sh\nexit 0\n')
+        executable(self.commands / 'cargo', """#!/usr/bin/env python3
+import json,os,sys
+from pathlib import Path
+def arg(key): return sys.argv[sys.argv.index(key)+1]
+root = Path(arg('--manifest-path')).parent
+output = Path(arg('--target-dir')) / os.environ.get('FIXTURE_OUTPUT', 'release/proteus')
+assert arg('-p') == 'proteus-core' and arg('--bin') == 'proteus' and arg('--profile') == 'release'
+for _ in range(int(os.environ.get('FIXTURE_OUTPUTS', '1'))):
+    print(json.dumps(dict(reason='compiler-artifact', target=dict(name='proteus', kind=['bin']),
+        profile=dict(test=False), manifest_path=str(root/'crates/proteus-core/Cargo.toml'),
+        executable=str(output))))
+print(json.dumps(dict(reason='build-finished', success=True)))
+""")
         for name in ('node', 'npm'):
             executable(self.commands / name, '#!/bin/sh\nexit 0\n')
         modules = self.root / 'modules'
@@ -87,8 +99,8 @@ worker.write_text('// staged native worker fixture\\n')
                     'INSTALL_TRACE': str(self.trace)}
         self.env.pop('FAIL_RUNTIME', None)
 
-    def install(self):
-        return subprocess.run(['/bin/sh', str(INSTALL)], env=self.env,
+    def install(self, installer=None):
+        return subprocess.run(['/bin/sh', str(installer or INSTALL)], env=self.env,
                               cwd=self.root, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def test_both_node_workers_are_ready_before_snapshot_publication(self):
@@ -113,6 +125,24 @@ worker.write_text('// staged native worker fixture\\n')
         self.assertEqual((self.runtime / 'current/proteus').read_bytes(),
                          (self.target / 'release/proteus').read_bytes())
 
+    def test_target_specific_artifact_wins_over_an_existing_default_output(self):
+        self.env['FIXTURE_OUTPUT'] = 'configured triple/release/proteus'
+        output = self.target / self.env['FIXTURE_OUTPUT']
+        executable(output, '#!/bin/sh\necho configured\n')
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.runtime / 'current/proteus').read_bytes(), output.read_bytes())
+
+    def test_missing_or_duplicate_output_stops_before_staging(self):
+        for count in ('0', '2'):
+            with self.subTest(count=count):
+                self.env['FIXTURE_OUTPUTS'] = count
+                result = self.install()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('one existing proteus executable', result.stderr)
+                self.assertFalse(self.trace.exists())
+                self.assertEqual((self.runtime / 'current').resolve().name, 'previous')
+
     def test_node_install_failure_preserves_previous_release_and_removes_stage(self):
         self.env['FAIL_RUNTIME'] = 'opencode'
         result = self.install()
@@ -123,6 +153,34 @@ worker.write_text('// staged native worker fixture\\n')
         self.assertFalse((self.root / 'bin/proteus').exists())
         trace = [json.loads(line) for line in self.trace.read_text().splitlines()]
         self.assertEqual([row['name'] for row in trace], ['pi', 'opencode'])
+
+    def test_missing_stock_inputs_stop_publication_but_user_owned_files_need_no_seed(self):
+        checkout = self.root / 'partial checkout'
+        shutil.copytree(ROOT / 'configs', checkout / 'configs')
+        shutil.copy(INSTALL, checkout)
+        (checkout / 'scripts').symlink_to(ROOT / 'scripts', target_is_directory=True)
+        installer = checkout / 'install.sh'
+        source = checkout / 'configs/prompts/direct-patch.md'
+        source.unlink()
+        result = self.install(installer)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(str(source), result.stderr)
+        self.assertFalse(self.trace.exists())
+        self.assertEqual((self.runtime / 'current').resolve().name, 'previous')
+        self.assertFalse((self.root / 'bin/proteus').exists())
+
+        shutil.copy(ROOT / 'configs/prompts/direct-patch.md', source)
+        (checkout / 'configs/pi.config.toml').unlink()
+        shutil.rmtree(checkout / 'configs/skills/interactive-response')
+        profile = self.root / 'config/configs/pi.config.toml'
+        skill = self.runtime / 'skills/interactive-response/SKILL.md'
+        for path in (profile, skill):
+            path.parent.mkdir(parents=True)
+            path.write_text('user owned')
+        result = self.install(installer)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for path in (profile, skill):
+            self.assertEqual(path.read_text(), 'user owned')
 
     def test_default_config_home_preserves_existing_named_profiles(self):
         self.env.pop('PROTEUS_CONFIG_HOME')

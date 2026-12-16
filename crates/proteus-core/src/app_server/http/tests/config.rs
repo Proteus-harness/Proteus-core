@@ -139,7 +139,7 @@ async fn route_config_builder_returns_editable_module_slots() {
             .is_empty()
     );
     assert_eq!(probe.tool_packs[0].tools, ["detached_probe"]);
-    let (runtime, _, _, _) = server.runtime.configuration_view().await;
+    let runtime = server.runtime.snapshot().await;
     assert!(runtime.registry.tools.get("git_status").is_some());
     assert!(
         runtime.registry.tools.get("git_diff").is_none(),
@@ -178,7 +178,7 @@ async fn route_config_builder_returns_editable_module_slots() {
             .unwrap(),
             enabled
         );
-        let (runtime, _, _, _) = server.runtime.configuration_view().await;
+        let runtime = server.runtime.snapshot().await;
         assert_eq!(
             runtime.registry.tools.get("git_diff").is_some(),
             !enabled.as_array().unwrap().is_empty()

@@ -13,13 +13,20 @@ use std::sync::atomic::AtomicUsize;
 struct RefreshTool {
     spec: ToolSpec,
     revision: Arc<AtomicUsize>,
+    alternate_name: Option<&'static str>,
 }
 
 #[async_trait]
 impl Tool for RefreshTool {
     fn spec(&self) -> ToolSpec {
         let mut spec = self.spec.clone();
-        spec.input_schema["x-revision"] = self.revision.load(Ordering::Relaxed).into();
+        let revision = self.revision.load(Ordering::Relaxed);
+        spec.input_schema["x-revision"] = revision.into();
+        if revision != 0
+            && let Some(name) = self.alternate_name
+        {
+            spec.name = name.into();
+        }
         spec
     }
 
@@ -67,6 +74,7 @@ fn fixture(count: usize, schema_bytes: usize) -> (ExecutionAdmissionSnapshot, Ar
                     ToolSafety::ReadOnly,
                 ),
                 revision: revision.clone(),
+                alternate_name: None,
             }),
         ).expect("tool registration");
     }
@@ -154,6 +162,54 @@ fn admission_snapshot_refreshes_dynamic_tools_and_preserves_saved_metadata() {
             .config_snapshot
             .is_none()
     );
+}
+
+#[test]
+fn snapshot_keeps_visibility_with_the_owner_of_a_renamed_live_spec() {
+    let revision = Arc::new(AtomicUsize::new(0));
+    let mut tools = ToolRegistry::new();
+    for (key, alias) in [
+        ("first", Some("live")),
+        ("other", Some("absent")),
+        ("live", None),
+    ] {
+        tools
+            .register_with_source(
+                ToolSource::Dynamic { origin: key.into() },
+                RefreshTool {
+                    spec: ToolSpec::new(
+                        key,
+                        key,
+                        serde_json::json!({"type":"object"}),
+                        ToolSafety::ReadOnly,
+                    ),
+                    revision: if alias.is_some() {
+                        revision.clone()
+                    } else {
+                        Arc::default()
+                    },
+                    alternate_name: alias,
+                },
+            )
+            .unwrap();
+    }
+    revision.store(1, Ordering::Relaxed);
+    let rows = SessionConfigTool::capture(&tools);
+    assert_eq!(
+        rows.iter()
+            .map(|row| (
+                row.spec.name.as_str(),
+                row.source.as_str(),
+                row.model_visible
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("absent", "dynamic:other", false),
+            ("live", "dynamic:first", false),
+            ("live", "dynamic:live", true),
+        ]
+    );
+    assert!(tools.get("absent").is_none());
 }
 
 #[test]

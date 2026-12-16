@@ -4,37 +4,43 @@ use crate::{
     contracts::ToolSource,
     core::{AppConfig, agent_control},
     domain::ToolSpec,
-    tool_diagnostics::tool_safety_label,
+    tool_diagnostics::{missing_enabled_tool_message, tool_safety_label},
 };
 
-use super::{ToolTopology, TopologyWarning};
+use super::{ToolRows, ToolTopology, TopologyWarning};
 
 pub(super) fn build_tools(
     config: &AppConfig,
-    registered_tools: Cow<'_, [(ToolSource, ToolSpec)]>,
+    registered_tools: ToolRows<'_>,
     warnings: &mut Vec<TopologyWarning>,
 ) -> Vec<ToolTopology> {
+    let live = matches!(registered_tools, ToolRows::Live(_));
+    let mut tools = match registered_tools {
+        ToolRows::Observed(entries) => entries
+            .iter()
+            .map(|(source, spec)| project_tool(config, source, Cow::Borrowed(spec)))
+            .collect::<Vec<_>>(),
+        ToolRows::Live(registry) => registry
+            .iter()
+            .map(|entry| project_tool(config, &entry.source, Cow::Owned(entry.tool.spec())))
+            .collect(),
+    };
     warnings.extend(
-        missing_enabled_tool_messages(
-            config,
-            registered_tools.iter().map(|(_, tool)| tool.name.as_str()),
-        )
-        .map(TopologyWarning::warn),
+        missing_enabled_tool_messages(config, tools.iter().map(|tool| tool.name.as_str()))
+            .map(TopologyWarning::warn),
     );
-    let mut tools = Vec::with_capacity(registered_tools.len());
-    match registered_tools {
-        Cow::Borrowed(entries) => tools.extend(
-            entries
-                .iter()
-                .map(|(source, spec)| project_tool(config, source, Cow::Borrowed(spec))),
-        ),
-        Cow::Owned(entries) => tools.extend(
-            entries
-                .into_iter()
-                .map(|(source, spec)| project_tool(config, &source, Cow::Owned(spec))),
-        ),
+    // A live spec may now share a name with another registration. Live
+    // rows keep the registry listing's source tie-break; borrowed callers
+    // keep their input order for ties.
+    if live {
+        tools.sort_by(|left, right| {
+            left.name
+                .cmp(&right.name)
+                .then_with(|| left.source.cmp(&right.source))
+        });
+    } else {
+        tools.sort_by(|left, right| left.name.cmp(&right.name));
     }
-    tools.sort_by(|left, right| left.name.cmp(&right.name));
     tools
 }
 
@@ -61,7 +67,7 @@ fn project_tool(config: &AppConfig, source: &ToolSource, spec: Cow<'_, ToolSpec>
     }
 }
 
-pub(crate) fn missing_enabled_tool_messages<'a>(
+fn missing_enabled_tool_messages<'a>(
     config: &'a AppConfig,
     mut tool_names: impl Iterator<Item = &'a str>,
 ) -> impl Iterator<Item = String> + 'a {
@@ -74,9 +80,7 @@ pub(crate) fn missing_enabled_tool_messages<'a>(
     {
         missing.remove(name);
     }
-    missing
-        .into_iter()
-        .map(|name| format!("tools.enabled contains {name}, but no registered tool provides it"))
+    missing.into_iter().map(missing_enabled_tool_message)
 }
 
 fn tool_enabled(config: &AppConfig, source: &ToolSource, name: &str) -> bool {

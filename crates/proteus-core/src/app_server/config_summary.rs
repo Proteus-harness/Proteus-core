@@ -103,10 +103,22 @@ fn registered_tool_summaries(tools: &ToolRegistry) -> Vec<ConfigTool> {
 
 impl super::AppServerHandle {
     pub async fn config_summary(&self) -> Value {
+        self.with_full_config_summary(|summary| {
+            serde_json::to_value(summary).expect("config summary JSON")
+        })
+        .await
+    }
+
+    pub(super) async fn config_status_text(&self) -> serde_json::Result<String> {
+        let summary = self.with_full_config_summary(std::convert::identity).await;
+        serde_json::to_string_pretty(&summary)
+    }
+
+    async fn with_full_config_summary<T>(&self, prepare: impl FnOnce(ConfigSummary) -> T) -> T {
         let (summary, _) = self.project_config_summary(CatalogScope::All).await;
-        let summary = serde_json::to_value(summary).expect("config summary JSON");
+        let output = prepare(summary);
         self.rearm_idle_worker_retirement().await;
-        summary
+        output
     }
 
     /// Selected configuration is local data; remote discovery must not delay it.
@@ -119,8 +131,18 @@ impl super::AppServerHandle {
         &self,
         catalog: CatalogScope,
     ) -> (proteus_contracts::app_protocol::config::ConfigSummary, bool) {
+        self.project_config_view(catalog, self.runtime.configuration_view().await)
+            .await
+    }
+
+    pub(super) async fn project_config_view(
+        &self,
+        catalog: CatalogScope,
+        mut state: crate::core::RuntimeExecutionState,
+    ) -> (proteus_contracts::app_protocol::config::ConfigSummary, bool) {
         use proteus_contracts::app_protocol::config::*;
-        let (snapshot, model_ref, reasoning, mode) = self.runtime.configuration_view().await;
+        let snapshot = &state.runtime;
+        let model_ref = &state.model_ref;
         let module_epoch = snapshot.epoch;
         let config = snapshot.assembly_plan.config();
         use super::model_selection::{
@@ -151,12 +173,12 @@ impl super::AppServerHandle {
             result.or_else(|error| {
                 model_ref
                     .as_ref()
-                    .and_then(|model| snapshot.registry.last_model_catalog(&model.provider))
+                    .and_then(|model| snapshot.registry.last_shared_model_catalog(&model.provider))
                     .map(Some)
                     .ok_or(error)
             })
         };
-        let last_catalog = |provider: &str| snapshot.registry.last_model_catalog(provider);
+        let last_catalog = |provider: &str| snapshot.registry.last_shared_model_catalog(provider);
         let mut catalog_pending = false;
         let (mut selection, inactive_options) = match catalog {
             CatalogScope::Local | CatalogScope::Cached => {
@@ -169,7 +191,7 @@ impl super::AppServerHandle {
                 // but only a miss is pending discovery.
                 catalog_pending = model_ref.is_some() && display.is_none();
                 (
-                    selection_summary(config, &model_ref, &reasoning, Ok(display.flatten())),
+                    selection_summary(config, model_ref, &state.reasoning, Ok(display.flatten())),
                     inactive,
                 )
             }
@@ -177,7 +199,7 @@ impl super::AppServerHandle {
                 let inactive = configured_inactive_model_groups(config, model_ref.as_ref());
                 let active = snapshot.registry.discover_active_model_catalog().await;
                 (
-                    selection_summary(config, &model_ref, &reasoning, active_catalog(active)),
+                    selection_summary(config, model_ref, &state.reasoning, active_catalog(active)),
                     cached_inactive_model_options(inactive, last_catalog),
                 )
             }
@@ -187,21 +209,20 @@ impl super::AppServerHandle {
                     inactive_model_options(config, model_ref.as_ref(), &snapshot.registry),
                 );
                 (
-                    selection_summary(config, &model_ref, &reasoning, active_catalog(active)),
+                    selection_summary(config, model_ref, &state.reasoning, active_catalog(active)),
                     inactive,
                 )
             }
         };
-        let registered_tools = registered_tool_summaries(&snapshot.registry.tools);
-        let session_settings = super::session_settings::compose(
-            self,
+        selection.project_active_reasoning(
             &snapshot.registry,
-            mode,
-            &model_ref,
-            &reasoning,
-            &selection,
-        )
-        .await;
+            model_ref.as_ref(),
+            &mut state.reasoning,
+        );
+        let registered_tools = registered_tool_summaries(&snapshot.registry.tools);
+        let session_settings = super::session_settings::compose(self, &state, &selection).await;
+        let reasoning = state.reasoning;
+        let mode = state.permission_mode;
         let model_options = if selection.models.is_empty() {
             inactive_options
         } else {
@@ -226,7 +247,7 @@ impl super::AppServerHandle {
             cwd: self.cwd.display().to_string(),
             session_dir: self.runtime.session_dir().map(|p| p.display().to_string()),
             profile: config.profile.name.clone(),
-            model: model_ref.map(|model| ConfigModel {
+            model: state.model_ref.map(|model| ConfigModel {
                 label: format!("{}/{}", model.provider, model.model),
                 provider: model.provider,
                 name: model.model,
@@ -335,6 +356,13 @@ mod tests {
             }
         }
         assert!(lines.next().is_none());
+        let status = server.execute_command(None, "/status").await.unwrap();
+        assert_eq!(
+            status,
+            proteus_contracts::app_protocol::commands::CommandOutput::Display {
+                text: serde_json::to_string_pretty(&server.config_summary().await).unwrap(),
+            },
+        );
         server.shutdown().await;
     }
 }

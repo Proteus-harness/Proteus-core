@@ -37,16 +37,14 @@ pub(crate) use turn::process_peer_observes;
 pub(crate) const PROCESS_PEER_EVENTS_ENV: &str = "PROTEUS_PROCESS_PEER_EVENTS";
 
 use std::{
-    collections::HashMap,
     path::PathBuf,
     sync::{Arc, Mutex as StdMutex, MutexGuard},
     time::Duration,
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::sync::Semaphore;
 
 use crate::{
     contracts::{
@@ -64,7 +62,7 @@ use super::{
     pending::PendingChildren,
     requested_agent_target,
 };
-use config::{ProcessRoleConfig, build_agent_profiles};
+use config::{RoleRegistry, RoleState};
 use model_selection::ModelChoices;
 use outcome::finished_event;
 use pool::{PooledChild, ProcessPool, ReleaseOutcome, ResumeReservation};
@@ -79,8 +77,7 @@ pub(super) struct ProcessAgentControl {
 }
 
 struct RunnerInner {
-    profiles: Vec<AgentProfile>,
-    roles: HashMap<String, RoleState>,
+    roles: RoleRegistry,
     binary: PathBuf,
     remaining_depth: u64,
     max_parallel: usize,
@@ -90,18 +87,11 @@ struct RunnerInner {
     models: ModelChoices,
 }
 
-struct RoleState {
-    config: ProcessRoleConfig,
-    /// Конкурентное владение процессами роли: до `max_processes` детей
-    /// одновременно; остальные ждут свободного permit-а.
-    permits: Arc<Semaphore>,
-}
-
 /// Результат подготовки запуска (до `SubagentStarted`): спека роли, thread
 /// ребёнка и resume-цель, если задан валидный `task_id`.
 struct PreparedProcess {
     source_binding: Option<SourceCallBinding>,
-    profile: AgentProfile,
+    role_name: String,
     child_thread_id: ThreadId,
     resume: Option<ResumeReservation>,
     history: HistoryRetention,
@@ -123,32 +113,16 @@ impl ProcessAgentControl {
                     .all(|role| role.execution == AgentProfileExecution::Session),
             "detached workflow roles require the task surface"
         );
-        let profiles = build_agent_profiles(&parsed.roles)?;
+        let roles = RoleRegistry::build(parsed.roles)?;
         let binary = match parsed.binary {
             Some(binary) => binary,
             None => std::env::current_exe()
                 .context("failed to resolve current executable for subagent children")?,
         };
-        let roles = parsed
-            .roles
-            .into_iter()
-            .map(|role| {
-                let max_processes = role.effective_max_processes();
-                (
-                    role.name.clone(),
-                    RoleState {
-                        config: role,
-                        permits: Arc::new(Semaphore::new(max_processes)),
-                    },
-                )
-            })
-            .collect();
-
         Ok(Self {
             coordinator,
             history_notifier,
             inner: Arc::new(RunnerInner {
-                profiles,
                 roles,
                 binary,
                 remaining_depth,
@@ -178,41 +152,34 @@ impl RunnerInner {
             .map_err(|_| anyhow!("agent-control process pool lock poisoned"))
     }
 
-    fn admit_profile(&self, request: &AgentControlRequest) -> Result<AgentProfile> {
+    fn admit_role(&self, request: &AgentControlRequest) -> Result<&RoleState> {
         if let Some(source) = request.metadata.get("source_call_id") {
             anyhow::ensure!(
                 source.as_str().is_some_and(|source| !source.is_empty()),
                 "subagent source_call_id must be a nonempty string"
             );
         }
-        let profile = self
-            .profiles
-            .iter()
-            .find(|spec| spec.name == request.role)
-            .cloned()
+        let role = self
+            .roles
+            .get(&request.role)
             .ok_or_else(|| anyhow!("unknown agent profile: {}", request.role))?;
-        if !self.roles.contains_key(&request.role) {
-            bail!("unknown agent profile: {}", request.role);
-        }
 
         anyhow::ensure!(
             self.remaining_depth > 0,
             "agent-control depth limit reached (remaining budget 0)"
         );
-        Ok(profile)
+        Ok(role)
     }
 
     /// Reserve a resumable peer before publishing the start event. Reserved
     /// peers cannot be reused or evicted while this task waits its role permit.
     fn prepare(
         &self,
+        role: &RoleState,
         request: &AgentControlRequest,
         ctx: &AgentWorkflowContext,
     ) -> Result<PreparedProcess> {
-        let profile = self.admit_profile(request)?;
-        let model = self
-            .models
-            .resolve(&self.roles[&request.role].config, request, ctx)?;
+        let model = self.models.resolve(&role.config, request, ctx)?;
 
         let (child_thread_id, resume) =
             match request.metadata.get("task_id").and_then(Value::as_str) {
@@ -237,7 +204,7 @@ impl RunnerInner {
             .unwrap_or_else(HistoryRetention::new);
         Ok(PreparedProcess {
             source_binding: SourceCallBinding::for_request(request, &ctx.tool_recorder),
-            profile,
+            role_name: role.config.name.clone(),
             child_thread_id,
             resume,
             history,
@@ -299,7 +266,7 @@ impl RunnerInner {
     /// Терминальный исход без запуска turn-а (отмена до аренды процесса).
     async fn finish_interrupted(
         &self,
-        profile: &AgentProfile,
+        role_name: &str,
         ctx: &PeerTurnContext,
         child_thread_id: ThreadId,
         status: AgentLifecycleStatus,
@@ -307,7 +274,7 @@ impl RunnerInner {
     ) -> Result<AgentControlResult> {
         ctx.emit(
             ctx.parent.thread_id,
-            finished_event(profile.name.clone(), status, 0, child_thread_id),
+            finished_event(role_name.to_owned(), status, 0, child_thread_id),
         )
         .await?;
         Ok(AgentControlResult::new(String::new(), status)
@@ -327,7 +294,7 @@ impl RunnerInner {
         mailbox: Arc<ChildMailbox>,
     ) -> Result<AgentControlResult> {
         let PreparedProcess {
-            profile,
+            role_name,
             child_thread_id,
             resume,
             history,
@@ -336,8 +303,8 @@ impl RunnerInner {
         } = prepared;
         let role = self
             .roles
-            .get(&profile.name)
-            .ok_or_else(|| anyhow!("unknown agent profile: {}", profile.name))?;
+            .get(&role_name)
+            .ok_or_else(|| anyhow!("unknown agent profile: {role_name}"))?;
         let is_resume = resume.is_some();
 
         let permit = tokio::select! {
@@ -355,7 +322,7 @@ impl RunnerInner {
                 }
                 return self
                     .finish_interrupted(
-                        &profile,
+                        &role_name,
                         &ctx,
                         child_thread_id,
                         AgentLifecycleStatus::Cancelled,
@@ -373,7 +340,7 @@ impl RunnerInner {
         let forwarder = ChildEventForwarder {
             ctx: &ctx,
             child_thread_id,
-            role: profile.name.clone(),
+            role: role_name.clone(),
             source_attribution: crate::contracts::ExecutionAttribution::for_turn(
                 ctx.scope.execution_id,
                 ctx.parent.session_id,
@@ -383,11 +350,11 @@ impl RunnerInner {
         };
 
         let finished = |status, iterations| {
-            finished_event(profile.name.clone(), status, iterations, child_thread_id)
+            finished_event(role_name.clone(), status, iterations, child_thread_id)
         };
 
         let mut leased = match self.lease_process(
-            &profile.name,
+            &role_name,
             role,
             resume.as_ref(),
             &cwd,
@@ -410,7 +377,7 @@ impl RunnerInner {
 
         let body_result = self
             .run_leased_turn(
-                &profile,
+                role.config.timeout_ms,
                 prompt,
                 &forwarder,
                 &mut tracker,
@@ -490,7 +457,7 @@ impl RunnerInner {
 #[async_trait]
 impl AgentControl for ProcessAgentControl {
     fn profiles(&self) -> Vec<AgentProfile> {
-        self.inner.profiles.clone()
+        self.inner.roles.profiles()
     }
 
     async fn permits_task_parallelism(&self, count: usize) -> bool {
@@ -518,15 +485,11 @@ impl AgentControl for ProcessAgentControl {
         request: AgentControlRequest,
         ctx: AgentWorkflowContext,
     ) -> Result<AgentControlHandle> {
-        if self
-            .inner
-            .roles
-            .get(&request.role)
-            .is_some_and(|role| role.config.execution == AgentProfileExecution::Workflow)
-        {
-            return self.spawn_detached_workflow(request, ctx).await;
+        let role = self.inner.admit_role(&request)?;
+        if role.config.execution == AgentProfileExecution::Workflow {
+            return self.spawn_detached_workflow(role, request, ctx).await;
         }
-        let prepared = self.inner.prepare(&request, &ctx)?;
+        let prepared = self.inner.prepare(role, &request, &ctx)?;
         let mut reservation =
             reservation::SpawnReservation::new(self.inner.clone(), prepared.resume.clone());
         let ctx = PeerTurnContext::from_parent(ctx);
@@ -554,7 +517,7 @@ impl AgentControl for ProcessAgentControl {
             .emit(
                 ctx.parent.thread_id,
                 Event::SubagentStarted {
-                    role: prepared.profile.name.clone(),
+                    role: prepared.role_name.clone(),
                     description: request.description.clone(),
                     child_thread_id: prepared.child_thread_id,
                 },
@@ -566,7 +529,7 @@ impl AgentControl for ProcessAgentControl {
 
         let handle = AgentControlHandle::new(
             spawn_id.clone(),
-            prepared.profile.name.clone(),
+            prepared.role_name.clone(),
             prepared.child_thread_id,
         );
         if let Some(target) = agent_target.as_ref() {

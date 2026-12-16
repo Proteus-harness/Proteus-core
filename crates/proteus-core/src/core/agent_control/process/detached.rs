@@ -37,10 +37,10 @@ struct PreparedWorkflow {
 impl ProcessAgentControl {
     pub(super) async fn spawn_detached_workflow(
         &self,
+        role: &RoleState,
         request: AgentControlRequest,
         parent: AgentWorkflowContext,
     ) -> Result<AgentControlHandle> {
-        let profile = self.inner.admit_profile(&request)?;
         for unsupported in [
             "task_id",
             "agent_control_target",
@@ -63,7 +63,8 @@ impl ProcessAgentControl {
         // The existing UI lifecycle has one logical thread label per child. It
         // is carried by parent events only and never opens a session or history.
         let child_thread_id: ThreadId = child_scope.execution_id.into_uuid();
-        let handle = AgentControlHandle::new(new_call_id(), profile.name, child_thread_id);
+        let handle =
+            AgentControlHandle::new(new_call_id(), role.config.name.clone(), child_thread_id);
         let mailbox = Arc::new(ChildMailbox::default());
         mailbox.close_and_discard()?;
         let mut reservation = SpawnReservation::new(self.inner.clone(), None);
@@ -100,8 +101,11 @@ impl ProcessAgentControl {
         let owner = self.inner.clone();
         let role_name = handle.role.clone();
         let join = tokio::spawn(async move {
-            call.execute(&owner.roles[&role_name], role_name, child_thread_id)
-                .await
+            let role = owner
+                .roles
+                .get(&role_name)
+                .with_context(|| format!("unknown agent profile: {role_name}"))?;
+            call.execute(role, role_name, child_thread_id).await
         });
         self.inner.lock_pending()?.attach(&handle.spawn_id, join);
         reservation.transfer();

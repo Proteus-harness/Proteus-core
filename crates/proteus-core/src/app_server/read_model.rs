@@ -106,7 +106,7 @@ pub(super) fn transcript_at_revision(
     if let Some(messages) = store.saved_transcript(revision) {
         return Ok(messages);
     }
-    Ok(rebuild_transcript(store, Some(revision), |rows| rows)?.1)
+    rebuild_full_transcript(store, Some(revision))
 }
 
 #[cfg(unix)]
@@ -220,13 +220,23 @@ pub(super) fn current_transcript(
 ) -> anyhow::Result<Vec<AppTranscriptMessage>> {
     match store.fresh_read_transcript() {
         Some(transcript) => Ok(transcript),
-        None => rebuild_current_transcript(store),
+        None => rebuild_full_transcript(store, None),
     }
 }
 
-pub(super) fn rebuild_current_transcript(
+pub(super) fn rebuild_full_transcript(
     store: &SessionStore,
+    revision: Option<&str>,
 ) -> anyhow::Result<Vec<AppTranscriptMessage>> {
+    #[cfg(unix)]
+    if revision.is_some() {
+        return Ok(rebuild_transcript(store, revision, |rows| rows)?.1);
+    }
+    #[cfg(not(unix))]
+    anyhow::ensure!(
+        revision.is_none(),
+        "named history requires a source fingerprint"
+    );
     store
         .project_sourced_transcript(None, journal_transcript_from_source)
         .map(|(_, transcript)| transcript)
@@ -351,7 +361,7 @@ pub(super) fn refresh_in_background(
             let transcript = tokio::task::spawn_blocking(move || {
                 use crate::core::RefreshedDisplay;
                 let view = match display {
-                    RefreshedDisplay::Cached(view) => Ok(view),
+                    RefreshedDisplay::ConfirmedPreview(view) => Ok(view),
                     RefreshedDisplay::Project(read) => {
                         // A verified preview refresh can serve the same pinned
                         // pages as initial startup while its disk cache fills.

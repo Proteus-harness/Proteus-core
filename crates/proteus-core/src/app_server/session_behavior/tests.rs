@@ -83,6 +83,34 @@ async fn selected(server: &AppServerHandle) -> String {
 }
 
 #[tokio::test]
+async fn configuration_keeps_the_selected_mode_with_its_tools_and_permissions() {
+    let root = tempfile::tempdir().unwrap();
+    let (_, server) = setup(root.path(), "json").await;
+    select(&server, "quiet").await.unwrap();
+    let prior = server.runtime.configuration_view().await;
+    select(&server, "inherit").await.unwrap();
+    let (earlier, _) = server
+        .project_config_view(
+            crate::app_server::config_summary::CatalogScope::Cached,
+            prior,
+        )
+        .await;
+    assert!(earlier.tools_enabled.is_empty());
+    assert_eq!(earlier.permission_mode, "Plan");
+    let setting = earlier
+        .session_settings
+        .iter()
+        .find(|s| s.id == "behavior_mode")
+        .unwrap();
+    assert!(
+        matches!(&setting.control, SessionSettingControl::Select { value, .. } if value == "quiet")
+    );
+    assert_eq!(selected(&server).await, "inherit");
+    assert_eq!(server.permission_mode().await, PermissionMode::Normal);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn behavior_is_per_chat_and_empty_tools_removes_callable_and_nested_surface() {
     let root = tempfile::tempdir().unwrap();
     let (path, server) = setup(root.path(), "json").await;
@@ -96,7 +124,7 @@ async fn behavior_is_per_chat_and_empty_tools_removes_callable_and_nested_surfac
     assert_eq!(other.permission_mode().await, PermissionMode::Normal);
     assert!(server.runtime.tool_entries().await.is_empty());
     assert!(!other.runtime.tool_entries().await.is_empty());
-    let (snapshot, _, _, _) = server.runtime.configuration_view().await;
+    let snapshot = server.runtime.snapshot().await;
     assert!(
         snapshot
             .registry
@@ -320,7 +348,7 @@ async fn edited_selected_definitions_reapply_atomically_and_deletion_restores_ba
             .await
             .unwrap();
         assert_eq!(selected(&server).await, "quiet");
-        let (runtime, _, _, _) = server.runtime.configuration_view().await;
+        let runtime = server.runtime.snapshot().await;
         assert!(
             runtime
                 .registry
@@ -500,7 +528,7 @@ async fn deleted_selection_metadata_rolls_back_on_source_failure_and_blocks_save
     let metadata = store.session_dir().join(".storage-metadata.json");
     let source = std::fs::read(&path).unwrap();
     let epoch = server.runtime.module_epoch().await;
-    let mut config = server.config.read().await.as_ref().clone();
+    let mut config = server.authored_profile().await.as_ref().clone();
     config.modes.remove("quiet");
     let assembly = prepare_assembly(config.clone().into(), root.path(), Some(&path))
         .await
@@ -545,7 +573,7 @@ async fn deleted_selection_metadata_rolls_back_on_source_failure_and_blocks_save
 async fn deletion_while_closed_is_durable_before_a_definition_is_restored() {
     let root = tempfile::tempdir().unwrap();
     let (path, server) = setup(root.path(), "json").await;
-    let original = server.config.read().await.as_ref().clone();
+    let original = server.authored_profile().await.as_ref().clone();
     select(&server, "quiet").await.unwrap();
     let session = server.session_dir_path().unwrap();
     server.shutdown().await;

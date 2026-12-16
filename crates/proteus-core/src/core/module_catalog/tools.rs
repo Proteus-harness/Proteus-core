@@ -1,11 +1,16 @@
-use std::{path::Path, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+};
 
 use anyhow::{Result, bail};
 
 use crate::{
-    contracts::{ToolRegistry, ToolSource, register_provider_tools},
+    contracts::{ProcessToolDefinition, ToolRegistry, ToolSource},
     core::AppConfig,
-    tools::{BuiltinToolProvider, is_builtin_tool_name, register_mcp_tools},
+    process_adapters::{ProcessExportConfig, ProcessToolPack},
+    tools::{RequestUserInputTool, register_mcp_tools},
 };
 
 use super::{ModuleCatalog, ToolListing};
@@ -34,12 +39,7 @@ impl ModuleCatalog {
         &self,
         cwd: &Path,
     ) -> Result<(Vec<(ToolSource, ToolListing)>, Vec<anyhow::Error>)> {
-        let discovery = crate::process_adapters::build_process_tools(
-            &self.process_tools,
-            cwd,
-            &Default::default(),
-        )?;
-        Ok((process_specs(&discovery), discovery.failures))
+        Ok(process_specs(&self.process_tools, cwd, |_, _| {}))
     }
 
     pub(crate) fn build_tools(
@@ -61,91 +61,90 @@ impl ModuleCatalog {
         // An unqualified legacy selection may need any declared export. When
         // every selected process tool has a binding, no discovery is necessary
         // outside that set. The settings catalog can discover those on demand.
-        let candidates = if !owners.is_empty()
-            && selected
+        let bound = (!owners.is_empty()
+            && selected.iter().all(|name| {
+                RequestUserInputTool::named(name).is_some() || owners.contains_key(name)
+            }))
+        .then(|| {
+            selected
                 .iter()
-                .all(|name| is_builtin_tool_name(name) || owners.contains_key(name))
-        {
-            self.process_tools
-                .iter()
-                .filter(|export| {
-                    selected
-                        .iter()
-                        .filter_map(|name| owners.get(name))
-                        .any(|owner| {
-                            owner.component_id == export.component_id()
-                                && owner.module_id == export.module_id()
-                        })
-                })
-                .cloned()
-                .collect::<Vec<_>>()
-        } else {
-            self.process_tools.clone()
-        };
-        let discovery = crate::process_adapters::build_process_tools(&candidates, cwd, skills)?;
-        let process_tool_specs = process_specs(&discovery);
-        let mut selected_process_tools = Vec::new();
-        let builtin_names = selected
-            .iter()
-            .filter(|name| is_builtin_tool_name(name))
-            .cloned()
-            .collect::<Vec<_>>();
-        for name in selected.iter().filter(|name| !is_builtin_tool_name(name)) {
-            let owner = owners.get(name);
-            let mut offered = discovery
-                .tools
-                .get(name)
-                .into_iter()
-                .flatten()
-                .filter(|item| {
-                    owner.is_none_or(|owner| item.source.process_owner() == Some(owner))
-                });
-            if let Some(tool) = offered.next() {
-                if offered.next().is_some() {
-                    bail!(
-                        "selected tool {name:?} is ambiguous; specify its component_id and module_id in tools.owners"
-                    );
-                }
-                selected_process_tools.push(tool);
-                continue;
+                .filter_map(|name| owners.get(name))
+                .map(|owner| (owner.component_id.as_str(), owner.module_id.as_str()))
+                .collect::<HashSet<_>>()
+        });
+        let candidates = self.process_tools.iter().filter(|export| {
+            bound
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&(export.component_id(), export.module_id())))
+        });
+        let mut offers = HashMap::new();
+        let mut builtins = Vec::new();
+        for name in selected {
+            if let Some(tool) = RequestUserInputTool::named(name) {
+                builtins.push(tool);
+            } else {
+                offers.insert(name.as_str(), Vec::new());
             }
+        }
+        let mut shared_skills = None;
+        let (process_tool_specs, failures) = process_specs(candidates, cwd, |pack, definition| {
+            let name = &definition.spec.name;
+            if let Some(matches) = offers.get_mut(name.as_str())
+                && owners
+                    .get(name)
+                    .is_none_or(|owner| pack.source.process_owner() == Some(owner))
+            {
+                let settings = shared_skills.get_or_insert_with(|| Arc::new(skills.clone()));
+                matches.push(pack.bind(definition, Arc::clone(settings)));
+            }
+        });
+        let mut selected_process_tools = Vec::new();
+        for name in selected {
+            let Some(matches) = offers.get(name.as_str()) else {
+                continue;
+            };
+            match matches.as_slice() {
+                [tool] => {
+                    selected_process_tools.push((name, tool));
+                    continue;
+                }
+                [] => {}
+                _ => bail!(
+                    "selected tool {name:?} is ambiguous; specify its component_id and module_id in tools.owners"
+                ),
+            }
+            let owner = owners.get(name);
             if config.behavior_tools.is_some() && owner.is_none() {
                 continue;
             }
+            let errors = failures
+                .iter()
+                .map(|error| format!("{error:#}"))
+                .collect::<Vec<_>>()
+                .join("\n");
             if let Some(owner) = owner {
-                let errors = discovery
-                    .failures
-                    .iter()
-                    .map(|error| format!("{error:#}"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
                 bail!(
                     "selected tool {name:?} was not supplied by {}/tool/{}: {errors}",
                     owner.component_id,
                     owner.module_id
                 );
             }
-            if !discovery.failures.is_empty() {
-                let failures = discovery
-                    .failures
-                    .iter()
-                    .map(|error| format!("{error:#}"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
+            if !failures.is_empty() {
                 bail!(
-                    "selected tool {name:?} is unavailable; process tool discovery failed:\n{failures}"
+                    "selected tool {name:?} is unavailable; process tool discovery failed:\n{errors}"
                 );
             }
             bail!(
                 "unsupported tool: '{name}'. Configure a process Tool module that provides it or remove it from tools.enabled."
             );
         }
-        for error in discovery.failures {
+        for error in failures {
             eprintln!("warning: {error:#}");
         }
 
-        let builtin_tools = BuiltinToolProvider::new(builtin_names);
-        register_provider_tools(&mut tools, &builtin_tools)?;
+        for tool in builtins {
+            tools.register_with_source(RequestUserInputTool::source(), tool)?;
+        }
         let mut mcp_servers = config.tools.mcp_servers.clone();
         mcp_servers.extend_from_slice(plugin_servers);
         for server in &mut mcp_servers {
@@ -153,12 +152,11 @@ impl ModuleCatalog {
         }
         let states = register_mcp_tools(&mut tools, &mcp_servers, cwd)?;
 
-        for provided in selected_process_tools {
-            let spec = provided.tool.spec();
-            if tools.get(&spec.name).is_some() {
+        for (name, provided) in selected_process_tools {
+            if tools.get(name).is_some() {
                 bail!(
                     "process tool '{}' conflicts with an already registered host/MCP tool",
-                    spec.name
+                    name
                 );
             }
             tools.register_arc(provided.source.clone(), Arc::clone(&provided.tool))?;
@@ -171,26 +169,48 @@ impl ModuleCatalog {
     }
 }
 
-pub(crate) fn process_specs(
-    discovery: &crate::process_adapters::ProcessToolDiscovery,
-) -> Vec<(ToolSource, ToolListing)> {
-    let mut specs = discovery
-        .tools
-        .values()
-        .flatten()
-        .map(|provided| {
-            (
-                provided.source.clone(),
-                ToolListing::from(provided.tool.spec()),
-            )
-        })
-        .collect::<Vec<_>>();
-    specs.sort_by(|(left_owner, left), (right_owner, right)| {
-        left.name
-            .cmp(&right.name)
-            .then_with(|| left_owner.label().cmp(&right_owner.label()))
-    });
-    specs
+// Keep the full settings inventory, even when a different owner was
+// selected. Registration still resolves ambiguity in enabled-list order.
+fn process_specs<'a>(
+    configs: impl IntoIterator<Item = &'a ProcessExportConfig>,
+    cwd: &Path,
+    mut offer: impl FnMut(&ProcessToolPack<'_>, ProcessToolDefinition),
+) -> (Vec<(ToolSource, ToolListing)>, Vec<anyhow::Error>) {
+    let mut specs = Vec::new();
+    let mut failures = Vec::new();
+    for config in configs {
+        let (pack, definitions) = match ProcessToolPack::discover(config, cwd) {
+            Ok(pack) => pack,
+            Err(error) => {
+                failures.push(error);
+                continue;
+            }
+        };
+        for definition in definitions {
+            let spec = &definition.spec;
+            specs.push((
+                pack.source.clone(),
+                ToolListing {
+                    name: spec.name.clone(),
+                    description: spec.description.clone(),
+                    safety: spec.safety.clone(),
+                },
+            ));
+            offer(&pack, definition);
+        }
+    }
+    (ToolListing::sorted(specs), failures)
+}
+
+impl ToolListing {
+    pub(crate) fn sorted(mut specs: Vec<(ToolSource, Self)>) -> Vec<(ToolSource, Self)> {
+        specs.sort_by(|(left_owner, left), (right_owner, right)| {
+            left.name
+                .cmp(&right.name)
+                .then_with(|| left_owner.label().cmp(&right_owner.label()))
+        });
+        specs
+    }
 }
 
 #[cfg(test)]

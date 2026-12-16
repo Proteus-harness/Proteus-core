@@ -3,8 +3,8 @@ use std::fmt::{self, Display, Write as _};
 use crate::core::TopologySnapshot;
 
 use super::{
-    helpers::{module_candidates, ordered_slots, selected_module, yes_no},
-    map::write_topology_map,
+    helpers::yes_no,
+    map::{slot_rows, write_topology_map},
     runtime::write_topology_runtime_path,
 };
 
@@ -42,18 +42,16 @@ pub fn render_topology_markdown(snapshot: &TopologySnapshot) -> String {
     out.push_str("\n## Runtime Path\n\n");
     write_plain_block(&mut out, |out| write_topology_runtime_path(snapshot, out));
 
-    let slots = ordered_slots(snapshot);
-    let for_slot = module_candidates(&snapshot.modules, slots.len() > 1);
+    let slots = slot_rows(snapshot);
     out.push_str("\n## Diagnostic Map\n\n");
-    write_plain_block(&mut out, |out| {
-        write_topology_map(snapshot, &slots, &for_slot, out)
-    });
+    write_plain_block(&mut out, |out| write_topology_map(snapshot, &slots, out));
 
     out.push_str("\n## Active Slots\n\n");
     out.push_str("| Slot | Active Module | Source | Responsibility |\n");
     out.push_str("|---|---|---|---|\n");
-    for slot in slots {
-        let (active, source) = selected_module(slot, &for_slot, "-").unwrap_or(("-", "-"));
+    for row in slots {
+        let slot = row.slot;
+        let (active, source) = row.selection("-").unwrap_or(("-", "-"));
         writeln!(
             out,
             "| {} | {} | {} | {} |",

@@ -1,5 +1,5 @@
 use super::*;
-use proteus_contracts::app_protocol::AppSessionSummary;
+use proteus_contracts::{app_protocol::AppSessionSummary, contracts::StorageSessionSummary};
 
 pub(crate) fn list(
     service: StorageService,
@@ -7,6 +7,37 @@ pub(crate) fn list(
     workspace_path: Option<&Path>,
     audit: bool,
 ) -> Result<Vec<AppSessionSummary>> {
+    list_entries(service, config_root, workspace_path, audit)?
+        .into_iter()
+        .map(|entry| session_summary(entry.descriptor, entry.message_count, entry.preview))
+        .collect()
+}
+
+/// Discover ordered locators for a strict audit without building display rows.
+/// Opening each locator remains the caller's responsibility.
+pub fn list_session_locations_for_audit(
+    service: StorageService,
+    config_root: &Path,
+    workspace_path: Option<&Path>,
+) -> Result<Vec<(SessionId, PathBuf)>> {
+    list_entries(service, config_root, workspace_path, true)?
+        .into_iter()
+        .map(|entry| {
+            let descriptor = entry.descriptor;
+            Ok((
+                descriptor.session.session_id,
+                catalog_locator(descriptor.local_path)?,
+            ))
+        })
+        .collect()
+}
+
+fn list_entries(
+    service: StorageService,
+    config_root: &Path,
+    workspace_path: Option<&Path>,
+    audit: bool,
+) -> Result<Vec<StorageSessionSummary>> {
     let Response::Sessions { sessions } = service.execute_blocking(Request::List {
         config_root: config_root.to_owned(),
         workspace_path: workspace_path.map(Path::to_owned),
@@ -15,10 +46,7 @@ pub(crate) fn list(
     else {
         bail!("storage returned an unexpected catalog response")
     };
-    sessions
-        .into_iter()
-        .map(|entry| session_summary(entry.descriptor, entry.message_count, entry.preview))
-        .collect()
+    Ok(sessions)
 }
 
 /// Interactive catalogs can list sessions even when their display cache is
@@ -49,15 +77,17 @@ fn session_summary(
     Ok(AppSessionSummary {
         session_id: descriptor.session.session_id,
         parent_session_id: descriptor.parent_session_id,
-        session_dir: descriptor
-            .local_path
-            .ok_or_else(|| anyhow!("storage catalog has no display locator"))?,
+        session_dir: catalog_locator(descriptor.local_path)?,
         workspace_path: descriptor.workspace_path,
         message_count,
         preview,
         updated_at_ms: u64::try_from(descriptor.updated_at_ms).ok(),
         activity: None,
     })
+}
+
+fn catalog_locator(path: Option<PathBuf>) -> Result<PathBuf> {
+    path.ok_or_else(|| anyhow!("storage catalog has no display locator"))
 }
 
 /// Provisional display discovery. Canonical validation happens after selection.

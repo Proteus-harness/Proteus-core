@@ -117,14 +117,9 @@ impl SessionReadModel {
         usage_session_id: SessionId,
         message_count: usize,
     ) -> bool {
-        summary.session_id == store.session_id()
-            && summary.parent_session_id == store.parent_session_id()
-            && summary.session_dir == store.session_dir()
+        cache::summary_matches(&store.descriptor, summary)
             && usage_session_id == store.session_id()
             && summary.message_count == message_count
-            && store
-                .workspace_path()
-                .is_ok_and(|path| path == summary.workspace_path)
     }
 }
 
@@ -136,11 +131,10 @@ impl RemoteSessionStore {
         transcript: Transcript,
     ) -> Result<SessionReadView> {
         let summary = cache::summary_with(self, count, || {
-            proteus_session_semantics::session_preview::from_text_rows(
-                &transcript,
-                |row| row.role == "user",
-                |row| row.text.as_str(),
-            )
+            let rows = transcript
+                .iter()
+                .map(|row| (row.role == "user", row.text.as_str()));
+            cache::text_rows_preview(rows)
         })?;
         Ok(SessionReadView {
             summary,
@@ -309,11 +303,15 @@ impl RemoteSessionStore {
         cache::load_transcript(self)
     }
 
-    /// A projection is usable only if this returns Some after the final source check.
-    pub(crate) fn visit_fresh_transcript(
+    /// On a miss discard all rows already visited, including on late corruption.
+    pub(crate) fn visit_cached_transcript(
         &self,
+        revision: Option<&str>,
         visit: impl FnMut(&AppTranscriptMessage),
     ) -> Option<()> {
+        if let Some(revision) = revision {
+            return cache::NamedTranscript::read(self, revision)?.visit(visit);
+        }
         cache::visit_transcript(self, visit)
     }
 
@@ -483,17 +481,19 @@ impl RemoteSessionStore {
         window: crate::core::session_read_cache::TranscriptWindow,
         revision: Option<&str>,
     ) -> Option<CachedTranscriptPage> {
-        if let Some(pending) = self.publishing_transcript(revision)
-            && (revision.is_some()
-                || PublishingTranscript::revision_is_current(self, &pending.revision)?)
+        if let Some(revision) = revision {
+            return cache::NamedTranscript::read(self, revision)?.page(window);
+        }
+        if let Some(pending) = self.publishing_transcript(None)
+            && PublishingTranscript::revision_is_current(self, &pending.revision)?
         {
             return Some(pending.page(window));
         }
-        cache::transcript_page(self, window, revision, false)
+        cache::latest_transcript_page(self, window, false)
     }
 
     pub(crate) fn saved_display_page(&self) -> Option<AppTranscriptPage> {
-        cache::transcript_page(self, None.into(), None, true)
+        cache::latest_transcript_page(self, None.into(), true)
             .or_else(|| {
                 self.publishing_transcript(None)
                     .map(|pending| pending.page(None.into()))
@@ -502,24 +502,15 @@ impl RemoteSessionStore {
     }
 
     pub(crate) fn saved_transcript(&self, revision: &str) -> Option<Vec<AppTranscriptMessage>> {
-        if let Some(pending) = self.publishing_transcript(Some(revision)) {
-            return Some(pending.rows.copy_range(0..pending.rows.len()));
-        }
-        cache::load_named_transcript(self, revision)
+        cache::NamedTranscript::read(self, revision)?.rows()
     }
 
     pub(crate) fn saved_transcript_summary(&self, revision: &str) -> Option<(usize, TextPreview)> {
-        if let Some(pending) = self.publishing_transcript(Some(revision)) {
-            return Some((pending.rows.len(), pending.rows.preview()));
-        }
-        cache::load_named_transcript_summary(self, revision)
+        cache::NamedTranscript::read(self, revision)?.summary()
     }
 
     pub(crate) fn saved_transcript_turns(&self, revision: &str) -> Option<AppTranscriptTurns> {
-        if let Some(pending) = self.publishing_transcript(Some(revision)) {
-            return Some(pending.turns());
-        }
-        cache::load_named_transcript_turns(self, revision)
+        cache::NamedTranscript::read(self, revision)?.turns()
     }
 
     pub(crate) fn saved_tool_state(&self, name: &str) -> Option<AppLatestToolState> {

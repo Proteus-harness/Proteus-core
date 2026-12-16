@@ -61,13 +61,6 @@ impl PresetEfforts {
         }
     }
 
-    pub(super) fn apply(&self, provider: &str, mut catalog: ModelCatalog) -> ModelCatalog {
-        if let Some(levels) = self.fallback(provider, &catalog) {
-            Self::merge(levels, &mut catalog);
-        }
-        catalog
-    }
-
     pub(super) fn shared(
         &self,
         provider: &str,

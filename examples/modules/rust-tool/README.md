@@ -43,12 +43,19 @@ workflow и context. Если `[tools]` уже существует, добав�
 неизвестная identity, версия контракта или поле конфигурации завершают запуск
 ошибкой. Аргумент вызова — `{"text":"world"}`, результат — `hello: world`.
 
+## Проверка Внутри Core
+
+Из корня Core выполните `python3 scripts/test.py sdk`. Команда собирает
+starter и conformance CLI с их собственными lock-файлами и передаёт в
+`smoke.py` пути из вывода Cargo, даже если задана целевая платформа.
+
 ## Проверка Готового Executable
 
 Соберите conformance CLI из корня **Core той сборки, с которой будет работать модуль**.
 Ревизию Core для Desktop указывает поле `sources["Proteus-core"].commit` в
 `release-sources.json`. Это не обязательно та ревизия SDK, из которой
 собран сам модуль: её задаёт `rev` в `Cargo.toml` starter и фиксирует `Cargo.lock`.
+Ниже пути для стандартной раскладки Cargo. Для другого target укажите свои.
 
 ```bash
 cargo build --locked -p proteus-module-sdk --features conformance-cli --bin proteus-component-conformance

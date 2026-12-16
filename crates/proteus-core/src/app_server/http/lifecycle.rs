@@ -121,7 +121,7 @@ pub(super) async fn execute_new_session(
         let (config, cwd, config_path, permission_mode) = match source_session_dir {
             Some(path) => {
                 let source = super::sessions::server_for_session(state, path).await?;
-                let config = source.config.read().await.clone();
+                let config = source.authored_profile().await;
                 (
                     config,
                     source.cwd.clone(),

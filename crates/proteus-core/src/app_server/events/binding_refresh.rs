@@ -34,7 +34,7 @@ mod tests {
             events.refresh_idle_child_binding();
         }
         {
-            let state = events.0.binding_refresh.lock().unwrap();
+            let state = events.lock_binding_refresh();
             assert!(state.pending);
             assert!(
                 !state.running,
@@ -42,16 +42,16 @@ mod tests {
             );
         }
         events.finish_progress(Ok(Vec::new().into()));
-        assert!(events.0.binding_refresh.lock().unwrap().pending);
+        assert!(events.lock_binding_refresh().pending);
         let _ = events.send(AppServerEvent::ExecutionUpdated {
             execution: Default::default(),
         });
-        assert!(events.0.binding_refresh.lock().unwrap().running);
+        assert!(events.lock_binding_refresh().running);
         // This publisher has no runtime/store. The scheduled drain still must
         // finish and consume the request; no extra runtime is manufactured.
         tokio::time::timeout(std::time::Duration::from_millis(200), async {
             loop {
-                if !events.0.binding_refresh.lock().unwrap().running {
+                if !events.lock_binding_refresh().running {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -59,7 +59,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(!events.0.binding_refresh.lock().unwrap().pending);
+        assert!(!events.lock_binding_refresh().pending);
     }
 }
 

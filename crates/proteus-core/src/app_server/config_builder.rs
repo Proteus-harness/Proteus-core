@@ -14,7 +14,7 @@ mod transaction;
 pub(super) use persistence::config_builder_target_path;
 #[cfg(test)]
 use persistence::persist_config_builder;
-use persistence::{persist_config_builder_with_components, validate_module_config_toml};
+use persistence::prepare_profile_write;
 pub(super) use transaction::path_lock;
 
 use std::{
@@ -28,12 +28,14 @@ use serde_json::Value;
 
 use crate::{
     core::{
-        AppConfig, AssemblyPlan, ModuleCatalogEntrySummary, ModuleSourceTopology, ModulesConfig,
-        core_slots::{CoreSlotSelection, core_slot_descriptor_by_id},
-        json_child, missing_enabled_tool_messages,
+        AppConfig, AssemblyPlan, ModuleTopology, ModulesConfig,
+        json_child,
     },
     domain::{ModuleConfigSchema, PermissionMode},
+    tool_diagnostics::missing_enabled_tool_message,
 };
+
+use crate::core::missing_catalog_module;
 
 use super::{AppServerHandle, prepare_assembly};
 
@@ -54,7 +56,8 @@ impl AppServerHandle {
     pub async fn config_builder_snapshot(&self) -> ConfigBuilderSnapshot {
         let runtime = self.runtime.snapshot().await;
         let tools = &runtime.registry.tool_inventory;
-        let baseline = self.config.read().await.clone();
+        // Slots, offers and authored settings must come from one publication.
+        let baseline = Arc::clone(runtime.assembly_plan.authored_config());
         // None reuses the initial discovery; a successful empty refresh does not.
         let (refreshed, errors) = if baseline.tools.owners.is_empty() {
             (None, Vec::new())
@@ -76,7 +79,6 @@ impl AppServerHandle {
             &runtime.assembly_plan,
             &baseline,
             tools,
-            &runtime.registry.process_tool_specs,
             refreshed.as_deref(),
         );
         drop(refreshed);
@@ -92,7 +94,10 @@ impl AppServerHandle {
             });
         }
         let descriptions = runtime.registry.config_schemas().await;
-        attach_config_schemas(&mut snapshot, descriptions.schemas);
+        // A fresh projection starts without schemas on every row.
+        if !descriptions.schemas.is_empty() {
+            attach_config_schemas(&mut snapshot, descriptions.schemas);
+        }
         snapshot
             .warnings
             .extend(descriptions.errors.into_iter().map(warning));
@@ -192,7 +197,7 @@ impl AppServerHandle {
             if tokio::fs::try_exists(crate::core::physical_config_path(config_path)).await? {
                 AppConfig::load(Some(config_path)).await?
             } else {
-                self.config.read().await.as_ref().clone()
+                self.authored_profile().await.as_ref().clone()
             };
         if let Some(expected) = expected_models {
             anyhow::ensure!(
@@ -279,29 +284,20 @@ impl AppServerHandle {
         next_config.validate_semantics()?;
         let target = config_builder_target_path(Some(config_path))
             .context("config target is not available")?;
-        if !crate::core::physical_config_path(&target)
-            .extension()
-            .is_some_and(|extension| extension == "json")
-        {
-            validate_module_config_toml(&next_config.module_config)?;
-        }
-
         let next_config = Arc::new(next_config);
+        let write = prepare_profile_write(
+            &target,
+            &next_config,
+            &component_ids,
+            model_edits
+                .as_ref()
+                .and_then(|edits| edits.presets.as_ref()),
+            model_delta.as_deref(),
+        )?;
         let assembly =
             prepare_assembly(next_config.clone(), &self.cwd, self.config_path.as_deref()).await?;
-        self.publish_profile(assembly, permission_mode, || async {
-            persist_config_builder_with_components(
-                &target,
-                &next_config,
-                &component_ids,
-                model_edits
-                    .as_ref()
-                    .and_then(|edits| edits.presets.as_ref()),
-                model_delta.as_deref(),
-            )
-            .await
-        })
-        .await?;
+        self.publish_profile(assembly, permission_mode, || write)
+            .await?;
 
         Ok(projected.await)
     }
@@ -351,8 +347,7 @@ fn attach_config_schemas(
 fn config_builder_snapshot_from_plan(
     plan: &AssemblyPlan,
     config: &AppConfig,
-    inventory: &[(crate::contracts::ToolSource, crate::core::ToolListing)],
-    initial_specs: &[(crate::contracts::ToolSource, crate::core::ToolListing)],
+    inventory: &crate::core::ToolInventory,
     refreshed_specs: Option<&[(crate::contracts::ToolSource, crate::core::ToolListing)]>,
 ) -> ConfigBuilderSnapshot {
     let target_path = config_builder_target_path(plan.config_path.as_deref());
@@ -384,13 +379,23 @@ fn config_builder_snapshot_from_plan(
     });
     let tools_enabled = config.available_tools().cloned().collect::<Vec<_>>();
     let (tools, tool_warnings) =
-        plugins::builder_tools(inventory, initial_specs, refreshed_specs, &tools_enabled);
+        plugins::builder_tools(inventory, refreshed_specs, &tools_enabled);
     let active_model_provider = config
         .active_provider
         .as_ref()
         .and_then(|alias| config.providers.get(alias))
         .map(|preset| preset.provider.as_str());
     let plugins = plugins::builder_plugins(config, &tools, active_model_provider);
+    // Check the assembled mode against the same inventory as discovery.
+    // New display-only rows from the refresh cannot satisfy this warning.
+    let missing_tools = plan
+        .config()
+        .tools
+        .enabled
+        .iter()
+        .map(String::as_str)
+        .filter(|name| inventory.by_name(name).is_none())
+        .collect::<BTreeSet<_>>();
     ConfigBuilderSnapshot {
         addon_settings: super::addons::settings(config),
         config_path,
@@ -435,14 +440,9 @@ fn config_builder_snapshot_from_plan(
                 message: check.message.clone(),
             })
             .chain(
-                missing_enabled_tool_messages(
-                    plan.config(),
-                    inventory
-                        .iter()
-                        .chain(initial_specs)
-                        .map(|(_, tool)| tool.name.as_str()),
-                )
-                .map(warning),
+                missing_tools
+                    .into_iter()
+                    .map(|name| warning(missing_enabled_tool_message(name))),
             )
             .chain(tool_warnings)
             .collect(),
@@ -462,46 +462,35 @@ fn config_builder_modules(
     let end = slot_entries.partition_point(|entry| entry.slot == slot);
     let mut modules = slot_entries[..end]
         .iter()
-        .map(|entry| config_builder_module(entry, active(&entry.id)))
+        .map(|entry| config_builder_module(entry.diagnostic_row(active(&entry.id))))
         .collect::<Vec<_>>();
     if let Some(id) = plan.active_modules().get(slot)
         && let Err(index) = modules.binary_search_by(|module| module.id.cmp(id))
     {
         modules.insert(
             index,
-            ConfigBuilderModule {
-                id: id.clone(),
-                slot: slot.into(),
-                active: active(id),
-                source: ModuleSourceTopology::Unknown.kind().to_owned(),
-                version: String::new(),
-                api_version: String::new(),
-                capabilities: Vec::new(),
-                description: None,
-                config_schema: None,
-            },
+            config_builder_module(missing_catalog_module(slot, id, active(id))),
         );
     }
     modules
 }
 
-fn config_builder_module(entry: &ModuleCatalogEntrySummary, active: bool) -> ConfigBuilderModule {
+fn config_builder_module(row: ModuleTopology) -> ConfigBuilderModule {
     ConfigBuilderModule {
+        id: row.id,
+        slot: row.slot,
+        active: row.active,
+        source: row.source.kind().to_owned(),
+        version: row.version,
+        api_version: row.api_version,
+        capabilities: row.capabilities,
+        description: row.description,
         config_schema: None,
-        id: entry.id.clone(),
-        slot: entry.slot.clone(),
-        active,
-        source: entry.topology_source().kind().to_owned(),
-        version: entry.manifest.version.clone(),
-        api_version: entry.manifest.api_version.clone(),
-        capabilities: entry.manifest.capabilities.clone(),
-        description: entry.manifest.description.clone(),
     }
 }
 
 fn is_config_builder_module_slot(slot: &str) -> bool {
-    core_slot_descriptor_by_id(slot)
-        .is_some_and(|descriptor| descriptor.selection == CoreSlotSelection::ModulesConfig)
+    ModulesConfig::selection_slot(slot).is_some()
 }
 
 /// Каноническое имя для `POST /mode` и `[permissions] mode`.

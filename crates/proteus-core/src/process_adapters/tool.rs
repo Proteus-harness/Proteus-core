@@ -1,12 +1,12 @@
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 
 use crate::contracts::{
     PROCESS_TOOL_CONTRACT_VERSION, PROCESS_TOOL_INVOKE_METHOD, PROCESS_TOOL_LIST_METHOD,
-    ProcessToolInvokeInput, ProcessToolInvokeResponse, ProcessToolListResponse, ProcessToolOwner,
-    ProvidedTool, Tool, ToolContext, ToolSource,
+    ProcessToolDefinition, ProcessToolInvokeInput, ProcessToolInvokeResponse,
+    ProcessToolListResponse, ProcessToolOwner, ProvidedTool, Tool, ToolContext, ToolSource,
 };
 use crate::domain::{ToolCall, ToolResult, ToolSpec};
 
@@ -14,20 +14,20 @@ use super::{ProcessExportClient, ProcessExportConfig};
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
-pub(crate) struct ProcessToolDiscovery {
-    pub tools: HashMap<String, Vec<ProvidedTool>>,
-    pub failures: Vec<anyhow::Error>,
+/// A list response is not an execution binding. Only selected offers
+/// receive an invocation client and the shared profile skill settings.
+pub(crate) struct ProcessToolPack<'a> {
+    pub(crate) source: ToolSource,
+    config: &'a ProcessExportConfig,
+    client: ProcessExportClient,
 }
 
-pub(crate) fn build_process_tools(
-    configs: &[ProcessExportConfig],
-    workspace: &Path,
-    skills: &crate::domain::SkillRuntimeSettings,
-) -> Result<ProcessToolDiscovery> {
-    let mut tools = HashMap::<String, Vec<ProvidedTool>>::new();
-    let mut failures = Vec::new();
-    for config in configs.iter().cloned() {
-        let discovery = (|| -> Result<_> {
+impl<'a> ProcessToolPack<'a> {
+    pub(crate) fn discover(
+        config: &'a ProcessExportConfig,
+        workspace: &Path,
+    ) -> Result<(Self, Vec<ProcessToolDefinition>)> {
+        let (client, definitions) = (|| -> Result<_> {
             let client = ProcessExportClient::connect(
                 "tool",
                 PROCESS_TOOL_CONTRACT_VERSION,
@@ -42,7 +42,7 @@ pub(crate) fn build_process_tools(
                 "process Tool module {:?} returned no tool specs",
                 client.module_id()
             );
-            Ok((client, response))
+            Ok((client, response.result))
         })()
         .with_context(|| {
             format!(
@@ -50,47 +50,46 @@ pub(crate) fn build_process_tools(
                 config.component_id(),
                 config.module_id()
             )
-        });
-        let (client, response) = match discovery {
-            Ok(discovery) => discovery,
-            Err(error) => {
-                failures.push(error);
-                continue;
-            }
+        })?;
+        let source = ToolSource::Process {
+            owner: ProcessToolOwner {
+                component_id: config.component_id().to_owned(),
+                module_id: config.module_id().to_owned(),
+            },
         };
-        for definition in response.result {
-            let spec = definition.spec;
-            let name = spec.name.clone();
-            // The bootstrap/list deadline is not the invocation budget. Each
-            // listed tool supplies its own execution timeout through ToolSpec;
-            // an explicit host export override still wins. The
-            // grace leaves settlement to the outer ToolRegistry timeout. Reuse
-            // the already validated export and initialized broker.
-            let timeout_ms = spec
-                .timeout_ms
-                .unwrap_or(DEFAULT_TIMEOUT_MS)
-                .saturating_add(1_000);
-            let invocation_client = Arc::new(client.with_timeout(config.timeout(timeout_ms)));
-            let tool: Arc<dyn Tool> = Arc::new(ProcessTool {
-                spec,
+        Ok((
+            Self {
+                source,
+                config,
+                client,
+            },
+            definitions,
+        ))
+    }
+
+    pub(crate) fn bind(
+        &self,
+        definition: ProcessToolDefinition,
+        skills: Arc<crate::domain::SkillRuntimeSettings>,
+    ) -> ProvidedTool {
+        // The bootstrap/list deadline is not the invocation budget. The
+        // export override still wins; the grace leaves settlement to the registry.
+        let timeout_ms = definition
+            .spec
+            .timeout_ms
+            .unwrap_or(DEFAULT_TIMEOUT_MS)
+            .saturating_add(1_000);
+        ProvidedTool::new(
+            self.source.clone(),
+            Arc::new(ProcessTool {
+                spec: definition.spec,
                 model_visible: definition.model_visible,
                 user_command: definition.user_command,
-                client: invocation_client,
-                skills: skills.clone(),
-            });
-            let source = ToolSource::Process {
-                owner: ProcessToolOwner {
-                    component_id: config.component_id().to_owned(),
-                    module_id: config.module_id().to_owned(),
-                },
-            };
-            tools
-                .entry(name)
-                .or_default()
-                .push(ProvidedTool::new(source, tool));
-        }
+                client: Arc::new(self.client.with_timeout(self.config.timeout(timeout_ms))),
+                skills,
+            }),
+        )
     }
-    Ok(ProcessToolDiscovery { tools, failures })
 }
 
 struct ProcessTool {
@@ -98,7 +97,7 @@ struct ProcessTool {
     model_visible: bool,
     user_command: Option<crate::contracts::ToolUserCommand>,
     client: Arc<ProcessExportClient>,
-    skills: crate::domain::SkillRuntimeSettings,
+    skills: Arc<crate::domain::SkillRuntimeSettings>,
 }
 
 #[async_trait]
@@ -122,7 +121,7 @@ impl Tool for ProcessTool {
             call: call.clone(),
             cwd: ctx.cwd,
             attribution: ctx.attribution,
-            skills: self.skills.clone(),
+            skills: self.skills.as_ref().clone(),
         });
         let terminal_ref = Arc::new(tokio::sync::Mutex::new(None));
         let cancellation = ctx.cancellation;

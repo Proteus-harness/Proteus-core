@@ -18,11 +18,11 @@ fn init_rejects_inline_selection_without_writing_source_or_selector_directories(
 #[test]
 fn init_destination_uses_config_file_or_profile_file_in_dir() {
     assert_eq!(
-        init_destination_path(Path::new("/tmp/config.toml"), InitProfile::Coding),
+        init_destination_path(Path::new("/tmp/config.toml")),
         PathBuf::from("/tmp/config.toml")
     );
     assert_eq!(
-        init_destination_path(Path::new("/tmp/configs"), InitProfile::Safe),
+        init_destination_path(Path::new("/tmp/configs")),
         PathBuf::from("/tmp/configs/config.toml")
     );
 }

@@ -15,33 +15,26 @@ pub(crate) struct PromptReplayCommand {
     pub json: bool,
 }
 
-pub(crate) fn parse_prompt_replay_command(task: &[String]) -> Result<Option<PromptReplayCommand>> {
-    let Some(namespace) = task.first() else {
-        return Ok(None);
-    };
-    if namespace != "replay" {
-        return Ok(None);
-    }
-    if task.get(1).map(String::as_str) != Some("prompt") {
-        return Ok(None);
-    }
+const PROMPT_REPLAY_USAGE: &str =
+    "usage: proteus replay prompt <session-dir-or-journal-path> [--exchange-id <id>] [--allow-hosted-tools] [--json]";
 
+fn parse_prompt_replay_args(args: &[String]) -> Result<PromptReplayCommand> {
     let mut source = None;
     let mut exchange_id = None;
     let mut allow_hosted_tools = false;
     let mut json = false;
-    let mut index = 2;
-    while index < task.len() {
-        let argument = &task[index];
+    let mut index = 0;
+    while index < args.len() {
+        let argument = &args[index];
         match argument.as_str() {
             "--exchange-id" => {
                 if exchange_id.is_some() {
                     bail!("--exchange-id may be specified only once");
                 }
                 index += 1;
-                let value = task
+                let value = args
                     .get(index)
-                    .ok_or_else(|| anyhow::anyhow!("{}", prompt_replay_usage()))?;
+                    .ok_or_else(|| anyhow::anyhow!("{PROMPT_REPLAY_USAGE}"))?;
                 exchange_id = Some(parse_exchange_id(value)?);
             }
             value if value.starts_with("--exchange-id=") => {
@@ -65,30 +58,26 @@ pub(crate) fn parse_prompt_replay_command(task: &[String]) -> Result<Option<Prom
                 }
                 json = true;
             }
-            value if value.starts_with('-') => bail!("{}", prompt_replay_usage()),
+            value if value.starts_with('-') => bail!("{PROMPT_REPLAY_USAGE}"),
             value if source.is_none() => source = Some(PathBuf::from(value)),
-            _ => bail!("{}", prompt_replay_usage()),
+            _ => bail!("{PROMPT_REPLAY_USAGE}"),
         }
         index += 1;
     }
 
-    let source = source.ok_or_else(|| anyhow::anyhow!("{}", prompt_replay_usage()))?;
-    Ok(Some(PromptReplayCommand {
+    let source = source.ok_or_else(|| anyhow::anyhow!("{PROMPT_REPLAY_USAGE}"))?;
+    Ok(PromptReplayCommand {
         source,
         exchange_id,
         allow_hosted_tools,
         json,
-    }))
+    })
 }
 
 fn parse_exchange_id(value: &str) -> Result<ExchangeId> {
     value
         .parse()
         .map_err(|error| anyhow::anyhow!("invalid --exchange-id '{value}': {error}"))
-}
-
-pub(crate) fn prompt_replay_usage() -> &'static str {
-    "usage: proteus replay prompt <session-dir-or-journal-path> [--exchange-id <id>] [--allow-hosted-tools] [--json]"
 }
 
 pub(crate) fn parse_app_server_http_command(task: &[String]) -> Result<Option<HttpServerConfig>> {

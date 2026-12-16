@@ -1,15 +1,32 @@
 //! Translate the server's public selectors, never its credentials or profile.
 use anyhow::{Context, Result, bail, ensure};
-use proteus_contracts::app_protocol::{config::ConfigSummary, settings::SessionSettingControl};
+use proteus_contracts::app_protocol::{
+    config::{ConfigSummary, ModelOption},
+    settings::SessionSettingControl,
+};
 use serde_json::{Value, json};
 use std::{borrow::Cow, collections::BTreeSet};
+
+fn current(config: &ConfigSummary, provider: &str, name: &str) -> bool {
+    config
+        .model
+        .as_ref()
+        .is_some_and(|m| m.provider == provider && m.name == name)
+}
+
+fn variant(config: &ConfigSummary) -> Option<&str> {
+    config
+        .model
+        .as_ref()
+        .map(|_| config.reasoning.effort.as_deref().unwrap_or("default"))
+}
 
 pub fn selection(config: &ConfigSummary) -> Value {
     let Some(model) = config.model.as_ref() else {
         return Value::Null;
     };
     json!({"providerID":model.provider,"id":model.name,
-        "variant":config.reasoning.effort.as_deref().unwrap_or("default")})
+        "variant":variant(config)})
 }
 
 // Cache only the selector fields. Preflight and rendering use the same
@@ -23,10 +40,7 @@ pub struct Model {
 
 impl Model {
     pub fn current(&self, config: &ConfigSummary) -> bool {
-        config
-            .model
-            .as_ref()
-            .is_some_and(|m| m.provider == self.provider && m.name == self.id)
+        current(config, &self.provider, &self.id)
     }
 
     pub fn card(&self) -> Value {
@@ -45,32 +59,59 @@ impl Model {
     }
 }
 
+fn visible(config: &ConfigSummary) -> impl Iterator<Item = (&ModelOption, bool)> {
+    config.model_options.iter().filter_map(|row| {
+        let selected = current(config, &row.provider, &row.name);
+        (!row.hidden || selected).then_some((row, selected))
+    })
+}
+
+fn variants<'a>(
+    config: &'a ConfigSummary,
+    levels: &'a [String],
+    current: bool,
+) -> impl Iterator<Item = &'a String> {
+    let levels = if current && levels.is_empty() {
+        &config.reasoning.effort_options
+    } else {
+        levels
+    };
+    // Keep the configured effort even when discovery omitted it.
+    let extra = config
+        .reasoning
+        .effort
+        .iter()
+        .filter(move |effort| current && !levels.contains(effort));
+    levels
+        .iter()
+        .chain(extra)
+        .filter(|v| !v.is_empty() && *v != "default")
+}
+
+// The picker needs all labels. A preflight only needs the first visible
+// match and its levels, or the active model omitted by discovery.
+fn preflight(config: &ConfigSummary, provider: &str, name: &str, level: &str) -> Result<()> {
+    let (levels, active) = visible(config)
+        .find(|(row, _)| row.provider == provider && row.name == name)
+        .map(|(row, active)| (row.reasoning_efforts.as_slice(), active))
+        .or_else(|| current(config, provider, name).then_some((&[][..], true)))
+        .context("Модель недоступна в этом профиле")?;
+    ensure!(
+        level == "default" || variants(config, levels, active).any(|id| id == level),
+        "Уровень рассуждений не поддерживается моделью"
+    );
+    Ok(())
+}
+
 pub fn models(config: &ConfigSummary) -> Vec<Model> {
     let mut rows = Vec::new();
     let mut seen = BTreeSet::new();
-    let selected = config.model.as_ref().map(|m| (&m.provider, &m.name));
     let model = |provider: &str, id: &str, label: &str, levels: &[String], current: bool| {
         let name = label
             .strip_prefix(provider)
             .and_then(|s| s.strip_prefix('/'))
             .unwrap_or(label);
-        let levels = if current && levels.is_empty() {
-            &config.reasoning.effort_options
-        } else {
-            levels
-        };
-        // Keep the configured effort even when discovery omitted it.
-        let extra = config
-            .reasoning
-            .effort
-            .iter()
-            .filter(|effort| current && !levels.contains(effort));
-        let variants = levels
-            .iter()
-            .chain(extra)
-            .filter(|v| !v.is_empty() && *v != "default")
-            .cloned()
-            .collect();
+        let variants = variants(config, levels, current).cloned().collect();
         Model {
             provider: provider.to_owned(),
             id: id.to_owned(),
@@ -78,10 +119,8 @@ pub fn models(config: &ConfigSummary) -> Vec<Model> {
             variants,
         }
     };
-    for row in &config.model_options {
-        let key = (&row.provider, &row.name);
-        let current = selected == Some(key);
-        if (!row.hidden || current) && seen.insert(key) {
+    for (row, current) in visible(config) {
+        if seen.insert((&row.provider, &row.name)) {
             rows.push(model(
                 &row.provider,
                 &row.name,
@@ -128,37 +167,28 @@ pub async fn select(
 ) -> Result<()> {
     let provider = requested["providerID"].as_str().context("нет провайдера")?;
     let name = requested["id"].as_str().context("нет модели")?;
-    let current = selection(cfg);
-    let changed = current["providerID"] != provider || current["id"] != name;
+    let changed = !current(cfg, provider, name);
     // ModelRef is a complete selection. The native client omits the
     // optional variant when Ctrl+T cycles back to the provider default.
     let level = requested["variant"].as_str().unwrap_or("default");
-    if !changed && level == current["variant"] {
+    if !changed && variant(cfg) == Some(level) {
         return Ok(());
     }
-    let rows = if changed {
-        models(&api.scoped::<ConfigSummary>(dir, "/config").await?)
-    } else {
-        models(cfg)
-    };
-    let offered = rows
-        .into_iter()
-        .find(|m| m.provider == provider && m.id == name)
-        .map(|m| m.variants)
-        .context("Модель недоступна в этом профиле")?;
-    if level != "default" {
-        ensure!(
-            offered.iter().any(|id| id == level),
-            "Уровень рассуждений не поддерживается моделью"
-        );
-    }
     if changed {
+        preflight(
+            &api.scoped::<ConfigSummary>(dir, "/config").await?,
+            provider,
+            name,
+            level,
+        )?;
         *cfg = Cow::Owned(
             api.setting(dir, "model", json!({"provider":provider,"model":name}))
                 .await?,
         );
+    } else {
+        preflight(cfg, provider, name, level)?;
     }
-    if selection(cfg)["variant"] != level {
+    if variant(cfg) != Some(level) {
         let setting = cfg
             .session_settings
             .iter()
@@ -186,7 +216,7 @@ pub async fn select(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proteus_contracts::app_protocol::config::{ConfigModel, ModelOption};
+    use proteus_contracts::app_protocol::config::ConfigModel;
     #[test]
     fn configured_custom_effort_is_not_silently_cleared() {
         let mut cfg = ConfigSummary {

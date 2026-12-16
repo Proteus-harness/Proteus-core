@@ -1,6 +1,6 @@
 use super::BoundModel;
 use crate::contracts::HookEventKind;
-use crate::core::model_call_scope::current_model_call_origin;
+use crate::core::{model_call_scope::current_model_call_origin, model_service::shape_request};
 use crate::model_standard::{CanonicalModelRequest, ModelOperation};
 use anyhow::Result;
 
@@ -14,7 +14,7 @@ impl BoundModel {
                 .validate_model_tools(&request.tools, &self.hook_cwd)
                 .await?;
         }
-        let mut request = self.service.prepare_request(request)?;
+        let mut request = shape_request(self.adapter.as_ref(), request)?;
         self.binding.bind_request(&mut request)?;
         // Native compaction needs the same configured instruction transforms as
         // a direct request. Ordinary auxiliary generations still bypass hooks,
@@ -51,7 +51,7 @@ impl BoundModel {
         else {
             anyhow::bail!("hook changed model event kind");
         };
-        let mut request = self.service.prepare_request(transformed)?;
+        let mut request = shape_request(self.adapter.as_ref(), transformed)?;
         self.binding.bind_request(&mut request)?;
         if let Some(tools) = &self.tool_authority {
             tools

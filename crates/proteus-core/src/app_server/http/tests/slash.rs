@@ -113,15 +113,18 @@ async fn shared_catalog_prompt_expansion_and_module_commands_keep_policy_cancel_
         command(&state, &server, "args", "/history unexpected").await,
         StdioOutput::Response { ok: false, .. }
     ));
-    Arc::make_mut(&mut *server.config.write().await)
-        .commands
-        .insert(
-            "echo".into(),
-            crate::core::PromptCommandConfig {
-                description: "Forward arguments".into(),
-                prompt: "$ARGUMENTS".into(),
-            },
-        );
+    server
+        .runtime
+        .edit_authored_for_test(|config| {
+            config.commands.insert(
+                "echo".into(),
+                crate::core::PromptCommandConfig {
+                    description: "Forward arguments".into(),
+                    prompt: "$ARGUMENTS".into(),
+                },
+            );
+        })
+        .await;
     assert!(matches!(
         command(&state, &server, "empty-prompt", "/echo").await,
         StdioOutput::Response { ok: false, .. }
@@ -130,19 +133,25 @@ async fn shared_catalog_prompt_expansion_and_module_commands_keep_policy_cancel_
         matches!(output(command(&state, &server, "echo", "/echo payload").await), CommandOutput::Prompt {text} if text == "payload")
     );
     for name in ["exit", "quit", "help", "remember"] {
-        Arc::make_mut(&mut *server.config.write().await)
-            .commands
-            .insert(
-                name.into(),
-                crate::core::PromptCommandConfig {
-                    description: "Conflicting command".into(),
-                    prompt: "Payload".into(),
-                },
-            );
+        server
+            .runtime
+            .edit_authored_for_test(|config| {
+                config.commands.insert(
+                    name.into(),
+                    crate::core::PromptCommandConfig {
+                        description: "Conflicting command".into(),
+                        prompt: "Payload".into(),
+                    },
+                );
+            })
+            .await;
         assert!(server.command_catalog().await.is_err());
-        Arc::make_mut(&mut *server.config.write().await)
-            .commands
-            .remove(name);
+        server
+            .runtime
+            .edit_authored_for_test(|config| {
+                config.commands.remove(name);
+            })
+            .await;
     }
     let mut events = server.subscribe();
     for (id, args, approved) in [

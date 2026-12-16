@@ -375,7 +375,7 @@ impl Chat {
         }
         Ok(history::page(
             &self.output.id,
-            &rows,
+            rows,
             &model,
             window,
             idle,

@@ -27,14 +27,7 @@ struct PermissionPreference {
     mode: PermissionMode,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Selection {
-    pub(super) selected: Option<String>,
-    pub(super) permission_override: Option<PermissionMode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    profile_permission_default: Option<PermissionMode>,
-}
+pub(super) use crate::core::BehaviorSelection as Selection;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,24 +61,29 @@ pub(super) fn resolved(selection: Selection, config: &AppConfig) -> Selection {
     selection
 }
 
-pub(super) fn overlay(config: &AppConfig, selection: &Selection) -> AppConfig {
-    let mut effective = config.clone();
+/// An explicit choice need not change the assembled configuration. Do not
+/// turn a label or an inherited permission into a second set of workers.
+pub(super) fn overlay(config: &Arc<AppConfig>, selection: &Selection) -> Arc<AppConfig> {
+    let mut effective = Arc::clone(config);
+    let mut mode = selection.permission_override;
     if let Some(definition) = selection
         .selected
         .as_ref()
         .and_then(|id| config.modes.get(id))
     {
         if let Some(tools) = &definition.tools {
+            // An explicit tool mask is significant even if its names are
+            // identical to the initial list.
+            let effective = Arc::make_mut(&mut effective);
             effective.tools.enabled = tools.clone();
             effective.behavior_tools = Some(tools.clone());
         }
         if let Some(hooks) = &definition.hooks {
-            effective.modules.hooks = hooks.clone();
+            Arc::make_mut(&mut effective).modules.hooks = hooks.clone();
         }
-        if let Some(mode) = definition.permission_mode {
-            effective.permissions.mode = mode;
-        }
+        mode = mode.or(definition.permission_mode);
         if let Some(text) = &definition.instructions {
+            let effective = Arc::make_mut(&mut effective);
             // This overlay adds exactly one final instruction. Avoid retaining
             // spare capacity when the effective config becomes the assembly.
             effective.instructions.reserve_exact(1);
@@ -97,14 +95,10 @@ pub(super) fn overlay(config: &AppConfig, selection: &Selection) -> AppConfig {
             });
         }
     }
-    if let Some(mode) = selection.permission_override {
-        effective.permissions.mode = mode;
+    if let Some(mode) = mode.filter(|mode| *mode != config.permissions.mode) {
+        Arc::make_mut(&mut effective).permissions.mode = mode;
     }
     effective
-}
-
-pub(super) async fn current_selection(server: &AppServerHandle, baseline: &AppConfig) -> Selection {
-    resolved(server.behavior.read().await.clone(), baseline)
 }
 
 pub(super) async fn prepare(
@@ -112,15 +106,11 @@ pub(super) async fn prepare(
     config: &Arc<AppConfig>,
     selected: &Selection,
 ) -> Result<PreparedAssembly> {
-    let effective = if *selected == Selection::default() {
-        config.clone()
-    } else {
-        Arc::new(overlay(config, selected))
-    };
+    let effective = overlay(config, selected);
     effective.validate_semantics()?;
     match super::session_model::stored(server, config).await? {
         super::session_model::Stored::Current(model) => {
-            super::session_model::prepare_saved(server, &effective, &model).await
+            super::session_model::prepare_saved(server, config, effective, &model).await
         }
         _ => prepare_assembly(effective, &server.cwd, server.config_path.as_deref()).await,
     }
@@ -236,7 +226,7 @@ async fn apply(server: &AppServerHandle, selected: Selection, write: bool) -> Re
         None => None,
     };
     let _transition = server.settings_transition.lock().await;
-    let baseline = server.config.read().await.clone();
+    let baseline = server.authored_profile().await;
     if write {
         ensure!(
             selected
@@ -249,15 +239,19 @@ async fn apply(server: &AppServerHandle, selected: Selection, write: bool) -> Re
     let selected = resolved(selected, &baseline);
     let assembly = prepare(server, &baseline, &selected).await?;
     let mode = assembly.plan().config().permissions.mode;
-    let (_, model, reasoning, _) = server.runtime.configuration_view().await;
+    let crate::core::RuntimeExecutionState {
+        model_ref,
+        reasoning,
+        ..
+    } = server.runtime.configuration_view().await;
     let snapshot = assembly.session_config_snapshot(mode, server.runtime.approval_available());
     let report = server
         .runtime
         .reload_assembly_with_commit(
-            assembly,
+            assembly.with_authored_config(&baseline),
             Some(snapshot),
-            model,
-            Some(mode),
+            model_ref,
+            Some((mode, selected.clone())),
             Some(reasoning),
             || async {
                 if write {
@@ -267,7 +261,6 @@ async fn apply(server: &AppServerHandle, selected: Selection, write: bool) -> Re
             },
         )
         .await?;
-    *server.behavior.write().await = selected;
     server.emit_modules_reloaded(report);
     Ok(())
 }
@@ -276,7 +269,7 @@ impl AppServerHandle {
     pub(super) async fn set_behavior_mode(&self, id: String) -> Result<()> {
         let server = self.clone();
         tokio::spawn(async move {
-            let baseline = server.config.read().await;
+            let baseline = server.authored_profile().await;
             ensure!(
                 id == DEFAULT || baseline.modes.contains_key(&id),
                 "unknown behavior mode {id:?}"
@@ -300,7 +293,9 @@ impl AppServerHandle {
         let server = self.clone();
         tokio::spawn(async move {
             let _transition = server.settings_transition.lock().await;
-            let baseline = server.config.read().await.clone();
+            let prior = server.runtime.configuration_view().await;
+            let baseline = prior.runtime.assembly_plan.authored_config().clone();
+            drop(prior.runtime);
             let (mode, remember) = match update {
                 PermissionUpdate::Session(mode) => (mode, false),
                 PermissionUpdate::Remember(mode) => {
@@ -325,7 +320,7 @@ impl AppServerHandle {
                     (mode, false)
                 }
             };
-            let previous = server.behavior.read().await.clone();
+            let previous = prior.behavior;
             let mut selected = resolved(previous.clone(), &baseline);
             if baseline.modes.is_empty() {
                 let overrides_profile = mode != baseline.permissions.mode;
@@ -363,11 +358,9 @@ impl AppServerHandle {
                     } else if selected != previous {
                         persist(&server, &selected).await?;
                     }
-                    Ok(())
+                    Ok(selected)
                 })
-                .await?;
-            *server.behavior.write().await = selected;
-            Ok(())
+                .await
         })
         .await
         .context("permission selection task failed")?
@@ -383,7 +376,7 @@ pub(super) async fn restore(server: &AppServerHandle, fresh: bool) -> Result<()>
     };
     let stored: Option<Stored> = super::session_selection::read_session(store, FILE).await?;
     if let Some(stored) = stored {
-        let baseline = server.config.read().await.clone();
+        let baseline = server.authored_profile().await;
         if stored.binding == binding(server)? {
             let selected = resolved(stored.selection.clone(), &baseline);
             if selected != stored.selection {
@@ -396,9 +389,8 @@ pub(super) async fn restore(server: &AppServerHandle, fresh: bool) -> Result<()>
             } else if let Some(mode) = selected.permission_override {
                 server
                     .runtime
-                    .set_permission_mode_with_commit(mode, || async { Ok(()) })
+                    .set_permission_mode_with_commit(mode, || async { Ok(selected) })
                     .await?;
-                *server.behavior.write().await = selected;
             }
         }
     }

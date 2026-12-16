@@ -6,22 +6,87 @@ use std::{
 use crate::core::{ModuleTopology, SlotTopology, ToolTopology, TopologyEdge, TopologySnapshot};
 
 use super::helpers::{
-    finish_plain_text, module_candidates, ordered_slots, plain_text, selected_module,
-    write_config_and_hooks, write_profile, write_warnings,
+    finish_plain_text, module_candidates, plain_text, write_config_and_hooks, write_profile,
+    write_warnings,
 };
+
+const VISIBLE_ALTERNATIVES: usize = 4;
+
+/// Resolve one display row for every section that prints the slot. Keep the
+/// first selected match and alternative order even for unsorted snapshots.
+pub(super) struct SlotRow<'a> {
+    pub(super) slot: &'a SlotTopology,
+    selected: Option<&'a ModuleTopology>,
+    alternatives: [Option<&'a ModuleTopology>; VISIBLE_ALTERNATIVES],
+    alternative_count: usize,
+}
+
+impl<'a> SlotRow<'a> {
+    fn new(slot: &'a SlotTopology, modules: &'a [ModuleTopology]) -> Self {
+        let mut row = Self {
+            slot,
+            selected: None,
+            alternatives: [None; VISIBLE_ALTERNATIVES],
+            alternative_count: 0,
+        };
+        let active = slot.active_module.as_deref();
+        for module in modules.iter().filter(|module| module.slot == slot.id) {
+            if Some(module.id.as_str()) == active {
+                row.selected.get_or_insert(module);
+            } else if slot.id != "hook" || !module.active {
+                if let Some(value) = row.alternatives.get_mut(row.alternative_count) {
+                    *value = Some(module);
+                }
+                row.alternative_count += 1;
+            }
+        }
+        row
+    }
+
+    pub(super) fn selection(
+        &self,
+        missing_source: &'static str,
+    ) -> Option<(&'a str, &'static str)> {
+        Some((
+            self.slot.active_module.as_deref()?,
+            self.selected
+                .map_or(missing_source, |module| module.source.kind()),
+        ))
+    }
+
+    fn write_alternatives(&self, out: &mut String) {
+        let visible = self.alternative_count.min(VISIBLE_ALTERNATIVES);
+        for (index, module) in self.alternatives.iter().flatten().enumerate() {
+            out.push_str(if index == 0 { " | available: " } else { ", " });
+            out.push_str(&module.id);
+        }
+        if self.alternative_count > visible {
+            write!(out, ", +{} more", self.alternative_count - visible)
+                .expect("writing to String cannot fail");
+        }
+    }
+}
+
+pub(super) fn slot_rows(snapshot: &TopologySnapshot) -> Vec<SlotRow<'_>> {
+    let candidates = module_candidates(&snapshot.modules, snapshot.slots.len() > 1);
+    let mut rows: Vec<_> = snapshot
+        .slots
+        .iter()
+        .map(|slot| SlotRow::new(slot, candidates(&slot.id)))
+        .collect();
+    rows.sort_by_key(|row| row.slot.order);
+    rows
+}
 
 pub fn render_topology_map(snapshot: &TopologySnapshot) -> String {
     let mut out = String::new();
-    let slots = ordered_slots(snapshot);
-    let for_slot = module_candidates(&snapshot.modules, slots.len() > 1);
-    write_topology_map(snapshot, &slots, &for_slot, &mut out);
+    write_topology_map(snapshot, &slot_rows(snapshot), &mut out);
     finish_plain_text(out)
 }
 
-pub(super) fn write_topology_map<'a>(
+pub(super) fn write_topology_map(
     snapshot: &TopologySnapshot,
-    slots: &[&SlotTopology],
-    for_slot: &impl Fn(&str) -> &'a [ModuleTopology],
+    rows: &[SlotRow<'_>],
     out: &mut String,
 ) {
     out.push_str("Proteus topology map\n");
@@ -29,22 +94,22 @@ pub(super) fn write_topology_map<'a>(
     writeln!(out, "cwd: {}", plain_text(&snapshot.cwd)).expect("writing to String cannot fail");
     write_config_and_hooks(out, snapshot);
     out.push_str("\nRuntime path\n");
-    for slot in slots {
-        let Some((active, source)) = selected_module(slot, for_slot, "unknown") else {
+    for row in rows {
+        let Some((active, source)) = row.selection("unknown") else {
             continue;
         };
         writeln!(
             out,
             "  config -> slot:{:<14} -> module:{:<24} [{}]",
-            slot.id, active, source
+            row.slot.id, active, source
         )
         .expect("writing to String cannot fail");
     }
 
     out.push_str("\nSlot/module map\n");
-    for slot in slots {
-        let slot_modules = for_slot(&slot.id);
-        let selected = selected_module(slot, |_| slot_modules, "unknown");
+    for row in rows {
+        let slot = row.slot;
+        let selected = row.selection("unknown");
         let active = selected.map(|(id, _)| id);
         let source = selected.map_or("-", |(_, source)| source);
         let requirement = if slot.required {
@@ -64,7 +129,7 @@ pub(super) fn write_topology_map<'a>(
             slot.id, active_label, source, requirement
         )
         .expect("writing to String cannot fail");
-        write_module_alternatives(out, slot_modules, &slot.id, active);
+        row.write_alternatives(out);
         out.push('\n');
     }
 
@@ -110,30 +175,6 @@ pub(super) fn write_topology_map<'a>(
     }
 
     write_warnings(out, snapshot);
-}
-
-fn write_module_alternatives(
-    out: &mut String,
-    modules: &[ModuleTopology],
-    slot_id: &str,
-    active: Option<&str>,
-) {
-    const VISIBLE: usize = 4;
-    let mut count = 0;
-    for module in modules.iter().filter(|module| {
-        module.slot == slot_id
-            && Some(module.id.as_str()) != active
-            && !(slot_id == "hook" && module.active)
-    }) {
-        if count < VISIBLE {
-            out.push_str(if count == 0 { " | available: " } else { ", " });
-            out.push_str(&module.id);
-        }
-        count += 1;
-    }
-    if count > VISIBLE {
-        write!(out, ", +{} more", count - VISIBLE).expect("writing to String cannot fail");
-    }
 }
 
 fn tool_state(tool: &ToolTopology) -> &'static str {

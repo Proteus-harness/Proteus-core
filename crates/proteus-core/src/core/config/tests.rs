@@ -64,21 +64,18 @@ fn modules_config_iter_and_set_cover_all_selectable_slots() {
     let mut modules = ModulesConfig::default();
     assert!(modules.iter().next().is_none());
 
-    let slots = CORE_SLOT_DESCRIPTORS
-        .iter()
-        .filter(|descriptor| descriptor.selection == CoreSlotSelection::ModulesConfig)
-        .map(|descriptor| descriptor.kind.as_str())
-        .collect::<Vec<_>>();
+    let slots = ["session_storage", "workflow", "context", "policy"];
 
     for (index, slot) in slots.iter().enumerate() {
         assert!(modules.set_by_slot_id(slot, format!("module-{index}")));
     }
-    assert!(!modules.set_by_slot_id("model", "ignored".to_owned()));
-    assert!(!modules.set_by_slot_id("tool", "ignored".to_owned()));
-    assert!(!modules.set_by_slot_id("unknown", "ignored".to_owned()));
+    for slot in ["model", "tool", "hook", "hooks", "unknown"] {
+        assert!(!modules.set_by_slot_id(slot, "ignored".to_owned()));
+    }
 
     assert_eq!(modules.iter().count(), slots.len());
-    for (index, (_, id)) in modules.iter().enumerate() {
+    for (index, (kind, id)) in modules.iter().enumerate() {
+        assert_eq!(kind.as_str(), slots[index]);
         assert_eq!(id, format!("module-{index}"));
     }
 }

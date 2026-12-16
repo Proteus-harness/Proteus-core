@@ -90,7 +90,7 @@ fn mode_fields(
 }
 
 pub(super) fn toml(
-    source: &mut toml_edit::DocumentMut,
+    source: &mut toml_edit::Table,
     modes: &Definitions,
     baseline: Option<&Definitions>,
 ) -> Result<()> {

@@ -19,7 +19,6 @@ pub struct AppServerHandle {
 pub struct AppServerState {
     pub(super) runtime: Arc<AgentRuntime>,
     pub(super) storage: Option<crate::core::StorageService>,
-    pub(super) config: RwLock<Arc<AppConfig>>,
     pub(super) config_path: Option<PathBuf>,
     pub(super) cwd: PathBuf,
     // The live event sink keeps its launch path across profile publication.
@@ -33,8 +32,15 @@ pub struct AppServerState {
     pub(super) profile_stop: CancellationToken,
     pub(super) profile_error: Mutex<Option<String>>,
     pub(super) settings_transition: Mutex<super::session_selection::ModelEfforts>,
-    pub(super) behavior: RwLock<super::session_behavior::Selection>,
     pub(super) fresh_http_session: bool,
+}
+
+impl AppServerHandle {
+    // Capture the immutable source of this generation, not its session overlay.
+    pub(super) async fn authored_profile(&self) -> Arc<AppConfig> {
+        let snapshot = self.runtime.snapshot().await;
+        Arc::clone(snapshot.assembly_plan.authored_config())
+    }
 }
 
 impl Deref for AppServerHandle {

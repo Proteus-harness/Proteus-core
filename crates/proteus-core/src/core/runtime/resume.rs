@@ -4,18 +4,10 @@ use std::sync::atomic::Ordering::SeqCst;
 
 use crate::{
     contracts::StorageResumeState,
-    core::{
-        DisplayRestore, SessionReadView, model_context::ModelContextState,
-        session_journal::ValidatedJournalRead,
-    },
+    core::{DisplayRestore, RefreshedDisplay, model_context::ModelContextState},
 };
 
 use super::AgentRuntime;
-
-pub(crate) enum RefreshedDisplay {
-    Cached(SessionReadView),
-    Project(ValidatedJournalRead),
-}
 
 impl AgentRuntime {
     #[cfg(test)]
@@ -53,26 +45,7 @@ impl AgentRuntime {
         let Some(store) = self.session.session_store.clone() else {
             return Ok(None);
         };
-        let (source, candidate, prefer_records) = match restore {
-            DisplayRestore::Cached(source) => (Some(source), None, false),
-            DisplayRestore::Preview {
-                candidate: Some(candidate),
-                ..
-            } => {
-                let (source, view) = *candidate;
-                (Some(source), Some(view), false)
-            }
-            DisplayRestore::Preview {
-                candidate: None,
-                prefer_records,
-            } => (None, None, prefer_records),
-        };
-        let read = tokio::task::spawn_blocking(move || match source {
-            Some(source) => ValidatedJournalRead::open_for_display_if_changed(store, &source),
-            None if prefer_records => ValidatedJournalRead::open_display_records(store).map(Some),
-            None => ValidatedJournalRead::open_for_display(store).map(Some),
-        })
-        .await?;
+        let display = tokio::task::spawn_blocking(move || restore.reconcile(store)).await??;
         // Refresh only the display hints while the writer has yet to validate.
         // All journal I/O is outside this gate, and only the writer can install
         // the conversation and context used by execution.
@@ -80,15 +53,11 @@ impl AgentRuntime {
         if deferred.as_ref().is_ok_and(|deferred| !**deferred) {
             return Ok(None);
         }
-        let display = match read? {
-            Some(read) => Some(RefreshedDisplay::Project(read)),
-            None => candidate.map(RefreshedDisplay::Cached),
-        };
         if deferred.is_ok()
             && let Some(display) = &display
         {
             let (count, revision) = match display {
-                RefreshedDisplay::Cached(view) => (view.summary.message_count, view.revision),
+                RefreshedDisplay::ConfirmedPreview(view) => (view.summary.message_count, view.revision),
                 RefreshedDisplay::Project(read) => (read.history().len(), read.history_revision()),
             };
             self.session.history_count.store(count, SeqCst);

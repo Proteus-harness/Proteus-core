@@ -19,9 +19,60 @@ for runtime_command in node npm; do
   fi
 done
 
-cargo build --locked --release --manifest-path "${project_dir}/Cargo.toml" \
-  --target-dir "${build_target}" \
-  -p proteus-core
+# Preflight and delivery visit the same inputs. Decide ownership again at
+# delivery time so a profile added during the build is not replaced.
+visit_stock_inputs() {
+  # Named profiles are user-owned once installed. Keep an explicit list:
+  # not every TOML file in this checkout belongs to the CLI installation.
+  for profile in config.toml codex.config.toml codex-task.config.toml \
+      codex-subscription.config.toml codex-explore.config.toml codex-coder.config.toml \
+      opencode.config.toml pi.config.toml proteus.provider.example.toml; do
+    if [ ! -e "${configs_dir}/${profile}" ]; then
+      "$1" "${project_dir}/configs/${profile}" "${configs_dir}/${profile}"
+    fi
+  done
+
+  # Managed assets are refreshed unless source and destination are the same file.
+  for asset in fixtures/restricted.toml \
+      fragments/openai-chatgpt.toml fragments/opencode-go.toml \
+      fragments/codex-runtime.toml fragments/codex-behavior.toml fragments/codex-components.toml \
+      fragments/codex-subscription.toml fragments/codex-upstream.toml \
+      fragments/restricted-components.toml fragments/codex-profile.toml \
+      fragments/codex-peer-runtime.toml fragments/codex-explore-peer.toml fragments/codex-coder-peer.toml \
+      prompts/codex-default.md prompts/codex-explore.md prompts/codex-coder.md \
+      prompts/opencode-default.md prompts/direct-patch.md; do
+    source_path="${project_dir}/configs/${asset}"
+    dest_path="${configs_dir}/${asset}"
+    if [ ! "${source_path}" -ef "${dest_path}" ]; then
+      "$1" "${source_path}" "${dest_path}"
+    fi
+  done
+
+  # Optional presentation skill; preserve a user's own version with the same name.
+  if [ ! -e "${proteus_home}/skills/interactive-response" ]; then
+    "$2" "${project_dir}/configs/skills/interactive-response" "${proteus_home}/skills/"
+  fi
+}
+
+require_stock_file() {
+  if [ ! -f "$1" ] || [ ! -r "$1" ]; then
+    echo "Missing or unreadable configuration file: $1" >&2
+    exit 1
+  fi
+}
+
+require_stock_skill() {
+  if [ ! -d "$1" ] || [ ! -r "$1" ] || [ ! -x "$1" ]; then
+    echo "Missing or unreadable skill directory: $1" >&2
+    exit 1
+  fi
+}
+
+visit_stock_inputs require_stock_file require_stock_skill
+
+# Use the binary Cargo actually emitted, including a configured build triple.
+host_binary=$(python3 "${project_dir}/scripts/build_module.py" \
+  --host --profile release --target-dir "${build_target}")
 build_target=$(CDPATH= cd -- "${build_target}" && pwd)
 
 mkdir -p "${bin_dir}"
@@ -71,7 +122,7 @@ write_launcher "${module_tmp}" 'exec "${proteus_home}/current/bin/proteus-model-
 
 # Stage the host and independent modules before the atomic snapshot switch.
 mkdir -p "${release_tmp}"
-cp "${build_target}/release/proteus" "${release_tmp}/proteus"
+cp "${host_binary}" "${release_tmp}/proteus"
 # Keep Cargo's target directory shared when the module builder changes cwd.
 CARGO_TARGET_DIR="${build_target}" python3 "${project_dir}/scripts/build_module.py" \
   --profile release --bundle "${release_tmp}" --node-runtimes
@@ -113,41 +164,9 @@ rm -f "${bin_dir}/proteus-reference-worker" "${bin_dir}/proteus-reference-module
 
 trap - EXIT HUP INT TERM
 
-mkdir -p "${configs_dir}"
-# Named profiles are user-owned once installed. Keep an explicit list:
-# not every TOML file in this checkout belongs to the CLI installation.
-for profile in config.toml codex.config.toml codex-task.config.toml \
-    codex-subscription.config.toml codex-explore.config.toml codex-coder.config.toml \
-    opencode.config.toml pi.config.toml proteus.provider.example.toml; do
-  if [ ! -e "${configs_dir}/${profile}" ]; then
-    cp "${project_dir}/configs/${profile}" "${configs_dir}/${profile}"
-  fi
-done
-
-# Managed assets are refreshed unless source and destination are the same file.
-mkdir -p "${configs_dir}/fragments"
-mkdir -p "${configs_dir}/prompts"
-mkdir -p "${configs_dir}/fixtures"
-for asset in fixtures/restricted.toml \
-    fragments/openai-chatgpt.toml fragments/opencode-go.toml \
-    fragments/codex-runtime.toml fragments/codex-behavior.toml fragments/codex-components.toml \
-    fragments/codex-subscription.toml fragments/codex-upstream.toml \
-    fragments/restricted-components.toml fragments/codex-profile.toml \
-    fragments/codex-peer-runtime.toml fragments/codex-explore-peer.toml fragments/codex-coder-peer.toml \
-    prompts/codex-default.md prompts/codex-explore.md prompts/codex-coder.md \
-    prompts/opencode-default.md prompts/direct-patch.md; do
-  source_path="${project_dir}/configs/${asset}"
-  dest_path="${configs_dir}/${asset}"
-  if [ ! "${source_path}" -ef "${dest_path}" ]; then
-    cp "${source_path}" "${dest_path}"
-  fi
-done
-
-# Optional presentation skill; preserve a user's own version with the same name.
-mkdir -p "${proteus_home}/skills"
-if [ ! -e "${proteus_home}/skills/interactive-response" ]; then
-  cp -R "${project_dir}/configs/skills/interactive-response" "${proteus_home}/skills/"
-fi
+mkdir -p "${configs_dir}/fragments" "${configs_dir}/prompts" "${configs_dir}/fixtures" "${proteus_home}/skills"
+copy_stock_skill() { cp -R "$@"; }
+visit_stock_inputs cp copy_stock_skill
 
 echo "Installed: ${bin_path}"
 echo "Snapshot:  ${release_dir}"

@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use toml_edit::{DocumentMut, InlineTable, Item, TableLike};
+use toml_edit::{InlineTable, Item, Table, TableLike};
 
 pub(super) fn string_array(items: &[String]) -> Item {
     toml_edit::value(items.iter().collect::<toml_edit::Array>())
@@ -18,7 +18,7 @@ pub(super) fn assign(table: &mut dyn TableLike, key: &str, mut next: Item) {
 
 // Keep the original table shape and ordering; only remove names no longer defined.
 pub(super) fn retain_catalogue<'a, T>(
-    source: &'a mut DocumentMut,
+    source: &'a mut Table,
     key: &str,
     definitions: &BTreeMap<String, T>,
 ) -> Option<&'a mut dyn TableLike> {
@@ -49,7 +49,7 @@ pub(super) fn child_table<'a>(
 }
 
 /// Ordinary managed sections use an empty table when their old value is not a table.
-pub(super) fn ensure_table_shape(document: &mut DocumentMut, key: &str) {
+pub(super) fn ensure_table_shape(document: &mut Table, key: &str) {
     if document.get(key).is_none_or(|item| !item.is_table_like()) {
         document[key] = toml_edit::table();
     }

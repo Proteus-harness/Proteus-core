@@ -10,8 +10,6 @@ use crate::{
     model_standard::{InstructionBlock, InstructionKind},
 };
 
-use super::core_slots::{CORE_SLOT_DESCRIPTORS, CoreSlotSelection, core_slot_descriptor_by_id};
-
 pub(crate) const CONFIG_BUILDER_OVERLAY: &str = "config-builder.toml";
 
 mod behavior_modes;
@@ -155,35 +153,28 @@ impl AgentControlSurface {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct AgentControlConfig {
-    #[serde(default)]
     pub surface: AgentControlSurface,
-    #[serde(default)]
     pub roles: Vec<AgentProfileConfig>,
     /// Explicit opt-in to one serialized, non-parallel role on the collaboration surface.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_editor: Option<String>,
     /// Optional approval-free scheduling choice for already eligible task batches.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub coordinator: Option<String>,
     /// Resolved model presets in this source scope, available to agent calls.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub model_presets: BTreeMap<String, ProviderProfileConfig>,
     /// Baseline supplies transport options; the admitted turn supplies the
     /// current model and reasoning when a child inherits its parent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model_defaults: Option<ModelConfig>,
     /// Бинарь process peer. По умолчанию используется текущий executable.
-    #[serde(default)]
     pub binary: Option<PathBuf>,
-    #[serde(default = "default_agent_max_depth")]
     pub max_depth: u64,
-    #[serde(default = "default_agent_cancel_grace_ms")]
     pub cancel_grace_ms: u64,
-    #[serde(default = "default_agent_max_parallel")]
     pub max_parallel: usize,
-    #[serde(default = "default_agent_max_idle_processes")]
     pub max_idle_processes: usize,
 }
 
@@ -197,10 +188,10 @@ impl Default for AgentControlConfig {
             model_presets: BTreeMap::new(),
             model_defaults: None,
             binary: None,
-            max_depth: default_agent_max_depth(),
-            cancel_grace_ms: default_agent_cancel_grace_ms(),
-            max_parallel: default_agent_max_parallel(),
-            max_idle_processes: default_agent_max_idle_processes(),
+            max_depth: 1,
+            cancel_grace_ms: 5_000,
+            max_parallel: 8,
+            max_idle_processes: 8,
         }
     }
 }
@@ -258,23 +249,26 @@ impl AgentProfileConfig {
     }
 }
 
-fn default_agent_max_depth() -> u64 {
-    1
-}
-
-fn default_agent_cancel_grace_ms() -> u64 {
-    5_000
-}
-
-fn default_agent_max_parallel() -> usize {
-    8
-}
-
-fn default_agent_max_idle_processes() -> usize {
-    8
-}
-
 impl AppConfig {
+    /// Exactly the exports that belong to the standalone operation generation.
+    /// A hook or a coordinator with the same ID must not cause its restart.
+    pub(crate) fn uses_operation_export(&self, slot: &str, id: &str) -> bool {
+        use proteus_contracts::contracts::domain_observer::DOMAIN_OBSERVER_SLOT;
+
+        self.app_server
+            .standalone_operations
+            .as_ref()
+            .is_some_and(|settings| match slot {
+                crate::standalone_operations::AGGREGATE_SLOT => {
+                    settings.aggregate.component() == Some(id)
+                }
+                DOMAIN_OBSERVER_SLOT => {
+                    settings.observers.values().flatten().any(|name| name == id)
+                }
+                _ => false,
+            })
+    }
+
     pub fn active_model_config(&self) -> Result<ModelConfig> {
         self.selected_model_config()?
             .context("no active model is configured")
@@ -513,11 +507,22 @@ impl ModulesConfig {
         Ok(())
     }
 
+    // The public iteration order is independent of the topology display order.
+    const SLOTS: [ModuleKind; 4] = [
+        ModuleKind::SessionStorage,
+        ModuleKind::Workflow,
+        ModuleKind::Context,
+        ModuleKind::Policy,
+    ];
+
+    pub(crate) fn selection_slot(slot: &str) -> Option<ModuleKind> {
+        Self::SLOTS.into_iter().find(|kind| kind.as_str() == slot)
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (ModuleKind, &str)> {
-        CORE_SLOT_DESCRIPTORS
-            .iter()
-            .filter(|descriptor| descriptor.selection == CoreSlotSelection::ModulesConfig)
-            .filter_map(|descriptor| self.get(descriptor.kind).map(|id| (descriptor.kind, id)))
+        Self::SLOTS
+            .into_iter()
+            .filter_map(|kind| self.get(kind).map(|id| (kind, id)))
     }
 
     pub fn get(&self, kind: ModuleKind) -> Option<&str> {
@@ -532,16 +537,9 @@ impl ModulesConfig {
     }
 
     pub(crate) fn set_by_slot_id(&mut self, slot: &str, module_id: String) -> bool {
-        let Some(descriptor) = core_slot_descriptor_by_id(slot) else {
+        let Some(kind) = Self::selection_slot(slot) else {
             return false;
         };
-        if descriptor.selection != CoreSlotSelection::ModulesConfig {
-            return false;
-        }
-        self.set(descriptor.kind, module_id)
-    }
-
-    fn set(&mut self, kind: ModuleKind, module_id: String) -> bool {
         match kind {
             ModuleKind::SessionStorage => self.session_storage = Some(module_id),
             ModuleKind::Workflow => self.workflow = Some(module_id),
@@ -554,26 +552,14 @@ impl ModulesConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ToolsConfig {
-    #[serde(default = "default_tools")]
     pub enabled: Vec<String>,
     /// Optional binding for a selected tool whose name is offered by one or more exports.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub owners: std::collections::BTreeMap<String, crate::contracts::ProcessToolOwner>,
-    #[serde(default)]
     pub mcp_servers: Vec<ConfiguredMcpServerConfig>,
-}
-
-impl Default for ToolsConfig {
-    fn default() -> Self {
-        Self {
-            enabled: default_tools(),
-            owners: Default::default(),
-            mcp_servers: Vec::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -594,11 +580,11 @@ pub struct EventLogConfig {
     pub persist_deltas: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppServerConfig {
-    #[serde(default = "default_approval_timeout_ms")]
     pub approval_timeout_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub standalone_operations: Option<StandaloneOperationsConfig>,
 }
 
@@ -652,12 +638,10 @@ pub enum StandaloneStorage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RuntimeConfig {
-    #[serde(default = "default_model_timeout_ms")]
     pub model_timeout_ms: u64,
-    #[serde(default = "default_context_timeout_ms")]
     pub context_timeout_ms: u64,
-    #[serde(default = "default_workflow_timeout_ms")]
     pub workflow_timeout_ms: u64,
 }
 
@@ -670,21 +654,12 @@ impl Default for EventLogConfig {
     }
 }
 
-impl Default for AppServerConfig {
-    fn default() -> Self {
-        Self {
-            approval_timeout_ms: default_approval_timeout_ms(),
-            standalone_operations: None,
-        }
-    }
-}
-
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
-            model_timeout_ms: default_model_timeout_ms(),
-            context_timeout_ms: default_context_timeout_ms(),
-            workflow_timeout_ms: default_workflow_timeout_ms(),
+            model_timeout_ms: 10_800_000,
+            context_timeout_ms: 30_000,
+            workflow_timeout_ms: 14_400_000,
         }
     }
 }
@@ -705,28 +680,8 @@ fn default_model_stream() -> bool {
     true
 }
 
-fn default_tools() -> Vec<String> {
-    Vec::new()
-}
-
 fn default_event_log_path() -> PathBuf {
     PathBuf::from(".proteus/events.jsonl")
-}
-
-fn default_approval_timeout_ms() -> u64 {
-    0
-}
-
-fn default_model_timeout_ms() -> u64 {
-    10_800_000
-}
-
-fn default_context_timeout_ms() -> u64 {
-    30_000
-}
-
-fn default_workflow_timeout_ms() -> u64 {
-    14_400_000
 }
 
 #[cfg(test)]

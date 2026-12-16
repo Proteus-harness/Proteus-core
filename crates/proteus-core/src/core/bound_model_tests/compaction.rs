@@ -90,7 +90,7 @@ async fn native_auxiliary_compaction_runs_configured_hooks_without_reentering_pl
     let recorder = Arc::new(CollectingExecutionRecorder::default());
     let scope = ExecutionScope::fresh(CancellationToken::new());
     let model = BoundModel::new(
-        Arc::new(ModelService::new(adapter.clone())),
+        adapter.clone(),
         ModelExecutionBinding::with_recorder(scope, recorder.clone()),
         0,
     )
@@ -129,12 +129,8 @@ async fn unsupported_native_compaction_is_rejected_before_hooks_and_provider_io(
     let adapter = Arc::new(NativeAdapter::default());
     let hooks = Arc::new(InstructionHook::default());
     let scope = ExecutionScope::fresh(CancellationToken::new());
-    let model = BoundModel::new(
-        Arc::new(ModelService::new(adapter.clone())),
-        ModelExecutionBinding::detached(scope),
-        0,
-    )
-    .with_hooks(hooks.clone(), ".".into());
+    let model = BoundModel::new(adapter.clone(), ModelExecutionBinding::detached(scope), 0)
+        .with_hooks(hooks.clone(), ".".into());
     let error = model
         .complete(request("native-probe", "unsupported").with_operation(ModelOperation::Compact))
         .await
@@ -164,7 +160,7 @@ async fn native_compaction_is_not_presented_even_with_scalar_metadata() {
             let recorder = Arc::new(CollectingExecutionRecorder::default());
             let scope = ExecutionScope::fresh(CancellationToken::new());
             let model = BoundModel::new(
-                Arc::new(ModelService::new(adapter)),
+                adapter,
                 ModelExecutionBinding::for_turn(
                     scope,
                     Arc::new(EventEmitter::new(sink.clone())),

@@ -1,17 +1,14 @@
 //! One admitted generation of a conversation worker. Losing the process
 //! never reconnects a writer or retries a storage operation.
-use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc};
+use std::{os::unix::fs::PermissionsExt, path::Path};
 
 use anyhow::{Result, ensure};
 use proteus_contracts::record_store::conversation::{
     AUTHORITY, AttemptOwner, CONTRACT_VERSION, Launch, METHOD, MODULE_ID, Operation, Outcome,
     Request, Response, SLOT, WORKER_CONTROL,
 };
-use serde_json::json;
 
-use super::{
-    ProcessComponentBinding, ProcessComponentConfig, ProcessComponentLauncher, ProcessExportBinding,
-};
+use super::ProcessComponentLauncher;
 use crate::{contracts::CancellationToken, process_adapters::ProcessExportClient};
 
 #[doc(hidden)]
@@ -41,28 +38,15 @@ impl ConversationClient {
             !worker.starts_with(&root),
             "conversation worker must be outside the storage root"
         );
-        let config: ProcessComponentConfig = serde_json::from_value(json!({
-            "command": worker,
-            "exports": { (SLOT): { (MODULE_ID): {} } }
-        }))?;
-        let export = ProcessExportBinding::new(
-            SLOT,
+        let config = ProcessComponentLauncher::private_store_export(
+            &worker,
+            "conversation-storage",
+            AUTHORITY,
             MODULE_ID,
-            CONTRACT_VERSION,
-            serde_json::to_value(&launch)?,
+            &launch,
+            Some(WORKER_CONTROL),
         )?;
-        let binding = ProcessComponentBinding::new("conversation-storage", [export], &[AUTHORITY])?;
-        let mut launcher = ProcessComponentLauncher::new(config, binding)?;
-        Arc::get_mut(&mut launcher)
-            .expect("new launcher")
-            .private_store_control = Some(WORKER_CONTROL);
-        let client = ProcessExportClient::connect(
-            SLOT,
-            CONTRACT_VERSION,
-            launcher.export(SLOT, MODULE_ID)?,
-            &root,
-            5000,
-        )?;
+        let client = ProcessExportClient::connect(SLOT, CONTRACT_VERSION, config, &root, 5000)?;
         let generation = client.pinned_generation()?;
         Ok(Self {
             launch,

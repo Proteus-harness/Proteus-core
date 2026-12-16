@@ -7,14 +7,10 @@ use std::{
 };
 
 use anyhow::Result;
-use proteus_contracts::contracts::domain_observer::DOMAIN_OBSERVER_SLOT;
 use tokio::sync::watch;
 
 use super::{AppConfig, ConfigInputs, Polling, metadata_allows_skip};
-use crate::{
-    digest_hex::json_digest,
-    standalone_operations::{AGGREGATE_SLOT, Generation},
-};
+use crate::{digest_hex::json_digest, standalone_operations::Generation};
 
 type Active = Option<Arc<Generation>>;
 type Fingerprint = [u8; 32];
@@ -23,23 +19,20 @@ type Fingerprint = [u8; 32];
 /// change. Source order, active selection and module-owned settings matter.
 fn fingerprint(config: &AppConfig) -> Result<Fingerprint> {
     let settings = &config.app_server.standalone_operations;
-    let selected = |slot: &str, id: &str| {
-        settings.as_ref().is_some_and(|settings| match slot {
-            AGGREGATE_SLOT => settings.aggregate.component() == Some(id),
-            DOMAIN_OBSERVER_SLOT => settings.observers.values().flatten().any(|name| name == id),
-            _ => false,
-        })
-    };
     let components: Vec<_> = config
         .components
         .iter()
-        .filter(|(_, component)| component.exports().any(|(slot, id, _)| selected(slot, id)))
+        .filter(|(_, component)| {
+            component
+                .exports()
+                .any(|(slot, id, _)| config.uses_operation_export(slot, id))
+        })
         .map(|(id, component)| (id, component.execution_identity()))
         .collect();
     let mut exports = Vec::new();
     for (slot, entries) in &config.module_config {
         for (id, value) in entries {
-            if selected(slot, id) {
+            if config.uses_operation_export(slot, id) {
                 exports.push((slot, id, value));
             }
         }

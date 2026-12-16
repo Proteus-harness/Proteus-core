@@ -5,11 +5,7 @@ use super::{
     pool::PooledChild,
     turn::{ChildEventForwarder, TurnEnd, TurnTracker, drive_turn, finish_interrupted},
 };
-use crate::{
-    contracts::{AgentLifecycleStatus, AgentProfile},
-    core::ModelConfig,
-    domain::new_call_id,
-};
+use crate::{contracts::AgentLifecycleStatus, core::ModelConfig, domain::new_call_id};
 use anyhow::Result;
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
@@ -19,7 +15,7 @@ impl RunnerInner {
     /// затем drive до терминального Response с уважением role-таймаута.
     pub(super) async fn run_leased_turn(
         &self,
-        profile: &AgentProfile,
+        timeout_ms: Option<u64>,
         prompt: String,
         forwarder: &ChildEventForwarder<'_>,
         tracker: &mut TurnTracker,
@@ -28,11 +24,7 @@ impl RunnerInner {
         is_resume: bool,
         model: Option<&ModelConfig>,
     ) -> Result<TurnEnd> {
-        let deadline = self
-            .roles
-            .get(&profile.name)
-            .and_then(|role| role.config.timeout_ms)
-            .map(|millis| Instant::now() + Duration::from_millis(millis));
+        let deadline = timeout_ms.map(|millis| Instant::now() + Duration::from_millis(millis));
         leased
             .child
             .set_write_budget(deadline, Some(forwarder.ctx.scope.cancellation.clone()));

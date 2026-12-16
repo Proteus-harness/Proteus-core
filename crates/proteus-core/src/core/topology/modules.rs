@@ -1,14 +1,24 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::core::{AssemblyModuleSource, ModuleCatalogEntrySummary, catalog_module_source};
+use crate::{
+    core::{
+        AssemblyModuleSource, ModuleCatalogEntrySummary, catalog_module_source,
+        core_slots::CORE_SLOT_DESCRIPTORS,
+    },
+    domain::ModuleKind,
+};
 
-use super::{ModuleSourceTopology, ModuleTopology};
+use super::{ModuleSourceTopology, ModuleTopology, SlotTopology, slots::build_slots};
 
-pub(super) fn build_modules(
+pub(super) fn build_catalog_views(
     catalog_entries: &[ModuleCatalogEntrySummary],
     active_modules: &BTreeMap<String, String>,
     hooks: &[String],
-) -> Vec<ModuleTopology> {
+) -> (Vec<SlotTopology>, Vec<ModuleTopology>) {
+    let mut known_slots = CORE_SLOT_DESCRIPTORS
+        .iter()
+        .map(|descriptor| descriptor.kind.as_str())
+        .collect::<BTreeSet<_>>();
     let active = |slot: &str, id: &String| {
         if slot == "hook" {
             hooks.contains(id)
@@ -18,15 +28,11 @@ pub(super) fn build_modules(
     };
     let mut modules = catalog_entries
         .iter()
-        .map(|entry| ModuleTopology {
-            id: entry.id.clone(),
-            slot: entry.slot.clone(),
-            active: active(&entry.slot, &entry.id),
-            source: entry.topology_source(),
-            version: entry.manifest.version.clone(),
-            api_version: entry.manifest.api_version.clone(),
-            capabilities: entry.manifest.capabilities.clone(),
-            description: entry.manifest.description.clone(),
+        .map(|entry| {
+            if entry.slot != ModuleKind::Tool.as_str() {
+                known_slots.insert(entry.slot.as_str());
+            }
+            entry.diagnostic_row(active(&entry.slot, &entry.id))
         })
         .collect::<Vec<_>>();
     modules.sort_by(|a, b| (&a.slot, &a.id).cmp(&(&b.slot, &b.id)));
@@ -34,23 +40,39 @@ pub(super) fn build_modules(
     // A different ID in the same slot does not represent a missing selection.
     for (slot, id) in active_modules {
         if let Err(index) = modules.binary_search_by(|row| (&row.slot, &row.id).cmp(&(slot, id))) {
-            modules.insert(
-                index,
-                ModuleTopology {
-                    id: id.clone(),
-                    slot: slot.clone(),
-                    active: active(slot, id),
-                    source: ModuleSourceTopology::Unknown,
-                    ..Default::default()
-                },
-            );
+            modules.insert(index, missing_catalog_module(slot, id, active(slot, id)));
         }
     }
-    modules
+    // A selected missing implementation is useful as a module diagnostic,
+    // but it doesn't declare a slot that wasn't present in the catalog.
+    (build_slots(known_slots, active_modules), modules)
+}
+
+pub(crate) fn missing_catalog_module(slot: &str, id: &str, active: bool) -> ModuleTopology {
+    ModuleTopology {
+        id: id.to_owned(),
+        slot: slot.to_owned(),
+        active,
+        source: ModuleSourceTopology::Unknown,
+        ..Default::default()
+    }
 }
 
 impl ModuleCatalogEntrySummary {
-    pub(crate) fn topology_source(&self) -> ModuleSourceTopology {
+    pub(crate) fn diagnostic_row(&self, active: bool) -> ModuleTopology {
+        ModuleTopology {
+            id: self.id.clone(),
+            slot: self.slot.clone(),
+            active,
+            source: self.topology_source(),
+            version: self.manifest.version.clone(),
+            api_version: self.manifest.api_version.clone(),
+            capabilities: self.manifest.capabilities.clone(),
+            description: self.manifest.description.clone(),
+        }
+    }
+
+    fn topology_source(&self) -> ModuleSourceTopology {
         match catalog_module_source(self) {
             AssemblyModuleSource::Builtin => ModuleSourceTopology::Builtin,
             AssemblyModuleSource::Process => ModuleSourceTopology::Process,
@@ -97,8 +119,10 @@ mod tests {
             ("tools".to_owned(), "present".to_owned()),
             ("context".to_owned(), "missing".to_owned()),
             ("workflow".to_owned(), "present".to_owned()),
+            ("absent-slot".to_owned(), "ghost".to_owned()),
         ]);
-        let modules = build_modules(&catalog, &selected, &["enabled".to_owned()]);
+        let (slots, modules) = build_catalog_views(&catalog, &selected, &["enabled".to_owned()]);
+        assert!(slots.iter().all(|slot| slot.id != "absent-slot"));
         let rows = modules
             .iter()
             .map(|module| {
@@ -113,6 +137,7 @@ mod tests {
         assert_eq!(
             rows,
             [
+                ("absent-slot", "ghost", true, "unknown"),
                 ("context", "alternate", false, "process"),
                 ("context", "missing", true, "unknown"),
                 ("hook", "disabled", false, "process"),

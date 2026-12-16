@@ -19,7 +19,7 @@ fn catalog_fixture(marker: &std::path::Path, release: &std::path::Path) -> Value
         "module_config": {"model": {"external": {
             "descriptor": ProcessModelDescriptor {
                 adapter_id: "independent-model".into(),
-                capabilities: ModelCapabilities::basic_text_and_tools(),
+                capabilities: ModelCapabilities::basic_text_and_tools().with_reasoning_config(true),
                 hosted_tools: vec![], session_options: vec![],
             },
             "catalog_wait": true, "catalog_marker": marker, "catalog_release": release,

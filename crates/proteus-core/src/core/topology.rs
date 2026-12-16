@@ -2,27 +2,31 @@ mod edges;
 mod modules;
 mod slots;
 mod tools;
-pub(crate) use tools::{missing_enabled_tool_messages, runtime_managed_tool};
+pub(crate) use tools::runtime_managed_tool;
 mod types;
 
 pub use types::*;
 
 use edges::build_edges;
-use modules::build_modules;
-use slots::build_slots;
-use std::borrow::Cow;
+use modules::build_catalog_views;
+pub(crate) use modules::missing_catalog_module;
 use tools::build_tools;
 
 use crate::{
-    contracts::ToolSource,
+    contracts::{ToolRegistry, ToolSource},
     core::{AssemblyModelPlan, AssemblyPlan, ModuleEpoch},
     domain::{ModelRef, PermissionMode, ToolSpec},
 };
 
+pub(super) enum ToolRows<'a> {
+    Observed(&'a [(ToolSource, ToolSpec)]),
+    Live(&'a ToolRegistry),
+}
+
 pub fn build_topology_snapshot(input: TopologyBuildInput<'_>) -> TopologySnapshot {
     build_snapshot(
         input.plan,
-        Cow::Borrowed(input.tools),
+        ToolRows::Observed(input.tools),
         input.module_epoch,
         input.permission_mode,
         None,
@@ -32,7 +36,7 @@ pub fn build_topology_snapshot(input: TopologyBuildInput<'_>) -> TopologySnapsho
 
 pub(super) fn build_snapshot(
     plan: &AssemblyPlan,
-    tools: Cow<'_, [(ToolSource, ToolSpec)]>,
+    tools: ToolRows<'_>,
     module_epoch: ModuleEpoch,
     permission_mode: PermissionMode,
     active_model: Option<ModelRef>,
@@ -54,8 +58,7 @@ pub(super) fn build_snapshot(
         .chain(extra_warnings)
         .collect::<Vec<_>>();
 
-    let slots = build_slots(plan.catalog_entries(), active_modules);
-    let modules = build_modules(plan.catalog_entries(), active_modules, &plan.hooks);
+    let (slots, modules) = build_catalog_views(plan.catalog_entries(), active_modules, &plan.hooks);
     let tools = build_tools(config, tools, &mut warnings);
     let edges = build_edges(active_modules, &modules, &tools, &plan.hooks);
 
@@ -243,7 +246,7 @@ mod tests {
             id: "read_file".to_owned(),
             manifest: ModuleManifest::builtin("read_file", ModuleKind::Tool, &["read"]),
         };
-        let slots = build_slots(&[tool_entry], &BTreeMap::new());
+        let (slots, _) = build_catalog_views(&[tool_entry], &BTreeMap::new(), &[]);
 
         let ids = slots
             .iter()
@@ -296,8 +299,8 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let active = BTreeMap::from([("custom-a".to_owned(), "fixture-2".to_owned())]);
-        let slots = build_slots(&entries, &active);
-        let builtins = build_slots(&[], &BTreeMap::new());
+        let (slots, _) = build_catalog_views(&entries, &active, &[]);
+        let (builtins, _) = build_catalog_views(&[], &BTreeMap::new(), &[]);
         let mut expected = builtins.into_iter().map(|slot| slot.id).collect::<Vec<_>>();
         expected.extend(["custom-a".to_owned(), "custom-z".to_owned()]);
         assert!(slots.iter().map(|slot| &slot.id).eq(&expected));

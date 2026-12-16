@@ -4,9 +4,9 @@ use crate::{
     contracts::{
         CancellationToken, ExecutionHooks, ExecutionRecorder, ExecutionScope, HookEvent,
         HookEventKind, HookHandler, HookInput, HookResponse, HookStep, HookStepOutcome, HookTrace,
-        apply_hook_response, apply_hook_response_owned, validate_hook_response,
+        Model, apply_hook_response, apply_hook_response_owned, validate_hook_response,
     },
-    core::ModelService,
+    core::{ModelService, model_service::shape_request},
 };
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -15,12 +15,26 @@ use tokio::time::{Duration, Instant, sleep_until};
 
 const TURN_SETTLED_HOOK_BUDGET: Duration = Duration::from_secs(5);
 
+enum HookModel {
+    Legacy(Arc<ModelService>),
+    Adapter(Arc<dyn Model>),
+}
+
+impl HookModel {
+    fn adapter(&self) -> &dyn Model {
+        match self {
+            Self::Legacy(service) => service.adapter(),
+            Self::Adapter(adapter) => adapter.as_ref(),
+        }
+    }
+}
+
 pub struct RuntimeHookChain {
     handlers: Vec<(String, Arc<dyn HookHandler>)>,
     subscriptions: Option<Arc<HookSubscriptions>>,
     scope: ExecutionScope,
     recorder: Arc<dyn ExecutionRecorder>,
-    model_service: Option<Arc<ModelService>>,
+    model: Option<HookModel>,
     operations: OnceLock<super::extension_operations::ExtensionOperations>,
     full_trace: bool,
 }
@@ -46,11 +60,16 @@ impl RuntimeHookChain {
             subscriptions: None,
             scope,
             recorder,
-            model_service,
+            model: model_service.map(HookModel::Legacy),
             operations: OnceLock::new(),
             full_trace: std::env::var_os("PROTEUS_HOOK_TRACE").is_some_and(|mode| mode == "full"),
         }
     }
+    pub(super) fn with_adapter(mut self, adapter: Option<Arc<dyn Model>>) -> Self {
+        self.model = adapter.map(HookModel::Adapter);
+        self
+    }
+
     pub(crate) fn with_subscriptions(mut self, subscriptions: Arc<HookSubscriptions>) -> Self {
         self.subscriptions = Some(subscriptions);
         self
@@ -238,11 +257,13 @@ impl ExecutionHooks for RuntimeHookChain {
                 let next = match next {
                     HookEvent::BeforeModel { origin, request } => HookEvent::BeforeModel {
                         origin,
-                        request: self
-                            .model_service
-                            .as_ref()
-                            .ok_or_else(|| anyhow!("no model is configured"))?
-                            .prepare_request(request)?,
+                        request: shape_request(
+                            self.model
+                                .as_ref()
+                                .ok_or_else(|| anyhow!("no model is configured"))?
+                                .adapter(),
+                            request,
+                        )?,
                     },
                     other => other,
                 };

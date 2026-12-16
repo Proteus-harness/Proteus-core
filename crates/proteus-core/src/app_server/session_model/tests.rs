@@ -130,18 +130,16 @@ async fn module_session_option_is_validated_scoped_and_restored() {
         value(resumed.session_settings().await).as_deref(),
         Some("long")
     );
-    // Pause the real cached-summary projection after it has captured provider one;
-    // finish switching before polling that same single-threaded future again.
-    let guard = resumed.config.write().await;
-    let pending =
-        resumed.project_config_summary(crate::app_server::config_summary::CatalogScope::Cached);
-    tokio::pin!(pending);
-    assert!(futures_util::poll!(pending.as_mut()).is_pending());
-    drop(guard);
+    let first_provider = resumed.runtime.configuration_view().await;
     select(&resumed, ModelRef::new("second", "second-default"))
         .await
         .unwrap();
-    let (earlier, _) = pending.await;
+    let (earlier, _) = resumed
+        .project_config_view(
+            crate::app_server::config_summary::CatalogScope::Cached,
+            first_provider,
+        )
+        .await;
     assert_eq!(earlier.model.unwrap().provider, "first");
     assert_eq!(value(earlier.session_settings).as_deref(), Some("long"));
     assert_eq!(value(resumed.session_settings().await), None);
@@ -270,6 +268,48 @@ fn last_files(root: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
 }
 
 #[tokio::test]
+async fn publishing_an_inherited_mode_prepares_equivalent_model_only_once() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let marker = root.path().join("model-pids");
+    let mut baseline = config();
+    baseline
+        .module_config
+        .get_mut("model")
+        .unwrap()
+        .get_mut("first")
+        .unwrap()["pid_marker"] = json!(marker);
+    baseline.modes.insert("inherit".into(), Default::default());
+    baseline.agent_control.model_defaults = baseline.selected_model_config().unwrap();
+    let target = baseline.agent_control.model_defaults.clone().unwrap();
+    let server = launch(baseline, root.path(), cwd.path()).await;
+    // Count the explicit reload only, not a concurrent background file refresh.
+    server.profile_stop.cancel();
+    server
+        .apply_model_configuration(target.model_ref(), target.reasoning.clone(), target.stream)
+        .await
+        .unwrap();
+    server.set_behavior_mode("inherit".into()).await.unwrap();
+    let prior = server.runtime.snapshot().await;
+    let starts = || std::fs::read_to_string(&marker).unwrap().lines().count();
+    let before = starts();
+    // This is a real reload, not reuse of the previously running worker.
+    let report = server.reload_tools().await.unwrap();
+    assert_eq!(starts(), before + 1);
+    assert_eq!(report.old_epoch, prior.epoch.as_u64());
+    assert_eq!(report.new_epoch, report.old_epoch + 1);
+    use proteus_contracts::app_protocol::settings::SessionSettingControl;
+    let modes = server.session_settings().await;
+    assert!(modes.iter().any(|setting| {
+        setting.id == "behavior_mode"
+            && matches!(&setting.control, SessionSettingControl::Select { value, .. } if value == "inherit")
+    }));
+    assert_eq!(server.runtime.model_ref().await, Some(target.model_ref()));
+    assert_eq!(server.runtime.reasoning().await, target.reasoning);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn unchanged_exact_selection_keeps_the_live_adapter_and_epoch() {
     let root = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
@@ -282,7 +322,7 @@ async fn unchanged_exact_selection_keeps_the_live_adapter_and_epoch() {
         .get_mut("first")
         .unwrap()["pid_marker"] = json!(marker);
     let server = launch(baseline, root.path(), cwd.path()).await;
-    let epoch = server.runtime.configuration_view().await.0.epoch;
+    let epoch = server.runtime.snapshot().await.epoch;
     let pids = std::fs::read_to_string(&marker).unwrap();
     let model = server.runtime.model_ref().await.unwrap();
     let reasoning = server.runtime.reasoning().await;
@@ -290,7 +330,7 @@ async fn unchanged_exact_selection_keeps_the_live_adapter_and_epoch() {
         .apply_model_configuration(model, reasoning, true)
         .await
         .unwrap();
-    assert_eq!(server.runtime.configuration_view().await.0.epoch, epoch);
+    assert_eq!(server.runtime.snapshot().await.epoch, epoch);
     assert_eq!(std::fs::read_to_string(marker).unwrap(), pids);
     assert!(
         server
@@ -318,13 +358,13 @@ async fn another_model_on_the_same_bound_route_reuses_worker_and_refreshes_exact
         .get_mut("first")
         .unwrap()["pid_marker"] = json!(marker);
     let server = launch(baseline, root.path(), cwd.path()).await;
-    let epoch = server.runtime.configuration_view().await.0.epoch;
+    let epoch = server.runtime.snapshot().await.epoch;
     let pids = std::fs::read_to_string(&marker).unwrap();
     server
         .apply_model_configuration(ModelRef::new("first", "first-other"), reasoning(), true)
         .await
         .unwrap();
-    assert_eq!(server.runtime.configuration_view().await.0.epoch, epoch);
+    assert_eq!(server.runtime.snapshot().await.epoch, epoch);
     assert_eq!(std::fs::read_to_string(marker).unwrap(), pids);
     assert_eq!(
         server.runtime.model_ref().await,
@@ -334,9 +374,8 @@ async fn another_model_on_the_same_bound_route_reuses_worker_and_refreshes_exact
     assert_eq!(
         server
             .runtime
-            .configuration_view()
+            .snapshot()
             .await
-            .0
             .registry
             .model_config
             .as_ref()
@@ -508,6 +547,31 @@ async fn no_catalog_uses_all_aliases_capability_metadata_for_the_same_physical_m
 }
 
 #[tokio::test]
+async fn model_admission_shares_catalog_but_owned_consumers_cannot_edit_it() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let server = launch(config(), root.path(), cwd.path()).await;
+    let snapshot = server.runtime.snapshot().await;
+    let registry = &snapshot.registry;
+    let refreshed = registry.model_catalog().await.unwrap().unwrap();
+    let cached = registry.last_shared_model_catalog("first").unwrap();
+    assert!(Arc::ptr_eq(&refreshed, &cached));
+    // A missing row forces the interactive lookup, not the initial cache shortcut.
+    let choice = registry
+        .model_catalog_for_choice("first", false, |_| false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(Arc::ptr_eq(&cached, &choice));
+
+    let mut owned = server.runtime.model_catalog().await.unwrap().unwrap();
+    owned.models.clear();
+    let current = registry.last_shared_model_catalog("first").unwrap();
+    assert_eq!(current.models, cached.models);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn exact_configuration_rebinds_provider_and_preserves_source_and_permission() {
     let root = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
@@ -528,7 +592,7 @@ async fn exact_configuration_rebinds_provider_and_preserves_source_and_permissio
     );
     assert_eq!(server.runtime.reasoning().await, reasoning());
     assert_eq!(server.permission_mode().await, PermissionMode::Auto);
-    let snapshot = server.runtime.configuration_view().await.0;
+    let snapshot = server.runtime.snapshot().await;
     assert_eq!(
         snapshot.registry.model_config.as_ref().unwrap().provider,
         "second"
@@ -555,7 +619,7 @@ async fn exact_configuration_rebinds_provider_and_preserves_source_and_permissio
             .all(|entry| entry.id.starts_with("second-"))
     );
     assert_eq!(
-        serde_json::to_value(server.config.read().await.as_ref()).unwrap(),
+        serde_json::to_value(server.authored_profile().await.as_ref()).unwrap(),
         serde_json::to_value(baseline).unwrap()
     );
     assert_eq!(
@@ -611,9 +675,8 @@ async fn scoped_choice_survives_cold_resume_without_changing_another_new_session
     assert!(
         !resumed
             .runtime
-            .configuration_view()
+            .snapshot()
             .await
-            .0
             .registry
             .model_config
             .as_ref()
@@ -628,6 +691,84 @@ async fn scoped_choice_survives_cold_resume_without_changing_another_new_session
         Some(ModelRef::new("first", "first-other"))
     );
     assert_eq!(last_files(root.path()), defaults);
+    fresh.shutdown().await;
+}
+
+#[tokio::test]
+async fn restore_scoped_picker_default_as_preference_not_an_exact_request() {
+    use crate::domain::new_thread_id;
+    use crate::model_standard::{CanonicalMessage, MessageRole};
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut baseline = config();
+    let worker = baseline
+        .module_config
+        .get_mut("model")
+        .unwrap()
+        .get_mut("second")
+        .unwrap();
+    let mut other = worker["descriptor"].clone();
+    other["capabilities"]["supports_reasoning_config"] = json!(false);
+    worker["descriptors"] = json!({"second-default":worker["descriptor"], "second-other":other});
+
+    let server = launch(baseline.clone(), root.path(), cwd.path()).await;
+    let model = ModelRef::new("second", "second-other");
+    select(&server, ModelRef::new("second", "second-default"))
+        .await
+        .unwrap();
+    select(&server, model.clone()).await.unwrap();
+    let effort = ReasoningConfig::new(Some("low".into()), false);
+    assert_eq!(server.runtime.reasoning().await, effort);
+    assert!(
+        server
+            .apply_model_configuration(model.clone(), effort.clone(), true)
+            .await
+            .is_err()
+    );
+    let dir = server.session_dir_path().unwrap();
+    let stored = server.runtime.session_store().unwrap();
+    let messages = [CanonicalMessage::text(MessageRole::User, "durable message")];
+    stored
+        .append_history(new_thread_id(), None, &messages)
+        .await
+        .unwrap();
+    let before = stored.read_metadata_document(FILE).await.unwrap().unwrap();
+    server.shutdown().await;
+    drop(server);
+
+    let resumed = AgentAppServer::launch_resumed(
+        baseline.clone(),
+        cwd.path().into(),
+        Some(&root.path().join("agent.json")),
+        dir,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resumed.runtime.model_ref().await, Some(model));
+    assert_eq!(resumed.runtime.reasoning().await, effort);
+    let store = resumed.runtime.session_store().unwrap();
+    assert_eq!(store.load_messages().unwrap(), messages);
+    let after = store.read_metadata_document(FILE).await.unwrap().unwrap();
+    assert_eq!(before.value, after.value);
+    assert_eq!(before.etag, after.etag);
+    resumed.shutdown().await;
+    drop(resumed);
+    // A new chat is not a recovery path for a rejected profile default.
+    let fresh = launch(baseline, root.path(), cwd.path()).await;
+    assert_eq!(
+        fresh.runtime.model_ref().await,
+        Some(ModelRef::new("first", "first-default"))
+    );
+    assert!(
+        fresh
+            .runtime
+            .session_store()
+            .unwrap()
+            .read_metadata_document(FILE)
+            .await
+            .unwrap()
+            .is_none()
+    );
     fresh.shutdown().await;
 }
 
@@ -803,7 +944,7 @@ async fn unsupported_model_effort_and_route_leave_the_current_configuration_unch
     let root = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
     let server = launch(config(), root.path(), cwd.path()).await;
-    let epoch = server.runtime.configuration_view().await.0.epoch;
+    let epoch = server.runtime.snapshot().await.epoch;
     let before = server.runtime.model_ref().await;
     let reasoning_before = server.runtime.reasoning().await;
     for (model, reasoning) in [
@@ -820,7 +961,7 @@ async fn unsupported_model_effort_and_route_leave_the_current_configuration_unch
                 .await
                 .is_err()
         );
-        assert_eq!(server.runtime.configuration_view().await.0.epoch, epoch);
+        assert_eq!(server.runtime.snapshot().await.epoch, epoch);
         assert_eq!(server.runtime.model_ref().await, before);
         assert_eq!(server.runtime.reasoning().await, reasoning_before);
     }
@@ -874,9 +1015,8 @@ async fn profile_refresh_keeps_scoped_binding_until_its_source_route_is_changed(
     assert_eq!(
         server
             .runtime
-            .configuration_view()
+            .snapshot()
             .await
-            .0
             .registry
             .model_config
             .as_ref()
@@ -903,9 +1043,8 @@ async fn profile_refresh_keeps_scoped_binding_until_its_source_route_is_changed(
     assert_eq!(
         server
             .runtime
-            .configuration_view()
+            .snapshot()
             .await
-            .0
             .registry
             .model_config
             .as_ref()
@@ -974,7 +1113,7 @@ fn component_icon_does_not_invalidate_scoped_model_binding() {
 async fn scoped_model_admission_accepts_equal_republish_but_rejects_changed_profile() {
     let root = tempfile::tempdir().unwrap();
     let server = launch(config(), root.path(), root.path()).await;
-    let profile = server.config.read().await.clone();
+    let profile = server.authored_profile().await;
     let model = ModelRef::new("first", "first-other");
     let selected = Configuration {
         binding: binding(&profile, &model).unwrap(),
@@ -986,21 +1125,24 @@ async fn scoped_model_admission_accepts_equal_republish_but_rejects_changed_prof
 
     // A caller may have chosen the model against a previous but identical
     // profile, e.g. the profile was reloaded during dispatch.
-    *server.config.write().await = Arc::new(profile.as_ref().clone());
-    assert!(!Arc::ptr_eq(&*server.config.read().await, &profile));
+    server.runtime.edit_authored_for_test(|_| {}).await;
+    assert!(!Arc::ptr_eq(&server.authored_profile().await, &profile));
     apply(&server, &profile, &selected, true, Admission::Exact)
         .await
         .unwrap();
     assert_eq!(server.runtime.model_ref().await, Some(model));
     let store = server.runtime.session_store().unwrap();
     let before = store.read_metadata_document(FILE).await.unwrap().unwrap();
-    let epoch = server.runtime.configuration_view().await.0.epoch;
+    let epoch = server.runtime.snapshot().await.epoch;
 
     // Change a field unrelated to model routing: the full stale-profile
     // check, not just the model binding, must still veto this transition.
     let mut changed = profile.as_ref().clone();
     changed.permissions.mode = PermissionMode::Plan;
-    *server.config.write().await = Arc::new(changed);
+    server
+        .runtime
+        .edit_authored_for_test(|current| *current = changed)
+        .await;
     let mut stale = selected;
     stale.model.model = "first-default".into();
     let error = apply(&server, &profile, &stale, true, Admission::Exact)
@@ -1016,7 +1158,7 @@ async fn scoped_model_admission_accepts_equal_republish_but_rejects_changed_prof
         server.runtime.model_ref().await.unwrap().model,
         "first-other"
     );
-    assert_eq!(server.runtime.configuration_view().await.0.epoch, epoch);
+    assert_eq!(server.runtime.snapshot().await.epoch, epoch);
     let after = store.read_metadata_document(FILE).await.unwrap().unwrap();
     assert_eq!(after.etag, before.etag);
     assert_eq!(after.value, before.value);
@@ -1095,6 +1237,87 @@ async fn id_only_provider_keeps_the_configured_effort_when_selected_from_the_pic
         .await
         .unwrap();
     assert!(server.runtime.reasoning().await.effort.is_none());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn active_reasoning_follows_the_descriptor_without_erasing_preferences() {
+    use proteus_contracts::app_protocol::{
+        config::{ConfigReasoning, ConfigSummary},
+        settings::SessionSettingUpdate,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut profile = config();
+    let first = profile
+        .module_config
+        .get_mut("model")
+        .unwrap()
+        .get_mut("first")
+        .unwrap();
+    let mut unsupported = first["descriptor"].clone();
+    unsupported["capabilities"]["supports_reasoning_config"] = json!(false);
+    first["descriptors"] = json!({
+        "first-default": first["descriptor"], "first-other": unsupported
+    });
+    let server = launch(profile, root.path(), cwd.path()).await;
+    let select_name = |name: &str| SessionSettingUpdate {
+        id: "model".into(),
+        value: json!(name),
+    };
+    server
+        .set_reasoning_effort(Some("high".into()))
+        .await
+        .unwrap();
+    server
+        .set_session_setting(select_name("first-other"))
+        .await
+        .unwrap();
+    // An older client can still save the preference, but this model ignores it.
+    server
+        .set_reasoning_effort(Some("high".into()))
+        .await
+        .unwrap();
+    let before = last_files(root.path());
+    for summary in [
+        server.local_config_summary().await,
+        server.config_summary().await,
+    ] {
+        let summary: ConfigSummary = serde_json::from_value(summary).unwrap();
+        assert_eq!(summary.reasoning, ConfigReasoning::default());
+        assert!(
+            !summary
+                .session_settings
+                .iter()
+                .any(|row| row.id == "reasoning_effort")
+        );
+        let row = summary
+            .model_options
+            .iter()
+            .find(|row| row.name == "first-other")
+            .unwrap();
+        assert!(row.reasoning_efforts.is_empty());
+        assert!(row.default_reasoning_effort.is_none());
+    }
+    assert!(
+        !server
+            .session_settings()
+            .await
+            .iter()
+            .any(|s| s.id == "reasoning_effort")
+    );
+    assert_eq!(
+        server.runtime.reasoning().await.effort.as_deref(),
+        Some("high")
+    );
+    assert_eq!(before, last_files(root.path()));
+    server
+        .set_session_setting(select_name("first-default"))
+        .await
+        .unwrap();
+    let back = server.config_summary().await;
+    assert_eq!(back["reasoning"]["effort"], "high");
+    assert_eq!(back["reasoning"]["effort_options"], json!(["low", "high"]));
     server.shutdown().await;
 }
 

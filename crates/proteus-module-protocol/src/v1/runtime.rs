@@ -141,13 +141,7 @@ impl LoopState {
                 }
                 let result = self
                     .ensure_worker()
-                    .map(|_| {
-                        self.worker
-                            .as_ref()
-                            .expect("initialized worker")
-                            .manifest
-                            .clone()
-                    })
+                    .map(|worker| worker.manifest.clone())
                     .map_err(|error| format!("{error:#}"));
                 let _ = ack.send(result);
             }
@@ -181,7 +175,7 @@ impl LoopState {
     fn snapshot(&self) -> ComponentBrokerSnapshot {
         ComponentBrokerSnapshot {
             generation: self.generation,
-            pid: self.worker.as_ref().map(|worker| worker.pid),
+            pid: self.worker.as_ref().map(|worker| worker.transport.pid()),
             active_invocations: self.active_roots + self.active_nested,
             pending_invocations: self.pending.len(),
             pending_callbacks: self.callbacks.len(),
@@ -213,52 +207,42 @@ impl LoopState {
         Ok(true)
     }
 
-    fn ensure_worker(&mut self) -> Result<u32> {
-        if let Some(worker) = &self.worker {
-            return Ok(worker.pid);
+    fn ensure_worker(&mut self) -> Result<&WorkerGeneration> {
+        if self.worker.is_none() {
+            self.retired_manifest = None;
+            self.worker = Some(self.start_worker()?);
         }
-        self.retired_manifest = None;
-        let mut transport = match ProcessTransport::spawn_with_wake(
+        Ok(self.worker.as_ref().expect("initialized worker"))
+    }
+
+    fn start_worker(&mut self) -> Result<WorkerGeneration> {
+        let transport = ProcessTransport::spawn_with_wake(
             &self.spec,
             NewlineJsonFraming::new(self.options.max_inbound_frame_bytes),
             self.options.transport_limits(),
             self.wake.clone(),
-        ) {
-            Ok(transport) => transport,
-            Err(error) => {
-                self.resource_failure(format!(
-                    "failed to spawn component generation {}: {error:#}",
-                    self.generation
-                ));
-                return Err(component_spawn_error(error));
-            }
-        };
-        let manifest = match initialize_transport(
-            &mut transport,
+        )
+        .map_err(|error| {
+            self.resource_failure(format!(
+                "failed to spawn component generation {}: {error:#}",
+                self.generation
+            ));
+            component_spawn_error(error)
+        })?;
+        initialize_transport(
+            transport,
             &self.binding,
             self.generation,
             self.options.handshake_timeout,
-        ) {
-            Ok(manifest) => manifest,
-            Err(error) => {
-                let _ = transport.terminate();
-                let reason = format!(
-                    "component generation {} failed strict initialization: {error:#}",
-                    self.generation
-                );
-                self.protocol_failure(reason.clone());
-                return Err(anyhow::anyhow!(reason));
-            }
-        };
-        let pid = transport.pid();
-        self.worker = Some(WorkerGeneration {
-            stored: None,
-            history: None,
-            transport,
-            pid,
-            manifest,
-        });
-        Ok(pid)
+        )
+        .map_err(|error| {
+            let reason = format!(
+                "component generation {} failed strict initialization: {error:#}",
+                self.generation
+            );
+            self.protocol_failure(reason.clone());
+            anyhow::anyhow!(reason)
+        })
     }
 
     fn accept_start(&mut self, request: StartRequest) {
@@ -384,8 +368,8 @@ impl LoopState {
             )));
             return;
         }
-        let pid = match self.ensure_worker() {
-            Ok(pid) => pid,
+        let worker = match self.ensure_worker() {
+            Ok(worker) => worker,
             Err(error) => {
                 request.ack.send(Err(ComponentBrokerError::new(
                     ComponentBrokerErrorKind::RuntimeUnavailable,
@@ -399,18 +383,11 @@ impl LoopState {
             return;
         }
         if let Some(feature) = authority.feature_for_module_method(&request.method) {
-            let acknowledged = self
-                .worker
-                .as_ref()
-                .expect("initialized worker")
-                .manifest
-                .exports
-                .iter()
-                .any(|export| {
-                    export.slot == request.target.slot
-                        && export.module_id == request.target.module_id
-                        && export.module_features.iter().any(|value| value == feature)
-                });
+            let acknowledged = worker.manifest.exports.iter().any(|export| {
+                export.slot == request.target.slot
+                    && export.module_id == request.target.module_id
+                    && export.module_features.iter().any(|value| value == feature)
+            });
             if !acknowledged {
                 // This is an admission disposition, never a worker-supplied
                 // RPC error. Reject before allocating an id or touching siblings.
@@ -424,6 +401,7 @@ impl LoopState {
                 return;
             }
         }
+        let pid = worker.transport.pid();
         let id = wire::host_id(self.generation, self.next_host_sequence);
         self.next_host_sequence = self.next_host_sequence.saturating_add(1);
         let root_id = if root_id.is_empty() {

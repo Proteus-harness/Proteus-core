@@ -17,7 +17,7 @@ impl AgentRuntime {
         assembly: PreparedAssembly,
         config_snapshot: Option<SessionConfigSnapshot>,
         model_ref: Option<ModelRef>,
-        permission_mode: Option<PermissionMode>,
+        mode_change: Option<(PermissionMode, BehaviorSelection)>,
         reasoning: Option<ReasoningConfig>,
         commit: F,
     ) -> Result<RuntimeReloadReport>
@@ -66,8 +66,9 @@ impl AgentRuntime {
         let mut state = self.services.execution_state.write().await;
         state.runtime = Arc::new(runtime);
         state.model_ref = model_ref;
-        if let Some(permission_mode) = permission_mode {
+        if let Some((permission_mode, behavior)) = mode_change {
             state.permission_mode = permission_mode;
+            state.behavior = behavior;
         }
         if let Some(reasoning) = reasoning {
             state.reasoning = reasoning;

@@ -1,7 +1,7 @@
 //! Cheap metadata polling with bounded-age semantic revalidation.
 use super::{AppServerHandle, prepare_assembly};
 use crate::{
-    core::{AppConfig, ConfigInputs},
+    core::{AppConfig, ConfigInputs, agent_plugins},
     digest_hex::json_digest,
 };
 use anyhow::Result;
@@ -47,7 +47,7 @@ fn config_digest(config: &AppConfig) -> Result<[u8; 32]> {
 impl Fingerprint {
     fn new(config: &AppConfig, cwd: &Path) -> Result<Self> {
         let mut packages = Digest::new(&SHA256);
-        for documents in crate::core::agent_plugins::fingerprint_documents(&config.addons, cwd) {
+        for documents in agent_plugins::fingerprint_documents(&config.addons, cwd) {
             // Fixed-width digests preserve package order and boundaries. Only
             // one package's metadata is live while computing the fingerprint.
             packages.update(json_digest(&documents)?.as_ref());
@@ -77,12 +77,17 @@ pub(super) async fn start(handle: &AppServerHandle) {
 }
 
 async fn start_with_polling(handle: &AppServerHandle, path: PathBuf, mut polling: Polling) {
-    let (mut applied, mut addons) = {
-        let config = handle.config.read().await.clone();
+    let (mut applied, mut plugin_paths) = {
+        let config = handle.authored_profile().await;
         let Ok(applied) = Fingerprint::new(&config, &handle.cwd) else {
             return;
         };
-        (applied, config.addons.clone())
+        // Retain source paths to keep observing a last readable profile
+        // when the next profile read fails. The addon settings are not needed.
+        let plugin_paths = agent_plugins::configured_roots(&config.addons)
+            .map(Path::to_path_buf)
+            .collect::<Vec<_>>();
+        (applied, plugin_paths)
     };
     let owner = std::sync::Arc::downgrade(&handle.inner);
     let stop = handle.profile_stop.clone();
@@ -126,16 +131,29 @@ async fn start_with_polling(handle: &AppServerHandle, path: PathBuf, mut polling
             let mut observed = ConfigInputs::watching();
             let input = match AppConfig::load_observed(Some(&path), &mut observed).await {
                 Ok(config) => {
-                    observed.observe_plugins(&config.addons, &cwd);
+                    agent_plugins::observe_inputs(
+                        &mut observed,
+                        agent_plugins::configured_roots(&config.addons),
+                        &cwd,
+                    );
                     let fingerprint = Fingerprint::new(&config, &cwd);
-                    addons = config.addons;
+                    plugin_paths = config
+                        .addons
+                        .plugins
+                        .into_iter()
+                        .map(|plugin| plugin.path)
+                        .collect();
                     match fingerprint {
                         Ok(value) => Input::Valid(value),
                         Err(error) => Input::Invalid(format!("{error:#}")),
                     }
                 }
                 Err(error) => {
-                    observed.observe_plugins(&addons, &cwd);
+                    agent_plugins::observe_inputs(
+                        &mut observed,
+                        plugin_paths.iter().map(PathBuf::as_path),
+                        &cwd,
+                    );
                     Input::Invalid(format!("{error:#}"))
                 }
             };
@@ -170,7 +188,7 @@ async fn start_with_polling(handle: &AppServerHandle, path: PathBuf, mut polling
                 continue;
             }
             let already_published = {
-                let current = handle.config.read().await.clone();
+                let current = handle.authored_profile().await;
                 expected.packages == applied.packages
                     && config_digest(&current).is_ok_and(|digest| digest == expected.config)
             };

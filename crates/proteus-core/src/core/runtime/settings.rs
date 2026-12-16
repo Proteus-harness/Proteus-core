@@ -8,11 +8,13 @@ impl AgentRuntime {
     ) -> Result<()>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<()>>,
+        Fut: std::future::Future<Output = Result<BehaviorSelection>>,
     {
         let _guard = self.services.reload_lock.lock().await;
-        commit().await?;
-        self.services.execution_state.write().await.permission_mode = mode;
+        let behavior = commit().await?;
+        let mut state = self.services.execution_state.write().await;
+        state.permission_mode = mode;
+        state.behavior = behavior;
         Ok(())
     }
 
@@ -56,22 +58,10 @@ impl AgentRuntime {
         Ok(true)
     }
 
-    pub(crate) async fn configuration_view(
-        &self,
-    ) -> (
-        Arc<super::RuntimeSnapshot>,
-        Option<crate::domain::ModelRef>,
-        crate::domain::ReasoningConfig,
-        crate::domain::PermissionMode,
-    ) {
-        let state = self.services.execution_state.read().await;
-        (
-            state.runtime.clone(),
-            state.model_ref.clone(),
-            state.reasoning.clone(),
-            state.permission_mode,
-        )
+    pub(crate) async fn configuration_view(&self) -> RuntimeExecutionState {
+        self.services.execution_state.read().await.clone()
     }
+
     pub async fn model_quota(&self) -> Result<Option<crate::contracts::ModelQuotaSnapshot>> {
         self.model_quota_with_retirement()
             .await
@@ -94,7 +84,13 @@ impl AgentRuntime {
     }
 
     pub async fn model_catalog(&self) -> Result<Option<crate::contracts::ModelCatalog>> {
-        self.snapshot().await.registry.model_catalog().await
+        Ok(self
+            .snapshot()
+            .await
+            .registry
+            .model_catalog()
+            .await?
+            .map(Arc::unwrap_or_clone))
     }
 
     pub async fn set_model_name(&self, model: String) -> Result<()> {

@@ -39,25 +39,36 @@ pub(super) fn transcript_messages_owned(
 ) -> Vec<AppTranscriptMessage> {
     let mut transcript = TranscriptRows::default();
     for mut message in messages {
-        if let [part] = message.parts.as_mut_slice()
-            && let ContentPart::ToolResult { result } = &mut part.payload
-        {
-            append_owned_transcript_tool_result(&mut transcript, result, None);
-            continue;
-        }
-        if let [part] = message.parts.as_mut_slice()
-            && let ContentPart::Text { text } = &mut part.payload
-            && text.len() == text.capacity()
-        {
-            if !text.trim_start().is_empty() {
-                let text = std::mem::take(text);
-                transcript.push(content_row(&message, text, None));
+        if let [part] = message.parts.as_mut_slice() {
+            match &mut part.payload {
+                ContentPart::ToolResult { result } => {
+                    append_owned_transcript_tool_result(&mut transcript, result, None);
+                    continue;
+                }
+                ContentPart::Text { text } => {
+                    if let Some(text) = take_visible_text(text) {
+                        transcript.push(content_row(&message, text, None));
+                    }
+                    continue;
+                }
+                _ => {}
             }
-            continue;
         }
         append_transcript_message(&mut transcript, &message);
     }
     transcript.into_finalized_rows(|_| {})
+}
+
+// Preserve original whitespace on visible rows and don't retain donor capacity.
+fn take_visible_text(text: &mut String) -> Option<String> {
+    if text.trim_start().is_empty() {
+        return None;
+    }
+    Some(if text.len() == text.capacity() {
+        std::mem::take(text)
+    } else {
+        text.as_str().to_owned()
+    })
 }
 
 fn append_transcript_message(transcript: &mut TranscriptRows, message: &CanonicalMessage) {

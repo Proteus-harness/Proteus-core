@@ -4,7 +4,7 @@ use anyhow::{Result, anyhow, bail, ensure};
 use proteus_contracts::{
     contracts::{
         SessionStorage, SessionStorageRequest as Request, SessionStorageResponse as Response,
-        StorageHistoryPoint, StorageSessionDescriptor,
+        StorageHistoryPoint, StorageSessionDescriptor, StorageSnapshot,
     },
     domain::{HistoryCompactionReport, SessionId, ThreadId, TurnId},
     model_standard::CanonicalMessage,
@@ -202,6 +202,24 @@ impl RemoteSessionStore {
                 Ok(bytes)
             }
             _ => bail!("storage returned an unexpected blob response"),
+        }
+    }
+
+    /// Decode the display-only response against the selected storage handle.
+    /// A caller still decides whether a failed read is fatal or a cache miss.
+    pub(super) fn read_display_tail(
+        &self,
+        source: Option<StorageSnapshot>,
+    ) -> Result<(Vec<JournalRecord>, bool)> {
+        let request = Request::ReadDisplayTail {
+            session: self.descriptor.session.clone(),
+            source,
+        };
+        let response = self.request(request.clone())?;
+        request.validate_response(&response)?;
+        match response {
+            Response::DisplayTail { records, source_matches } => Ok((records, source_matches)),
+            _ => bail!("storage returned an unexpected display tail response"),
         }
     }
 

@@ -1,5 +1,5 @@
 //! Source ownership for named behavior overlays, independent of resolved model settings.
-use super::*;
+use super::{model_settings::LocalSettings, *};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Default)]
@@ -11,18 +11,27 @@ type ModeCatalogue = BTreeMap<String, crate::domain::BehaviorModeDefinition>;
 
 /// Both the editable source and the merged source use the same missing-key default.
 pub(super) fn source_modes(source: &Value) -> serde_json::Result<ModeCatalogue> {
-    match source.get("modes") {
+    decode_modes(source.get("modes"))
+}
+
+fn decode_modes(source: Option<&Value>) -> serde_json::Result<ModeCatalogue> {
+    match source {
         Some(value) => ModeCatalogue::deserialize(value),
         None => Ok(ModeCatalogue::new()),
     }
 }
 
 impl BehaviorSourceMetadata {
-    pub(super) fn capture(local: Option<&Value>, modes: &ModeCatalogue, file: bool) -> Self {
+    pub(super) fn capture(
+        local: Option<&LocalSettings>,
+        modes: &ModeCatalogue,
+        file: bool,
+    ) -> Self {
         let writable = file
             && local.is_some_and(|source| {
-                source.get("include").is_none()
-                    && source_modes(source).is_ok_and(|local_modes| &local_modes == modes)
+                !source.includes
+                    && decode_modes(source.modes.as_ref())
+                        .is_ok_and(|local_modes| &local_modes == modes)
             });
         Self { writable }
     }

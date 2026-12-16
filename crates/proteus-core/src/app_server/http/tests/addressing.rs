@@ -483,7 +483,7 @@ async fn lifecycle_uses_the_explicit_source_workspace_and_keeps_deletion_in_the_
     assert_eq!(config["cwd"], workspace_b.path().to_str().unwrap());
     assert_eq!(config["permission_mode"], "Auto");
     assert_eq!(
-        created_server.config.read().await.permissions.mode,
+        created_server.authored_profile().await.permissions.mode,
         PermissionMode::Normal,
         "inherited session overrides must not rewrite the published profile"
     );
@@ -516,7 +516,7 @@ async fn lifecycle_uses_the_explicit_source_workspace_and_keeps_deletion_in_the_
     );
     assert_eq!(config["permission_mode"], "Auto");
     assert_eq!(
-        opened_server.config.read().await.permissions.mode,
+        opened_server.authored_profile().await.permissions.mode,
         PermissionMode::Normal,
         "workspace selection must preserve the published profile baseline"
     );
@@ -664,19 +664,27 @@ async fn http_rejects_storage_binding_drift_before_new_or_cold_resume() {
 #[tokio::test]
 async fn http_source_session_must_match_pinned_storage_but_model_settings_may_change() {
     let (state, server, _root) = test_state().await;
-    Arc::make_mut(&mut *server.config.write().await)
+    server
         .runtime
-        .context_timeout_ms += 1;
+        .edit_authored_for_test(|config| {
+            config.runtime.context_timeout_ms += 1;
+        })
+        .await;
     let opened = execute_new_session(&state, None, server.session_dir_path(), None).await;
     assert!(
         matches!(opened, StdioOutput::Response { ok: true, .. }),
         "{opened:?}"
     );
-    Arc::make_mut(&mut *server.config.write().await)
-        .module_config
-        .entry("session_storage".into())
-        .or_default()
-        .insert("jsonl".into(), json!({"new_backend_setting": true}));
+    server
+        .runtime
+        .edit_authored_for_test(|config| {
+            config
+                .module_config
+                .entry("session_storage".into())
+                .or_default()
+                .insert("jsonl".into(), json!({"new_backend_setting": true}));
+        })
+        .await;
     let rejected = execute_new_session(&state, None, server.session_dir_path(), None).await;
     assert!(
         matches!(&rejected, StdioOutput::Response { ok: false, error: Some(error), .. }

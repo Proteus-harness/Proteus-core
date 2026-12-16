@@ -9,21 +9,25 @@ use proteus_module_protocol::{ProcessComponentBinding, ProcessExportBinding};
 
 use crate::{
     core::{AppConfig, core_slots::core_slot_descriptor_by_id},
-    domain::{ModuleKind, ModuleManifest, SlotId},
+    domain::{ModuleKind, ModuleManifest},
     process_adapters::{ProcessComponentLauncher, ProcessExportConfig},
 };
 
 use super::{ModuleCatalog, ModuleSource};
 
 impl ModuleCatalog {
-    pub(super) fn register_process_components(
-        &mut self,
+    pub(super) fn from_components(
         config: &AppConfig,
         families: &[&'static proteus_module_protocol::UnaryProcessContract],
-    ) -> Result<()> {
+    ) -> Result<Self> {
+        // Validate every exact export identity before constructing a fresh catalog.
         validate_component_shapes(config)?;
         config.validate_disabled_components()?;
         let authorities = crate::core::unary::authorities(config, families)?;
+        let mut catalog = Self {
+            model_timeout_ms: config.runtime.model_timeout_ms,
+            ..Self::new()
+        };
 
         for (component_id, component) in &config.components {
             if !config.component_enabled(component_id) {
@@ -62,53 +66,41 @@ impl ModuleCatalog {
                 };
                 let module_id = export.module_id.clone();
                 let launcher = ProcessComponentLauncher::new(component.clone(), binding)?;
-                self.unary
+                catalog
+                    .unary
                     .insert(unary_slot, launcher.export(unary_slot, &module_id)?);
                 continue;
             }
-            let observer = component
-                .exports()
-                .all(|(slot, _, _)| slot == DOMAIN_OBSERVER_SLOT);
-            let coordinator = component
-                .exports()
-                .all(|(slot, _, _)| slot == AGENT_COORDINATION_SLOT);
-            let launch = if observer {
-                component
-                    .clone()
-                    .with_handshake_timeout_cap(crate::domain_observers::OBSERVER_CALL_MS)
-            } else if coordinator {
-                component.clone().with_handshake_timeout_cap(
-                    crate::core::agent_control::coordination::COORDINATOR_TIMEOUT_MS,
-                )
-            } else {
-                component.clone()
+            // The binding is nonempty and preflight required each standalone
+            // role to own its process, so its first slot identifies that role.
+            let timeout_cap = match binding.exports()[0].slot.as_str() {
+                DOMAIN_OBSERVER_SLOT => Some(crate::domain_observers::OBSERVER_CALL_MS),
+                AGENT_COORDINATION_SLOT => {
+                    Some(crate::core::agent_control::coordination::COORDINATOR_TIMEOUT_MS)
+                }
+                _ => None,
             };
+            let mut launch = component.clone();
+            if let Some(limit) = timeout_cap {
+                launch = launch.with_handshake_timeout_cap(limit);
+            }
             let launcher = ProcessComponentLauncher::new(launch, binding)?;
-            for (slot_name, module_id, launch) in component.exports() {
-                let export = launcher.export(slot_name, module_id)?;
-                let description = component
-                    .export_description(launch)
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        Some(format!(
-                            "Process component {component_id} export {slot_name}/{module_id}."
-                        ))
-                    });
-                self.register_process_export(export, description)?;
+            for (export, description) in launcher.bound_exports() {
+                catalog.register_process_export(export, description)?;
             }
             // Standalone listeners have their own lifetime and must not be
             // started by chat component and settings discovery.
-            if !observer && !coordinator {
-                self.components.push(launcher);
+            if timeout_cap.is_none() {
+                catalog.components.push(launcher);
             }
         }
-        Ok(())
+        Ok(catalog)
     }
 
     fn register_process_export(
         &mut self,
         export: ProcessExportConfig,
-        description: Option<String>,
+        description: Option<&str>,
     ) -> Result<()> {
         match export.slot() {
             "tool" => self.process_tools.push(export),
@@ -128,7 +120,6 @@ impl ModuleCatalog {
                         export.module_id()
                     );
                 };
-                ensure_process_id_is_free(self, descriptor.kind.slot_id(), export.module_id())?;
                 self.insert_entry(
                     process_manifest(&export, descriptor.kind, description),
                     ModuleSource::Process(export),
@@ -159,17 +150,10 @@ fn validate_component_shapes(config: &AppConfig) -> Result<()> {
     Ok(())
 }
 
-fn ensure_process_id_is_free(catalog: &ModuleCatalog, slot: SlotId, id: &str) -> Result<()> {
-    if catalog.entries.contains_key(&(slot.clone(), id.to_owned())) {
-        bail!("process export {slot}/{id} conflicts with an existing catalog entry");
-    }
-    Ok(())
-}
-
 fn process_manifest(
     export: &ProcessExportConfig,
     kind: ModuleKind,
-    description: Option<String>,
+    description: Option<&str>,
 ) -> ModuleManifest {
     let mut manifest = ModuleManifest::process(
         export.module_id(),
@@ -177,6 +161,13 @@ fn process_manifest(
         &export.binding().contract_version,
         &["process", "component", "stdio", "newline_json"],
     );
-    manifest.description = description;
+    manifest.description = Some(description.map(str::to_owned).unwrap_or_else(|| {
+        format!(
+            "Process component {} export {}/{}.",
+            export.component_id(),
+            export.slot(),
+            export.module_id(),
+        )
+    }));
     manifest
 }

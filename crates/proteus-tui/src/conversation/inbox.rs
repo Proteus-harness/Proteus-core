@@ -131,7 +131,7 @@ impl Item {
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        let (images, _) = attachments::parse(&self.inbox["payload"], &mut text)?;
+        let images = attachments::parse_for_delivery(&self.inbox["payload"], &mut text)?;
         Ok((text, images))
     }
 }

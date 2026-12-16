@@ -85,10 +85,8 @@ impl ProcessExportConfig {
         self.catalog_entry(workspace)?.fresh()
     }
 
-    pub(crate) fn model_catalog_for_display(&self, workspace: &Path) -> Option<CachedCatalog> {
-        self.catalog_entry(workspace)?
-            .for_display()
-            .map(|catalog| catalog.map(Arc::unwrap_or_clone))
+    pub(crate) fn model_catalog_for_display(&self, workspace: &Path) -> Option<SharedCatalog> {
+        self.catalog_entry(workspace)?.for_display()
     }
 
     pub(crate) fn last_model_catalog(&self, workspace: &Path) -> SharedCatalog {
@@ -123,20 +121,21 @@ impl ProcessExportConfig {
         workspace: &Path,
         timeout_ms: u64,
         mode: CatalogRead,
-    ) -> Result<CachedCatalog> {
+    ) -> Result<SharedCatalog> {
         let (budget, refresh) = match mode {
             CatalogRead::Interactive => (MODEL_METADATA_BUDGET, false),
             CatalogRead::Discover => (MODEL_DISCOVERY_BUDGET, false),
             CatalogRead::Refresh => (MODEL_METADATA_BUDGET, true),
         };
         let Ok(key) = self.execution_key(workspace) else {
-            return self
+            return Ok(self
                 .fetch_model_catalog(workspace, timeout_ms, budget)
-                .await;
+                .await?
+                .map(Arc::new));
         };
         let entry = connection_entry(key);
         if !refresh && let Some(catalog) = entry.fresh() {
-            return Ok(catalog.map(Arc::unwrap_or_clone));
+            return Ok(catalog);
         }
         // A short selection lookup must also stay bounded when a background
         // request already owns this connection's discovery lock.
@@ -147,7 +146,7 @@ impl ProcessExportConfig {
                 anyhow::anyhow!("process module {:?}: catalog timed out", self.module_id())
             })?;
         if !refresh && let Some(catalog) = entry.fresh() {
-            return Ok(catalog.map(Arc::unwrap_or_clone));
+            return Ok(catalog);
         }
 
         // The cache and disk write share the exact fetched value. Only the
@@ -162,7 +161,7 @@ impl ProcessExportConfig {
             let _ = tokio::task::spawn_blocking(move || write_snapshot(&path, snapshot.as_deref()))
                 .await;
         }
-        Ok(catalog.map(Arc::unwrap_or_clone))
+        Ok(catalog)
     }
 
     async fn fetch_model_catalog(

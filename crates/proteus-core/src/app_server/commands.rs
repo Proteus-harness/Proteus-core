@@ -50,6 +50,31 @@ impl AppServerHandle {
                 .edit_queued_user_message(message_id, text)
                 .await
                 .map(|_| None),
+            StdioRequest::DeleteQueuedMessage { message_id, .. } => self
+                .delete_queued_user_message(message_id)
+                .await
+                .map(|_| None),
+            StdioRequest::Approval {
+                approval_id,
+                approved,
+                note,
+                cache,
+                ..
+            } => self
+                .respond_approval(&approval_id, approved, note, cache)
+                .await
+                .map(|_| None),
+            StdioRequest::UserInput {
+                request_id,
+                response,
+                ..
+            } => self
+                .respond_user_input(&request_id, response)
+                .await
+                .map(|_| None),
+            StdioRequest::Cancel { target_id, .. } => {
+                self.cancel_run(&target_id).await.map(|_| None)
+            }
             StdioRequest::ClearHistory { .. } => self.clear_history().await.map(|_| None),
             StdioRequest::UsageSummary { .. } => self.usage_snapshot().await.and_then(to_payload),
             StdioRequest::HistorySummary { .. } => to_payload(self.history_summary().await),
@@ -73,11 +98,7 @@ impl AppServerHandle {
             StdioRequest::ConfigSummary { .. } => Ok(Some(self.config_summary().await)),
             // Own stdio command admission here; HTTP keeps its separate route allowlist.
             StdioRequest::Send { .. }
-            | StdioRequest::DeleteQueuedMessage { .. }
             | StdioRequest::NewSession { .. }
-            | StdioRequest::Approval { .. }
-            | StdioRequest::UserInput { .. }
-            | StdioRequest::Cancel { .. }
             | StdioRequest::SetPermissionMode { .. }
             | StdioRequest::SetModelConfiguration { .. }
             | StdioRequest::ReloadTools { .. }
@@ -139,7 +160,7 @@ impl AppServerHandle {
             );
             tools.get(REMEMBER_TOOL).is_some()
         };
-        let config = self.config.read().await;
+        let config = self.authored_profile().await;
         config.validate_commands()?;
         for (name, command) in &config.commands {
             commands.push(UserCommand {
@@ -188,7 +209,7 @@ impl AppServerHandle {
         drop(catalog);
         match kind {
             CommandKind::Prompt => {
-                let config = self.config.read().await;
+                let config = self.authored_profile().await;
                 let prompt = &config
                     .commands
                     .get(name)
@@ -217,7 +238,7 @@ impl AppServerHandle {
             CommandKind::Service => {}
         }
         let text = match name {
-            "status" => serde_json::to_string_pretty(&self.config_summary().await)?,
+            "status" => self.config_status_text().await?,
             "history" => format!("messages: {}", self.history_summary().await.messages),
             "clear" => {
                 self.clear_history().await?;

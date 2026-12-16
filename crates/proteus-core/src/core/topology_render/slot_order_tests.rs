@@ -163,3 +163,45 @@ fn map_grouped_modules_match_the_unsorted_scan_without_reordering_rows() {
     assert!(beta.contains("source=process"));
     assert!(beta.ends_with(" | available: β1, -, β4, β5, +2 more"));
 }
+
+#[test]
+fn map_and_markdown_distinguish_unknown_source_from_missing_selection() {
+    use super::render_topology_map;
+    use crate::core::{ModuleSourceTopology, ModuleTopology};
+
+    let slot = |id: &str, selection: Option<&str>| SlotTopology {
+        id: id.into(),
+        active_module: selection.map(str::to_owned),
+        ..Default::default()
+    };
+    let module = |slot: &str, id: &str, source| ModuleTopology {
+        slot: slot.into(),
+        id: id.into(),
+        source,
+        ..Default::default()
+    };
+    let snapshot = TopologySnapshot {
+        slots: vec![
+            slot("unknown", Some("exists")),
+            slot("missing", Some("configured")),
+            slot("unused", None),
+        ],
+        modules: vec![
+            module("unknown", "exists", ModuleSourceTopology::Unknown),
+            module("missing", "", ModuleSourceTopology::Process),
+            module("unknown", "exists", ModuleSourceTopology::Process),
+        ],
+        ..Default::default()
+    };
+    let markdown = render_topology_markdown(&snapshot);
+    assert!(markdown.contains("| unknown | exists | unknown |"));
+    assert!(markdown.contains("| missing | configured | - |"));
+    assert!(markdown.contains("| unused | - | - |"));
+    let map = render_topology_map(&snapshot);
+    let row = |id: &str| map.lines().find(|line| line.starts_with(id)).unwrap();
+    assert!(row("  slot:unknown").contains("source=unknown"));
+    let missing = row("  slot:missing");
+    assert!(missing.contains("source=unknown"));
+    assert!(missing.ends_with(" | available: "));
+    assert!(row("  slot:unused").contains("source=-"));
+}

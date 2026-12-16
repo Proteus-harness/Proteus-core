@@ -60,47 +60,22 @@ async fn execute_session_request(
         )
         .await
         .map(Some),
-        StdioRequest::DeleteQueuedMessage { message_id, .. } => {
-            let server = server.clone();
-            let result = server
-                .delete_queued_user_message(message_id)
-                .await
-                .map(|_| None);
-            state.emit_session_activity_for_server(&server).await;
+        StdioRequest::DeleteQueuedMessage { .. }
+        | StdioRequest::Approval { .. }
+        | StdioRequest::UserInput { .. }
+        | StdioRequest::Cancel { .. } => {
+            // Failed cancellation never refreshes activity. The other three
+            // controls reconcile even when the request is already settled.
+            let cancel = matches!(request, StdioRequest::Cancel { .. });
+            let result = server.dispatch_command(request).await;
+            if !cancel || result.is_ok() {
+                state.emit_session_activity_for_server(server).await;
+            }
             result
         }
         StdioRequest::NewSession { .. } => Err(anyhow::anyhow!(
             "new_session is a stdio connection control; use the HTTP session API"
         )),
-        StdioRequest::Approval {
-            approval_id,
-            approved,
-            note,
-            cache,
-            ..
-        } => {
-            let result = server
-                .respond_approval(&approval_id, approved, note, cache)
-                .await
-                .map(|_| None);
-            state.emit_session_activity_for_server(&server).await;
-            result
-        }
-        StdioRequest::UserInput {
-            request_id,
-            response,
-            ..
-        } => {
-            let result = server
-                .respond_user_input(&request_id, response)
-                .await
-                .map(|_| None);
-            state.emit_session_activity_for_server(&server).await;
-            result
-        }
-        StdioRequest::Cancel { target_id, .. } => execute_cancel(state, server, &target_id)
-            .await
-            .map(|_| None),
         StdioRequest::SetPermissionMode { mode, .. } => server
             .set_behavior_permission(
                 crate::app_server::session_behavior::PermissionUpdate::Remember(mode),
@@ -231,14 +206,4 @@ pub(super) async fn shutdown_all_servers(state: &HttpAppState) {
         server.shutdown().await;
         state.emit_session_activity_for_server(&server).await;
     }
-}
-
-async fn execute_cancel(
-    state: &HttpAppState,
-    server: &AppServerHandle,
-    target_id: &str,
-) -> Result<()> {
-    server.cancel_run(target_id).await?;
-    state.emit_session_activity_for_server(server).await;
-    Ok(())
 }

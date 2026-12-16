@@ -6,6 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use clap::ValueEnum;
 use proteus_core::core::AppConfig;
 
 const CODING_PROFILE_CONFIG: &str =
@@ -40,7 +41,7 @@ const CODEX_EXPLORE_CONFIG_FILE: &str = "codex-explore.config.toml";
 const CODEX_CODER_CONFIG_FILE: &str = "codex-coder.config.toml";
 pub(crate) const INIT_CONFIG_FILE: &str = "config.toml";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum InitProfile {
     Coding,
     Codex,
@@ -49,15 +50,6 @@ pub(crate) enum InitProfile {
 }
 
 impl InitProfile {
-    fn preset_name(self) -> &'static str {
-        match self {
-            Self::Coding => "coding",
-            Self::Codex => "codex",
-            Self::Full => "full",
-            Self::Safe => "safe",
-        }
-    }
-
     fn config_body_for_init(self) -> String {
         match self {
             Self::Coding | Self::Full => {
@@ -139,7 +131,7 @@ pub(crate) fn run_init(profile: InitProfile, explicit_config: Option<&Path>) -> 
     if !proteus_core::core::config_selection(&config_path)?.is_empty() {
         bail!("init requires a config file or directory, not an inline agent selection");
     }
-    let destination = init_destination_path(&config_path, profile);
+    let destination = init_destination_path(&config_path);
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -162,9 +154,10 @@ pub(crate) fn run_init(profile: InitProfile, explicit_config: Option<&Path>) -> 
         fs::write(&path, file.body.as_bytes())?;
     }
 
+    let preset = profile.to_possible_value().expect("named init profile");
     println!(
         "Initialized config from the {} preset: {}",
-        profile.preset_name(),
+        preset.get_name(),
         destination.display()
     );
     if let Some(warning) = mixed_config_files_warning(&destination) {
@@ -187,7 +180,7 @@ fn strip_profile_include(config: &str) -> &str {
         .unwrap_or(config)
 }
 
-pub(crate) fn init_destination_path(config_path: &Path, _profile: InitProfile) -> PathBuf {
+pub(crate) fn init_destination_path(config_path: &Path) -> PathBuf {
     if is_config_file_path(config_path) {
         config_path.to_path_buf()
     } else {

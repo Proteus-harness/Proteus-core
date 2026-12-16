@@ -37,6 +37,57 @@ impl From<crate::domain::ToolSpec> for ToolListing {
     }
 }
 
+/// Immutable settings projection for one assembly. This is not the callable
+/// registry. A later discovery can add display rows but grants no authority.
+#[derive(Default)]
+pub(crate) struct ToolInventory {
+    pub(crate) rows: Vec<(crate::contracts::ToolSource, ToolListing)>,
+    pub(crate) conflicts: Vec<(
+        String,
+        crate::contracts::ToolSource,
+        crate::contracts::ToolSource,
+    )>,
+}
+
+impl ToolInventory {
+    /// Lookup in the ordered generation-owned inventory, not the live registry.
+    pub(crate) fn by_name(
+        &self,
+        name: &str,
+    ) -> Option<&(crate::contracts::ToolSource, ToolListing)> {
+        self.rows
+            .binary_search_by(|(_, row)| row.name.as_str().cmp(name))
+            .ok()
+            .map(|index| &self.rows[index])
+    }
+
+    pub(crate) fn new(
+        registered: Vec<(crate::contracts::ToolSource, ToolListing)>,
+        discovered: Vec<(crate::contracts::ToolSource, ToolListing)>,
+    ) -> Self {
+        // Preserve the last registered row and otherwise the first discovery.
+        // Keep only the owners needed for fallback diagnostics, in offer order.
+        let mut rows = std::collections::BTreeMap::new();
+        for row in registered {
+            rows.insert(row.1.name.clone(), row);
+        }
+        let mut conflicts = Vec::new();
+        for (source, spec) in discovered {
+            if let Some((chosen, _)) = rows.get(&spec.name) {
+                if chosen.process_owner() != source.process_owner() {
+                    conflicts.push((spec.name, chosen.clone(), source));
+                }
+            } else {
+                rows.insert(spec.name.clone(), (source, spec));
+            }
+        }
+        Self {
+            rows: rows.into_values().collect(),
+            conflicts,
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ModuleCatalogEntrySummary {
     pub slot: String,
@@ -141,12 +192,7 @@ impl ModuleCatalog {
         config: &AppConfig,
         families: &[&'static proteus_module_protocol::UnaryProcessContract],
     ) -> Result<Self> {
-        let mut catalog = Self {
-            model_timeout_ms: config.runtime.model_timeout_ms,
-            ..Self::new()
-        };
-        catalog.register_process_components(config, families)?;
-        Ok(catalog)
+        Self::from_components(config, families)
     }
 
     fn insert_entry(&mut self, manifest: ModuleManifest, source: ModuleSource) {
@@ -207,7 +253,7 @@ impl ModuleCatalog {
 
     pub fn manifest(&self, kind: ModuleKind, id: &str) -> Option<&ModuleManifest> {
         // Tool kind не хранится в catalog'е как отдельный slot: builtin tools
-        // приходят через BuiltinToolProvider при сборке ToolRegistry.
+        // регистрируются напрямую при сборке ToolRegistry.
         if matches!(kind, ModuleKind::Tool) {
             return None;
         }

@@ -25,16 +25,8 @@ impl super::RuntimeRegistry {
                 }
             };
             for component in components.iter() {
-                match component.discovery_manifest(&cwd) {
-                    Ok(manifest) => {
-                        for export in manifest.exports {
-                            if let Some(schema) = export.config_schema {
-                                result
-                                    .schemas
-                                    .insert((export.slot, export.module_id), schema);
-                            }
-                        }
-                    }
+                match component.discovery_config_schemas(&cwd) {
+                    Ok(schemas) => result.schemas.extend(schemas),
                     Err(error) => result.errors.push(format!(
                         "Не удалось прочитать описание настроек компонента {}: {error:#}",
                         component.component_id()

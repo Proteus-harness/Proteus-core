@@ -344,7 +344,7 @@ async fn component_package_save_failure_keeps_active_binding_and_allows_retry() 
     let server = AgentAppServer::launch(initial, home.path().into(), Some(&profiles))
         .await
         .unwrap();
-    let (before, _, _, _) = server.runtime.configuration_view().await;
+    let before = server.runtime.snapshot().await;
     let epoch = before.epoch;
     let mut update = package(new.to_str().unwrap());
     update
@@ -359,10 +359,10 @@ async fn component_package_save_failure_keeps_active_binding_and_allows_retry() 
         .await
         .unwrap_err();
     assert!(format!("{error:#}").contains(&format!("failed to read config {}", overlay.display())));
-    let (after, _, _, _) = server.runtime.configuration_view().await;
+    let after = server.runtime.snapshot().await;
     assert!(Arc::ptr_eq(&before, &after));
     assert_eq!(
-        server.config.read().await.components["test-model"].command(),
+        server.authored_profile().await.components["test-model"].command(),
         old.to_str().unwrap()
     );
     assert_eq!(std::fs::read(&source).unwrap(), source_bytes.as_bytes());
@@ -376,7 +376,7 @@ async fn component_package_save_failure_keeps_active_binding_and_allows_retry() 
     // Removing only the write obstruction makes the exact same request usable.
     std::fs::remove_dir(&overlay).unwrap();
     server.set_profile_config(request).await.unwrap();
-    let (active, _, _, _) = server.runtime.configuration_view().await;
+    let active = server.runtime.snapshot().await;
     assert!(active.epoch > epoch);
     assert_eq!(
         active.assembly_plan.config().components["test-model"].command(),
@@ -413,7 +413,7 @@ async fn component_packages_failed_prepare_keeps_runtime_and_profile_unchanged()
     assert!(format!("{error:#}").contains("unsupported"));
     assert_eq!(std::fs::read(&profile).unwrap(), before);
     assert_eq!(
-        serde_json::to_value(server.config.read().await.as_ref()).unwrap(),
+        serde_json::to_value(server.authored_profile().await.as_ref()).unwrap(),
         serde_json::to_value(&initial).unwrap()
     );
     assert_eq!(
@@ -429,9 +429,17 @@ fn new_components_use_only_explicit_environment_and_reject_wildcard_instances() 
     let mut config = AppConfig::default();
     let mut install = package("/installed/worker");
     install.env_allowlist = vec!["HOME".into(), "MY_PROVIDER_KEY".into()];
+    install.icon = Some("provider.svg".into());
     apply(&mut config, vec![install], Path::new("/")).unwrap();
-    let value = serde_json::to_value(&config.components["installed-package"]).unwrap();
-    assert_eq!(value["env_allowlist"], json!(["HOME", "MY_PROVIDER_KEY"]));
+    let declared: ProcessComponentConfig = serde_json::from_value(json!({
+        "command": "/installed/worker",
+        "args": ["package-argument"],
+        "icon":"provider.svg",
+        "env_allowlist":["HOME", "MY_PROVIDER_KEY"],
+        "exports":{"tool":{"direct_patch":{}}, "model":{"fake":{}}},
+    }))
+    .unwrap();
+    assert_eq!(config.components["installed-package"], declared);
     let mut wildcard = package("/installed/worker");
     wildcard.id = "another".into();
     wildcard.exports.insert("model".into(), vec!["*".into()]);
@@ -612,7 +620,7 @@ async fn component_package_retained_snapshot_restarts_its_original_export_after_
     let server = AgentAppServer::launch(initial, home.path().into(), Some(&profile))
         .await
         .unwrap();
-    let (retained, _, _, _) = server.runtime.configuration_view().await;
+    let retained = server.runtime.snapshot().await;
 
     let install = ComponentPackageInstall {
         id: "probe-version-b".into(),
@@ -630,7 +638,7 @@ async fn component_package_retained_snapshot_restarts_its_original_export_after_
         })
         .await
         .unwrap();
-    let (current, _, _, _) = server.runtime.configuration_view().await;
+    let current = server.runtime.snapshot().await;
     assert!(current.epoch > retained.epoch);
     for (view, file) in [(&retained, &old), (&current, &new)] {
         assert_eq!(

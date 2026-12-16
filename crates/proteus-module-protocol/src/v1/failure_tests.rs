@@ -69,7 +69,6 @@ fn cancel_tree_defers_admission_failure_and_next_generation_remains_usable() -> 
     state.worker = Some(WorkerGeneration {
         stored: None,
         history: None,
-        pid: transport.pid(),
         transport,
         manifest: proteus_contracts::contracts::ProcessComponentManifest {
             protocol_version: "proteus.component/v1".into(),
@@ -133,19 +132,17 @@ fn cancel_tree_defers_admission_failure_and_next_generation_remains_usable() -> 
     let fixture =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/multiplex_worker.py");
     let spec = ProcessSpec::new("python3").arg(fixture.to_string_lossy());
-    let mut transport = ProcessTransport::spawn_with_limits(
+    let transport = ProcessTransport::spawn_with_limits(
         &spec,
         NewlineJsonFraming::default(),
         options.transport_limits(),
     )?;
-    let manifest = initialize_transport(&mut transport, &binding, 2, Duration::from_secs(1))?;
-    state.worker = Some(WorkerGeneration {
-        stored: None,
-        history: None,
-        pid: transport.pid(),
+    state.worker = Some(initialize_transport(
         transport,
-        manifest,
-    });
+        &binding,
+        2,
+        Duration::from_secs(1),
+    )?);
     let (replacement, replacement_result) = pending(
         &binding,
         &options,

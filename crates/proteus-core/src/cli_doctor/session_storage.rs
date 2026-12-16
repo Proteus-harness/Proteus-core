@@ -7,7 +7,7 @@ use proteus_contracts::{
     domain::{new_session_id, new_thread_id},
     model_standard::{CanonicalMessage, MessageRole},
 };
-use proteus_core::core::{config_store_root, list_session_summaries_for_audit};
+use proteus_core::core::{config_store_root, list_session_locations_for_audit};
 
 use super::DoctorFindings;
 
@@ -54,8 +54,8 @@ pub(super) fn check_session_storage(
         Some(workspace) if service.supports_workspace_health() => {
             count_workspace_sessions(service.as_ref(), &config_root, workspace)
         }
-        _ => list_session_summaries_for_audit(service, &config_root, workspace)
-            .map(|summaries| summaries.len()),
+        _ => list_session_locations_for_audit(service, &config_root, workspace)
+            .map(|locations| locations.len()),
     };
     match count {
         Ok(count) => findings.ok(format!(

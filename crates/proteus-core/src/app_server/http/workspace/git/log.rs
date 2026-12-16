@@ -22,13 +22,6 @@ pub(crate) struct LogQuery {
 }
 
 #[derive(Serialize)]
-struct Log<'a> {
-    head: Option<String>,
-    entries: Vec<LogEntry<'a>>,
-    has_more: bool,
-}
-
-#[derive(Serialize)]
 struct LogEntry<'a> {
     hash: &'a str,
     short: &'a str,
@@ -62,17 +55,12 @@ pub(crate) fn log_json(root: &Path, query: LogQuery) -> Result<Bytes> {
         (1..=MAX_LOG_ENTRIES).contains(&query.limit),
         "log limit must be between 1 and {MAX_LOG_ENTRIES}"
     );
-    let mut result = Log {
-        head: None,
-        entries: Vec::new(),
-        has_more: false,
-    };
     if !repository(root)? {
-        return encode(&result);
+        return encode_log(None, "", query.limit, false);
     }
-    result.head = head_hash(root)?;
-    if result.head.is_none() && !query.all {
-        return encode(&result);
+    let head = head_hash(root)?;
+    if head.is_none() && !query.all {
+        return encode_log(None, "", query.limit, false);
     }
     let count = format!("--max-count={}", query.limit + 1);
     let skip = format!("--skip={}", query.skip);
@@ -88,22 +76,29 @@ pub(crate) fn log_json(root: &Path, query: LogQuery) -> Result<Bytes> {
     if query.all {
         args.extend(["--date-order", "--branches", "--remotes", "--tags"]);
     }
-    if let Some(head) = result.head.as_deref() {
+    if let Some(head) = head.as_deref() {
         // Include the observed commit even if HEAD switches (or becomes unborn)
         // before Git enumerates the live branches, remotes and tags.
         args.push(head);
     }
     args.push("--");
     let output = run(root, &args)?.checked_or_truncated("log")?;
-    // Stopped at the output cap: whatever was not read is still to come.
-    result.has_more = output.truncated;
     let text = super::compact_display_text(output.bytes);
-    for [hash, short, parents, author, email, time, refs, summary] in log_records(&text) {
-        if result.entries.len() == query.limit {
-            result.has_more = true;
-            break;
-        }
-        result.entries.push(LogEntry {
+    encode_log(head.as_deref(), &text, query.limit, output.truncated)
+}
+
+fn encode_log(head: Option<&str>, text: &str, limit: usize, truncated: bool) -> Result<Bytes> {
+    // The buffer is returned only after every accepted row and the page
+    // footer have encoded successfully.
+    let mut body = Vec::with_capacity(128);
+    body.extend_from_slice(br#"{"head":"#);
+    serde_json::to_writer(&mut body, &head)?;
+    body.extend_from_slice(br#","entries":"#);
+    let mut encoder = serde_json::Serializer::new(&mut body);
+    let mut entries = encoder.serialize_seq(None)?;
+    let mut rows = log_records(text);
+    for [hash, short, parents, author, email, time, refs, summary] in rows.by_ref().take(limit) {
+        entries.serialize_element(&LogEntry {
             hash,
             short,
             parents,
@@ -112,13 +107,18 @@ pub(crate) fn log_json(root: &Path, query: LogQuery) -> Result<Bytes> {
             email,
             time: parse_commit_time(time).context("invalid Git commit time")?,
             refs,
-        });
+        })?;
     }
-    encode(&result)
-}
-
-fn encode(log: &Log<'_>) -> Result<Bytes> {
-    Ok(serde_json::to_vec(log)?.into())
+    entries.end()?;
+    // A complete extra row signals pagination, but is not part of this page
+    // and is deliberately not parsed. A capped capture always has more.
+    let footer = if truncated || rows.next().is_some() {
+        br#","has_more":true}"#.as_slice()
+    } else {
+        br#","has_more":false}"#.as_slice()
+    };
+    body.extend_from_slice(footer);
+    Ok(body.into())
 }
 
 fn log_records(text: &str) -> impl Iterator<Item = [&str; FIELDS]> {

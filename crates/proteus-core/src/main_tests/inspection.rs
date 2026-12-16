@@ -6,8 +6,7 @@ fn inspect_plan_reports_blocking_selection_without_starting_runtime() {
     let mut config = crate::test_model::config();
     config.modules.context = Some("missing-context".to_owned());
     let dir = tempfile::tempdir().expect("workspace");
-    let (plan, _) = resolve_cli_assembly(&config, None, dir.path(), config.permissions.mode)
-        .expect("diagnostic plan");
+    let (plan, _) = resolve_cli_assembly(config, None, dir.path()).expect("diagnostic plan");
 
     let rendered = render_inspect_plan(&plan, InspectPlanFormat::Text).expect("render plan");
     assert!(rendered.contains("состояние: запуск заблокирован"));
@@ -20,13 +19,8 @@ fn inspect_topology_reports_invalid_backend_without_building_it() {
     let mut config = crate::test_model::config();
     config.modules.context = Some("missing-context".to_owned());
 
-    let snapshot = build_cli_topology(
-        &config,
-        None,
-        std::path::Path::new("."),
-        config.permissions.mode,
-    )
-    .expect("best-effort topology snapshot");
+    let snapshot = build_cli_topology(config, None, std::path::Path::new("."))
+        .expect("best-effort topology snapshot");
 
     assert!(snapshot.slots.iter().any(|slot| slot.id == "context"));
     assert!(snapshot.warnings.iter().any(|warning| {
@@ -73,11 +67,9 @@ fn read_only_cli_paths_do_not_start_unrelated_process_components() {
     for provider in [config.active_provider.clone(), None] {
         config.active_provider = provider;
         let (plan, catalog) =
-            resolve_cli_assembly(&config, None, dir.path(), config.permissions.mode)
-                .expect("assembly plan");
+            resolve_cli_assembly(config.clone(), None, dir.path()).expect("assembly plan");
         let _tools = build_tool_registry_for_listing(&plan, &catalog).expect("tool list registry");
-        let topology = build_cli_topology(&config, None, dir.path(), config.permissions.mode)
-            .expect("topology");
+        let topology = build_cli_topology(config.clone(), None, dir.path()).expect("topology");
         assert!(!topology.warnings.iter().any(|warning| {
             warning
                 .message
@@ -214,8 +206,7 @@ fn tool_list_output_contains_registered_tools() {
         "request_user_input".to_owned(),
     ];
     let dir = tempfile::tempdir().expect("temp dir");
-    let (plan, catalog) =
-        resolve_cli_assembly(&config, None, dir.path(), config.permissions.mode).unwrap();
+    let (plan, catalog) = resolve_cli_assembly(config, None, dir.path()).unwrap();
     let registry = build_tool_registry_for_listing(&plan, &catalog).unwrap();
     let rendered = render_tool_list(&registry);
 

@@ -119,16 +119,6 @@ fn command_response(id: Option<String>, result: Result<Option<serde_json::Value>
 // Completed transcript pages retain this many rows of the named archive.
 const ARCHIVED_TRANSCRIPT_TAIL: usize = 50;
 
-enum FullTranscript {
-    Resident(events::TranscriptParts),
-    Owned(Vec<AppTranscriptMessage>),
-    #[cfg(unix)]
-    Archived {
-        rows: Vec<AppTranscriptMessage>,
-        tail: Vec<AppTranscriptMessage>,
-    },
-}
-
 impl AppServerHandle {
     pub(crate) fn storage_service(&self) -> Result<StorageService> {
         self.storage
@@ -201,15 +191,7 @@ impl AppServerHandle {
         {
             let _ = self.events.send(AppServerEvent::UserMessageSubmitted {
                 text: reserved.text.clone(),
-                images: reserved
-                    .message
-                    .parts
-                    .iter()
-                    .filter_map(|p| match &p.payload {
-                        crate::model_standard::ContentPart::Image { image } => Some(image.clone()),
-                        _ => None,
-                    })
-                    .collect(),
+                images: reserved.message.image_refs().cloned().collect(),
             });
         }
     }
@@ -366,16 +348,21 @@ impl AppServerHandle {
     }
 
     pub async fn transcript(&self) -> Result<Vec<AppTranscriptMessage>> {
-        Ok(match self.read_transcript().await? {
-            FullTranscript::Resident(parts) => parts.into_rows(),
-            FullTranscript::Owned(rows) => rows,
-            #[cfg(unix)]
-            FullTranscript::Archived { mut rows, tail } => {
-                rows.reserve_exact(tail.len());
-                rows.extend(tail);
-                rows
-            }
-        })
+        self.project_transcript(
+            events::TranscriptParts::into_rows,
+            |store, _revision, tail| {
+                #[cfg(unix)]
+                if let Some(revision) = _revision {
+                    let mut rows = read_model::transcript_at_revision(store, revision)?;
+                    rows.reserve_exact(tail.len());
+                    rows.extend(tail);
+                    return Ok(rows);
+                }
+                debug_assert!(tail.is_empty());
+                read_model::current_transcript(store)
+            },
+        )
+        .await
     }
 
     #[cfg(unix)]
@@ -394,7 +381,19 @@ impl AppServerHandle {
         Ok(Some((store, revision.to_owned())))
     }
 
-    async fn read_transcript(&self) -> Result<FullTranscript> {
+    // Capture the resident state once. Keep storage reads and their projection
+    // on the blocking pool; only structural callers need a complete row vector.
+    async fn project_transcript<T: Send + 'static>(
+        &self,
+        resident: impl FnOnce(events::TranscriptParts) -> T,
+        stored: impl FnOnce(
+            &crate::core::SessionStore,
+            Option<&str>,
+            Vec<AppTranscriptMessage>,
+        ) -> Result<T>
+        + Send
+        + 'static,
+    ) -> Result<T> {
         if self.events.history_is_provisional() {
             self.wait_for_display_refresh().await?;
         }
@@ -404,22 +403,17 @@ impl AppServerHandle {
                 .session_store()
                 .cloned()
                 .context("missing preview source")?;
-            let rows = tokio::task::spawn_blocking(move || read_model::current_transcript(&store))
-                .await??;
-            return Ok(FullTranscript::Owned(rows));
+            return tokio::task::spawn_blocking(move || stored(&store, None, Vec::new())).await?;
         };
         #[cfg(unix)]
         if let Some((store, revision)) = self.archived_source(&parts.history)? {
-            // The named archive supplies the completed page. Keep only the live
+            // A named archive covers the completed page. Keep only the live
             // tail so a concurrent refresh can release the old page during I/O.
             let tail = parts.into_rows_after(ARCHIVED_TRANSCRIPT_TAIL);
-            let rows = tokio::task::spawn_blocking(move || {
-                read_model::transcript_at_revision(&store, &revision)
-            })
-            .await??;
-            return Ok(FullTranscript::Archived { rows, tail });
+            return tokio::task::spawn_blocking(move || stored(&store, Some(&revision), tail))
+                .await?;
         }
-        Ok(FullTranscript::Resident(parts))
+        Ok(resident(parts))
     }
 
     async fn wait_for_display_refresh(&self) -> Result<()> {
@@ -509,14 +503,12 @@ impl AppServerHandle {
         activity: Option<AppSessionActivity>,
     ) -> Result<AppContextMapSnapshot> {
         let session_dir = crate::core::canonicalize_session_dir_path(session_dir)?;
-        let config = self.config.read().await;
-        let event_log_config_path = config.event_log.path.clone();
-        drop(config);
+        let event_log_config_path = self.authored_profile().await.event_log.path.clone();
         let config_path = self.config_path.clone();
         let storage = self.storage_service()?;
         tokio::task::spawn_blocking(move || {
             context_map::stored_snapshot(
-                storage,
+                crate::core::SessionStore::open(storage, session_dir.clone())?,
                 session_dir,
                 &event_log_config_path,
                 config_path.as_deref(),
@@ -784,10 +776,11 @@ impl AgentAppServer {
         let cwd_snapshot = cwd.clone();
         let runtime_events = Arc::new(RuntimeEventSink::default());
         let event_log_path = crate::core::event_log_path(&config.event_log.path, config_path, &cwd);
-        let event_sink: Arc<dyn EventSink> = Arc::new(
-            JsonlEventStore::new(event_log_path.clone())
-                .with_live_events(config.event_log.persist_deltas, runtime_events.clone()),
-        );
+        let event_sink: Arc<dyn EventSink> = Arc::new(JsonlEventStore::new(
+            event_log_path.clone(),
+            config.event_log.persist_deltas,
+            Some(runtime_events.clone()),
+        ));
 
         let approval_timeout = Duration::from_millis(config.app_server.approval_timeout_ms);
         let (approval_transport, approval_rx) = ChannelApprovalTransport::new(32);
@@ -842,10 +835,9 @@ impl AgentAppServer {
             );
             Some(read_model::CompletedTranscript::from_projection(
                 model,
-                matches!(
-                    display_restore,
-                    Some(crate::core::DisplayRestore::Preview { .. })
-                ),
+                display_restore
+                    .as_ref()
+                    .is_some_and(crate::core::DisplayRestore::is_preview),
             ))
         } else {
             None
@@ -863,7 +855,7 @@ impl AgentAppServer {
         let inherited_model =
             session_selection::restore(&runtime, &config, config_path, selection_is_new).await?;
         let events = match child.and_then(|child| child.peer_output) {
-            Some(output) => AppEventPublisher::for_process_peer(runtime.session_id(), output),
+            Some(output) => AppEventPublisher::for_process_peer(output),
             None => {
                 let events = AppEventPublisher::new(
                     1024,
@@ -904,8 +896,6 @@ impl AgentAppServer {
             inner: Arc::new(AppServerState {
                 runtime,
                 storage,
-                // The assembly can share this immutable profile until a settings overlay is applied.
-                config: RwLock::new(config),
                 config_path: config_path_snapshot,
                 cwd: cwd_snapshot,
                 live_event_log_path: event_log_path,
@@ -918,7 +908,6 @@ impl AgentAppServer {
                 profile_stop: CancellationToken::new(),
                 profile_error: Mutex::new(None),
                 settings_transition: Mutex::default(),
-                behavior: RwLock::new(Default::default()),
                 fresh_http_session,
             }),
         };
@@ -963,9 +952,8 @@ async fn completed_transcript_from_commit(
 
 async fn reload_tools_config(
     config_path: Option<&Path>,
-    current: &RwLock<Arc<AppConfig>>,
+    mut config: Arc<AppConfig>,
 ) -> Result<Arc<AppConfig>> {
-    let mut config = current.read().await.clone();
     if let Some(path) = config_path {
         let loaded = AppConfig::load(Some(path)).await?;
         Arc::make_mut(&mut config).tools = loaded.tools;

@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Run harness tests with independently built process-module fixtures."""
-import os
+from fnmatch import fnmatchcase
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import time
 
-from build_module import build, build_packages
-from sources import ROOT
+from build_module import build, build_binary, build_packages
+from sources import ROOT, check_pin, select_source
 
 
 def test_env():
@@ -28,16 +29,25 @@ def add_inventory(env, binaries):
     env["PATH"] = os.pathsep.join([*directories, env.get("PATH", "")])
 
 
-def selected_packages(args):
-    packages = []
-    for index, arg in enumerate(args):
-        if arg in ("-p", "--package") and index + 1 < len(args):
-            packages.append(args[index + 1])
-        elif arg.startswith("--package="):
-            packages.append(arg.split("=", 1)[1])
+def fixture_options(cargo_args):
+    """Normalize Cargo selectors only for the plan. Pass original argv to Cargo."""
+    tokens = iter(cargo_args)
+    for arg in tokens:
+        if arg in ("-p", "--package"):
+            if (value := next(tokens, None)) is not None:
+                arg = "--package=" + value
         elif arg.startswith("-p") and len(arg) > 2:
-            packages.append(arg[2:])
-    return packages
+            arg = "--package=" + arg[2:].removeprefix("=")
+        elif arg in ("--test", "--bin"):
+            arg += "=" + next(tokens, "")
+        yield arg
+
+
+def may_select_core(package):
+    # Cargo accepts name globs, name@version and name:version. Do not guess
+    # which package a qualified source URL names; use the full fixture plan.
+    name = package.partition("@")[0].partition(":")[0]
+    return "/" in package or "#" in package or fnmatchcase("proteus-core", name)
 
 
 def core_lib_only(cargo_args):
@@ -47,41 +57,32 @@ def core_lib_only(cargo_args):
     }
     return (
         "--lib" in cargo_args
-        and selected_packages(cargo_args) == ["proteus-core"]
         and not any(arg.split("=", 1)[0] in other_targets for arg in cargo_args)
     )
 
 
 def core_targets(cargo_args):
-    """Narrow setup only for one Core package and one kind of explicit Cargo target."""
+    """A single Core package can select exactly one kind of explicit target."""
     flags = {"--locked", "--offline", "--frozen", "--no-run", "--no-fail-fast",
              "--release", "-r", "-q", "--quiet", "-v", "-vv", "--verbose"}
-    package = 0
     targets = {}
     filter_seen = False
-    cargo_args = iter(cargo_args)
     for arg in cargo_args:
-        if arg in ("-p", "--package"):
-            arg = "--package=" + next(cargo_args, "")
-        elif arg in ("--test", "--bin"):
-            arg += "=" + next(cargo_args, "")
-        if arg in ("--package=proteus-core", "-pproteus-core"):
-            package += 1
-        elif arg.startswith(("--test=", "--bin=")):
+        if arg == "--package=proteus-core" or arg in flags:
+            continue
+        if arg.startswith(("--test=", "--bin=")):
             kind, _, name = arg.partition("=")
             names = targets.setdefault(kind, [])
             if not name or len(targets) > 1 or name in names:
                 return {}
             names.append(name)
-        elif arg in flags:
-            continue
         elif arg and not arg.startswith("-") and not filter_seen:
             filter_seen = True
         else:
             # Foreign packages, broader target selectors and unknown options
             # all keep the standard fixture path.
             return {}
-    return targets if package == 1 else {}
+    return targets
 
 
 def has_fixture_overrides(env):
@@ -99,38 +100,51 @@ def compile_only(args, *, full, selected_test):
         return False
     if selected_test == "config_profiles":
         return True
-    cargo_args = iter(args)
-    selection = set()
+    selection = set(args)
     required = set() if full else {"--package=proteus-core", "--lib"}
-    allowed = required | COMPILE_FLAGS
-    for arg in cargo_args:
-        if arg in ("-p", "--package"):
-            arg = "--package=" + next(cargo_args, "")
-        elif arg == "-pproteus-core":
-            arg = "--package=proteus-core"
-        if arg not in allowed or arg in selection:
-            return False
-        selection.add(arg)
-    return required <= selection
+    return len(selection) == len(args) and required <= selection <= required | COMPILE_FLAGS
+
+
+def sdk_smoke():
+    # Separate workspaces and locks; share the cache, never infer executable paths.
+    env = test_env()
+    env["CARGO_TARGET_DIR"] = str((ROOT / (env.get("CARGO_TARGET_DIR") or "target")).resolve())
+    starter = ROOT / "examples/modules/rust-tool"
+    manifest = starter / "Cargo.toml"
+    module = build_binary(ROOT, "proteus-rust-tool-example", "proteus-rust-tool-example",
+                          ["--manifest-path", str(manifest)], manifest, env=env)
+    checker = build_binary(ROOT, "proteus-module-sdk", "proteus-component-conformance",
+                           ["--features", "conformance-cli"],
+                           ROOT / "crates/proteus-module-sdk/Cargo.toml", env=env)
+    return subprocess.call([sys.executable, str(starter / "smoke.py"),
+                            "--module", module, "--conformance", checker], cwd=ROOT, env=env)
 
 
 def main(args):
+    if args == ["sdk"]:
+        return sdk_smoke()
     if not args or args == ["--help"]:
         print("Usage: scripts/test.py full [Cargo options]\n"
+              "       scripts/test.py sdk\n"
               "       scripts/test.py -p PACKAGE [Cargo test options]\n\n"
               "Module implementations have their own test runner in Proteus-modules.\n"
               "Use PROTEUS_MODULES_SOURCE or PROTEUS_TEST_REFERENCE_MODULE to override fixtures.")
         return 0 if args else 2
     full = args[0] == "full"
-    packages = [] if full else selected_packages(args)
+    cargo_args = args[:args.index("--")] if "--" in args else args
+    # Only plain flags qualify the full gate for a compile-only run. For named
+    # packages, libtest arguments must never select fixtures or a Cargo package.
+    scope = args[1:] if full else list(fixture_options(cargo_args))
+    packages = [] if full else [arg.partition("=")[2] for arg in scope if arg.startswith("--package=")]
     if not full and not packages:
         raise SystemExit("Select -p PACKAGE, or full for the harness workspace gate")
     env = test_env()
     start = time.monotonic()
     overrides = has_fixture_overrides(env)
-    core = full or "proteus-core" in packages
-    cargo_args = args[:args.index("--")] if "--" in args else args
-    targets = core_targets(cargo_args) if core and not full else {}
+    core = (full or "--workspace" in scope or "--all" in scope
+            or any(map(may_select_core, packages)))
+    core_only = packages == ["proteus-core"]
+    targets = core_targets(scope) if core_only else {}
     selected_tests = targets.get("--test", ())
     selected_test = selected_tests[0] if len(selected_tests) == 1 else None
     storage_tests = {"session_ownership_slice", "session_writer_lock", "storage_launch"}
@@ -138,9 +152,6 @@ def main(args):
         len(selected_tests) == 2 and storage_tests.issuperset(selected_tests)
         and "PROTEUS_TEST_MODULE_BINARIES" not in env
     )
-    # Full requires plain flags across the entire invocation. For a named
-    # package only the Cargo side can request compilation without execution.
-    scope = args[1:] if full else cargo_args
     prepare_fixtures = core and selected_test != "cli_dispatch"
     if not overrides:
         if selected_tests and set(selected_tests) <= {"cli_dispatch", "model_process"}:
@@ -163,24 +174,33 @@ def main(args):
             # CLI unit tests use Storage and Reference, not the shipped inventory.
             needs_inventory = False
         else:
-            needs_inventory = full or (not core_lib_only(cargo_args) and (
-                "--test" not in args or any(target in args for target in inventory_tests)
-            ))
-        if needs_inventory:
-            add_inventory(env, build_packages(env=env))
-        if not env.get("PROTEUS_TEST_SESSION_STORAGE_MODULE"):
-            if "PROTEUS_TEST_MODULE_BINARIES" in env:
-                storage = json.loads(env["PROTEUS_TEST_MODULE_BINARIES"])["session-storage"]
-            else:
-                storage = build_packages(env=env, package="session-storage")["session-storage"]
-            env["PROTEUS_TEST_SESSION_STORAGE_MODULE"] = str(Path(storage).resolve())
+            # Mixed targets, globs or unknown selectors may run inventory tests.
+            # The raw spelling of --test (or a libtest flag) is not evidence.
+            needs_inventory = not (core_only and core_lib_only(scope))
+        # The workers and the reference must come from the same checkout,
+        # even if another sibling worktree appears between Cargo builds.
+        source = None
+        need_storage = not env.get("PROTEUS_TEST_SESSION_STORAGE_MODULE")
+        if needs_inventory or (need_storage and "PROTEUS_TEST_MODULE_BINARIES" not in env):
+            source, pin = select_source("modules")
+            workers = build_packages(env=env, modules=source,
+                                     package=None if needs_inventory else "session-storage")
+            check_pin(source, pin)
+            if needs_inventory:
+                add_inventory(env, workers)
+        elif need_storage:
+            workers = json.loads(env["PROTEUS_TEST_MODULE_BINARIES"])
+        if need_storage:
+            env["PROTEUS_TEST_SESSION_STORAGE_MODULE"] = str(Path(workers["session-storage"]).resolve())
         if env.get("PROTEUS_TEST_REFERENCE_MODULE"):
             path = Path(env["PROTEUS_TEST_REFERENCE_MODULE"]).resolve()
             if not path.is_file():
                 raise SystemExit(f"Missing process fixture: {path}")
             env["PROTEUS_TEST_REFERENCE_MODULE"] = str(path)
         elif selected_test != "storage_launch":
-            env["PROTEUS_TEST_REFERENCE_MODULE"] = build(env=env)
+            env["PROTEUS_TEST_REFERENCE_MODULE"] = build(env=env, modules=source)
+            if source is not None:
+                check_pin(source, pin)
     prepared = time.monotonic()
     print(f"Preparation: {prepared-start:.2f}s", file=sys.stderr, flush=True)
     command = ["cargo", "test"]

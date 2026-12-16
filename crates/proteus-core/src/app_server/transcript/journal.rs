@@ -497,10 +497,10 @@ impl TranscriptProjectionState {
             return;
         }
         if let [part] = message.parts.as_mut_slice()
-            && matches!(part.payload, ContentPart::Text { .. })
+            && let ContentPart::Text { text } = &mut part.payload
             && !(hide_compactor_parts && part.provenance == PartProvenance::Compactor)
         {
-            if let Some(text) = self.take_staged_text(part) {
+            if let Some(text) = self.take_staged_text_value(part.part_id, part.scope, text) {
                 let timestamp_ms = self.timestamps.message(message);
                 self.transcript
                     .push(super::content_row(message, text, timestamp_ms));
@@ -523,18 +523,11 @@ impl TranscriptProjectionState {
         scope: PartScope,
         text: &mut String,
     ) -> Option<String> {
-        if !self.seen_parts.insert(part_id)
-            || scope != PartScope::Conversation
-            || text.trim().is_empty()
-        {
-            return None;
-        }
-        // A row can outlive the scan. Do not retain donor spare capacity.
-        Some(if text.len() == text.capacity() {
-            std::mem::take(text)
+        if self.seen_parts.insert(part_id) && scope == PartScope::Conversation {
+            super::take_visible_text(text)
         } else {
-            text.as_str().to_owned()
-        })
+            None
+        }
     }
 
     fn append_message(&mut self, message: &CanonicalMessage, hide_compactor_parts: bool) {

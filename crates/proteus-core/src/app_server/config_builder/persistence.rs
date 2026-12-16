@@ -52,12 +52,6 @@ struct ModuleConfigToml<'a> {
     module_config: &'a BTreeMap<String, BTreeMap<String, Value>>,
 }
 
-pub(super) fn validate_module_config_toml(
-    module_config: &BTreeMap<String, BTreeMap<String, Value>>,
-) -> Result<()> {
-    module_config_toml_document(module_config).map(|_| ())
-}
-
 fn module_config_toml_document(
     module_config: &BTreeMap<String, BTreeMap<String, Value>>,
 ) -> Result<toml_edit::DocumentMut> {
@@ -85,22 +79,47 @@ pub(super) async fn persist_config_builder(path: &Path, config: &AppConfig) -> R
         && source_baseline(path)
             .await?
             .is_some_and(|old| old.module_config.get("model") == config.module_config.get("model"));
-    persist_config_builder_with_components(
+    prepare_profile_write(
         path,
         config,
         &BTreeSet::new(),
         Some(&config.providers),
         keep.then_some(&[]),
-    )
+    )?
     .await
 }
 
-pub(super) async fn persist_config_builder_with_components(
+/// Validate the format before building workers, but defer every filesystem
+/// mutation to the publication callback. Keep the checked TOML paired with
+/// its input; there is no second serialization or parse during commit.
+pub(super) fn prepare_profile_write(
     path: &Path,
     config: &AppConfig,
     component_ids: &BTreeSet<String>,
     inline_presets: Option<&Presets>,
     model_delta: Option<&[String]>,
+) -> Result<impl Future<Output = Result<()>>> {
+    let toml = match crate::core::physical_config_path(path).extension() {
+        Some(ext) if ext == "json" => None,
+        _ => Some(module_config_toml_document(&config.module_config)?),
+    };
+    Ok(write_profile(
+        path,
+        config,
+        component_ids,
+        inline_presets,
+        model_delta,
+        toml,
+    ))
+}
+
+async fn write_profile(
+    path: &Path,
+    config: &AppConfig,
+    component_ids: &BTreeSet<String>,
+    inline_presets: Option<&Presets>,
+    model_delta: Option<&[String]>,
+    toml: Option<toml_edit::DocumentMut>,
 ) -> Result<()> {
     let selection = crate::core::config_selection(path)?;
     let model_delta = model_delta.filter(|_| !selection.is_empty());
@@ -116,12 +135,9 @@ pub(super) async fn persist_config_builder_with_components(
         tokio::fs::create_dir_all(parent).await?;
     }
 
-    if physical
-        .extension()
-        .is_some_and(|extension| extension == "json")
-    {
+    let Some(module_config_doc) = toml else {
         return persist_json_profile(path, config, component_ids, presets, model_delta).await;
-    }
+    };
 
     let missing = !tokio::fs::try_exists(&physical).await?;
     let overlay = physical.file_name().and_then(|name| name.to_str())
@@ -138,36 +154,74 @@ pub(super) async fn persist_config_builder_with_components(
     if let Some(version) = doc.get("schema_version") {
         AppConfig::check_profile_version(&physical, version.as_integer())?;
     }
-    let mut outer = None;
-    if !selection.is_empty() {
-        let selected = super::inline_source::take_selected_toml_document(&mut doc, &selection)?;
-        outer = Some(doc);
-        doc = selected;
-    }
-
     let baseline = source_baseline(path).await?;
     let model_changes = model_source_changes(config, baseline.as_ref(), presets);
-    if model_changes.choice
-        && doc.get("model").is_none()
-        && doc.get("active_provider").is_none()
-        && let Some(outer) = &mut outer
-    {
-        super::inline_source::remove_selected_role_model(outer, &selection)?;
+    let inherited_choice = AppConfig::inherited_model_choice_key(path)?;
+    super::inline_source::edit_toml_document(
+        &mut doc,
+        &selection,
+        model_changes.choice,
+        |target| {
+            project_toml_fields(
+                target,
+                config,
+                baseline.as_ref(),
+                model_changes,
+                inherited_choice,
+                model_delta,
+                component_ids,
+                module_config_doc,
+                !selection.is_empty(),
+                missing && overlay,
+            )
+        },
+    )?;
+    let mut rendered = doc.to_string();
+    if !doc.contains_key("schema_version") {
+        // A root key must precede any table. Preserve the user's file header.
+        let offset = rendered
+            .split_inclusive('\n')
+            .take_while(|line| {
+                line.ends_with('\n')
+                    && (line.trim().is_empty() || line.trim_start().starts_with('#'))
+            })
+            .map(str::len)
+            .sum();
+        rendered.insert_str(
+            offset,
+            &format!("schema_version = {}\n", AppConfig::PROFILE_SCHEMA_VERSION),
+        );
     }
+    atomic_write(&physical, rendered.as_bytes()).await?;
+    Ok(())
+}
+
+/// Write managed settings directly into the selected table; only the outer
+/// document owns its header, compatibility marker, and disk transaction.
+#[allow(clippy::too_many_arguments)]
+fn project_toml_fields(
+    doc: &mut toml_edit::Table,
+    config: &AppConfig,
+    baseline: Option<&AppConfig>,
+    model_changes: ModelSourceChanges<'_>,
+    inherited_choice: Option<&str>,
+    model_delta: Option<&[String]>,
+    component_ids: &BTreeSet<String>,
+    mut module_config_doc: toml_edit::DocumentMut,
+    inline: bool,
+    new_overlay: bool,
+) -> Result<()> {
     persist_toml_model_source(
-        &mut doc,
+        doc,
         config,
-        baseline.as_ref(),
+        baseline,
         model_changes,
-        !selection.is_empty(),
-        AppConfig::inherited_model_choice_key(path)?,
+        inline,
+        inherited_choice,
     )?;
-    super::models::toml_roles(
-        &mut doc,
-        super::models::changed_roles(config, baseline.as_ref()),
-    )?;
-    super::behaviors::toml(&mut doc, &config.modes, baseline.as_ref().map(|b| &b.modes))?;
-    toml_fields::ensure_table_shape(&mut doc, "permissions");
+    super::models::toml_roles(doc, super::models::changed_roles(config, baseline))?;
+    super::behaviors::toml(doc, &config.modes, baseline.map(|b| &b.modes))?;
+    toml_fields::ensure_table_shape(doc, "permissions");
     doc["permissions"]["mode"] = toml_edit::value(permission_mode_str(config.permissions.mode));
 
     // Keep authored filters in their original table. Copying resolved
@@ -180,7 +234,7 @@ pub(super) async fn persist_config_builder_with_components(
         _ => doc["modules"] = toml_edit::table(),
     }
     // Only a new directory overlay must take ownership of the merged map.
-    if missing && overlay {
+    if new_overlay {
         let filters = toml::to_string_pretty(&config.modules.hook_events)?
             .parse::<toml_edit::DocumentMut>()?
             .into_table();
@@ -204,10 +258,9 @@ pub(super) async fn persist_config_builder_with_components(
         doc["disabled_components"] = value["disabled_components"].clone();
     }
 
-    toml_fields::ensure_table_shape(&mut doc, "agent_control");
+    toml_fields::ensure_table_shape(doc, "agent_control");
     doc["agent_control"]["surface"] = toml_edit::value(config.agent_control.surface.as_str());
 
-    let mut module_config_doc = module_config_toml_document(&config.module_config)?;
     if let Some(ids) = model_delta {
         let settings = module_config_doc["module_config"]
             .as_table_like_mut()
@@ -242,7 +295,7 @@ pub(super) async fn persist_config_builder_with_components(
         .remove("module_config")
         .unwrap_or_else(toml_edit::table);
 
-    toml_fields::ensure_table_shape(&mut doc, "tools");
+    toml_fields::ensure_table_shape(doc, "tools");
     doc["tools"]["enabled"] = toml_fields::string_array(&config.tools.enabled);
 
     #[derive(serde::Serialize)]
@@ -309,29 +362,6 @@ pub(super) async fn persist_config_builder_with_components(
             }
         }
     }
-    let doc = if let Some(mut source) = outer {
-        super::inline_source::replace_selected_toml_document(&mut source, &selection, doc)?;
-        source
-    } else {
-        doc
-    };
-    let mut rendered = doc.to_string();
-    if !doc.contains_key("schema_version") {
-        // A root key must precede any table. Preserve the user's file header.
-        let offset = rendered
-            .split_inclusive('\n')
-            .take_while(|line| {
-                line.ends_with('\n')
-                    && (line.trim().is_empty() || line.trim_start().starts_with('#'))
-            })
-            .map(str::len)
-            .sum();
-        rendered.insert_str(
-            offset,
-            &format!("schema_version = {}\n", AppConfig::PROFILE_SCHEMA_VERSION),
-        );
-    }
-    atomic_write(&physical, rendered.as_bytes()).await?;
     Ok(())
 }
 
@@ -356,16 +386,17 @@ async fn persist_json_profile(
     presets: Option<&Presets>,
     model_delta: Option<&[String]>,
 ) -> Result<()> {
+    use serde_json::to_value;
+
     let selection = crate::core::config_selection(path)?;
     let physical = crate::core::physical_config_path(path);
-    let mut next = serde_json::to_value(config)?;
     let mut document: Value = match tokio::fs::read(&physical).await {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .with_context(|| format!("failed to parse config JSON at {}", path.display()))?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             anyhow::ensure!(selection.is_empty(), "inline-agent source is unavailable");
             super::inline_source::ensure_bootstrap_has_no_inline_references(config)?;
-            serde_json::to_value(initial_profile_source(config))?
+            to_value(initial_profile_source(config))?
         }
         Err(error) => return Err(error.into()),
     };
@@ -407,8 +438,13 @@ async fn persist_json_profile(
         super::models::changed_roles(config, baseline.as_ref()),
     )?;
     super::behaviors::json(root, &config.modes, baseline.as_ref().map(|b| &b.modes))?;
+    // Only the bootstrap above owns the whole document. On an edit, project
+    // managed fields directly; never rebuild resolved roles, the full model
+    // catalogue, instruction bodies or unrelated components just to discard them.
+    let mut module_config = to_value(&config.module_config)?;
+    let mut modules = to_value(&config.modules)?;
     if let Some(ids) = model_delta {
-        let settings = next["module_config"]
+        let settings = module_config
             .as_object_mut()
             .context("module_config must be an object")?;
         let mut local = root
@@ -436,7 +472,7 @@ async fn persist_json_profile(
             .get("include")
             .is_some_and(|v| v.as_array().is_none_or(|paths| !paths.is_empty()))
     {
-        let modules = next["modules"]
+        let modules = modules
             .as_object_mut()
             .context("modules must be an object")?;
         if let Some(local) = root
@@ -448,36 +484,30 @@ async fn persist_json_profile(
             modules.retain(|key, _| key != "hook_events");
         }
     }
-    for key in ["modules", "module_config", "addons"] {
-        let value = next.get_mut(key).map(Value::take).unwrap_or(Value::Null);
-        root.insert(key.into(), value);
-    }
-    for (section, keys) in [
-        ("permissions", &["mode"][..]),
-        ("agent_control", &["surface"][..]),
-        ("tools", &["enabled", "mcp_servers"][..]),
+    root.insert("modules".into(), modules);
+    root.insert("module_config".into(), module_config);
+    root.insert("addons".into(), to_value(&config.addons)?);
+    for (section, key, value) in [
+        ("permissions", "mode", to_value(config.permissions.mode)?),
+        (
+            "agent_control",
+            "surface",
+            to_value(config.agent_control.surface)?,
+        ),
+        ("tools", "enabled", to_value(&config.tools.enabled)?),
+        ("tools", "mcp_servers", to_value(&config.tools.mcp_servers)?),
     ] {
-        let section_value = json_child(root, section)
-            .with_context(|| format!("config JSON {section} must be an object"))?;
-        for key in keys {
-            let value = next
-                .get_mut(section)
-                .and_then(|section| section.get_mut(*key))
-                .map(Value::take)
-                .unwrap_or(Value::Null);
-            section_value.insert((*key).into(), value);
-        }
+        json_child(root, section)
+            .with_context(|| format!("config JSON {section} must be an object"))?
+            .insert(key.into(), value);
     }
     if !component_ids.is_empty() {
         let components =
             json_child(root, "components").context("config JSON components must be an object")?;
         for id in component_ids {
-            match next
-                .get_mut("components")
-                .and_then(|value| value.get_mut(id))
-            {
+            match config.components.get(id) {
                 Some(component) => {
-                    components.insert(id.clone(), component.take());
+                    components.insert(id.clone(), to_value(component)?);
                 }
                 None => {
                     components.remove(id);
@@ -591,7 +621,7 @@ fn model_source_keys<'a>(
 }
 
 fn persist_toml_model_source(
-    document: &mut toml_edit::DocumentMut,
+    document: &mut toml_edit::Table,
     config: &AppConfig,
     baseline: Option<&AppConfig>,
     changes: ModelSourceChanges<'_>,

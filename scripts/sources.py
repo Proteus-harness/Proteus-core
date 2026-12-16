@@ -57,20 +57,35 @@ def _first_checkout(destination, spec):
 
 
 def resolve(name):
+    return select_source(name)[0]
+
+
+def select_source(name):
+    """Choose one path, retaining the required revision for managed checkouts."""
     spec = json.loads((ROOT / "repositories.json").read_text())[name]
     override = os.environ.get(spec["env"])
     if override:
         path = Path(override).expanduser().resolve()
         if not (path / spec["marker"]).is_file():
             raise SystemExit(f"Invalid {spec['env']}: {path}")
-        return path
+        return path, None
     local = (ROOT / spec["local"]).resolve()
     if (local / spec["marker"]).is_file():
-        return local
+        return local, None
     path = ROOT / "target/sources" / name
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         _update_checkout(path, spec)
     else:
         _first_checkout(path, spec)
-    return path
+    return path, spec["rev"]
+
+
+def check_pin(path, revision):
+    """Never mix managed checkouts or reset another build's changes mid-run."""
+    if revision is None:
+        return  # Explicit and sibling worktrees are development inputs.
+    current = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=path, text=True).strip()
+    if current != revision or subprocess.run(
+            ["git", "diff", "--quiet", "--no-ext-diff", "HEAD", "--"], cwd=path).returncode:
+        raise SystemExit(f"Managed fixture source changed: {path}; expected clean {revision}")

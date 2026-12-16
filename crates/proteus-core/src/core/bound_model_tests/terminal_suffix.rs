@@ -30,7 +30,7 @@ async fn streaming_and_terminal_tool_results_are_equally_rejected() {
                 let binding = ModelExecutionBinding::detached(ExecutionScope::fresh(
                     CancellationToken::new(),
                 ));
-                BoundModel::new(model.service.clone(), binding, 0)
+                BoundModel::new(model.adapter.clone(), binding, 0)
             };
             let failure = ModelFailure::from_error(
                 &model

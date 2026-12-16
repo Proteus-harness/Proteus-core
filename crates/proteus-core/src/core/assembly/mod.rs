@@ -164,6 +164,7 @@ impl AssemblyPlan {
             tools,
             checks,
             config,
+            authored: None,
             catalog_entries,
             active_modules,
         })
@@ -195,6 +196,14 @@ impl AssemblyPlan {
 
     pub fn config(&self) -> &AppConfig {
         &self.config
+    }
+
+    pub(crate) fn authored_config(&self) -> &Arc<AppConfig> {
+        self.authored.as_ref().unwrap_or(&self.config)
+    }
+
+    pub(in crate::core) fn bind_authored_config(&mut self, source: &Arc<AppConfig>) {
+        self.authored = (!Arc::ptr_eq(source, &self.config)).then(|| Arc::clone(source));
     }
 
     pub(crate) fn shared_config(&self) -> Arc<AppConfig> {
@@ -267,6 +276,13 @@ impl PreparedAssembly {
         Ok(Self { plan, registry })
     }
 
+    /// Keep the editor source with this exact generation, never with a
+    /// subsequent read of the app server's mutable settings.
+    pub(crate) fn with_authored_config(mut self, source: &Arc<AppConfig>) -> Self {
+        self.plan.bind_authored_config(source);
+        self
+    }
+
     pub fn plan(&self) -> &AssemblyPlan {
         &self.plan
     }
@@ -313,6 +329,27 @@ fn known_catalog_entry<'a>(
     ((entry.slot.as_str(), entry.id.as_str()) == key).then_some(entry)
 }
 
+impl AssemblyExportUse {
+    /// Profile selections outside the ordinary module and provider slots.
+    /// An explicit chain overrides OrderedMany even when this ID is absent.
+    pub(crate) fn explicit(config: &AppConfig, slot: &str, id: &str) -> Option<Self> {
+        let included = match slot {
+            "hook" => config.modules.hooks.iter().any(|name| name == id),
+            DOMAIN_OBSERVER_SLOT => config.uses_operation_export(slot, id),
+            AGENT_COORDINATION_SLOT if config.agent_control.coordinator.as_deref() == Some(id) => {
+                return Some(Self::Selected);
+            }
+            _ if config.uses_operation_export(slot, id) => return Some(Self::Selected),
+            _ => return None,
+        };
+        Some(if included {
+            Self::Included
+        } else {
+            Self::Available
+        })
+    }
+}
+
 fn build_components(
     config: &AppConfig,
     active_modules: &BTreeMap<String, String>,
@@ -344,41 +381,8 @@ fn build_components(
                             .clone_from(component_id);
                     }
                     AssemblyExportUse::Selected
-                } else if slot == "hook" {
-                    if config.modules.hooks.iter().any(|id| id == module_id) {
-                        AssemblyExportUse::Included
-                    } else {
-                        AssemblyExportUse::Available
-                    }
-                } else if slot == crate::standalone_operations::AGGREGATE_SLOT
-                    && config
-                        .app_server
-                        .standalone_operations
-                        .as_ref()
-                        .and_then(|settings| settings.aggregate.component())
-                        == Some(module_id)
-                {
-                    AssemblyExportUse::Selected
-                } else if slot == AGENT_COORDINATION_SLOT
-                    && config.agent_control.coordinator.as_deref() == Some(module_id)
-                {
-                    AssemblyExportUse::Selected
-                } else if slot == DOMAIN_OBSERVER_SLOT {
-                    if config
-                        .app_server
-                        .standalone_operations
-                        .as_ref()
-                        .is_some_and(|settings| {
-                            settings
-                                .observers
-                                .values()
-                                .any(|listeners| listeners.iter().any(|id| id == module_id))
-                        })
-                    {
-                        AssemblyExportUse::Included
-                    } else {
-                        AssemblyExportUse::Available
-                    }
+                } else if let Some(state) = AssemblyExportUse::explicit(config, slot, module_id) {
+                    state
                 } else if authority.composition
                     == crate::contracts::ProcessModuleComposition::OrderedMany
                 {

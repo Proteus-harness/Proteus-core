@@ -3,12 +3,13 @@ pub(super) use proteus_contracts::app_protocol::config::ModelOption;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
     time::Duration,
 };
 use tokio::time::{Instant, timeout_at};
 
 use crate::{
-    contracts::ModelCatalog,
+    contracts::{ModelCatalog, ModelCatalogEntry},
     core::{AppConfig, ProviderProfileConfig, RuntimeRegistry},
     domain::{ModelRef, ReasoningConfig},
 };
@@ -19,11 +20,47 @@ pub(super) struct SelectionSummary {
     pub error: Option<String>,
 }
 
+impl SelectionSummary {
+    /// Project the active descriptor, not every provider listed in a menu.
+    /// The bound process has already described this model when loading its
+    /// hosted tools. A catalogue or a preset cannot grant a capability that
+    /// RequestShaper will remove. Only edit the presentation snapshot.
+    pub(super) fn project_active_reasoning(
+        &mut self,
+        registry: &RuntimeRegistry,
+        active: Option<&ModelRef>,
+        reasoning: &mut ReasoningConfig,
+    ) {
+        let Some(active) = active else { return };
+        if !matches!(registry.model_capabilities(active), Ok(Some(caps)) if !caps.supports_reasoning_config)
+        {
+            return;
+        }
+
+        *reasoning = ReasoningConfig::default();
+        self.efforts.clear();
+        if let Some(row) = self
+            .models
+            .iter_mut()
+            .find(|row| row.provider == active.provider && row.name == active.model)
+        {
+            row.reasoning_efforts.clear();
+            row.default_reasoning_effort = None;
+        }
+    }
+}
+
 const INACTIVE_CATALOG_LIMIT: Duration = Duration::from_secs(6);
 const INACTIVE_CATALOG_CONCURRENCY: usize = 4;
 
-fn discovered_options(provider: &str, catalog: ModelCatalog) -> impl Iterator<Item = ModelOption> {
-    catalog.models.into_iter().map(move |model| ModelOption {
+// Shared readers project directly into their final rows; a private catalogue
+// can still transfer its strings without cloning any entry.
+fn append_discovered_options(
+    options: &mut Vec<ModelOption>,
+    provider: &str,
+    catalog: Arc<ModelCatalog>,
+) {
+    let project = |model: ModelCatalogEntry| ModelOption {
         provider: provider.to_owned(),
         name: model.id,
         label: model.display_name,
@@ -31,7 +68,11 @@ fn discovered_options(provider: &str, catalog: ModelCatalog) -> impl Iterator<It
         hidden: model.hidden,
         reasoning_efforts: model.reasoning_efforts,
         default_reasoning_effort: model.default_reasoning_effort,
-    })
+    };
+    match Arc::try_unwrap(catalog) {
+        Ok(catalog) => options.extend(catalog.models.into_iter().map(project)),
+        Err(catalog) => options.extend(catalog.models.iter().cloned().map(project)),
+    }
 }
 
 fn configured_option(provider: &str, model: &str) -> ModelOption {
@@ -76,7 +117,7 @@ pub(super) async fn inactive_model_options(
             {
                 catalog
             } else {
-                registry.last_model_catalog(provider)
+                registry.last_shared_model_catalog(provider)
             };
         });
     }
@@ -86,7 +127,7 @@ pub(super) async fn inactive_model_options(
 
 pub(super) fn cached_inactive_model_options(
     groups: ConfiguredModelGroups<'_>,
-    mut last_catalog: impl FnMut(&str) -> Option<ModelCatalog>,
+    mut last_catalog: impl FnMut(&str) -> Option<Arc<ModelCatalog>>,
 ) -> Vec<ModelOption> {
     resolved_inactive_options(
         groups
@@ -97,12 +138,12 @@ pub(super) fn cached_inactive_model_options(
 
 // An empty catalog is authoritative. Only an absent catalog falls back to configured models.
 fn resolved_inactive_options<'a>(
-    groups: impl IntoIterator<Item = (&'a str, Vec<&'a str>, Option<ModelCatalog>)>,
+    groups: impl IntoIterator<Item = (&'a str, Vec<&'a str>, Option<Arc<ModelCatalog>>)>,
 ) -> Vec<ModelOption> {
     let mut options = Vec::new();
     for (provider, models, catalog) in groups {
         match catalog {
-            Some(catalog) => options.extend(discovered_options(provider, catalog)),
+            Some(catalog) => append_discovered_options(&mut options, provider, catalog),
             None => options.extend(
                 models
                     .into_iter()
@@ -117,7 +158,7 @@ pub(super) fn selection_summary(
     config: &AppConfig,
     active: &Option<ModelRef>,
     reasoning: &ReasoningConfig,
-    catalog: anyhow::Result<Option<ModelCatalog>>,
+    catalog: anyhow::Result<Option<Arc<ModelCatalog>>>,
 ) -> SelectionSummary {
     let Some(active) = active else {
         return SelectionSummary {
@@ -127,16 +168,21 @@ pub(super) fn selection_summary(
         };
     };
     match catalog {
-        Ok(Some(catalog)) => SelectionSummary {
-            efforts: catalog
+        Ok(Some(catalog)) => {
+            let efforts = catalog
                 .models
                 .iter()
                 .find(|model| model.id == active.model)
                 .map(|model| model.reasoning_efforts.clone())
-                .unwrap_or_default(),
-            models: discovered_options(&active.provider, catalog).collect(),
-            error: None,
-        },
+                .unwrap_or_default();
+            let mut models = Vec::with_capacity(catalog.models.len());
+            append_discovered_options(&mut models, &active.provider, catalog);
+            SelectionSummary {
+                models,
+                efforts,
+                error: None,
+            }
+        }
         Ok(None) => configured_selection(config, active, reasoning),
         Err(error) => SelectionSummary {
             models: Vec::new(),
@@ -360,7 +406,7 @@ mod tests {
             &config,
             &active,
             &reasoning,
-            Ok(Some(ModelCatalog { models: vec![] })),
+            Ok(Some(Arc::new(ModelCatalog { models: vec![] }))),
         );
         assert!(empty.models.is_empty() && empty.efforts.is_empty() && empty.error.is_none());
     }

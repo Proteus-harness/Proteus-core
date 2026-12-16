@@ -75,15 +75,6 @@ impl ConfigInputs {
             .as_ref()
             .is_some_and(|files| files.iter().all(|(path, stamp)| read(path) == *stamp))
     }
-
-    pub(crate) fn observe_plugins(&mut self, config: &crate::domain::AddonConfig, cwd: &Path) {
-        for plugin in &config.plugins {
-            let root = super::expand_user_path_from(Some(cwd), plugin.path.as_path());
-            self.observe(&root);
-            self.observe(&root.join("plugin.json"));
-            self.observe(&root.join("mcp.json"));
-        }
-    }
 }
 
 #[cfg(test)]

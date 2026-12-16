@@ -138,17 +138,10 @@ impl AppConfig {
         {
             return Ok(None);
         }
-        let base_dir = physical.parent().unwrap_or_else(|| Path::new("."));
-        let mut value = Value::Object(Map::new());
         let mut inputs = ConfigInputs::default();
-        for include in includes {
-            let included = load_config_path_value(
-                &expand_user_path_from(Some(base_dir), include),
-                &mut BTreeSet::new(),
-                &mut inputs,
-            )?;
-            merge_config_value(&mut value, included);
-        }
+        let value = merge_config_includes(&physical, includes, |path| {
+            load_config_path_value(path, &mut BTreeSet::new(), &mut inputs)
+        })?;
         // Explicit JSON null has the same unselected semantics as omission.
         Ok(
             if value.get("model").is_some_and(|value| !value.is_null()) {
@@ -223,11 +216,11 @@ impl AppConfig {
             bail!("inline agent selection requires a single config file");
         }
         let mut value = load_config_path_value(&physical, &mut BTreeSet::new(), inputs)?;
-        let mut local = if metadata.is_file() {
+        let local = if metadata.is_file() {
             let mut local = load_config_value(&physical)?;
             selected_config_value_mut(&mut local, &selection)
                 .ok()
-                .map(super::model_settings::take_local_source)
+                .map(super::model_settings::LocalSettings::capture)
         } else {
             None
         };
@@ -250,30 +243,29 @@ impl AppConfig {
             };
             let source = Self::model_edit_target(&mut value, &selection, edits.selected.is_some())?;
             let ownership = super::ModelSourceMetadata::capture_roles(source, local.as_ref())
-                .with_catalogue(local.as_ref(), available.keys());
+                .with_catalogue(local.as_ref(), available.keys(), None);
             drop(probe);
-            ownership.apply(source, edits)?;
-            if let Some(local) = &mut local {
-                ownership.apply(local, edits)?;
-            }
+            ownership.apply(source, local.as_ref(), edits)?;
         }
-        if let Some(modes) = modes {
+        let edited_behavior = if let Some(modes) = modes {
             let source = selected_config_value_mut(&mut value, &selection)?;
             let existing = super::behavior_modes::source_modes(source)?;
+            let ownership = super::BehaviorSourceMetadata::capture(
+                local.as_ref(),
+                &existing,
+                metadata.is_file(),
+            );
             anyhow::ensure!(
-                super::BehaviorSourceMetadata::capture(
-                    local.as_ref(),
-                    &existing,
-                    metadata.is_file()
-                )
-                .writable,
+                ownership.writable,
                 "behavior modes are inherited; edit their owning source"
             );
+            // The replacement keeps this already checked ownership. The
+            // local witness is not a second editable copy of the catalogue.
             source["modes"] = serde_json::to_value(modes)?;
-            if let Some(local) = &mut local {
-                local["modes"] = serde_json::to_value(modes)?;
-            }
-        }
+            Some(ownership)
+        } else {
+            None
+        };
         let (source_choice, choice_writable) =
             super::model_settings::source_choice(&mut value, &selection)?;
         let source_models = super::ModelSourceMetadata::capture_roles(
@@ -304,12 +296,18 @@ impl AppConfig {
                 path.display()
             )
         })?;
-        config.model_source = source_models.with_catalogue(local.as_ref(), config.providers.keys());
-        config.behavior_source = super::BehaviorSourceMetadata::capture(
+        config.model_source = source_models.with_catalogue(
             local.as_ref(),
-            &config.modes,
-            metadata.is_file(),
+            config.providers.keys(),
+            edits.and_then(|edits| edits.presets.as_ref()),
         );
+        config.behavior_source = edited_behavior.unwrap_or_else(|| {
+            super::BehaviorSourceMetadata::capture(
+                local.as_ref(),
+                &config.modes,
+                metadata.is_file(),
+            )
+        });
         config.model_source.choice = Some(source_choice);
         config.model_source.resolved_choice = config.active_provider.clone();
         config.model_source.choice_writable = choice_writable;
@@ -496,15 +494,27 @@ fn merge_config_file_value(
         return Ok(value);
     }
 
+    let mut merged = merge_config_includes(path, includes, |include| {
+        load_config_path_value(include, stack, inputs)
+            .with_context(|| format!("failed to include config {}", include.display()))
+    })?;
+    merge_config_value(&mut merged, value);
+    Ok(merged)
+}
+
+// Both consumers resolve and merge the same include declarations. The caller
+// supplies its own cycle stack, source observations and error context.
+fn merge_config_includes(
+    path: &Path,
+    includes: Vec<PathBuf>,
+    mut read: impl FnMut(&Path) -> Result<Value>,
+) -> Result<Value> {
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut merged = Value::Object(Map::new());
     for include in includes {
-        let include_path = expand_user_path_from(Some(base_dir), include);
-        let include_value = load_config_path_value(&include_path, stack, inputs)
-            .with_context(|| format!("failed to include config {}", include_path.display()))?;
-        merge_config_value(&mut merged, include_value);
+        let include = expand_user_path_from(Some(base_dir), include);
+        merge_config_value(&mut merged, read(&include)?);
     }
-    merge_config_value(&mut merged, value);
     Ok(merged)
 }
 
@@ -561,14 +571,12 @@ pub(super) fn default_config_dir() -> Option<PathBuf> {
 async fn resolve_explicit_config_path(path: &Path) -> Result<PathBuf> {
     let path = expand_user_path(path);
     let selection = config_selection(&path)?;
-    let physical = physical_config_path(&path);
-    let resolved = match config_name_ref(&physical) {
-        Some(name) => {
-            let config_dir = default_config_dir();
-            resolve_config_name_path(name, config_dir.as_deref()).await?
-        }
-        None => physical,
+    let Some(name) = config_name_ref(physical_source(&path)) else {
+        // Already validated above; an explicit path needs no role re-encoding.
+        return Ok(path);
     };
+    let config_dir = default_config_dir();
+    let resolved = resolve_config_name_path(name, config_dir.as_deref()).await?;
     with_config_selection(resolved, selection)
 }
 

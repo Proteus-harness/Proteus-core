@@ -94,6 +94,35 @@ pub fn config() -> AppConfig {
     config
 }
 
+/// The stock fake is text-only. Tests of a positive effort control need
+/// a model that accepts reasoning, even when it has no discovery catalogue.
+#[allow(dead_code)]
+pub fn use_reasoning_fixture(config: &mut AppConfig) {
+    use proteus_contracts::{contracts::ProcessModelDescriptor, model_standard::ModelCapabilities};
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/process_model.py");
+    config.components.insert(
+        "test-model".into(),
+        serde_json::from_value(serde_json::json!({
+            "command": "python3", "args": ["-B", fixture],
+            "exports": {"model": {"fake": {}}}
+        }))
+        .unwrap(),
+    );
+    config.module_config.get_mut("model").unwrap().insert(
+        "fake".into(),
+        serde_json::json!({
+            "features": [],
+            "descriptor": ProcessModelDescriptor {
+                adapter_id: "reasoning-test".into(),
+                capabilities: ModelCapabilities::basic_text_and_tools()
+                    .with_streaming(true).with_reasoning_config(true),
+                hosted_tools: vec![], session_options: vec![],
+            }
+        }),
+    );
+}
+
 #[allow(dead_code)]
 pub fn add_direct_patch_tool(config: &mut AppConfig) {
     config.components.insert(

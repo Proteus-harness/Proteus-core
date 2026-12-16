@@ -9,7 +9,6 @@ use proteus_contracts::record_store::{
         ExecutionLogRead, ExecutionLogReadRequest, ExecutionLogVersion, ExecutionRow,
     },
 };
-use serde_json::json;
 
 pub(crate) struct RecordStoreClient {
     client: ProcessExportClient,
@@ -87,24 +86,14 @@ impl RecordStoreClient {
 
         // The explicit private owner selects the approved worker and root. Neither
         // an AppConfig nor an inference caller can fill these arguments.
-        let module_id = format.module_id();
-        let config: ProcessComponentConfig = serde_json::from_value(json!({
-            "command": worker,
-            "exports": { (SLOT): { (module_id): {} } }
-        }))?;
-        config.validate_for("private-test-store", "private record store")?;
-        let export = ProcessExportBinding::new(
-            SLOT,
-            module_id,
-            CONTRACT_VERSION,
-            serde_json::to_value(init)?,
+        let config = ProcessComponentLauncher::private_store_export(
+            &worker,
+            "private-test-store",
+            AUTHORITY,
+            format.module_id(),
+            init,
+            private_control.then_some(format.worker_control()),
         )?;
-        let binding = ProcessComponentBinding::new("private-test-store", [export], &[AUTHORITY])?;
-        let mut launcher = ProcessComponentLauncher::new(config, binding)?;
-        Arc::get_mut(&mut launcher)
-            .expect("new launcher")
-            .private_store_control = private_control.then_some(format.worker_control());
-        let config = launcher.export(SLOT, module_id)?;
         Ok(Self {
             client: ProcessExportClient::connect(SLOT, CONTRACT_VERSION, config, &root, 3000)?,
             execution,

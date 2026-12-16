@@ -24,7 +24,7 @@ fn rendered(active: &str, efforts: &[&str], error: bool) -> Value {
         if error {
             Err(anyhow::anyhow!("catalog unavailable"))
         } else {
-            Ok(Some(catalog))
+            Ok(Some(catalog.into()))
         },
     );
     serde_json::to_value(render(crate::app_server::session_settings::render(

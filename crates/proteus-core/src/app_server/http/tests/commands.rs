@@ -190,13 +190,11 @@ async fn request_dispatch_sets_reasoning_effort() {
     let cwd = tempfile::tempdir().expect("cwd");
     let config_dir = tempfile::tempdir().expect("config dir");
     let config_path = config_dir.path().join("config.toml");
-    let server = AgentAppServer::launch(
-        crate::test_model::config(),
-        cwd.path().to_path_buf(),
-        Some(&config_path),
-    )
-    .await
-    .expect("app server");
+    let mut config = crate::test_model::config();
+    crate::test_model::use_reasoning_fixture(&mut config);
+    let server = AgentAppServer::launch(config, cwd.path().to_path_buf(), Some(&config_path))
+        .await
+        .expect("app server");
     let (shutdown, _) = broadcast::channel(1);
     let state = HttpAppState::new(server.clone(), shutdown, test_security()).await;
 
@@ -243,13 +241,11 @@ async fn reasoning_effort_none_toggles_reasoning() {
     let cwd = tempfile::tempdir().expect("cwd");
     let config_dir = tempfile::tempdir().expect("config dir");
     let config_path = config_dir.path().join("config.toml");
-    let server = AgentAppServer::launch(
-        crate::test_model::config(),
-        cwd.path().to_path_buf(),
-        Some(&config_path),
-    )
-    .await
-    .expect("app server");
+    let mut config = crate::test_model::config();
+    crate::test_model::use_reasoning_fixture(&mut config);
+    let server = AgentAppServer::launch(config, cwd.path().to_path_buf(), Some(&config_path))
+        .await
+        .expect("app server");
     let (shutdown, _) = broadcast::channel(1);
     let state = HttpAppState::new(server.clone(), shutdown, test_security()).await;
 
@@ -307,6 +303,7 @@ async fn request_dispatch_sets_model_and_reasoning_enabled() {
     let config_dir = tempfile::tempdir().expect("config dir");
     let config_path = config_dir.path().join("config.toml");
     let mut config = crate::test_model::config();
+    crate::test_model::use_reasoning_fixture(&mut config);
     config.providers.get_mut("fake").unwrap().reasoning_efforts = vec!["high".into(), "max".into()];
     let server = AgentAppServer::launch(config, cwd.path().to_path_buf(), Some(&config_path))
         .await

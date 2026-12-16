@@ -13,8 +13,8 @@ use std::{
 use anyhow::{Result, anyhow};
 use proteus_process_host::{
     ContentLengthFraming, DEFAULT_ENV_ALLOWLIST, Framing, NewlineJsonFraming, ProcessHost,
-    ProcessSession, ProcessSpec, ProcessTransport, ProcessTransportLimits, ReceiveFrameError,
-    ReceiveLimits, SendFrameError,
+    ProcessSession, ProcessSpec, ProcessTransport, ProcessTransportLimits, ProcessWake,
+    ReceiveFrameError, ReceiveLimits, SendFrameError,
 };
 use serde_json::{Value, json};
 
@@ -1159,8 +1159,13 @@ fn write_error<F: Framing, W: Write>(
 // Exercises the actual transport/writer shutdown path, not a mirrored loop.
 // The exact load/revision race is not forced by this lifecycle regression.
 fn idle_transport_termination_joins_with_writer_clone_alive() -> Result<()> {
-    let mut transport =
-        ProcessTransport::spawn(&mock_spec("newline")?, NewlineJsonFraming::default())?;
+    let wake = ProcessWake::default();
+    let mut transport = ProcessTransport::spawn_with_wake(
+        &mock_spec("newline")?,
+        NewlineJsonFraming::default(),
+        ProcessTransportLimits::default(),
+        wake.clone(),
+    )?;
     // Keep the data/control senders connected throughout terminate's join:
     // channel disconnection must not accidentally rescue an idle writer.
     let writer = transport.frame_writer();
@@ -1170,12 +1175,18 @@ fn idle_transport_termination_joins_with_writer_clone_alive() -> Result<()> {
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let shutdown = thread::spawn(move || {
         let result = transport.terminate();
-        let _ = done_tx.send(result);
+        let revision = wake.revision();
+        drop(transport);
+        let _ = done_tx.send((result, revision, wake.revision()));
     });
-    let result = done_rx
+    let (result, before_drop, after_drop) = done_rx
         .recv_timeout(Duration::from_secs(3))
         .map_err(|error| anyhow!("idle transport shutdown did not finish: {error}"))?;
     result?;
+    assert_eq!(
+        before_drop, after_drop,
+        "already joined transport woke again"
+    );
     shutdown
         .join()
         .map_err(|_| anyhow!("idle shutdown thread panicked"))?;

@@ -30,6 +30,10 @@ pub struct AssemblyPlan {
     pub checks: Vec<AssemblyCheck>,
     #[serde(skip)]
     pub(super) config: Arc<AppConfig>,
+    // Only set for a session overlay. The config editor must not persist
+    // effective settings as if they belonged to the authored profile.
+    #[serde(skip)]
+    pub(super) authored: Option<Arc<AppConfig>>,
     #[serde(skip)]
     pub(super) catalog_entries: Vec<ModuleCatalogEntrySummary>,
     #[serde(skip)]

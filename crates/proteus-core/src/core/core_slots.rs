@@ -1,13 +1,6 @@
 use crate::domain::ModuleKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CoreSlotSelection {
-    ProviderConfig,
-    ModulesConfig,
-    OrderedModulesConfig,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CoreSlotDescriptor {
     pub kind: ModuleKind,
     pub title: &'static str,
@@ -15,7 +8,6 @@ pub(crate) struct CoreSlotDescriptor {
     pub category: &'static str,
     pub order: u32,
     pub required: bool,
-    pub selection: CoreSlotSelection,
 }
 
 pub(crate) const CORE_SLOT_DESCRIPTORS: [CoreSlotDescriptor; 6] = [
@@ -26,7 +18,6 @@ pub(crate) const CORE_SLOT_DESCRIPTORS: [CoreSlotDescriptor; 6] = [
         category: "persistence",
         order: 7,
         required: false,
-        selection: CoreSlotSelection::ModulesConfig,
     },
     CoreSlotDescriptor {
         kind: ModuleKind::Hook,
@@ -35,7 +26,6 @@ pub(crate) const CORE_SLOT_DESCRIPTORS: [CoreSlotDescriptor; 6] = [
         category: "pipeline",
         order: 6,
         required: false,
-        selection: CoreSlotSelection::OrderedModulesConfig,
     },
     CoreSlotDescriptor {
         kind: ModuleKind::Workflow,
@@ -44,7 +34,6 @@ pub(crate) const CORE_SLOT_DESCRIPTORS: [CoreSlotDescriptor; 6] = [
         category: "orchestrator",
         order: 0,
         required: true,
-        selection: CoreSlotSelection::ModulesConfig,
     },
     CoreSlotDescriptor {
         kind: ModuleKind::Context,
@@ -53,7 +42,6 @@ pub(crate) const CORE_SLOT_DESCRIPTORS: [CoreSlotDescriptor; 6] = [
         category: "pipeline",
         order: 1,
         required: true,
-        selection: CoreSlotSelection::ModulesConfig,
     },
     CoreSlotDescriptor {
         kind: ModuleKind::Model,
@@ -62,7 +50,6 @@ pub(crate) const CORE_SLOT_DESCRIPTORS: [CoreSlotDescriptor; 6] = [
         category: "pipeline",
         order: 4,
         required: false,
-        selection: CoreSlotSelection::ProviderConfig,
     },
     CoreSlotDescriptor {
         kind: ModuleKind::Policy,
@@ -71,7 +58,6 @@ pub(crate) const CORE_SLOT_DESCRIPTORS: [CoreSlotDescriptor; 6] = [
         category: "pipeline",
         order: 5,
         required: true,
-        selection: CoreSlotSelection::ModulesConfig,
     },
 ];
 

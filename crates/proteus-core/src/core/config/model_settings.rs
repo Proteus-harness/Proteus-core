@@ -2,6 +2,7 @@
 //! from their resolved values. Runtime configurations retain no source document.
 use super::*;
 use serde_json::{Map, Value};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Default)]
 pub struct ModelSourceMetadata {
@@ -22,10 +23,21 @@ pub struct SourceModelRole {
     pub(crate) child_choice: bool,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum RoleTargetError {
     MissingRole,
     MissingConfig,
     NotAnObject,
+}
+
+impl RoleTargetError {
+    fn preview_error(self) -> anyhow::Error {
+        anyhow::Error::msg(match self {
+            Self::MissingRole => "model role source is unavailable",
+            Self::MissingConfig => "inline config is unavailable",
+            Self::NotAnObject => "model role must be an object",
+        })
+    }
 }
 
 impl SourceModelRole {
@@ -69,6 +81,13 @@ pub(crate) struct ModelSourceEdits {
     pub roles: BTreeMap<String, Option<String>>,
 }
 
+fn profile_model_choice(source: &Value) -> Option<&Value> {
+    source
+        .get("model")
+        .or_else(|| source.get("active_provider"))
+        .filter(|v| !v.is_null())
+}
+
 fn catalogue(source: &Value) -> Option<&Map<String, Value>> {
     source
         .get("models")
@@ -76,37 +95,126 @@ fn catalogue(source: &Value) -> Option<&Map<String, Value>> {
         .and_then(Value::as_object)
 }
 
-fn owns_catalogue<'a>(source: &Value, aliases: impl ExactSizeIterator<Item = &'a String>) -> bool {
-    if source.get("include").is_some() {
-        return false;
+// The second observation of the physical profile is ownership evidence,
+// not another document to edit. Keep no model bodies or selected aliases.
+pub(super) struct LocalSettings {
+    pub(super) includes: bool,
+    pub(super) modes: Option<Value>,
+    catalogue: Option<BTreeSet<String>>,
+    legacy_key_shadowed: bool,
+    roles: BTreeMap<String, Result<(), RoleTargetError>>,
+}
+
+fn valid_target(provider: Option<&str>, model: Option<&str>) -> bool {
+    [provider, model]
+        .into_iter()
+        .all(|value| value.is_some_and(|value| !value.trim().is_empty()))
+}
+
+impl LocalSettings {
+    pub(super) fn capture(source: &mut Value) -> Self {
+        let models = source.get("models").and_then(Value::as_object);
+        let providers = source.get("providers").and_then(Value::as_object);
+        let catalogue = models
+            .or(providers)
+            .into_iter()
+            .flatten()
+            .map(|(name, row)| {
+                valid_target(
+                    row.get("provider").and_then(Value::as_str),
+                    row.get("model").and_then(Value::as_str),
+                )
+                .then(|| name.clone())
+            })
+            .collect();
+        let legacy_key_shadowed = models.is_some() && providers.is_some();
+        let mut roles = BTreeMap::new();
+        for role in source_roles(source).into_iter().flatten() {
+            if let Some(name) = role.get("name").and_then(Value::as_str) {
+                roles
+                    .entry(name.to_owned())
+                    .or_insert_with(|| match role.get("config") {
+                        None => Err(RoleTargetError::MissingConfig),
+                        Some(config) if config.is_object() => Ok(()),
+                        Some(_) => Err(RoleTargetError::NotAnObject),
+                    });
+            }
+        }
+        Self {
+            includes: source.get("include").is_some(),
+            modes: source.get_mut("modes").map(Value::take),
+            catalogue,
+            legacy_key_shadowed,
+            roles,
+        }
     }
-    let Some(entries) = catalogue(source) else {
-        return aliases.len() == 0;
-    };
-    if entries.len() != aliases.len() {
-        return false;
-    }
-    entries
-        .iter()
-        .zip(aliases)
-        .all(|((name, entry), expected)| {
-            // Sorted maps agree in lockstep. In insertion-ordered JSON a key may
-            // occur at another position; every resolved alias must still be local.
-            (name == expected || entries.contains_key(expected))
-                && ["provider", "model"].into_iter().all(|key| {
-                    entry
-                        .get(key)
-                        .and_then(Value::as_str)
-                        .is_some_and(|value| !value.trim().is_empty())
-                })
+
+    fn owns_catalogue<'a>(
+        &self,
+        aliases: impl ExactSizeIterator<Item = &'a String>,
+        replacement: Option<&BTreeMap<String, ProviderProfileConfig>>,
+    ) -> bool {
+        if self.includes {
+            return false;
+        }
+        // Replacement writes providers if present, but ownership still
+        // reads models first when the two keys coexist.
+        if let Some(presets) = replacement.filter(|_| !self.legacy_key_shadowed) {
+            return aliases.len() == presets.len()
+                && aliases.into_iter().all(|alias| {
+                    presets.get(alias).is_some_and(|model| {
+                        valid_target(Some(&model.provider), Some(&model.model))
+                    })
+                });
+        }
+        self.catalogue.as_ref().is_some_and(|keys| {
+            keys.len() == aliases.len() && aliases.into_iter().all(|alias| keys.contains(alias))
         })
+    }
+
+    fn child_target_error(&self, name: &str) -> Option<RoleTargetError> {
+        self.roles
+            .get(name)
+            .copied()
+            .unwrap_or(Err(RoleTargetError::MissingRole))
+            .err()
+    }
+}
+
+// A role name selects its first declaration. Keep source order intact and
+// borrow names only for this operation, without a permanent second catalogue.
+fn role_lookup<'a, T>(
+    rows: &'a [T],
+    lookups: usize,
+    name: impl Fn(&'a T) -> Option<&'a str>,
+) -> impl Fn(&str) -> Option<&'a T> {
+    // Single edits and the stock one/two-role profiles need no index.
+    let index = (lookups > 1 && rows.len() > 2).then(|| {
+        let mut first = BTreeMap::new();
+        for row in rows {
+            if let Some(name) = name(row) {
+                first.entry(name).or_insert(row);
+            }
+        }
+        first
+    });
+    move |wanted| match &index {
+        Some(first) => first.get(wanted).copied(),
+        None => rows.iter().find(|row| name(row) == Some(wanted)),
+    }
 }
 
 impl ModelSourceMetadata {
+    pub(crate) fn role_lookup<'a>(
+        &'a self,
+        lookups: usize,
+    ) -> impl Fn(&str) -> Option<&'a SourceModelRole> {
+        role_lookup(&self.roles, lookups, |role| Some(&role.name))
+    }
+
     /// Capture the spelling, owner and write target before normalization
     /// resolves aliases and replaces inline configurations with references.
-    pub(super) fn capture_roles(merged: &Value, local: Option<&Value>) -> Self {
-        let local_roles = local.and_then(source_roles);
+    pub(super) fn capture_roles(merged: &Value, local: Option<&LocalSettings>) -> Self {
         let roles = source_roles(merged)
             .into_iter()
             .flatten()
@@ -116,18 +224,12 @@ impl ModelSourceMetadata {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
-                let owned = local_roles.is_some_and(|roles| {
-                    roles.iter().any(|local| {
-                        local.get("name").and_then(Value::as_str) == Some(name.as_str())
-                    })
-                });
+                let owned = local.is_some_and(|local| local.roles.contains_key(&name));
                 let child = role.get("config").filter(|v| v.is_object());
                 let external = child.is_none();
                 let own_catalogue = child.and_then(catalogue).is_some();
                 let role_choice = role.get("model").filter(|v| !v.is_null());
-                let child_choice = child
-                    .and_then(|v| v.get("model").or_else(|| v.get("active_provider")))
-                    .filter(|v| !v.is_null());
+                let child_choice = child.and_then(profile_model_choice);
                 let choice = role_choice.or(child_choice);
                 let complex = choice.is_some_and(|v| !v.is_string());
                 let editable = owned && !external && !own_catalogue && !complex;
@@ -166,14 +268,21 @@ impl ModelSourceMetadata {
     /// Only the resolved alias set tells us whether the local file owns it all.
     pub(super) fn with_catalogue<'a>(
         mut self,
-        local: Option<&Value>,
+        local: Option<&LocalSettings>,
         aliases: impl ExactSizeIterator<Item = &'a String>,
+        replacement: Option<&BTreeMap<String, ProviderProfileConfig>>,
     ) -> Self {
-        self.catalogue_writable = local.is_some_and(|source| owns_catalogue(source, aliases));
+        self.catalogue_writable =
+            local.is_some_and(|source| source.owns_catalogue(aliases, replacement));
         self
     }
 
-    pub(crate) fn apply(&self, source: &mut Value, edits: &ModelSourceEdits) -> Result<()> {
+    pub(super) fn apply(
+        &self,
+        source: &mut Value,
+        local: Option<&LocalSettings>,
+        edits: &ModelSourceEdits,
+    ) -> Result<()> {
         let object = source.as_object_mut().context("config must be an object")?;
         if let Some(presets) = &edits.presets {
             anyhow::ensure!(
@@ -201,25 +310,25 @@ impl ModelSourceMetadata {
                 object.remove("active_provider");
             }
         }
+        let role = self.role_lookup(edits.roles.len());
+        let mut local_error = None;
         for (name, choice) in &edits.roles {
-            let info = self
-                .roles
-                .iter()
-                .find(|r| &r.name == name)
-                .with_context(|| format!("unknown model role {name:?}"))?;
+            let info = role(name).with_context(|| format!("unknown model role {name:?}"))?;
             anyhow::ensure!(
                 info.editable,
                 "model role {name:?} is read-only: {}",
                 info.description
             );
             info.write_json_choice(object, choice.as_deref())
-                .map_err(|error| {
-                    anyhow::Error::msg(match error {
-                        RoleTargetError::MissingRole => "model role source is unavailable",
-                        RoleTargetError::MissingConfig => "inline config is unavailable",
-                        RoleTargetError::NotAnObject => "model role must be an object",
-                    })
-                })?;
+                .map_err(RoleTargetError::preview_error)?;
+            if info.child_choice && local_error.is_none() {
+                local_error = local.and_then(|local| local.child_target_error(name));
+            }
+        }
+        // Merged-document errors take precedence over stale local targets.
+        // An editable outer target already proves that the named local row exists.
+        if let Some(error) = local_error {
+            return Err(error.preview_error());
         }
         Ok(())
     }
@@ -255,65 +364,21 @@ fn source_roles(source: &Value) -> Option<&[Value]> {
         .map(Vec::as_slice)
 }
 
-/// Keep only the file-local evidence needed for edits. Direct roles need a
-/// name and an inline target, never a second copy of their model catalogues.
-pub(super) fn take_local_source(source: &mut Value) -> Value {
-    let mut local = Value::Object(Map::new());
-    for key in ["model", "active_provider", "include", "modes"] {
-        if let Some(value) = source.get_mut(key) {
-            local[key] = value.take();
-        }
-    }
-    for key in ["models", "providers"] {
-        if let Some(entries) = source.get_mut(key).and_then(Value::as_object_mut) {
-            for preset in entries.values_mut().filter_map(Value::as_object_mut) {
-                preset.retain(|key, _| matches!(key.as_str(), "provider" | "model"));
-            }
-            local[key] = Value::Object(std::mem::take(entries));
-        }
-    }
-    if let Some(roles) = source
-        .pointer_mut("/agent_control/roles")
-        .and_then(Value::as_array_mut)
-    {
-        for role in roles.iter_mut().filter_map(Value::as_object_mut) {
-            role.retain(|key, _| matches!(key.as_str(), "name" | "config"));
-            if let Some(child) = role.get_mut("config") {
-                *child = if child.is_object() {
-                    Value::Object(Map::new())
-                } else {
-                    Value::Null
-                };
-            }
-        }
-        local["agent_control"]["roles"] = Value::Array(std::mem::take(roles));
-    }
-    local
-}
-
 /// The selected child's omitted choice is inheritance, not its resolved boot
 /// alias. A role-level string is an exact choice; a full model object is opaque.
 pub(super) fn source_choice(
     source: &mut Value,
     selection: &[String],
 ) -> Result<(Option<String>, bool)> {
-    let declared = |profile: &Value| {
-        profile
-            .get("model")
-            .or_else(|| profile.get("active_provider"))
-            .and_then(describe)
-    };
-    fn describe(value: &Value) -> Option<(Option<String>, bool)> {
-        (!value.is_null()).then(|| (value.as_str().map(str::to_owned), value.is_string()))
-    }
-
+    let describe = |value: &Value| (value.as_str().map(str::to_owned), value.is_string());
     let choice = if let Some((name, parents)) = selection.split_last() {
         let parent = super::selected_config_value_mut(source, parents)?;
         let role = super::reference::selected_role_mut(parent, name)?;
-        declared(super::reference::inline_config_mut(role, name)?)
-            .or_else(|| role.get("model").and_then(describe))
+        profile_model_choice(super::reference::inline_config_mut(role, name)?)
+            .map(describe)
+            .or_else(|| role.get("model").filter(|v| !v.is_null()).map(describe))
     } else {
-        declared(source)
+        profile_model_choice(source).map(describe)
     };
     Ok(choice.unwrap_or((None, true)))
 }
@@ -329,18 +394,17 @@ mod view_tests {
                 {"name": "leaf", "config": {"model": "two"}}
             ]}}}
         ]}});
-        let local = take_local_source(&mut source.clone());
+        let local = LocalSettings::capture(&mut source.clone());
         let root = ModelSourceMetadata::capture_roles(&source, Some(&local));
         assert_eq!(root.roles.len(), 1);
         assert_eq!(root.roles[0].model.as_deref(), Some("one"));
         assert!(root.roles[0].editable && root.roles[0].child_choice);
-        assert_eq!(
-            local["agent_control"]["roles"][0]["config"],
-            serde_json::json!({})
-        );
+        assert!(local.roles["child"].is_ok());
+        assert!(!local.roles.contains_key("leaf"));
 
         let child = selected_config_value_mut(&mut source, &["child".into()]).unwrap();
-        let selected = ModelSourceMetadata::capture_roles(child, Some(child));
+        let local = LocalSettings::capture(&mut child.clone());
+        let selected = ModelSourceMetadata::capture_roles(child, Some(&local));
         assert_eq!(selected.roles.len(), 1);
         assert_eq!(selected.roles[0].model.as_deref(), Some("two"));
     }

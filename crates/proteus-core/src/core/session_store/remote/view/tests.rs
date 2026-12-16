@@ -756,9 +756,9 @@ fn confirmed_http_reopen_and_latest_page_do_not_open_history_snapshots() {
     let (_, view, restore) = prepared.into_display_view(full).unwrap();
     assert!(restore.is_none());
     assert_eq!(view.transcript.len(), 50);
-    assert!(cache::transcript_page(&store, None.into(), None, false).is_some());
+    assert!(cache::latest_transcript_page(&store, None.into(), false).is_some());
     assert!(cache::fresh_header(&store).is_some());
     assert_eq!(backend.0.lock().unwrap().handles, handles);
     backend.append(1);
-    assert!(cache::transcript_page(&store, None.into(), None, false).is_none());
+    assert!(cache::latest_transcript_page(&store, None.into(), false).is_none());
 }

@@ -53,9 +53,9 @@ async fn queue_edit_validates_size_without_changing_order_or_budget_on_failure()
         .unwrap();
     {
         let current = snapshots.borrow();
-        assert_eq!(prior.messages[0].1.len(), MAX_MESSAGE_BYTES);
-        assert_eq!(current.messages[0].1.as_str(), "short");
-        assert!(Arc::ptr_eq(&prior.messages[1].1, &current.messages[1].1));
+        assert_eq!(prior.rows[0].1.len(), MAX_MESSAGE_BYTES);
+        assert_eq!(current.rows[0].1.as_str(), "short");
+        assert!(Arc::ptr_eq(&prior.rows[1].1, &current.rows[1].1));
     }
     queue
         .update_pending(third.message_id, Some("longer"))
@@ -70,7 +70,7 @@ async fn queue_edit_validates_size_without_changing_order_or_budget_on_failure()
     );
     assert_eq!(snapshots.borrow().revision, 6);
     assert_eq!(
-        snapshots.borrow().messages,
+        snapshots.borrow().rows,
         vec![
             (first.message_id, Arc::new("short".into()), 0),
             (third.message_id, Arc::new("longer".into()), 1)
@@ -89,7 +89,7 @@ async fn queue_edit_validates_size_without_changing_order_or_budget_on_failure()
     assert_eq!(queue.queued_count.load(Ordering::Acquire), 1);
     assert_eq!(snapshots.borrow().revision, 7);
     assert_eq!(
-        snapshots.borrow().messages,
+        snapshots.borrow().rows,
         vec![(third.message_id, Arc::new("longer".into()), 1)]
     );
     assert!(queue.update_pending(first.message_id, None).is_err());
@@ -111,7 +111,7 @@ async fn canceled_promotion_and_tail_become_drafts_without_runtime_events() {
     queue.reserve("canceled".into()).await.unwrap();
     // Watch retains the current value even when nobody was subscribed.
     let snapshots = queue.subscribe_queue();
-    assert_eq!(snapshots.borrow().messages.len(), 2);
+    assert_eq!(snapshots.borrow().queued, 2);
     let revision = snapshots.borrow().revision;
     let RootTurnSettlement::FollowUp(next) = queue
         .settle_and_take_followup(initial.turn_id)
@@ -128,16 +128,16 @@ async fn canceled_promotion_and_tail_become_drafts_without_runtime_events() {
         queue.state.lock().unwrap().queued_bytes,
         "follow-up".len() + "canceled".len()
     );
-    assert_eq!(snapshots.borrow().messages.len(), 1);
+    assert_eq!(snapshots.borrow().queued, 1);
     assert!(snapshots.borrow().revision > revision);
     let revision = snapshots.borrow().revision;
     drop(queue.run_guard());
-    assert!(snapshots.borrow().messages.is_empty());
+    assert_eq!(snapshots.borrow().queued, 0);
     assert!(snapshots.borrow().revision > revision);
     assert_eq!(
         snapshots
             .borrow()
-            .retained
+            .rows
             .iter()
             .map(|(_, text, _)| text.as_str())
             .collect::<Vec<_>>(),
@@ -168,8 +168,9 @@ async fn retained_attachment_requires_explicit_resend_and_survives_an_interrupte
         .unwrap();
     let snapshots = queue.subscribe_queue();
     drop(queue.run_guard());
-    assert_eq!(snapshots.borrow().retained[0].0, id);
-    assert_eq!(snapshots.borrow().retained[0].2, 1);
+    assert_eq!(snapshots.borrow().queued, 0);
+    assert_eq!(snapshots.borrow().rows[0].0, id);
+    assert_eq!(snapshots.borrow().rows[0].2, 1);
     assert_eq!(queue.queued_count.load(Ordering::Acquire), 0);
 
     let UserMessageReservation::Start(unrelated) = queue.reserve("new input".into()).await.unwrap()
@@ -188,7 +189,8 @@ async fn retained_attachment_requires_explicit_resend_and_survives_an_interrupte
             .is_err()
     );
     drop(queue.run_guard());
-    assert_eq!(snapshots.borrow().retained[0].0, id);
+    assert_eq!(snapshots.borrow().queued, 0);
+    assert_eq!(snapshots.borrow().rows[0].0, id);
 
     let resend = || {
         let options = crate::domain::RunOptions {
@@ -205,13 +207,14 @@ async fn retained_attachment_requires_explicit_resend_and_survives_an_interrupte
         assert_eq!(resend.delivery, Some(SteeringDeliveryKind::FollowUp));
         assert_eq!(resend.intent.as_deref(), Some("review"));
         assert_eq!(resend.message.image_refs().collect::<Vec<_>>(), [&image]);
-        assert!(snapshots.borrow().retained.is_empty());
+        assert!(snapshots.borrow().rows.is_empty());
     };
     resend();
     drop(queue.run_guard());
-    assert_eq!(snapshots.borrow().retained[0].0, id);
+    assert_eq!(snapshots.borrow().queued, 0);
+    assert_eq!(snapshots.borrow().rows[0].0, id);
     resend();
     queue.confirm_admitted(id);
     drop(queue.run_guard());
-    assert!(snapshots.borrow().retained.is_empty());
+    assert!(snapshots.borrow().rows.is_empty());
 }

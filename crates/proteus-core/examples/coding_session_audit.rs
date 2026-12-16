@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use proteus_core::core::{
     AppConfig, SessionStore, config_store_root, configured_session_storage,
-    list_session_summaries_for_audit,
+    list_session_locations_for_audit,
 };
 use proteus_session_semantics::JournalValidationState;
 
@@ -19,14 +19,14 @@ async fn main() -> Result<()> {
     let cwd = env::current_dir()?;
     let storage = configured_session_storage(&config, &cwd)?;
     let root = config_store_root(&path);
-    let catalog = list_session_summaries_for_audit(storage.clone(), &root, None)?;
-    let [session] = catalog.as_slice() else {
+    let catalog = list_session_locations_for_audit(storage.clone(), &root, None)?;
+    let [(session_id, dir)] = catalog.as_slice() else {
         anyhow::bail!("expected one benchmark session, found {}", catalog.len());
     };
-    let store = SessionStore::open(storage, session.session_dir.clone())?;
+    let store = SessionStore::open(storage, dir.clone())?;
     ensure!(
-        store.session_id() == session.session_id
-            && store.session_dir() == session.session_dir
+        store.session_id() == *session_id
+            && store.session_dir() == dir
             && store.workspace_path()? == cwd
             && store.parent_session_id().is_none(),
         "benchmark session identity or workspace changed"

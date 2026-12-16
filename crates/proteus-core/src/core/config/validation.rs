@@ -4,9 +4,7 @@ use proteus_contracts::contracts::domain_observer::ObservationDeclaration;
 use proteus_module_protocol::{ProcessContractAuthority, UnaryProcessContract};
 use std::collections::BTreeMap;
 
-use crate::core::core_slots::{CoreSlotSelection, core_slot_descriptor_by_id};
-
-use super::AppConfig;
+use super::{AppConfig, ModulesConfig};
 
 impl AppConfig {
     /// Validate typed profile semantics without rereading sources or resolving
@@ -158,10 +156,8 @@ impl AppConfig {
                 }
                 continue;
             }
-            match core_slot_descriptor_by_id(slot) {
-                Some(descriptor) if descriptor.selection == CoreSlotSelection::ModulesConfig => {}
-                Some(_) => bail!("module_config is not supported for slot {slot:?}"),
-                None => bail!("unknown module_config slot {slot:?}"),
+            if ModulesConfig::selection_slot(slot).is_none() {
+                bail!("unknown module_config slot {slot:?}");
             }
         }
         Ok(())

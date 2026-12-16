@@ -1,28 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::core::{
-    ModuleCatalogEntrySummary,
-    core_slots::{CORE_SLOT_DESCRIPTORS, core_slot_descriptor_by_id},
-};
-use crate::domain::ModuleKind;
+use crate::core::core_slots::core_slot_descriptor_by_id;
 
 use super::SlotTopology;
 
 pub(super) fn build_slots(
-    catalog_entries: &[ModuleCatalogEntrySummary],
+    slot_ids: BTreeSet<&str>,
     active_modules: &BTreeMap<String, String>,
 ) -> Vec<SlotTopology> {
-    let mut slot_ids = CORE_SLOT_DESCRIPTORS
-        .iter()
-        .map(|descriptor| descriptor.kind.as_str())
-        .collect::<BTreeSet<_>>();
-    slot_ids.extend(
-        catalog_entries
-            .iter()
-            .filter(|entry| entry.slot != ModuleKind::Tool.as_str())
-            .map(|entry| entry.slot.as_str()),
-    );
-
     let mut slots = slot_ids
         .into_iter()
         .map(|id| {

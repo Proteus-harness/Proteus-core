@@ -35,7 +35,6 @@ mod paths;
 mod reload;
 mod residency;
 mod resume;
-pub(crate) use resume::RefreshedDisplay;
 mod reviewed_workflow;
 mod settings;
 mod steering;
@@ -120,12 +119,24 @@ pub struct RuntimeSnapshot {
     pub config_snapshot: Option<SessionConfigSnapshot>,
 }
 
+/// A mode choice may change tools and instructions even when its effective
+/// permissions match another choice. Retain its identity with that runtime.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BehaviorSelection {
+    pub(crate) selected: Option<String>,
+    pub(crate) permission_override: Option<PermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) profile_permission_default: Option<PermissionMode>,
+}
+
 #[derive(Clone)]
-struct RuntimeExecutionState {
-    runtime: Arc<RuntimeSnapshot>,
-    permission_mode: PermissionMode,
-    model_ref: Option<ModelRef>,
-    reasoning: ReasoningConfig,
+pub(crate) struct RuntimeExecutionState {
+    pub(crate) runtime: Arc<RuntimeSnapshot>,
+    pub(crate) permission_mode: PermissionMode,
+    pub(crate) model_ref: Option<ModelRef>,
+    pub(crate) reasoning: ReasoningConfig,
+    pub(crate) behavior: BehaviorSelection,
 }
 
 impl RuntimeSnapshot {
@@ -322,7 +333,7 @@ impl AgentRuntime {
         };
         super::topology::build_snapshot(
             &runtime.assembly_plan,
-            std::borrow::Cow::Owned(runtime.registry.tools.entries()),
+            super::topology::ToolRows::Live(&runtime.registry.tools),
             runtime.epoch,
             permission_mode,
             model_ref,
@@ -332,6 +343,17 @@ impl AgentRuntime {
 
     pub(crate) async fn snapshot(&self) -> Arc<RuntimeSnapshot> {
         self.services.execution_state.read().await.runtime.clone()
+    }
+
+    // Some transport tests deliberately inject invalid or stale editor
+    // input without executing a real (and correctly rejected) reload.
+    #[cfg(test)]
+    pub(crate) async fn edit_authored_for_test(&self, edit: impl FnOnce(&mut AppConfig)) {
+        let mut state = self.services.execution_state.write().await;
+        let plan = &mut Arc::make_mut(&mut state.runtime).assembly_plan;
+        let mut input = Arc::clone(plan.authored_config());
+        edit(Arc::make_mut(&mut input));
+        plan.bind_authored_config(&input);
     }
 
     pub async fn start_session(&self) -> Result<()> {

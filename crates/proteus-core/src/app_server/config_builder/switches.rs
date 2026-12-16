@@ -56,16 +56,22 @@ impl AppServerHandle {
         } else {
             let runtime = self.runtime.snapshot().await;
             let mut unbound_tools = Vec::new();
-            for (source, tool) in runtime
-                .registry
-                .tool_inventory
+            let inventory = &runtime.registry.tool_inventory;
+            let owners = inventory
+                .rows
                 .iter()
-                .chain(&runtime.registry.process_tool_specs)
-            {
+                .map(|(owner, tool)| (&tool.name, owner))
+                .chain(
+                    inventory
+                        .conflicts
+                        .iter()
+                        .map(|(name, _, other)| (name, other)),
+                );
+            for (name, source) in owners {
                 if source.process_owner().is_some_and(|o| o.component_id == id)
-                    && !config.tools.owners.contains_key(&tool.name)
+                    && !config.tools.owners.contains_key(name)
                 {
-                    unbound_tools.push(tool.name.clone());
+                    unbound_tools.push(name.clone());
                 }
             }
             unbound_tools.sort_unstable();

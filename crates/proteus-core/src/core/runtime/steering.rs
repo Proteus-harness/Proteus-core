@@ -103,6 +103,8 @@ struct QueuedUserMessage {
     message: CanonicalMessage,
     // Queue and watch share the text. Keep a String so delivery can reclaim it.
     text: Arc<String>,
+    // Editing a queued message changes only text parts, not attachments.
+    image_count: usize,
     origin: TurnId,
 }
 
@@ -209,6 +211,7 @@ impl SessionSteering {
         let message_id = message.id;
         state.queued_bytes += text.len();
         state.queued.push_back(QueuedUserMessage {
+            image_count: message.image_refs().count(),
             message,
             text: Arc::new(text.clone()),
             origin: active_turn_id,

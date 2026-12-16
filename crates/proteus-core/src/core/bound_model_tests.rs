@@ -251,7 +251,7 @@ fn response_text(response: &CanonicalModelResponse) -> &str {
     }
 }
 
-fn detached_model(service: Arc<ModelService>) -> (ExecutionScope, BoundModel) {
+fn detached_model(service: Arc<dyn Model>) -> (ExecutionScope, BoundModel) {
     let scope = ExecutionScope::fresh(CancellationToken::new());
     let model = BoundModel::new(service, ModelExecutionBinding::detached(scope.clone()), 0);
     (scope, model)
@@ -260,7 +260,7 @@ fn detached_model(service: Arc<ModelService>) -> (ExecutionScope, BoundModel) {
 #[tokio::test]
 async fn detached_bound_model_records_lifecycle_without_chat_identity() {
     let adapter = Arc::new(ImmediateAdapter::new());
-    let service = Arc::new(ModelService::new(adapter));
+    let service = adapter;
     let scope = ExecutionScope::fresh(CancellationToken::new());
     let recorder = Arc::new(CollectingExecutionRecorder::default());
     let model = BoundModel::new(
@@ -287,7 +287,7 @@ async fn detached_bound_model_records_lifecycle_without_chat_identity() {
 #[tokio::test]
 async fn request_metadata_cannot_choose_model_call_origin() {
     let adapter = Arc::new(ImmediateAdapter::new());
-    let service = Arc::new(ModelService::new(adapter));
+    let service = adapter;
     let recorder = Arc::new(CollectingExecutionRecorder::default());
     let model = BoundModel::new(
         service,
@@ -318,7 +318,7 @@ async fn request_metadata_cannot_choose_model_call_origin() {
 #[tokio::test]
 async fn reserved_turn_metadata_cannot_override_binding() {
     let adapter = Arc::new(ImmediateAdapter::new());
-    let service = Arc::new(ModelService::new(adapter.clone()));
+    let service = adapter.clone();
     let session_id = new_session_id();
     let binding = ModelExecutionBinding::for_turn(
         ExecutionScope::fresh(CancellationToken::new()),
@@ -389,7 +389,7 @@ async fn concurrent_bound_models_keep_metadata_events_and_journal_attribution_is
         provider_barrier: Arc::new(Barrier::new(2)),
         requests: Mutex::new(Vec::new()),
     });
-    let service = Arc::new(ModelService::new(adapter.clone()));
+    let service = adapter.clone();
     let model_a = BoundModel::new(
         service.clone(),
         ModelExecutionBinding::for_turn(
@@ -506,9 +506,9 @@ async fn concurrent_bound_models_keep_metadata_events_and_journal_attribution_is
 #[tokio::test]
 async fn canceling_one_bound_model_does_not_cancel_its_sibling() {
     let provider_barrier = Arc::new(Barrier::new(3));
-    let service = Arc::new(ModelService::new(Arc::new(CancellationAdapter {
+    let service = Arc::new(CancellationAdapter {
         provider_barrier: provider_barrier.clone(),
-    })));
+    });
     let (scope_a, model_a) = detached_model(service.clone());
     let (scope_b, model_b) = detached_model(service);
     let task_a = tokio::spawn(async move { model_a.complete(request("cancellation", "A")).await });
@@ -542,7 +542,7 @@ async fn auxiliary_response_is_recorded_without_agent_presentation() {
     let sink = Arc::new(CollectingSink::default());
     let recorder = Arc::new(CollectingExecutionRecorder::default());
     let model = BoundModel::new(
-        Arc::new(ModelService::new(Arc::new(ImmediateAdapter::new()))),
+        Arc::new(ImmediateAdapter::new()),
         ModelExecutionBinding::for_turn(
             scope,
             Arc::new(EventEmitter::new(sink.clone())),

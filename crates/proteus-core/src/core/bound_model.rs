@@ -22,7 +22,7 @@ use crate::{
         EventEmitter, ExecutionRecorder, ExecutionScope, Model, ModelEventStream,
         NoopExecutionRecorder,
     },
-    core::{ModelService, model_call_scope::current_model_call_origin},
+    core::{model_call_scope::current_model_call_origin, model_service::checked_estimate},
     domain::{
         EventContext, ExchangeId, ModelRef, SessionId, ThreadId, ToolSpec, TurnId, new_exchange_id,
     },
@@ -210,10 +210,10 @@ impl ModelExecutionBinding {
 
 /// A model capability bound immutably to one `ExecutionScope`.
 ///
-/// The provider service may be shared, but attribution and cancellation never
-/// live in that shared service.
+/// The provider adapter may be shared; attribution and cancellation belong
+/// to this binding.
 pub struct BoundModel {
-    service: Arc<ModelService>,
+    adapter: Arc<dyn Model>,
     binding: ModelExecutionBinding,
     model_timeout_ms: u64,
     hooks: Arc<dyn crate::contracts::ExecutionHooks>,
@@ -223,12 +223,12 @@ pub struct BoundModel {
 
 impl BoundModel {
     pub(crate) fn new(
-        service: Arc<ModelService>,
+        adapter: Arc<dyn Model>,
         binding: ModelExecutionBinding,
         model_timeout_ms: u64,
     ) -> Self {
         Self {
-            service,
+            adapter,
             binding,
             model_timeout_ms,
             hooks: Arc::new(crate::contracts::NoExecutionHooks),
@@ -297,7 +297,9 @@ impl BoundModel {
                 let failure = record_failure(&recorder, exchange_id, failure).await?;
                 return Err(anyhow::Error::new(failure));
             }
-            result = self.service.start_prepared(request) => match result {
+            // Keep invoking the adapter inside the polled branch, not while
+            // constructing select futures before checking cancellation.
+            result = async { self.adapter.stream(request).await } => match result {
                 Ok(stream) => stream,
                 Err(error) => {
                     let failure = progress.attach_to_failure(
@@ -324,15 +326,15 @@ impl BoundModel {
 #[async_trait]
 impl Model for BoundModel {
     fn id(&self) -> std::borrow::Cow<'static, str> {
-        self.service.id()
+        self.adapter.id()
     }
 
     fn capabilities(&self, model: &ModelRef) -> anyhow::Result<ModelCapabilities> {
-        self.service.capabilities(model)
+        self.adapter.capabilities(model)
     }
 
     fn provider_hosted_tools(&self, model: &ModelRef) -> anyhow::Result<Vec<ToolSpec>> {
-        self.service.provider_hosted_tools(model)
+        self.adapter.provider_hosted_tools(model)
     }
 
     async fn estimate_input(
@@ -346,7 +348,7 @@ impl Model for BoundModel {
             biased;
             _ = cancellation.cancelled() => Err(model_cancelled()),
             _ = wait_for_deadline(self.deadline()), if self.model_timeout_ms != 0 => Err(model_timeout(self.model_timeout_ms)),
-            result = self.service.estimate_input(request) => result,
+            result = checked_estimate(self.adapter.as_ref(), request) => result,
         }
     }
 

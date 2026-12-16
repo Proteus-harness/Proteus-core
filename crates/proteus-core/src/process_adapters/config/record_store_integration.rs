@@ -40,6 +40,29 @@ fn normal_catalog_and_environment_cannot_admit_private_store() {
     }
 }
 
+#[test]
+fn private_store_reports_unrepresentable_worker_before_startup() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let worker = dir.path().join(std::ffi::OsStr::from_bytes(b"worker\xff"));
+    std::fs::write(&worker, []).unwrap();
+    let root = dir.path().join("store");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let init = RecordStoreInit {
+        scope: Uuid::from_u128(1),
+        log_id: LogId::from_uuid(Uuid::from_u128(2)),
+        incarnation: Uuid::from_u128(3),
+        format: RecordStoreFormat::SqliteAggregateV1,
+        mode: RecordStoreMode::OpenExisting,
+    };
+    let error = RecordStoreClient::connect(&worker, &root, init, true)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("UTF-8"));
+    assert!(std::fs::read_dir(&root).unwrap().next().is_none());
+}
+
 #[tokio::test]
 #[ignore = "requires exact native Modules RecordStore worker and native aggregate candidate"]
 async fn real_worker_accepts_once_and_reopens_same_private_store() -> Result<()> {

@@ -17,7 +17,10 @@ use proteus_process_host::ProcessSpec;
 use serde::{Deserialize, Serialize};
 
 use crate::contracts::{ProcessComponentExportRef, ProcessComponentManifest};
-use proteus_contracts::{domain::ProcessSandboxConfig, record_store::INTERNAL_WORKER_ENV};
+use proteus_contracts::{
+    domain::{ModuleConfigSchema, ProcessSandboxConfig},
+    record_store::INTERNAL_WORKER_ENV,
+};
 
 use super::sandbox::{resolve_process_cwd, resolve_sandbox};
 
@@ -99,6 +102,32 @@ impl ProcessComponentConfig {
                 ComponentTransportConfig::default()
             }
         })
+    }
+
+    /// Host-created descriptors use the same launch defaults as a declaration
+    /// without per-export overrides. No process is admitted or started here.
+    pub(crate) fn from_exports(
+        command: String,
+        args: Vec<String>,
+        env_allowlist: Vec<String>,
+        icon: Option<String>,
+        exports: BTreeMap<String, BTreeMap<String, ProcessExportLaunchConfig>>,
+    ) -> Self {
+        Self {
+            command,
+            args,
+            cwd: None,
+            env_allowlist,
+            env: BTreeMap::new(),
+            sandbox: ProcessSandboxConfig::default(),
+            handshake_timeout_ms: None,
+            transport: None,
+            release_when_idle: false,
+            release_after_discovery: false,
+            description: None,
+            icon,
+            exports,
+        }
     }
 
     pub fn process_spec(&self, workspace: &Path) -> Result<ProcessSpec> {
@@ -310,9 +339,24 @@ pub(crate) struct ProcessComponentLauncher {
     private_store_control: Option<&'static str>,
 }
 
+pub(crate) type ComponentConfigSchemas = Vec<((String, String), ModuleConfigSchema)>;
+
 enum ComponentEntry {
     Connected(Arc<ComponentBroker>),
-    Discovered(ProcessComponentManifest),
+    // Settings-only metadata. An empty successful discovery is still cached.
+    Discovered(ComponentConfigSchemas),
+}
+
+fn component_config_schemas(manifest: ProcessComponentManifest) -> ComponentConfigSchemas {
+    manifest
+        .exports
+        .into_iter()
+        .filter_map(|export| {
+            export
+                .config_schema
+                .map(|schema| ((export.slot, export.module_id), schema))
+        })
+        .collect()
 }
 
 impl std::fmt::Debug for ProcessComponentLauncher {
@@ -327,6 +371,45 @@ impl std::fmt::Debug for ProcessComponentLauncher {
 }
 
 impl ProcessComponentLauncher {
+    // Private clients supply the closed contract and control only after
+    // checking their own storage roots. No public package has this path.
+    #[cfg(unix)]
+    fn private_store_export(
+        worker: &Path,
+        component_id: &str,
+        authority: proteus_module_protocol::ProcessContractAuthority,
+        module_id: &str,
+        init: &impl Serialize,
+        control: Option<&'static str>,
+    ) -> Result<ProcessExportConfig> {
+        let slot = authority.slot;
+        let entries =
+            BTreeMap::from([(module_id.to_owned(), ProcessExportLaunchConfig::default())]);
+        let config = ProcessComponentConfig::from_exports(
+            worker
+                .to_str()
+                .context("private storage worker path must be UTF-8")?
+                .to_owned(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            BTreeMap::from([(slot.to_owned(), entries)]),
+        );
+        config.validate_for(component_id, "private record store")?;
+        let export = ProcessExportBinding::new(
+            slot,
+            module_id,
+            authority.contract_version,
+            serde_json::to_value(init)?,
+        )?;
+        let binding = ProcessComponentBinding::new(component_id, [export], &[authority])?;
+        let mut launcher = Self::new(config, binding)?;
+        Arc::get_mut(&mut launcher)
+            .context("private store launcher already shared")?
+            .private_store_control = control;
+        launcher.export(slot, module_id)
+    }
+
     pub(crate) fn new(
         config: ProcessComponentConfig,
         binding: ProcessComponentBinding,
@@ -365,32 +448,41 @@ impl ProcessComponentLauncher {
         }))
     }
 
+    /// Walk the admitted order once. The launch map may be in a different order.
+    pub(crate) fn bound_exports(
+        self: &Arc<Self>,
+    ) -> impl Iterator<Item = (ProcessExportConfig, Option<&str>)> {
+        (0..self.binding.exports().len()).map(|index| self.export_at(index))
+    }
+
+    fn export_at(self: &Arc<Self>, binding_index: usize) -> (ProcessExportConfig, Option<&str>) {
+        let export = &self.binding.exports()[binding_index];
+        // new() validated equal, immutable sets by (slot, module_id).
+        let launch = &self.config.exports[&export.slot][&export.module_id];
+        let config = ProcessExportConfig {
+            launcher: Arc::clone(self),
+            binding_index,
+            timeout_ms: launch.timeout_ms,
+        };
+        (config, self.config.export_description(launch))
+    }
+
     pub(crate) fn export(
         self: &Arc<Self>,
         slot: &str,
         module_id: &str,
     ) -> Result<ProcessExportConfig> {
-        let launch = self.config.export(slot, module_id).ok_or_else(|| {
-            anyhow::anyhow!(
-                "component {:?} has no configured export {slot}/{module_id}",
-                self.component_id()
-            )
-        })?;
-        let binding_index = self
-            .binding
-            .admitted_exports()
-            .position(|(export, _)| export.slot == slot && export.module_id == module_id)
+        self.binding
+            .exports()
+            .iter()
+            .position(|export| export.slot == slot && export.module_id == module_id)
+            .map(|index| self.export_at(index).0)
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "component {:?} has no bound export {slot}/{module_id}",
+                    "component {:?} has no configured export {slot}/{module_id}",
                     self.component_id()
                 )
-            })?;
-        Ok(ProcessExportConfig {
-            launcher: Arc::clone(self),
-            binding_index,
-            timeout_ms: launch.timeout_ms,
-        })
+            })
     }
 
     fn connect(&self, workspace: &Path) -> Result<Arc<ComponentBroker>> {
@@ -460,23 +552,28 @@ impl ProcessComponentLauncher {
         })
     }
 
-    pub(crate) fn discovery_manifest(&self, workspace: &Path) -> Result<ProcessComponentManifest> {
+    pub(crate) fn discovery_config_schemas(
+        &self,
+        workspace: &Path,
+    ) -> Result<ComponentConfigSchemas> {
         let mut brokers = self.brokers.lock().map_err(|_| {
             anyhow::anyhow!("component {:?} broker cache poisoned", self.component_id())
         })?;
         match brokers.get(workspace) {
-            Some(ComponentEntry::Connected(broker)) => broker.discovery_manifest(),
-            Some(ComponentEntry::Discovered(manifest)) => Ok(manifest.clone()),
+            Some(ComponentEntry::Connected(broker)) => {
+                broker.discovery_manifest().map(component_config_schemas)
+            }
+            Some(ComponentEntry::Discovered(schemas)) => Ok(schemas.clone()),
             None => {
                 let broker = self.start_broker(workspace)?;
-                let manifest = broker.manifest()?;
+                let schemas = component_config_schemas(broker.manifest()?);
                 brokers.insert(
                     workspace.to_owned(),
-                    ComponentEntry::Discovered(manifest.clone()),
+                    ComponentEntry::Discovered(schemas.clone()),
                 );
                 drop(brokers);
                 drop(broker);
-                Ok(manifest)
+                Ok(schemas)
             }
         }
     }
@@ -497,7 +594,8 @@ impl ProcessComponentLauncher {
                     continue;
                 };
                 if Arc::strong_count(broker) == 1 {
-                    let metadata = ComponentEntry::Discovered(broker.discovery_manifest()?);
+                    let schemas = component_config_schemas(broker.discovery_manifest()?);
+                    let metadata = ComponentEntry::Discovered(schemas);
                     released.push(std::mem::replace(entry, metadata));
                 } else if park_tools {
                     broker.release_after_discovery()?;
@@ -619,6 +717,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parked_discovery_keeps_schema_order_and_distinguishes_empty_forms() {
+        let manifest: ProcessComponentManifest = serde_json::from_value(serde_json::json!({
+            "protocol_version": "proteus.component/v1",
+            "component_id": "fixture",
+            "exports": [
+                {"slot":"tool","module_id":"later","contract_version":"v1",
+                 "composition":"ordered_many","module_features":[],"config_schema":{"fields":[]}},
+                {"slot":"model","module_id":"without-form","contract_version":"v1",
+                 "composition":"select_one","module_features":[],"config_schema":null},
+                {"slot":"hook","module_id":"earlier","contract_version":"v1",
+                 "composition":"ordered_many","module_features":[],"config_schema":{"fields":[]}}
+            ]
+        }))
+        .expect("metadata fixture");
+        assert_eq!(
+            component_config_schemas(manifest),
+            vec![
+                (("tool".into(), "later".into()), ModuleConfigSchema::default()),
+                (("hook".into(), "earlier".into()), ModuleConfigSchema::default()),
+            ],
+        );
+    }
+
+    #[test]
     fn component_config_is_strict_and_exports_are_nested_by_identity() {
         let config: ProcessComponentConfig = serde_json::from_value(serde_json::json!({
             "command": "worker",
@@ -658,7 +780,8 @@ mod tests {
 
         let config: ProcessComponentConfig = serde_json::from_value(serde_json::json!({
             "command": "never-launched",
-            "exports": {"policy": {"one": {}, "two": {}}}
+            "description": "default",
+            "exports": {"policy": {"one": {"timeout_ms": 13}, "two": {"description": "custom"}}}
         }))
         .unwrap();
         let build_binding = |ids: &[&str]| {
@@ -681,8 +804,14 @@ mod tests {
         let exact = ProcessComponentLauncher::new(config.clone(), build_binding(&["two", "one"]))
             .expect("binding order does not affect the configured export set");
         assert_eq!(exact.component_id(), "probe");
+        let rows = exact.bound_exports().collect::<Vec<_>>();
+        assert_eq!(rows.len(), 2);
         for (index, id) in ["two", "one"].into_iter().enumerate() {
+            let (row, description) = &rows[index];
+            assert_eq!(*description, Some(["custom", "default"][index]));
+            assert_eq!(row.timeout(77).as_millis(), [77, 13][index]);
             let export = exact.export("policy", id).unwrap();
+            assert!(std::ptr::eq(row.binding(), export.binding()));
             assert_eq!(export.module_id(), id);
             assert!(std::ptr::eq(
                 export.clone().binding(),

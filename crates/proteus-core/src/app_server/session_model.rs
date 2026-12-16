@@ -39,6 +39,7 @@ pub(super) enum Stored {
 enum Admission {
     Exact,
     Picker,
+    Inherit,
     Restore,
 }
 
@@ -112,20 +113,63 @@ async fn persist_choice(
     persist(server, selected).await
 }
 
+/// The source (and, when relevant, its active mode) was just prepared.
+/// Reuse it only if rebinding would not change any execution setting, including
+/// the defaults inherited by children. Still perform normal restore admission.
+pub(super) async fn restore_prepared(
+    server: &AppServerHandle,
+    assembly: PreparedAssembly,
+    selected: &Configuration,
+) -> Result<PreparedAssembly> {
+    let baseline = assembly.plan().shared_config();
+    let same = |current: &crate::core::ModelConfig| {
+        current.provider == selected.model.provider
+            && current.model == selected.model.model
+            && current.reasoning == selected.reasoning
+            && current.stream == selected.stream
+    };
+    if assembly.registry().model_config.as_ref().is_some_and(same)
+        && baseline
+            .agent_control
+            .model_defaults
+            .as_ref()
+            .is_some_and(same)
+    {
+        validate(
+            assembly.registry(),
+            &baseline,
+            selected,
+            Admission::Restore,
+            None,
+        )
+        .await?;
+        return Ok(assembly);
+    }
+    prepare_saved(server, &baseline, Arc::clone(&baseline), selected).await
+}
+
 pub(super) async fn prepare_saved(
     server: &AppServerHandle,
     baseline: &AppConfig,
+    effective: Arc<AppConfig>,
     selected: &Configuration,
 ) -> Result<PreparedAssembly> {
-    prepare_with_admission(server, baseline, None, selected, Admission::Restore, None)
-        .await
-        .map(|(assembly, _)| assembly)
+    prepare_with_admission(
+        server,
+        baseline,
+        || effective,
+        selected,
+        Admission::Restore,
+        None,
+    )
+    .await
+    .map(|(assembly, _)| assembly)
 }
 
 async fn prepare_with_admission(
     server: &AppServerHandle,
     baseline: &AppConfig,
-    behavior: Option<&super::session_behavior::Selection>,
+    with_behavior: impl FnOnce() -> Arc<AppConfig>,
     selected: &Configuration,
     admission: Admission,
     preferred_effort: Option<&Option<String>>,
@@ -147,25 +191,23 @@ async fn prepare_with_admission(
         .find(|(_, profile)| profile.model == selected.model.model)
         .or_else(|| routes.into_iter().next())
         .context("selected model provider is not configured for this agent")?;
-    // A saved assembly already includes its behavior. For a live switch,
-    // overlay once and rebind that copy, keeping the source providers for admission.
-    let mut effective = match behavior {
-        Some(selection) => super::session_behavior::overlay(baseline, selection),
-        None => baseline.clone(),
-    };
+    // Rebind the owned overlay, not a second copy of it. Admission still
+    // checks the source provider list, never the route we just selected.
+    let mut effective = with_behavior();
+    let target = Arc::make_mut(&mut effective);
     let alias = if template.model == selected.model.model {
         alias.clone()
     } else {
         // Private to this assembly. Never replace a user alias or write this
         // transient binding back to the source profile.
         let mut id = "session-model".to_owned();
-        while effective.providers.contains_key(&id) {
+        while target.providers.contains_key(&id) {
             id.push('_');
         }
         id
     };
-    effective.active_provider = Some(alias.clone());
-    let profile = effective.providers.entry(alias).or_insert_with(|| {
+    target.active_provider = Some(alias.clone());
+    let profile = target.providers.entry(alias).or_insert_with(|| {
         let mut profile = template.clone();
         profile.reasoning_efforts.clear();
         profile
@@ -173,9 +215,8 @@ async fn prepare_with_admission(
     profile.model = selected.model.model.clone();
     profile.reasoning = selected.reasoning.clone();
     profile.stream = selected.stream;
-    effective.agent_control.model_defaults = Some(profile.to_model_config()?);
-    let assembly =
-        prepare_assembly(effective.into(), &server.cwd, server.config_path.as_deref()).await?;
+    target.agent_control.model_defaults = Some(profile.to_model_config()?);
+    let assembly = prepare_assembly(effective, &server.cwd, server.config_path.as_deref()).await?;
     let selected = validate(
         assembly.registry(),
         baseline,
@@ -211,13 +252,23 @@ async fn validate(
             "reasoning effort must not be empty"
         );
     }
+    // An alias can contribute levels only for this exact provider/model pair.
+    let profiles = || {
+        baseline.providers.values().filter(|profile| {
+            profile.provider == selected.model.provider && profile.model == selected.model.model
+        })
+    };
+    // None means no alias declared a list, not an explicitly rejected level.
+    let listed = |effort: &str| {
+        let mut options = profiles().flat_map(|profile| &profile.reasoning_efforts);
+        let first = options.next()?;
+        Some(first == effort || options.any(|item| item == effort))
+    };
     let catalog = match admission {
-        Admission::Exact => registry.model_catalog().await?.map(Arc::new),
+        Admission::Exact => registry.model_catalog().await?,
         Admission::Picker => {
-            let configured = baseline.providers.values().any(|profile| {
-                profile.provider == selected.model.provider && profile.model == selected.model.model
-            });
-            registry
+            let configured = profiles().next().is_some();
+            let available = registry
                 .model_catalog_for_choice(&selected.model.provider, configured, |catalog| {
                     catalog.models.iter().any(|entry| {
                         entry.id == selected.model.model
@@ -229,16 +280,21 @@ async fn validate(
                                 .is_none_or(|effort| entry.reasoning_efforts.contains(effort))
                     })
                 })
-                .await?
+                .await?;
+            ensure!(
+                configured || available.is_some(),
+                "selected model is absent from the configured provider models"
+            );
+            available
         }
         // The saved choice passed admission before it was written. The profile
         // binding and provider descriptor are still checked during restore.
-        Admission::Restore => registry
+        Admission::Inherit | Admission::Restore => registry
             .cached_model_catalog(&selected.model.provider)
             .flatten(),
     };
     let mut selected = selected.clone();
-    match catalog {
+    match &catalog {
         Some(catalog) => {
             let entry = catalog
                 .models
@@ -263,31 +319,10 @@ async fn validate(
                 );
             }
         }
-        None if matches!(admission, Admission::Restore) => {}
+        None if matches!(admission, Admission::Inherit | Admission::Restore) => {}
         None => {
-            let mut profiles = baseline
-                .providers
-                .values()
-                .filter(|profile| {
-                    profile.provider == selected.model.provider
-                        && profile.model == selected.model.model
-                })
-                .peekable();
-            if matches!(admission, Admission::Picker) {
-                ensure!(
-                    profiles.peek().is_some(),
-                    "selected model is absent from the configured provider models"
-                );
-            }
             // With no declarations, the configuration doesn't restrict effort.
-            let allowed = |effort: &str| {
-                let mut options = profiles
-                    .clone()
-                    .flat_map(|profile| &profile.reasoning_efforts);
-                options
-                    .next()
-                    .is_none_or(|first| first == effort || options.any(|item| item == effort))
-            };
+            let allowed = |effort: &str| listed(effort).unwrap_or(true);
             if let Some(effort) =
                 preferred_effort.filter(|effort| effort.as_deref().is_none_or(allowed))
             {
@@ -305,9 +340,25 @@ async fn validate(
         selected.reasoning.summary = false;
         selected.reasoning.budget_tokens = None;
     }
-    if let Some(capabilities) = registry.model_capabilities(&selected.model)? {
+    if let Some(capabilities) = registry.model_capabilities(&selected.model)?
+        && !capabilities.supports_reasoning_config
+        && selected.reasoning.is_enabled()
+    {
+        // A later session edit (or a same-provider picker default) can save an
+        // effort even when RequestShaper omits it. Keep that preference on
+        // restore only. Never admit an unknown level, summary or token budget.
+        let known_preference = matches!(admission, Admission::Restore)
+            && !selected.reasoning.summary
+            && selected.reasoning.budget_tokens.is_none()
+            && selected.reasoning.effort.as_ref().is_some_and(|effort| {
+                // A fresh catalogue has already checked the exact model and level.
+                catalog.is_some()
+                    || listed(effort).unwrap_or_else(|| {
+                        profiles().any(|profile| profile.reasoning.effort.as_ref() == Some(effort))
+                    })
+            });
         ensure!(
-            capabilities.supports_reasoning_config || !selected.reasoning.is_enabled(),
+            known_preference,
             "selected model does not support reasoning configuration"
         );
     }
@@ -325,7 +376,7 @@ impl AppServerHandle {
     ) -> Result<()> {
         let server = self.clone();
         tokio::spawn(async move {
-            let baseline = server.config.read().await.clone();
+            let baseline = server.authored_profile().await;
             let selected = Configuration {
                 binding: binding(&baseline, &model)?,
                 model,
@@ -359,7 +410,7 @@ pub(super) async fn select(server: &AppServerHandle, model: ModelRef) -> Result<
 
     let server = server.clone();
     tokio::spawn(async move {
-        let baseline = server.config.read().await.clone();
+        let baseline = server.authored_profile().await;
         let mut profiles = baseline
             .providers
             .values()
@@ -404,7 +455,7 @@ async fn apply(
         None => None,
     };
     {
-        let current = server.config.read().await;
+        let current = server.authored_profile().await;
         // A selection retains the published, immutable profile. Only a
         // republish can require the content comparison; equal republishes
         // still permit the selection as before.
@@ -416,8 +467,13 @@ async fn apply(
         );
     }
     let mut transition = server.settings_transition.lock().await;
+    let crate::core::RuntimeExecutionState {
+        model_ref: current,
+        reasoning,
+        behavior,
+        ..
+    } = server.runtime.configuration_view().await;
     let (previous, preferred_effort) = if matches!(admission, Admission::Picker) {
-        let (_, current, reasoning, _) = server.runtime.configuration_view().await;
         let previous = current
             .filter(|model| model != &selected.model)
             .map(|model| (model, reasoning.effort));
@@ -456,11 +512,11 @@ async fn apply(
         }
         return Ok(());
     }
-    let behavior = super::session_behavior::current_selection(server, baseline).await;
+    let behavior = super::session_behavior::resolved(behavior, baseline);
     let (assembly, selected) = prepare_with_admission(
         server,
         baseline,
-        Some(&behavior),
+        || super::session_behavior::overlay(baseline, &behavior),
         selected,
         admission,
         preferred_effort,
@@ -475,7 +531,7 @@ async fn apply(
     let report = server
         .runtime
         .reload_assembly_with_commit(
-            assembly,
+            assembly.with_authored_config(baseline),
             Some(snapshot),
             Some(model),
             None,
@@ -513,12 +569,17 @@ pub(super) async fn restore(
     let Some((selected, etag)) = saved else {
         return Ok(());
     };
-    let baseline = server.config.read().await.clone();
+    let baseline = server.authored_profile().await;
     if selected.binding != binding(&baseline, &selected.model)? {
         return Ok(());
     }
     let model = &selected.model;
-    let Err(error) = apply(server, &baseline, &selected, false, Admission::Restore).await else {
+    let admission = if fresh {
+        Admission::Inherit
+    } else {
+        Admission::Restore
+    };
+    let Err(error) = apply(server, &baseline, &selected, false, admission).await else {
         if fresh {
             persist(server, &selected).await?;
         }
@@ -570,7 +631,7 @@ pub(super) async fn persist_if_scoped(
     reasoning: &ReasoningConfig,
     remember_effort: bool,
 ) -> Result<bool> {
-    let baseline = server.config.read().await.clone();
+    let baseline = server.authored_profile().await;
     if let Stored::Current(previous) = stored(server, &baseline).await? {
         persist_choice(
             server,

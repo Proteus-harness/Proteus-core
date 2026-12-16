@@ -242,53 +242,6 @@ pub async fn run_stdio_app_server(
                     Err(error) => send_stdio_response(&output_tx, id, Err(error)).await,
                 }
             }
-            StdioRequest::DeleteQueuedMessage { message_id, .. } => {
-                send_stdio_response(
-                    &output_tx,
-                    id,
-                    server
-                        .delete_queued_user_message(message_id)
-                        .await
-                        .map(|_| None),
-                )
-                .await;
-            }
-            StdioRequest::Approval {
-                approval_id,
-                approved,
-                note,
-                cache,
-                ..
-            } => {
-                send_stdio_response(
-                    &output_tx,
-                    id,
-                    server
-                        .respond_approval(&approval_id, approved, note, cache)
-                        .await
-                        .map(|_| None),
-                )
-                .await;
-            }
-            StdioRequest::UserInput {
-                request_id,
-                response,
-                ..
-            } => {
-                send_stdio_response(
-                    &output_tx,
-                    id,
-                    server
-                        .respond_user_input(&request_id, response)
-                        .await
-                        .map(|_| None),
-                )
-                .await;
-            }
-            StdioRequest::Cancel { target_id, .. } => {
-                let result = server.cancel_run(&target_id).await;
-                send_stdio_response(&output_tx, id, result.map(|_| None)).await;
-            }
             StdioRequest::SetPermissionMode { mode, .. } => {
                 let result = server
                     .set_permission_mode(mode)

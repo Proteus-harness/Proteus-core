@@ -8,8 +8,8 @@ async fn pending_queue_refresh_reaches_new_and_existing_subscribers() {
     let id = crate::domain::new_message_id();
     queue.send_replace(QueuedMessagesSnapshot {
         revision: 1,
-        messages: vec![(id, Arc::new("queued".into()), 2)],
-        retained: vec![],
+        queued: 1,
+        rows: vec![(id, Arc::new("queued".into()), 2)],
     });
 
     // No yield yet: the late subscription must synchronize the queue itself.
@@ -32,8 +32,8 @@ async fn pending_queue_refresh_reaches_new_and_existing_subscribers() {
 
     queue.send_replace(QueuedMessagesSnapshot {
         revision: 2,
-        messages: Vec::new(),
-        retained: vec![(id, Arc::new("queued".into()), 2)],
+        queued: 0,
+        rows: vec![(id, Arc::new("queued".into()), 2)],
     });
     // No snapshot read: the background task must still publish the new state.
     tokio::time::timeout(std::time::Duration::from_secs(1), first.changed())
@@ -65,9 +65,7 @@ async fn pending_queue_refresh_reaches_new_and_existing_subscribers() {
 #[tokio::test]
 async fn raw_event_subscribers_do_not_pin_an_extra_channel_to_every_session() {
     let publisher = AppEventPublisher::new(4, crate::domain::new_session_id(), None);
-    let EventOutput::Session { raw_events, .. } = &publisher.0.output else {
-        panic!("expected the session publisher");
-    };
+    let raw_events = &publisher.session().raw_events;
     let mut observer = publisher.subscribe_events();
     publisher
         .send(AppServerEvent::Error {
@@ -114,11 +112,13 @@ mod active_followup;
 #[tokio::test]
 async fn process_peer_interactions_wait_for_the_writer_and_cannot_cross_rotation() {
     let (writer, mut stdout) = mpsc::channel(1);
-    let events = AppEventPublisher::for_process_peer(crate::domain::new_session_id(), &writer);
+    let session_id = crate::domain::new_session_id();
+    let events = AppEventPublisher::for_process_peer(&writer);
+    assert!(!events.projects_transcript());
     let sink = RuntimeEventSink::default();
     assert!(sink.0.set(events.clone()).is_ok());
     let context = EventContext::new(
-        events.pending_snapshot().session_id,
+        session_id,
         new_thread_id(),
         Some(new_turn_id()),
     );

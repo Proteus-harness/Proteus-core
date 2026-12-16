@@ -1,129 +1,46 @@
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow};
-use async_trait::async_trait;
-use futures_util::StreamExt;
+use anyhow::Result;
 
 use crate::{
-    contracts::{Model, ModelEventStream},
-    domain::{ModelRef, ToolSpec},
-    model_standard::{
-        CanonicalModelRequest, ModelCapabilities, ModelResponseValidationContext, ModelStreamEvent,
-        RequestShaper,
-    },
+    contracts::Model,
+    model_standard::{CanonicalModelRequest, RequestShaper},
 };
 
-/// Shared model provider plus canonical request shaping.
-///
-/// Execution identity, cancellation and event/journal attribution deliberately
-/// live in `BoundModel`, so this service is safe to share between executions.
-pub struct ModelService {
-    adapter: Arc<dyn Model>,
-    shaper: RequestShaper,
-}
+/// Compatibility argument to RuntimeHookChain::new. Runtime generations
+/// retain the model adapter directly instead of allocating this wrapper.
+pub struct ModelService(Arc<dyn Model>);
 
 impl ModelService {
     pub fn new(adapter: Arc<dyn Model>) -> Self {
-        Self {
-            adapter,
-            shaper: RequestShaper,
-        }
+        Self(adapter)
     }
 
-    pub(crate) fn prepare_request(
-        &self,
-        request: CanonicalModelRequest,
-    ) -> Result<CanonicalModelRequest> {
-        let capabilities = self.adapter.capabilities(&request.model)?;
-        self.shaper.shape(request, &capabilities)
-    }
-
-    pub(crate) async fn start_prepared(
-        &self,
-        request: CanonicalModelRequest,
-    ) -> Result<ModelEventStream> {
-        self.adapter.stream(request).await
+    pub(super) fn adapter(&self) -> &dyn Model {
+        self.0.as_ref()
     }
 }
 
-#[async_trait]
-impl Model for ModelService {
-    fn id(&self) -> std::borrow::Cow<'static, str> {
-        self.adapter.id()
-    }
-
-    fn capabilities(&self, model: &ModelRef) -> anyhow::Result<ModelCapabilities> {
-        self.adapter.capabilities(model)
-    }
-
-    fn provider_hosted_tools(&self, model: &ModelRef) -> anyhow::Result<Vec<ToolSpec>> {
-        self.adapter.provider_hosted_tools(model)
-    }
-
-    fn session_options(
-        &self,
-        model: &ModelRef,
-    ) -> Result<Vec<crate::contracts::ModelSessionOption>> {
-        self.adapter.session_options(model)
-    }
-
-    async fn catalog(&self) -> Result<Option<crate::contracts::ModelCatalog>> {
-        self.adapter.catalog().await
-    }
-
-    async fn quota(&self) -> Result<Option<crate::contracts::ModelQuotaSnapshot>> {
-        self.adapter.quota().await
-    }
-
-    async fn estimate_input(
-        &self,
-        request: crate::contracts::ModelInputEstimateRequest,
-    ) -> Result<Option<crate::contracts::ModelInputEstimate>> {
-        let validation = request.validation_context().map_err(anyhow::Error::msg)?;
-        let result = self.adapter.estimate_input(request).await?;
-        if let Some(estimate) = &result {
-            validation
-                .validate_response(estimate)
-                .map_err(anyhow::Error::msg)?;
-        }
-        Ok(result)
-    }
-
-    async fn stream(&self, request: CanonicalModelRequest) -> Result<ModelEventStream> {
-        let request = self.prepare_request(request)?;
-        let validation = ModelResponseValidationContext::from_request(&request).into_owned();
-        let stream = self.start_prepared(request).await?;
-        Ok(validating_stream(stream, validation))
-    }
+pub(super) fn shape_request(
+    adapter: &dyn Model,
+    request: CanonicalModelRequest,
+) -> Result<CanonicalModelRequest> {
+    let capabilities = adapter.capabilities(&request.model)?;
+    RequestShaper.shape(request, &capabilities)
 }
 
-fn validating_stream(
-    mut stream: ModelEventStream,
-    validation: ModelResponseValidationContext<'static>,
-) -> ModelEventStream {
-    Box::pin(async_stream::stream! {
-        let terminal = loop {
-            let event = match stream.next().await {
-                Some(Ok(event)) => event,
-                Some(Err(error)) => break Err(error),
-                None => break Err(anyhow!("model stream ended without Response event")),
-            };
-            match &event {
-                ModelStreamEvent::Response { response } => {
-                    if let Err(error) = validation.validate_response(response) {
-                        break Err(anyhow!("model protocol error: {error}"));
-                    }
-                    break Ok(event);
-                }
-                ModelStreamEvent::Error { .. } => break Ok(event),
-                _ => yield Ok(event),
-            }
-        };
-        // A reader may keep this wrapper without polling again after its terminal item.
-        drop(stream);
-        drop(validation);
-        yield terminal;
-    })
+pub(super) async fn checked_estimate(
+    adapter: &dyn Model,
+    request: crate::contracts::ModelInputEstimateRequest,
+) -> Result<Option<crate::contracts::ModelInputEstimate>> {
+    let validation = request.validation_context().map_err(anyhow::Error::msg)?;
+    let result = adapter.estimate_input(request).await?;
+    if let Some(estimate) = &result {
+        validation
+            .validate_response(estimate)
+            .map_err(anyhow::Error::msg)?;
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -131,7 +48,7 @@ mod tests {
     use super::*;
     use crate::{
         contracts::{
-            CancellationToken, EventEmitter, EventSink, ExecutionScope, Model,
+            CancellationToken, EventEmitter, EventSink, ExecutionScope, Model, ModelEventStream,
             NoopExecutionRecorder,
         },
         core::{BoundModel, ModelExecutionBinding},
@@ -141,16 +58,18 @@ mod tests {
         },
         model_standard::{
             CanonicalMessage, CanonicalModelResponse, ContentPart, FinishReason, MessageRole,
-            ModelStreamEvent,
+            ModelCapabilities, ModelStreamEvent,
         },
     };
-    use futures_util::stream;
+    use async_trait::async_trait;
+    use futures_util::{StreamExt, stream};
     use tokio::sync::Mutex as AsyncMutex;
 
     /// Адаптер, отдающий зафиксированный список stream events.
     struct ScriptedAdapter {
         events: std::sync::Mutex<Option<Vec<ModelStreamEvent>>>,
         capabilities: ModelCapabilities,
+        stream_owner: std::sync::Mutex<Option<Arc<()>>>,
     }
 
     impl ScriptedAdapter {
@@ -158,6 +77,7 @@ mod tests {
             Self {
                 events: std::sync::Mutex::new(Some(events)),
                 capabilities: ModelCapabilities::empty(),
+                stream_owner: std::sync::Mutex::new(None),
             }
         }
 
@@ -185,7 +105,10 @@ mod tests {
                 .into_iter()
                 .map(Ok)
                 .collect::<Vec<_>>();
-            Ok(Box::pin(stream::iter(events)))
+            let stream_owner = self.stream_owner.lock().unwrap().take();
+            Ok(Box::pin(stream::iter(events).inspect(move |_| {
+                let _ = &stream_owner;
+            })))
         }
     }
 
@@ -217,6 +140,14 @@ mod tests {
         )
     }
 
+    fn detached_model(adapter: Arc<dyn Model>) -> BoundModel {
+        BoundModel::new(
+            adapter,
+            ModelExecutionBinding::detached(ExecutionScope::fresh(CancellationToken::new())),
+            0,
+        )
+    }
+
     #[tokio::test]
     async fn response_tool_surface_must_match_the_shaped_request() {
         let call = ToolCall::new(new_call_id(), "apply_patch", serde_json::json!(""))
@@ -237,7 +168,7 @@ mod tests {
                     .with_freeform_tools(true),
             ),
         );
-        let service = ModelService::new(adapter);
+        let model = detached_model(adapter);
         let request = sample_request().with_tools(vec![
             ToolSpec::new(
                 "apply_patch",
@@ -248,7 +179,7 @@ mod tests {
             .with_surface(ToolSurface::freeform_lark("start: \"*** Begin Patch\"")),
         ]);
 
-        let error = service
+        let error = model
             .complete(request)
             .await
             .expect_err("surface mismatch must fail before tool execution");
@@ -281,13 +212,13 @@ mod tests {
                 response: final_response(),
             },
         ]));
-        let service = ModelService::new(adapter);
-        let response = service.complete(sample_request()).await.unwrap();
+        let model = detached_model(adapter);
+        let response = model.complete(sample_request()).await.unwrap();
         assert_eq!(response.finish_reason, FinishReason::Stop);
     }
 
     #[tokio::test]
-    async fn empty_final_response_is_not_rewritten_by_model_service() {
+    async fn empty_final_response_is_not_rewritten() {
         let empty = CanonicalModelResponse::new(
             CanonicalMessage::new(MessageRole::Assistant, Vec::new()),
             Vec::new(),
@@ -307,8 +238,8 @@ mod tests {
             },
             ModelStreamEvent::Response { response: empty },
         ]));
-        let service = ModelService::new(adapter);
-        let response = service.complete(sample_request()).await.unwrap();
+        let model = detached_model(adapter);
+        let response = model.complete(sample_request()).await.unwrap();
         assert!(response.messages[0].parts.is_empty());
         assert_eq!(response.finish_reason, FinishReason::Stop);
         assert_eq!(response.end_turn, Some(false));
@@ -318,15 +249,12 @@ mod tests {
     async fn terminal_response_releases_adapter_before_the_reader_polls_again() {
         let owner = Arc::new(());
         let held = Arc::downgrade(&owner);
-        let events = stream::iter([Ok(ModelStreamEvent::Response {
+        let adapter = ScriptedAdapter::new(vec![ModelStreamEvent::Response {
             response: final_response(),
-        })])
-        .inspect(move |_| {
-            let _ = &owner;
-        });
-        let request = sample_request();
-        let validation = ModelResponseValidationContext::from_request(&request).into_owned();
-        let mut stream = validating_stream(Box::pin(events), validation);
+        }]);
+        *adapter.stream_owner.lock().unwrap() = Some(owner);
+        let model = detached_model(Arc::new(adapter));
+        let mut stream = model.stream(sample_request()).await.unwrap();
 
         assert!(matches!(
             stream.next().await.unwrap().unwrap(),
@@ -356,7 +284,7 @@ mod tests {
                 response: final_response(),
             },
         ]));
-        let service = Arc::new(ModelService::new(adapter));
+        let service = adapter;
         let sink = Arc::new(CollectingSink::default());
         let emitter = Arc::new(EventEmitter::new(sink.clone()));
         let model = BoundModel::new(
@@ -422,7 +350,7 @@ mod tests {
         ]));
         let sink = Arc::new(CollectingSink::default());
         let model = BoundModel::new(
-            Arc::new(ModelService::new(adapter)),
+            adapter,
             ModelExecutionBinding::for_turn(
                 ExecutionScope::fresh(CancellationToken::new()),
                 Arc::new(EventEmitter::new(sink.clone())),
@@ -477,7 +405,7 @@ mod tests {
                 response: final_response(),
             },
         ]));
-        let service = Arc::new(ModelService::new(adapter));
+        let service = adapter;
         let sink = Arc::new(CollectingSink::default());
         let emitter = Arc::new(EventEmitter::new(sink.clone()));
         let model = BoundModel::new(
@@ -514,7 +442,7 @@ mod tests {
                 response: final_response(),
             },
         ]));
-        let service = Arc::new(ModelService::new(adapter));
+        let service = adapter;
         let model = BoundModel::new(
             service,
             ModelExecutionBinding::detached(ExecutionScope::fresh(CancellationToken::new())),
@@ -539,8 +467,8 @@ mod tests {
         let adapter = Arc::new(ScriptedAdapter::new(vec![ModelStreamEvent::Error {
             failure: failure.clone(),
         }]));
-        let service = ModelService::new(adapter);
-        let err = service.complete(sample_request()).await.unwrap_err();
+        let model = detached_model(adapter);
+        let err = model.complete(sample_request()).await.unwrap_err();
         assert_eq!(
             crate::model_standard::ModelFailure::from_error(&err),
             failure
@@ -554,16 +482,16 @@ mod tests {
             phase: None,
             text: "foo".into(),
         }]));
-        let service = ModelService::new(adapter);
-        let err = service.complete(sample_request()).await.unwrap_err();
+        let model = detached_model(adapter);
+        let err = model.complete(sample_request()).await.unwrap_err();
         assert!(err.to_string().contains("without Response"), "{err}");
     }
 
     #[tokio::test]
     async fn stream_ending_without_text_or_response_is_error() {
         let adapter = Arc::new(ScriptedAdapter::new(Vec::new()));
-        let service = ModelService::new(adapter);
-        let err = service.complete(sample_request()).await.unwrap_err();
+        let model = detached_model(adapter);
+        let err = model.complete(sample_request()).await.unwrap_err();
         assert!(err.to_string().contains("without Response"), "{err}");
     }
 
@@ -581,8 +509,8 @@ mod tests {
                 args_delta: "{}".into(),
             },
         ]));
-        let service = ModelService::new(adapter);
-        let err = service.complete(sample_request()).await.unwrap_err();
+        let model = detached_model(adapter);
+        let err = model.complete(sample_request()).await.unwrap_err();
         assert!(err.to_string().contains("without Response"), "{err}");
     }
 }

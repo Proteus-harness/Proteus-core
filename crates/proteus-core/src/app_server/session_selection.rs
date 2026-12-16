@@ -365,7 +365,11 @@ impl super::AppServerHandle {
             let mut transition = server.settings_transition.lock().await;
             match update {
                 SelectionUpdate::Model { model, scope } => {
-                    let (_, previous, reasoning, _) = server.runtime.configuration_view().await;
+                    let crate::core::RuntimeExecutionState {
+                        model_ref: previous,
+                        reasoning,
+                        ..
+                    } = server.runtime.configuration_view().await;
                     let target = previous
                         .as_ref()
                         .map(|previous| ModelRef::new(&previous.provider, model.trim()));
@@ -373,7 +377,7 @@ impl super::AppServerHandle {
                         .as_ref()
                         .filter(|target| Some(*target) != previous.as_ref())
                     {
-                        let baseline = server.config.read().await.clone();
+                        let baseline = server.authored_profile().await;
                         profile_effort(&baseline, server.config_path.as_deref(), target)
                             .await?
                             .or_else(|| transition.get(target).cloned())

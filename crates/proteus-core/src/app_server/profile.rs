@@ -19,8 +19,14 @@ impl AppServerHandle {
     {
         let _transition = self.settings_transition.lock().await;
         let config = assembly.plan().shared_config();
-        let previous = self.config.read().await.clone();
-        let prior_behavior = self.behavior.read().await.clone();
+        let previous_view = self.runtime.configuration_view().await;
+        let previous = previous_view
+            .runtime
+            .assembly_plan
+            .authored_config()
+            .clone();
+        let prior_behavior = previous_view.behavior;
+        drop(previous_view.runtime);
         let behavior = if previous.modes.is_empty()
             && (explicit_mode.is_some() || previous.permissions.mode != config.permissions.mode)
         {
@@ -29,9 +35,10 @@ impl AppServerHandle {
             super::session_behavior::resolved(prior_behavior.clone(), &config)
         };
         let behavior_active = behavior != Default::default();
-        let assembly = if behavior_active {
+        let effective = super::session_behavior::overlay(&config, &behavior);
+        let assembly = if !std::sync::Arc::ptr_eq(&effective, &config) {
             Box::pin(prepare_assembly(
-                super::session_behavior::overlay(&config, &behavior).into(),
+                effective,
                 &self.cwd,
                 self.config_path.as_deref(),
             ))
@@ -50,8 +57,7 @@ impl AppServerHandle {
         };
         let assembly = match &scoped {
             super::session_model::Stored::Current(selected) => {
-                super::session_model::prepare_saved(self, assembly.plan().config(), selected)
-                    .await?
+                super::session_model::restore_prepared(self, assembly, selected).await?
             }
             _ => assembly,
         };
@@ -89,25 +95,18 @@ impl AppServerHandle {
             mode.unwrap_or(self.permission_mode().await),
             self.runtime.approval_available(),
         );
+        let changed = prior_behavior != behavior;
         let report = self
             .runtime
             .reload_assembly_with_commit(
-                assembly,
+                assembly.with_authored_config(&config),
                 Some(snapshot),
                 model_ref,
-                mode,
+                mode.map(|mode| (mode, behavior)),
                 reasoning,
-                || {
-                    super::session_behavior::commit_profile(
-                        self,
-                        prior_behavior != behavior,
-                        commit,
-                    )
-                },
+                || super::session_behavior::commit_profile(self, changed, commit),
             )
             .await?;
-        *self.config.write().await = config;
-        *self.behavior.write().await = behavior;
         self.set_profile_error(None).await;
         self.emit_modules_reloaded(report.clone());
         Ok(report)
@@ -141,7 +140,9 @@ impl AppServerHandle {
             Some(lock) => Some(lock.lock_owned().await),
             None => None,
         };
-        let config = super::reload_tools_config(self.config_path.as_deref(), &self.config).await?;
+        let config =
+            super::reload_tools_config(self.config_path.as_deref(), self.authored_profile().await)
+                .await?;
         let assembly = prepare_assembly(config, &self.cwd, self.config_path.as_deref()).await?;
         self.publish_profile(assembly, None, || async { Ok(()) })
             .await

@@ -1,13 +1,13 @@
 //! Session setting presentation and mutation shared by HTTP, extensions and ACP.
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use proteus_contracts::app_protocol::settings::{
     SessionSetting, SessionSettingChoice, SessionSettingControl, SessionSettingUpdate,
 };
 
 use super::model_selection::{SelectionSummary, selection_summary};
 use super::session_selection::SelectionUpdate;
-use crate::core::{ModelNameScope, RuntimeRegistry, RuntimeSnapshot};
+use crate::core::{ModelNameScope, RuntimeExecutionState};
 use crate::domain::{ModelRef, PermissionMode, ReasoningConfig};
 
 const MODEL_OPTION_PREFIX: &str = "model/";
@@ -29,6 +29,10 @@ impl InvalidSessionSetting {
         Self(format!("unknown or unavailable session setting {id:?}"))
     }
 
+    fn wrong_type() -> Self {
+        Self("select settings require a string value".into())
+    }
+
     fn absent(id: &str) -> Self {
         Self(format!("value is absent from session setting {id:?}"))
     }
@@ -37,7 +41,7 @@ impl InvalidSessionSetting {
 fn select_value(value: serde_json::Value) -> Result<String> {
     match value {
         serde_json::Value::String(value) => Ok(value),
-        _ => Err(InvalidSessionSetting("select settings require a string value".into()).into()),
+        _ => Err(InvalidSessionSetting::wrong_type().into()),
     }
 }
 
@@ -171,17 +175,18 @@ fn render_selection(
 /// HTTP's local projection must not start a second catalog discovery.
 pub(super) async fn compose(
     server: &super::AppServerHandle,
-    registry: &RuntimeRegistry,
-    mode: PermissionMode,
-    active: &Option<ModelRef>,
-    reasoning: &ReasoningConfig,
+    state: &RuntimeExecutionState,
     summary: &SelectionSummary,
 ) -> Vec<SessionSetting> {
     with_behavior(
         server,
-        registry,
-        active.as_ref(),
-        render(mode, active, reasoning, summary),
+        state,
+        render(
+            state.permission_mode,
+            &state.model_ref,
+            &state.reasoning,
+            summary,
+        ),
     )
     .await
 }
@@ -210,29 +215,22 @@ fn behavior_setting(
 
 async fn with_behavior(
     server: &super::AppServerHandle,
-    registry: &RuntimeRegistry,
-    model: Option<&ModelRef>,
+    state: &RuntimeExecutionState,
     mut settings: Vec<SessionSetting>,
 ) -> Vec<SessionSetting> {
-    // Capture the mode and its catalogue together, then render outside the lock.
-    let behavior = {
-        let baseline = server.config.read().await;
-        if baseline.modes.is_empty() {
-            None
-        } else {
-            let selection = super::session_behavior::current_selection(server, &baseline).await;
-            Some((baseline.clone(), selection.selected))
-        }
-    };
-    if let Some(setting) =
-        behavior.map(|(baseline, selected)| behavior_setting(&baseline.modes, selected))
-    {
-        settings.insert(0, setting);
+    // The choice, available modes and effective tools must all refer to
+    // the same generation, even when model discovery takes a while.
+    let snapshot = &state.runtime;
+    let baseline = snapshot.assembly_plan.authored_config();
+    if !baseline.modes.is_empty() {
+        let selection = super::session_behavior::resolved(state.behavior.clone(), baseline);
+        settings.insert(0, behavior_setting(&baseline.modes, selection.selected));
     }
-    let (Some(store), Some(model)) = (server.runtime.session_store(), model) else {
+    let (Some(store), Some(model)) = (server.runtime.session_store(), state.model_ref.as_ref())
+    else {
         return settings;
     };
-    let resolved = match registry.model_session_options(model) {
+    let resolved = match snapshot.registry.model_session_options(model) {
         Ok(options) => crate::core::model_session_options::effective(store, model, options).await,
         Err(error) => Err(error),
     };
@@ -265,7 +263,11 @@ fn option_name<'a>(model: &ModelRef, id: &'a str) -> Option<&'a str> {
 impl super::AppServerHandle {
     async fn set_model_option(&self, update: SessionSettingUpdate) -> Result<()> {
         let _transition = self.settings_transition.lock().await;
-        let (runtime, active, _, _) = self.runtime.configuration_view().await;
+        let RuntimeExecutionState {
+            runtime,
+            model_ref: active,
+            ..
+        } = self.runtime.configuration_view().await;
         let model = active.ok_or_else(|| InvalidSessionSetting::unavailable(&update.id))?;
         let options = runtime.registry.model_session_options(&model)?;
         let option = option_name(&model, &update.id)
@@ -283,26 +285,22 @@ impl super::AppServerHandle {
     }
 
     pub async fn session_settings(&self) -> Vec<SessionSetting> {
-        let (snapshot, active, reasoning, mode) = self.runtime.configuration_view().await;
-        self.settings_for(&snapshot, &active, &reasoning, mode)
-            .await
-    }
-
-    async fn settings_for(
-        &self,
-        snapshot: &RuntimeSnapshot,
-        active: &Option<ModelRef>,
-        reasoning: &ReasoningConfig,
-        mode: PermissionMode,
-    ) -> Vec<SessionSetting> {
+        let mut state = self.runtime.configuration_view().await;
+        let snapshot = &state.runtime;
+        let active = &state.model_ref;
         let catalog = snapshot.registry.interactive_model_catalog().await;
-        let summary =
-            selection_summary(snapshot.assembly_plan.config(), active, reasoning, catalog);
+        let mut summary = selection_summary(
+            snapshot.assembly_plan.config(),
+            active,
+            &state.reasoning,
+            catalog,
+        );
+        summary.project_active_reasoning(&snapshot.registry, active.as_ref(), &mut state.reasoning);
         let active_name = active.as_ref().map(|model| model.model.as_str());
         let settings = render_selection(
-            mode,
+            state.permission_mode,
             active_name,
-            reasoning.effort.as_deref(),
+            state.reasoning.effort.as_deref(),
             summary
                 .models
                 .into_iter()
@@ -311,7 +309,7 @@ impl super::AppServerHandle {
             &summary.efforts,
             summary.error.is_some(),
         );
-        with_behavior(self, &snapshot.registry, active.as_ref(), settings).await
+        with_behavior(self, &state, settings).await
     }
 
     pub async fn set_session_setting(&self, update: SessionSettingUpdate) -> Result<()> {
@@ -333,7 +331,7 @@ impl super::AppServerHandle {
                 .await;
         }
         if update.id == "behavior_mode" {
-            let baseline = self.config.read().await;
+            let baseline = self.authored_profile().await;
             if baseline.modes.is_empty() {
                 return Err(InvalidSessionSetting::unavailable(&update.id).into());
             }
@@ -377,88 +375,116 @@ impl super::AppServerHandle {
                 })
                 .await;
         }
-        let (snapshot, active, reasoning, mode) = self.runtime.configuration_view().await;
-        if matches!(update.id.as_str(), "model" | "reasoning_effort") {
-            if let (Some(active), Some(value)) = (&active, update.value.as_str()) {
-                if update.id == "reasoning_effort" && value == DEFAULT_EFFORT {
-                    return self.set_reasoning_effort(None).await;
-                }
-                let catalog = snapshot
-                    .registry
-                    .last_shared_model_catalog(&active.provider);
-                if update.id == "model" {
-                    let available = match &catalog {
-                        Some(catalog) => catalog.models.iter().any(|entry| {
-                            entry.id == value
-                                && model_visible(&entry.id, entry.hidden, Some(&active.model))
-                        }),
-                        None => snapshot
-                            .assembly_plan
-                            .config()
-                            .providers
-                            .values()
-                            .any(|profile| {
-                                profile.provider == active.provider && profile.model == value
-                            }),
-                    };
-                    if available {
-                        drop(catalog);
-                        return self
-                            .update_selection(SelectionUpdate::Model {
-                                model: value.into(),
-                                scope: ModelNameScope::Picker(active.provider.clone()),
-                            })
-                            .await;
-                    }
-                }
-                if update.id == "reasoning_effort"
-                    && let Some(effort) = value.strip_prefix("effort:")
-                    && catalog.is_some_and(|catalog| {
-                        catalog.models.iter().any(|entry| {
-                            entry.id == active.model
-                                && entry
-                                    .reasoning_efforts
-                                    .iter()
-                                    .any(|choice| choice == effort)
-                        })
-                    })
-                {
-                    return self.set_reasoning_effort(Some(effort.into())).await;
-                }
-            }
+        if !matches!(update.id.as_str(), "model" | "reasoning_effort") {
+            return Err(InvalidSessionSetting::unavailable(&update.id).into());
         }
-        let settings = self
-            .settings_for(&snapshot, &active, &reasoning, mode)
-            .await;
-        drop(snapshot);
-        let setting = settings
-            .iter()
-            .find(|setting| setting.id == update.id)
+        let RuntimeExecutionState {
+            runtime: snapshot,
+            model_ref: active,
+            reasoning,
+            ..
+        } = self.runtime.configuration_view().await;
+        let model = active
+            .as_ref()
             .ok_or_else(|| InvalidSessionSetting::unavailable(&update.id))?;
-        let SessionSettingControl::Select { options, .. } = &setting.control else {
-            return Err(InvalidSessionSetting("unsupported session setting control".into()).into());
+        if update.id == "reasoning_effort" && update.value == DEFAULT_EFFORT {
+            return self.set_reasoning_effort(None).await;
+        }
+        let config = snapshot.assembly_plan.config();
+        let from_catalog = |catalog: &crate::contracts::ModelCatalog,
+                            scope: fn(String) -> ModelNameScope| {
+            let names = catalog
+                .models
+                .iter()
+                .filter(|row| model_visible(&row.id, row.hidden, Some(&model.model)))
+                .map(|row| row.id.as_str());
+            let efforts = || {
+                catalog
+                    .models
+                    .iter()
+                    .find(|row| row.id == model.model)
+                    .map(|row| row.reasoning_efforts.as_slice())
+                    .unwrap_or_default()
+            };
+            preference(&update, model, scope, names, efforts)
         };
-        let value = select_value(update.value)?;
-        if !options.iter().any(|option| option.value == value) {
-            return Err(InvalidSessionSetting::absent(&update.id).into());
-        }
-        match update.id.as_str() {
-            "model" => {
-                let model = active.ok_or_else(|| InvalidSessionSetting::unavailable(&update.id))?;
-                self.update_selection(SelectionUpdate::Model {
-                    model: value,
-                    scope: ModelNameScope::Discovered(model.provider),
-                })
-                .await?
+        // A cached miss is not a rejection. The picker owns known choices; only
+        // refresh when its own catalogue (or the local defaults) cannot admit one.
+        let known = match snapshot.registry.last_shared_model_catalog(&model.provider) {
+            Some(catalog) => from_catalog(&catalog, ModelNameScope::Picker),
+            None => preference(
+                &update,
+                model,
+                ModelNameScope::Picker,
+                config
+                    .providers
+                    .values()
+                    .filter(|profile| profile.provider == model.provider)
+                    .map(|profile| profile.model.as_str()),
+                || &[],
+            ),
+        };
+        let selection = if let Ok(known) = known {
+            known
+        } else {
+            match snapshot.registry.interactive_model_catalog().await {
+                Ok(Some(catalog)) => from_catalog(&catalog, ModelNameScope::Discovered)?,
+                Ok(None) => {
+                    let local = selection_summary(config, &active, &reasoning, Ok(None));
+                    preference(
+                        &update,
+                        model,
+                        ModelNameScope::Discovered,
+                        local.models.iter().map(|row| row.name.as_str()),
+                        || &local.efforts,
+                    )?
+                }
+                Err(_) => return Err(InvalidSessionSetting::unavailable(&update.id).into()),
             }
-            "reasoning_effort" => {
-                self.set_reasoning_effort(value.strip_prefix("effort:").map(str::to_owned))
-                    .await?
-            }
-            _ => bail!("unsupported session setting {:?}", update.id),
-        }
-        Ok(())
+        };
+        drop(snapshot);
+        self.update_selection(selection).await
     }
+}
+
+// Admit against catalogue IDs, without constructing client controls, allocating
+// labels or reading unrelated behavior and provider documents.
+fn preference<'a>(
+    update: &SessionSettingUpdate,
+    active: &ModelRef,
+    scope: fn(String) -> ModelNameScope,
+    visible: impl Iterator<Item = &'a str>,
+    efforts: impl FnOnce() -> &'a [String],
+) -> Result<SelectionUpdate, InvalidSessionSetting> {
+    let unavailable = || InvalidSessionSetting::unavailable(&update.id);
+    let absent = || InvalidSessionSetting::absent(&update.id);
+    let value = || {
+        update
+            .value
+            .as_str()
+            .ok_or_else(InvalidSessionSetting::wrong_type)
+    };
+    if update.id == "model" {
+        let mut visible = visible.peekable();
+        visible.peek().ok_or_else(unavailable)?;
+        let value = value()?;
+        if !visible.any(|name| name == value) {
+            return Err(absent());
+        }
+        return Ok(SelectionUpdate::Model {
+            model: value.to_owned(),
+            scope: scope(active.provider.clone()),
+        });
+    }
+    let choices = efforts();
+    if choices.is_empty() {
+        return Err(unavailable());
+    }
+    let effort = value()?
+        .strip_prefix("effort:")
+        .filter(|effort| choices.iter().any(|choice| choice == effort))
+        .ok_or_else(absent)?;
+    Ok(SelectionUpdate::ReasoningEffort(Some(effort.to_owned())))
 }
 
 #[cfg(test)]

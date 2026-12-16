@@ -67,7 +67,7 @@ impl HttpAppState {
         security: HttpSecurity,
     ) -> anyhow::Result<Self> {
         let launch = HttpLaunchContext {
-            config: server.config.read().await.clone(),
+            config: server.authored_profile().await,
             cwd,
             config_path: server.config_path.clone(),
             profile_was_present: server
@@ -163,11 +163,20 @@ impl HttpAppState {
     /// Resolve caller spelling through live descriptors first. This also works
     /// before an admitted session has materialized its storage directory.
     pub(super) async fn resolve_session_dir(&self, path: PathBuf) -> anyhow::Result<PathBuf> {
+        Ok(self.resolve_session_read(path).await?.0)
+    }
+
+    /// A successful cold Open supplies both the canonical path and the
+    /// generation-bound reader. Read-only callers can use it after routing.
+    pub(super) async fn resolve_session_read(
+        &self,
+        path: PathBuf,
+    ) -> anyhow::Result<(PathBuf, Option<crate::core::SessionStore>)> {
         let key = session_key(path.clone());
         {
             let servers = self.session_servers.lock().await;
             if servers.contains_key(key.as_path()) {
-                return Ok(key);
+                return Ok((key, None));
             }
             // The journal locator is a compatibility alias, not a registry key.
             for (dir, server) in servers.iter() {
@@ -176,21 +185,22 @@ impl HttpAppState {
                     .session_store()
                     .is_some_and(|store| session_key(store.journal_path()) == key)
                 {
-                    return Ok(dir.to_path_buf());
+                    return Ok((dir.to_path_buf(), None));
                 }
             }
         }
         let Some(storage) = self.storage.clone() else {
-            return Ok(key);
+            return Ok((key, None));
         };
         let opened =
             tokio::task::spawn_blocking(move || crate::core::SessionStore::open(storage, path))
                 .await?;
         // Missing/deleted paths still need their lifecycle gate before resume
         // or delete determines the authoritative outcome.
-        Ok(opened
-            .map(|store| session_key(store.session_dir().to_owned()))
-            .unwrap_or(key))
+        Ok(match opened {
+            Ok(store) => (session_key(store.session_dir().to_owned()), Some(store)),
+            Err(_) => (key, None),
+        })
     }
 
     pub(super) async fn remove_session_server(

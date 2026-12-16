@@ -13,27 +13,22 @@ use crate::{
     path_gates::PathGates,
 };
 
-#[derive(Debug)]
-pub struct JsonlEventStore {
+pub(crate) struct JsonlEventStore {
     path: PathBuf,
     lock: Arc<Mutex<()>>,
+    persist_deltas: bool,
+    live: Option<Arc<dyn EventSink>>,
 }
 
 impl JsonlEventStore {
-    pub fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(
+        path: PathBuf,
+        persist_deltas: bool,
+        live: Option<Arc<dyn EventSink>>,
+    ) -> Self {
         Self {
             lock: lock_for_path(&path),
             path,
-        }
-    }
-
-    pub(crate) fn with_live_events(
-        self,
-        persist_deltas: bool,
-        live: Arc<dyn EventSink>,
-    ) -> impl EventSink {
-        LoggedLiveEvents {
-            log: self,
             persist_deltas,
             live,
         }
@@ -67,28 +62,22 @@ impl JsonlEventStore {
 #[async_trait::async_trait]
 impl EventSink for JsonlEventStore {
     async fn append(&self, envelope: EventEnvelope) -> Result<()> {
-        self.append_record(envelope).await
-    }
-}
-
-struct LoggedLiveEvents {
-    log: JsonlEventStore,
-    persist_deltas: bool,
-    live: Arc<dyn EventSink>,
-}
-
-#[async_trait::async_trait]
-impl EventSink for LoggedLiveEvents {
-    async fn append(&self, envelope: EventEnvelope) -> Result<()> {
-        // The durable writer only reads the event. Keep the original owner
-        // for the live sink, including when this delta is not persisted.
-        let logged = if self.persist_deltas || !is_streaming_delta(&envelope.event) {
-            self.log.append_record(&envelope).await
+        let persist = self.persist_deltas || !is_streaming_delta(&envelope.event);
+        if let Some(live) = &self.live {
+            // Keep the original envelope for live even when it is not logged.
+            let logged = if persist {
+                self.append_record(&envelope).await
+            } else {
+                Ok(())
+            };
+            // Deliver live even after a durable failure, reporting the first error.
+            logged.and(live.append(envelope).await)
+        } else if persist {
+            // Without a live recipient, release the envelope before file IO.
+            self.append_record(envelope).await
         } else {
             Ok(())
-        };
-        // Deliver live even after a durable failure, reporting the first error.
-        logged.and(self.live.append(envelope).await)
+        }
     }
 }
 
@@ -149,38 +138,6 @@ impl EventSink for InMemoryEventStore {
 impl From<InMemoryEventStore> for Arc<dyn EventSink> {
     fn from(store: InMemoryEventStore) -> Self {
         Arc::new(store)
-    }
-}
-
-/// Fan-out sink: forwards every event to an ordered list of inner sinks.
-/// If any inner sink fails, the first error is returned — but all inner
-/// sinks still receive the event first (best-effort delivery).
-#[cfg(test)]
-#[derive(Clone)]
-pub struct FanoutEventSink {
-    sinks: Vec<Arc<dyn EventSink>>,
-}
-
-#[cfg(test)]
-impl FanoutEventSink {
-    pub fn new(sinks: Vec<Arc<dyn EventSink>>) -> Self {
-        Self { sinks }
-    }
-}
-
-#[cfg(test)]
-#[async_trait::async_trait]
-impl EventSink for FanoutEventSink {
-    async fn append(&self, envelope: EventEnvelope) -> Result<()> {
-        let Some((last, others)) = self.sinks.split_last() else {
-            return Ok(());
-        };
-        let mut result = Ok(());
-        for sink in others {
-            // Keep the first failure without skipping any later deliveries.
-            result = result.and(sink.append(envelope.clone()).await);
-        }
-        result.and(last.append(envelope).await)
     }
 }
 

@@ -94,24 +94,25 @@ impl Window {
 
 pub fn page(
     sid: &str,
-    rows: &[AppTranscriptMessage],
+    rows: Vec<AppTranscriptMessage>,
     model: &Value,
     window: Window,
     idle: bool,
     links: &crate::children::Children,
 ) -> Value {
     let mut messages = Vec::with_capacity(rows.len());
-    for (offset, row) in rows.iter().enumerate().rev() {
+    let mut next_is_user = false;
+    for (offset, row) in rows.into_iter().enumerate().rev() {
         let i = window.start + offset;
-        let data = message(sid, i, row, model, links.project(sid, row));
+        let child = links.project(sid, &row);
+        let (streaming, measured) = (row.streaming, row.turn_metrics.is_some());
+        let (is_user, is_assistant) = (row.role == "user", row.role == "assistant");
+        let data = message(sid, i, row, model, child);
         // A session can span days. OpenCode measures duration from the first
         // user prompt since the last idle marker. Keep markers tied to their
         // row so a page boundary cannot duplicate or lose them.
-        if !row.streaming
-            && (row.turn_metrics.is_some()
-                || row.role == "assistant"
-                    && (rows.get(offset + 1).is_some_and(|next| next.role == "user")
-                        || i + 1 == window.total && idle))
+        if !streaming
+            && (measured || is_assistant && (next_is_user || i + 1 == window.total && idle))
         {
             let time = data["time"]["completed"]
                 .as_u64()
@@ -121,6 +122,7 @@ pub fn page(
                 "type":"idle","outcome":"succeeded","time":{"created":time}}));
         }
         messages.push(data);
+        next_is_user = is_user;
     }
     if window.asc {
         messages.reverse();
@@ -131,10 +133,14 @@ pub fn page(
 }
 
 pub fn tool_input(input: &Value) -> Value {
+    owned_tool_input(input.clone())
+}
+
+fn owned_tool_input(input: Value) -> Value {
     if input.is_object() {
-        input.clone()
+        input
     } else {
-        json!({"value":input})
+        Value::Object([("value".into(), input)].into_iter().collect())
     }
 }
 
@@ -151,8 +157,23 @@ fn tool_part(id: &str, name: &str, state: Value, time: Value) -> Value {
     part
 }
 
-fn tool(row: &AppTranscriptTool, at: u64) -> Value {
-    let args = tool_input(row.effective_args.as_ref().unwrap_or(&row.args));
+fn tool(row: AppTranscriptTool, at: u64) -> Value {
+    let launch = crate::children::launch(&row.name);
+    let name = if launch { "task" } else { &row.name };
+    let source = row.effective_args.as_ref().unwrap_or(&row.args);
+    let description = (launch && source["description"].is_null()).then(|| {
+        crate::children::description(&row.args)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(140)
+            .collect::<String>()
+    });
+    let mut args = owned_tool_input(row.effective_args.unwrap_or(row.args));
+    if let Some(description) = description {
+        args["description"] = Value::String(description);
+    }
     let result = printable(row.result.as_deref().unwrap_or_default());
     let mut time = json!({"created":at,"ran":at});
     let mut state = match row.status.as_str() {
@@ -172,13 +193,13 @@ fn tool(row: &AppTranscriptTool, at: u64) -> Value {
     if let Some(parent) = &row.parent_call_id {
         state["metadata"] = parent_metadata(parent);
     }
-    tool_part(&row.call_id, &row.name, state, time)
+    tool_part(&row.call_id, name, state, time)
 }
 
 fn message(
     sid: &str,
     index: usize,
-    row: &AppTranscriptMessage,
+    row: AppTranscriptMessage,
     model: &Value,
     child: Option<String>,
 ) -> Value {
@@ -197,24 +218,8 @@ fn message(
     if row.role == "user" {
         return json!({"id":key,"type":"user","time":{"created":at},"text":text,"files":[],"agents":[]});
     }
-    let mut content = if let Some(call) = &row.tool {
-        let mut rendered = tool(call, at);
-        if crate::children::launch(&call.name) {
-            rendered["name"] = json!("task");
-            if rendered["state"]["input"]["description"].is_null() {
-                let title = crate::children::description(&call.args);
-                rendered["state"]["input"]["description"] = json!(
-                    title
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .chars()
-                        .take(140)
-                        .collect::<String>()
-                );
-            }
-        }
-        rendered
+    let mut content = if let Some(call) = row.tool {
+        tool(call, at)
     } else if let Some(agent) = &row.subagent {
         let mut state =
             json!({"input":{"agent":agent.role,"description":agent.description},"metadata":{}});
@@ -271,7 +276,7 @@ mod tests {
     use crate::transcript::Transcript;
     fn page(sid: &str, rows: &Transcript, model: &Value, window: Window) -> Value {
         let idle = rows.activity.is_none();
-        let rows = &rows.rows[window.resident(0)];
+        let rows = rows.rows[window.resident(0)].to_vec();
         super::page(sid, rows, model, window, idle, &Default::default())
     }
     #[test]
@@ -294,7 +299,7 @@ mod tests {
         let links = crate::children::Children::default();
         let result = super::page(
             "ses_parent",
-            &rows.rows,
+            rows.rows,
             &Value::Null,
             Window::new("", 1, 100).unwrap(),
             true,
@@ -321,7 +326,7 @@ mod tests {
         };
         for status in ["running", "done", "failed"] {
             row.status = status.into();
-            let part = tool(&row, 4);
+            let part = tool(row.clone(), 4);
             assert_eq!(
                 part["state"]["metadata"]["proteus"]["parentCallId"],
                 "outer"
@@ -329,7 +334,7 @@ mod tests {
             assert_eq!(part["state"]["input"], row.args);
         }
         row.parent_call_id = None;
-        assert!(tool(&row, 4)["state"]["metadata"].is_null());
+        assert!(tool(row, 4)["state"]["metadata"].is_null());
     }
 
     #[test]
@@ -379,11 +384,11 @@ mod tests {
             output_tokens: Some(24),
             elapsed_ms: Some(800),
         }));
-        let settled = message("a", 0, row, &Value::Null, None);
+        let settled = message("a", 0, row.clone(), &Value::Null, None);
         assert_eq!(settled["time"]["completed"], 0);
         assert_eq!(settled["metadata"]["proteus"]["modelElapsedMs"], 800);
         row.streaming = true;
-        let partial = message("a", 0, row, &Value::Null, None);
+        let partial = message("a", 0, row.clone(), &Value::Null, None);
         assert!(partial["time"].get("completed").is_none());
         assert!(partial.get("finish").is_none());
     }

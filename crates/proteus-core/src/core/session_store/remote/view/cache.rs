@@ -2,6 +2,7 @@
 use std::{
     borrow::{Borrow, Cow},
     collections::BTreeMap,
+    sync::Arc,
 };
 
 use anyhow::{Result, bail, ensure};
@@ -11,7 +12,7 @@ use proteus_contracts::{
         ModelContextObservation, SessionStorageRequest as Request,
         SessionStorageResponse as Response, StorageSessionDescriptor, StorageSnapshot,
     },
-    model_standard::CanonicalMessage,
+    model_standard::{CanonicalMessage, MessageRole},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -64,21 +65,9 @@ impl RemoteCacheSource {
         if !store.service.supports_display_tail() {
             return false;
         }
-        let request = Request::ReadDisplayTail {
-            session: store.descriptor.session.clone(),
-            source: Some(self.snapshot.clone()),
-        };
-        let Ok(response) = store.request(request.clone()) else {
-            return false;
-        };
-        request.validate_response(&response).is_ok()
-            && matches!(
-                response,
-                Response::DisplayTail {
-                    source_matches: true,
-                    ..
-                }
-            )
+        store
+            .read_display_tail(Some(self.snapshot.clone()))
+            .is_ok_and(|(_, source_matches)| source_matches)
     }
 
     pub(super) fn display_is_current(&self, store: &RemoteSessionStore) -> bool {
@@ -172,6 +161,17 @@ fn read_value(store: &RemoteSessionStore, key: &str) -> Option<Value> {
     }
 }
 
+/// Bind display metadata to the observed locator without claiming freshness.
+pub(super) fn summary_matches(
+    descriptor: &StorageSessionDescriptor,
+    summary: &AppSessionSummary,
+) -> bool {
+    summary.session_id == descriptor.session.session_id
+        && summary.parent_session_id == descriptor.parent_session_id
+        && descriptor.local_path.as_deref() == Some(summary.session_dir.as_path())
+        && summary.workspace_path == descriptor.workspace_path
+}
+
 impl RemoteSessionStore {
     /// A sidebar hint may lag behind an append. Only the candidate descriptor
     /// supplies identity, location and ordering for this metadata-only view.
@@ -210,10 +210,7 @@ impl RemoteSessionStore {
                 } = serde_json::from_value(document.value).ok()?;
                 (supported_formats.contains(&format)
                     && source.snapshot.session == descriptor.session
-                    && summary.session_id == descriptor.session.session_id
-                    && summary.parent_session_id == descriptor.parent_session_id
-                    && descriptor.local_path.as_deref() == Some(summary.session_dir.as_path())
-                    && summary.workspace_path == descriptor.workspace_path)
+                    && summary_matches(descriptor, &summary))
                     .then_some((summary.message_count, summary.preview))
             })
     }
@@ -318,10 +315,7 @@ fn matches<U: Borrow<SessionUsageSnapshot>>(
 ) -> bool {
     header.format == FORMAT
         && header.source.snapshot.session == store.descriptor.session
-        && header.summary.session_id == store.session_id()
-        && header.summary.parent_session_id == store.parent_session_id()
-        && header.summary.session_dir == store.session_dir()
-        && header.summary.workspace_path == store.descriptor.workspace_path
+        && summary_matches(&store.descriptor, &header.summary)
         && header.summary.message_count == header.conversation.rows
         && header.revision == header.source.snapshot.revision.history_revision
         && header.usage.borrow().session_id == store.session_id()
@@ -355,6 +349,12 @@ impl<U> CheckedHeader<U> {
 
     fn context(&self) -> CheckedSection<'_> {
         CheckedSection(&self.0.context)
+    }
+
+    // The checked header already binds these immutable sections to the
+    // handle. Decoding supplies the row count; the source can have advanced.
+    fn confirm_read(&self, store: &RemoteSessionStore, message_count: usize) -> bool {
+        self.0.summary.message_count == message_count && self.0.source.display_is_current(store)
     }
 }
 
@@ -457,17 +457,7 @@ fn load_cached<T>(
         return None;
     }
     let (value, message_count) = read(&checked)?;
-    confirm_cached_read(store, &checked.0, checked.0.usage, message_count).then_some(value)
-}
-
-fn confirm_cached_read<U>(
-    store: &RemoteSessionStore,
-    header: &Header<U>,
-    usage_session_id: proteus_contracts::domain::SessionId,
-    message_count: usize,
-) -> bool {
-    SessionReadModel::matches_parts(store, &header.summary, usage_session_id, message_count)
-        && header.source.display_is_current(store)
+    checked.confirm_read(store, message_count).then_some(value)
 }
 
 fn read_conversation<U>(
@@ -486,14 +476,8 @@ pub(super) fn load_model(store: &RemoteSessionStore) -> Option<SessionReadModel>
     let checked = fresh_checked_header(store)?;
     let conversation = read_conversation(store, &checked)?;
     let transcript = checked.transcript().read_full(store)?;
+    checked.confirm_read(store, conversation.messages.len()).then_some(())?;
     let CheckedHeader(header) = checked;
-    confirm_cached_read(
-        store,
-        &header,
-        header.usage.session_id,
-        conversation.messages.len(),
-    )
-    .then_some(())?;
     Some(SessionReadModel {
         summary: header.summary,
         conversation,
@@ -548,75 +532,165 @@ fn project_transcript<T>(
     })
 }
 
-pub(super) fn load_named_transcript(
-    store: &RemoteSessionStore,
-    revision: &str,
-) -> Option<Vec<AppTranscriptMessage>> {
-    let section = named_transcript_section(store, revision)?;
-    CheckedSection(&section).read_full(store)
+// Read a retained revision from the immutable publication in memory, or from
+// the *same* validated revision on disk. Never substitute the latest source.
+pub(super) enum NamedTranscript<'a> {
+    Pending(Arc<PublishingTranscript>),
+    Saved(StoredTranscript<'a>),
 }
 
-fn named_transcript_section(store: &RemoteSessionStore, revision: &str) -> Option<Section> {
-    let (CheckedHeader(header), _) = checked_header_at_revision(store, revision)?;
-    Some(header.transcript)
-}
-
-pub(super) fn load_named_transcript_summary(
-    store: &RemoteSessionStore,
-    revision: &str,
-) -> Option<(usize, TextPreview)> {
-    let section = named_transcript_section(store, revision)?;
-    let mut preview = TextPreview::default();
-    // Visit every typed row to preserve the full-read integrity checks.
-    CheckedSection(&section).visit_full(store, |row: AppTranscriptMessage| {
-        preview.observe(row.role == "user", &row.text);
-        Some(())
-    })?;
-    Some((section.rows, preview))
-}
-
-/// Keep the navigation index separate so page reads and startup never decode it.
-pub(super) fn load_named_transcript_turns(
-    store: &RemoteSessionStore,
-    revision: &str,
-) -> Option<AppTranscriptTurns> {
-    // Only this transcript and its source are needed after header checks.
-    let (section, source, verified_revision) = {
-        let (CheckedHeader(header), verified_revision) =
-            checked_header_at_revision(store, revision)?;
-        (header.transcript, header.source, verified_revision)
-    };
-    let key = format!("display-turns-v1-{revision}");
-    let total = section.rows;
-    if let Some(turns) = read_value(store, &key)
-        .and_then(|value| serde_json::from_value::<AppTranscriptTurns>(value).ok())
-        && turns.revision == revision
-        && turns.total == total
-        && turns.user_rows.last().is_none_or(|&last| last < total)
-        && turns.user_rows.windows(2).all(|pair| pair[0] < pair[1])
-    {
-        return Some(turns);
+impl<'a> NamedTranscript<'a> {
+    pub(super) fn read(store: &'a RemoteSessionStore, revision: &str) -> Option<Self> {
+        if let Some(pending) = store.publishing_transcript(Some(revision)) {
+            return Some(Self::Pending(pending));
+        }
+        StoredTranscript::read_named(store, revision).map(Self::Saved)
     }
 
-    let mut turns = AppTranscriptTurns {
-        revision: verified_revision,
-        total,
-        user_rows: Vec::new(),
-    };
-    let mut ix = 0;
-    CheckedSection(&section).visit_full(store, |row: AppTranscriptMessage| {
-        if row.role == "user" {
-            turns.user_rows.push(ix);
+    pub(super) fn rows(self) -> Option<Vec<AppTranscriptMessage>> {
+        match self {
+            Self::Pending(pending) => Some(pending.rows.copy_range(0..pending.rows.len())),
+            Self::Saved(saved) => CheckedSection(&saved.section).read_full(saved.store),
         }
-        ix += 1;
+    }
+
+    pub(super) fn visit(self, mut visit: impl FnMut(&AppTranscriptMessage)) -> Option<()> {
+        match self {
+            Self::Pending(pending) => match &pending.rows {
+                DisplayRows::Full(rows) => rows.iter().for_each(visit),
+                DisplayRows::Text(rows) => {
+                    for row in rows {
+                        visit(&row.clone().into_full());
+                    }
+                }
+            },
+            Self::Saved(saved) => saved.visit(visit)?,
+        }
         Some(())
-    })?;
-    // The validated positions no longer need the page index during encoding or I/O.
-    drop(section);
-    // A retained older revision can still be read if its pages survive.
-    // Its source-bound cache write may be rejected after the journal advances.
-    save_turns(store, &source, &turns);
-    Some(turns)
+    }
+
+    pub(super) fn summary(self) -> Option<(usize, TextPreview)> {
+        match self {
+            Self::Pending(pending) => Some((pending.rows.len(), pending.rows.preview())),
+            Self::Saved(saved) => {
+                let mut preview = TextPreview::default();
+                saved.visit(|row| preview.observe(row.role == "user", &row.text))?;
+                Some((saved.section.rows, preview))
+            }
+        }
+    }
+
+    pub(super) fn turns(self) -> Option<AppTranscriptTurns> {
+        match self {
+            Self::Pending(pending) => Some(pending.turns()),
+            Self::Saved(saved) => saved.turns(),
+        }
+    }
+
+    pub(super) fn page(
+        self,
+        window: crate::core::session_read_cache::TranscriptWindow,
+    ) -> Option<CachedTranscriptPage> {
+        match self {
+            Self::Pending(pending) => Some(pending.page(window)),
+            Self::Saved(saved) => saved.page(window),
+        }
+    }
+}
+
+// Only the verified transcript index survives the header read. In particular,
+// neither a second header lookup nor the usage ledger crosses page I/O.
+pub(super) struct StoredTranscript<'a> {
+    store: &'a RemoteSessionStore,
+    section: Section,
+    source: RemoteCacheSource,
+    base: Option<AppTranscriptBase>,
+    verified_revision: Option<String>,
+}
+
+impl<'a> StoredTranscript<'a> {
+    fn from_header(
+        store: &'a RemoteSessionStore,
+        checked: CheckedHeader<SessionId>,
+        verified_revision: Option<String>,
+    ) -> Self {
+        let CheckedHeader(header) = checked;
+        Self {
+            store,
+            section: header.transcript,
+            source: header.source,
+            base: header.base,
+            verified_revision,
+        }
+    }
+
+    fn read_named(store: &'a RemoteSessionStore, revision: &str) -> Option<Self> {
+        let (header, verified_revision) = checked_header_at_revision(store, revision)?;
+        Some(Self::from_header(store, header, Some(verified_revision)))
+    }
+
+    fn visit(&self, mut visit: impl FnMut(&AppTranscriptMessage)) -> Option<()> {
+        // Validate every typed row, even after the consumer has enough metadata.
+        CheckedSection(&self.section).visit_full(self.store, |row: AppTranscriptMessage| {
+            visit(&row);
+            Some(())
+        })
+    }
+
+    fn page(
+        self,
+        window: crate::core::session_read_cache::TranscriptWindow,
+    ) -> Option<CachedTranscriptPage> {
+        let range = match window.range(self.section.rows) {
+            Ok(range) => range,
+            Err(error) => return Some(Err(error)),
+        };
+        CheckedSection(&self.section)
+            .read_page(
+                self.store,
+                range,
+                self.base,
+                &self.source,
+                self.verified_revision,
+            )
+            .map(Ok)
+    }
+
+    /// Keep the navigation index separate so page reads and startup never decode it.
+    fn turns(self) -> Option<AppTranscriptTurns> {
+        let revision = self.verified_revision.as_deref()?;
+        let key = format!("display-turns-v1-{revision}");
+        let total = self.section.rows;
+        if let Some(turns) = read_value(self.store, &key)
+            .and_then(|value| serde_json::from_value::<AppTranscriptTurns>(value).ok())
+            && turns.revision == revision
+            && turns.total == total
+            && turns.user_rows.last().is_none_or(|&last| last < total)
+            && turns.user_rows.windows(2).all(|pair| pair[0] < pair[1])
+        {
+            return Some(turns);
+        }
+
+        let mut user_rows = Vec::new();
+        let mut ix = 0;
+        self.visit(|row| {
+            if row.role == "user" {
+                user_rows.push(ix);
+            }
+            ix += 1;
+        })?;
+        let turns = AppTranscriptTurns {
+            revision: self.verified_revision?,
+            total,
+            user_rows,
+        };
+        // The validated positions no longer need the page index during encoding or I/O.
+        drop(self.section);
+        // A retained older revision can still be read if its pages survive.
+        // Its source-bound cache write may be rejected after the journal advances.
+        save_turns(self.store, &self.source, &turns);
+        Some(turns)
+    }
 }
 
 pub(super) fn save_turns(
@@ -680,25 +754,19 @@ fn read_saved_view(
     Some((source, SessionReadView::from_page(summary, revision, page)))
 }
 
-pub(super) fn transcript_page(
+pub(super) fn latest_transcript_page(
     store: &RemoteSessionStore,
     window: crate::core::session_read_cache::TranscriptWindow,
-    expected: Option<&str>,
     stale_display: bool,
 ) -> Option<CachedTranscriptPage> {
-    if let Some(revision) = expected {
-        // A retained, explicitly named revision can be older than the journal.
-        let (header, revision) = checked_header_at_revision(store, revision)?;
-        return page_from_header(store, header, window, Some(revision));
-    }
-    let head = checked_header_without_ledger(store, HEAD)?;
+    let head = StoredTranscript::from_header(store, checked_header_without_ledger(store, HEAD)?, None);
     if stale_display {
-        return page_from_header(store, head, window, None);
+        return head.page(window);
     }
     // All page content is addressed by hash. Check the complete source identity
     // AFTER the read: an earlier probe adds no proof to a successful final check.
-    let source = head.0.source.clone();
-    let page = page_from_header(store, head, window, None);
+    let source = head.source.clone();
+    let page = head.page(window);
     if page.is_some() && source.confirmed_display(store) {
         return page;
     }
@@ -710,34 +778,12 @@ pub(super) fn transcript_page(
     // A publisher stores the named index before HEAD. If the last write failed,
     // a complete index for the current source may survive behind an older HEAD.
     // This remains a latest-page request; recheck after reading that index too.
-    let (saved, revision) = checked_header_at_revision(store, &current.revision()?)?;
-    if saved.0.source != current {
+    let saved = StoredTranscript::read_named(store, &current.revision()?)?;
+    if saved.source != current {
         return None;
     }
-    let page = page_from_header(store, saved, window, Some(revision))?;
+    let page = saved.page(window)?;
     (RemoteCacheSource::read(store)? == current).then_some(page)
-}
-
-fn page_from_header(
-    store: &RemoteSessionStore,
-    checked: CheckedHeader<SessionId>,
-    window: crate::core::session_read_cache::TranscriptWindow,
-    verified_revision: Option<String>,
-) -> Option<CachedTranscriptPage> {
-    // After checking the complete header, only the transcript index and the
-    // returned metadata are needed. Release unrelated sections and usage before I/O.
-    let (section, source, base) = {
-        let CheckedHeader(header) = checked;
-        (header.transcript, header.source, header.base)
-    };
-    let total = section.rows;
-    let range = match window.range(total) {
-        Ok(range) => range,
-        Err(error) => return Some(Err(error)),
-    };
-    CheckedSection(&section)
-        .read_page(store, range, base, &source, verified_revision)
-        .map(Ok)
 }
 
 pub(super) fn save_model(
@@ -1255,14 +1301,19 @@ fn rebuild_tools(
     })
 }
 
+pub(super) fn text_rows_preview<'a>(
+    rows: impl IntoIterator<Item = (bool, &'a str)>,
+) -> Option<String> {
+    let mut preview = TextPreview::default();
+    preview.observe_rows(rows);
+    preview.finish()
+}
+
 pub(super) fn plain_preview(messages: &[PlainHistoryMessage]) -> Option<String> {
-    proteus_session_semantics::session_preview::from_text_rows(
-        messages,
-        |message| {
-            *message.role_and_text().0 == proteus_contracts::model_standard::MessageRole::User
-        },
-        |message| message.role_and_text().1,
-    )
+    text_rows_preview(messages.iter().map(|message| {
+        let (role, text) = message.role_and_text();
+        (*role == MessageRole::User, text)
+    }))
 }
 
 pub(super) fn summary(

@@ -88,7 +88,7 @@ fn recording_model(
         ExecutionScope::fresh(CancellationToken::new()),
         recorder.clone(),
     );
-    let service = Arc::new(ModelService::new(Arc::new(ProgressAdapter::new(events))));
+    let service = Arc::new(ProgressAdapter::new(events));
     (BoundModel::new(service, binding, 0), recorder)
 }
 
@@ -140,7 +140,7 @@ async fn presentation_keeps_only_turn_attribution_and_preserves_recorded_stream(
             },
         ]);
         let model = BoundModel::new(
-            Arc::new(ModelService::new(Arc::new(adapter))),
+            Arc::new(adapter),
             binding.with_conversation(conversation),
             0,
         );
@@ -322,7 +322,7 @@ async fn start_failure_progress_is_validated_and_recorded() {
         failure: ModelFailure::other("request failed")
             .with_completed_messages(vec![message.clone()]),
     };
-    let model = BoundModel::new(Arc::new(ModelService::new(Arc::new(adapter))), binding, 0);
+    let model = BoundModel::new(Arc::new(adapter), binding, 0);
 
     let error = model
         .complete(request("start-failure-progress", "start"))
@@ -390,9 +390,9 @@ async fn stream_deadline_records_completed_progress() {
         recorder.clone(),
     );
     let model = BoundModel::new(
-        Arc::new(ModelService::new(Arc::new(CompletedThenPendingAdapter {
+        Arc::new(CompletedThenPendingAdapter {
             message: message.clone(),
-        }))),
+        }),
         binding,
         30,
     );
@@ -536,7 +536,7 @@ async fn recorded_prefix_keeps_late_reasoning_and_terminal_only_text() {
     ]);
     let sink = Arc::new(CollectingSink::default());
     let model = BoundModel::new(
-        Arc::new(ModelService::new(Arc::new(adapter))),
+        Arc::new(adapter),
         ModelExecutionBinding::for_turn(
             ExecutionScope::fresh(CancellationToken::new()),
             Arc::new(EventEmitter::new(sink.clone())),

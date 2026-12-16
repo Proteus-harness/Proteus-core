@@ -13,8 +13,8 @@ async fn baseline_profile_is_shared_with_the_runtime_across_publication() {
     let server = AgentAppServer::launch(config, workspace.path().into(), None)
         .await
         .unwrap();
-    let baseline = server.config.read().await.clone();
-    let previous = server.runtime.configuration_view().await.0;
+    let baseline = server.authored_profile().await;
+    let previous = server.runtime.snapshot().await;
     assert!(std::ptr::eq(
         baseline.as_ref(),
         previous.assembly_plan.config()
@@ -26,6 +26,7 @@ async fn baseline_profile_is_shared_with_the_runtime_across_publication() {
         "alternate".into(),
         crate::domain::BehaviorModeDefinition {
             instructions: Some("Use alternate instructions".into()),
+            permission_mode: Some(crate::domain::PermissionMode::Plan),
             ..Default::default()
         },
     );
@@ -37,13 +38,21 @@ async fn baseline_profile_is_shared_with_the_runtime_across_publication() {
         .await
         .unwrap();
 
-    let active = server.runtime.configuration_view().await.0;
-    let published = server.config.read().await.clone();
+    let active = server.runtime.snapshot().await;
+    let published = server.authored_profile().await;
     assert!(std::ptr::eq(
         published.as_ref(),
         active.assembly_plan.config()
     ));
     assert_eq!(published.profile.name, "updated profile");
+    assert!(Arc::ptr_eq(
+        previous.assembly_plan.authored_config(),
+        &baseline
+    ));
+    assert!(Arc::ptr_eq(
+        active.assembly_plan.authored_config(),
+        &published
+    ));
     assert_eq!(
         previous.assembly_plan.config().profile.name,
         baseline.profile.name
@@ -53,15 +62,33 @@ async fn baseline_profile_is_shared_with_the_runtime_across_publication() {
         published.profile.name
     );
     server.set_behavior_mode("alternate".into()).await.unwrap();
-    let overlay = server.runtime.configuration_view().await.0;
+    let overlay = server.runtime.snapshot().await;
     assert_eq!(overlay.assembly_plan.config().instructions.len(), 1);
     assert!(published.instructions.is_empty());
+    assert_eq!(
+        overlay.assembly_plan.config().permissions.mode,
+        crate::domain::PermissionMode::Plan
+    );
+    assert_eq!(
+        server.config_builder_snapshot().await.permission_mode,
+        published.permissions.mode.as_str()
+    );
+    let projection = serde_json::to_value(&overlay.assembly_plan).unwrap();
+    assert!(projection.get("authored").is_none());
+    assert!(Arc::ptr_eq(
+        overlay.assembly_plan.authored_config(),
+        &published
+    ));
 
     server
         .set_behavior_mode(session_behavior::DEFAULT.into())
         .await
         .unwrap();
-    let restored = server.runtime.configuration_view().await.0;
+    let restored = server.runtime.snapshot().await;
+    assert!(Arc::ptr_eq(
+        restored.assembly_plan.authored_config(),
+        &published
+    ));
     assert!(std::ptr::eq(
         published.as_ref(),
         restored.assembly_plan.config()

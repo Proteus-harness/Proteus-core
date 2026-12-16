@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a module from Proteus-modules and print its actual executable path."""
+"""Build Core and SDK binaries, a process fixture or the production Modules bundle."""
 import argparse
 import json
 from pathlib import Path
@@ -9,37 +9,61 @@ import sys
 from sources import resolve
 
 
-def build(profile="dev", target_dir=None, env=None):
-    """Build the aggregate test fixture, never the production module delivery."""
-    source = resolve("modules")
-    command = ["cargo", "build", "--locked", "--manifest-path", str(source / "Cargo.toml"),
-               "-p", "proteus-reference-module", "--bin", "proteus-reference-module",
-               "--profile", profile, "--message-format=json-render-diagnostics"]
+def build(profile="dev", target_dir=None, env=None, *, host=False, modules=None):
+    """Select one executable from Cargo for the CLI host or the aggregate fixture."""
+    if host:
+        from sources import ROOT as source
+        package, binary = "proteus-core", "proteus"
+        # Keep install.sh's caller-local Cargo configuration and toolchain.
+        cwd = Path.cwd()
+    else:
+        source = cwd = modules or resolve("modules")
+        package = binary = "proteus-reference-module"
+    flags = ["--manifest-path", str(source / "Cargo.toml"), "--profile", profile]
     if target_dir:
-        command += ["--target-dir", str(Path(target_dir).resolve())]
-    child = subprocess.Popen(command, cwd=source, env=env, stdout=subprocess.PIPE, text=True)
-    executable = None
-    for line in child.stdout:
-        message = json.loads(line)
-        if message.get("reason") == "compiler-message":
-            print(message["message"].get("rendered", ""), end="", file=sys.stderr)
-        elif (message.get("reason") == "compiler-artifact" and message.get("executable")
-              and message["target"]["name"] == "proteus-reference-module"):
-            executable = message["executable"]
-    status = child.wait()
-    if status:
-        raise SystemExit(status)
-    if not executable:
-        raise SystemExit("Module build did not emit an executable")
-    return executable
+        flags += ["--target-dir", str(Path(target_dir).resolve())]
+    manifest = source / "crates/proteus-core/Cargo.toml" if host else None
+    return build_binary(cwd, package, binary, flags, manifest, env=env)
+
+
+def build_binary(cwd, package, binary, flags, manifest, *, env=None):
+    """Resolve one normal executable from this Cargo invocation, not a target layout."""
+    command = ["cargo", "build", "--locked", *flags, "-p", package, "--bin", binary,
+               "--message-format=json-render-diagnostics"]
+    outputs, finished = [], []
+    with subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE, encoding="utf-8") as child:
+        for line in child.stdout:
+            message = json.loads(line)
+            reason = message.get("reason")
+            if reason == "compiler-message":
+                print(message["message"].get("rendered", ""), end="", file=sys.stderr)
+            elif reason == "build-finished":
+                finished.append(message.get("success"))
+            elif reason == "compiler-artifact":
+                target = message["target"]
+                if (target["name"] != binary or target["kind"] != ["bin"]
+                        or message["profile"].get("test") is not False):
+                    continue
+                if manifest is not None and (cwd / message["manifest_path"]).resolve() != manifest:
+                    continue
+                executable = message.get("executable")
+                if not isinstance(executable, str) or not executable:
+                    raise SystemExit(f"Cargo did not report an executable path for {binary}")
+                outputs.append(cwd / executable)
+    if child.returncode:
+        raise SystemExit(child.returncode)
+    if (len(finished) != 1 or finished[0] is not True
+            or len(outputs) != 1 or not outputs[0].is_file()):
+        raise SystemExit(f"Cargo did not report a successful build with one existing {binary} executable")
+    return str(outputs[0])
 
 
 def build_packages(profile="dev", target_dir=None, env=None, destination=None, reuse=False,
-                   node_runtimes=False, *, package=None):
+                   node_runtimes=False, *, package=None, modules=None):
     """Resolve caller-owned output paths before changing the child working directory."""
     if node_runtimes and destination is None:
         raise ValueError("--node-runtimes requires --bundle")
-    source = resolve("modules")
+    source = modules or resolve("modules")
     bundle = Path(destination).resolve() if destination is not None else None
     command = [sys.executable, str(source / "package.py"), "--profile", profile]
     if package is not None:
@@ -61,15 +85,19 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", default="dev")
     parser.add_argument("--target-dir")
-    parser.add_argument("--bundle", type=Path, help="deliver independent production modules into this runtime root")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--host", action="store_true", help="print the built Core CLI executable")
+    mode.add_argument("--bundle", type=Path, help="deliver independent production modules into this runtime root")
     parser.add_argument("--no-build", action="store_true", help="reuse recorded production artifacts with --bundle")
     parser.add_argument("--node-runtimes", action="store_true",
                         help="also install pinned Pi/OpenCode Node workers into --bundle")
     args = parser.parse_args()
     if args.node_runtimes and args.bundle is None:
         parser.error("--node-runtimes requires --bundle")
+    if args.host and args.no_build:
+        parser.error("--no-build cannot select a fresh --host executable")
     if args.bundle:
         build_packages(args.profile, args.target_dir, destination=args.bundle, reuse=args.no_build,
                        node_runtimes=args.node_runtimes)
     else:
-        print(build(args.profile, args.target_dir))
+        print(build(args.profile, args.target_dir, host=args.host))

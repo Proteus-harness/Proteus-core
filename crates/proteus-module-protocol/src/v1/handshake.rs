@@ -6,17 +6,19 @@ use proteus_process_host::{NewlineJsonFraming, ProcessTransport};
 
 use crate::{ProcessComponentBinding, handshake::validate_manifest};
 
-use super::wire::{host_id, initialize_request};
 use super::{
     COMPONENT_PROTOCOL_V3, ComponentFrame, WireDirection, parse_component_frame, parse_wire_id,
+    pending::WorkerGeneration,
+    wire::{host_id, initialize_request},
 };
 
-pub(crate) fn initialize_transport(
-    transport: &mut ProcessTransport<NewlineJsonFraming>,
+// The handshake owns the transport until it can return a validated worker.
+pub(super) fn initialize_transport(
+    mut transport: ProcessTransport<NewlineJsonFraming>,
     binding: &ProcessComponentBinding,
     generation: u64,
     timeout: Duration,
-) -> Result<ProcessComponentManifest> {
+) -> Result<WorkerGeneration> {
     let started = Instant::now();
     let initialize = binding.initialize();
     let params = serde_json::to_value(initialize)?;
@@ -59,5 +61,10 @@ pub(crate) fn initialize_transport(
         serde_json::from_value(result.map_err(anyhow::Error::from)?)
             .context("component-v1 initialize returned an invalid manifest")?;
     validate_manifest(&manifest, binding, COMPONENT_PROTOCOL_V3)?;
-    Ok(manifest)
+    Ok(WorkerGeneration {
+        stored: None,
+        history: None,
+        transport,
+        manifest,
+    })
 }

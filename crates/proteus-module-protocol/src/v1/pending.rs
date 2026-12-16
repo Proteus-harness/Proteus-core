@@ -104,7 +104,6 @@ pub(super) struct WorkerGeneration {
     pub stored: Option<super::history::Stored>,
     pub history: Option<(FrameDispatch, super::history::Base)>,
     pub transport: ProcessTransport<NewlineJsonFraming>,
-    pub pid: u32,
     pub manifest: proteus_kernel_contracts::process_module::ProcessComponentManifest,
 }
 

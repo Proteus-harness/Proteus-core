@@ -1,3 +1,5 @@
+use clap::ValueEnum;
+
 use super::*;
 use crate::cli_doctor::SessionScope;
 use crate::cli_init::InitProfile;
@@ -26,15 +28,9 @@ pub(crate) fn parse_cli_command(task: &[String]) -> Result<CliCommand<'_>> {
     Ok(match task.first().map(String::as_str) {
         Some("init") => CliCommand::Init(match &task[1..] {
             [] => InitProfile::Coding,
-            [profile] => match profile.as_str() {
-                "coding" => InitProfile::Coding,
-                "codex" => InitProfile::Codex,
-                "full" => InitProfile::Full,
-                "safe" => InitProfile::Safe,
-                other => {
-                    bail!("unknown init profile '{other}', expected coding, codex, full, or safe")
-                }
-            },
+            [profile] => InitProfile::from_str(profile, false).map_err(|_| {
+                anyhow::anyhow!("unknown init profile '{profile}', expected coding, codex, full, or safe")
+            })?,
             _ => bail!("usage: proteus init [coding|codex|full|safe]"),
         }),
         Some("modules") if task == ["modules", "list"] => CliCommand::ModulesList,
@@ -45,10 +41,12 @@ pub(crate) fn parse_cli_command(task: &[String]) -> Result<CliCommand<'_>> {
             [command, path] if command == "report" => CliCommand::EvalReport(path),
             _ => bail!("usage: proteus eval report <session-dir-or-journal-path>"),
         },
-        Some("replay") => CliCommand::PromptReplay(
-            parse_prompt_replay_command(task)?
-                .ok_or_else(|| anyhow::anyhow!("{}", prompt_replay_usage()))?,
-        ),
+        Some("replay") => match &task[1..] {
+            [command, args @ ..] if command == "prompt" => {
+                CliCommand::PromptReplay(parse_prompt_replay_args(args)?)
+            }
+            _ => bail!("{PROMPT_REPLAY_USAGE}"),
+        },
         Some("inspect") => parse_inspect(&task[1..])?,
         Some("doctor") => match &task[1..] {
             [] => CliCommand::Doctor(SessionScope::Workspace),

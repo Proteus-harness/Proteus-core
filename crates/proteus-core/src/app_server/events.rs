@@ -17,24 +17,21 @@ use session::SessionView;
 pub(super) use session::{RuntimeEventSink, SequencedEvent, TranscriptParts};
 
 #[derive(Clone)]
-pub(super) struct AppEventPublisher(Arc<Inner>);
+pub(super) enum AppEventPublisher {
+    Session(Arc<SessionPublisher>),
+    ProcessPeer(Arc<Mutex<Option<mpsc::WeakSender<WriterOutput>>>>),
+}
 
-struct Inner {
-    output: EventOutput,
+// Session-local projections belong only to the clients that subscribe to them.
+pub(super) struct SessionPublisher {
+    raw_events: Mutex<Option<broadcast::Sender<AppServerEvent>>>,
+    sequenced: broadcast::Sender<SequencedEvent>,
+    capacity: usize,
     view: Mutex<SessionView>,
     pending: Mutex<Pending>,
     updates: watch::Sender<Arc<AppServerEvent>>,
     queue: Option<watch::Receiver<QueuedMessagesSnapshot>>,
     binding_refresh: Mutex<binding_refresh::State>,
-}
-
-enum EventOutput {
-    Session {
-        raw_events: Mutex<Option<broadcast::Sender<AppServerEvent>>>,
-        sequenced: broadcast::Sender<SequencedEvent>,
-        capacity: usize,
-    },
-    ProcessPeer(Mutex<Option<mpsc::WeakSender<WriterOutput>>>),
 }
 
 struct Pending {
@@ -120,39 +117,14 @@ impl AppEventPublisher {
         session_id: SessionId,
         queue: Option<watch::Receiver<QueuedMessagesSnapshot>>,
     ) -> Self {
-        Self::with_output(
-            session_id,
-            queue,
-            EventOutput::Session {
-                raw_events: Mutex::new(None),
-                sequenced: broadcast::channel(capacity).0,
-                capacity,
-            },
-        )
-    }
-
-    pub(super) fn for_process_peer(
-        session_id: SessionId,
-        output: &mpsc::Sender<WriterOutput>,
-    ) -> Self {
-        Self::with_output(
-            session_id,
-            None,
-            EventOutput::ProcessPeer(Mutex::new(Some(output.downgrade()))),
-        )
-    }
-
-    fn with_output(
-        session_id: SessionId,
-        queue: Option<watch::Receiver<QueuedMessagesSnapshot>>,
-        output: EventOutput,
-    ) -> Self {
         let pending = Pending {
             snapshot: AppPendingRequests::new(session_id, Uuid::new_v4().to_string()),
             queue_revision: 0,
         };
-        let publisher = Self(Arc::new(Inner {
-            output,
+        let publisher = Self::Session(Arc::new(SessionPublisher {
+            raw_events: Mutex::new(None),
+            sequenced: broadcast::channel(capacity).0,
+            capacity,
             view: Mutex::new(SessionView::new(
                 session_id,
                 pending.snapshot.stream_id.clone(),
@@ -175,43 +147,38 @@ impl AppEventPublisher {
         publisher
     }
 
-    pub(super) fn subscribe(&self) -> broadcast::Receiver<AppServerEvent> {
-        let EventOutput::Session {
-            raw_events,
-            capacity,
-            ..
-        } = &self.0.output
-        else {
+    pub(super) fn for_process_peer(output: &mpsc::Sender<WriterOutput>) -> Self {
+        Self::ProcessPeer(Arc::new(Mutex::new(Some(output.downgrade()))))
+    }
+
+    fn session(&self) -> &SessionPublisher {
+        let Self::Session(session) = self else {
             unreachable!("process peers forward to their stdio writer");
         };
-        raw_events
+        session
+    }
+
+    pub(super) fn subscribe(&self) -> broadcast::Receiver<AppServerEvent> {
+        let session = self.session();
+        session
+            .raw_events
             .lock()
             .expect("raw event channel lock")
-            .get_or_insert_with(|| broadcast::channel(*capacity).0)
+            .get_or_insert_with(|| broadcast::channel(session.capacity).0)
             .subscribe()
     }
 
     /// Observe published events without the session snapshot or raw-event clone.
     pub(super) fn subscribe_events(&self) -> broadcast::Receiver<SequencedEvent> {
-        let EventOutput::Session { sequenced, .. } = &self.0.output else {
-            unreachable!("process peers have no display snapshot");
-        };
-        sequenced.subscribe()
+        self.session().sequenced.subscribe()
     }
 
     /// Register at the same publication boundary as a raw subscriber, but
     /// receive shared events without creating the raw broadcast ring.
     pub(super) fn subscribe_ordered_events(&self) -> broadcast::Receiver<SequencedEvent> {
-        let EventOutput::Session {
-            raw_events,
-            sequenced,
-            ..
-        } = &self.0.output
-        else {
-            unreachable!("process peers forward to their stdio writer");
-        };
-        let _publication = raw_events.lock().expect("raw event channel lock");
-        sequenced.subscribe()
+        let session = self.session();
+        let _publication = session.raw_events.lock().expect("raw event channel lock");
+        session.sequenced.subscribe()
     }
 
     pub(super) fn subscribe_session(&self) -> AppSubscription {
@@ -227,7 +194,7 @@ impl AppEventPublisher {
 
     fn subscribe_pending(&self) -> watch::Receiver<Arc<AppServerEvent>> {
         drop(self.current_pending());
-        self.0.updates.subscribe()
+        self.session().updates.subscribe()
     }
 
     pub(super) fn pending_snapshot(&self) -> AppPendingRequests {
@@ -241,7 +208,7 @@ impl AppEventPublisher {
         let event = {
             // Queue catch-up and watch publication share the pending lock.
             let _pending = self.current_pending();
-            Arc::clone(&self.0.updates.borrow())
+            Arc::clone(&self.session().updates.borrow())
         };
         // The captured revision is immutable; do not hold either lock
         // while cloning for an owned caller or encoding for HTTP.
@@ -257,16 +224,23 @@ impl AppEventPublisher {
 
     #[track_caller]
     fn lock_view(&self) -> MutexGuard<'_, SessionView> {
-        self.0.view.lock().expect("session view lock")
+        self.session().view.lock().expect("session view lock")
     }
 
     #[track_caller]
     fn lock_binding_refresh(&self) -> MutexGuard<'_, binding_refresh::State> {
-        self.0.binding_refresh.lock().expect("binding refresh lock")
+        self.session()
+            .binding_refresh
+            .lock()
+            .expect("binding refresh lock")
     }
 
     fn current_pending(&self) -> MutexGuard<'_, Pending> {
-        let mut pending = self.0.pending.lock().expect("pending projection lock");
+        let mut pending = self
+            .session()
+            .pending
+            .lock()
+            .expect("pending projection lock");
         if let Some(queued) = self.queue_update(&mut pending) {
             self.publish_pending(&mut pending, queued);
         }
@@ -289,11 +263,11 @@ impl AppEventPublisher {
     }
 
     pub(super) fn projects_transcript(&self) -> bool {
-        matches!(self.0.output, EventOutput::Session { .. })
+        matches!(self, Self::Session(_))
     }
 
     pub(super) fn detach_process_peer(&self) {
-        if let EventOutput::ProcessPeer(output) = &self.0.output {
+        if let Self::ProcessPeer(output) = self {
             output.lock().expect("process peer output lock").take();
         }
     }
@@ -301,8 +275,8 @@ impl AppEventPublisher {
     /// Peer events and command replies share one ordered writer queue. Interactive
     /// requests wait for queue space and cannot be overwritten by runtime events.
     pub(super) async fn send_required(&self, event: AppServerEvent) -> anyhow::Result<()> {
-        match &self.0.output {
-            EventOutput::ProcessPeer(output) => {
+        match self {
+            Self::ProcessPeer(output) => {
                 let writer = {
                     let route = output.lock().expect("process peer output lock");
                     let Some(writer) = route.as_ref() else {
@@ -326,7 +300,7 @@ impl AppEventPublisher {
                 }
                 Ok(())
             }
-            EventOutput::Session { .. } => {
+            Self::Session(_) => {
                 let _ = self.send(event);
                 Ok(())
             }
@@ -343,7 +317,11 @@ impl AppEventPublisher {
             view.history = Ok(Arc::new(history));
         }
         view.apply(&event);
-        let mut pending = self.0.pending.lock().expect("pending projection lock");
+        let mut pending = self
+            .session()
+            .pending
+            .lock()
+            .expect("pending projection lock");
         let queued = self.queue_update(&mut pending);
         let changed = match &event {
             AppServerEvent::ApprovalRequested { request } => {
@@ -379,7 +357,7 @@ impl AppEventPublisher {
             // A request-only update carries the same queue revision. Do not
             // resample steering after publishing the sequenced event.
             let queued = queued.unwrap_or_else(|| {
-                let last = Arc::clone(&self.0.updates.borrow());
+                let last = Arc::clone(&self.session().updates.borrow());
                 Self::published_pending(&last).queued_user_messages.clone()
             });
             self.publish_pending(&mut pending, queued);
@@ -393,18 +371,14 @@ impl AppEventPublisher {
         seq: u64,
         event: AppServerEvent,
     ) -> Result<usize, broadcast::error::SendError<AppServerEvent>> {
-        let EventOutput::Session {
-            raw_events,
-            sequenced,
-            ..
-        } = &self.0.output
-        else {
+        let Self::Session(session) = self else {
             return Ok(0);
         };
-        let mut raw = raw_events.lock().expect("raw event channel lock");
+        let mut raw = session.raw_events.lock().expect("raw event channel lock");
         let Some(sender) = raw.as_ref().filter(|sender| sender.receiver_count() != 0) else {
             *raw = None;
-            return sequenced
+            return session
+                .sequenced
                 .send(SequencedEvent {
                     seq,
                     event: Arc::new(event),
@@ -413,7 +387,8 @@ impl AppEventPublisher {
         };
 
         let event = Arc::new(event);
-        let count = sequenced
+        let count = session
+            .sequenced
             .send(SequencedEvent {
                 seq,
                 event: Arc::clone(&event),
@@ -427,21 +402,20 @@ impl AppEventPublisher {
     }
 
     fn queue_update(&self, pending: &mut Pending) -> Option<Vec<AppQueuedUserMessage>> {
-        let queue = self.0.queue.as_ref()?.borrow();
+        let queue = self.session().queue.as_ref()?.borrow();
         if queue.revision == pending.queue_revision {
             return None;
         }
         pending.queue_revision = queue.revision;
         let queued = queue
-            .messages
+            .rows
             .iter()
-            .map(|row| (row, false))
-            .chain(queue.retained.iter().map(|row| (row, true)))
-            .map(|((id, text, image_count), retained)| AppQueuedUserMessage {
+            .enumerate()
+            .map(|(index, (id, text, image_count))| AppQueuedUserMessage {
                 message_id: *id,
                 text: text.as_str().to_owned(),
                 image_count: *image_count,
-                retained,
+                retained: index >= queue.queued,
             })
             .collect();
         Some(queued)
@@ -455,7 +429,7 @@ impl AppEventPublisher {
             .expect("pending sequence");
         // Coalesce intermediate revisions in the watch and share each
         // immutable payload across subscribers instead of copying on receive.
-        self.0.updates.send_replace(pending.shared_event(queued));
+        self.session().updates.send_replace(pending.shared_event(queued));
     }
 }
 

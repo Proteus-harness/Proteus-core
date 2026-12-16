@@ -171,11 +171,7 @@ fn recorded_model(
     );
     (
         recorder,
-        BoundModel::new(
-            Arc::new(ModelService::new(adapter)),
-            binding,
-            model_timeout_ms,
-        ),
+        BoundModel::new(adapter, binding, model_timeout_ms),
     )
 }
 
@@ -281,7 +277,7 @@ async fn stalled_delta_sink_still_allows_stream_deadline_to_record() {
         event_delay: Duration::from_millis(1),
         deltas: 10,
     });
-    let model = BoundModel::new(Arc::new(ModelService::new(adapter)), binding, 30);
+    let model = BoundModel::new(adapter, binding, 30);
 
     let error = model
         .complete(request("delayed-stream", "stalled-sink"))
@@ -303,11 +299,7 @@ async fn terminal_response_is_not_replaced_when_final_sink_stalls() {
         new_turn_id(),
         recorder.clone(),
     );
-    let model = BoundModel::new(
-        Arc::new(ModelService::new(Arc::new(ImmediateAdapter::new()))),
-        binding,
-        30,
-    );
+    let model = BoundModel::new(Arc::new(ImmediateAdapter::new()), binding, 30);
 
     let result = model
         .complete(request("immediate", "terminal-sink"))
@@ -331,9 +323,9 @@ async fn deadline_drops_provider_stream_before_waiting_for_error_recording() {
         recorder.clone(),
     );
     let model = BoundModel::new(
-        Arc::new(ModelService::new(Arc::new(DropObservedAdapter {
+        Arc::new(DropObservedAdapter {
             dropped: dropped.clone(),
-        }))),
+        }),
         binding,
         30,
     );
@@ -374,11 +366,11 @@ async fn cancellation_interrupts_stalled_presentation_with_no_deadline() {
         recorder.clone(),
     );
     let model = BoundModel::new(
-        Arc::new(ModelService::new(Arc::new(DelayedStreamAdapter {
+        Arc::new(DelayedStreamAdapter {
             start_delay: Duration::ZERO,
             event_delay: Duration::from_millis(1),
             deltas: 10,
-        }))),
+        }),
         binding,
         0,
     );
@@ -408,9 +400,9 @@ async fn cancellation_drops_provider_before_blocked_error_recording() {
         recorder.clone(),
     );
     let model = BoundModel::new(
-        Arc::new(ModelService::new(Arc::new(DropObservedAdapter {
+        Arc::new(DropObservedAdapter {
             dropped: dropped.clone(),
-        }))),
+        }),
         binding,
         0,
     );

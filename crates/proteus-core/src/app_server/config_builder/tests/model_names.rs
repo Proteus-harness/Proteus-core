@@ -482,13 +482,14 @@ async fn clearing_inline_choice_writes_only_the_requested_local_catalogue() {
             let next = AppConfig::load_with_settings_edits(&reference, Some(&edits), None)
                 .await
                 .unwrap();
-            persist_config_builder_with_components(
+            prepare_profile_write(
                 &reference,
                 &next,
                 &BTreeSet::new(),
                 edits.presets.as_ref(),
                 persistence::model_settings_delta(&Default::default()).as_deref(),
             )
+            .unwrap()
             .await
             .unwrap();
             let mut saved = read(&path).await;

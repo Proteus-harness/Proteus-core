@@ -1,12 +1,10 @@
 //! Startup uses source-checked display pages without opening a writer.
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use proteus_contracts::{
     app_protocol::AppTranscriptMessage,
-    contracts::{
-        SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES, SessionStorageRequest, SessionStorageResponse,
-    },
+    contracts::SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES,
     domain::ModelRequestUsage,
     model_standard::ContentPart,
     storage::journal::{HistoryMutationKind, JournalEntry, JournalRecord},
@@ -35,13 +33,63 @@ enum PreparedHistory {
 }
 
 pub(crate) enum DisplayRestore {
-    Cached(RemoteCacheSource),
-    // A bounded tail cannot prove the entire source. Only the background
-    // snapshot comparison may promote this already decoded candidate.
-    Preview {
+    CheckCached(RemoteCacheSource),
+    // Only a full source comparison can promote this already decoded page.
+    CheckPreview(Box<(RemoteCacheSource, SessionReadView)>),
+    RebuildPreview { prefer_records: bool },
+}
+
+pub(crate) enum RefreshedDisplay {
+    ConfirmedPreview(SessionReadView),
+    Project(RemoteValidatedRead),
+}
+
+impl DisplayRestore {
+    fn from_tail(
+        records: &[JournalRecord],
         candidate: Option<Box<(RemoteCacheSource, SessionReadView)>>,
-        prefer_records: bool,
-    },
+    ) -> Self {
+        // A newer row makes this candidate impossible, not merely unconfirmed.
+        // Only a candidate that could still match reserves the comparison path.
+        match candidate {
+            Some(candidate)
+                if !tail_has_advanced(records, candidate.0.snapshot.revision.session_seq) =>
+            {
+                Self::CheckPreview(candidate)
+            }
+            _ => Self::RebuildPreview {
+                prefer_records: prefer_record_pages(records),
+            },
+        }
+    }
+
+    pub(crate) fn is_preview(&self) -> bool {
+        !matches!(self, Self::CheckCached(_))
+    }
+
+    pub(crate) fn reconcile(self, store: RemoteSessionStore) -> Result<Option<RefreshedDisplay>> {
+        let (source, candidate) = match self {
+            Self::CheckCached(source) => (source, None),
+            Self::CheckPreview(candidate) => {
+                let (source, view) = *candidate;
+                (source, Some(view))
+            }
+            Self::RebuildPreview { prefer_records } => {
+                let read = if prefer_records {
+                    RemoteValidatedRead::open_display_records(store)?
+                } else {
+                    RemoteValidatedRead::open_for_display(store)?
+                };
+                return Ok(Some(RefreshedDisplay::Project(read)));
+            }
+        };
+        Ok(
+            match RemoteValidatedRead::open_for_display_if_changed(store, &source)? {
+                Some(read) => Some(RefreshedDisplay::Project(read)),
+                None => candidate.map(RefreshedDisplay::ConfirmedPreview),
+            },
+        )
+    }
 }
 
 impl PreparedSession {
@@ -57,19 +105,8 @@ impl PreparedSession {
         let store = RemoteSessionStore::open(service, session_dir)?;
         if preview && store.service.supports_display_tail() {
             let cached = store.saved_startup_candidate();
-            let request = SessionStorageRequest::ReadDisplayTail {
-                session: store.descriptor.session.clone(),
-                source: cached.as_ref().map(|(source, _)| source.snapshot.clone()),
-            };
-            let response = store.request(request.clone())?;
-            request.validate_response(&response)?;
-            let SessionStorageResponse::DisplayTail {
-                records,
-                source_matches,
-            } = response
-            else {
-                bail!("storage returned an unexpected display tail response");
-            };
+            let (records, source_matches) = store
+                .read_display_tail(cached.as_ref().map(|(source, _)| source.snapshot.clone()))?;
             let history = match cached {
                 Some((_, view)) if source_matches => PreparedHistory::Confirmed(view),
                 candidate => PreparedHistory::Preview(records, candidate.map(Box::new)),
@@ -160,24 +197,15 @@ impl PreparedSession {
             // The runtime still validates canonical history under its writer
             // lease before executing the next turn.
             PreparedHistory::Confirmed(view) => (view, None),
-            PreparedHistory::Cached(source, view) => (view, Some(DisplayRestore::Cached(source))),
+            PreparedHistory::Cached(source, view) => {
+                (view, Some(DisplayRestore::CheckCached(source)))
+            }
             PreparedHistory::Preview(records, candidate) => {
                 let (count, revision) = preview_history_hint(&records);
-                let prefer_records = candidate.is_none() && prefer_record_pages(&records);
-                // A newer row rules out equality. Skip the extra full snapshot
-                // comparison, but still build a strictly verified projection.
-                let candidate = candidate.filter(|cached| {
-                    !tail_has_advanced(&records, cached.0.snapshot.revision.session_seq)
-                });
+                let restore = DisplayRestore::from_tail(&records, candidate);
                 let transcript = render_preview(records);
                 let view = self.store.preview_view(count, revision, transcript)?;
-                (
-                    view,
-                    Some(DisplayRestore::Preview {
-                        candidate,
-                        prefer_records,
-                    }),
-                )
+                (view, Some(restore))
             }
         };
         Ok((self.store, view, cached_source))
@@ -280,6 +308,68 @@ mod tests {
         assert!(!tail_has_advanced(&tail, 42));
         assert!(!tail_has_advanced(&tail, 43));
         assert!(!tail_has_advanced(&[], 41));
+    }
+
+    #[test]
+    fn a_retired_preview_cannot_block_the_canonical_strategy() {
+        use proteus_contracts::contracts::{SessionLocator, StorageRevision, StorageSnapshot};
+        let n = 8_192;
+        let min = SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES.div_ceil(n as usize);
+        let candidate = |seq| {
+            let session_id = new_session_id();
+            Box::new((
+                RemoteCacheSource {
+                    snapshot: StorageSnapshot {
+                        session: SessionLocator {
+                            session_id,
+                            key: "fixture".into(),
+                        },
+                        snapshot_id: "fixture".into(),
+                        revision: StorageRevision {
+                            session_seq: seq,
+                            history_revision: seq,
+                        },
+                        content_sha256: "fixture".into(),
+                    },
+                },
+                SessionReadView {
+                    summary: proteus_contracts::app_protocol::AppSessionSummary::new(
+                        "session".into(),
+                        session_id,
+                        "workspace".into(),
+                        0,
+                        None,
+                        None,
+                    ),
+                    revision: seq,
+                    transcript: vec![],
+                    cursor: None,
+                },
+            ))
+        };
+        let records = [batch(n - 1, min), batch(n, min)];
+        for input in [None, Some(candidate(n - 1))] {
+            assert!(matches!(
+                DisplayRestore::from_tail(&records, input),
+                DisplayRestore::RebuildPreview {
+                    prefer_records: true
+                }
+            ));
+        }
+        for seq in [n, n + 1] {
+            assert!(matches!(
+                DisplayRestore::from_tail(&records, Some(candidate(seq))),
+                DisplayRestore::CheckPreview(_)
+            ));
+        }
+        for records in [&[batch(n, min - 1)][..], &[]] {
+            assert!(matches!(
+                DisplayRestore::from_tail(records, None),
+                DisplayRestore::RebuildPreview {
+                    prefer_records: false
+                }
+            ));
+        }
     }
 
     #[test]

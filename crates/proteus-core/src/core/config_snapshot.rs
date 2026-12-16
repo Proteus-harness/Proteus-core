@@ -37,15 +37,20 @@ pub struct SessionConfigTool {
 
 impl SessionConfigTool {
     pub(crate) fn capture(registry: &crate::contracts::ToolRegistry) -> Vec<Self> {
-        registry
-            .entries()
-            .into_iter()
-            .map(|(source, spec)| Self {
-                source: source.label(),
-                model_visible: registry
-                    .get(&spec.name)
-                    .expect("registry entry has a registered tool")
-                    .model_visible(),
+        // Live specs may now share a name or report another registration's
+        // key. Keep their actual owner through the same name/label ordering
+        // as ToolRegistry::entries(), then sample visibility in that order.
+        let mut rows = registry
+            .iter()
+            .map(|entry| (entry.tool.spec(), entry.source.label(), &entry.tool))
+            .collect::<Vec<_>>();
+        rows.sort_by(|(a, left, _), (b, right, _)| {
+            a.name.cmp(&b.name).then_with(|| left.cmp(right))
+        });
+        rows.into_iter()
+            .map(|(spec, source, tool)| Self {
+                source,
+                model_visible: tool.model_visible(),
                 spec,
             })
             .collect()

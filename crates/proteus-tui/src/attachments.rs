@@ -11,8 +11,23 @@ use serde_json::{Value, json};
 const MAX_TEXT: usize = 256 * 1024;
 
 pub(super) fn parse(input: &Value, text: &mut String) -> Result<(Vec<ImageAttachment>, Value)> {
+    let mut files = Vec::new();
+    let images = parse_files(input, text, Some(&mut files))?;
+    Ok((images, Value::Array(files)))
+}
+
+/// An existing inbox item needs the validated prompt, not another inbox copy.
+pub(super) fn parse_for_delivery(input: &Value, text: &mut String) -> Result<Vec<ImageAttachment>> {
+    parse_files(input, text, None)
+}
+
+fn parse_files(
+    input: &Value,
+    text: &mut String,
+    mut payload: Option<&mut Vec<Value>>,
+) -> Result<Vec<ImageAttachment>> {
     let files = match input.get("files") {
-        None | Some(Value::Null) => return Ok((Vec::new(), json!([]))),
+        None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::Array(files)) => files,
         _ => bail!("Ожидался список вложений"),
     };
@@ -22,7 +37,9 @@ pub(super) fn parse(input: &Value, text: &mut String) -> Result<(Vec<ImageAttach
     );
     let mut remaining = MAX_IMAGE_BYTES;
     let mut images = Vec::new();
-    let mut payload = Vec::with_capacity(files.len());
+    if let Some(payload) = &mut payload {
+        payload.reserve_exact(files.len());
+    }
     let mut extra = String::new();
 
     for file in files {
@@ -33,7 +50,7 @@ pub(super) fn parse(input: &Value, text: &mut String) -> Result<(Vec<ImageAttach
         let mut item = json!({"source":{"type":"inline"}});
         metadata(file, &mut item)?;
         let name = item["name"].as_str().unwrap_or("attachment");
-        if mime.starts_with("image/")
+        let image = if mime.starts_with("image/")
             || (mime == "application/octet-stream" && image_mime_type(&bytes).is_some())
         {
             let image = ImageAttachment::from_bytes(name.to_owned(), &bytes).map_err(|_| {
@@ -45,9 +62,7 @@ pub(super) fn parse(input: &Value, text: &mut String) -> Result<(Vec<ImageAttach
                     || (mime == "image/jpg" && image.mime_type == "image/jpeg"),
                 "Формат изображения не совпадает с его содержимым"
             );
-            item["mime"] = json!(image.mime_type);
-            item["data"] = json!(image.data);
-            images.push(image);
+            Some(image)
         } else {
             ensure!(
                 mime.starts_with("text/")
@@ -88,14 +103,23 @@ pub(super) fn parse(input: &Value, text: &mut String) -> Result<(Vec<ImageAttach
                 text.len() + extra.len() <= MAX_TEXT,
                 "Сообщение с файлами превышает 256 КиБ"
             );
-            item["mime"] = json!(mime);
-            item["data"] = json!(STANDARD.encode(bytes));
+            None
+        };
+        if let Some(payload) = &mut payload {
+            if let Some(image) = &image {
+                item["mime"] = json!(image.mime_type);
+                item["data"] = json!(image.data);
+            } else {
+                item["mime"] = json!(mime);
+                item["data"] = json!(STANDARD.encode(bytes));
+            }
+            payload.push(item);
         }
-        payload.push(item);
+        images.extend(image);
     }
     // A malformed later file must not partially expand the previous ones.
     text.push_str(&extra);
-    Ok((images, Value::Array(payload)))
+    Ok(images)
 }
 
 fn inline(file: &Value, remaining: usize) -> Result<(String, Vec<u8>)> {
@@ -221,6 +245,11 @@ mod tests {
         assert_eq!(again, images);
         assert_eq!(echoed, files);
         assert!(empty.is_empty());
+        assert_eq!(
+            parse_for_delivery(&json!({"files":echoed}), &mut empty).unwrap(),
+            images
+        );
+        assert!(empty.is_empty());
         let unnamed = json!({"files":[{"uri":format!("data:;base64,{PNG}")}]});
         assert_eq!(
             parse(&unnamed, &mut empty).unwrap().1[0]["mime"],
@@ -263,6 +292,8 @@ mod tests {
             let mut text = "initial".to_string();
             let input = json!({"files":[{"uri":"data:,hello"},{"uri":uri}]});
             let error = parse(&input, &mut text).unwrap_err();
+            let delivery_error = parse_for_delivery(&input, &mut text).unwrap_err();
+            assert_eq!(format!("{error:#}"), format!("{delivery_error:#}"));
             assert!(!format!("{error:#}").contains("private-token"));
             assert_eq!(text, "initial");
         }

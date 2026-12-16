@@ -429,6 +429,7 @@ async fn external_catalog_drives_selection_and_rejects_invalid_metadata() {
     ]});
     let mut settings = settings();
     settings["catalog"] = catalog.clone();
+    settings["descriptor"]["capabilities"]["supports_reasoning_config"] = json!(true);
     let mut config = config("arbitrary", settings.clone());
     config.providers.get_mut("fixture").unwrap().model = "first".into();
     let server = AgentAppServer::launch(config, cwd.path().to_path_buf(), None)

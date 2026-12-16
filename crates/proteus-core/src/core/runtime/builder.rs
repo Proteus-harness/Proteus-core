@@ -200,18 +200,11 @@ impl AgentRuntimeBuilder {
         let event_sink: Arc<dyn EventSink> = event_sink.unwrap_or_else(|| {
             let event_log_path =
                 event_log_path(&config.event_log.path, config_path.as_deref(), &cwd);
-            let raw: Arc<dyn EventSink> = Arc::new(JsonlEventStore::new(event_log_path));
-            if config.event_log.persist_deltas {
-                raw
-            } else {
-                // Фильтруем дельты из durable JSONL. Кастомный `event_sink`
-                // (выставленный через builder) не трогаем — пользователь
-                // может сам управлять что записывать, например в
-                // AppServer'е где нужно и broadcast без фильтра.
-                Arc::new(crate::contracts::FilteredEventSink::new(raw, |event| {
-                    !crate::contracts::is_streaming_delta(event)
-                }))
-            }
+            Arc::new(JsonlEventStore::new(
+                event_log_path,
+                config.event_log.persist_deltas,
+                None,
+            ))
         });
         let events = Arc::new(EventEmitter::new(event_sink));
         let approval: Arc<dyn ApprovalTransport> = Arc::new(CachedApprovalTransport::new(
@@ -297,6 +290,7 @@ impl AgentRuntimeBuilder {
                         config_snapshot,
                     )),
                     permission_mode,
+                    behavior: Default::default(),
                     model_ref,
                     reasoning,
                 }),

@@ -64,10 +64,10 @@ async fn estimate_is_optional_and_does_not_record_model_exchanges() {
     let recorder = Arc::new(CollectingExecutionRecorder::default());
     let scope = ExecutionScope::fresh(Default::default());
     let model = BoundModel::new(
-        Arc::new(ModelService::new(Arc::new(Estimator {
+        Arc::new(Estimator {
             invalid: false,
             pending: false,
-        }))),
+        }),
         ModelExecutionBinding::with_recorder(scope, recorder.clone()),
         0,
     )
@@ -81,18 +81,18 @@ async fn estimate_is_optional_and_does_not_record_model_exchanges() {
     assert_eq!(result.tokens_for(&request.parts[0]), Some(0));
     let facts = recorder.facts.lock().await;
     assert!(facts.requests.is_empty() && facts.responses.is_empty() && facts.errors.is_empty());
-    let unsupported = ModelService::new(Arc::new(ImmediateAdapter::new()));
+    let (_, unsupported) = detached_model(Arc::new(ImmediateAdapter::new()));
     assert!(unsupported.estimate_input(request).await.unwrap().is_none());
 }
 
 #[tokio::test]
 async fn estimate_rejects_invalid_provider_identity_and_obeys_cancellation_and_deadline() {
-    let service = Arc::new(ModelService::new(Arc::new(Estimator {
+    let (_, model) = detached_model(Arc::new(Estimator {
         invalid: true,
         pending: false,
-    })));
+    }));
     assert!(
-        service
+        model
             .estimate_input(estimate_request())
             .await
             .unwrap_err()
@@ -105,10 +105,10 @@ async fn estimate_rejects_invalid_provider_identity_and_obeys_cancellation_and_d
             scope.cancellation.cancel();
         }
         let model = BoundModel::new(
-            Arc::new(ModelService::new(Arc::new(Estimator {
+            Arc::new(Estimator {
                 invalid: false,
                 pending: true,
-            }))),
+            }),
             ModelExecutionBinding::detached(scope),
             10,
         );
@@ -131,10 +131,10 @@ async fn estimate_rejects_invalid_provider_identity_and_obeys_cancellation_and_d
 async fn estimate_uses_the_invocation_cancellation_without_canceling_the_execution() {
     let scope = ExecutionScope::fresh(Default::default());
     let model = BoundModel::new(
-        Arc::new(ModelService::new(Arc::new(Estimator {
+        Arc::new(Estimator {
             invalid: false,
             pending: true,
-        }))),
+        }),
         ModelExecutionBinding::detached(scope.clone()),
         10,
     );

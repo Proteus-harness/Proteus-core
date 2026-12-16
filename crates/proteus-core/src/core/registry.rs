@@ -12,7 +12,7 @@ use crate::{
     },
     core::{
         AgentControlRuntime, AppConfig, AssemblyPlan, BoundModel, ModeAwarePolicy,
-        ModelExecutionBinding, ModelService, ModuleBuildContext, ModuleCatalog, PreparedAssembly,
+        ModelExecutionBinding, ModuleBuildContext, ModuleCatalog, PreparedAssembly,
     },
     domain::ModelRef,
     process_adapters::{CatalogRead, ProcessComponentLauncher, ProcessExportConfig},
@@ -42,13 +42,11 @@ pub struct RuntimeRegistry {
     pub model_config: Option<crate::core::ModelConfig>,
     pub runtime_config: crate::core::RuntimeConfig,
     pub instructions: Vec<crate::model_standard::InstructionBlock>,
-    model_service: Option<Arc<ModelService>>,
+    model_adapter: Option<Arc<dyn Model>>,
     pub context: Arc<dyn ContextBuilder>,
     pub tools: ToolRegistry,
     tool_allowlist: Option<std::collections::BTreeSet<String>>,
-    /// Registered and built-in descriptions. Process discovery is kept separately below.
-    pub(crate) tool_inventory: Arc<Vec<(crate::contracts::ToolSource, super::ToolListing)>>,
-    pub(crate) process_tool_specs: Vec<(crate::contracts::ToolSource, super::ToolListing)>,
+    pub(crate) tool_inventory: Arc<super::ToolInventory>,
     pub policy: Arc<dyn ApprovalPolicy>,
     pub agent_control: Option<Arc<dyn AgentControl>>,
     pub workflow: Arc<dyn Workflow>,
@@ -79,13 +77,9 @@ impl RuntimeRegistry {
         recorder: Arc<dyn crate::contracts::ExecutionRecorder>,
     ) -> Arc<crate::core::RuntimeHookChain> {
         Arc::new(
-            crate::core::RuntimeHookChain::new(
-                self.hooks.clone(),
-                scope,
-                recorder,
-                self.model_service.clone(),
-            )
-            .with_subscriptions(self.hook_subscriptions.clone()),
+            crate::core::RuntimeHookChain::new(self.hooks.clone(), scope, recorder, None)
+                .with_adapter(self.model_adapter.clone())
+                .with_subscriptions(self.hook_subscriptions.clone()),
         )
     }
     /// Keep only the bound provider alive while reading account metadata.
@@ -101,7 +95,7 @@ impl RuntimeRegistry {
             .as_ref()
             .and_then(|model| self.model_exports.get(&model.provider))
             .is_none_or(ProcessExportConfig::releases_when_idle);
-        let model = self.model_service.clone();
+        let model = self.model_adapter.clone();
         async move {
             let quota = match model {
                 Some(model) => model.quota().await?,
@@ -111,33 +105,33 @@ impl RuntimeRegistry {
         }
     }
 
-    pub(crate) fn model_catalog(&self) -> impl Future<Output = Result<Option<ModelCatalog>>> {
+    pub(crate) fn model_catalog(&self) -> impl Future<Output = Result<Option<Arc<ModelCatalog>>>> {
         self.read_catalog(None, CatalogRead::Refresh)
     }
 
     pub(crate) fn interactive_model_catalog(
         &self,
-    ) -> impl Future<Output = Result<Option<ModelCatalog>>> {
+    ) -> impl Future<Output = Result<Option<Arc<ModelCatalog>>>> {
         self.read_catalog(None, CatalogRead::Interactive)
     }
 
     pub(crate) fn discover_active_model_catalog(
         &self,
-    ) -> impl Future<Output = Result<Option<ModelCatalog>>> {
+    ) -> impl Future<Output = Result<Option<Arc<ModelCatalog>>>> {
         self.read_catalog(None, CatalogRead::Discover)
     }
 
     pub(crate) fn refresh_inactive_model_catalog(
         &self,
         provider: &str,
-    ) -> impl Future<Output = Result<Option<ModelCatalog>>> {
+    ) -> impl Future<Output = Result<Option<Arc<ModelCatalog>>>> {
         self.read_catalog(Some(provider), CatalogRead::Refresh)
     }
 
     pub(crate) fn interactive_inactive_model_catalog(
         &self,
         provider: &str,
-    ) -> impl Future<Output = Result<Option<ModelCatalog>>> {
+    ) -> impl Future<Output = Result<Option<Arc<ModelCatalog>>>> {
         self.read_catalog(Some(provider), CatalogRead::Interactive)
     }
 
@@ -147,7 +141,7 @@ impl RuntimeRegistry {
         &self,
         explicit: Option<&str>,
         mode: CatalogRead,
-    ) -> Result<Option<ModelCatalog>> {
+    ) -> Result<Option<Arc<ModelCatalog>>> {
         let provider = explicit.or_else(|| self.model_config.as_ref().map(|m| m.provider.as_str()));
         if let Some(id) = provider
             && let Some(export) = self.model_exports.get(id)
@@ -155,10 +149,10 @@ impl RuntimeRegistry {
             let catalog = export
                 .read_model_catalog(&self.cwd, self.runtime_config.model_timeout_ms, mode)
                 .await?;
-            return Ok(catalog.map(|catalog| self.preset_efforts.apply(id, catalog)));
+            return Ok(catalog.map(|catalog| self.preset_efforts.shared(id, catalog)));
         }
-        match (explicit, &self.model_service) {
-            (None, Some(model)) => model.catalog().await,
+        match (explicit, &self.model_adapter) {
+            (None, Some(model)) => Ok(model.catalog().await?.map(Arc::new)),
             _ => Ok(None),
         }
     }
@@ -170,20 +164,18 @@ impl RuntimeRegistry {
             .map(|catalog| catalog.map(|catalog| self.preset_efforts.shared(provider, catalog)))
     }
 
-    pub(crate) fn model_catalog_for_display(&self, provider: &str) -> Option<Option<ModelCatalog>> {
+    pub(crate) fn model_catalog_for_display(
+        &self,
+        provider: &str,
+    ) -> Option<Option<Arc<ModelCatalog>>> {
         self.model_exports
             .get(provider)?
             .model_catalog_for_display(&self.cwd)
-            .map(|catalog| catalog.map(|catalog| self.preset_efforts.apply(provider, catalog)))
+            .map(|catalog| catalog.map(|catalog| self.preset_efforts.shared(provider, catalog)))
     }
 
     /// A choice the picker has already advertised remains usable while a
     /// refresh is pending. A miss still goes through ordinary discovery.
-    pub(crate) fn last_model_catalog(&self, provider: &str) -> Option<ModelCatalog> {
-        self.last_shared_model_catalog(provider)
-            .map(Arc::unwrap_or_clone)
-    }
-
     pub(crate) fn last_shared_model_catalog(&self, provider: &str) -> Option<Arc<ModelCatalog>> {
         self.model_exports
             .get(provider)?
@@ -212,7 +204,7 @@ impl RuntimeRegistry {
         if let Some(catalog) = catalog.filter(|catalog| known(catalog)) {
             return Ok(Some(catalog));
         }
-        Ok(self.interactive_model_catalog().await?.map(Arc::new))
+        self.read_catalog(None, CatalogRead::Interactive).await
     }
 
     pub(crate) async fn release_idle_component_workers(&self) -> Result<usize> {
@@ -250,7 +242,7 @@ impl RuntimeRegistry {
         &self,
         model: &ModelRef,
     ) -> Result<Vec<crate::contracts::ModelSessionOption>> {
-        self.model_service
+        self.model_adapter
             .as_ref()
             .map_or_else(|| Ok(Vec::new()), |service| service.session_options(model))
     }
@@ -259,7 +251,7 @@ impl RuntimeRegistry {
         &self,
         model: &ModelRef,
     ) -> Result<Option<crate::model_standard::ModelCapabilities>> {
-        self.model_service
+        self.model_adapter
             .as_ref()
             .map(|service| service.capabilities(model))
             .transpose()
@@ -292,13 +284,9 @@ impl RuntimeRegistry {
         let build_ctx = ModuleBuildContext { config, cwd };
         let hooks = catalog.build_hooks(&plan.hooks, &build_ctx)?;
         let model_config = config.selected_model_config()?;
-        let model_service = model_config
+        let model_adapter = model_config
             .as_ref()
-            .map(|cfg| {
-                catalog
-                    .build_model_adapter(cfg, cwd)
-                    .map(|model| Arc::new(ModelService::new(model)))
-            })
+            .map(|cfg| catalog.build_model_adapter(cfg, cwd))
             .transpose()?;
 
         let context: Arc<dyn ContextBuilder> =
@@ -327,7 +315,7 @@ impl RuntimeRegistry {
         let surface = catalog.build_tools(config, cwd, &addons.skills, &addons.servers)?;
         let mut tools = surface.tools;
         agent_control_runtime.register_tools(&mut tools, config.runtime.workflow_timeout_ms)?;
-        if let (Some(service), Some(config)) = (&model_service, &model_config) {
+        if let (Some(service), Some(config)) = (&model_adapter, &model_config) {
             crate::core::register_provider_hosted_tools(
                 &mut tools,
                 service.id().as_ref(),
@@ -335,27 +323,31 @@ impl RuntimeRegistry {
             )?;
         }
 
-        let mut tool_inventory: Vec<_> = tools
-            .entries()
-            .into_iter()
-            .map(|(source, spec)| (source, super::ToolListing::from(spec)))
-            .collect();
-        use crate::contracts::ToolProvider;
-        for provided in crate::tools::BuiltinToolProvider::new(vec![
-            "request_user_input".into(),
-            "AskUserQuestion".into(),
-        ])
-        .tools()?
-        {
-            let spec = provided.tool.spec();
-            if !tool_inventory
+        // Project each live spec before sorting, not the full schemas of all tools at once.
+        let mut tool_inventory = super::ToolListing::sorted(
+            tools
                 .iter()
-                .any(|(_, existing)| existing.name == spec.name)
-            {
-                tool_inventory.push((provided.source, spec.into()));
+                .map(|entry| (entry.source.clone(), entry.tool.spec().into()))
+                .collect(),
+        );
+        use crate::tools::RequestUserInputTool;
+        for builtin in RequestUserInputTool::ALL {
+            let name = builtin.name();
+            if !tool_inventory.iter().any(|(_, row)| row.name == name) {
+                tool_inventory.push((
+                    RequestUserInputTool::source(),
+                    super::ToolListing {
+                        name: name.to_owned(),
+                        description: RequestUserInputTool::DESCRIPTION.to_owned(),
+                        safety: RequestUserInputTool::SAFETY,
+                    },
+                ));
             }
         }
-        let tool_inventory = Arc::new(tool_inventory);
+        let tool_inventory = Arc::new(super::ToolInventory::new(
+            tool_inventory,
+            surface.process_tool_specs,
+        ));
         let tool_allowlist = config.behavior_tools.as_ref().map(|names| {
             names
                 .iter()
@@ -369,7 +361,7 @@ impl RuntimeRegistry {
                     "unsupported behavior mode tool {name:?}"
                 );
             }
-            tools = filter_tools(&tools, names)?;
+            tools = select_tools(&tools, |spec| names.contains(&spec.name))?;
         }
 
         let policy: Arc<dyn ApprovalPolicy> =
@@ -409,12 +401,11 @@ impl RuntimeRegistry {
             model_config,
             runtime_config: config.runtime.clone(),
             instructions: config.instruction_blocks(),
-            model_service,
+            model_adapter,
             context,
             tools,
             tool_allowlist,
             tool_inventory,
-            process_tool_specs: surface.process_tool_specs,
             policy,
             agent_control,
             workflow,
@@ -475,7 +466,7 @@ impl RuntimeRegistry {
             model_binding.conversation_reader(),
             attribution.agent.map(|agent| agent.session_id),
         );
-        let auxiliary_model = self.model_service.as_ref().map(|service| {
+        let auxiliary_model = self.model_adapter.as_ref().map(|service| {
             Arc::new(
                 BoundModel::new(
                     service.clone(),
@@ -520,7 +511,7 @@ impl RuntimeRegistry {
                 .expect("bound operations")
                 .clone(),
         );
-        let model = self.model_service.as_ref().map(|service| {
+        let model = self.model_adapter.as_ref().map(|service| {
             Arc::new(
                 BoundModel::new(
                     service.clone(),
@@ -546,18 +537,15 @@ impl RuntimeRegistry {
     }
 
     pub(crate) fn tools_for_model(&self, model: Option<&ModelRef>) -> Result<ToolRegistry> {
-        let mut tools = ToolRegistry::new();
-        for spec in self.tools.specs() {
-            if !matches!(
+        let mut tools = select_tools(&self.tools, |spec| {
+            !matches!(
                 spec.surface,
                 crate::domain::ToolSurface::ProviderHosted { .. }
-            ) {
-                tools.register_from(&self.tools, &spec.name)?;
-            }
-        }
+            )
+        })?;
         if let Some(model) = model {
             let service = self
-                .model_service
+                .model_adapter
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("no model is configured"))?;
             crate::core::register_provider_hosted_tools(
@@ -567,7 +555,7 @@ impl RuntimeRegistry {
             )?;
         }
         if let Some(names) = &self.tool_allowlist {
-            tools = filter_tools(&tools, names)?;
+            tools = select_tools(&tools, |spec| names.contains(&spec.name))?;
         }
         Ok(tools)
     }
@@ -602,19 +590,27 @@ impl RuntimeRegistry {
 
     #[cfg(test)]
     pub(crate) fn replace_model_for_test(&mut self, model: Arc<dyn Model>) {
-        self.model_service = Some(Arc::new(ModelService::new(model)));
+        self.model_adapter = Some(model);
     }
 }
 
-fn filter_tools(
+fn select_tools(
     tools: &ToolRegistry,
-    names: &std::collections::BTreeSet<String>,
+    keep: impl Fn(&crate::domain::ToolSpec) -> bool,
 ) -> Result<ToolRegistry> {
+    // Finish sampling every live spec before re-registration can refresh any
+    // of them. Equal names all address the same key; keep repeats and errors.
+    let mut names = tools
+        .iter()
+        .filter_map(|entry| {
+            let spec = entry.tool.spec();
+            keep(&spec).then_some(spec.name)
+        })
+        .collect::<Vec<_>>();
+    names.sort_unstable();
     let mut selected = ToolRegistry::new();
-    for spec in tools.specs() {
-        if names.contains(&spec.name) {
-            selected.register_from(tools, &spec.name)?;
-        }
+    for name in names {
+        selected.register_from(tools, &name)?;
     }
     Ok(selected)
 }

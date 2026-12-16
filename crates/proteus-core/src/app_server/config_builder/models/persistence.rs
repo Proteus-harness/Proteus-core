@@ -3,7 +3,7 @@ use super::super::toml_fields;
 use super::*;
 
 pub(in crate::app_server::config_builder) fn toml_roles<'a>(
-    document: &mut toml_edit::DocumentMut,
+    document: &mut toml_edit::Table,
     edits: impl Iterator<Item = (&'a SourceModelRole, Option<&'a str>)>,
 ) -> Result<()> {
     for (role, choice) in edits {
@@ -123,7 +123,7 @@ where
 }
 
 pub(in crate::app_server::config_builder) fn toml_presets(
-    document: &mut toml_edit::DocumentMut,
+    document: &mut toml_edit::Table,
     key: &str,
     presets: &BTreeMap<String, ProviderProfileConfig>,
     baseline: Option<&AppConfig>,

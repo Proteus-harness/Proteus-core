@@ -23,7 +23,8 @@ fn config_builder_uses_the_original_profile_directory_for_target_metadata() {
         )
         .unwrap();
 
-        let snapshot = config_builder_snapshot_from_plan(&plan, plan.config(), &[], &[], None);
+        let snapshot =
+            config_builder_snapshot_from_plan(&plan, plan.config(), &Default::default(), None);
         assert_eq!(snapshot.config_path, Some(path.display().to_string()));
         assert_eq!(
             snapshot.target_path,
@@ -169,7 +170,7 @@ async fn concurrent_saves_publish_the_same_profile_as_disk() {
     let persisted = AppConfig::load(Some(&source)).await.unwrap();
     assert_eq!(server.permission_mode().await, persisted.permissions.mode);
     assert_eq!(
-        server.config.read().await.permissions.mode,
+        server.authored_profile().await.permissions.mode,
         persisted.permissions.mode
     );
     server.shutdown().await;
@@ -242,7 +243,7 @@ async fn first_profile_save_does_not_persist_a_session_mode_override() {
         PermissionMode::Normal
     );
     assert_eq!(
-        server.config.read().await.permissions.mode,
+        server.authored_profile().await.permissions.mode,
         PermissionMode::Normal
     );
     assert_eq!(server.permission_mode().await, PermissionMode::Plan);
@@ -310,3 +311,78 @@ async fn json_profile_save_does_not_apply_toml_value_restrictions() {
 }
 
 mod provider_inheritance;
+
+#[test]
+fn only_live_and_initial_names_satisfy_assembled_mode_diagnostics() {
+    use crate::{
+        contracts::{ProcessToolOwner, ToolSource},
+        core::{ModuleCatalog, ToolInventory, ToolListing},
+        domain::{ToolSafety, ToolSpec},
+    };
+
+    let from = |component_id: &str, name: &str| {
+        (
+            ToolSource::Process {
+                owner: ProcessToolOwner {
+                    component_id: component_id.into(),
+                    module_id: "pack".into(),
+                },
+            },
+            ToolListing::from(ToolSpec::new(
+                name,
+                "inert metadata",
+                serde_json::json!({}),
+                ToolSafety::ReadOnly,
+            )),
+        )
+    };
+    let inventory = ToolInventory::new(
+        vec![from("original", "live")],
+        vec![from("original", "disabled")],
+    );
+    let refresh = [from("other", "live"), from("other", "late")];
+    let mut assembled = AppConfig::default();
+    assembled.active_provider = None;
+    assembled.tools.enabled = vec![
+        "late".into(),
+        "absent".into(),
+        "disabled".into(),
+        "late".into(),
+    ];
+    let plan = AssemblyPlan::resolve(
+        assembled.clone(),
+        None,
+        ".".into(),
+        &ModuleCatalog::default(),
+    )
+    .unwrap();
+    let mut editable = assembled;
+    editable.tools.enabled = vec!["live".into(), "late".into(), "only-editable".into()];
+
+    let result = config_builder_snapshot_from_plan(&plan, &editable, &inventory, Some(&refresh));
+    assert_eq!(
+        result
+            .warnings
+            .iter()
+            .skip(plan.checks.len())
+            .map(|row| row.message.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "tools.enabled contains absent, but no registered tool provides it",
+            "tools.enabled contains late, but no registered tool provides it",
+            "Tool live from process:other/pack conflicts with registered source process:original/pack; its pack cannot enable it.",
+        ]
+    );
+    assert_eq!(
+        result
+            .tools
+            .iter()
+            .map(|row| (row.name.as_str(), row.enabled, row.registered))
+            .collect::<Vec<_>>(),
+        [
+            ("disabled", false, false),
+            ("late", false, false),
+            ("live", true, true)
+        ]
+    );
+}

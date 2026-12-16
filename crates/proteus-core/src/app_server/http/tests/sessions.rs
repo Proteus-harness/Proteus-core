@@ -848,7 +848,7 @@ async fn new_session_loads_published_profile_before_starting_components() {
         .await
         .unwrap();
     assert_eq!(
-        next.config.read().await.permissions.mode,
+        next.authored_profile().await.permissions.mode,
         crate::domain::PermissionMode::Plan
     );
     assert_eq!(

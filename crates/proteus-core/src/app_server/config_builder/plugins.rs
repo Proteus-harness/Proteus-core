@@ -8,35 +8,20 @@ use proteus_contracts::app_protocol::config_builder::{
 
 use crate::{
     contracts::ToolSource,
-    core::{AppConfig, ToolListing, runtime_managed_tool},
+    core::{AppConfig, AssemblyExportUse, ToolListing, runtime_managed_tool},
     tool_diagnostics::tool_safety_label,
 };
 
 use super::{ConfigBuilderTool, ConfigBuilderWarning};
 
 pub(super) fn builder_tools(
-    inventory: &[(ToolSource, ToolListing)],
-    initial_specs: &[(ToolSource, ToolListing)],
+    inventory: &crate::core::ToolInventory,
     refreshed_specs: Option<&[(ToolSource, ToolListing)]>,
     enabled_tools: &[String],
 ) -> (Vec<ConfigBuilderTool>, Vec<ConfigBuilderWarning>) {
-    // Initial discovery augments the inventory once per missing name. Refresh
-    // rows can warn about conflicts, but cannot enable a newly discovered tool.
-    let mut tools = inventory
-        .iter()
-        .map(|(source, spec)| (spec.name.as_str(), (source, spec, true)))
-        .collect::<BTreeMap<_, _>>();
-    for (source, spec) in initial_specs {
-        tools
-            .entry(spec.name.as_str())
-            .or_insert((source, spec, true));
-    }
-    let use_index = tools.len() >= 128 && enabled_tools.len() >= 128;
+    let use_index = inventory.rows.len() >= 128 && enabled_tools.len() >= 128;
     let mut warnings = Vec::new();
-    for (source, spec) in refreshed_specs.unwrap_or(initial_specs) {
-        let (registered, _, _) = *tools
-            .entry(spec.name.as_str())
-            .or_insert((source, spec, false));
+    let mut check = |name: &str, registered: &ToolSource, source: &ToolSource| {
         let incoming_owner = source.process_owner();
         let current_owner = registered.process_owner();
         if current_owner != incoming_owner {
@@ -47,7 +32,7 @@ pub(super) fn builder_tools(
                 (Some(incoming), Some(current)) if source_label == current_label => {
                     format!(
                         "Tool {} from process [component={:?}, module={:?}] conflicts with registered source process [component={:?}, module={:?}]; its pack cannot enable it.",
-                        spec.name,
+                        name,
                         incoming.component_id,
                         incoming.module_id,
                         current.component_id,
@@ -56,16 +41,33 @@ pub(super) fn builder_tools(
                 }
                 _ => format!(
                     "Tool {} from {} conflicts with registered source {}; its pack cannot enable it.",
-                    spec.name, source_label, current_label,
+                    name, source_label, current_label,
                 ),
             };
             warnings.push(super::warning(message));
         }
+    };
+    let mut added = BTreeMap::new();
+    if let Some(fresh) = refreshed_specs {
+        for (source, spec) in fresh {
+            let registered = match inventory.by_name(&spec.name) {
+                Some((owner, _)) => owner,
+                None => added.entry(&spec.name).or_insert((source, spec)).0,
+            };
+            check(&spec.name, registered, source);
+        }
+    } else {
+        for (name, registered, source) in &inventory.conflicts {
+            check(name, registered, source);
+        }
     }
     let mut linear_probes = 8usize;
     let mut enabled_index = None;
-    let rows = tools
-        .into_values()
+    let mut rows: Vec<_> = inventory
+        .rows
+        .iter()
+        .map(|(source, spec)| (source, spec, true))
+        .chain(added.values().map(|&(source, spec)| (source, spec, false)))
         .map(|(source, spec, in_inventory)| {
             let runtime_managed = in_inventory && runtime_managed_tool(source);
             let enabled = runtime_managed
@@ -95,6 +97,9 @@ pub(super) fn builder_tools(
             }
         })
         .collect();
+    if !added.is_empty() {
+        rows.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    }
     (rows, warnings)
 }
 
@@ -142,13 +147,15 @@ pub(super) fn builder_plugins(
                             });
                             active
                         }
-                        "hook" => config.modules.hooks.iter().any(|id| id == module_id),
                         "model" => active_model_provider == Some(module_id),
                         "context_provider" => true, // All declared providers are admitted to the registry.
-                        _ => config
-                            .modules
-                            .iter()
-                            .any(|(kind, id)| kind.as_str() == slot && id == module_id),
+                        _ => match AssemblyExportUse::explicit(config, slot, module_id) {
+                            Some(state) => state != AssemblyExportUse::Available,
+                            None => config
+                                .modules
+                                .iter()
+                                .any(|(kind, id)| kind.as_str() == slot && id == module_id),
+                        },
                     };
                     ConfigBuilderPluginExport {
                         slot: slot.to_owned(),
@@ -177,6 +184,51 @@ mod tests {
     use crate::contracts::ProcessToolOwner;
 
     #[test]
+    fn profile_exports_without_module_editors_match_the_assembly_plan() {
+        use crate::core::{AssemblyPlan, ModuleCatalog};
+
+        let mut config: AppConfig = serde_json::from_value(serde_json::json!({
+            "agent_control": {"coordinator": "batch"},
+            "app_server": {"standalone_operations": {
+                "root": "jobs", "aggregate": {"component": "sum"},
+                "observers": {"aggregate/completed/v1": ["audit"]}
+            }},
+            "components": {
+                "compute": {"command": "inert", "exports": {"aggregate": {"sum": {}}}},
+                "events": {"command": "inert", "exports": {"domain_observer": {"audit": {}}}},
+                "scheduler": {"command": "inert", "exports": {"agent_coordination": {"batch": {}}}},
+                "chat": {"command": "inert", "exports": {"hook": {"audit": {}}}}
+            }
+        }))
+        .unwrap();
+        for expected in [3, 1] {
+            let catalog = ModuleCatalog::from_config(&config).unwrap();
+            let plan = AssemblyPlan::resolve(config.clone(), None, ".".into(), &catalog).unwrap();
+            let plugins = builder_plugins(&config, &[], None);
+            let active: Vec<_> = plugins
+                .iter()
+                .flat_map(|p| &p.exports)
+                .filter(|e| e.active)
+                .map(|e| (&e.slot, &e.id))
+                .collect();
+            let planned: Vec<_> = plan
+                .components
+                .iter()
+                .flat_map(|c| &c.exports)
+                .filter(|e| e.use_state != AssemblyExportUse::Available)
+                .map(|e| (&e.slot, &e.module_id))
+                .collect();
+            assert_eq!(active, planned);
+            assert_eq!(active.len(), expected);
+            let operations = config.app_server.standalone_operations.as_mut().unwrap();
+            operations.aggregate = Default::default();
+            operations.observers.clear();
+            config.agent_control.coordinator = None;
+            config.modules.hooks = vec!["audit".into()];
+        }
+    }
+
+    #[test]
     fn conflicting_owners_with_the_same_source_label_are_distinguishable() {
         let source = |component_id: &str, module_id: &str| ToolSource::Process {
             owner: ProcessToolOwner {
@@ -194,8 +246,7 @@ mod tests {
             crate::domain::ToolSafety::ReadOnly,
         );
         let (_, warnings) = builder_tools(
-            &[(registered, spec.clone().into())],
-            &[],
+            &crate::core::ToolInventory::new(vec![(registered, spec.clone().into())], vec![]),
             Some(&[(candidate, spec.into())]),
             &["fixture".into()],
         );

@@ -324,6 +324,23 @@ async fn paged_snapshot_full_history_and_revision_checked_pages_agree() {
                 .is_err()
         );
     }
+    // The HTTP encoder must discard all previously encoded rows on a late miss.
+    let url = format!("/history?session_dir={}", store.session_dir().display());
+    let request = || route_request(state.clone(), authed_get_request(&url));
+    let reads = faults.content_reads();
+    let expected = serde_json::to_vec(&full).unwrap();
+    let response = request().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response_bytes(response).await.as_ref(), expected);
+    let leaves = faults.content_reads() - reads;
+    assert!(leaves >= 3);
+    faults.corrupt_nth_content_read(leaves);
+    let journal_reads = faults.journal_reads();
+    let response = request().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response_bytes(response).await.as_ref(), expected);
+    assert!(faults.journal_reads() > journal_reads);
+
     // Full active-session reads and revision-bound pages must both survive a
     // disposable-index failure. Exercise each path independently: the first
     // recovery must not mask the second by repairing its cache beforehand.
@@ -388,6 +405,12 @@ async fn paged_snapshot_full_history_and_revision_checked_pages_agree() {
     let live = server.transcript().await.unwrap();
     assert_eq!(live.len(), full.len() + 1);
     assert_eq!(live.last().unwrap().text, "pending live row");
+    let response = request().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response_bytes(response).await.as_ref(),
+        serde_json::to_vec(&live).unwrap()
+    );
     assert_eq!(
         server.transcript_summary().await.unwrap(),
         (122, Some("row 0".into()))

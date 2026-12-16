@@ -226,6 +226,7 @@ async fn selectors_reject_changes_while_prompt_awaits_permission() {
 #[tokio::test]
 async fn configured_choices_keep_the_default_after_reasoning_is_disabled() {
     let mut client = Client::launch_config(1, 300_000, |config| {
+        crate::test_model::use_reasoning_fixture(config);
         config.providers.get_mut("fake").unwrap().reasoning.effort = Some("high".into());
         let mut second = config.providers["fake"].clone();
         second.model = "another-model".into();

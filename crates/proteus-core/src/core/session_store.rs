@@ -18,8 +18,11 @@ pub use remote::RemoteSessionStore as SessionStore;
 pub use remote::StorageService;
 pub(crate) use remote::catalog::delete as delete_stored_session;
 pub(crate) use remote::catalog::list_display as list_display_session_summaries;
+pub use remote::catalog::list_session_locations_for_audit;
 pub(crate) use remote::{
-    prepared::{DisplayRestore, PreparedSession, prepare_latest_workspace_session},
+    prepared::{
+        DisplayRestore, PreparedSession, RefreshedDisplay, prepare_latest_workspace_session,
+    },
     snapshot::{DisplayRecords, StagedRenderRecord, StagedTextRow},
     view::{
         CommittedDisplay, CompactTextRow, DisplayRows, PrefixIdentities, SessionReadView,

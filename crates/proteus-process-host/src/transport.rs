@@ -399,7 +399,10 @@ impl<F: Framing> ProcessTransport<F> {
 
 impl<F: Framing> Drop for ProcessTransport<F> {
     fn drop(&mut self) {
-        let _ = self.terminate();
+        // Explicit termination already joined each transport worker.
+        if self.lifecycle_thread.is_some() {
+            let _ = self.terminate();
+        }
     }
 }
 

@@ -160,7 +160,7 @@ impl Child {
         let rows = window
             .load_older(api, dir, &page.revision, page.messages)
             .await?;
-        Ok(Some(history::page(id, &rows, &model, window, true, links)))
+        Ok(Some(history::page(id, rows, &model, window, true, links)))
     }
 }
 

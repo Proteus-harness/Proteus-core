@@ -47,15 +47,41 @@ async fn registry_releases_discovery_only_brokers_and_can_reconnect_for_schema()
     assert!(discovery_broker.upgrade().is_none());
     assert!(active_broker.upgrade().is_some());
     assert!(registry.tools.get("active_probe").is_some());
+    let retained = registry.clone();
+    assert!(Arc::ptr_eq(
+        &registry.tool_inventory,
+        &retained.tool_inventory
+    ));
+    assert_eq!(
+        registry
+            .tool_inventory
+            .rows
+            .iter()
+            .filter(|(_, spec)| spec.name == "active_probe")
+            .count(),
+        1
+    );
     for name in ["disabled_sibling", "discovery_probe"] {
         assert!(registry.tools.get(name).is_none());
         assert!(
             registry
-                .process_tool_specs
+                .tool_inventory
+                .rows
                 .iter()
                 .any(|(_, spec)| spec.name == name)
         );
     }
+    let offers = registry
+        .tool_inventory
+        .rows
+        .iter()
+        .filter(|(source, _)| source.process_owner().is_some())
+        .map(|(_, spec)| spec.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        offers,
+        ["active_probe", "disabled_sibling", "discovery_probe"]
+    );
     assert!(registry.config_schemas().await.errors.is_empty());
     let restored_broker = Arc::downgrade(&discovery.connect(workspace.path()).unwrap());
     assert!(!restored_broker.ptr_eq(&discovery_broker));
@@ -110,6 +136,16 @@ async fn opted_in_tool_worker_parks_after_discovery_and_restarts_for_invocation(
     assert!(registry.config_schemas().await.errors.is_empty());
     assert_eq!(releasable.snapshot().unwrap(), parked);
     assert!(registry.tools.get("releasable_two").is_some());
+
+    let mut restricted = registry.clone();
+    restricted.tool_allowlist = Some(["releasable_one".to_owned()].into());
+    let selected = restricted.tools_for_model(None).unwrap();
+    assert_eq!(selected.iter().len(), 1);
+    assert!(Arc::ptr_eq(
+        &selected.get("releasable_one").unwrap(),
+        &registry.tools.get("releasable_one").unwrap(),
+    ));
+    assert_eq!(releasable.snapshot().unwrap(), parked);
 
     let result = registry
         .tools

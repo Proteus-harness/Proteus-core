@@ -30,13 +30,12 @@ pub(super) struct ContextMapInput {
 
 /// The caller keeps its own session path resolution and access policy.
 pub(super) fn stored_snapshot(
-    storage: StorageService,
+    store: SessionStore,
     session_dir: PathBuf,
     event_log_config_path: &Path,
     config_path: Option<&Path>,
     activity: Option<AppSessionActivity>,
 ) -> Result<AppContextMapSnapshot> {
-    let store = SessionStore::open(storage, session_dir.clone())?;
     let workspace_path = store.workspace_path()?;
     #[cfg(unix)]
     let summary = store.fresh_context_summary();

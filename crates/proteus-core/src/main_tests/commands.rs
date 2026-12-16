@@ -179,59 +179,71 @@ fn prompt_replay_command_parses_options_strictly() {
     let exchange_id: ExchangeId = "7c25efa9-81b7-4412-863a-d90e46d2c894"
         .parse()
         .expect("exchange id");
-    assert_eq!(
-        parse_prompt_replay_command(&args(&[
-            "replay",
-            "prompt",
-            "/tmp/session/journal.jsonl",
-            "--exchange-id",
-            &exchange_id.to_string(),
-            "--allow-hosted-tools",
-            "--json"
-        ]))
-        .expect("parse"),
-        Some(PromptReplayCommand {
-            source: PathBuf::from("/tmp/session/journal.jsonl"),
-            exchange_id: Some(exchange_id),
-            allow_hosted_tools: true,
-            json: true,
-        })
-    );
-    assert_eq!(
-        parse_prompt_replay_command(&args(&["replay", "prompt", "/tmp/session"])).expect("parse"),
-        Some(PromptReplayCommand {
-            source: PathBuf::from("/tmp/session"),
-            exchange_id: None,
-            allow_hosted_tools: false,
-            json: false,
-        })
-    );
-    assert_eq!(
-        parse_prompt_replay_command(&args(&["replay"])).expect("prompt parser"),
-        None
-    );
-    assert!(
-        parse_prompt_replay_command(&args(&[
-            "replay",
-            "prompt",
-            "/tmp/session",
-            "--exchange-id",
-            "not-a-uuid"
-        ]))
-        .is_err()
-    );
-    assert!(
-        parse_prompt_replay_command(&args(&["replay", "prompt", "/tmp/session", "extra"])).is_err()
-    );
-    assert_eq!(
-        parse_prompt_replay_command(&args(&["doctor"])).expect("parse"),
-        None
-    );
-    assert_eq!(
-        parse_prompt_replay_command(&args(&["replay", "workflow", "/tmp/session"]))
-            .expect("prompt parser ignores workflow replay"),
-        None
-    );
+    let id = exchange_id.to_string();
+    for (task, expected) in [
+        (
+            args(&[
+                "replay",
+                "prompt",
+                "/tmp/session/journal.jsonl",
+                "--exchange-id",
+                &id,
+                "--allow-hosted-tools",
+                "--json",
+            ]),
+            PromptReplayCommand {
+                source: PathBuf::from("/tmp/session/journal.jsonl"),
+                exchange_id: Some(exchange_id),
+                allow_hosted_tools: true,
+                json: true,
+            },
+        ),
+        (
+            args(&["replay", "prompt", "/tmp/session"]),
+            PromptReplayCommand {
+                source: PathBuf::from("/tmp/session"),
+                exchange_id: None,
+                allow_hosted_tools: false,
+                json: false,
+            },
+        ),
+    ] {
+        let CliCommand::PromptReplay(command) = parse_cli_command(&task).expect("parse") else {
+            panic!("expected prompt replay: {task:?}");
+        };
+        assert_eq!(command, expected);
+    }
+    for (tail, expected) in [
+        (
+            &["/tmp/session", "--exchange-id", "not-a-uuid"][..],
+            "invalid --exchange-id 'not-a-uuid':",
+        ),
+        (
+            &["/tmp/session", "--exchange-id", "--json"][..],
+            "invalid --exchange-id '--json':",
+        ),
+        (
+            &["/tmp/session", "extra"][..],
+            "usage: proteus replay prompt ",
+        ),
+        (
+            &["/tmp/session", "--exchange-id"][..],
+            "usage: proteus replay prompt ",
+        ),
+        (
+            &["/tmp/session", "--json", "--json"][..],
+            "--json may be specified only once",
+        ),
+    ] {
+        let task = args(&["replay", "prompt"])
+            .into_iter()
+            .chain(args(tail))
+            .collect::<Vec<_>>();
+        let error = parse_cli_command(&task)
+            .err()
+            .expect("must reject replay arguments");
+        assert!(error.to_string().starts_with(expected), "{task:?}: {error}");
+    }
 }
 
 #[test]

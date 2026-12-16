@@ -523,7 +523,7 @@ fn optional_admission_uses_current_generation_and_exact_export_not_a_previous_ma
         .err()
         .context("expected rejection")?;
     ensure!(error.kind == ComponentBrokerErrorKind::UnsupportedFeature);
-    ensure!(state.worker.as_ref().unwrap().pid == added.pid && state.generation == 3);
+    ensure!(state.worker.as_ref().unwrap().transport.pid() == added.pid && state.generation == 3);
     assert_clean(&state)?;
     state.reset_generation(ComponentFailure::Shutdown);
     Ok(())
@@ -586,7 +586,7 @@ fn missing_nested_feature_preserves_parent_and_cancel_then_rejects_stale_parent(
     state.handle_frame(response);
     terminal(&parent_terminal, InvocationTerminal::Canceled)?;
     assert_clean(&state)?;
-    ensure!(state.generation == 1 && state.worker.as_ref().unwrap().pid == parent.pid);
+    ensure!(state.generation == 1 && state.worker.as_ref().unwrap().transport.pid() == parent.pid);
     let (request, ack, _) = feature_request(
         &state,
         0,

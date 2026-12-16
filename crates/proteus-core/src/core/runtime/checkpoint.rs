@@ -6,8 +6,8 @@ use tokio::sync::Mutex;
 
 use crate::{
     contracts::{
-        ExecutionAttribution, ToolExecutionRecorder, WorkflowHistoryCheckpoint,
-        WorkflowHistoryRecorder,
+        ExecutionAttribution, ToolExecutionRecorder, WorkflowCheckpointAck,
+        WorkflowHistoryCheckpoint, WorkflowHistoryRecorder, WorkflowHistoryUpdate,
     },
     core::{SessionStore, session_journal::history_capture::HistoryCapture},
     domain::{ToolCall, ToolCallResolution, ToolResult},
@@ -114,14 +114,31 @@ impl TurnHistoryRecorder {
         }
         Ok(())
     }
-}
 
-#[async_trait]
-impl WorkflowHistoryRecorder for TurnHistoryRecorder {
-    async fn checkpoint(
+    // BeforeStop only waits for the commit, not a second owned transcript.
+    pub(super) async fn commit_review(&self, history: WorkflowHistoryUpdate) -> Result<()> {
+        self.commit(
+            WorkflowHistoryCheckpoint {
+                history,
+                tool_results: vec![],
+                preparation_target: None,
+            },
+            |_, _, _, _| (),
+        )
+        .await
+    }
+
+    async fn commit<T>(
         &self,
         mut checkpoint: WorkflowHistoryCheckpoint,
-    ) -> Result<crate::contracts::WorkflowCheckpointAck> {
+        committed: impl FnOnce(
+            WorkflowHistoryUpdate,
+            Option<Vec<CanonicalMessage>>,
+            &[CanonicalMessage],
+            u64,
+        ) -> T
+        + Send,
+    ) -> Result<T> {
         let allowed = {
             let deliveries = SteeringModel::delivery_records(self.steering.as_ref()).await;
             weave_deliveries_into_failed_history(&mut checkpoint.history, &deliveries)?
@@ -281,11 +298,24 @@ impl WorkflowHistoryRecorder for TurnHistoryRecorder {
         };
         self.recorded_changed_compactions
             .store(prepared.changed_count, std::sync::atomic::Ordering::SeqCst);
-        Ok(crate::contracts::WorkflowCheckpointAck {
-            history: progress,
-            messages: prepared_ack.unwrap_or_else(|| history.clone()),
-            revision: Some(revision),
+        Ok(committed(progress, prepared_ack, &history, revision))
+    }
+}
+
+#[async_trait]
+impl WorkflowHistoryRecorder for TurnHistoryRecorder {
+    async fn checkpoint(
+        &self,
+        checkpoint: WorkflowHistoryCheckpoint,
+    ) -> Result<WorkflowCheckpointAck> {
+        self.commit(checkpoint, |history, prepared, current, revision| {
+            WorkflowCheckpointAck {
+                history,
+                messages: prepared.unwrap_or_else(|| current.to_vec()),
+                revision: Some(revision),
+            }
         })
+        .await
     }
 }
 
