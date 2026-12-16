@@ -316,6 +316,12 @@ pub trait HookModuleHost: Send + Sync {
 }
 
 pub trait HookModule: Send + Sync + 'static {
+    /// A successful context-only projection is recorded in the final model
+    /// request. Errors, child operations and full diagnostics keep the trace.
+    fn projects_model_context(&self) -> bool {
+        false
+    }
+
     fn needs_conversation(&self) -> bool {
         true
     }

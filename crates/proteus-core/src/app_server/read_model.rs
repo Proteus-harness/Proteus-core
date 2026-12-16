@@ -271,6 +271,38 @@ pub(super) fn project_completed_transcript(
 pub(super) type DisplayRefresh =
     tokio::sync::watch::Receiver<Option<Result<(), std::sync::Arc<str>>>>;
 
+/// Coalesce turns sent during cold recovery. Only the latest idle window
+/// can replace its rows. The execution queue never joins this work.
+pub(super) fn refresh_after_turn(
+    server: &AppServerHandle,
+    ticket: std::sync::Weak<CompletedTranscript>,
+) {
+    let server = server.clone();
+    tokio::spawn(async move {
+        let _ = server.wait_for_display_refresh().await;
+        if ticket.strong_count() == 0 {
+            return;
+        }
+        let Some(store) = server.runtime.session_store().cloned() else {
+            return;
+        };
+        #[cfg(unix)]
+        let _repair = store.lock_display_repair().await;
+        if ticket.strong_count() == 0 {
+            return;
+        }
+        let result =
+            tokio::task::spawn_blocking(move || project_completed_transcript(&store)).await;
+        match result {
+            Ok(Ok(history)) => {
+                let _ = server.events.refresh_idle_history(&ticket, history);
+            }
+            Ok(Err(error)) => eprintln!("warning: post-turn archive repair failed: {error:#}"),
+            Err(error) => eprintln!("warning: post-turn archive task failed: {error}"),
+        }
+    });
+}
+
 pub(super) fn refresh_in_background(
     server: &AppServerHandle,
     restore: crate::core::DisplayRestore,
@@ -311,7 +343,9 @@ pub(super) fn refresh_in_background(
                 Ok::<_, anyhow::Error>(CompletedTranscript::from_projection(view, false))
             })
             .await??;
-            server.events.refresh_history(&baseline, transcript)?;
+            // A refresh may have read a prefix from before the turn, or
+            // included records from a turn still represented by live events.
+            server.events.refresh_idle_history(&baseline, transcript)?;
             Ok(())
         }
         .await;

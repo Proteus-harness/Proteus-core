@@ -40,7 +40,7 @@ allow_sandboxed = ["shell", "exec_command"]
 ask_before = ["lsp_diagnostics", "shell", "exec_command", "request_permissions", "remember_fact"]
 
 [components.reference-workflow]
-transport.max_frame_bytes = 33554432
+transport.max_frame_bytes = 67108864
 command = "proteus-coding-workflow-module"
 release_when_idle = true
 
@@ -130,7 +130,7 @@ env_allowlist = ["HOME", "PROTEUS_HOME"]
 
 [components.codex-context-preparation]
 command = "proteus-codex-context-preparation-module"
-transport.max_frame_bytes = 33554432
+transport.max_frame_bytes = 67108864
 release_when_idle = true
 env_allowlist = ["HOME", "PROTEUS_HOME"]
 
@@ -209,7 +209,7 @@ project_instruction_files = ["AGENTS.override.md", "AGENTS.md"]
 allow = ["skill", "search", "read_file", "read_many_files", "list_dir", "find_files", "grep", "git_status", "git_diff"]
 
 [agent_control.roles.config.components.reference-workflow]
-transport.max_frame_bytes = 33554432
+transport.max_frame_bytes = 67108864
 command = "proteus-coding-workflow-module"
 release_when_idle = true
 
@@ -297,7 +297,7 @@ env_allowlist = ["HOME", "PROTEUS_HOME"]
 
 [agent_control.roles.config.components.codex-context-preparation]
 command = "proteus-codex-context-preparation-module"
-transport.max_frame_bytes = 33554432
+transport.max_frame_bytes = 67108864
 release_when_idle = true
 env_allowlist = ["HOME", "PROTEUS_HOME"]
 
@@ -382,7 +382,7 @@ allow_sandboxed = ["shell", "exec_command"]
 ask_before = ["lsp_diagnostics", "shell", "exec_command", "request_permissions", "remember_fact"]
 
 [agent_control.roles.config.components.reference-workflow]
-transport.max_frame_bytes = 33554432
+transport.max_frame_bytes = 67108864
 command = "proteus-coding-workflow-module"
 release_when_idle = true
 
@@ -472,7 +472,7 @@ env_allowlist = ["HOME", "PROTEUS_HOME"]
 
 [agent_control.roles.config.components.codex-context-preparation]
 command = "proteus-codex-context-preparation-module"
-transport.max_frame_bytes = 33554432
+transport.max_frame_bytes = 67108864
 release_when_idle = true
 env_allowlist = ["HOME", "PROTEUS_HOME"]
 

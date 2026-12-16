@@ -415,9 +415,11 @@ async fn reconnect_snapshot_replaces_live_progress_with_committed_transcript_onc
         stale_refresh.upgrade().is_none(),
         "obsolete refresh retained its rows"
     );
-    events
-        .refresh_history(&stale_refresh, Vec::new().into())
-        .unwrap();
+    assert!(
+        !events
+            .refresh_idle_history(&stale_refresh, Vec::new().into())
+            .unwrap()
+    );
 
     assert!(matches!(
         subscription.recv().await.unwrap(),

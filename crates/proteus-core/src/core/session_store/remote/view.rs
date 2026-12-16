@@ -385,6 +385,9 @@ impl RemoteSessionStore {
         project: impl FnOnce(Cow<'_, SessionUsageSnapshot>) -> T + Send + 'static,
     ) -> Result<T> {
         tokio::task::spawn_blocking(move || {
+            if self.has_live_display_writer() {
+                return Ok(project(Cow::Owned(self.read_current_usage_blocking()?)));
+            }
             self.with_cached_usage(false, |cached| {
                 let usage = match cached {
                     Some(usage) => usage,

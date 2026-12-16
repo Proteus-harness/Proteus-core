@@ -2,7 +2,9 @@
 use std::{collections::HashMap, path::PathBuf};
 
 use anyhow::{Result, anyhow};
-use proteus_contracts::{app_protocol::analysis::*, domain::TurnId};
+use proteus_contracts::{
+    app_protocol::analysis::*, domain::TurnId, model_standard::CanonicalModelRequest,
+};
 
 use super::{
     HttpAppState,
@@ -177,6 +179,16 @@ fn turn_details(records: Vec<JournalRecord>, turn_id: TurnId) -> Result<AppTurnA
             finished_at_ms: None,
             data,
         };
+        let new_model_step = |exchange_id, origin, request| {
+            new_step(AppAnalysisStepData::Model {
+                exchange_id,
+                origin,
+                request: Box::new(request),
+                response: None,
+                failure: None,
+                messages: Vec::new(),
+            })
+        };
         match record.entry {
             JournalEntry::ContextRequestRecorded(_) | JournalEntry::ContextResponseRecorded(_) => {}
             JournalEntry::TurnOpened(opened) => {
@@ -201,14 +213,28 @@ fn turn_details(records: Vec<JournalRecord>, turn_id: TurnId) -> Result<AppTurnA
             }
             JournalEntry::ModelRequestRecorded(model) => {
                 pending_models.insert(model.exchange_id, steps.len());
-                steps.push(new_step(AppAnalysisStepData::Model {
-                    exchange_id: model.exchange_id,
-                    origin: model.origin,
-                    request: Box::new(model.request),
-                    response: None,
-                    failure: None,
-                    messages: Vec::new(),
-                }));
+                steps.push(new_model_step(
+                    model.exchange_id,
+                    model.origin,
+                    model.request,
+                ));
+            }
+            JournalEntry::ModelRequestSummaryRecorded(model) => {
+                // Preserve the analysis wire shape for clients that can read
+                // a model step but do not know about summary journal records.
+                let request = CanonicalModelRequest::new(model.model, Vec::new())
+                    .with_operation(model.operation)
+                    .with_limits(model.limits)
+                    .with_reasoning(model.reasoning)
+                    .with_metadata(serde_json::json!({
+                        "proteus/model_request_summary": {
+                            "message_count": model.message_count,
+                            "tool_count": model.tool_count,
+                            "encoded_request_bytes": model.encoded_request_bytes,
+                        }
+                    }));
+                pending_models.insert(model.exchange_id, steps.len());
+                steps.push(new_model_step(model.exchange_id, model.origin, request));
             }
             JournalEntry::ModelMessageRecorded(message) => {
                 if let Some(&index) = pending_models.get(&message.exchange_id)

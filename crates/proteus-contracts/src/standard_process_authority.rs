@@ -20,6 +20,11 @@ use crate::contracts::{
 };
 pub use proteus_kernel_contracts::process_authority::ProcessContractAuthority;
 
+/// Permit a commit reply to identify an unchanged entry by its serialized digest.
+pub const SESSION_STORAGE_COMPACT_COMMIT_ACK_FEATURE: &str = "compact_commit_ack";
+
+pub const SESSION_STORAGE_COMMIT_PREFIX_FEATURE: &str = "commit_prefix_v1";
+pub const WORKFLOW_CHECKPOINT_TAIL: &str = "checkpoint_tail_v1";
 const NO_HOST_METHODS: &[&str] = &[];
 const NO_PROTOCOL_FEATURES: &[&str] = &[];
 const HOOK_HOST_METHODS: &[&str] = &[
@@ -95,6 +100,11 @@ pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
             crate::contracts::SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
             crate::contracts::SESSION_STORAGE_DELETE_CLOSED_FEATURE,
             crate::contracts::SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE,
+            SESSION_STORAGE_COMPACT_COMMIT_ACK_FEATURE,
+            SESSION_STORAGE_COMMIT_PREFIX_FEATURE,
+            crate::contracts::SESSION_STORAGE_CHECKPOINT_SUFFIX_FEATURE,
+            crate::contracts::SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE,
+            crate::contracts::SESSION_STORAGE_WORKSPACE_HEALTH_FEATURE,
         ],
         required_features: NO_PROTOCOL_FEATURES,
     },
@@ -144,6 +154,7 @@ pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
             crate::contracts::HOOK_SHARED_CONTEXT_MESSAGES_FEATURE,
             crate::contracts::HOOK_MODEL_INSTRUCTIONS_FEATURE,
             crate::contracts::HOOK_NO_CONVERSATION_FEATURE,
+            crate::contracts::HOOK_REQUEST_PROJECTION_FEATURE,
         ],
         required_features: NO_PROTOCOL_FEATURES,
     },
@@ -206,7 +217,7 @@ pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
         module_methods: WORKFLOW_METHODS,
         module_method_features: &[],
         host_methods: WORKFLOW_HOST_METHODS,
-        host_features: NO_PROTOCOL_FEATURES,
+        host_features: &[WORKFLOW_CHECKPOINT_TAIL],
         required_features: NO_PROTOCOL_FEATURES,
     },
 ];
@@ -288,6 +299,11 @@ mod tests {
                 crate::contracts::SESSION_STORAGE_DISPLAY_TAIL_FEATURE,
                 crate::contracts::SESSION_STORAGE_DELETE_CLOSED_FEATURE,
                 crate::contracts::SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE,
+                SESSION_STORAGE_COMPACT_COMMIT_ACK_FEATURE,
+                SESSION_STORAGE_COMMIT_PREFIX_FEATURE,
+                crate::contracts::SESSION_STORAGE_CHECKPOINT_SUFFIX_FEATURE,
+                crate::contracts::SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE,
+                crate::contracts::SESSION_STORAGE_WORKSPACE_HEALTH_FEATURE,
             ]
         );
         assert!(authority.required_features.is_empty());
@@ -333,6 +349,7 @@ mod tests {
                 crate::contracts::HOOK_SHARED_CONTEXT_MESSAGES_FEATURE,
                 crate::contracts::HOOK_MODEL_INSTRUCTIONS_FEATURE,
                 crate::contracts::HOOK_NO_CONVERSATION_FEATURE,
+                crate::contracts::HOOK_REQUEST_PROJECTION_FEATURE,
             ]
         );
         assert!(authority.required_features.is_empty());

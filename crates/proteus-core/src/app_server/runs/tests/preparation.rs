@@ -54,24 +54,26 @@ async fn start(
 }
 
 #[tokio::test]
-async fn cold_first_send_reuses_the_display_refresh_as_its_projection_base() {
+async fn cold_turns_complete_while_the_initial_display_is_blocked() {
     use crate::contracts::{
         SessionStorage, SessionStorageRequest as Request, SessionStorageResponse as Response,
     };
-    use std::sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-        mpsc,
-    };
+    use std::sync::{Arc, Mutex, mpsc};
 
-    struct PausedPublication {
+    #[derive(Clone, Copy)]
+    enum PauseAt {
+        Snapshot,
+        CacheWrite,
+    }
+
+    struct PausedDisplay {
         inner: crate::core::StorageService,
-        pause: Mutex<Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>>,
-        display_opens: AtomicUsize,
+        step: PauseAt,
+        gate: Mutex<Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>>,
     }
 
     #[async_trait::async_trait]
-    impl SessionStorage for PausedPublication {
+    impl SessionStorage for PausedDisplay {
         fn supports_display_projection(&self) -> bool {
             self.inner.supports_display_projection()
         }
@@ -85,85 +87,113 @@ async fn cold_first_send_reuses_the_display_refresh_as_its_projection_base() {
         }
 
         fn execute_blocking(&self, request: Request) -> Result<Response> {
-            if matches!(request, Request::OpenDisplaySnapshot { .. }) {
-                self.display_opens.fetch_add(1, Ordering::SeqCst);
-            }
-            if matches!(request, Request::WriteCache { .. }) {
-                let pause = self.pause.lock().unwrap().take();
-                if let Some((entered, resume)) = pause {
-                    entered.send(()).unwrap();
-                    resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            let gate = match (&self.step, &request) {
+                (PauseAt::Snapshot, Request::OpenDisplaySnapshot { .. })
+                | (PauseAt::CacheWrite, Request::WriteCache { .. }) => {
+                    self.gate.lock().unwrap().take()
                 }
+                _ => None,
+            };
+            let Some((entered, resume)) = gate else {
+                return self.inner.execute_blocking(request);
+            };
+            // Freeze the old snapshot before handing it back for projection.
+            // For cache publication, pause before the guarded write instead.
+            if matches!(self.step, PauseAt::Snapshot) {
+                let response = self.inner.execute_blocking(request)?;
+                entered.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(10))?;
+                return Ok(response);
             }
+            entered.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(10))?;
             self.inner.execute_blocking(request)
         }
     }
 
-    let root = tempfile::tempdir().unwrap();
-    let cwd = tempfile::tempdir().unwrap();
-    let inner = crate::test_support::storage(cwd.path());
-    let (entered, publication_paused) = oneshot::channel();
-    let (resume, paused) = mpsc::channel();
-    let storage = Arc::new(PausedPublication {
-        inner,
-        pause: Mutex::new(Some((entered, paused))),
-        display_opens: AtomicUsize::new(0),
-    });
-    let store =
-        SessionStore::new(storage.clone(), root.path(), cwd.path(), new_session_id()).unwrap();
-    store
-        .append_history(
-            new_thread_id(),
+    for step in [PauseAt::Snapshot, PauseAt::CacheWrite] {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let inner = crate::test_support::storage(cwd.path());
+        let (entered, paused) = oneshot::channel();
+        let (resume, gate) = mpsc::channel();
+        let storage = Arc::new(PausedDisplay {
+            inner,
+            step,
+            gate: Mutex::new(Some((entered, gate))),
+        });
+        let store =
+            SessionStore::new(storage.clone(), root.path(), cwd.path(), new_session_id()).unwrap();
+        store
+            .append_history(
+                new_thread_id(),
+                None,
+                &[CanonicalMessage::text(MessageRole::User, "old user input")],
+            )
+            .await
+            .unwrap();
+        let dir = store.session_dir().to_owned();
+        drop(store);
+
+        let prepared =
+            crate::core::PreparedSession::from_dir_for_http(storage.clone(), dir).unwrap();
+        let server = crate::app_server::AgentAppServer::launch_prepared_with_storage(
+            finalization_config().into(),
+            cwd.path().into(),
+            Some(&root.path().join("config.toml")),
+            prepared,
+            storage.clone(),
             None,
-            &[CanonicalMessage::text(MessageRole::User, "old user input")],
         )
         .await
         .unwrap();
-    let dir = store.session_dir().to_owned();
-    let journal = store.journal_path();
-    let before = std::fs::read(&journal).unwrap();
-    drop(store);
-
-    let prepared = crate::core::PreparedSession::from_dir_for_http(storage.clone(), dir).unwrap();
-    let server = crate::app_server::AgentAppServer::launch_prepared_with_storage(
-        finalization_config().into(),
-        cwd.path().into(),
-        Some(&root.path().join("config.toml")),
-        prepared,
-        storage.clone(),
-        None,
-    )
-    .await
-    .unwrap();
-    bounded(publication_paused).await.unwrap();
-    let mut events = server.subscribe();
-    let first = start(&server, "first", "first input after reopening").await;
-    assert!(server.events.has_unstarted_input());
-    let started = async {
-        loop {
-            if let AppServerEvent::Runtime { envelope } = events.recv().await.unwrap()
-                && matches!(envelope.event, Event::TurnStarted { .. })
-            {
-                break;
-            }
+        bounded(paused).await.unwrap();
+        for (id, input) in [
+            ("first", "first input after reopening"),
+            ("next", "second input after reopening"),
+        ] {
+            bounded(start(&server, id, input).await)
+                .await
+                .unwrap()
+                .unwrap();
         }
-    };
-    assert!(
-        tokio::time::timeout(Duration::from_millis(250), started)
-            .await
-            .is_err(),
-        "a turn started while the validated display was still being written"
-    );
-    assert_eq!(std::fs::read(&journal).unwrap(), before);
-    resume.send(()).unwrap();
-    bounded(first).await.unwrap().unwrap();
-    assert_eq!(storage.display_opens.load(Ordering::SeqCst), 1);
-    let rows = server.transcript().await.unwrap();
-    assert_eq!(
-        rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
-        ["old user input", "first input after reopening", "completed"]
-    );
-    server.shutdown().await;
+        assert!(server.display_refresh.as_ref().unwrap().borrow().is_none());
+        let committed = server.events.completed_history().unwrap();
+        let visible = |history: &super::super::super::read_model::CompletedTranscript| {
+            history
+                .messages
+                .iter()
+                .map(|row| row.text.clone())
+                .collect::<Vec<_>>()
+        };
+        let expected = [
+            "old user input",
+            "first input after reopening",
+            "completed",
+            "second input after reopening",
+            "completed",
+        ];
+        assert_eq!(visible(&committed), expected);
+        resume.send(()).unwrap();
+        bounded(server.wait_for_display_refresh()).await.unwrap();
+        // An up-to-date repair may already have replaced the provisional window.
+        // Neither outcome may lose a completed turn or append the prefix twice.
+        let current = server.events.completed_history().unwrap();
+        assert_eq!(visible(&current), expected);
+        assert_eq!(server.runtime.history_len().await, 5);
+        let rows = server.transcript().await.unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+            [
+                "old user input",
+                "first input after reopening",
+                "completed",
+                "second input after reopening",
+                "completed"
+            ]
+        );
+        server.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -553,8 +583,10 @@ async fn cancel_remains_responsive_during_blocked_cold_preparation() {
         matches!(during_cancel, Err(error) if error.to_string().contains("still stopping")),
         "a send during cancellation must be refused before touching the queue"
     );
-    drop(gate);
+    // The phone must see a terminal state even while recovery is still blocked.
     assert!(bounded(result).await.unwrap().is_err());
+    assert!(server.runs.lock().await.cleanup.is_none());
+    drop(gate);
     assert_eq!(std::fs::read(store.journal_path()).unwrap(), before);
     assert_eq!(
         server.runs.lock().await.snapshot().last.unwrap().status,
@@ -583,5 +615,30 @@ async fn cancel_remains_responsive_during_blocked_cold_preparation() {
         server.events.pending_snapshot().queued_user_messages,
         pending
     );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancellation_releases_the_phone_while_storage_is_busy() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let server = resumed_server(root.path(), cwd.path()).await;
+    let store = server.runtime.session_store().unwrap();
+    let before = std::fs::read(store.journal_path()).unwrap();
+    let writes = store.pause_writes_for_test().await;
+    let result = start(&server, "phone-1", "cancel during recovery").await;
+    tokio::task::yield_now().await;
+    bounded(server.cancel_run("phone-1")).await.unwrap();
+    assert!(bounded(result).await.unwrap().is_err());
+    let snapshot = server.events.session_snapshot().unwrap();
+    assert!(snapshot.execution.active.is_none());
+    let last = snapshot.execution.last.unwrap();
+    assert_eq!(last.run_id, "phone-1");
+    assert_eq!(last.status, AppRunStatus::Canceled);
+    assert!(server.runs.lock().await.is_idle());
+    assert_eq!(std::fs::read(store.journal_path()).unwrap(), before);
+    let retry = start(&server, "phone-2", "send again").await;
+    drop(writes);
+    bounded(retry).await.unwrap().unwrap();
     server.shutdown().await;
 }

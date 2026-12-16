@@ -14,7 +14,7 @@ use proteus_module_sdk::{
     Export,
     contracts::contracts::{
         ProcessComponentExportInitialize, ProcessComponentInitialize, ProcessModuleComposition,
-        SessionStorageRequest, SessionStorageResponse,
+        SESSION_STORAGE_WORKSPACE_HEALTH_FEATURE, SessionStorageRequest, SessionStorageResponse,
     },
     session_storage::{SessionStorageExport, SessionStorageModule},
 };
@@ -23,10 +23,15 @@ use serde_json::{Value, json};
 struct Probe(Arc<AtomicUsize>);
 
 impl SessionStorageModule for Probe {
+    fn supports_workspace_health(&self) -> bool {
+        true
+    }
+
     fn execute(&self, request: SessionStorageRequest) -> Result<SessionStorageResponse> {
         self.0.fetch_add(1, Ordering::SeqCst);
         match request {
-            SessionStorageRequest::ListCandidates { .. } => {
+            SessionStorageRequest::ListCandidates { .. }
+            | SessionStorageRequest::CheckWorkspace { .. } => {
                 Ok(SessionStorageResponse::Candidates { sessions: vec![] })
             }
             SessionStorageRequest::List { .. } => {
@@ -62,6 +67,15 @@ fn read(reader: &mut impl BufRead) -> Value {
 
 #[test]
 fn storage_export_crosses_sdk_frames_without_callbacks_and_rejects_invalid_requests() {
+    check_storage_export(false);
+}
+
+#[test]
+fn storage_export_negotiates_workspace_health() {
+    check_storage_export(true);
+}
+
+fn check_storage_export(offer_workspace_health: bool) {
     let (worker_reader, mut writer) = support::stream();
     let (reader, worker_writer) = support::stream();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -79,10 +93,16 @@ fn storage_export_crosses_sdk_frames_without_callbacks_and_rejects_invalid_reque
         )
     });
     let mut reader = BufReader::new(reader.with_timeout());
+    let mut binding = binding();
+    if offer_workspace_health {
+        binding
+            .host_features
+            .push(SESSION_STORAGE_WORKSPACE_HEALTH_FEATURE.into());
+    }
     send(
         &mut writer,
         json!({"jsonrpc":"2.0", "id":"h:9:0", "method":"initialize",
-        "params":ProcessComponentInitialize::new("storage-test", [binding()])}),
+        "params":ProcessComponentInitialize::new("storage-test", [binding])}),
     );
     let manifest = read(&mut reader);
     assert_eq!(manifest["result"]["exports"][0]["slot"], "session_storage");
@@ -90,6 +110,15 @@ fn storage_export_crosses_sdk_frames_without_callbacks_and_rejects_invalid_reque
         manifest["result"]["exports"][0]["composition"],
         "select_one"
     );
+    assert_eq!(
+        manifest["result"]["exports"][0]["module_features"],
+        if offer_workspace_health {
+            json!([SESSION_STORAGE_WORKSPACE_HEALTH_FEATURE])
+        } else {
+            json!([])
+        }
+    );
+    let workspace = std::env::current_dir().unwrap();
     for (sequence, method, params, success) in [
         (
             1,
@@ -110,6 +139,12 @@ fn storage_export_crosses_sdk_frames_without_callbacks_and_rejects_invalid_reque
             json!({"operation":"list_candidates", "config_root":"/unused", "workspace_path":null}),
             true,
         ),
+        (
+            5,
+            "execute",
+            json!({"operation":"check_workspace", "config_root":"/unused", "workspace_path":workspace}),
+            offer_workspace_health,
+        ),
     ] {
         let id = format!("h:9:{sequence}");
         send(
@@ -128,7 +163,7 @@ fn storage_export_crosses_sdk_frames_without_callbacks_and_rejects_invalid_reque
     }
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        2,
+        2 + usize::from(offer_workspace_health),
         "invalid input must not reach storage"
     );
     drop(writer);

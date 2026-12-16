@@ -282,7 +282,10 @@ impl RemoteSessionStore {
             thread_id,
             turn_id,
             messages.to_vec(),
-            proteus_contracts::storage::journal::HistoryMutationKind::Append,
+            (
+                proteus_contracts::storage::journal::HistoryMutationKind::Append,
+                None,
+            ),
             None,
             vec![],
         )
@@ -299,7 +302,10 @@ impl RemoteSessionStore {
             thread_id,
             turn_id,
             messages.to_vec(),
-            proteus_contracts::storage::journal::HistoryMutationKind::Replace,
+            (
+                proteus_contracts::storage::journal::HistoryMutationKind::Replace,
+                None,
+            ),
             compaction,
             vec![],
         )

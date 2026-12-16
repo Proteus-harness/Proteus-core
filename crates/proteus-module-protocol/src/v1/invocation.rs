@@ -121,6 +121,11 @@ pub enum InvocationTerminal {
     ModuleError(ProcessModuleRpcError),
     Canceled,
     TimedOut,
+    /// Rejected locally before any bytes were sent to the worker.
+    FrameTooLarge {
+        bytes: usize,
+        max_frame_bytes: usize,
+    },
     ComponentLost(ComponentFailure),
 }
 

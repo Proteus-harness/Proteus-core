@@ -229,6 +229,29 @@ impl TurnProgress {
         self.submitted = None;
     }
 
+    // Some workflows only return a terminal output, without emitting text deltas.
+    pub(super) fn complete_preview(&mut self, text: &str) {
+        if self.turn_id.is_some()
+            && !text.is_empty()
+            && !self
+                .messages
+                .iter()
+                .rev()
+                .any(|message| message.role == "assistant" && message.text == text)
+        {
+            self.messages
+                .push(message_row("assistant", text.to_owned(), None));
+        }
+    }
+
+    // A queued prompt and background children are still live and stay in progress.
+    pub(super) fn take_completed_rows(&mut self) -> Vec<AppTranscriptMessage> {
+        self.clear_streaming();
+        let rows = std::mem::take(&mut self.messages);
+        self.finish_started_turn();
+        rows
+    }
+
     pub(super) fn finish_started_turn(&mut self) {
         self.clear_turn_rows();
         if self.messages.capacity() > MAX_IDLE_TURN_ROW_BYTES / size_of::<AppTranscriptMessage>() {

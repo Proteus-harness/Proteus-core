@@ -87,6 +87,20 @@ impl ProcessExportLaunchConfig {
 }
 
 impl ProcessComponentConfig {
+    // The model receives the full prepared context, not only the visible
+    // transcript. Keep the same effective cap on both sides of the pipe.
+    fn effective_transport(&self) -> ComponentTransportConfig {
+        self.transport.unwrap_or_else(|| {
+            if self.exports.contains_key("model") {
+                ComponentTransportConfig {
+                    max_frame_bytes: 64 * 1024 * 1024,
+                }
+            } else {
+                ComponentTransportConfig::default()
+            }
+        })
+    }
+
     pub fn process_spec(&self, workspace: &Path) -> Result<ProcessSpec> {
         self.validate_transport("component.transport")?;
         let workspace = std::fs::canonicalize(workspace).with_context(|| {
@@ -101,10 +115,7 @@ impl ProcessComponentConfig {
             .envs(self.env.clone())
             .env(
                 COMPONENT_MAX_FRAME_BYTES_ENV,
-                self.transport
-                    .unwrap_or_default()
-                    .max_frame_bytes
-                    .to_string(),
+                self.effective_transport().max_frame_bytes.to_string(),
             )
             .cwd(resolve_process_cwd(self.cwd.as_deref(), &workspace)?);
         self.validate_sandbox("component.sandbox")?;
@@ -413,8 +424,7 @@ impl ProcessComponentLauncher {
             process,
             self.binding.clone(),
             self.config
-                .transport
-                .unwrap_or_default()
+                .effective_transport()
                 .apply(ComponentBrokerOptions {
                     handshake_timeout: self.config.handshake_timeout(),
                     ..ComponentBrokerOptions::default()
@@ -854,7 +864,19 @@ mod tests {
         let workspace = std::env::current_dir().unwrap();
         assert_eq!(
             ordinary.process_spec(&workspace).unwrap().env[COMPONENT_MAX_FRAME_BYTES_ENV],
-            "8388608"
+            "67108864"
+        );
+        let other: ProcessComponentConfig = serde_json::from_value(
+            serde_json::json!({"command":"worker","exports":{"tool":{"fixture":{}}}}),
+        )
+        .unwrap();
+        assert_eq!(other.effective_transport().max_frame_bytes, 8 * 1024 * 1024);
+        let mut limited = source.clone();
+        limited["transport"] = serde_json::json!({"max_frame_bytes":1024});
+        let limited: ProcessComponentConfig = serde_json::from_value(limited).unwrap();
+        assert_eq!(
+            limited.process_spec(&workspace).unwrap().env[COMPONENT_MAX_FRAME_BYTES_ENV],
+            "1024"
         );
         assert_eq!(
             raised.process_spec(&workspace).unwrap().env[COMPONENT_MAX_FRAME_BYTES_ENV],

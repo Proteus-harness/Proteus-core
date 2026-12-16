@@ -372,6 +372,10 @@ async fn project_usage_json<T: Send + 'static>(
                 return Ok(project(None));
             }
             if !cache_only
+                && !server
+                    .runtime
+                    .session_store()
+                    .is_some_and(|s| s.has_live_display_writer())
                 && server
                     .display_refresh
                     .as_ref()

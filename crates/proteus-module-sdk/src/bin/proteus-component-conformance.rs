@@ -169,6 +169,12 @@ fn run(cli: Cli) -> Result<()> {
             }
             InvocationTerminal::Canceled => bail!("conformance probe was canceled"),
             InvocationTerminal::TimedOut => bail!("conformance probe timed out"),
+            InvocationTerminal::FrameTooLarge {
+                bytes,
+                max_frame_bytes,
+            } => {
+                bail!("conformance probe request of {bytes} bytes exceeds limit {max_frame_bytes}")
+            }
             InvocationTerminal::ComponentLost(failure) => {
                 bail!("conformance probe lost its component: {failure:?}")
             }

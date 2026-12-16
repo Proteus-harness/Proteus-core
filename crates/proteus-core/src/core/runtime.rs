@@ -69,6 +69,7 @@ pub struct AgentRuntime {
 
 pub(crate) struct ReservedRunCompletion {
     result: Result<AgentOutput>,
+    pub(crate) canceled_during_preparation: bool,
     // Drop fields in this order: return drafts before admitting the next send.
     _reservation: Option<SteeringRunGuard>,
     _gate: OwnedMutexGuard<()>,

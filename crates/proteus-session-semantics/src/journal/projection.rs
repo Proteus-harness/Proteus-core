@@ -36,6 +36,8 @@ pub struct JournalValidationState {
     capture: Arc<super::history_capture::HistoryCapture>,
     capture_owner: Option<JournalRecordAttributionOwner>,
     history: Arc<Vec<CanonicalMessage>>,
+    #[serde(default)]
+    explicit_history_prefix_len: usize,
     #[serde(skip)]
     active_ids: Option<Arc<active_ids::ActiveIds>>,
     history_revision: u64,
@@ -110,6 +112,11 @@ impl JournalValidationState {
 
     pub fn history(&self) -> &[CanonicalMessage] {
         &self.history
+    }
+
+    /// Rows before this boundary already appeared in explicit history records.
+    pub fn explicit_history_prefix_len(&self) -> usize {
+        self.explicit_history_prefix_len
     }
 
     pub fn last_history_turn(&self) -> Option<TurnId> {

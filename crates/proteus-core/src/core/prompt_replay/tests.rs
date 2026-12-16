@@ -172,6 +172,43 @@ fn request(text: &str) -> CanonicalModelRequest {
     )
 }
 
+#[test]
+fn replay_rejects_a_request_summary_with_an_explicit_capture_hint() {
+    use proteus_contracts::storage::journal::ModelRequestSummaryRecorded;
+
+    let exchange_id = new_exchange_id();
+    let entry = JournalEntry::ModelRequestSummaryRecorded(ModelRequestSummaryRecorded {
+        exchange_id,
+        origin: ModelCallOrigin::Direct,
+        owner: crate::contracts::OperationOwner::Workflow,
+        model: ModelRef::new("fake", "recorded-model"),
+        operation: Default::default(),
+        limits: Default::default(),
+        reasoning: Default::default(),
+        message_count: 20,
+        tool_count: 3,
+        encoded_request_bytes: 2 * 1024 * 1024,
+    });
+    let record = crate::core::JournalRecord {
+        schema_version: crate::core::JOURNAL_SCHEMA_VERSION,
+        record_id: crate::domain::new_record_id(),
+        session_seq: 1,
+        timestamp_ms: 1,
+        session_id: new_session_id(),
+        execution_id: Some(new_execution_id()),
+        thread_id: None,
+        turn_id: None,
+        entry,
+    };
+    let error = select_exchange(vec![record], Some(exchange_id))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains(&exchange_id.to_string()));
+    assert!(error.contains("retained only a request summary"));
+    assert!(error.contains("PROTEUS_MODEL_REQUEST_TRACE=full"));
+}
+
 fn text_response(text: &str) -> CanonicalModelResponse {
     CanonicalModelResponse::new(
         CanonicalMessage::text(MessageRole::Assistant, text),

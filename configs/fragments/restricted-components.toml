@@ -4,7 +4,7 @@
 # Чистые workflow/policy/compact работают в /usr без доступа к workspace.
 
 [components.reference-workflow]
-transport.max_frame_bytes = 33554432
+transport.max_frame_bytes = 67108864
 command = "proteus-coding-workflow-module"
 release_when_idle = true
 cwd = "/usr"
@@ -47,7 +47,7 @@ network = false
 
 [components.reference-compact]
 command = "proteus-codex-context-preparation-module"
-transport.max_frame_bytes = 33554432
+transport.max_frame_bytes = 67108864
 release_when_idle = true
 cwd = "/usr"
 

@@ -45,14 +45,7 @@ impl HistoryCapture {
             .iter()
             .map(|binding| (binding.call_id.as_str(), binding))
             .collect::<HashMap<_, _>>();
-        for (binding, _) in &self.calls {
-            if let Some(reused) = bindings_by_call.get(binding.call_id.as_str()) {
-                ensure!(
-                    *reused == binding,
-                    "checkpoint changed a pending tool result binding"
-                );
-            }
-        }
+        self.validate_reused_bindings(&bindings_by_call)?;
         if compacted || proposed.starts_with(current) {
             return Ok((next, proposed.to_vec()));
         }
@@ -131,13 +124,53 @@ impl HistoryCapture {
         Ok((next, history))
     }
 
+    /// Rebase on a proven extension without copying the accepted prefix.
+    pub(super) fn rebase_extension(
+        &self,
+        history: &[CanonicalMessage],
+        appended: &[CanonicalMessage],
+        bindings: &[WorkflowToolResultBinding],
+    ) -> Result<Self> {
+        let next = Self::new_with_extension(history, appended, bindings)?;
+        let bindings_by_call = bindings
+            .iter()
+            .map(|binding| (binding.call_id.as_str(), binding))
+            .collect();
+        self.validate_reused_bindings(&bindings_by_call)?;
+        Ok(next)
+    }
+
+    fn validate_reused_bindings(
+        &self,
+        bindings: &HashMap<&str, &WorkflowToolResultBinding>,
+    ) -> Result<()> {
+        for (binding, _) in &self.calls {
+            if let Some(reused) = bindings.get(binding.call_id.as_str()) {
+                ensure!(
+                    *reused == binding,
+                    "checkpoint changed a pending tool result binding"
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn new(
         history: &[CanonicalMessage],
         bindings: &[WorkflowToolResultBinding],
     ) -> Result<Self> {
+        Self::new_with_extension(history, &[], bindings)
+    }
+
+    fn new_with_extension(
+        history: &[CanonicalMessage],
+        appended: &[CanonicalMessage],
+        bindings: &[WorkflowToolResultBinding],
+    ) -> Result<Self> {
+        let base = history.len() + appended.len();
         if bindings.is_empty() {
             return Ok(Self {
-                base: history.len(),
+                base,
                 calls: Vec::new(),
             });
         }
@@ -149,7 +182,7 @@ impl HistoryCapture {
             .iter()
             .map(|b| (b.call_id.as_str(), (0u8, false)))
             .collect();
-        for message in history {
+        for message in history.iter().chain(appended) {
             message_ids.remove(&message.id);
             for part in &message.parts {
                 part_ids.remove(&part.part_id);
@@ -190,10 +223,7 @@ impl HistoryCapture {
             ensure!(!recorded, "checkpoint binding already has a history result");
             calls.push((binding.clone(), false));
         }
-        Ok(Self {
-            base: history.len(),
-            calls,
-        })
+        Ok(Self { base, calls })
     }
 
     pub fn validate_call(&self, call: &ToolCall) -> Result<()> {

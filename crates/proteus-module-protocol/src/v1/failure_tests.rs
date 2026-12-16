@@ -67,6 +67,8 @@ fn cancel_tree_defers_admission_failure_and_next_generation_remains_usable() -> 
     let (control_tx, _) = crate::v1::signal::channel(options.control_command_capacity, &wake);
     let mut state = LoopState::new(spec, binding.clone(), options, control_tx, wake);
     state.worker = Some(WorkerGeneration {
+        stored: None,
+        history: None,
         pid: transport.pid(),
         transport,
         manifest: proteus_contracts::contracts::ProcessComponentManifest {
@@ -107,14 +109,23 @@ fn cancel_tree_defers_admission_failure_and_next_generation_remains_usable() -> 
     ensure!(!state.can_activate_root());
 
     state.cancel("h:1:1", 1, CancelCause::User)?;
-    assert_single_terminal(&parent_result, InvocationTerminal::Canceled)?;
     for terminal in nested_results {
         assert_single_terminal(&terminal, InvocationTerminal::Canceled)?;
     }
-    assert_single_terminal(
-        &queued_result,
-        InvocationTerminal::ComponentLost(ComponentFailure::Resource),
-    )?;
+    // Local oversize rejection no longer resets the blocked writer. The
+    // canceled parent remains live until a terminal response or a real fault.
+    ensure!(matches!(
+        queued_result.recv_timeout(Duration::from_secs(1))?,
+        InvocationTerminal::FrameTooLarge {bytes,max_frame_bytes}
+            if bytes > max_frame_bytes && max_frame_bytes == options.max_outbound_frame_bytes
+    ));
+    ensure!(matches!(
+        queued_result.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
+    ensure!(state.generation == 1 && state.pending.len() == 1 && state.worker.is_some());
+    state.resource_failure("fixture writer failed".into());
+    assert_single_terminal(&parent_result, InvocationTerminal::Canceled)?;
     ensure!(state.generation == 2 && state.pending.is_empty() && state.worker.is_none());
 
     // Exercise another invocation on the same state after reset, using a real
@@ -129,6 +140,8 @@ fn cancel_tree_defers_admission_failure_and_next_generation_remains_usable() -> 
     )?;
     let manifest = initialize_transport(&mut transport, &binding, 2, Duration::from_secs(1))?;
     state.worker = Some(WorkerGeneration {
+        stored: None,
+        history: None,
         pid: transport.pid(),
         transport,
         manifest,
@@ -194,6 +207,8 @@ fn pending(
     let (notifications, _) = NotificationSink::channel(options.notification_limits);
     Ok((
         PendingInvocation {
+            read: None,
+            history: None,
             side_control: false,
             invocation: InvocationRef {
                 id: id.into(),

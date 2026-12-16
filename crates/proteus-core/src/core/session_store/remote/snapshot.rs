@@ -445,14 +445,6 @@ impl RemoteValidatedRead {
     pub(crate) fn history_revision(&self) -> u64 {
         self.resume.conversation.revision.history_revision
     }
-    pub(crate) fn last_history_turn(&self) -> Option<TurnId> {
-        self.resume.last_history_turn
-    }
-    pub(crate) fn model_context(
-        &self,
-    ) -> Vec<proteus_contracts::contracts::ModelContextObservation> {
-        self.resume.conversation.model_context.clone()
-    }
     pub(crate) fn take_prefix_history_fingerprints(&mut self) -> Option<Vec<[u8; 32]>> {
         self.prefix_history_fingerprints.take()
     }

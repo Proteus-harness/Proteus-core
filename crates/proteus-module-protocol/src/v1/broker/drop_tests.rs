@@ -67,6 +67,8 @@ fn final_owner_on_broker_thread(full: bool, reset: bool) {
         state.pending.insert(
             id.clone(),
             PendingInvocation {
+                history: None,
+                read: None,
                 side_control: false,
                 invocation: InvocationRef {
                     id: id.clone(),

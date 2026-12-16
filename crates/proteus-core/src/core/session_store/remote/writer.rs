@@ -381,6 +381,15 @@ impl RemoteSessionStore {
         }
         Some(pending.get(key).map(|draft| draft.document.clone()))
     }
+    // A running turn already has a current usage projection. Its published
+    // display page is generally one or more commits behind.
+    pub(crate) fn has_live_display_writer(&self) -> bool {
+        self.handles
+            .writer
+            .try_lock()
+            .is_ok_and(|writer| writer.display_capture.is_some() && writer.lease.is_some())
+    }
+
     pub(super) fn read_current_usage_blocking(
         &self,
     ) -> Result<crate::domain::SessionUsageSnapshot> {
@@ -503,7 +512,7 @@ impl RemoteSessionStore {
         thread_id: ThreadId,
         turn_id: Option<TurnId>,
         messages: Vec<CanonicalMessage>,
-        mutation: HistoryMutationKind,
+        (mutation, expected): (HistoryMutationKind, Option<u64>),
         compaction: Option<HistoryCompactionReport>,
         tool_results: Vec<proteus_contracts::contracts::WorkflowToolResultBinding>,
     ) -> Result<()> {
@@ -511,6 +520,10 @@ impl RemoteSessionStore {
             Box::pin(async move {
                 writer.acquire().await?;
                 let previous_revision = writer.revision.history_revision;
+                ensure!(
+                    expected.is_none_or(|rev| rev == previous_revision),
+                    "history changed before checkpoint append"
+                );
                 let entry = JournalEntry::HistoryMutated(HistoryMutated {
                     previous_revision,
                     new_revision: previous_revision
@@ -536,6 +549,23 @@ impl RemoteSessionStore {
         })
         .await
     }
+    pub(crate) async fn append_checkpoint_suffix(
+        &self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        revision: u64,
+        suffix: &[CanonicalMessage],
+    ) -> Result<()> {
+        self.mutate_history(
+            thread_id,
+            Some(turn_id),
+            suffix.to_vec(),
+            (HistoryMutationKind::Append, Some(revision)),
+            None,
+            vec![],
+        )
+        .await
+    }
     pub(crate) async fn checkpoint_history(
         &self,
         thread_id: ThreadId,
@@ -548,8 +578,30 @@ impl RemoteSessionStore {
             thread_id,
             Some(turn_id),
             messages,
-            HistoryMutationKind::Checkpoint,
+            (HistoryMutationKind::Checkpoint, None),
             compaction,
+            tool_results,
+        )
+        .await
+    }
+    pub(crate) async fn checkpoint_history_suffix(
+        &self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        revision: u64,
+        prefix_len: usize,
+        messages: &[CanonicalMessage],
+        tool_results: Vec<proteus_contracts::contracts::WorkflowToolResultBinding>,
+    ) -> Result<()> {
+        self.mutate_history(
+            thread_id,
+            Some(turn_id),
+            messages.to_vec(),
+            (
+                HistoryMutationKind::CheckpointSuffix { prefix_len },
+                Some(revision),
+            ),
+            None,
             tool_results,
         )
         .await
@@ -581,6 +633,7 @@ impl RemoteSessionStore {
     ) -> Result<(
         u64,
         Vec<proteus_contracts::contracts::WorkflowHistoryInterruption>,
+        Option<usize>,
     )> {
         self.transaction(|writer| {
             Box::pin(async move {
@@ -591,9 +644,14 @@ impl RemoteSessionStore {
                     Response::ExecutionState {
                         revision,
                         interrupted_turns,
+                        explicit_history_prefix_len,
                     } => {
                         writer.revision = revision;
-                        Ok((revision.history_revision, interrupted_turns))
+                        Ok((
+                            revision.history_revision,
+                            interrupted_turns,
+                            explicit_history_prefix_len,
+                        ))
                     }
                     _ => bail!("storage returned an unexpected execution state"),
                 }

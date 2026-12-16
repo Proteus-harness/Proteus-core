@@ -1,5 +1,6 @@
 //! Canonical journal fact transitions, shared by cold validation and durable append.
 use super::*;
+use anyhow::ensure;
 
 impl JournalValidationState {
     pub fn apply(&mut self, record: &JournalRecord) -> Result<()> {
@@ -84,23 +85,20 @@ impl JournalValidationState {
             }
             JournalEntry::HistoryMutated(mutation) => {
                 self.validate_history_mutation(record, mutation, decoded)?;
+                let mut appended = None;
                 match mutation.mutation {
                     HistoryMutationKind::Append => {
                         validate_history_append(mutation)?;
+                        self.note_explicit_append(mutation.messages.len());
                         Arc::make_mut(&mut self.history).extend(mutation.messages.iter().cloned());
+                        appended = Some(mutation.messages.len());
                     }
                     HistoryMutationKind::Replace => {
                         self.prepare_history_replacement(mutation)?;
                         self.history = Arc::new(mutation.messages.clone());
                     }
                     HistoryMutationKind::Checkpoint => {
-                        let (turn_id, _) = self.require_root_turn(record)?;
-                        if mutation.tool_results.iter().any(|binding| {
-                            self.known_parts.contains_key(&binding.part_id)
-                                && !self.capture.has_binding(binding)
-                        }) {
-                            bail!("checkpoint reuses a previously recorded result part identity");
-                        }
+                        let owner = self.checkpoint_owner(record, &mutation.tool_results)?;
                         let (capture, history) = self.capture.rebase(
                             &self.history,
                             &mutation.messages,
@@ -112,13 +110,38 @@ impl JournalValidationState {
                         )?;
                         self.capture = Arc::new(capture);
                         self.history = Arc::new(history);
-                        self.capture_owner = Some((required_thread_id(record)?, turn_id));
+                        self.capture_owner = Some(owner);
+                        self.explicit_history_prefix_len = mutation.messages.len();
+                    }
+                    HistoryMutationKind::CheckpointSuffix { prefix_len } => {
+                        ensure!(
+                            mutation.compaction.is_none(),
+                            "checkpoint suffix cannot compact history"
+                        );
+                        let owner = self.checkpoint_owner(record, &mutation.tool_results)?;
+                        ensure!(
+                            prefix_len <= self.explicit_history_prefix_len,
+                            "checkpoint suffix elided a captured tool result"
+                        );
+                        let retained = self.history.get(prefix_len..).ok_or_else(|| {
+                            anyhow::anyhow!("checkpoint suffix prefix exceeds current history")
+                        })?;
+                        let added = mutation.messages.strip_prefix(retained).ok_or_else(|| {
+                            anyhow::anyhow!("checkpoint suffix changed current history")
+                        })?;
+                        let capture = self.capture.rebase_extension(
+                            &self.history,
+                            added,
+                            &mutation.tool_results,
+                        )?;
+                        self.capture = Arc::new(capture);
+                        self.capture_owner = Some(owner);
+                        Arc::make_mut(&mut self.history).extend(added.iter().cloned());
+                        self.explicit_history_prefix_len = self.history.len();
+                        appended = Some(added.len());
                     }
                 }
-                self.check_active_ids(
-                    (mutation.mutation == HistoryMutationKind::Append)
-                        .then_some(mutation.messages.len()),
-                )?;
+                self.check_active_ids(appended)?;
                 self.finish_history_mutation(record, mutation);
             }
             JournalEntry::ContextRequestRecorded(request) => {
@@ -132,13 +155,11 @@ impl JournalValidationState {
             JournalEntry::ModelRequestRecorded(request) => {
                 let owner = self.require_execution_fact(record)?;
                 self.check_message_content(&request.request.messages, decoded, false)?;
-                if self
-                    .model_requests
-                    .insert(request.exchange_id, owner)
-                    .is_some()
-                {
-                    bail!("duplicate model exchange request {}", request.exchange_id);
-                }
+                self.register_model_request(request.exchange_id, owner)?;
+            }
+            JournalEntry::ModelRequestSummaryRecorded(request) => {
+                let owner = self.require_execution_fact(record)?;
+                self.register_model_request(request.exchange_id, owner)?;
             }
             JournalEntry::ModelMessageRecorded(item) => {
                 let owner = self.require_execution_fact(record)?;
@@ -396,11 +417,28 @@ impl JournalValidationState {
             );
         }
         self.check_message_content(&mutation.messages, decoded, true)?;
-        if mutation.mutation != HistoryMutationKind::Checkpoint && !mutation.tool_results.is_empty()
+        if !matches!(
+            mutation.mutation,
+            HistoryMutationKind::Checkpoint | HistoryMutationKind::CheckpointSuffix { .. }
+        ) && !mutation.tool_results.is_empty()
         {
             bail!("only a workflow checkpoint may bind tool results");
         }
         Ok(())
+    }
+
+    fn checkpoint_owner(
+        &self,
+        record: &JournalRecord,
+        bindings: &[crate::contracts::WorkflowToolResultBinding],
+    ) -> Result<(ThreadId, TurnId)> {
+        let (turn_id, _) = self.require_root_turn(record)?;
+        if bindings.iter().any(|binding| {
+            self.known_parts.contains_key(&binding.part_id) && !self.capture.has_binding(binding)
+        }) {
+            bail!("checkpoint reuses a previously recorded result part identity");
+        }
+        Ok((required_thread_id(record)?, turn_id))
     }
 
     pub(super) fn prepare_history_replacement(
@@ -416,7 +454,14 @@ impl JournalValidationState {
         {
             bail!("history replacement compaction report must be changed=true");
         }
+        self.explicit_history_prefix_len = mutation.messages.len();
         Ok(())
+    }
+
+    pub(super) fn note_explicit_append(&mut self, count: usize) {
+        if self.explicit_history_prefix_len == self.history.len() {
+            self.explicit_history_prefix_len += count;
+        }
     }
 
     pub(super) fn finish_history_mutation(
@@ -449,6 +494,7 @@ impl JournalValidationState {
         let index =
             Arc::make_mut(&mut self.capture).record_at(Arc::make_mut(&mut self.history), result)?;
         if let Some(index) = index {
+            self.explicit_history_prefix_len = self.explicit_history_prefix_len.min(index);
             self.history_revision = self.history_revision.saturating_add(1);
             self.check_captured_active_ids(index)?;
             // Inserting a result leaves the retained parts unchanged.
@@ -457,6 +503,20 @@ impl JournalValidationState {
                 &self.history[index..index + 1],
             )?;
         }
+        Ok(())
+    }
+}
+
+impl JournalValidationState {
+    fn register_model_request(
+        &mut self,
+        exchange: crate::domain::ExchangeId,
+        owner: ExecutionFactOwner,
+    ) -> Result<()> {
+        ensure!(
+            self.model_requests.insert(exchange, owner).is_none(),
+            "duplicate model exchange request {exchange}"
+        );
         Ok(())
     }
 }

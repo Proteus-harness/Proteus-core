@@ -1,12 +1,13 @@
 use crate::{
     contracts::{ContextBuildOutcome, ModelCallOrigin, OperationOwner},
     domain::{
-        AgentOutput, AgentTask, ExchangeId, ExecutionId, HistoryCompactionReport, RecordId,
-        SessionId, SubagentSessionBinding, ThreadId, ToolCall, ToolCallResolution, ToolResult,
-        TurnId,
+        AgentOutput, AgentTask, ExchangeId, ExecutionId, HistoryCompactionReport, ModelLimits,
+        ModelRef, ReasoningConfig, RecordId, SessionId, SubagentSessionBinding, ThreadId, ToolCall,
+        ToolCallResolution, ToolResult, TurnId,
     },
     model_standard::{
         CanonicalMessage, CanonicalModelRequest, CanonicalModelResponse, ModelFailure,
+        ModelOperation,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -54,6 +55,17 @@ pub enum HistoryMutationKind {
     Append,
     Replace,
     Checkpoint,
+    /// Rebase capture on the history prefix followed by these explicit messages.
+    /// The suffix must preserve any canonical messages after `prefix_len`.
+    CheckpointSuffix {
+        prefix_len: usize,
+    },
+}
+
+impl HistoryMutationKind {
+    pub fn is_full_history(self) -> bool {
+        matches!(self, Self::Replace | Self::Checkpoint)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -108,6 +120,22 @@ pub struct ModelRequestRecorded {
     pub origin: ModelCallOrigin,
     pub owner: OperationOwner,
     pub request: CanonicalModelRequest,
+}
+
+/// Lifecycle and accounting facts for a request whose input was not retained.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ModelRequestSummaryRecorded {
+    pub exchange_id: ExchangeId,
+    pub origin: ModelCallOrigin,
+    pub owner: OperationOwner,
+    pub model: ModelRef,
+    pub operation: ModelOperation,
+    pub limits: ModelLimits,
+    pub reasoning: ReasoningConfig,
+    pub message_count: usize,
+    pub tool_count: usize,
+    pub encoded_request_bytes: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -178,6 +206,7 @@ pub enum JournalKind {
     ContextRequestRecorded,
     ContextResponseRecorded,
     ModelRequestRecorded,
+    ModelRequestSummaryRecorded,
     ModelMessageRecorded,
     ModelResponseRecorded,
     ToolCallRecorded,
@@ -218,6 +247,7 @@ pub enum JournalEntry {
     ContextRequestRecorded(ContextRequestRecorded),
     ContextResponseRecorded(ContextResponseRecorded),
     ModelRequestRecorded(ModelRequestRecorded),
+    ModelRequestSummaryRecorded(ModelRequestSummaryRecorded),
     ModelMessageRecorded(ModelMessageRecorded),
     ModelResponseRecorded(ModelResponseRecorded),
     ToolCallRecorded(ToolCallRecorded),
@@ -246,6 +276,9 @@ macro_rules! decode_entry {
             }
             JournalKind::ModelRequestRecorded => {
                 serde_json::$decode($payload).map(JournalEntry::ModelRequestRecorded)
+            }
+            JournalKind::ModelRequestSummaryRecorded => {
+                serde_json::$decode($payload).map(JournalEntry::ModelRequestSummaryRecorded)
             }
             JournalKind::ModelMessageRecorded => {
                 serde_json::$decode($payload).map(JournalEntry::ModelMessageRecorded)
@@ -332,6 +365,7 @@ impl JournalEntry {
             Self::ContextRequestRecorded(_) => JournalKind::ContextRequestRecorded,
             Self::ContextResponseRecorded(_) => JournalKind::ContextResponseRecorded,
             Self::ModelRequestRecorded(_) => JournalKind::ModelRequestRecorded,
+            Self::ModelRequestSummaryRecorded(_) => JournalKind::ModelRequestSummaryRecorded,
             Self::ModelMessageRecorded(_) => JournalKind::ModelMessageRecorded,
             Self::ModelResponseRecorded(_) => JournalKind::ModelResponseRecorded,
             Self::ToolCallRecorded(_) => JournalKind::ToolCallRecorded,

@@ -18,8 +18,8 @@ def prepare(context, history):
     return context.host_call("host.context.prepare", {"input": {"messages": history, "request": None, "token_estimate": None, "window_tokens": None, "reason": "test"}})
 
 
-def checkpoint(context, history, new_messages, reports, target):
-    return context.host_call("host.history.checkpoint", {"history": {"new_messages": new_messages, "history_replacement": history, "compactions": reports}, "tool_results": [], "preparation_target": target})
+def checkpoint(context, history, new_messages, reports, target, bindings=()):
+    return context.host_call("host.history.checkpoint", {"history": {"new_messages": new_messages, "history_replacement": history, "compactions": reports}, "tool_results": list(bindings), "preparation_target": target})
 
 
 def success(text, new_messages):
@@ -31,8 +31,40 @@ def invoke(context, method, params):
         raise ProtocolError("expected run")
     history = params["history"]
     mode = params["task"]["text"]
+    if mode == "large_seed":
+        return success("seeded", [message("seed " + str(i)) for i in range(40)])
     if mode == "seed":
         return success("seeded", [message("OLD ASSISTANT")])
+    if mode in ("bound_tools", "growth_tools"):
+        rows = []
+        for step in range(12 if mode == "growth_tools" else 2):
+            call = {"id": str(uuid.uuid4()), "name": "checkpoint_probe", "args": {}, "surface": "function", "raw_arguments": None}
+            if mode == "growth_tools":
+                call["args"] = {"payload": str(step) + "x" * 8192}
+            binding = {"call_id": call["id"], "execution_call": call, "message_id": str(uuid.uuid4()), "part_id": str(uuid.uuid4())}
+            assistant = message("")
+            assistant["parts"][0]["payload"] = {"ToolCall": {"call": call}}
+            rows.append(assistant)
+            checkpoint(context, None, rows, [], None, [binding])
+            result = context.host_call("host.tools.execute", {"task": params["task"], "call": call})
+            if not result["ok"]:
+                raise ProtocolError(f"probe tool failed: {result}")
+            rows.append({"id": binding["message_id"], "role": "Tool", "phase": None, "name": None,
+                         "tool_call_id": call["id"], "metadata": None,
+                         "parts": [{"part_id": binding["part_id"], "provenance": "tool", "scope": "conversation",
+                                    "payload": {"ToolResult": {"result": result}}}]})
+        rows.append(message("accepted"))
+        checkpoint(context, None, rows, [], None)
+        return success("accepted", rows)
+    if mode == "repeat":
+        rows = [message("first")]
+        first = checkpoint(context, None, rows, [], None)
+        if checkpoint(context, None, rows, [], None) != first:
+            raise ProtocolError("exact repeat changed the acknowledged checkpoint")
+        rows.append(message("second"))
+        if checkpoint(context, None, rows, [], None)["revision"] <= first["revision"]:
+            raise ProtocolError("new content did not advance the checkpoint")
+        return success("accepted", rows)
     proposal = prepare(context, history)
     target = proposal["target"]
     if target is None:

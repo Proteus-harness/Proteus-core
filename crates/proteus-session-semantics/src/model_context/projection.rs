@@ -85,6 +85,13 @@ impl ModelContextProjection {
                 self.context
                     .request(request.exchange_id, request.origin, &request.request);
             }
+            JournalEntry::ModelRequestSummaryRecorded(request) if self.is_root_exchange(record) => {
+                self.context.request_limits(
+                    request.exchange_id,
+                    request.origin,
+                    request.limits.max_input_tokens,
+                );
+            }
             JournalEntry::ModelResponseRecorded(response) if self.is_root_exchange(record) => {
                 match &response.outcome {
                     ModelResponseOutcome::Response { response: model } => {

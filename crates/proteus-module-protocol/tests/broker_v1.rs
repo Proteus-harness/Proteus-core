@@ -1127,11 +1127,25 @@ async fn crash_and_resource_fault_fan_out() -> Result<()> {
         oversized.result().await? == InvocationTerminal::ComponentLost(ComponentFailure::Resource)
     );
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_outbound_request_leaves_sibling_and_worker_alive() -> Result<()> {
+    let workflow = export("workflow", "fixture.workflow");
     let outbound_options = ComponentBrokerOptions {
         max_outbound_frame_bytes: 1024,
         ..ComponentBrokerOptions::default()
     };
     let outbound_broker = broker(outbound_options)?;
+    let mut sibling = outbound_broker
+        .start_invocation(
+            &workflow,
+            PROCESS_WORKFLOW_METHOD,
+            json!({"op":"echo","value":"sibling","delay_ms":80}),
+            INVOCATION_TIMEOUT,
+        )
+        .await?;
     let mut oversized = outbound_broker
         .start_invocation(
             &workflow,
@@ -1140,9 +1154,16 @@ async fn crash_and_resource_fault_fan_out() -> Result<()> {
             INVOCATION_TIMEOUT,
         )
         .await?;
-    ensure!(
-        oversized.result().await? == InvocationTerminal::ComponentLost(ComponentFailure::Resource)
-    );
+    ensure!(matches!(
+        oversized.result().await?,
+        InvocationTerminal::FrameTooLarge {
+            bytes,
+            max_frame_bytes: 1024,
+        } if bytes > 4096
+    ));
+    ensure!(value(sibling.result().await?)? == json!("sibling"));
+    let snapshot = outbound_broker.snapshot()?;
+    ensure!(snapshot.generation == sibling.generation() && snapshot.pid == Some(sibling.pid()));
     Ok(())
 }
 
