@@ -73,7 +73,10 @@ impl SessionConfigSnapshot {
                 .as_ref()
                 .map(|cfg| cfg.reasoning.clone())
                 .unwrap_or_default(),
-            modules: config.modules.clone(),
+            modules: ModulesConfig {
+                hooks: config.available_hooks().cloned().collect(),
+                ..config.modules.clone()
+            },
             agent_control_surface: config.agent_control.surface.as_str().to_owned(),
             tools,
             permission_mode_default,

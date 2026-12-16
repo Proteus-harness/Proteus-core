@@ -66,9 +66,7 @@ pub(crate) fn missing_enabled_tool_messages<'a>(
     mut tool_names: impl Iterator<Item = &'a str>,
 ) -> impl Iterator<Item = String> + 'a {
     let mut missing = config
-        .tools
-        .enabled
-        .iter()
+        .available_tools()
         .map(String::as_str)
         .collect::<BTreeSet<_>>();
     while !missing.is_empty()

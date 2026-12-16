@@ -126,6 +126,7 @@ pub(super) fn builder_plugins(
             let mut tool_packs = Vec::new();
             let exports = component
                 .exports()
+                .filter(|_| config.component_enabled(component_id))
                 .map(|(slot, module_id, launch)| {
                     let active = match slot {
                         "tool" => {

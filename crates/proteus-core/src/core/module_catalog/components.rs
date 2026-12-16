@@ -22,9 +22,19 @@ impl ModuleCatalog {
         families: &[&'static proteus_module_protocol::UnaryProcessContract],
     ) -> Result<()> {
         validate_component_shapes(config)?;
+        config.validate_disabled_components()?;
         let authorities = crate::core::unary::authorities(config, families)?;
 
         for (component_id, component) in &config.components {
+            if !config.component_enabled(component_id) {
+                self.disabled_context_providers.extend(
+                    component
+                        .exports()
+                        .filter(|(slot, _, _)| *slot == "context_provider")
+                        .map(|(_, id, _)| id.to_owned()),
+                );
+                continue;
+            }
             let mut bindings = Vec::new();
             for (slot_name, module_id, _) in component.exports() {
                 let authority = authorities.iter().find(|entry| entry.slot == slot_name).ok_or_else(|| {

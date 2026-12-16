@@ -376,3 +376,104 @@ async fn route_config_builder_creates_complete_provider_config() {
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn component_switch_removes_inventory_and_execution_without_erasing_selections() {
+    for (format, bound) in [("toml", true), ("json", false)] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(format!("config.{format}"));
+        let mut config = crate::test_model::config();
+        crate::test_model::add_direct_patch_tool(&mut config);
+        config.tools.enabled = vec!["apply_patch".into()];
+        if bound {
+            config.tools.owners.insert(
+                "apply_patch".into(),
+                crate::contracts::ProcessToolOwner {
+                    component_id: "test-patch".into(),
+                    module_id: "direct_patch".into(),
+                },
+            );
+        }
+        std::fs::write(
+            &path,
+            if bound {
+                toml::to_string(&config).unwrap()
+            } else {
+                serde_json::to_string(&config).unwrap()
+            },
+        )
+        .unwrap();
+        let server = AgentAppServer::launch(config, root.path().into(), Some(&path))
+            .await
+            .unwrap();
+        let (shutdown, _) = broadcast::channel(1);
+        let state = HttpAppState::new(server.clone(), shutdown, test_security()).await;
+        let url = session_uri("/config/components", &server);
+        let bad = route_request(
+            state.clone(),
+            authed_json_request(&url, json!({"id":"unknown","enabled":false})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        for enabled in [false, true] {
+            let response = route_request(
+                state.clone(),
+                authed_json_request(&url, json!({"id":"test-patch","enabled":enabled})),
+            )
+            .await
+            .unwrap();
+            let status = response.status();
+            let body = response_bytes(response).await;
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+            let view: proteus_contracts::app_protocol::config_builder::ConfigBuilderSnapshot =
+                serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                view.tools.iter().any(|tool| tool.name == "apply_patch"),
+                enabled
+            );
+            assert_eq!(
+                view.tools_enabled.iter().any(|n| n == "apply_patch"),
+                enabled
+            );
+            let plugin = view.plugins.iter().find(|p| p.id == "test-patch").unwrap();
+            assert_eq!(plugin.tool_packs.is_empty(), !enabled);
+            assert_eq!(plugin.exports.is_empty(), !enabled);
+            assert!(
+                !view
+                    .warnings
+                    .iter()
+                    .any(|w| w.message.contains("apply_patch"))
+            );
+            let response = route_request(state.clone(), authed_get_request(&url))
+                .await
+                .unwrap();
+            let switches: Value = serde_json::from_slice(&response_bytes(response).await).unwrap();
+            assert_eq!(switches["test-patch"], enabled);
+            let runtime = server.runtime.snapshot().await;
+            assert_eq!(runtime.registry.tools.get("apply_patch").is_some(), enabled);
+            assert_eq!(
+                runtime
+                    .assembly_plan
+                    .components
+                    .iter()
+                    .any(|c| c.id == "test-patch"),
+                enabled
+            );
+            if !enabled {
+                server
+                    .set_profile_config(SetConfigBuilderRequest {
+                        tools_enabled: Some(vec!["request_user_input".into()]),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+            }
+            let cold = AppConfig::load(Some(&path)).await.unwrap();
+            assert_eq!(cold.component_enabled("test-patch"), enabled);
+            assert!(cold.tools.enabled.iter().any(|n| n == "apply_patch"));
+            assert!(cold.tools.enabled.iter().any(|n| n == "request_user_input"));
+        }
+        server.shutdown().await;
+    }
+}

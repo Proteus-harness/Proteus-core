@@ -49,6 +49,10 @@ async fn read(state: &HttpAppState, path: &str, query: Option<&str>) -> Result<H
             json_response(StatusCode::OK, &super::terminals::read(state, query).await?)
         }
         "/health" => super::responses::health_response(),
+        "/config/components" => {
+            let server = server_for_query(state, query).await?;
+            json_response(StatusCode::OK, &server.component_switches().await)
+        }
         "/addons" => {
             let server = server_for_query(state, query).await?;
             json_response(StatusCode::OK, &server.addons_snapshot().await)

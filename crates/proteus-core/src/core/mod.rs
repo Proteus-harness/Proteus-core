@@ -50,12 +50,12 @@ pub use bound_model::{BoundModel, ModelExecutionBinding};
 pub use bound_tools::{BoundTools, ToolExecutionBinding};
 pub use config::{
     AgentControlConfig, AgentControlSurface, AgentProfileConfig, AgentProfileExecution, AppConfig,
-    AppServerConfig, BehaviorSourceMetadata, ConfiguredMcpServerConfig, EventLogConfig,
-    InstructionSourceConfig, ModelConfig, ModelSourceMetadata, ModulesConfig, PermissionsConfig,
-    ProcessEnvironmentConfig, ProfileConfig, PromptCommandConfig, ProviderProfileConfig,
-    RuntimeConfig, SourceModelRole, StandaloneAggregate, StandaloneOperationsConfig,
-    StandaloneStorage, ToolsConfig, config_reference, config_selection, expand_user_path,
-    physical_config_path, selected_config_value_mut,
+    AppServerConfig, BehaviorSourceMetadata, ConfiguredMcpServerConfig, DisabledComponent,
+    EventLogConfig, InstructionSourceConfig, ModelConfig, ModelSourceMetadata, ModulesConfig,
+    PermissionsConfig, ProcessEnvironmentConfig, ProfileConfig, PromptCommandConfig,
+    ProviderProfileConfig, RuntimeConfig, SourceModelRole, StandaloneAggregate,
+    StandaloneOperationsConfig, StandaloneStorage, ToolsConfig, config_reference, config_selection,
+    expand_user_path, physical_config_path, selected_config_value_mut,
 };
 pub(crate) use config::{ConfigInputs, ModelSourceEdits, RoleTargetError, with_config_selection};
 pub use config_snapshot::{

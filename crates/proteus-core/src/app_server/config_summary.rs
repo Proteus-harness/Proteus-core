@@ -251,11 +251,12 @@ impl super::AppServerHandle {
                     id: id.into(),
                 })
                 .collect(),
-            tools_enabled: config.tools.enabled.clone(),
+            tools_enabled: config.available_tools().cloned().collect(),
             registered_tools,
             components: config
                 .components
                 .iter()
+                .filter(|(id, _)| config.component_enabled(id))
                 .map(|(id, component)| ConfigComponent {
                     id: id.clone(),
                     exports: component

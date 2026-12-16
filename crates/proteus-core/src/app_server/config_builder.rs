@@ -5,6 +5,8 @@ mod model_connections;
 mod models;
 mod persistence;
 mod plugins;
+mod switches;
+pub(super) use switches::ComponentSwitch;
 #[cfg(test)]
 mod tests;
 mod toml_fields;
@@ -147,14 +149,18 @@ impl AppServerHandle {
         projected: impl Future<Output = T> + Send + 'static,
     ) -> Result<T> {
         let this = self.clone();
-        tokio::spawn(async move { this.set_config_builder_owned(request, projected).await })
-            .await
-            .context("config save task failed")?
+        tokio::spawn(async move {
+            this.set_config_builder_owned(request, None, projected)
+                .await
+        })
+        .await
+        .context("config save task failed")?
     }
 
     async fn set_config_builder_owned<T>(
         &self,
         request: proteus_contracts::app_protocol::http::SetConfigBuilderRequest,
+        switch: Option<ComponentSwitch>,
         projected: impl Future<Output = T>,
     ) -> Result<T> {
         let model_delta = persistence::model_settings_delta(&request);
@@ -242,7 +248,10 @@ impl AppServerHandle {
             next_config.tools.mcp_servers = update.mcp_servers;
         }
         if let Some(hooks) = hooks {
-            next_config.modules.hooks = hooks;
+            next_config.modules.hooks =
+                switches::replace_visible(hooks, &next_config.modules.hooks, |id| {
+                    next_config.hook_available(id)
+                });
         }
         for (slot, module_id) in modules {
             set_module_slot(&mut next_config.modules, &slot, module_id)?;
@@ -251,7 +260,13 @@ impl AppServerHandle {
             next_config.module_config.insert(slot, values);
         }
         if let Some(tools_enabled) = tools_enabled {
-            next_config.tools.enabled = tools_enabled;
+            next_config.tools.enabled =
+                switches::replace_visible(tools_enabled, &next_config.tools.enabled, |name| {
+                    next_config.tool_available(name)
+                });
+        }
+        if let Some(change) = switch {
+            self.apply_switch(&mut next_config, change).await?;
         }
         if let Some(mode) = permission_mode {
             next_config.permissions.mode = mode;
@@ -367,12 +382,9 @@ fn config_builder_snapshot_from_plan(
             .cmp(&right.order)
             .then_with(|| left.id.cmp(&right.id))
     });
-    let (tools, tool_warnings) = plugins::builder_tools(
-        inventory,
-        initial_specs,
-        refreshed_specs,
-        &config.tools.enabled,
-    );
+    let tools_enabled = config.available_tools().cloned().collect::<Vec<_>>();
+    let (tools, tool_warnings) =
+        plugins::builder_tools(inventory, initial_specs, refreshed_specs, &tools_enabled);
     let active_model_provider = config
         .active_provider
         .as_ref()
@@ -407,12 +419,12 @@ fn config_builder_snapshot_from_plan(
                 id: id.to_owned(),
             })
             .collect(),
-        hooks: config.modules.hooks.clone(),
+        hooks: config.available_hooks().cloned().collect(),
         hook_modules: config_builder_modules(plan, "hook", |id| {
             config.modules.hooks.iter().any(|hook| hook == id)
         }),
         module_config: config.module_config.clone(),
-        tools_enabled: config.tools.enabled.clone(),
+        tools_enabled,
         tools,
         plugins,
         warnings: plan

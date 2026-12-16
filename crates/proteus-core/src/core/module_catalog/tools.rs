@@ -50,7 +50,13 @@ impl ModuleCatalog {
         plugin_servers: &[crate::domain::ConfiguredMcpServerConfig],
     ) -> Result<BuiltToolSurface> {
         let mut tools = ToolRegistry::new();
-        let selected = &config.tools.enabled;
+        let filtered;
+        let selected = if config.disabled_components.is_empty() {
+            &config.tools.enabled
+        } else {
+            filtered = config.available_tools().cloned().collect::<Vec<_>>();
+            &filtered
+        };
         let owners = &config.tools.owners;
         // An unqualified legacy selection may need any declared export. When
         // every selected process tool has a binding, no discovery is necessary
@@ -79,9 +85,7 @@ impl ModuleCatalog {
         let discovery = crate::process_adapters::build_process_tools(&candidates, cwd, skills)?;
         let process_tool_specs = process_specs(&discovery);
         let mut selected_process_tools = Vec::new();
-        let builtin_names = config
-            .tools
-            .enabled
+        let builtin_names = selected
             .iter()
             .filter(|name| is_builtin_tool_name(name))
             .cloned()

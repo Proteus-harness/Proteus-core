@@ -32,6 +32,7 @@ pub(crate) type ContextProviders = Arc<[Arc<ProcessContextProvider>]>;
 pub struct ProcessContextBuilder {
     client: ProcessExportClient,
     providers: ContextProviders,
+    disabled: Arc<[String]>,
 }
 
 impl ProcessContextBuilder {
@@ -39,6 +40,7 @@ impl ProcessContextBuilder {
         config: ProcessExportConfig,
         workspace: &Path,
         providers: ContextProviders,
+        disabled: Arc<[String]>,
     ) -> Result<Self> {
         Ok(Self {
             client: ProcessExportClient::connect(
@@ -49,6 +51,7 @@ impl ProcessContextBuilder {
                 DEFAULT_TIMEOUT_MS,
             )?,
             providers,
+            disabled,
         })
     }
 }
@@ -65,6 +68,7 @@ impl ContextBuilder for ProcessContextBuilder {
             attribution: input.attribution,
             cancellation: cancellation.clone(),
             providers: Arc::clone(&self.providers),
+            disabled: Arc::clone(&self.disabled),
         });
         let response: ProcessContextResponse = self
             .client
@@ -83,6 +87,7 @@ struct ContextDispatcher {
     attribution: ExecutionAttribution,
     cancellation: CancellationToken,
     providers: ContextProviders,
+    disabled: Arc<[String]>,
 }
 
 impl AsyncHostRequestDispatcher for ContextDispatcher {
@@ -100,6 +105,13 @@ impl AsyncHostRequestDispatcher for ContextDispatcher {
                     .find(|provider| provider.module_id() == input.provider_id.as_str())
                     .cloned()
                 else {
+                    // Context modules may still request an explicitly disabled
+                    // source by ID. It contributes nothing, unlike a typo.
+                    if self.disabled.contains(&input.provider_id) {
+                        return Box::pin(
+                            async move { encode(Vec::<ContextChunk>::new(), &method) },
+                        );
+                    }
                     let error = ProcessModuleRpcError::new(
                         -32602,
                         format!("unknown context provider: {}", input.provider_id),

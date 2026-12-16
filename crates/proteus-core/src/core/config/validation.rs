@@ -41,6 +41,7 @@ impl AppConfig {
             }
         }
         self.modules.validate_hooks()?;
+        self.validate_disabled_components()?;
         self.validate_observers(points)?;
         if let Some(id) = &self.agent_control.coordinator
             && self

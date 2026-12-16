@@ -290,7 +290,7 @@ impl RuntimeRegistry {
         let addons = crate::core::agent_plugins::resolve(&config.addons, cwd);
         let context_providers = catalog.build_context_providers(cwd, &addons.skills)?;
         let build_ctx = ModuleBuildContext { config, cwd };
-        let hooks = catalog.build_hooks(&config.modules.hooks, &build_ctx)?;
+        let hooks = catalog.build_hooks(&plan.hooks, &build_ctx)?;
         let model_config = config.selected_model_config()?;
         let model_service = model_config
             .as_ref()

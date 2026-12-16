@@ -430,6 +430,19 @@ where
                 Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
             }
         }
+        (Method::POST, "/config/components") => {
+            let result = async {
+                let server = sessions::server_for_query(&state, query.as_deref()).await?;
+                let command =
+                    read_json::<super::config_builder::ComponentSwitch, _>(request).await?;
+                server.set_component_switch(command).await
+            }
+            .await;
+            match result {
+                Ok(snapshot) => json_response(StatusCode::OK, &snapshot),
+                Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
+            }
+        }
         (Method::POST, "/config/builder") => {
             let result = async {
                 let server = sessions::server_for_query(&state, query.as_deref()).await?;

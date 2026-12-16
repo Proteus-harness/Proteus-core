@@ -88,6 +88,7 @@ pub struct ModuleCatalog {
     entries: HashMap<(SlotId, String), ModuleEntry>,
     process_tools: Vec<ProcessExportConfig>,
     process_context_providers: Vec<ProcessExportConfig>,
+    disabled_context_providers: Vec<String>,
     pub(crate) unary: super::unary::UnaryExports,
     pub(crate) domain_observers: HashMap<String, ProcessExportConfig>,
     pub(crate) agent_coordinators: HashMap<String, ProcessExportConfig>,
@@ -271,6 +272,7 @@ impl ModuleCatalog {
             entry.process()?,
             cwd,
             providers,
+            self.disabled_context_providers.clone().into(),
         )?))
     }
 

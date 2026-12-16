@@ -16,6 +16,8 @@ pub(crate) const CONFIG_BUILDER_OVERLAY: &str = "config-builder.toml";
 
 mod behavior_modes;
 mod commands;
+mod components;
+pub use components::DisabledComponent;
 mod files;
 mod inputs;
 mod loading;
@@ -84,6 +86,8 @@ pub struct AppConfig {
     /// Module-owned export configuration remains separate in `module_config`.
     #[serde(default)]
     pub components: BTreeMap<String, crate::process_adapters::ProcessComponentConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_components: Vec<DisabledComponent>,
     #[serde(default)]
     pub tools: ToolsConfig,
     #[serde(default)]
@@ -119,6 +123,7 @@ impl Default for AppConfig {
             modules: ModulesConfig::default(),
             module_config: BTreeMap::new(),
             components: BTreeMap::new(),
+            disabled_components: Vec::new(),
             tools: ToolsConfig::default(),
             addons: crate::domain::AddonConfig::default(),
             agent_control: AgentControlConfig::default(),

@@ -114,7 +114,7 @@ impl AssemblyPlan {
         if let Err(error) = config.validate_commands() {
             checks.push(AssemblyCheck::error("invalid_commands", error.to_string()));
         }
-        for id in &config.modules.hooks {
+        for id in config.available_hooks() {
             if known_catalog_entry(&catalog_entries, "hook", id).is_none() {
                 checks.push(AssemblyCheck::error(
                     "hook_not_registered",
@@ -140,7 +140,7 @@ impl AssemblyPlan {
 
         let components = build_components(&config, &active_modules, catalog, &mut slots)?;
         let tools = AssemblyToolsPlan {
-            requested: config.tools.enabled.clone(),
+            requested: config.available_tools().cloned().collect(),
             mcp_servers: config
                 .tools
                 .mcp_servers
@@ -159,7 +159,7 @@ impl AssemblyPlan {
             permission_mode: config.permissions.mode,
             model,
             slots,
-            hooks: config.modules.hooks.clone(),
+            hooks: config.available_hooks().cloned().collect(),
             components,
             tools,
             checks,
@@ -322,6 +322,7 @@ fn build_components(
     config
         .components
         .iter()
+        .filter(|(id, _)| config.component_enabled(id))
         .map(|(component_id, component)| {
             // Catalog launchers retain BTreeMap component order. A caller
             // may supply a different catalog for a declaration-only plan.

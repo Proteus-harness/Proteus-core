@@ -193,6 +193,16 @@ pub(super) async fn persist_config_builder_with_components(
     }
 
     doc["modules"]["hooks"] = toml_fields::string_array(&config.modules.hooks);
+    if baseline
+        .as_ref()
+        .is_some_and(|old| old.disabled_components != config.disabled_components)
+    {
+        let value = toml::to_string(
+            &serde_json::json!({"disabled_components":config.disabled_components}),
+        )?
+        .parse::<toml_edit::DocumentMut>()?;
+        doc["disabled_components"] = value["disabled_components"].clone();
+    }
 
     toml_fields::ensure_table_shape(&mut doc, "agent_control");
     doc["agent_control"]["surface"] = toml_edit::value(config.agent_control.surface.as_str());
@@ -375,6 +385,15 @@ async fn persist_json_profile(
     let root = AppConfig::model_edit_target(&mut document, &selection, model_changes.choice)?
         .as_object_mut()
         .context("config JSON root must be an object")?;
+    if baseline
+        .as_ref()
+        .is_some_and(|old| old.disabled_components != config.disabled_components)
+    {
+        root.insert(
+            "disabled_components".into(),
+            serde_json::to_value(&config.disabled_components)?,
+        );
+    }
     persist_json_model_source(
         root,
         config,
