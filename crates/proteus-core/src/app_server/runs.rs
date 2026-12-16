@@ -361,6 +361,12 @@ impl AppServerHandle {
                 .active
                 .as_ref()
                 .is_some_and(|run| run.info.status == AppRunStatus::Canceled);
+            // Nothing was captured or committed when recovery was canceled.
+            // Rebuilding the transcript would wait on the very same reader.
+            let capture_display = capture_display
+                && !completion
+                    .as_ref()
+                    .is_ok_and(|run| run.canceled_during_preparation);
             // The asynchronous HTTP send normally has no remaining reply
             // receiver. Its terminal event can own the output directly.
             let result = server.publish_turn_completion(completion, !tx.is_closed());

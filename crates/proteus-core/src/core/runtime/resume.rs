@@ -100,6 +100,9 @@ impl AgentRuntime {
     async fn apply_resumed_state(&self, state: StorageResumeState) {
         let mut history = self.session.history.lock().await;
         let mut model_context = self.session.model_context.lock().await;
+        // Acquire every guard before installing state. A canceled resume must
+        // never leave history and its turn identity at different revisions.
+        let mut history_turn = self.session.history_turn.lock().await;
         self.session
             .history_count
             .store(state.conversation.messages.len(), SeqCst);
@@ -111,7 +114,7 @@ impl AgentRuntime {
         self.session
             .history_revision
             .store(state.conversation.revision.history_revision, SeqCst);
-        *self.session.history_turn.lock().await = state.last_history_turn;
+        *history_turn = state.last_history_turn;
         #[cfg(feature = "memory-diagnostics")]
         crate::memory_diagnostics::point(
             "resume.compact_state_moved",

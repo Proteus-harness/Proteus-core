@@ -103,7 +103,7 @@ impl AgentRuntime {
             .run_reserved_completion_notifying(reserved, cancellation, capture_display, |_| async {
             })
             .await?;
-        if capture_display {
+        if capture_display && !completion.canceled_during_preparation {
             self.finish_run_display(false).await;
         }
         Ok(completion)
@@ -145,13 +145,26 @@ impl AgentRuntime {
             .session_store
             .as_ref()
             .filter(|_| capture_display);
+        let mut canceled_during_preparation = false;
         let settled = async {
             // Admission already published the accepted input. Keep ownership
             // through validation errors and terminal publication, just as for
             // workflow failures; no canonical write precedes strict recovery.
-            self.validate_cached_resume().await?;
-            if let Some(store) = store {
-                store.begin_display_capture().await;
+            // Only interrupt preparation. Once a turn can append to the
+            // journal, it must settle through the normal persistence path.
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => {
+                    canceled_during_preparation = true;
+                    return Err(TurnAbort::Canceled.into());
+                }
+                prepared = async {
+                    self.validate_cached_resume().await?;
+                    if let Some(store) = store {
+                        store.begin_display_capture().await;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                } => prepared?,
             }
             loop {
                 let turn_id = reserved.turn_id;
@@ -197,11 +210,12 @@ impl AgentRuntime {
             drop(reservation.take());
             on_canceled(error).await;
         }
-        if !capture_display {
+        if !capture_display && !canceled_during_preparation {
             self.session.release_history().await;
         }
         ReservedRunCompletion {
             result,
+            canceled_during_preparation,
             _reservation: reservation,
             _gate: gate,
         }
@@ -257,6 +271,9 @@ impl AgentRuntime {
             if let Some(session_store) = &self.session.session_store {
                 let (base_history_revision, interrupted_turns, explicit_history_prefix_len) =
                     session_store.execution_state().await?;
+                if admission.scope().cancellation.is_cancelled() {
+                    return Err(TurnAbort::Canceled.into());
+                }
                 session_store
                     .append_execution_journal_entry(
                         execution_attribution,

@@ -583,8 +583,10 @@ async fn cancel_remains_responsive_during_blocked_cold_preparation() {
         matches!(during_cancel, Err(error) if error.to_string().contains("still stopping")),
         "a send during cancellation must be refused before touching the queue"
     );
-    drop(gate);
+    // The phone must see a terminal state even while recovery is still blocked.
     assert!(bounded(result).await.unwrap().is_err());
+    assert!(server.runs.lock().await.cleanup.is_none());
+    drop(gate);
     assert_eq!(std::fs::read(store.journal_path()).unwrap(), before);
     assert_eq!(
         server.runs.lock().await.snapshot().last.unwrap().status,
@@ -613,5 +615,30 @@ async fn cancel_remains_responsive_during_blocked_cold_preparation() {
         server.events.pending_snapshot().queued_user_messages,
         pending
     );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancellation_releases_the_phone_while_storage_is_busy() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let server = resumed_server(root.path(), cwd.path()).await;
+    let store = server.runtime.session_store().unwrap();
+    let before = std::fs::read(store.journal_path()).unwrap();
+    let writes = store.pause_writes_for_test().await;
+    let result = start(&server, "phone-1", "cancel during recovery").await;
+    tokio::task::yield_now().await;
+    bounded(server.cancel_run("phone-1")).await.unwrap();
+    assert!(bounded(result).await.unwrap().is_err());
+    let snapshot = server.events.session_snapshot().unwrap();
+    assert!(snapshot.execution.active.is_none());
+    let last = snapshot.execution.last.unwrap();
+    assert_eq!(last.run_id, "phone-1");
+    assert_eq!(last.status, AppRunStatus::Canceled);
+    assert!(server.runs.lock().await.is_idle());
+    assert_eq!(std::fs::read(store.journal_path()).unwrap(), before);
+    let retry = start(&server, "phone-2", "send again").await;
+    drop(writes);
+    bounded(retry).await.unwrap().unwrap();
     server.shutdown().await;
 }
