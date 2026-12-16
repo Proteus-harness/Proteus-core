@@ -534,10 +534,12 @@ async fn context_diagnostics_are_applied_without_storing_the_conversation() {
         crate::model_standard::MessageRole::User,
         "recent context",
     )];
+    let candidate = crate::contracts::ContextPreparationOutput::unchanged(messages.clone());
+    let buffer = candidate.messages.as_ptr();
     let event = HookEvent::BeforeContext {
         input: crate::contracts::ContextPreparationInput::new(messages.clone(), None),
         model_capabilities: None,
-        output: crate::contracts::ContextPreparationOutput::unchanged(messages.clone()),
+        output: candidate,
         target: None,
     };
     let HookEvent::BeforeContext { output, .. } =
@@ -546,6 +548,11 @@ async fn context_diagnostics_are_applied_without_storing_the_conversation() {
         panic!("expected context preparation");
     };
     assert_eq!(output.messages, messages);
+    assert_eq!(
+        output.messages.as_ptr(),
+        buffer,
+        "diagnostics copied the history"
+    );
     assert_eq!(output.token_estimate, Some(42));
     assert!(recorder.0.lock().unwrap().is_empty());
 }
