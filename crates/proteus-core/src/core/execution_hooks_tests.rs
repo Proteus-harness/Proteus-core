@@ -713,6 +713,28 @@ fn projection_does_not_hide_edits_or_reordering() {
             },
         )
     };
+    let marker = || {
+        CanonicalMessage::new(
+            MessageRole::User,
+            vec![crate::model_standard::ContentPart::Context {
+                chunk: crate::domain::ContextChunk::new("test", "annotation"),
+            }],
+        )
+    };
+    assert!(eligible(vec![
+        marker(),
+        a.clone(),
+        marker(),
+        b.clone(),
+        marker()
+    ]));
+    assert!(!eligible(vec![marker(), marker(), marker(), marker()]));
+    let duplicate = marker();
+    assert!(!eligible(vec![duplicate.clone(), duplicate]));
+    assert!(!eligible(vec![marker().with_id(a.id)]));
+    let mut durable = marker();
+    durable.parts[0].scope = crate::model_standard::PartScope::Conversation;
+    assert!(!eligible(vec![durable]));
     assert!(eligible(vec![b.clone()]));
     assert!(!eligible(vec![b, a]));
     assert!(!eligible(vec![CanonicalMessage::text(

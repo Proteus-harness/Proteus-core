@@ -369,22 +369,24 @@ fn request_projection(event: &HookEvent, response: &HookResponse) -> bool {
         return false;
     }
     let mut original = request.messages.iter().peekable();
-    let mut inserted = false;
+    // Up to three small request-only annotations (header, notes, alert).
+    // Bound the extra ID scans independently of the size of the hook output.
+    let mut inserted = [None; 3];
     for message in messages {
         if original.peek().is_some_and(|m| *m == message) {
             original.next();
             continue;
         }
-        if !inserted
-            && message.role == MessageRole::User
-            && message.parts.len() == 1
-            && message
-                .parts
-                .iter()
-                .all(|part| matches!(part.payload, ContentPart::Context { .. }))
+        if message.role == MessageRole::User
+            && let [part] = message.parts.as_slice()
+            && part.scope == crate::model_standard::PartScope::Request
+            && part.provenance == crate::model_standard::PartProvenance::ContextBuilder
+            && matches!(part.payload, ContentPart::Context { .. })
+            && !inserted.contains(&Some(message.id))
+            && let Some(slot) = inserted.iter_mut().find(|id| id.is_none())
             && !request.messages.iter().any(|m| m.id == message.id)
         {
-            inserted = true;
+            *slot = Some(message.id);
             continue;
         }
         if !original.any(|m| m == message) {
