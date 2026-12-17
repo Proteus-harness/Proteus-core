@@ -17,7 +17,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from component_runtime import (
     require_initialize, require_initialize_export, require_features,  # noqa: E402
-    PROTOCOL_VERSION,
+    advertised_export, component_manifest,
     InvocationContext,
     ProtocolError,
     require_object,
@@ -181,20 +181,9 @@ def compact(messages: list[dict[str, Any]], strategy: tuple[int, int]) -> dict[s
 def initialize(params: Any) -> dict[str, Any]:
     global strategy_config
     component_id = validate_initialize(params)
-    strategy_config = validate_strategy(params["exports"][0]["module_config"])
-    return {
-        "protocol_version": PROTOCOL_VERSION,
-        "component_id": component_id,
-        "exports": [
-            {
-                "slot": SLOT,
-                "module_id": MODULE_ID,
-                "contract_version": CONTRACT_VERSION,
-                "composition": "ordered_many",
-                "module_features": [], "config_schema": None,
-            }
-        ],
-    }
+    export = params["exports"][0]
+    strategy_config = validate_strategy(export["module_config"])
+    return component_manifest(component_id, [advertised_export(export)])
 
 
 def invoke(context: InvocationContext, method: str, params: Any) -> dict[str, Any]:

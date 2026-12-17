@@ -161,8 +161,8 @@ fn add_edge<'a>(
         return;
     };
     // Node keys have unique printed IDs: "tools" is the only key for
-    // sg_registry. Label escaping is lossless, so duplicates can be checked
-    // before allocating escaped text or formatting the output line.
+    // sg_registry. Label escaping is lossless, so check duplicates before
+    // measuring the escaped label or writing the output line.
     if let Entry::Vacant(entry) = edges.entry((from_key, to_key, label)) {
         let label = (!label.is_empty()).then(|| mermaid_label(label));
         let label_bytes = label.as_ref().map_or(0, |label| label.len() + "||".len());

@@ -13,7 +13,7 @@ use super::{
     has_head,
     history::{CommitSummary, head_commit},
     pathspec, require_repository,
-    status::{Change, Changes, changes, scan},
+    status::{Changes, SelectedChange, changes, scan_selected},
     validate,
 };
 
@@ -67,7 +67,7 @@ pub(crate) fn unstage(root: &Path, selection: Selection) -> Result<Changes> {
     require_repository(root)?;
     let selected = selected(root, &selection)?;
     // A staged rename is undone only together with its source.
-    let paths = with_sources(selected.iter().filter(|change| change.staged.is_some()));
+    let paths = with_sources(selected.iter().filter(|change| change.staged));
     if !paths.is_empty() {
         if has_head(root)? {
             git(root, &["restore", "--staged", "--"], &paths, "restore")?;
@@ -83,7 +83,7 @@ pub(crate) fn unstage(root: &Path, selection: Selection) -> Result<Changes> {
 pub(crate) fn discard(root: &Path, selection: Selection) -> Result<Changes> {
     require_repository(root)?;
     let selected = selected(root, &selection)?;
-    let tracked = with_sources(selected.iter().filter(|change| !change.untracked()));
+    let tracked = with_sources(selected.iter().filter(|change| !change.untracked));
     if !tracked.is_empty() {
         if has_head(root)? {
             let args = ["restore", "--source=HEAD", "--staged", "--worktree", "--"];
@@ -97,7 +97,7 @@ pub(crate) fn discard(root: &Path, selection: Selection) -> Result<Changes> {
             )?;
         }
     }
-    for change in selected.iter().filter(|change| change.untracked()) {
+    for change in selected.iter().filter(|change| change.untracked) {
         remove_untracked(root, &change.path)?;
     }
     changes(root)
@@ -164,8 +164,8 @@ fn git(root: &Path, args: &[&str], paths: &[String], action: &str) -> Result<()>
 }
 
 /// Current changes under the selection; refuses to act on a partial listing.
-fn selected(root: &Path, selection: &Selection) -> Result<Vec<Change>> {
-    let scoped = scan(root, &selection.pathspecs(root)?)?;
+fn selected(root: &Path, selection: &Selection) -> Result<Vec<SelectedChange>> {
+    let scoped = scan_selected(root, &selection.pathspecs(root)?, false)?;
     ensure!(
         !scoped.truncated,
         "too many changes in the selection; narrow it down"
@@ -174,12 +174,9 @@ fn selected(root: &Path, selection: &Selection) -> Result<Vec<Change>> {
     if let Selection::Paths(_) = selection {
         // A pathspec hides the other side of a staged rename from status, so the
         // pair is taken from the bounded listing of the whole cwd.
-        let renames = scan(root, &[".".to_owned()])?
-            .entries
-            .into_iter()
-            .filter(|change| change.original.is_some());
+        let renames = scan_selected(root, &[".".to_owned()], true)?.entries;
         for rename in renames {
-            let paired = |change: &Change| {
+            let paired = |change: &SelectedChange| {
                 change.path == rename.path || rename.original.as_ref() == Some(&change.path)
             };
             if entries.iter().any(paired) {
@@ -192,7 +189,7 @@ fn selected(root: &Path, selection: &Selection) -> Result<Vec<Change>> {
 }
 
 /// Exact entry paths plus rename sources that lie inside the session cwd.
-fn with_sources<'a>(changes: impl Iterator<Item = &'a Change>) -> Vec<String> {
+fn with_sources<'a>(changes: impl Iterator<Item = &'a SelectedChange>) -> Vec<String> {
     let mut paths = Vec::new();
     for change in changes {
         paths.push(change.path.clone());

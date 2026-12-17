@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::fmt::{self, Display, Write as _};
 
 use crate::core::{ModuleTopology, SlotTopology, TopologySnapshot};
@@ -45,21 +44,29 @@ pub(super) fn yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }
 
-pub(super) fn mermaid_label(value: &str) -> Cow<'_, str> {
-    let mut escapes = value.match_indices(['\\', '"']);
-    let Some(first) = escapes.next() else {
-        return Cow::Borrowed(value);
-    };
-    let mut escaped = String::with_capacity(value.len() + 1);
-    let mut start = 0;
-    for (index, matched) in std::iter::once(first).chain(escapes) {
-        escaped.push_str(&value[start..index]);
-        escaped.push('\\');
-        escaped.push_str(matched);
-        start = index + matched.len();
+pub(super) fn mermaid_label(value: &str) -> MermaidLabel<'_> {
+    MermaidLabel(value)
+}
+
+pub(super) struct MermaidLabel<'a>(&'a str);
+
+impl MermaidLabel<'_> {
+    pub(super) fn len(&self) -> usize {
+        self.0.len() + self.0.match_indices(['\\', '"']).count()
     }
-    escaped.push_str(&value[start..]);
-    Cow::Owned(escaped)
+}
+
+impl Display for MermaidLabel<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut start = 0;
+        for (index, matched) in self.0.match_indices(['\\', '"']) {
+            out.write_str(&self.0[start..index])?;
+            out.write_str("\\")?;
+            out.write_str(matched)?;
+            start = index + matched.len();
+        }
+        out.write_str(&self.0[start..])
+    }
 }
 
 pub(super) fn plain_text(value: &str) -> impl Display + '_ {

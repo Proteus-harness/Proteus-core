@@ -81,7 +81,7 @@ def build_packages(profile="dev", target_dir=None, env=None, destination=None, r
     return None if bundle is not None else json.loads(output)
 
 
-if __name__ == "__main__":
+def _main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", default="dev")
     parser.add_argument("--target-dir")
@@ -91,13 +91,18 @@ if __name__ == "__main__":
     parser.add_argument("--no-build", action="store_true", help="reuse recorded production artifacts with --bundle")
     parser.add_argument("--node-runtimes", action="store_true",
                         help="also install pinned Pi/OpenCode Node workers into --bundle")
-    args = parser.parse_args()
-    if args.node_runtimes and args.bundle is None:
-        parser.error("--node-runtimes requires --bundle")
-    if args.host and args.no_build:
-        parser.error("--no-build cannot select a fresh --host executable")
+    args = parser.parse_args(argv)
     if args.bundle:
         build_packages(args.profile, args.target_dir, destination=args.bundle, reuse=args.no_build,
                        node_runtimes=args.node_runtimes)
     else:
+        if args.node_runtimes:
+            parser.error("--node-runtimes requires --bundle")
+        if args.no_build:
+            parser.error("--no-build cannot select a fresh --host executable"
+                         if args.host else "--no-build requires --bundle")
         print(build(args.profile, args.target_dir, host=args.host))
+
+
+if __name__ == "__main__":
+    _main(sys.argv[1:])

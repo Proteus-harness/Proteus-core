@@ -17,7 +17,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from component_runtime import (
     require_initialize, require_initialize_export, require_features,  # noqa: E402
-    PROTOCOL_VERSION,
+    advertised_export, component_manifest,
     HostError,
     InvocationCanceled,
     InvocationContext,
@@ -329,10 +329,10 @@ def run_workflow(
     if continuation is None:
         if history[-1].get("role") != "User":
             raise ProtocolError("workflow history must end with the current user message")
-        prior_progress = {"new_messages": [], "history_replacement": None, "compactions": []}
+        progress = {"new_messages": [], "history_replacement": None, "compactions": []}
     else:
         continuation = require_object(continuation, {"attempt", "reason", "current_user_message_id", "history"}, "continuation")
-        prior_progress = require_object(continuation["history"], {"new_messages", "history_replacement", "compactions"}, "continuation history")
+        progress = require_object(continuation["history"], {"new_messages", "history_replacement", "compactions"}, "continuation history")
         if not any(message.get("id") == continuation["current_user_message_id"] and message.get("role") == "User" for message in history):
             raise ProtocolError("continuation history has no current user anchor")
     if runtime["intent"] is not None:
@@ -356,7 +356,8 @@ def run_workflow(
 
     messages = [context_message(chunk) for chunk in context["chunks"]]
     messages.extend(history)
-    persistent_new: list[dict[str, Any]] = list(prior_progress["new_messages"])
+    # Detach the initial input's history; later checkpoints supply fresh wire objects.
+    progress = dict(progress, new_messages=list(progress["new_messages"]))
     tools = select_tools(peer, task)
     tool_rounds = 0
 
@@ -372,19 +373,18 @@ def run_workflow(
         response = complete_model(peer, request)
         assistant_messages = response["messages"]
         messages.extend(assistant_messages)
-        persistent_new.extend(assistant_messages)
+        progress["new_messages"].extend(assistant_messages)
 
         captured = response["tool_calls"] if response["finish_reason"] != "Stop" and not final_round else []
         bindings = {call["id"]: {"call_id": call["id"], "execution_call": call, "message_id": uuid_string(), "part_id": uuid_string()} for call in captured}
-        proposal = {"new_messages": persistent_new, "history_replacement": prior_progress["history_replacement"], "compactions": prior_progress["compactions"]}
+        proposal = {"new_messages": progress["new_messages"], "history_replacement": progress["history_replacement"], "compactions": progress["compactions"]}
         acknowledgement = peer.host_call("host.history.checkpoint", {
             "history": proposal,
             "tool_results": list(bindings.values()),
             "preparation_target": None,
         })
         acknowledgement = require_object(acknowledgement, {"history", "messages", "revision"}, "checkpoint acknowledgement")
-        prior_progress, messages = accept_checkpoint(acknowledgement, messages, proposal)
-        persistent_new = list(prior_progress["new_messages"])
+        progress, messages = accept_checkpoint(acknowledgement, messages, proposal)
 
         if response["finish_reason"] == "Stop":
             text = response_output_text(response)
@@ -401,9 +401,9 @@ def run_workflow(
                 "status": "success",
                 "result": {
                     "output": output,
-                    "new_messages": persistent_new,
-                    "history_replacement": prior_progress["history_replacement"],
-                    "compactions": prior_progress["compactions"],
+                    "new_messages": progress["new_messages"],
+                    "history_replacement": progress["history_replacement"],
+                    "compactions": progress["compactions"],
                 }
             }
 
@@ -414,7 +414,7 @@ def run_workflow(
             binding = bindings[result["call_id"]]
             message = tool_result_message(result, binding["message_id"], binding["part_id"])
             messages.append(message)
-            persistent_new.append(message)
+            progress["new_messages"].append(message)
         tool_rounds += 1
 
 
@@ -440,19 +440,7 @@ def initialize(raw: Any) -> dict[str, Any]:
         raise ProtocolError(f"unsupported initialize identity: {actual!r}")
     require_features(export["host_features"])
     component_config = parse_config(export["module_config"])
-    return {
-        "protocol_version": PROTOCOL_VERSION,
-        "component_id": component_id,
-        "exports": [
-            {
-                "slot": SLOT,
-                "module_id": MODULE_ID,
-                "contract_version": CONTRACT_VERSION,
-                "composition": "select_one",
-                "module_features": [], "config_schema": None,
-            }
-        ],
-    }
+    return component_manifest(component_id, [advertised_export(export)])
 
 
 def invoke(context: InvocationContext, method: str, params: Any) -> dict[str, Any]:

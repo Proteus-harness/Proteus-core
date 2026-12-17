@@ -1,5 +1,5 @@
 //! Callback-free persistence service selected by the host configuration.
-use std::path::Path;
+use std::{borrow::Cow, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
@@ -64,12 +64,13 @@ impl ProcessSessionStorage {
 
     async fn execute_request(
         &self,
-        request: &SessionStorageRequest,
+        mut request: Cow<'_, SessionStorageRequest>,
     ) -> Result<SessionStorageResponse> {
-        request.validate()?;
-        let client = self.client_for(request);
+        let client = self.client_for(&request);
         let method = PROCESS_SESSION_STORAGE_EXECUTE_METHOD;
-        let response = if let SessionStorageRequest::Commit { commit } = request {
+        let response = if let SessionStorageRequest::Commit { commit } = request.as_ref() {
+            let request = request.as_ref();
+            request.validate()?;
             let compact = if client.supports_feature(SESSION_STORAGE_COMMIT_PREFIX_FEATURE) {
                 prefix_request(request, commit)
             } else {
@@ -102,14 +103,38 @@ impl ProcessSessionStorage {
                 decode_commit_response(client, commit, value, None)?
             }
         } else {
+            let params = encode_request(&mut request, |request| client.encode(method, request))?;
             client
-                .invoke(method, request)
+                .invoke_value(method, params)
                 .await
-                .map_err(|error| storage_failure(error, request))?
+                .map_err(|error| storage_failure(error, &request))?
         };
         request.validate_response(&response)?;
         Ok(response)
     }
+}
+
+fn encode_request(
+    request: &mut Cow<'_, SessionStorageRequest>,
+    encode: impl FnOnce(&SessionStorageRequest) -> Result<Value>,
+) -> Result<Value> {
+    request.validate()?;
+    // An owned PutBlob needs only its expected receipt after dispatch.
+    // A borrowed request may still be needed for retry/reconciliation.
+    let data = match request {
+        Cow::Owned(SessionStorageRequest::PutBlob { data_base64, .. }) => {
+            Some(std::mem::take(data_base64))
+        }
+        _ => None,
+    };
+    let mut params = encode(request)?;
+    if let Some(data) = data {
+        let field = params.get_mut("data_base64").ok_or_else(|| {
+            anyhow::anyhow!("serialized storage blob write has no data_base64 field")
+        })?;
+        *field = Value::String(data);
+    }
+    Ok(params)
 }
 
 #[async_trait]
@@ -150,14 +175,14 @@ impl SessionStorage for ProcessSessionStorage {
     }
 
     async fn execute(&self, request: SessionStorageRequest) -> Result<SessionStorageResponse> {
-        self.execute_request(&request).await
+        self.execute_request(Cow::Owned(request)).await
     }
 
     async fn execute_borrowed(
         &self,
         request: &SessionStorageRequest,
     ) -> Result<SessionStorageResponse> {
-        self.execute_request(request).await
+        self.execute_request(Cow::Borrowed(request)).await
     }
 
     fn execute_blocking(

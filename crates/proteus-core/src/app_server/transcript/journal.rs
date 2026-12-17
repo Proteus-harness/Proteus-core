@@ -25,13 +25,13 @@ use crate::{
         HistoryMutated, HistoryMutationKind, JournalEntry, JournalRecord, ModelResponseOutcome,
         ToolCallRecordPhase, TurnSettled, TurnSettlementStatus,
     },
-    domain::{CallId, PartId, SessionId, ThreadId, ToolCallResolution, TurnId},
+    domain::{CallId, PartId, SessionId, ThreadId, ToolCall, ToolCallResolution, TurnId},
     model_standard::{CanonicalMessage, CanonicalPart, ContentPart, PartProvenance, PartScope},
 };
 
 use super::{
     AppTranscriptMessage, TranscriptRows, append_owned_transcript_tool_result,
-    append_transcript_parts, requested_tool_row,
+    append_transcript_parts,
 };
 
 /// Строит завершённый web transcript из canonical journal. Active streaming
@@ -282,8 +282,10 @@ impl TranscriptReplay<'_> {
                 if visibility.displays_tool_record(thread, turn, live_turn_id, &tool.call.id) =>
             {
                 match &tool.phase {
-                    ToolCallRecordPhase::Requested { owner } => state
-                        .append_tool_call(&tool.call, owner.parent_call_id().map(String::as_str)),
+                    ToolCallRecordPhase::Requested { owner } => state.append_owned_tool_call(
+                        &mut tool.call,
+                        owner.parent_call_id().map(String::as_str),
+                    ),
                     ToolCallRecordPhase::Resolved { resolution } => {
                         state.apply_resolution(&tool.call.id, resolution, || {
                             // This is an owned display record, separate from canonical state.
@@ -462,6 +464,17 @@ impl TranscriptVisibility {
     }
 }
 
+fn take_requested_tool(
+    call: &mut ToolCall,
+    parent_call_id: Option<&str>,
+) -> super::AppTranscriptTool {
+    // The final scan owns this display copy. Visibility and deduplication
+    // have already selected it, and the metrics pass does not read its args.
+    let mut args = std::mem::take(&mut call.args);
+    super::compact_transcript_value(&mut args);
+    super::requested_tool(call, parent_call_id, args)
+}
+
 #[derive(Default)]
 struct TranscriptProjectionState {
     timestamps: TranscriptTimestamps,
@@ -481,6 +494,22 @@ impl TranscriptProjectionState {
 
     // Owned display payloads are separate from canonical state.
     fn append_owned_message(&mut self, message: &mut CanonicalMessage, hide_compactor_parts: bool) {
+        if let [part] = message.parts.as_mut_slice()
+            && let ContentPart::ToolCall { call } = &mut part.payload
+        {
+            // Filtering consumes the part identity, not the call identity.
+            if self.seen_parts.insert(part.part_id)
+                && part.scope == PartScope::Conversation
+                && !(hide_compactor_parts && part.provenance == PartProvenance::Compactor)
+                && self.seen_calls.insert(call.id.clone())
+            {
+                let date = self.timestamps.call(&call.id);
+                let tool = take_requested_tool(call, None);
+                let date = date.or_else(|| self.timestamps.message(message));
+                self.transcript.push(super::tool_row(tool, date));
+            }
+            return;
+        }
         if let [part] = message.parts.as_mut_slice()
             && let ContentPart::ToolResult { result } = &mut part.payload
             // Without a call date, keep the borrowed path's message-date fallback.
@@ -563,9 +592,20 @@ impl TranscriptProjectionState {
         }
     }
 
-    fn append_tool_call(&mut self, call: &crate::domain::ToolCall, parent_call_id: Option<&str>) {
+    fn append_owned_tool_call(&mut self, call: &mut ToolCall, parent_call_id: Option<&str>) {
         if self.seen_calls.insert(call.id.clone()) {
-            self.transcript.push(requested_tool_row(
+            let date = self.timestamps.call(&call.id);
+            self.transcript.push(super::tool_row(
+                take_requested_tool(call, parent_call_id),
+                date,
+            ));
+        }
+    }
+
+    #[cfg(test)]
+    fn append_tool_call(&mut self, call: &ToolCall, parent_call_id: Option<&str>) {
+        if self.seen_calls.insert(call.id.clone()) {
+            self.transcript.push(super::requested_tool_row(
                 call,
                 parent_call_id,
                 self.timestamps.call(&call.id),

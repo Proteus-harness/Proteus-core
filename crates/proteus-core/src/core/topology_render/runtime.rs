@@ -1,4 +1,4 @@
-use std::fmt::Write as _;
+use std::fmt::{self, Display, Write as _};
 
 use crate::core::{ToolTopology, TopologySnapshot};
 
@@ -59,7 +59,7 @@ pub fn render_topology_runtime_mermaid(snapshot: &TopologySnapshot) -> String {
     } else {
         snapshot.profile.as_str()
     };
-    Config.write(&mut out, &format!("config<br/>{profile}"));
+    Config.write(&mut out, format_args!("config<br/>{}", mermaid_label(profile)));
     Output.write(&mut out, "Final output");
     for (node, slot) in [
         (Context, "context"),
@@ -68,19 +68,19 @@ pub fn render_topology_runtime_mermaid(snapshot: &TopologySnapshot) -> String {
         (Policy, "policy"),
         (Workflow, "workflow"),
     ] {
-        node.write(&mut out, &runtime_mermaid_slot_label(snapshot, slot));
+        node.write(&mut out, runtime_mermaid_slot_label(snapshot, slot));
     }
     let (registered, enabled) = tool_counts(&snapshot.tools);
     Tools.write(
         &mut out,
-        &format!("ToolRegistry<br/>{registered} registered / {enabled} enabled"),
+        format_args!("ToolRegistry<br/>{registered} registered / {enabled} enabled"),
     );
     User.write(&mut out, "User prompt");
     let show_warnings = !snapshot.warnings.is_empty();
     if show_warnings {
         Warnings.write(
             &mut out,
-            &format!("warnings<br/>{}", snapshot.warnings.len()),
+            format_args!("warnings<br/>{}", snapshot.warnings.len()),
         );
     }
 
@@ -138,7 +138,7 @@ enum RuntimeNode {
 }
 
 impl RuntimeNode {
-    fn write(self, out: &mut String, label: &str) {
+    fn write(self, out: &mut String, label: impl Display) {
         let (open, close, class) = match self {
             Self::Config => ("([", "])", "config"),
             Self::Output => ("[", "]", "output"),
@@ -150,7 +150,6 @@ impl RuntimeNode {
             Self::Warnings => ("[", "]", "warning"),
         };
         let id = self as u8;
-        let label = mermaid_label(label);
         write!(
             out,
             "    n{id}{open}\"{label}\"{close}\n    class n{id} {class}\n"
@@ -173,33 +172,67 @@ fn render_runtime_slot(snapshot: &TopologySnapshot, slot_id: &str, label: &str, 
     .expect("writing to String cannot fail");
 }
 
-fn runtime_mermaid_slot_label(snapshot: &TopologySnapshot, slot_id: &str) -> String {
-    if slot_id == "hook" {
-        let chain = if snapshot.hooks.is_empty() {
-            "none".to_owned()
-        } else {
-            snapshot.hooks.join(" -> ")
+fn runtime_mermaid_slot_label<'a>(
+    snapshot: &'a TopologySnapshot,
+    slot_id: &'a str,
+) -> impl Display + 'a {
+    fmt::from_fn(move |out| {
+        if slot_id == "hook" {
+            out.write_str("hook<br/>")?;
+            let mut hooks = snapshot.hooks.iter();
+            let Some(first) = hooks.next() else {
+                return out.write_str("none");
+            };
+            write!(out, "{}", mermaid_label(first))?;
+            for hook in hooks {
+                write!(out, " -> {}", mermaid_label(hook))?;
+            }
+            return Ok(());
+        }
+        let (active, source) = match snapshot.slots.iter().find(|slot| slot.id == slot_id) {
+            Some(slot) => selected_module(slot, |_| &snapshot.modules, "unknown").unwrap_or((
+                if slot.required {
+                    "missing"
+                } else {
+                    "not configured"
+                },
+                "-",
+            )),
+            None => ("missing", "-"),
         };
-        return format!("hook<br/>{chain}");
-    }
-    let (active, source) = match snapshot.slots.iter().find(|slot| slot.id == slot_id) {
-        Some(slot) => selected_module(slot, |_| &snapshot.modules, "unknown").unwrap_or((
-            if slot.required {
-                "missing"
-            } else {
-                "not configured"
-            },
-            "-",
-        )),
-        None => ("missing", "-"),
-    };
-    format!("{slot_id}<br/>{active}<br/>{source}")
+        write!(
+            out,
+            "{}<br/>{}<br/>{}",
+            mermaid_label(slot_id),
+            mermaid_label(active),
+            mermaid_label(source),
+        )
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::{ModuleSourceTopology, ModuleTopology, SlotTopology};
+
+    #[test]
+    fn runtime_mermaid_escapes_each_hook_and_slot_without_changing_separators() {
+        let snapshot = TopologySnapshot {
+            profile: r#"qa"\тест"#.to_owned(),
+            hooks: vec![r#"first\x"#.to_owned(), "".to_owned(), r#"second"中"#.to_owned()],
+            slots: vec![SlotTopology {
+                id: "model".to_owned(),
+                active_module: Some(r#"codex\a"b"#.to_owned()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let output = render_topology_runtime_mermaid(&snapshot);
+        assert!(output.contains(r#"config<br/>qa\"\\тест"#));
+        assert!(output.contains(r#"hook<br/>first\\x ->  -> second\"中"#));
+        assert!(output.contains(r#"model<br/>codex\\a\"b<br/>unknown"#));
+    }
 
     #[test]
     fn runtime_mermaid_distinguishes_an_unselected_optional_slot_from_a_missing_provider() {

@@ -5,9 +5,9 @@ use proteus_contracts::{
     contracts::{
         PROCESS_TOOL_CONTRACT_VERSION, PROCESS_TOOL_INVOKE_METHOD, PROCESS_TOOL_LIST_METHOD,
         PROCESS_TOOL_TERMINAL_METHOD, ProcessComponentExportInitialize,
-        ProcessComponentExportManifest, ProcessModuleResponse, ProcessToolDefinition,
-        ProcessToolInvokeInput, ProcessToolInvokeResponse, ProcessToolTerminalInput,
-        TOOL_TERMINAL_FEATURE, ToolTerminalRequest, ToolTerminalResponse,
+        ProcessComponentExportManifest, ProcessModuleComposition, ProcessModuleResponse,
+        ProcessToolDefinition, ProcessToolInvokeInput, ProcessToolInvokeResponse,
+        ProcessToolTerminalInput, TOOL_TERMINAL_FEATURE, ToolTerminalRequest, ToolTerminalResponse,
     },
     domain::{ToolResult, tool_validation::validate_tool_input_schema, validate_tool_call_args},
     process_module::ToolModuleHost,
@@ -46,7 +46,9 @@ pub trait ToolModule: Send + Sync {
 }
 
 pub struct ToolExport<T> {
-    binding: ProcessComponentExportInitialize,
+    module_id: String,
+    composition: ProcessModuleComposition,
+    terminal_offered: bool,
     tools: T,
     definitions: Vec<ProcessToolDefinition>,
 }
@@ -66,8 +68,15 @@ impl<T: ToolModule> ToolExport<T> {
                 bail!("tool definition name is repeated: {}", definition.spec.name);
             }
         }
+        // The caller already selected and configured the implementation. The
+        // live export needs neither the raw configuration nor unrelated features.
         Ok(Self {
-            binding,
+            module_id: binding.module_id,
+            composition: binding.composition,
+            terminal_offered: binding
+                .host_features
+                .iter()
+                .any(|feature| feature == TOOL_TERMINAL_FEATURE),
             tools,
             definitions,
         })
@@ -77,17 +86,11 @@ impl<T: ToolModule> ToolExport<T> {
 impl<T: ToolModule> Export for ToolExport<T> {
     fn manifest(&self) -> ProcessComponentExportManifest {
         ProcessComponentExportManifest {
-            slot: self.binding.slot.clone(),
-            module_id: self.binding.module_id.clone(),
-            contract_version: self.binding.contract_version.clone(),
-            composition: self.binding.composition,
-            module_features: if self.tools.supports_terminal_control()
-                && self
-                    .binding
-                    .host_features
-                    .iter()
-                    .any(|feature| feature == TOOL_TERMINAL_FEATURE)
-            {
+            slot: "tool".into(),
+            module_id: self.module_id.clone(),
+            contract_version: PROCESS_TOOL_CONTRACT_VERSION.into(),
+            composition: self.composition,
+            module_features: if self.tools.supports_terminal_control() && self.terminal_offered {
                 vec![TOOL_TERMINAL_FEATURE.to_owned()]
             } else {
                 Vec::new()
@@ -99,13 +102,7 @@ impl<T: ToolModule> Export for ToolExport<T> {
     fn invoke(&self, method: &str, params: Value, host: &HostBridge) -> Result<Value> {
         match method {
             PROCESS_TOOL_TERMINAL_METHOD => {
-                if !self.tools.supports_terminal_control()
-                    || !self
-                        .binding
-                        .host_features
-                        .iter()
-                        .any(|feature| feature == TOOL_TERMINAL_FEATURE)
-                {
+                if !self.tools.supports_terminal_control() || !self.terminal_offered {
                     bail!("terminal control unsupported");
                 }
                 let input: ProcessToolTerminalInput = serde_json::from_value(params)?;
@@ -140,13 +137,7 @@ impl<T: ToolModule> Export for ToolExport<T> {
                 let call_id = input.call.id.clone();
                 let result = self.tools.invoke(
                     input,
-                    &mut ToolHostBridge(
-                        host.clone(),
-                        self.binding
-                            .host_features
-                            .iter()
-                            .any(|feature| feature == TOOL_TERMINAL_FEATURE),
-                    ),
+                    &mut ToolHostBridge(host.clone(), self.terminal_offered),
                 )?;
                 if result.call_id != call_id {
                     bail!("tool result call_id does not match the invocation");
@@ -156,6 +147,72 @@ impl<T: ToolModule> Export for ToolExport<T> {
                 ))?)
             }
             _ => bail!("unsupported tool method {method:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::*;
+
+    struct AlternatingTerminal(Arc<AtomicUsize>);
+
+    impl ToolModule for AlternatingTerminal {
+        fn supports_terminal_control(&self) -> bool {
+            self.0.fetch_add(1, Ordering::Relaxed) % 2 == 0
+        }
+
+        fn definitions(&self) -> Vec<ProcessToolDefinition> {
+            Vec::new()
+        }
+
+        fn invoke(
+            &self,
+            _: ProcessToolInvokeInput,
+            _: &mut dyn ToolModuleHost,
+        ) -> Result<ToolResult> {
+            unreachable!("manifest tests never invoke a tool")
+        }
+    }
+
+    #[test]
+    fn manifest_keeps_identity_and_observes_live_terminal_support() {
+        for offered in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let binding = ProcessComponentExportInitialize::new(
+                "tool",
+                "fixture.ю",
+                PROCESS_TOOL_CONTRACT_VERSION,
+                ProcessModuleComposition::OrderedMany,
+                serde_json::json!({"already_parsed": "fixture"}),
+                ["fixture.other"]
+                    .into_iter()
+                    .chain(offered.then_some(TOOL_TERMINAL_FEATURE)),
+            );
+            let export = ToolExport::new(binding, AlternatingTerminal(Arc::clone(&calls))).unwrap();
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            for supported in [true, false, true] {
+                let manifest = export.manifest();
+                assert_eq!(manifest.slot, "tool");
+                assert_eq!(manifest.module_id, "fixture.ю");
+                assert_eq!(manifest.contract_version, PROCESS_TOOL_CONTRACT_VERSION);
+                assert_eq!(manifest.composition, ProcessModuleComposition::OrderedMany);
+                assert_eq!(manifest.config_schema, None);
+                assert_eq!(
+                    manifest.module_features,
+                    if offered && supported {
+                        vec![TOOL_TERMINAL_FEATURE]
+                    } else {
+                        Vec::new()
+                    },
+                );
+            }
+            assert_eq!(calls.load(Ordering::Relaxed), 3);
         }
     }
 }

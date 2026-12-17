@@ -88,6 +88,22 @@ def require_features(value: Any) -> list[str]:
     return value
 
 
+def advertised_export(binding: dict[str, Any]) -> dict[str, Any]:
+    """Build the v1 example reply from a binding the component already accepted."""
+    return {
+        "slot": binding["slot"],
+        "module_id": binding["module_id"],
+        "contract_version": binding["contract_version"],
+        "composition": binding["composition"],
+        "module_features": [],
+        "config_schema": None,
+    }
+
+
+def component_manifest(component_id: str, exports: list[dict[str, Any]]) -> dict[str, Any]:
+    return {"protocol_version": PROTOCOL_VERSION, "component_id": component_id, "exports": exports}
+
+
 def _wire_id_fields(
     value: Any, direction: str, *, initializing: bool = False,
 ) -> tuple[int, int]:

@@ -13,8 +13,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use proteus_contracts::contracts::{
     PROCESS_COMPONENT_INITIALIZE_METHOD, PROCESS_COMPONENT_PROTOCOL_VERSION,
     PROCESS_MODULE_CANCEL_METHOD, PROCESS_MODULE_CANCELLED_CODE, ProcessComponentExportInitialize,
-    ProcessComponentExportManifest, ProcessComponentInitialize, ProcessComponentInvocation,
-    ProcessComponentManifest, ProcessInvocationLineage, ProcessModuleCancel,
+    ProcessComponentExportManifest, ProcessComponentExportRef, ProcessComponentInitialize,
+    ProcessComponentInvocation, ProcessComponentManifest, ProcessInvocationLineage,
+    ProcessModuleCancel,
 };
 use proteus_contracts::{record_store, standard_process_authority::process_contract_authority};
 use proteus_module_protocol::{
@@ -435,16 +436,20 @@ impl ModuleRuntime {
             bail!("invalid component invocation method {method:?}");
         }
         self.validate_invocation_id(&request_id)?;
-        let mut call: ProcessComponentInvocation = serde_json::from_value(params)
-            .context("invalid process component invocation params")?;
+        let ProcessComponentInvocation {
+            export,
+            lineage,
+            budget_ms,
+            mut params,
+        } = serde_json::from_value(params).context("invalid process component invocation params")?;
         // Read order, not thread scheduling or completion order, defines the
         // next base. This also covers a subsequent capacity rejection.
         let history = history::Base::receive(
             previous.as_ref(),
             &request_id,
-            &call.export,
+            &export,
             &method,
-            &mut call.params,
+            &mut params,
         )?;
         if let Some(base) = &history {
             *previous = Some(base.clone());
@@ -458,7 +463,7 @@ impl ModuleRuntime {
             if active.contains_key(&request_id) {
                 bail!("invocation id was reused: {request_id}");
             }
-            validate_lineage(&request_id, &call.lineage, &active, self.generation)?;
+            validate_lineage(&request_id, &lineage, &active, self.generation)?;
             if active.len() >= MAX_ACTIVE_INVOCATIONS {
                 drop(active);
                 self.transport.write(&rpc_error(
@@ -474,7 +479,7 @@ impl ModuleRuntime {
                 request_id.clone(),
                 ActiveInvocation {
                     cancellation: Arc::clone(&cancellation),
-                    lineage: call.lineage.clone(),
+                    lineage,
                 },
             );
         }
@@ -483,9 +488,8 @@ impl ModuleRuntime {
         let invocation_id = request_id;
         let thread_id = invocation_id.replace(':', "-");
         let invocation_id_for_thread = invocation_id.clone();
-        let deadline = call
-            .budget_ms
-            .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
+        let deadline =
+            budget_ms.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
         match thread::Builder::new()
             .name(format!("component-invocation-{thread_id}"))
             .spawn(move || {
@@ -493,7 +497,8 @@ impl ModuleRuntime {
                     invocation_id_for_thread,
                     history,
                     method,
-                    call,
+                    export,
+                    params,
                     cancellation,
                     deadline,
                 );
@@ -519,7 +524,8 @@ impl ModuleRuntime {
         invocation_id: String,
         history: Option<history::Base>,
         method: String,
-        mut call: ProcessComponentInvocation,
+        export: ProcessComponentExportRef,
+        mut params: Value,
         cancellation: Arc<AtomicBool>,
         deadline: Option<Instant>,
     ) {
@@ -529,21 +535,21 @@ impl ModuleRuntime {
             Arc::clone(&cancellation),
             deadline,
         );
-        if call.export.slot == "workflow" {
+        if export.slot == "workflow" {
             bridge.history = history.clone().map(|base| Arc::new(Mutex::new(base)));
         }
-        let read = if call.export.slot == "session_storage" {
+        let read = if export.slot == "session_storage" {
             history::Read::negotiate(
                 self.stored.lock().unwrap().as_ref(),
-                &call.export,
+                &export,
                 &method,
-                &mut call.params,
+                &mut params,
                 false,
             )
         } else {
             None
         };
-        let result = self.component.dispatch(call, &method, &bridge);
+        let result = self.component.dispatch(export, &method, params, &bridge);
         let response = if cancellation.load(Ordering::SeqCst) {
             rpc_error(
                 &invocation_id,
@@ -661,28 +667,27 @@ fn terminal_error(error: &anyhow::Error) -> ProcessModuleRpcError {
 impl ModuleExports {
     fn dispatch(
         &self,
-        call: ProcessComponentInvocation,
+        target: ProcessComponentExportRef,
         method: &str,
+        params: Value,
         bridge: &HostBridge,
     ) -> Result<Value> {
-        let export = self
-            .exports
-            .get(&(call.export.slot.clone(), call.export.module_id.clone()))
-            .ok_or_else(|| {
-                anyhow!(
-                    "component {:?} has no export {}/{}",
-                    self.component_id,
-                    call.export.slot,
-                    call.export.module_id
-                )
-            })?;
+        let key = (target.slot, target.module_id);
+        let export = self.exports.get(&key).ok_or_else(|| {
+            anyhow!(
+                "component {:?} has no export {}/{}",
+                self.component_id,
+                key.0,
+                key.1
+            )
+        })?;
         if !export.authority.allows_module_method(method) {
             bail!(
                 "method {method:?} is not allowed for slot {}",
                 export.authority.slot
             );
         }
-        export.implementation.invoke(method, call.params, bridge)
+        export.implementation.invoke(method, params, bridge)
     }
 }
 

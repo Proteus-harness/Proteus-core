@@ -12,6 +12,7 @@ import unittest
 
 from journal import digest, message_digest, read_blob, seed_summary, verify_active
 from launcher import MANIFEST_ENV, plan
+from clone_read import snapshot_summary
 from resume_idle import check_snapshot
 from fixtures import prepare_case, prepare_fixtures
 from measurement import Metrics
@@ -352,6 +353,31 @@ class PreservationTests(unittest.TestCase):
         current["transcript"][-1] = dict(message_id="changed", text="row 99")
         with self.assertRaises(ValueError):
             check_snapshot(current, entry)
+
+    def test_snapshot_readers_refuse_malformed_offsets_before_counting_rows(self):
+        messages = [dict(message_id=f"message-{i}", text=f"row {i}") for i in range(51)]
+        entry = dict(session_id="seed", rows=50, tail=messages[-50:])
+        full = dict(session_id="seed", transcript=messages[-50:])
+        readers = (
+            lambda snapshot: check_snapshot(snapshot, entry)["total_messages"],
+            lambda snapshot: check_display_rows(snapshot, entry, exact=False),
+            lambda snapshot: snapshot_summary(snapshot, "seed")["total_messages"],
+        )
+        for read in readers:
+            for snapshot in (full, dict(full, history=None), dict(full, history={})):
+                self.assertEqual(read(snapshot), 50)
+            self.assertEqual(read(dict(full, history=dict(before=0))), 50)
+            for value in (
+                dict(full, transcript=messages, history=dict(before=-1)),
+                dict(full, history=dict(before=False)),
+                dict(full, history=dict(before=0.0)),
+                dict(full, history=dict(before=None)),
+                dict(full, history=False),
+                dict(full, history=[]),
+                dict(full, transcript="not a transcript"),
+            ):
+                with self.subTest(reader=read, snapshot=value), self.assertRaisesRegex(ValueError, "invalid HTTP snapshot"):
+                    read(value)
 
     def test_compacted_snapshot_checks_the_notice_and_the_preceding_page_tail(self):
         messages = [dict(message_id=f"message-{i}", text=f"row {i}") for i in range(100)]

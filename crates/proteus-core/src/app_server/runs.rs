@@ -566,7 +566,11 @@ impl AppServerHandle {
         let task = tokio::spawn(async move {
             let result = server
                 .runtime
-                .execute_user_command(&name, &args, cancellation.clone())
+                .execute_user_command_with_args(
+                    &name,
+                    std::borrow::Cow::Owned(args),
+                    cancellation.clone(),
+                )
                 .await;
             let mut runs = server.runs.lock().await;
             runs.active = None;

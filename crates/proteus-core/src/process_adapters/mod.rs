@@ -24,7 +24,7 @@ pub(crate) use client::*;
 pub use config::ConversationClient;
 #[cfg(unix)]
 pub(crate) use config::RecordStoreClient;
-pub(crate) use config::{ProcessComponentLauncher, ProcessExportConfig};
+pub(crate) use config::{ComponentConfigSchemas, ProcessComponentLauncher, ProcessExportConfig};
 pub(crate) use context::*;
 pub(crate) use hook::*;
 pub(crate) use invocation_error::*;

@@ -11,7 +11,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from component_runtime import (
     require_initialize, require_initialize_export, require_features,  # noqa: E402
-    PROTOCOL_VERSION, InvocationContext, ProtocolError, require_object, run_component,
+    advertised_export, component_manifest, InvocationContext, ProtocolError, require_object, run_component,
 )
 from backend import search, stop_all, validate_args  # noqa: E402
 from search_contract import search_tool_result  # noqa: E402
@@ -37,9 +37,7 @@ def initialize(params: Any) -> dict[str, Any]:
     if any(not isinstance(value, str) or not value.strip() for value in supplied.values()):
         raise ProtocolError("binary and index_path must be non-empty strings")
     config = supplied.copy()
-    return {"protocol_version": PROTOCOL_VERSION, "component_id": params["component_id"],
-            "exports": [{**EXPORT, "contract_version": "v1", "composition": "ordered_many",
-                         "module_features": [], "config_schema": None}]}
+    return component_manifest(params["component_id"], [advertised_export(export)])
 
 
 def invoke(context: InvocationContext, method: str, params: Any) -> dict[str, Any]:

@@ -1,5 +1,6 @@
 """Optional single-peer correlation of Core diagnostics with *whole* subject scans."""
 import hashlib
+from itertools import pairwise
 import json
 import math
 
@@ -9,16 +10,17 @@ SCOPES = ("storage.display.projected_open", "storage.snapshot.validate_records",
 
 def peak_window(events, start, end, peak, guard):
     """Name the neighboring recorded marks only if they contain the whole peak scan."""
-    samples = [e for e in events if e["event"] == "sample" and e["scope_id"] == start["scope_id"]]
-    if not samples:
+    marks = [e for e in events if e["event"] == "sample" and e["scope_id"] == start["scope_id"]]
+    if not marks:
         return None
-    marks = [start, *sorted(samples, key=lambda e: e["elapsed_us"]), end]
-    pairs = list(zip(marks, marks[1:]))
+    marks.sort(key=lambda e: e["elapsed_us"])
+    marks.insert(0, start)
+    marks.append(end)
     if any(a["wall_time_ns"] >= b["wall_time_ns"] or a["elapsed_us"] >= b["elapsed_us"]
-           for a, b in pairs):
+           for a, b in pairwise(marks)):
         return None
     lo, hi = peak["wall_ns"] - guard, peak["wall_ns"] + peak["duration_ns"] + guard
-    for a, b in pairs:
+    for a, b in pairwise(marks):
         if a["wall_time_ns"] <= lo and hi <= b["wall_time_ns"]:
             return dict(after=a["phase"], before=b["phase"])
     return None
@@ -29,16 +31,30 @@ def spans(events, scans):
     if not events or not scans:
         raise ValueError("no comparable timed trace or memory scans")
     def spread(values):
-        return max(values) - min(values)
-    guard = (1000 + spread([e["wall_time_ns"] - e["elapsed_us"]*1000 for e in events])
-             + spread([s["wall_ns"] - s["mono_ns"] for s in scans]))
+        low = high = next(values)
+        for value in values:
+            if value < low:
+                low = value
+            if value > high:
+                high = value
+        return high - low
+    guard = (1000 + spread(e["wall_time_ns"] - e["elapsed_us"]*1000 for e in events)
+             + spread(s["wall_ns"] - s["mono_ns"] for s in scans))
+    markers = {name: ([], []) for name in SCOPES}
+    for event in events:
+        phase = event["phase"]
+        if phase in markers:
+            starts, finishes = markers[phase]
+            if event["event"] == "begin":
+                starts.append(event)
+            elif event["event"] == "end":
+                finishes.append(event)
     results = []
-    for name in SCOPES:
-        starts = [e for e in events if e["phase"] == name and e["event"] == "begin"]
-        ends = {e["scope_id"]: e for e in events if e["phase"] == name and e["event"] == "end"}
+    for name, (starts, finishes) in markers.items():
+        ends = {e["scope_id"]: e for e in finishes}
         ids = {start["scope_id"] for start in starts}
         if (None in ids or len(ids) != len(starts) or ids != ends.keys()
-                or len(ends) != sum(e["phase"] == name and e["event"] == "end" for e in events)):
+                or len(ends) != len(finishes)):
             raise ValueError("incomplete or ambiguous diagnostic scope")
         for start in starts:
             end = ends[start["scope_id"]]
@@ -46,21 +62,23 @@ def spans(events, scans):
             duration = end["elapsed_us"] - start["elapsed_us"]
             if hi < lo or duration < 0:
                 raise ValueError("clock order not usable for diagnostic scope")
-            contained, boundary = [], 0
+            contained = boundary = 0
+            peak = None
             for s in scans:
                 a, b = s["wall_ns"] - guard, s["wall_ns"] + s["duration_ns"] + guard
                 if lo <= a and b <= hi:
-                    contained.append(s)
+                    contained += 1
+                    if peak is None or s["pss_kib"] > peak["pss_kib"]:
+                        peak = s
                 elif a <= hi and b >= lo:
                     boundary += 1
-            peak = max(contained, key=lambda s:s["pss_kib"], default=None)
-            results.append(dict(scope=name, duration_us=duration, contained=len(contained), boundary=boundary,
+            results.append(dict(scope=name, duration_us=duration, contained=contained, boundary=boundary,
                                 peak={k:peak[k] for k in ("sequence","pss_kib","core_kib","modules_kib",
                                                           "duration_ns")} if peak else None))
             if peak is not None:
                 results[-1]["peak"]["window"] = peak_window(events, start, end, peak, guard)
-    return dict(clock_guard_ns=guard, scopes=results, absent=[s for s in SCOPES if not any(
-        row["scope"] == s for row in results)])
+    return dict(clock_guard_ns=guard, scopes=results, absent=[name for name, (starts, _) in markers.items()
+                                                           if not starts])
 
 
 def cold_scopes(case, report, parent, invocation, scans):

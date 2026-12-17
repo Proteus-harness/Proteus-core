@@ -17,7 +17,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 import uuid
 from types import SimpleNamespace
 
-from fixtures import profile, storage_executable, write_json
+from fixtures import profile, snapshot_rows, storage_executable, write_json
 from measurement import Metrics, Tree, classifier, cleanup, save_partial
 from journal import digest
 
@@ -109,8 +109,7 @@ def snapshot_summary(snapshot, expected_id):
         raise ValueError("snapshot session identity mismatch")
     if (snapshot.get("execution") or {}).get("active") is not None:
         raise ValueError("unexpected active execution")
-    rows = snapshot["transcript"]
-    before = (snapshot.get("history") or {}).get("before", 0)
+    rows, before = snapshot_rows(snapshot)
     summary = {"session_id_sha256": opaque(expected_id), "visible_messages": len(rows),
                "history_before": before, "total_messages": before + len(rows),
                "transcript_sha256": encoded_digest(rows)}

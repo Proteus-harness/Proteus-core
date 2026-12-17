@@ -8,7 +8,7 @@ from urllib.parse import urlencode
 from urllib.request import urlopen
 
 from active import abort_unobserved_group
-from fixtures import check_snapshot, display_entry
+from fixtures import check_snapshot, display_entry, snapshot_rows
 from journal import digest
 
 
@@ -17,7 +17,8 @@ def check_display_rows(snapshot, seed, *, exact):
         # Preflight is still a fresh seed: only its declared notice may add a row.
         return check_snapshot(snapshot, display_entry(seed, seed["rows"]))["total_messages"]
     # Active turns can append new rows after the seed, including after a notice.
-    total = len(snapshot["transcript"]) + (snapshot.get("history") or {}).get("before", 0)
+    rows, before = snapshot_rows(snapshot)
+    total = before + len(rows)
     if total < seed["rows"]:
         raise ValueError("cold runtime UI message count lost seeded display history")
     return total

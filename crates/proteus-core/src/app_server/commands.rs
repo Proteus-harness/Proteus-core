@@ -257,7 +257,7 @@ impl AppServerHandle {
                 if !args.is_empty() {
                     self.set_model_name(args.to_owned()).await?;
                 }
-                serde_json::to_string_pretty(&self.config_summary().await)?
+                self.config_status_text().await?
             }
             "mode" => {
                 if !args.is_empty() {
@@ -270,7 +270,7 @@ impl AppServerHandle {
                     };
                     self.set_permission_mode(mode).await?;
                 }
-                serde_json::to_string_pretty(&self.config_summary().await)?
+                self.config_status_text().await?
             }
             REMEMBER_COMMAND => {
                 ensure!(!args.is_empty(), "usage: /remember [fact|preference] TEXT");

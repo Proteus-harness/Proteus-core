@@ -83,6 +83,14 @@ impl ProcessExportClient {
         R: DeserializeOwned,
     {
         let value = self.encode(method, params)?;
+        self.invoke_value(method, value).await
+    }
+
+    pub(super) async fn invoke_value<R: DeserializeOwned>(
+        &self,
+        method: &str,
+        value: Value,
+    ) -> Result<R> {
         let mut handle = self
             .start(method, value, Arc::new(NoAsyncHostRequests))
             .await

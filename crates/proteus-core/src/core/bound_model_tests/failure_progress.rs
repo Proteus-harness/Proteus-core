@@ -1,4 +1,5 @@
 use futures_util::stream;
+use std::borrow::Cow;
 
 use super::*;
 use crate::{
@@ -413,7 +414,7 @@ async fn completed_progress_rejects_request_ids_and_tool_results() {
     let mut reused = completed("bad id", MessagePhase::Commentary);
     reused.id = request.messages[0].id;
     let mut progress = super::super::progress::CompletedMessageProgress::new(&request);
-    let error = progress.accept(reused).unwrap_err();
+    let error = progress.accept(Cow::Owned(reused)).unwrap_err();
     assert!(
         error
             .to_string()
@@ -430,7 +431,7 @@ async fn completed_progress_rejects_request_ids_and_tool_results() {
             },
         )],
     );
-    let error = progress.accept(tool_message).unwrap_err();
+    let error = progress.accept(Cow::Owned(tool_message)).unwrap_err();
     assert!(error.to_string().contains("cannot contain a tool result"));
 }
 
@@ -459,18 +460,18 @@ fn completed_tool_calls_validate_surfaces_and_identity_before_acceptance() {
     let accepted = message(call.clone());
     let mut progress = super::super::progress::CompletedMessageProgress::new(&request);
     let error = progress
-        .accept(message(
+        .accept(Cow::Owned(message(
             call.clone().with_surface(ToolCallSurface::Function),
-        ))
+        )))
         .unwrap_err();
     assert!(error.to_string().contains("declared freeform surface"));
-    progress.accept(accepted.clone()).unwrap();
+    progress.accept(Cow::Owned(accepted.clone())).unwrap();
     progress
-        .accept(accepted.clone())
+        .accept(Cow::Borrowed(&accepted))
         .expect("same completed item is idempotent");
     assert!(
         progress
-            .accept(message(call.clone()))
+            .accept(Cow::Owned(message(call.clone())))
             .unwrap_err()
             .to_string()
             .contains("reused tool call id")
@@ -486,7 +487,7 @@ fn completed_tool_calls_validate_surfaces_and_identity_before_acceptance() {
     let mut progress = super::super::progress::CompletedMessageProgress::new(&request);
     assert!(
         progress
-            .accept(message(call))
+            .accept(Cow::Owned(message(call)))
             .unwrap_err()
             .to_string()
             .contains("reused tool call id")

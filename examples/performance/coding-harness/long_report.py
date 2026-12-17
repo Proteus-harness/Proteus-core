@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 from statistics import median
 
-from usage_report import TOKENS, json_lines, known_sum, project_usage, read_json, summarize_usage
+from usage_report import TOKENS, json_lines, known_sum, opencode_usage, project_usage, read_json, summarize_usage
 
 HERE = Path(__file__).resolve().parent
 CORE = HERE.parents[2]
@@ -45,7 +45,7 @@ def canonical_records(session):
     return module.records(session)
 
 
-def audit_trial(path, agent, expected_turns=1, continuity_verified=False):
+def audit_trial(path, agent, expected_turns=1, continuity_verified=False, *, native=None):
     """Inspect only synthetic model/tool traces, without exporting tool arguments."""
     calls = []
     inputs = []
@@ -124,7 +124,7 @@ def audit_trial(path, agent, expected_turns=1, continuity_verified=False):
                 calls.extend({'id': part.get('id'), 'name': part.get('name'), 'args': part.get('arguments')}
                              for part in msg.get('content', []) if part.get('type') == 'toolCall')
     elif agent == 'opencode':
-        native = read_json(path/'runtime/native/usage.json') or {}
+        native = opencode_usage(path, native)
         compactions = native.get('compaction_messages')
         turn_ids = set(range(sum(native.get('user_turns', {}).values())))
         for msg in native.get('assistant_messages', []):
@@ -266,10 +266,11 @@ def read_trial(path, case, arm, attempt):
            'binary_sha256': result.get('binary_sha256'),
            'model_catalog_limits': metrics.get('model_selection', {}),
            'native_model_limits': metrics.get('registry', {}).get('model', {}).get('limit')}
+    native = None
     if result.get('agent') == 'opencode':
         row['native_transport_failure_timestamps_ms'] = [event['timestamp'] for event in metrics.get('errors', [])
                                                         if event.get('error', {}).get('type') == 'provider.transport']
-        native = read_json(path/'runtime/native/usage.json') or {}
+        native = opencode_usage(path)
         error_times = [event['timestamp'] for event in metrics.get('errors', []) if
                        event.get('error', {}).get('message') == 'UnsupportedContentType']
         primary = native.get('assistant_messages', [])
@@ -284,11 +285,12 @@ def read_trial(path, case, arm, attempt):
                 'last_assistant_age_seconds': round((stamp-max(created))/1000, 3),
                 'last_completed_before_error_age_seconds': round((stamp-max(before_error))/1000, 3) if before_error else None,
                 'outer_timed_out': result.get('timed_out', False)}
-    row.update(project_usage(path, result, metrics))
+    row.update(project_usage(path, result, metrics, native=native))
     row['failure_taxonomy'] = failure_taxonomy(result, grade, failures)
     row['length_limit_failures'] = sum(isinstance(item, dict) and 'length limit' in json.dumps(item) for item in failures)
     try:
-        row['audit'] = audit_trial(path, result['agent'], row['expected_turns'], row['continuity_verified'])
+        row['audit'] = audit_trial(path, result['agent'], row['expected_turns'], row['continuity_verified'],
+                                   native=native)
     except (OSError, ValueError, KeyError) as error:
         row['audit'] = {'trace_available': False, 'reason': str(error)}
     if row['compactions'] is None:

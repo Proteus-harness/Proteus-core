@@ -19,7 +19,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from component_runtime import (
     require_initialize, require_initialize_export, require_features,  # noqa: E402
-    PROTOCOL_VERSION,
+    advertised_export, component_manifest,
     InvocationContext,
     ProtocolError,
     require_object,
@@ -70,9 +70,7 @@ def validate_initialize(params: Any) -> str:
         if not isinstance(export["module_config"], dict):
             raise ProtocolError("initialize module_config must be an object")
         require_features(export["host_features"])
-        admitted.append({"slot": slot, "module_id": MODULE_ID,
-                         "contract_version": CONTRACTS[slot], "composition": "ordered_many",
-                         "module_features": [], "config_schema": None})
+        admitted.append(advertised_export(export))
     active_exports = admitted
     return component_id
 
@@ -230,11 +228,7 @@ def search(query: dict[str, Any], context: InvocationContext) -> list[dict[str, 
 
 def initialize(params: Any) -> dict[str, Any]:
     component_id = validate_initialize(params)
-    return {
-        "protocol_version": PROTOCOL_VERSION,
-        "component_id": component_id,
-        "exports": active_exports,
-    }
+    return component_manifest(component_id, active_exports)
 
 
 def invoke(context: InvocationContext, method: str, params: Any) -> dict[str, Any]:

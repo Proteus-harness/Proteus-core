@@ -95,7 +95,7 @@ fn catalogue(source: &Value) -> Option<&Map<String, Value>> {
         .and_then(Value::as_object)
 }
 
-// The second observation of the physical profile is ownership evidence,
+// The unmerged physical profile is ownership evidence,
 // not another document to edit. Keep no model bodies or selected aliases.
 pub(super) struct LocalSettings {
     pub(super) includes: bool,
@@ -112,7 +112,7 @@ fn valid_target(provider: Option<&str>, model: Option<&str>) -> bool {
 }
 
 impl LocalSettings {
-    pub(super) fn capture(source: &mut Value) -> Self {
+    pub(super) fn capture(source: &Value) -> Self {
         let models = source.get("models").and_then(Value::as_object);
         let providers = source.get("providers").and_then(Value::as_object);
         let catalogue = models
@@ -142,7 +142,7 @@ impl LocalSettings {
         }
         Self {
             includes: source.get("include").is_some(),
-            modes: source.get_mut("modes").map(Value::take),
+            modes: source.get("modes").cloned(),
             catalogue,
             legacy_key_shadowed,
             roles,
@@ -388,7 +388,7 @@ mod view_tests {
                 {"name": "leaf", "config": {"model": "two"}}
             ]}}}
         ]}});
-        let local = LocalSettings::capture(&mut source.clone());
+        let local = LocalSettings::capture(&source);
         let root = ModelSourceMetadata::capture_roles(&source, Some(&local));
         assert_eq!(root.roles.len(), 1);
         assert_eq!(root.roles[0].model.as_deref(), Some("one"));
@@ -397,7 +397,7 @@ mod view_tests {
         assert!(!local.roles.contains_key("leaf"));
 
         let child = selected_config_value_mut(&mut source, &["child".into()]).unwrap();
-        let local = LocalSettings::capture(&mut child.clone());
+        let local = LocalSettings::capture(child);
         let selected = ModelSourceMetadata::capture_roles(child, Some(&local));
         assert_eq!(selected.roles.len(), 1);
         assert_eq!(selected.roles[0].model.as_deref(), Some("two"));

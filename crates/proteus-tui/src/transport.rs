@@ -16,7 +16,7 @@ use proteus_contracts::app_protocol::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use tokio::{net::TcpStream, sync::mpsc, time::timeout};
+use tokio::{net::TcpStream, time::timeout};
 
 const MAX_BYTES: usize = 128 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(90);
@@ -185,28 +185,30 @@ impl Client {
         Ok(page)
     }
 
-    pub async fn events(
-        &self,
-        dir: &Path,
-        tx: &mpsc::Sender<Result<Box<AppServerEvent>>>,
-    ) -> Result<()> {
-        let mut body = timeout(READ_TIMEOUT, self.request(&route("/events", dir)?, None)).await??;
-        let mut decoder = Decoder::default();
-        // The server emits a keep-alive every 15 seconds.
-        while let Some(frame) = timeout(Duration::from_secs(45), body.frame()).await? {
-            let Ok(data) = frame?.into_data() else {
-                continue;
-            };
-            for part in data.split_inclusive(|b| *b == b'\n') {
-                if let Some(event) = decoder.push(part)? {
-                    let stop = matches!(*event, AppServerEvent::Shutdown);
-                    if tx.send(Ok(event)).await.is_err() || stop {
-                        return Ok(());
+    pub fn events<'a>(
+        &'a self,
+        dir: &'a Path,
+    ) -> impl futures_util::Stream<Item = Result<Box<AppServerEvent>>> + 'a {
+        async_stream::try_stream! {
+            let mut body = timeout(READ_TIMEOUT, self.request(&route("/events", dir)?, None)).await??;
+            let mut decoder = Decoder::default();
+            // The server emits a keep-alive every 15 seconds.
+            while let Some(frame) = timeout(Duration::from_secs(45), body.frame()).await? {
+                let Ok(data) = frame?.into_data() else {
+                    continue;
+                };
+                for part in data.split_inclusive(|b| *b == b'\n') {
+                    if let Some(event) = decoder.push(part)? {
+                        let stop = matches!(*event, AppServerEvent::Shutdown);
+                        yield event;
+                        if stop {
+                            return;
+                        }
                     }
                 }
             }
+            Err(anyhow::anyhow!("поток Core закрыт"))?;
         }
-        bail!("поток Core закрыт");
     }
 }
 

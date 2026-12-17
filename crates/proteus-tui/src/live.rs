@@ -31,10 +31,17 @@ impl Live {
         }).clone()
     }
 
-    fn end_text(&mut self, out: &Output) {
+    fn end_text(&mut self, out: &Output, completed: Option<&str>) {
         if let Some(channel) = self.channel.take() {
+            let raw = if let Some(raw) = completed {
+                // The completion event already owns the final text.
+                self.text = String::new();
+                raw
+            } else {
+                &self.text
+            };
             out.emit(&format!("session.{channel}.ended"),
-                json!({"assistantMessageID":self.step,"ordinal":self.ordinal,"text":printable(&self.text)}));
+                json!({"assistantMessageID":self.step,"ordinal":self.ordinal,"text":printable(raw)}));
             self.ordinal += 1;
             self.text.clear();
         }
@@ -53,7 +60,7 @@ impl Live {
             if offset.is_some_and(|n| n > 0) {
                 return;
             }
-            self.end_text(out);
+            self.end_text(out, None);
             let step = self.step(out, model);
             self.channel = Some(channel.to_owned());
             out.emit(
@@ -75,8 +82,7 @@ impl Live {
             out.emit(&format!("session.{channel}.delta"),
                 json!({"assistantMessageID":self.step,"ordinal":self.ordinal,"delta":printable(delta)}));
         } else {
-            self.text = text.to_owned();
-            self.end_text(out);
+            self.end_text(out, Some(text));
         }
     }
 
@@ -98,7 +104,7 @@ impl Live {
                 call,
                 parent_call_id,
             } => {
-                self.end_text(out);
+                self.end_text(out, None);
                 let step = self.step(out, model);
                 let input = history::tool_input(&call.args);
                 let id = call.id.to_string();
@@ -115,10 +121,9 @@ impl Live {
                     "session.tool.input.ended",
                     json!({"assistantMessageID":step,"id":id,"text":input.to_string()}),
                 );
-                out.emit(
-                    "session.tool.called",
-                    json!({"assistantMessageID":step,"id":id,"input":input,"executed":true}),
-                );
+                let mut body = json!({"assistantMessageID":step,"id":id,"input":null,"executed":true});
+                body["input"] = input;
+                out.emit("session.tool.called", body);
                 if let Some(parent) = parent_call_id {
                     out.emit(
                         "session.tool.progress",
@@ -130,8 +135,10 @@ impl Live {
             }
             Event::ToolFinished { result } => {
                 let step = self.step(out, model);
-                let content = json!([{"type":"text","text":printable(&result.output)}]);
-                let mut body = json!({"assistantMessageID":step,"id":result.call_id.to_string(),"content":content,"executed":true});
+                let text = printable(&result.output);
+                let mut body = json!({"assistantMessageID":step,"id":result.call_id.to_string(),
+                    "content":[{"type":"text","text":null}],"executed":true});
+                body["content"][0]["text"] = Value::String(text);
                 if let Some(parent) = self.parents.remove(&result.call_id) {
                     body["metadata"] = history::parent_metadata(&parent);
                 }
@@ -173,7 +180,7 @@ impl Live {
         if let Some(text) = message.filter(|text| !text.is_empty()) {
             self.text(out, model, "text", None, text)
         }
-        self.end_text(out);
+        self.end_text(out, None);
         if let Some(step) = self.step.take() {
             out.emit("session.step.streamed", json!({"assistantMessageID":step}));
             out.emit(

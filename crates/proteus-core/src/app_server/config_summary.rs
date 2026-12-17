@@ -357,13 +357,15 @@ mod tests {
             }
         }
         assert!(lines.next().is_none());
-        let status = server.execute_command(None, "/status").await.unwrap();
-        assert_eq!(
-            status,
-            proteus_contracts::app_protocol::commands::CommandOutput::Display {
-                text: serde_json::to_string_pretty(&server.config_summary().await).unwrap(),
-            },
-        );
+        for command in ["/status", "/model", "/mode"] {
+            let status = server.execute_command(None, command).await.unwrap();
+            assert_eq!(
+                status,
+                proteus_contracts::app_protocol::commands::CommandOutput::Display {
+                    text: serde_json::to_string_pretty(&server.config_summary().await).unwrap(),
+                },
+            );
+        }
         server.shutdown().await;
     }
 }

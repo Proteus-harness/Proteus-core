@@ -14,7 +14,7 @@ use proteus_contracts::storage::journal::{
 };
 use serde_json::{Value, json};
 
-const WORKER: &str = r#"import json, sys
+const WORKER: &str = r#"import base64, hashlib, json, sys
 log = sys.argv[1]
 init = json.loads(sys.stdin.readline())
 binding = init['params']
@@ -34,7 +34,14 @@ for line in sys.stdin:
         continue
     with open(log,'a') as output:
         output.write(req['method']+'\n')
-    result = {'result':'done'} if bad else {'result':'sessions','sessions':[]}
+    params = req['params']['params']
+    if params['operation'] == 'put_blob':
+        data = base64.b64decode(params['data_base64'], validate=True)
+        digest = hashlib.sha256(data).hexdigest()
+        assert params['expected'] == {'sha256': digest, 'bytes': len(data)}
+        result = {'result':'blob', 'blob': {'sha256': ('0'*64 if bad else digest), 'bytes': len(data)}}
+    else:
+        result = {'result':'done'} if bad else {'result':'sessions','sessions':[]}
     if mode:
         commit = req['params']['params']['commit']
         if mode == 'miss':
@@ -134,6 +141,96 @@ fn storage_response_cannot_claim_an_unrelated_operation_result() {
     let root = tempfile::tempdir().unwrap();
     let storage = service(root.path(), true);
     assert!(storage.execute_blocking(list(root.path())).is_err());
+}
+
+fn put_blob(bytes: &[u8]) -> SessionStorageRequest {
+    use crate::contracts::{SessionLocator, StorageBlobRef, StorageWriterLease};
+    use base64::Engine as _;
+    let sha256 = ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    SessionStorageRequest::PutBlob {
+        lease: StorageWriterLease {
+            session: SessionLocator {
+                session_id: crate::domain::new_session_id(),
+                key: "fixture".to_owned(),
+            },
+            token: uuid::Uuid::new_v4(),
+            generation: uuid::Uuid::new_v4(),
+        },
+        operation_id: uuid::Uuid::new_v4(),
+        data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        expected: StorageBlobRef {
+            sha256,
+            bytes: bytes.len() as u64,
+        },
+    }
+}
+
+#[tokio::test]
+async fn owned_and_borrowed_blob_requests_keep_validated_payload_and_response() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = service(root.path(), false);
+    let bytes = [0, 1, 127, 128, 255].repeat(32_769);
+    let request = put_blob(&bytes);
+    let SessionStorageRequest::PutBlob { expected, .. } = &request else {
+        unreachable!()
+    };
+    let owned = storage.execute(request.clone()).await.unwrap();
+    let borrowed = storage.execute_borrowed(&request).await.unwrap();
+    assert_eq!(owned, borrowed);
+    assert!(
+        matches!(owned, SessionStorageResponse::Blob { blob, local_path: None } if &blob == expected)
+    );
+    let mut oversized = put_blob(&[]);
+    let SessionStorageRequest::PutBlob { expected, .. } = &mut oversized else {
+        unreachable!()
+    };
+    expected.bytes = crate::contracts::SESSION_STORAGE_MAX_BLOB_BYTES + 1;
+    assert_eq!(
+        storage.execute(oversized).await.unwrap_err().to_string(),
+        "storage blob is too large",
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("requests.log")).unwrap(),
+        "execute\nexecute\n",
+    );
+}
+
+#[tokio::test]
+async fn owned_blob_request_rejects_wrong_worker_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = service(root.path(), true);
+    let error = storage.execute(put_blob(b"fixture")).await.unwrap_err();
+    assert_eq!(error.to_string(), "storage returned another blob");
+}
+
+#[test]
+fn owned_blob_encodes_the_original_string_allocation_without_changing_json() {
+    use super::encode_request;
+    use std::borrow::Cow;
+    for bytes in [vec![], [0, 1, 127, 128, 255].repeat(32_769)] {
+        let request = put_blob(&bytes);
+        let SessionStorageRequest::PutBlob { data_base64, .. } = &request else {
+            unreachable!()
+        };
+        let original = data_base64.as_ptr();
+        let expected = serde_json::to_value(&request).unwrap();
+
+        let mut owned = Cow::Owned(request);
+        let encoded =
+            encode_request(&mut owned, |request| Ok(serde_json::to_value(request)?)).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&encoded).unwrap(),
+            serde_json::to_vec(&expected).unwrap(),
+        );
+        assert_eq!(encoded["data_base64"].as_str().unwrap().as_ptr(), original);
+        assert!(
+            matches!(owned.as_ref(), SessionStorageRequest::PutBlob { data_base64,.. } if data_base64.is_empty())
+        );
+    }
 }
 
 #[tokio::test]

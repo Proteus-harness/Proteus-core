@@ -13,6 +13,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 mod inbox;
+use futures_util::StreamExt as _;
 use inbox::Item;
 use proteus_contracts::{
     app_protocol::{
@@ -28,7 +29,7 @@ use std::{
     sync::{Arc, Weak},
     time::Duration,
 };
-use tokio::sync::{Mutex, OnceCell, mpsc, oneshot};
+use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard, OnceCell, oneshot};
 
 struct State {
     config: Arc<ConfigSummary>,
@@ -46,12 +47,50 @@ struct State {
     advance: bool,
 }
 
+// A catalog scan may discover many chats it never opens. Preserve the first
+// observed seed under the same lock, but allocate execution state on demand.
+enum StateSlot {
+    Seed {
+        config: Arc<ConfigSummary>,
+        title: Option<String>,
+        at: u64,
+    },
+    Live(Box<State>),
+}
+
+struct ChatState(Mutex<StateSlot>);
+
+impl ChatState {
+    async fn lock(&self) -> MappedMutexGuard<'_, State> {
+        MutexGuard::map(self.0.lock().await, |slot| {
+            if let StateSlot::Seed { config, title, at } = slot {
+                *slot = StateSlot::Live(Box::new(State {
+                    config: config.clone(),
+                    title: title.take(),
+                    created: *at,
+                    updated: *at,
+                    active: None,
+                    outcome: None,
+                    answer: None,
+                    advance: false,
+                    transcript: Transcript::default(),
+                    pending: Pending::default(),
+                    live: Live::default(),
+                    submitted: VecDeque::new(),
+                    seen_ids: VecDeque::new(),
+                }));
+            }
+            match slot {
+                StateSlot::Live(state) => state.as_mut(),
+                StateSlot::Seed { .. } => unreachable!("execution state initialized above"),
+            }
+        })
+    }
+}
+
 fn chat_title(raw: &str) -> Option<String> {
     let first = raw.trim().lines().next()?;
-    let name = crate::text::printable(first)
-        .chars()
-        .take(110)
-        .collect::<String>();
+    let name = crate::text::printable_prefix(first, 110);
     (!name.is_empty()).then_some(name)
 }
 
@@ -161,7 +200,7 @@ impl State {
                     .apply(out, &|| catalog::selection(&self.config), &envelope.event);
                 self.transcript.apply(*envelope);
             }
-            TurnOutput { output } => self.answer = Some(output.text.clone()),
+            TurnOutput { output } => self.answer = Some(output.text),
             PendingRequestsUpdated { snapshot } if self.pending.update(out, &snapshot) => {
                 self.refresh_queue(out, &snapshot.queued_user_messages);
             }
@@ -179,8 +218,46 @@ pub struct Chat {
     dir: PathBuf,
     opened: bool,
     watching: OnceCell<tokio::task::JoinHandle<()>>,
-    state: Mutex<State>,
+    state: ChatState,
     writes: Mutex<()>,
+}
+
+pub(crate) struct SessionCard {
+    pub(crate) id: String,
+    project: String,
+    location: Value,
+    created: u64,
+    pub(crate) updated: u64,
+    busy: bool,
+    outcome: Option<&'static str>,
+    pub(crate) title: Option<String>,
+    config: Arc<ConfigSummary>,
+    usage: Option<Value>,
+}
+
+impl SessionCard {
+    pub(crate) fn render(self) -> Value {
+        let mut time = json!({"created":self.created,"updated":self.updated});
+        if self.busy {
+            time["busy"] = json!(self.updated);
+        } else if self.outcome.is_some() {
+            time["idle"] = json!(self.updated);
+        }
+        let mut info = json!({"id":null,"projectID":null,"location":null,
+            "agent":"proteus","model":null,"cost":0,"tokens":null,"time":time});
+        info["id"] = Value::String(self.id);
+        info["projectID"] = Value::String(self.project);
+        info["location"] = self.location;
+        info["model"] = catalog::selection(&self.config);
+        info["tokens"] = self.usage.unwrap_or_else(|| tokens(0, 0));
+        if let Some(title) = self.title {
+            info["title"] = Value::String(title);
+        }
+        if let Some(outcome) = self.outcome {
+            info["outcome"] = json!(outcome);
+        }
+        info
+    }
 }
 
 impl Drop for Chat {
@@ -210,21 +287,11 @@ impl Chat {
             opened,
             watching: OnceCell::new(),
             writes: Mutex::new(()),
-            state: Mutex::new(State {
+            state: ChatState(Mutex::new(StateSlot::Seed {
                 config: cfg.clone(),
                 title: summary.and_then(|v| v.preview.as_deref().and_then(chat_title)),
-                created: updated,
-                updated,
-                active: None,
-                outcome: None,
-                answer: None,
-                advance: false,
-                transcript: Transcript::default(),
-                pending: Pending::default(),
-                live: Live::default(),
-                submitted: VecDeque::new(),
-                seen_ids: VecDeque::new(),
-            }),
+                at: updated,
+            })),
         }
     }
     pub async fn ready(self: &Arc<Self>) -> Result<()> {
@@ -262,35 +329,32 @@ impl Chat {
     async fn observe(weak: Weak<Self>, api: Client, dir: PathBuf, ready: oneshot::Sender<()>) {
         let mut ready = Some(ready);
         loop {
-            let (tx, mut rx) = mpsc::channel(64);
-            let read = api.events(&dir, &tx);
-            tokio::pin!(read);
-            loop {
-                let message = tokio::select! {
-                    biased;
-                    Some(Ok(message))=rx.recv()=>message,
-                    _=&mut read=>break,
-                };
-                let Some(chat) = weak.upgrade() else { return };
-                if matches!(*message, AppServerEvent::Shutdown) {
-                    return;
-                }
-                let snapshot = matches!(*message, AppServerEvent::SessionSnapshot { .. });
-                let advance = {
-                    let mut state = chat.state.lock().await;
-                    state.apply(&chat.output, *message);
-                    std::mem::take(&mut state.advance) && state.next_held().is_some()
-                };
-                if advance {
-                    let worker = Arc::downgrade(&chat);
-                    tokio::spawn(async move {
-                        if let Some(chat) = worker.upgrade() {
-                            chat.deliver_one().await;
-                        }
-                    });
-                }
-                if snapshot && let Some(ready) = ready.take() {
-                    let _ = ready.send(());
+            {
+                let events = api.events(&dir);
+                tokio::pin!(events);
+                // Consume each decoded event before polling for EOF or an error.
+                while let Some(Ok(message)) = events.next().await {
+                    let Some(chat) = weak.upgrade() else { return };
+                    if matches!(*message, AppServerEvent::Shutdown) {
+                        return;
+                    }
+                    let snapshot = matches!(*message, AppServerEvent::SessionSnapshot { .. });
+                    let advance = {
+                        let mut state = chat.state.lock().await;
+                        state.apply(&chat.output, *message);
+                        std::mem::take(&mut state.advance) && state.next_held().is_some()
+                    };
+                    if advance {
+                        let worker = Arc::downgrade(&chat);
+                        tokio::spawn(async move {
+                            if let Some(chat) = worker.upgrade() {
+                                chat.deliver_one().await;
+                            }
+                        });
+                    }
+                    if snapshot && let Some(ready) = ready.take() {
+                        let _ = ready.send(());
+                    }
                 }
             }
             if weak.strong_count() == 0 {
@@ -322,35 +386,53 @@ impl Chat {
         result
     }
 
+    pub(crate) async fn session_card(&self) -> SessionCard {
+        let slot = self.state.0.lock().await;
+        let (config, title, created, updated, busy, outcome, usage) = match &*slot {
+            StateSlot::Seed { config, title, at } => (config, title, *at, *at, false, None, None),
+            StateSlot::Live(state) => (
+                &state.config,
+                &state.title,
+                state.created,
+                state.updated,
+                state.active.is_some(),
+                state.outcome,
+                state.live.usage.as_ref(),
+            ),
+        };
+        SessionCard {
+            id: self.output.id.clone(),
+            project: self.project.clone(),
+            location: self.output.location.clone(),
+            created,
+            updated,
+            busy,
+            outcome,
+            title: title.clone(),
+            config: config.clone(),
+            usage: usage.cloned(),
+        }
+    }
+
     pub async fn info(&self) -> Value {
-        let state = self.state.lock().await;
-        let mut time = json!({"created":state.created,"updated":state.updated});
-        if state.active.is_some() {
-            time["busy"] = json!(state.updated);
-        } else if state.outcome.is_some() {
-            time["idle"] = json!(state.updated);
-        }
-        let mut info = json!({"id":self.output.id,"projectID":self.project,"location":self.output.location,
-            "agent":"proteus","model":catalog::selection(&state.config),"cost":0,
-            "tokens":state.live.usage.clone().unwrap_or_else(||tokens(0,0)),"time":time});
-        if let Some(title) = &state.title {
-            info["title"] = json!(title)
-        }
-        if let Some(outcome) = state.outcome {
-            info["outcome"] = json!(outcome)
-        }
-        info
+        self.session_card().await.render()
     }
 
     pub async fn updated(&self) -> u64 {
-        self.state.lock().await.updated
+        match &*self.state.0.lock().await {
+            StateSlot::Seed { at, .. } => *at,
+            StateSlot::Live(state) => state.updated,
+        }
     }
 
     pub async fn running(&self) -> bool {
-        self.state.lock().await.active.is_some()
+        matches!(&*self.state.0.lock().await, StateSlot::Live(state) if state.active.is_some())
     }
     pub async fn requests(&self, kind: &str) -> Vec<Value> {
-        self.state.lock().await.pending.list(kind)
+        match &*self.state.0.lock().await {
+            StateSlot::Seed { .. } => Vec::new(),
+            StateSlot::Live(state) => state.pending.list(kind),
+        }
     }
     async fn page(&self, qs: &str, limit: usize) -> Result<Value> {
         // Snapshot only this window and release the session before HTTP.

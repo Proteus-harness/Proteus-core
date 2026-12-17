@@ -6,6 +6,7 @@ use proteus_contracts::domain::{
     ImageAttachment, MAX_IMAGE_BYTES, MAX_INPUT_IMAGES, image_mime_type,
 };
 use serde_json::{Value, json};
+use std::fmt::Write;
 
 // Same bound as ImageStore::validate_input, including expanded text files.
 const MAX_TEXT: usize = 256 * 1024;
@@ -95,10 +96,8 @@ fn parse_files(
                 .max()
                 .unwrap_or(0);
             let fence = "\x60".repeat(3.max(longest + 1));
-            extra.push_str(&format!(
-                "\n\nФайл {}\n{fence}\n{source}\n{fence}",
-                json!(name)
-            ));
+            write!(extra, "\n\nФайл {}\n{fence}\n{source}\n{fence}", json!(name))
+                .expect("writing to String cannot fail");
             ensure!(
                 text.len() + extra.len() <= MAX_TEXT,
                 "Сообщение с файлами превышает 256 КиБ"

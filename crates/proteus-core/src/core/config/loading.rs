@@ -130,7 +130,7 @@ impl AppConfig {
         }
         let mut inputs = ConfigInputs::default();
         let value = merge_config_includes(&physical, includes, |path| {
-            load_config_path_value(path, &mut BTreeSet::new(), &mut inputs)
+            load_config_path_value(path, &mut BTreeSet::new(), &mut inputs, None)
         })?;
         // Explicit JSON null has the same unselected semantics as omission.
         Ok(
@@ -205,14 +205,34 @@ impl AppConfig {
         if metadata.is_dir() && !selection.is_empty() {
             bail!("inline agent selection requires a single config file");
         }
-        let mut value = load_config_path_value(&physical, &mut BTreeSet::new(), inputs)?;
-        let local = if metadata.is_file() {
-            let mut local = load_config_value(&physical)?;
-            selected_config_value_mut(&mut local, &selection)
+        let project_local = |source: &mut Value| {
+            selected_config_value_mut(source, &selection)
                 .ok()
-                .map(super::model_settings::LocalSettings::capture)
-        } else {
-            None
+                .map(|source| super::model_settings::LocalSettings::capture(source))
+        };
+        // Take ownership evidence before merging includes so runtime and
+        // editability both refer to this same parsed source.
+        let mut captured_local = None;
+        let mut capture_local = |canonical: &Path, source: &mut Value| {
+            if metadata.is_file() && is_json_config(canonical) == is_json_config(&physical) {
+                captured_local = Some(project_local(source));
+            }
+        };
+        let mut value = load_config_path_value(
+            &physical,
+            &mut BTreeSet::new(),
+            inputs,
+            Some(&mut capture_local),
+        )?;
+        let local = match captured_local {
+            Some(local) => local,
+            // A symlink's named format can differ from the target format.
+            // Preserve the local parse and its errors for that case.
+            None if metadata.is_file() => {
+                let mut local = load_config_value(&physical)?;
+                project_local(&mut local)
+            }
+            None => None,
         };
         if let Some(edits) = edits {
             if edits.selected.is_some() {
@@ -403,10 +423,13 @@ async fn normalize_inline_configs(
     Ok(())
 }
 
+type LocalCapture<'a> = &'a mut dyn FnMut(&Path, &mut Value);
+
 fn load_config_path_value(
     path: &Path,
     stack: &mut BTreeSet<PathBuf>,
     inputs: &mut ConfigInputs,
+    local_capture: Option<LocalCapture<'_>>,
 ) -> Result<Value> {
     inputs.observe(path);
     let canonical = std::fs::canonicalize(path)
@@ -421,7 +444,10 @@ fn load_config_path_value(
     let value = if metadata.is_dir() {
         load_config_dir_value(&canonical, stack, inputs)?
     } else {
-        let local = load_config_value(&canonical)?;
+        let mut local = load_config_value(&canonical)?;
+        if let Some(capture) = local_capture {
+            capture(&canonical, &mut local);
+        }
         merge_config_file_value(&canonical, local, stack, inputs)?
     };
 
@@ -456,11 +482,11 @@ fn load_config_dir_value(
 
     let mut merged = Value::Object(Map::new());
     for file in files {
-        let value = load_config_path_value(&file, stack, inputs)?;
+        let value = load_config_path_value(&file, stack, inputs, None)?;
         merge_config_value(&mut merged, value);
     }
     if let Some(overlay) = overlay {
-        let value = load_config_path_value(&overlay, stack, inputs)?;
+        let value = load_config_path_value(&overlay, stack, inputs, None)?;
         // Builder selections replace these complete managed objects, including
         // removal of optional slots and active_provider. Other fields still merge.
         let object = merged.as_object_mut().expect("config merge is an object");
@@ -485,7 +511,7 @@ fn merge_config_file_value(
     }
 
     let mut merged = merge_config_includes(path, includes, |include| {
-        load_config_path_value(include, stack, inputs)
+        load_config_path_value(include, stack, inputs, None)
             .with_context(|| format!("failed to include config {}", include.display()))
     })?;
     merge_config_value(&mut merged, value);
@@ -602,20 +628,23 @@ pub(super) fn config_name_ref(path: &Path) -> Option<&str> {
     Some(name)
 }
 
+fn is_json_config(path: &Path) -> bool {
+    path.extension().and_then(|extension| extension.to_str()) == Some("json")
+}
+
 fn load_config_value(path: &Path) -> Result<Value> {
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read config {}", path.display()))?;
 
-    let mut value: Value = match path.extension().and_then(|extension| extension.to_str()) {
-        Some("json") => serde_json::from_str(&content)
-            .with_context(|| format!("failed to parse JSON config {}", path.display())),
-        _ => {
-            let value = toml::from_str::<toml::Value>(&content)
-                .with_context(|| format!("failed to parse TOML config {}", path.display()))?;
-            serde_json::to_value(value)
-                .with_context(|| format!("failed to normalize TOML config {}", path.display()))
-        }
-    }?;
+    let mut value: Value = if is_json_config(path) {
+        serde_json::from_str(&content)
+            .with_context(|| format!("failed to parse JSON config {}", path.display()))?
+    } else {
+        let value = toml::from_str::<toml::Value>(&content)
+            .with_context(|| format!("failed to parse TOML config {}", path.display()))?;
+        serde_json::to_value(value)
+            .with_context(|| format!("failed to normalize TOML config {}", path.display()))?
+    };
     // Check each source before merging. A parent must never mask an unsupported
     // include, and file metadata must not become part of a runtime AppConfig.
     if let Some(version) = value

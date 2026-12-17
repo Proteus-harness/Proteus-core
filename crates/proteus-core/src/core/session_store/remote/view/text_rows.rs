@@ -13,7 +13,21 @@ pub(crate) enum DisplayRows {
     Text(Vec<CompactTextRow>),
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum TranscriptRowRef<'a> {
+    Full(&'a AppTranscriptMessage),
+    Text(&'a CompactTextRow),
+}
+
 impl DisplayRows {
+    pub(super) fn visit(&self, mut visit: impl FnMut(TranscriptRowRef<'_>)) {
+        match self {
+            Self::Full(rows) => rows.iter().for_each(|row| visit(TranscriptRowRef::Full(row))),
+            Self::Text(rows) => rows.iter().for_each(|row| visit(TranscriptRowRef::Text(row))),
+        }
+    }
+
     pub(super) fn len(&self) -> usize {
         match self {
             Self::Full(rows) => rows.len(),

@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
@@ -37,7 +37,13 @@ pub fn stable(prefix: &str, value: &str) -> String {
 }
 
 pub fn event(kind: &str, data: Value, source: Option<&Output>) -> Bytes {
-    let mut payload = json!({"id":id("evt"),"created":now(),"type":kind,"data":data});
+    // Keep the existing map's wire ordering without rebuilding the owned data tree.
+    let mut payload = Value::Object(Map::from_iter([
+        ("id".into(), id("evt").into()),
+        ("created".into(), now().into()),
+        ("type".into(), kind.into()),
+        ("data".into(), data),
+    ]));
     if let Some(out) = source {
         payload["location"] = out.location.clone();
         // The native v2 store only accepts session transitions with the
@@ -72,7 +78,13 @@ impl Output {
     }
 }
 pub fn error(message: &str) -> Value {
-    json!({"type":"unknown","message":crate::text::printable(message)})
+    error_from_printable(crate::text::printable(message))
+}
+
+pub(crate) fn error_from_printable(message: String) -> Value {
+    let mut value = json!({"type":"unknown","message":null});
+    value["message"] = Value::String(message);
+    value
 }
 pub fn tokens(input: u64, output: u64) -> Value {
     json!({"input":input,"output":output,"reasoning":0,"cache":{"read":0,"write":0}})

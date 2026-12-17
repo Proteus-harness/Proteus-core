@@ -372,34 +372,19 @@ impl Bridge {
         let mut list = vec![];
         let search = query(qs, "search").unwrap_or_default().to_lowercase();
         for chat in chats {
-            let info = chat.info().await;
+            let card = chat.session_card().await;
             if search.is_empty()
-                || info["title"]
-                    .as_str()
+                || card
+                    .title
+                    .as_deref()
                     .unwrap_or_default()
                     .to_lowercase()
                     .contains(&search)
             {
-                list.push(info)
+                list.push(card);
             }
         }
-        list.sort_by_key(|row| std::cmp::Reverse(row["time"]["updated"].as_u64().unwrap_or(0)));
-        if query(qs, "order").as_deref() == Some("asc") {
-            list.reverse()
-        }
-        let take = query(qs, "limit")
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(100)
-            .clamp(1, 500);
-        let skip = query(qs, "cursor")
-            .and_then(|id| list.iter().position(|row| row["id"] == id))
-            .map_or(0, |i| i + 1);
-        // Move just this page, without copying the whole suffix or
-        // serializing the rendered session cards into a second JSON tree.
-        let next = (list.len() - skip > take).then(|| &list[skip + take - 1]["id"]);
-        let mut page = json!({"data":null,"cursor":{"previous":null,"next":next}});
-        page["data"] = Value::Array(list.drain(skip..).take(take).collect());
-        Ok(page)
+        Ok(session_page(list, qs))
     }
 
     async fn all(&self) -> Vec<Arc<Chat>> {
@@ -432,13 +417,14 @@ impl Bridge {
             }
             ("GET", ["project"]) => {
                 self.refresh(true).await?;
+                // Borrow project IDs and paths until duplicate chats have
+                // collapsed to a single project, preserving the last row.
+                let chats = self.all().await;
+                let root = json!(self.root);
                 let mut projects =
-                    std::collections::BTreeMap::from([(self.project.clone(), json!(self.root))]);
-                for chat in self.all().await {
-                    projects.insert(
-                        chat.project.clone(),
-                        chat.output.location["directory"].clone(),
-                    );
+                    std::collections::BTreeMap::from([(self.project.as_str(), &root)]);
+                for chat in &chats {
+                    projects.insert(chat.project.as_str(), &chat.output.location["directory"]);
                 }
                 Value::Array(projects.into_iter().map(|(id,path)|json!({"id":id,"canonical":path,"time":{"created":0,"updated":now(),"active":now()},"sandboxes":[]})).collect())
             }
@@ -474,7 +460,11 @@ impl Bridge {
                         .command(&self.initial, &StdioRequest::CommandCatalog { id: None })
                         .await?,
                 )?;
-                local(Value::Array(commands.into_iter().map(|c|json!({"name":c.name.trim_start_matches('/'),"description":c.description})).collect()))
+                local(Value::Array(commands.into_iter().map(|c| {
+                    let mut card = json!({"name":c.name.trim_start_matches('/'),"description":null});
+                    card["description"] = Value::String(c.description);
+                    card
+                }).collect()))
             }
             (
                 "GET",
@@ -553,6 +543,29 @@ impl Bridge {
 
 fn has_parent(qs: &str) -> bool {
     query(qs, "parentID").is_some_and(|value| !value.is_empty() && value != "null")
+}
+
+fn session_page(mut list: Vec<crate::conversation::SessionCard>, qs: &str) -> Value {
+    list.sort_by_key(|card| std::cmp::Reverse(card.updated));
+    if query(qs, "order").as_deref() == Some("asc") {
+        list.reverse();
+    }
+    let take = query(qs, "limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(100)
+        .clamp(1, 500);
+    let skip = query(qs, "cursor")
+        .and_then(|id| list.iter().position(|card| card.id == id))
+        .map_or(0, |i| i + 1);
+    let next = (list.len() - skip > take).then(|| &list[skip + take - 1].id);
+    let mut page = json!({"data":null,"cursor":{"previous":null,"next":next}});
+    page["data"] = Value::Array(
+        list.drain(skip..)
+            .take(take)
+            .map(crate::conversation::SessionCard::render)
+            .collect(),
+    );
+    page
 }
 
 #[cfg(test)]

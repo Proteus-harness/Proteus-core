@@ -54,6 +54,29 @@ class UsageReportChecks(unittest.TestCase):
                 self.assertEqual(short['observed_partial_usage']['input_tokens'], 10)
                 self.assertEqual(original, {file.name: file.read_bytes() for file in path.iterdir()})
 
+    def test_one_native_snapshot_drives_completion_and_audit(self):
+        result = {'agent': 'opencode', 'pipeline_ok': False, 'fixture_files_sha256': {},
+                  'metrics': {'settled': True, 'provider_usage': {'input_tokens': 5}}}
+        reads = []
+
+        def current(path):
+            if path.name == 'result.json':
+                return json.dumps(result)
+            if path.name == 'grading.json':
+                return '{}'
+            self.assertEqual(path.name, 'usage.json')
+            reads.append(path)
+            return json.dumps({'compaction_messages': len(reads),
+                               'assistant_messages': [{'finish': 'stop' if len(reads) == 1 else 'error'}]})
+
+        with patch.object(Path, 'is_file', return_value=True), \
+             patch.object(Path, 'read_text', autospec=True, side_effect=current), \
+             patch.object(long_report, 'json_lines', return_value=()):
+            row = long_report.read_trial(Path('trial'), 'case', 'opencode', 1)
+        self.assertEqual(reads, [Path('trial/runtime/native/usage.json')])
+        self.assertTrue(row['usage_complete'])
+        self.assertEqual(row['audit']['compactions'], 1)
+
     def test_partial_primary_is_not_promoted_and_repeat_does_not_enter_totals(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

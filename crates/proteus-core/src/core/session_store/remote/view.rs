@@ -30,7 +30,7 @@ mod text_rows;
 pub(crate) use cache::RemoteCacheSource;
 pub(crate) use prefix::PrefixIdentities;
 use startup_history::StartupHistory;
-pub(crate) use text_rows::{CompactTextRow, DisplayRows, transcript_role};
+pub(crate) use text_rows::{CompactTextRow, DisplayRows, TranscriptRowRef, transcript_role};
 
 #[cfg(test)]
 mod tests;
@@ -307,7 +307,7 @@ impl RemoteSessionStore {
     pub(crate) fn visit_cached_transcript(
         &self,
         revision: Option<&str>,
-        visit: impl FnMut(&AppTranscriptMessage),
+        visit: impl FnMut(TranscriptRowRef<'_>),
     ) -> Option<()> {
         if let Some(revision) = revision {
             return cache::NamedTranscript::read(self, revision)?.visit(visit);

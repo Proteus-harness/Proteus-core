@@ -47,6 +47,13 @@ impl ProcessInvocationError {
         &self.method
     }
 
+    pub(super) fn take_module_data(&mut self) -> Option<serde_json::Value> {
+        match &mut self.failure {
+            ProcessInvocationFailure::Module(rpc) => rpc.data.take(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn failure(&self) -> &ProcessInvocationFailure {
         &self.failure
     }

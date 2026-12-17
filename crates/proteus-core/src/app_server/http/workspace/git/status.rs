@@ -162,7 +162,9 @@ pub(crate) fn changes(root: &Path) -> Result<Changes> {
     let Some(prefix) = worktree_prefix(root)? else {
         return Ok(Changes::default());
     };
-    let mut scan = scan_with_prefix(root, &[".".to_owned()], &prefix)?;
+    let mut scan = scan_with_prefix(root, &[".".to_owned()], &prefix, |row| {
+        Some(change_row(row))
+    })?;
     let refs_revision = revision::refs(root, scan.head_oid.as_deref(), scan.branch.as_deref())?;
     // Use the same full OID for derived commit metadata and line counts.
     // An absent or incomplete status header keeps the original fallback.
@@ -200,26 +202,59 @@ pub(crate) fn changes(root: &Path) -> Result<Changes> {
     })
 }
 
-pub(super) fn scan(root: &Path, pathspecs: &[String]) -> Result<Scan> {
-    scan_with_prefix(root, pathspecs, &prefix(root)?)
+// Index and display metadata belong to a status response, not a write's
+// already parsed selection. Both projections still count every accepted row.
+pub(super) struct SelectedChange {
+    pub(super) path: String,
+    pub(super) original: Option<String>,
+    pub(super) staged: bool,
+    pub(super) untracked: bool,
 }
 
-fn scan_with_prefix(root: &Path, pathspecs: &[String], prefix: &str) -> Result<Scan> {
-    let output = read_status(root, pathspecs, true)?;
-    parse_status(output, prefix, MAX_ENTRIES, |row| {
-        Some(Change {
-            path: row.path.to_owned(),
-            original: row.original.map(str::to_owned),
-            status: combined(row.staged, row.unstaged),
-            staged: row.staged,
-            unstaged: row.unstaged,
-            added: None,
-            deleted: None,
-            revision: None,
-            index: row.index.token(),
-        })
+pub(super) fn scan_selected(
+    root: &Path,
+    pathspecs: &[String],
+    rename_only: bool,
+) -> Result<Scan<SelectedChange>> {
+    scan_with_prefix(root, pathspecs, &prefix(root)?, |row| {
+        selected_row(row, rename_only)
     })
-    .map(|(scan, _)| scan)
+}
+
+fn scan_with_prefix<T>(
+    root: &Path,
+    pathspecs: &[String],
+    prefix: &str,
+    project: impl FnMut(StatusRow<'_>) -> Option<T>,
+) -> Result<Scan<T>> {
+    let output = read_status(root, pathspecs, true)?;
+    parse_status(output, prefix, MAX_ENTRIES, project).map(|(scan, _)| scan)
+}
+
+fn selected_row(row: StatusRow<'_>, rename_only: bool) -> Option<SelectedChange> {
+    if rename_only && row.original.is_none() {
+        return None;
+    }
+    Some(SelectedChange {
+        path: row.path.to_owned(),
+        original: row.original.map(str::to_owned),
+        staged: row.staged.is_some(),
+        untracked: row.unstaged == Some(ChangeStatus::Untracked),
+    })
+}
+
+fn change_row(row: StatusRow<'_>) -> Change {
+    Change {
+        path: row.path.to_owned(),
+        original: row.original.map(str::to_owned),
+        status: combined(row.staged, row.unstaged),
+        staged: row.staged,
+        unstaged: row.unstaged,
+        added: None,
+        deleted: None,
+        revision: None,
+        index: row.index.token(),
+    }
 }
 
 fn read_status(root: &Path, pathspecs: &[String], with_branch: bool) -> Result<Output> {
@@ -445,7 +480,9 @@ mod tests {
         assert!(view.entries[0].revision.is_some());
         assert_eq!(view.entries[0].index.capacity(), 0);
 
-        let mut scan = scan(root, &[".".to_owned()])?;
+        let mut scan = scan_with_prefix(root, &[".".to_owned()], &prefix(root)?, |row| {
+            Some(change_row(row))
+        })?;
         let captured = scan
             .head_oid
             .as_deref()

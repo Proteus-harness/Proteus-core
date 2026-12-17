@@ -26,7 +26,12 @@ def known_sum(values):
     return sum(values) if values and all(type(value) is int for value in values) else None
 
 
-def usage_completion(path, result, metrics):
+def opencode_usage(path, snapshot=None):
+    """A missing file is an observed empty snapshot, not a request to read again."""
+    return snapshot if snapshot is not None else (read_json(path/'runtime/native/usage.json') or {})
+
+
+def usage_completion(path, result, metrics, *, native=None):
     if result.get('pipeline_ok') and not result.get('timed_out'):
         return True, 'The complete task pipeline settled and exported its reported usage.'
     agent = result.get('agent')
@@ -44,8 +49,7 @@ def usage_completion(path, result, metrics):
         if successful_pi_generations(outcome, result.get('expected_turns', 1)):
             return True, 'Each requested Pi run settled after a clean final generation; CLI postprocessing can still fail.'
     elif agent == 'opencode':
-        native = read_json(path/'runtime/native/usage.json') or {}
-        primary = native.get('assistant_messages', [])
+        primary = opencode_usage(path, native).get('assistant_messages', [])
         if (metrics.get('settled') and primary and primary[-1].get('finish') == 'stop'
                 and sum(msg.get('finish') == 'stop' for msg in primary) >= result.get('expected_turns', 1)
                 and not metrics.get('errors')):
@@ -53,9 +57,9 @@ def usage_completion(path, result, metrics):
     return False, 'The generation or task did not settle; recorded usage is a lower bound and can omit the active request.'
 
 
-def project_usage(path, result, metrics):
+def project_usage(path, result, metrics, *, native=None):
     """Retain reported lower bounds separately from lifecycle-complete totals."""
-    complete, reason = usage_completion(path, result, metrics)
+    complete, reason = usage_completion(path, result, metrics, native=native)
     reported = dict(metrics.get('provider_usage', {}))
     partial = metrics.get('partial_reported_usage_sums', {})
     observed = {key: value if type(value) is int else partial.get(key)

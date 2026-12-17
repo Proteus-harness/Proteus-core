@@ -148,18 +148,23 @@ class ConformanceSelection(unittest.TestCase):
                 self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
 
     def test_stock_launch_only_needs_the_packaged_worker(self):
-        for target in ("storage_launch",):
-            for flags in (["--test", target], [f"--test={target}"]):
-                with self.subTest(target=target, flags=flags):
-                    args = ["-p", "proteus-core", *flags]
-                    env = self.assert_locked_run(args, (0, 0), single="session-storage")
-                    self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
-                    self.assertNotIn("PROTEUS_TEST_REFERENCE_MODULE", env)
+        for flags in (
+            ["--test", "storage_launch"],
+            ["--test=storage_launch"],
+            ["--test=cli_dispatch", "--test=storage_launch", "--test=model_process"],
+        ):
+            with self.subTest(flags=flags):
+                args = ["-p", "proteus-core", *flags]
+                env = self.assert_locked_run(args, (0, 0), single="session-storage")
+                self.assertEqual(env["PROTEUS_TEST_SESSION_STORAGE_MODULE"], STORAGE)
+                self.assertNotIn("PROTEUS_TEST_REFERENCE_MODULE", env)
 
     def test_physical_journal_tests_also_bind_the_reference_process(self):
         for flags in (
             ["--test", "session_writer_lock", "--test", "session_ownership_slice"],
             ["--test=session_ownership_slice", "--test=session_writer_lock"],
+            ["--test=session_ownership_slice", "--test=session_writer_lock", "--test=storage_launch"],
+            ["--test=model_process", "--test", "session_writer_lock"],
             ["--test=session_writer_lock", "--test", "session_ownership_slice",
              "--offline", "--", "--nocapture"],
         ):
@@ -316,6 +321,7 @@ class ConformanceSelection(unittest.TestCase):
                 self.assert_source_only(args)
         for args, overrides in ((pair, {"PROTEUS_MODULES_SOURCE": "explicit"}),
                                 ([*pair, "--test=module_swap"], {}),
+                                ([*pair, "--test=storage_launch"], {"PROTEUS_MODULES_SOURCE": "explicit"}),
                                 ([*pair, "--lib"], {})):
             with self.subTest(args=args, overrides=overrides):
                 _, packages, reference, env = self.invoke(args, overrides)

@@ -114,8 +114,22 @@ WRAPPER
   chmod 755 "${1}"
 }
 
-write_launcher "${bin_tmp}" 'export PATH="${proteus_home}/current/bin:${proteus_home}/current:${PATH}"
-exec "${proteus_home}/current/proteus" "$@"'
+# The selected Core and any later bare-name worker must use the same release.
+# Keep external layouts and the caller's spelling of PROTEUS_HOME intact.
+write_launcher "${bin_tmp}" '_proteus_release="${proteus_home}/current"
+if [ -L "${_proteus_release}" ] &&
+    _proteus_dir=$(CDPATH= cd -P -- "${_proteus_release}" 2>/dev/null && printf "%s/" "${PWD}"); then
+  _proteus_dir=${_proteus_dir%/}
+  case "${_proteus_dir##*/}" in
+    *[!0123456789TZ-]*) ;;
+    ????????T??????Z-?*)
+      if [ "${_proteus_dir%/*}" -ef "${proteus_home}/releases" ]; then
+        _proteus_release="${proteus_home}/releases/${_proteus_dir##*/}"
+      fi ;;
+  esac
+fi
+export PATH="${_proteus_release}/bin:${_proteus_release}:${PATH}"
+exec "${_proteus_release}/proteus" "$@"'
 
 # The provider's management commands use the same atomically selected snapshot.
 write_launcher "${module_tmp}" 'exec "${proteus_home}/current/bin/proteus-model-pack-module" "$@"'
@@ -132,27 +146,17 @@ mkdir -p "${releases_dir}"
 mv "${release_tmp}" "${release_dir}"
 ln -s "releases/${release_id}" "${current_tmp}"
 
-# GNU `mv -T` and BSD `mv -h` spell the same atomic symlink replacement
-# differently. Refuse a non-atomic unlink/link fallback on unknown platforms.
-replace_current_link() {
-  if [ ! -e "${current_release}" ] && [ ! -L "${current_release}" ]; then
-    mv "${current_tmp}" "${current_release}"
-    return
-  fi
-  if mv -Tf "${current_tmp}" "${current_release}" 2>/dev/null; then
-    return
-  fi
-  if mv -h -f "${current_tmp}" "${current_release}" 2>/dev/null; then
-    return
-  fi
-  echo "Cannot atomically replace ${current_release}: mv supports neither GNU -T nor BSD -h" >&2
-  return 1
-}
-
+# Rename the link itself, even if another first install just published current.
 # Do not run a signal trap in the single command/builtin window between the
 # atomic rename and the state bit used by cleanup_install.
 trap '' HUP INT TERM
-replace_current_link
+python3 -I -S -c '
+import os, sys
+try:
+    os.replace(sys.argv[1], sys.argv[2])
+except OSError as error:
+    raise SystemExit(f"Cannot atomically replace {sys.argv[2]}: {error}")
+' "${current_tmp}" "${current_release}"
 release_published=1
 trap 'exit 129' HUP
 trap 'exit 130' INT

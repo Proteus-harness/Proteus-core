@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use anyhow::{Result, bail};
 
@@ -34,33 +37,37 @@ struct TerminalSuffix<'a> {
 
 impl CompletedMessageProgress {
     pub(super) fn new(request: &CanonicalModelRequest) -> Self {
-        Self {
-            request_ids: request.messages.iter().map(|message| message.id).collect(),
-            part_ids: request
-                .messages
-                .iter()
-                .flat_map(|message| message.parts.iter().map(|part| part.part_id))
-                .collect(),
+        let mut progress = Self {
+            request_ids: HashSet::with_capacity(request.messages.len()),
+            part_ids: HashSet::new(),
             messages: Vec::new(),
             positions: HashMap::new(),
-            call_ids: request
-                .messages
-                .iter()
-                .flat_map(|message| &message.parts)
-                .filter_map(|part| match &part.payload {
-                    ContentPart::ToolCall { call } => Some(call.id.clone()),
-                    ContentPart::ToolResult { result } => Some(result.call_id.clone()),
-                    _ => None,
-                })
-                .collect(),
+            call_ids: HashSet::new(),
             response_validation: ModelResponseValidationContext::from_request(request).into_owned(),
+        };
+        // Index all immutable request identities together before reading the stream.
+        for message in &request.messages {
+            progress.request_ids.insert(message.id);
+            for part in &message.parts {
+                progress.part_ids.insert(part.part_id);
+                let call_id = match &part.payload {
+                    ContentPart::ToolCall { call } => Some(&call.id),
+                    ContentPart::ToolResult { result } => Some(&result.call_id),
+                    _ => None,
+                };
+                if let Some(id) = call_id {
+                    progress.call_ids.insert(id.clone());
+                }
+            }
         }
+        progress
     }
 
-    pub(super) fn accept(&mut self, message: CanonicalMessage) -> Result<bool> {
-        let Some(ids) = self.check_message(&message, None)? else {
+    pub(super) fn accept(&mut self, message: Cow<'_, CanonicalMessage>) -> Result<bool> {
+        let Some(ids) = self.check_message(message.as_ref(), None)? else {
             return Ok(false);
         };
+        let message = message.into_owned();
         self.part_ids.extend(ids.parts);
         self.call_ids.extend(ids.calls);
         self.positions.insert(message.id, self.messages.len());
@@ -197,7 +204,7 @@ impl CompletedMessageProgress {
         let accepted = self.messages.len();
         let accepted_capacity = self.messages.capacity();
         for message in std::mem::take(&mut failure.completed_messages) {
-            if let Err(error) = self.accept(message) {
+            if let Err(error) = self.accept(Cow::Owned(message)) {
                 // Only the previously streamed prefix survives an invalid terminal suffix.
                 self.messages.truncate(accepted);
                 self.messages.shrink_to(accepted_capacity);

@@ -341,14 +341,14 @@ impl Model for BoundModel {
         &self,
         request: crate::contracts::ModelInputEstimateRequest,
     ) -> Result<Option<crate::contracts::ModelInputEstimate>> {
-        request.validate().map_err(anyhow::Error::msg)?;
+        let validation = request.validation_context().map_err(anyhow::Error::msg)?;
         let cancellation =
             crate::core::model_call_scope::operation_cancellation(&self.binding.scope.cancellation);
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => Err(model_cancelled()),
             _ = wait_for_deadline(self.deadline()), if self.model_timeout_ms != 0 => Err(model_timeout(self.model_timeout_ms)),
-            result = checked_estimate(self.adapter.as_ref(), request) => result,
+            result = checked_estimate(self.adapter.as_ref(), request, validation) => result,
         }
     }
 

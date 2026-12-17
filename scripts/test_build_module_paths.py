@@ -1,6 +1,7 @@
 """Caller-owned path identity at the packager command boundary; no child runs."""
 from contextlib import chdir
 import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -124,6 +125,16 @@ class BuildModulePathTests(unittest.TestCase):
             self.assertEqual(call.args[0], [sys.executable, str(self.modules / relative),
                                            '--prefix', destination])
             self.assertEqual(call.kwargs, {'cwd': self.modules, 'env': env, 'check': True})
+
+    def test_reuse_without_bundle_does_not_build_the_reference_fixture(self):
+        with patch.object(sys, 'stderr', io.StringIO()) as error, patch.object(self.builder, 'build') as build:
+            with self.assertRaises(SystemExit) as caught:
+                self.builder._main(['--no-build'])
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn('--no-build requires --bundle', error.getvalue())
+        build.assert_not_called()
+        self.builder.resolve.assert_not_called()
+        self.output.assert_not_called()
 
     def test_node_workers_require_a_bundle_before_resolving_sources(self):
         with self.assertRaisesRegex(ValueError, 'requires --bundle'):

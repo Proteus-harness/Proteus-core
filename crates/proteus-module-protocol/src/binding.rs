@@ -1,5 +1,5 @@
 use anyhow::{Result, bail};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use proteus_kernel_contracts::process_module::ProcessComponentExportRef;
 #[cfg(feature = "host")]
@@ -78,11 +78,25 @@ impl ProcessExportBinding {
 
 /// An admitted exact set of exports for one process. Only trusted host
 /// assembly supplies the table; no requested payload or manifest can change it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ProcessComponentBinding {
+#[derive(Clone, PartialEq)]
+pub struct ProcessComponentBinding(Arc<AdmittedComponent>);
+
+#[derive(PartialEq)]
+struct AdmittedComponent {
     component_id: String,
     exports: Vec<ProcessExportBinding>,
     authorities: Vec<ProcessContractAuthority>,
+}
+
+impl std::fmt::Debug for ProcessComponentBinding {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProcessComponentBinding")
+            .field("component_id", &self.0.component_id)
+            .field("exports", &self.0.exports)
+            .field("authorities", &self.0.authorities)
+            .finish()
+    }
 }
 
 impl ProcessComponentBinding {
@@ -132,19 +146,20 @@ impl ProcessComponentBinding {
             }
             admitted.push(authority);
         }
-        Ok(Self {
+        // The launcher and broker generations share this admitted snapshot.
+        Ok(Self(Arc::new(AdmittedComponent {
             component_id,
             exports,
             authorities: admitted,
-        })
+        })))
     }
 
     pub fn component_id(&self) -> &str {
-        &self.component_id
+        &self.0.component_id
     }
 
     pub fn exports(&self) -> &[ProcessExportBinding] {
-        &self.exports
+        &self.0.exports
     }
 
     /// The host-admitted metadata for each export, in binding order and
@@ -152,7 +167,9 @@ impl ProcessComponentBinding {
     pub fn admitted_exports(
         &self,
     ) -> impl Iterator<Item = (&ProcessExportBinding, ProcessContractAuthority)> {
-        self.exports.iter().zip(self.authorities.iter().copied())
+        self.exports()
+            .iter()
+            .zip(self.0.authorities.iter().copied())
     }
 
     fn resolved_export(
@@ -166,7 +183,7 @@ impl ProcessComponentBinding {
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "component {:?} has no export {}/{}",
-                    self.component_id,
+                    self.component_id(),
                     target.slot,
                     target.module_id
                 )
@@ -187,7 +204,7 @@ impl ProcessComponentBinding {
     #[cfg(feature = "host")]
     pub(crate) fn initialize(&self) -> ProcessComponentInitialize {
         ProcessComponentInitialize::new(
-            self.component_id.clone(),
+            self.component_id().to_owned(),
             self.admitted_exports()
                 .map(|(binding, authority)| binding.initialize(authority)),
         )
@@ -247,6 +264,99 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    fn inert_component(text: String) -> ProcessComponentBinding {
+        let mut config = json!({"nested": [{"z": null, "content": null, "enabled": true}]});
+        config["nested"][0]["content"] = Value::String(text);
+        ProcessComponentBinding::new(
+            "ordinary-config-fixture",
+            [
+                ProcessExportBinding::new(
+                    "context_provider",
+                    "second",
+                    PROCESS_CONTEXT_PROVIDER_CONTRACT_VERSION,
+                    config,
+                )
+                .unwrap(),
+                ProcessExportBinding::new(
+                    "context_provider",
+                    "first",
+                    PROCESS_CONTEXT_PROVIDER_CONTRACT_VERSION,
+                    json!({"budget": 42}),
+                )
+                .unwrap(),
+            ],
+            PROCESS_CONTRACT_AUTHORITIES,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn cloned_binding_keeps_order_and_independent_binding_equality() {
+        let original = inert_component("a fixture says \"да\"".into());
+        let same_values = inert_component("a fixture says \"да\"".into());
+        assert_eq!(original, same_values);
+        assert_ne!(original, inert_component("other configuration".into()));
+        let owned = original.clone();
+        let authored_order = &["second", "first"];
+        assert_eq!(
+            owned
+                .admitted_exports()
+                .map(|(export, authority)| {
+                    assert_eq!(authority.slot, "context_provider");
+                    export.module_id.as_str()
+                })
+                .collect::<Vec<_>>(),
+            authored_order
+        );
+        assert_eq!(format!("{owned:?}"), format!("{original:?}"));
+        assert!(format!("{owned:?}").starts_with(
+            "ProcessComponentBinding { component_id: \"ordinary-config-fixture\", exports: ["
+        ));
+        let export = original.exports()[0].export_ref();
+        assert_eq!(
+            owned.export(&export).unwrap(),
+            original.export(&export).unwrap()
+        );
+        drop(original);
+        assert_eq!(owned, same_values);
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn cloned_binding_has_identical_ordered_initialize_bytes() {
+        let original = inert_component("поле с \"кавычками\" и\nновой строкой".into());
+        let clone = original.clone();
+        let expected = serde_json::to_vec(&original.initialize()).unwrap();
+        assert_eq!(serde_json::to_vec(&clone.initialize()).unwrap(), expected);
+        let wire: Value = serde_json::from_slice(&expected).unwrap();
+        assert_eq!(wire["component_id"], "ordinary-config-fixture");
+        assert_eq!(wire["exports"][0]["module_id"], "second");
+        assert_eq!(wire["exports"][1]["module_id"], "first");
+        assert_eq!(wire["exports"][1]["module_config"]["budget"], 42);
+    }
+
+    #[test]
+    fn binding_clone_shares_export_and_payload_allocations() {
+        let original = inert_component("fixture Ω\n".repeat(12_288));
+        let repeated = [original.clone(), original.clone()];
+        let exports = original.exports().as_ptr();
+        let content = original.exports()[0].module_config["nested"][0]["content"]
+            .as_str()
+            .unwrap()
+            .as_ptr();
+        drop(original);
+        for clone in repeated {
+            assert_eq!(clone.exports().as_ptr(), exports);
+            assert_eq!(
+                clone.exports()[0].module_config["nested"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .as_ptr(),
+                content
+            );
+        }
+    }
 
     #[test]
     fn binding_rejects_empty_identity() {

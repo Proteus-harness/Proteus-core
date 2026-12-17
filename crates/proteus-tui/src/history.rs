@@ -1,7 +1,7 @@
 //! Keep the native store’s directional cursor contract while reading the
 //! display projection owned by Core. Rows must retain identity after a prepend.
 use crate::{
-    events::{error, stable, tokens},
+    events::{error, error_from_printable, stable, tokens},
     text::printable,
     transport::Client,
 };
@@ -174,7 +174,7 @@ fn tool(row: AppTranscriptTool, at: u64) -> Value {
     if let Some(description) = description {
         args["description"] = Value::String(description);
     }
-    let result = printable(row.result.as_deref().unwrap_or_default());
+    let output = || printable(row.result.as_deref().unwrap_or_default());
     let mut time = json!({"created":at,"ran":at});
     let mut state = match row.status.as_str() {
         "running" | "approved" | "waiting_approval" => {
@@ -182,11 +182,20 @@ fn tool(row: AppTranscriptTool, at: u64) -> Value {
         }
         "done" | "success" | "completed" => {
             time["completed"] = json!(at);
-            json!({"status":"completed","input":null,"content":[{"type":"text","text":result}]})
+            let mut state = json!({"status":"completed","input":null,"content":[{"type":"text","text":null}]});
+            state["content"][0]["text"] = Value::String(output());
+            state
         }
         _ => {
             time["completed"] = json!(at);
-            json!({"status":"error","input":null,"error":error(if result.is_empty(){&row.status}else{&result})})
+            let result = output();
+            let mut state = json!({"status":"error","input":null,"error":null});
+            state["error"] = if result.is_empty() {
+                error(&row.status)
+            } else {
+                error_from_printable(result)
+            };
+            state
         }
     };
     state["input"] = args;
@@ -215,8 +224,14 @@ fn message(
         }
         text.push_str(&format!("[Изображения: {}]", row.images.len()));
     }
+    let with_text = |mut value: Value| {
+        value["text"] = Value::String(text);
+        value
+    };
     if row.role == "user" {
-        return json!({"id":key,"type":"user","time":{"created":at},"text":text,"files":[],"agents":[]});
+        return with_text(
+            json!({"id":key,"type":"user","time":{"created":at},"text":null,"files":[],"agents":[]}),
+        );
     }
     let mut content = if let Some(call) = row.tool {
         tool(call, at)
@@ -241,7 +256,7 @@ fn message(
             json!({"created":at}),
         )
     } else {
-        json!({"type":if row.role=="reasoning"{"reasoning"}else{"text"},"text":text})
+        with_text(json!({"type":if row.role=="reasoning"{"reasoning"}else{"text"},"text":null}))
     };
     if let Some(child) = child {
         content["state"]["metadata"]["sessionID"] = json!(child);

@@ -32,8 +32,8 @@ pub(super) fn shape_request(
 pub(super) async fn checked_estimate(
     adapter: &dyn Model,
     request: crate::contracts::ModelInputEstimateRequest,
+    validation: crate::model_standard::ModelInputEstimateValidation,
 ) -> Result<Option<crate::contracts::ModelInputEstimate>> {
-    let validation = request.validation_context().map_err(anyhow::Error::msg)?;
     let result = adapter.estimate_input(request).await?;
     if let Some(estimate) = &result {
         validation

@@ -4,7 +4,7 @@ use crate::{
     domain::{ToolCall, ToolResult, new_call_id},
 };
 use anyhow::{Result, anyhow};
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 impl AgentRuntime {
     pub async fn user_commands(&self) -> Vec<(ToolUserCommand, String)> {
@@ -16,6 +16,16 @@ impl AgentRuntime {
         &self,
         name: &str,
         arguments: &str,
+        cancellation: CancellationToken,
+    ) -> Result<ToolResult> {
+        self.execute_user_command_with_args(name, Cow::Borrowed(arguments), cancellation)
+            .await
+    }
+
+    pub(crate) async fn execute_user_command_with_args(
+        &self,
+        name: &str,
+        arguments: Cow<'_, str>,
         cancellation: CancellationToken,
     ) -> Result<ToolResult> {
         let result = async {
@@ -30,7 +40,14 @@ impl AgentRuntime {
                     ToolCall::new(
                         new_call_id(),
                         tool,
-                        serde_json::json!({"arguments": arguments}),
+                        serde_json::Value::Object(
+                            [(
+                                "arguments".into(),
+                                serde_json::Value::String(arguments.into_owned()),
+                            )]
+                            .into_iter()
+                            .collect(),
+                        ),
                     ),
                     |ctx| {
                         ctx.conversation = Some(conversation);

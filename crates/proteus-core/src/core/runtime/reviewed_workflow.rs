@@ -86,7 +86,7 @@ pub(super) async fn run(
                 compactions: output.compactions.clone(),
             })
             .await?;
-        let reason = match context
+        let reviewed = match context
             .execution
             .hooks
             .apply(HookInput {
@@ -108,13 +108,17 @@ pub(super) async fn run(
             })
             .await?
         {
-            HookEvent::BeforeStop { continuation, .. } => continuation,
+            HookEvent::BeforeStop {
+                continuation,
+                history,
+                ..
+            } => continuation.map(|reason| (reason, history)),
             _ => bail!("hook changed completion review event kind"),
         };
         if context.execution.is_cancelled() {
             bail!("workflow execution canceled");
         }
-        let Some(reason) = reason else {
+        let Some((reason, next_history)) = reviewed else {
             context
                 .events
                 .emit(
@@ -141,7 +145,8 @@ pub(super) async fn run(
                 }
             }
         }
-        history = candidate_history(&output, initial_history);
+        // A validated ContinueTurn changes only the reason, not its input history.
+        history = next_history;
         continuation = Some(WorkflowContinuation {
             attempt: attempt + 1,
             reason,

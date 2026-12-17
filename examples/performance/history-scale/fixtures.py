@@ -17,11 +17,26 @@ def display_entry(seed, rows):
                 seed_compacted=seed.get("seed_compaction") is not None)
 
 
+def snapshot_rows(snapshot):
+    """Read the visible suffix and preceding row count used by every SSE reader."""
+    rows = snapshot["transcript"]
+    cursor = snapshot.get("history")
+    if not isinstance(rows, list):
+        raise ValueError("invalid HTTP snapshot transcript array")
+    if cursor is None:
+        return rows, 0  # Full-history snapshots may omit the cursor.
+    if not isinstance(cursor, dict):
+        raise ValueError("invalid HTTP snapshot history cursor")
+    before = cursor.get("before", 0)
+    if type(before) is not int or before < 0:
+        raise ValueError("invalid HTTP snapshot offset")
+    return rows, before
+
+
 def check_snapshot(snapshot, entry):
     if snapshot["session_id"] != entry["session_id"]:
         raise ValueError("HTTP snapshot resumed the wrong seeded session")
-    transcript = snapshot["transcript"]
-    before = (snapshot.get("history") or {}).get("before", 0)
+    transcript, before = snapshot_rows(snapshot)
     compacted = entry.get("seed_compacted", False)
     if before + len(transcript) != entry["rows"] + int(compacted):
         raise ValueError("HTTP history cursor + visible rows does not match seeded count")

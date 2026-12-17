@@ -39,6 +39,27 @@ async fn profile_schema_version_is_checked_per_file_before_merge() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn profile_load_keeps_symlink_format_and_include_error_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("profile.toml");
+    let alias = dir.path().join("profile.json");
+    let same_format = dir.path().join("alias.toml");
+    std::os::unix::fs::symlink(&root, &alias).unwrap();
+    std::os::unix::fs::symlink(&root, &same_format).unwrap();
+
+    std::fs::write(&root, "include = 'missing.toml'\n").unwrap();
+    let error = AppConfig::load(Some(&alias)).await.unwrap_err();
+    assert!(format!("{error:#}").contains("failed to include config"));
+
+    std::fs::write(&root, "[permissions]\nmode = 'plan'\n").unwrap();
+    let config = AppConfig::load(Some(&same_format)).await.unwrap();
+    assert_eq!(config.permissions.mode, PermissionMode::Plan);
+    let error = AppConfig::load(Some(&alias)).await.unwrap_err();
+    assert!(format!("{error:#}").contains("failed to parse JSON config"));
+}
+
 #[test]
 fn process_environment_config_is_flat_and_defaults_to_empty() {
     let server = serde_json::from_value::<ConfiguredMcpServerConfig>(serde_json::json!({

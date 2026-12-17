@@ -147,24 +147,23 @@ def main(args):
     targets = core_targets(scope) if core_only else {}
     selected_tests = targets.get("--test", ())
     selected_test = selected_tests[0] if len(selected_tests) == 1 else None
-    storage_tests = {"session_ownership_slice", "session_writer_lock", "storage_launch"}
-    storage_pair = (
-        len(selected_tests) == 2 and storage_tests.issuperset(selected_tests)
-        and "PROTEUS_TEST_MODULE_BINARIES" not in env
-    )
     prepare_fixtures = core and selected_test != "cli_dispatch"
+    runtime_tests = set(selected_tests)
     if not overrides:
-        if selected_tests and set(selected_tests) <= {"cli_dispatch", "model_process"}:
-            # These targets use Cargo's own CLI or their source-controlled Python model.
-            prepare_fixtures = False
-        elif compile_only(scope, full=full, selected_test=selected_test):
+        # Cargo's CLI and the Python model add no workers to a storage run.
+        runtime_tests -= {"cli_dispatch", "model_process"}
+        if (selected_tests and not runtime_tests) or compile_only(scope, full=full, selected_test=selected_test):
             prepare_fixtures = False
     if selected_test == "capability_environment" and not overrides:
         # Its isolated HOME scenarios launch only the skill-pack process.
         add_inventory(env, build_packages(env=env, package="skill-pack"))
     elif prepare_fixtures:
         inventory_tests = {"config_profiles", "capability_environment", "module_swap"}
-        if storage_pair:
+        storage_tests = {"session_ownership_slice", "session_writer_lock", "storage_launch"}
+        # Preserve explicit fixture bindings, including the original storage-pair rule.
+        if runtime_tests and runtime_tests <= storage_tests and (
+            not overrides or (len(runtime_tests) == 2 and "PROTEUS_TEST_MODULE_BINARIES" not in env)
+        ):
             needs_inventory = False
         elif selected_test and selected_test.isidentifier():
             # A proven literal target owns the choice, not its flag spelling
@@ -197,7 +196,7 @@ def main(args):
             if not path.is_file():
                 raise SystemExit(f"Missing process fixture: {path}")
             env["PROTEUS_TEST_REFERENCE_MODULE"] = str(path)
-        elif selected_test != "storage_launch":
+        elif runtime_tests != {"storage_launch"}:
             env["PROTEUS_TEST_REFERENCE_MODULE"] = build(env=env, modules=source)
             if source is not None:
                 check_pin(source, pin)

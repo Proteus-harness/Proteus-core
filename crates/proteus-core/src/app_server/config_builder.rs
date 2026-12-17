@@ -28,7 +28,8 @@ use serde_json::Value;
 
 use crate::{
     core::{AppConfig, AssemblyPlan, ModuleTopology, ModulesConfig, json_child},
-    domain::{ModuleConfigSchema, PermissionMode},
+    domain::PermissionMode,
+    process_adapters::ComponentConfigSchemas,
     tool_diagnostics::missing_enabled_tool_message,
 };
 
@@ -302,7 +303,7 @@ impl AppServerHandle {
 
 fn attach_config_schemas(
     snapshot: &mut ConfigBuilderSnapshot,
-    schemas: BTreeMap<(String, String), ModuleConfigSchema>,
+    mut schemas: ComponentConfigSchemas,
 ) {
     let module_schemas = snapshot
         .slots
@@ -316,25 +317,22 @@ fn attach_config_schemas(
         .iter_mut()
         .flat_map(|plugin| &mut plugin.exports)
         .map(|export| (&*export.slot, &*export.id, &mut export.config_schema));
-    // Preserve the discovery map's key ordering. Response rows can repeat a
-    // key, so only its last reader takes ownership of the schema.
-    let mut sources = schemas
-        .into_iter()
-        .map(|(key, schema)| (key, schema, None))
-        .collect::<Vec<_>>();
+    // The catalogue and handshake already guarantee unique source keys.
+    // Response rows can share a key; only the last reader takes ownership.
+    schemas.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    let mut readers = (0..schemas.len()).map(|_| None).collect::<Vec<_>>();
     for (slot, id, target) in module_schemas.chain(plugin_schemas) {
-        let Ok(index) = sources.binary_search_by(|((source_slot, source_id), _, _)| {
+        let Ok(index) = schemas.binary_search_by(|((source_slot, source_id), _)| {
             (source_slot.as_str(), source_id.as_str()).cmp(&(slot, id))
         }) else {
             *target = None;
             continue;
         };
-        let (_, schema, last) = &mut sources[index];
-        if let Some(previous) = last.replace(target) {
-            *previous = Some(schema.clone());
+        if let Some(previous) = readers[index].replace(target) {
+            *previous = Some(schemas[index].1.clone());
         }
     }
-    for (_, schema, target) in sources {
+    for ((_, schema), target) in schemas.into_iter().zip(readers) {
         if let Some(target) = target {
             *target = Some(schema);
         }

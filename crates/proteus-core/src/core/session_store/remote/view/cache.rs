@@ -506,11 +506,11 @@ pub(super) fn load_transcript(store: &RemoteSessionStore) -> Option<Vec<AppTrans
 
 pub(super) fn visit_transcript(
     store: &RemoteSessionStore,
-    mut visit: impl FnMut(&AppTranscriptMessage),
+    mut visit: impl FnMut(TranscriptRowRef<'_>),
 ) -> Option<()> {
     project_transcript(store, |section| {
         section.visit_full(store, |row: AppTranscriptMessage| {
-            visit(&row);
+            visit(TranscriptRowRef::Full(&row));
             Some(())
         })
     })
@@ -554,17 +554,10 @@ impl<'a> NamedTranscript<'a> {
         }
     }
 
-    pub(super) fn visit(self, mut visit: impl FnMut(&AppTranscriptMessage)) -> Option<()> {
+    pub(super) fn visit(self, mut visit: impl FnMut(TranscriptRowRef<'_>)) -> Option<()> {
         match self {
-            Self::Pending(pending) => match &pending.rows {
-                DisplayRows::Full(rows) => rows.iter().for_each(visit),
-                DisplayRows::Text(rows) => {
-                    for row in rows {
-                        visit(&row.clone().into_full());
-                    }
-                }
-            },
-            Self::Saved(saved) => saved.visit(visit)?,
+            Self::Pending(pending) => pending.rows.visit(visit),
+            Self::Saved(saved) => saved.visit(|row| visit(TranscriptRowRef::Full(row)))?,
         }
         Some(())
     }

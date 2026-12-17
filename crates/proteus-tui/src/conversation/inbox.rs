@@ -34,12 +34,45 @@ impl Delivery {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Submission {
+    Prompt,
+    Command,
+    QueuedItem,
+}
+
+impl Submission {
+    fn reply(self, inbox: &Value) -> Value {
+        match self {
+            Self::Prompt => json!({"data":inbox}),
+            Self::Command | Self::QueuedItem => Value::Null,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Item {
     pub(super) inbox: Value,
     command: Option<String>,
     delivery: Delivery,
     bytes: usize,
+}
+
+/// Charge the existing compact JSON representation without retaining it.
+fn compact_json_len(value: &Value) -> usize {
+    use std::fmt::{self, Write as _};
+
+    #[derive(Default)]
+    struct Count(usize);
+    impl fmt::Write for Count {
+        fn write_str(&mut self, chunk: &str) -> fmt::Result {
+            self.0 += chunk.len();
+            Ok(())
+        }
+    }
+    let mut count = Count::default();
+    write!(&mut count, "{value}").expect("Value must format as compact JSON");
+    count.0
 }
 
 impl Item {
@@ -99,7 +132,7 @@ impl Item {
             !text.trim().is_empty() || !images.is_empty(),
             "Введите сообщение"
         );
-        let bytes = title.len() + files.to_string().len();
+        let bytes = title.len() + compact_json_len(&files);
         let inbox = json!({"id":key,"sessionID":session,"type":"user","time":{"created":now()},
             "delivery":delivery.name(),"payload":{"text":title,"files":files,"agents":[]}});
         Ok((
@@ -244,19 +277,19 @@ impl Chat {
         let (item, text, images) = Item::prepare(input, command, &self.output.id)?;
         let mut state = self.state.lock().await;
         state.validate(&item)?;
-        let response = if item.delivery == Delivery::Held {
-            let response = item.inbox.clone();
+        let submission = if command {
+            Submission::Command
+        } else {
+            Submission::Prompt
+        };
+        if item.delivery == Delivery::Held {
+            let reply = submission.reply(&item.inbox);
             state.enqueue(&self.output, item);
-            response
+            Ok(reply)
         } else {
             drop(state);
-            self.send_item(item, text, images, false).await?
-        };
-        Ok(if command {
-            Value::Null
-        } else {
-            json!({"data":response})
-        })
+            self.send_item(item, text, images, submission).await
+        }
     }
 
     async fn send_item(
@@ -264,8 +297,9 @@ impl Chat {
         mut item: Item,
         mut text: String,
         images: Vec<ImageAttachment>,
-        existing: bool,
+        submission: Submission,
     ) -> Result<Value> {
+        let existing = matches!(submission, Submission::QueuedItem);
         let run = id("run");
         let key = item.inbox["id"].as_str().unwrap().to_owned();
         let mut display = None;
@@ -354,11 +388,11 @@ impl Chat {
             if item.command.is_none() {
                 prior.command = None;
             }
-            prior.inbox.clone()
+            Value::Null
         } else {
             item.delivery = delivery;
             item.inbox["delivery"] = json!(delivery.name());
-            let response = item.inbox.clone();
+            let response = submission.reply(&item.inbox);
             state.enqueue(out, item);
             response
         };
@@ -407,7 +441,8 @@ impl Chat {
             let next = item.clone();
             drop(state);
             let (text, images) = next.payload()?;
-            self.send_item(next, text, images, true).await?;
+            self.send_item(next, text, images, Submission::QueuedItem)
+                .await?;
             return Ok(());
         }
         ensure!(
@@ -525,6 +560,186 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn dormant_catalog_reads_and_promotion_keep_same_card() {
+        use super::super::StateSlot;
+        use std::mem::size_of;
+        let chat = chat();
+        assert!(size_of::<StateSlot>() < size_of::<State>());
+        assert!(matches!(
+            &*chat.state.0.lock().await,
+            StateSlot::Seed { .. }
+        ));
+        // Catalog reads never allocate execution state or open the fixture.
+        let cold = chat.info().await;
+        assert_eq!(cold["time"]["updated"], chat.updated().await);
+        assert!(!chat.running().await);
+        assert!(chat.requests("form").await.is_empty());
+        assert!(chat.requests("permission").await.is_empty());
+        assert!(matches!(
+            &*chat.state.0.lock().await,
+            StateSlot::Seed { .. }
+        ));
+        let read_address = || async { (&*chat.state.lock().await as *const State) as usize };
+        let (first, second) = tokio::join!(read_address(), read_address());
+        assert_eq!(first, second);
+        assert!(matches!(&*chat.state.0.lock().await, StateSlot::Live(_)));
+        assert_eq!(
+            serde_json::to_vec(&cold).unwrap(),
+            serde_json::to_vec(&chat.info().await).unwrap()
+        );
+        assert!(!chat.running().await);
+        eprintln!(
+            "state sizes: eager={} slot={} chat={}",
+            size_of::<State>(),
+            size_of::<StateSlot>(),
+            size_of::<Chat>()
+        );
+    }
+
+    #[tokio::test]
+    async fn finite_sse_streams_deliver_queued_events_and_shutdown_in_order() {
+        use proteus_contracts::app_protocol::{AppSessionSnapshot, StdioOutput};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let snapshot = AppSessionSnapshot {
+            session_id: "00000000-0000-0000-0000-000000000102".parse().unwrap(),
+            stream_id: "fixture".into(),
+            seq: 0,
+            root_thread_id: None,
+            transcript: vec![],
+            history: None,
+            execution: Default::default(),
+        };
+        let wire = |event| {
+            format!(
+                "data: {}\n\n",
+                serde_json::to_string(&StdioOutput::Event {
+                    event: Box::new(event)
+                })
+                .unwrap()
+            )
+        };
+        let submitted = |text: &str| AppServerEvent::UserMessageSubmitted {
+            text: text.into(),
+            images: vec![],
+        };
+        let first = wire(submitted("retained across EOF"));
+        let last = format!(
+            "{}{}{}",
+            wire(AppServerEvent::SessionSnapshot {
+                snapshot: Box::new(snapshot)
+            }),
+            wire(AppServerEvent::Shutdown),
+            wire(submitted("ignored after shutdown"))
+        );
+        let config = serde_json::to_string(&ConfigSummary::default()).unwrap();
+        let server = tokio::spawn(async move {
+            for (path, body) in [
+                ("/config/local", config),
+                ("/events", first),
+                ("/events", last),
+            ] {
+                let (mut stream, _) = socket.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buf.windows(4).any(|x| x == b"\r\n\r\n") {
+                    let len = stream.read(&mut chunk).await.unwrap();
+                    assert!(len > 0 && buf.len() + len <= 4096);
+                    buf.extend_from_slice(&chunk[..len]);
+                }
+                let line = std::str::from_utf8(buf.split(|b| *b == b'\n').next().unwrap()).unwrap();
+                assert_eq!(
+                    line.split_ascii_whitespace()
+                        .nth(1)
+                        .unwrap()
+                        .split('?')
+                        .next()
+                        .unwrap(),
+                    path
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let chat = Arc::new(Chat::new(
+            Client::new(address, "fixture".into()),
+            "synthetic".into(),
+            Output {
+                children: Default::default(),
+                id: "ses_finite".into(),
+                location: json!({}),
+                tx: broadcast::channel(32).0,
+                sequence: Default::default(),
+            },
+            "project",
+            &Arc::new(ConfigSummary::default()),
+            None,
+            true,
+        ));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            chat.ready().await.unwrap();
+            server.await.unwrap();
+            while !chat.watching.get().unwrap().is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("finite stream must deliver the snapshot and then stop");
+        assert_eq!(chat.info().await["title"], "retained across EOF");
+        assert!(chat.state.lock().await.transcript.rows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_card_keeps_model_and_usage_from_its_snapshot() {
+        use proteus_contracts::app_protocol::config::ConfigModel;
+        let chat = chat();
+        let dormant = chat.session_card().await;
+        let mut cfg = ConfigSummary {
+            model: Some(ConfigModel {
+                provider: "fixture".into(),
+                name: "old model".into(),
+                ..Default::default()
+            }),
+            config_path: Some("not present in frontend card".into()),
+            ..Default::default()
+        };
+        cfg.reasoning.effort = Some("future-effort".into());
+        {
+            let mut state = chat.state.lock().await;
+            state.config = Arc::new(cfg);
+            state.live.usage = Some(Value::Null);
+        }
+        let live = chat.session_card().await;
+        {
+            let mut state = chat.state.lock().await;
+            state.config = Arc::new(ConfigSummary::default());
+            state.live.usage = Some(json!({"input":99}));
+        }
+        let old = dormant.render();
+        let captured = live.render();
+        assert_eq!(old["tokens"]["input"], 0);
+        assert!(old["model"].is_null());
+        assert_eq!(
+            captured["model"],
+            json!({"providerID":"fixture","id":"old model","variant":"future-effort"})
+        );
+        assert!(captured["tokens"].is_null());
+        assert!(
+            !captured
+                .to_string()
+                .contains("not present in frontend card")
+        );
+        assert_eq!(chat.info().await["tokens"], json!({"input":99}));
+    }
+
     fn test_item(id: &str) -> Item {
         Item::prepare(
             &json!({"id":id,"text":"повтор","delivery":"queue"}),
@@ -533,6 +748,120 @@ mod tests {
         )
         .unwrap()
         .0
+    }
+
+    #[tokio::test]
+    async fn held_routes_preserve_compact_attachment_weight_and_echoes() {
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let chat = chat();
+        let mut events = chat.output.tx.subscribe();
+        let text = "Привет 🧪";
+        let mention = json!({"start":0.0,"end":4.0,"text":"«я»"});
+        let files = json!([
+            {"uri":"data:text/plain,a%20b%2Bc","name":"ёлка \"a\".txt",
+                "description":"описание\\путь","mention":mention},
+            {"uri":format!("data:image/png;base64,{PNG}"),"name":"clipboard"},
+        ]);
+        let expected = json!([
+            {"source":{"type":"inline"},"name":"ёлка \"a\".txt",
+                "description":"описание\\путь","mention":mention,"mime":"text/plain","data":"YSBiK2M="},
+            {"source":{"type":"inline"},"name":"clipboard","mime":"image/png","data":PNG},
+        ]);
+        let prompt = json!({"id":"msg_weight_prompt","delivery":"queue","text":text,"files":files});
+        let response = chat
+            .route("POST", &["prompt"], "", prompt.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response["data"]["payload"]["text"], text);
+        assert_eq!(
+            response["data"]["payload"]["files"].to_string(),
+            expected.to_string()
+        );
+        let command = json!({"id":"msg_weight_command","delivery":"queue",
+            "name":"/synthetic","text":"привет  ","files":files});
+        let response = chat.route("POST", &["command"], "", command).await.unwrap();
+        assert_eq!(response, Some(Value::Null));
+        assert!(!chat.running().await);
+        {
+            let state = chat.state.lock().await;
+            assert_eq!(state.submitted.len(), 2);
+            for (i, title) in [text, "/synthetic привет"].into_iter().enumerate() {
+                let item = &state.submitted[i];
+                assert_eq!(item.inbox["payload"]["text"], title);
+                assert_eq!(
+                    item.inbox["payload"]["files"].to_string(),
+                    expected.to_string()
+                );
+                assert_eq!(item.bytes, title.len() + expected.to_string().len());
+                let frame = events.try_recv().unwrap();
+                let event: Value =
+                    serde_json::from_slice(frame.strip_prefix(b"data: ").unwrap()).unwrap();
+                assert_eq!(event["type"], "session.inbox.enqueued");
+                assert_eq!(event["data"]["item"]["payload"], item.inbox["payload"]);
+                assert_eq!(event["data"]["inboxID"], item.inbox["id"]);
+            }
+        }
+        let duplicate = chat
+            .route("POST", &["prompt"], "", prompt)
+            .await
+            .unwrap_err();
+        assert_eq!(duplicate.to_string(), "Сообщение уже принято");
+        let malformed = json!({"id":"msg_bad","delivery":"queue","text":text,
+            "files":[{"uri":"data:,one"},{"uri":"data:text/plain;base64,!"}]});
+        let error = chat
+            .route("POST", &["prompt"], "", malformed)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Некорректное вложение base64");
+        assert_eq!(chat.state.lock().await.submitted.len(), 2);
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn held_aggregate_cap_counts_exact_normalized_bytes_and_keeps_duplicate_precedence() {
+        const CAP: usize = 16 * 1024 * 1024;
+        let input = json!({"id":"msg_cap","text":"тест","delivery":"queue",
+            "files":[{"uri":"data:,a","name":"ё.txt"}]});
+        let expected = json!([{"source":{"type":"inline"},"name":"ё.txt",
+            "mime":"text/plain","data":"YQ=="}]);
+        let charge = "тест".len() + expected.to_string().len();
+        for (headroom, accepted) in [(charge + 1, true), (charge, true), (charge - 1, false)] {
+            let chat = chat();
+            {
+                let mut state = chat.state.lock().await;
+                let mut prior = test_item("msg_existing");
+                // Threshold arithmetic only. No large payload or network call.
+                prior.bytes = CAP - headroom;
+                state.enqueue(&chat.output, prior);
+            }
+            let result = chat.route("POST", &["prompt"], "", input.clone()).await;
+            if accepted {
+                assert!(result.is_ok());
+                assert_eq!(chat.state.lock().await.submitted[1].bytes, charge);
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "Очередь заполнена. Отправьте или удалите ожидающие сообщения."
+                );
+                assert_eq!(chat.state.lock().await.submitted.len(), 1);
+                let mut duplicate = input.clone();
+                duplicate["id"] = json!("msg_existing");
+                let error = chat
+                    .route("POST", &["prompt"], "", duplicate)
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.to_string(), "Сообщение уже принято");
+            }
+        }
+        let chat = chat();
+        for n in 0..=32 {
+            let tiny = json!({"id":format!("msg_tiny_{n}"),"delivery":"queue","text":"x"});
+            let result = chat.route("POST", &["prompt"], "", tiny).await;
+            assert_eq!(result.is_ok(), n < 32);
+        }
+        assert_eq!(chat.state.lock().await.submitted.len(), 32);
+        assert!(!chat.running().await);
     }
 
     #[tokio::test]

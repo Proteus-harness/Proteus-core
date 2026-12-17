@@ -5,7 +5,7 @@ use super::{
 };
 use crate::model_standard::ModelFailure;
 use futures_util::{FutureExt, StreamExt};
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 // This stream accepts each completed message once, and validates/reconciles
 // the terminal response against those same immutable completed messages.
@@ -94,7 +94,7 @@ pub(super) fn bound_recording_stream(
                     return;
                 }
                 ModelStreamEvent::MessageCompleted { message } => {
-                    match progress.accept(message.clone()) {
+                    match progress.accept(Cow::Borrowed(&message)) {
                         Ok(true) => {
                             let event = ModelStreamEvent::MessageCompleted { message };
                             recorder.model_stream_event_recorded(exchange_id, &event).await?;

@@ -5,7 +5,8 @@ use hyper::StatusCode;
 use serde::{Serializer, ser::SerializeSeq};
 
 use crate::core::{
-    SessionStore, canonicalize_session_dir_path, config_store_root, list_display_session_summaries,
+    SessionStore, TranscriptRowRef, canonicalize_session_dir_path, config_store_root,
+    list_display_session_summaries,
 };
 
 use super::{
@@ -214,13 +215,13 @@ fn cached_history_body(
     let mut error = None;
     // Encode as pages are decoded, but make no bytes observable until all
     // pages and the final source identity check have succeeded.
-    let mut encode = |row: &AppTranscriptMessage| {
+    let mut encode = |row: TranscriptRowRef<'_>| {
         if error.is_none() {
-            error = seq.serialize_element(row).err();
+            error = seq.serialize_element(&row).err();
         }
     };
     store.visit_cached_transcript(revision, &mut encode)?;
-    tail.iter().for_each(encode);
+    tail.iter().for_each(|row| encode(TranscriptRowRef::Full(row)));
     Some(match error {
         Some(error) => Err(error),
         None => seq.end().map(|()| body),

@@ -57,6 +57,25 @@ class ScopeScanTests(unittest.TestCase):
         self.assertIsNone(peak(marks + [marks[1]], inside)["window"])
         self.assertIsNone(peak(marks, scan(4, 210, 20, 150)))
 
+    def test_first_equal_peak_wins_and_guarded_border_is_inclusive(self):
+        marks = [marker("begin", 100), marker("end", 200)]
+        rows = [scan(91, 120, 5, 500), scan(4, 194, 5, 500),
+                scan(15, 194, 6, 900), scan(5, 150, 1, 500)]
+        scope, = spans(marks, rows)["scopes"]
+        self.assertEqual((scope["contained"], scope["boundary"]), (3, 1))
+        self.assertEqual(scope["peak"]["sequence"], 91)
+        scope, = spans(marks, rows[1:])["scopes"]
+        self.assertEqual(scope["peak"]["sequence"], 4)
+
+    def test_late_ambiguous_mark_never_names_an_earlier_window(self):
+        marks = [marker("begin", 100), marker("sample", 120, name="early"),
+                 marker("sample", 180, name="late"), marker("end", 220)]
+        rows = [scan(4, 130, 5, 500)]
+        scope, = spans(marks, rows)["scopes"]
+        self.assertEqual(scope["peak"]["window"], dict(after="early", before="late"))
+        scope, = spans(marks + [marker("sample", 180, name="duplicate")], rows)["scopes"]
+        self.assertIsNone(scope["peak"]["window"])
+
     def test_single_pass_keeps_the_original_stream_and_only_cold_scan_metadata(self):
         from trace_scope import capture_cold_scans
         row = dict(type="sample", phase="first_resident_idle", sequence=3, wall_time_ns=10000,

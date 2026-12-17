@@ -72,19 +72,23 @@ pub(super) fn validate_material<'a>(
     });
     let mut original_users = HashSet::new();
     let user_derivations = !output.user_message_replacements.is_empty();
+    let mut original_part_count = 0;
     for message in original {
+        if !output.changed {
+            original_part_count += message.parts.len();
+        }
         // Match the previous first-message/last-part lookup behavior even for
         // malformed source material; output identities are still unique.
         // A retained part may have moved to a different message.
         for part in &message.parts {
             if !sparse || output_part_ids.contains(&part.part_id) {
-                original_parts.insert(part.part_id, part);
+                original_parts.insert(&part.part_id, part);
             }
         }
         if sparse && !output_ids.contains(&message.id) {
             continue;
         }
-        original_messages.entry(message.id).or_insert(message);
+        original_messages.entry(&message.id).or_insert(message);
         if user_derivations
             && message.role == MessageRole::User
             && !message.parts.is_empty()
@@ -101,12 +105,7 @@ pub(super) fn validate_material<'a>(
     // including their first-message/last-part error precedence.
     if !output.changed
         && original_messages.len() == output.messages.len()
-        && original_parts.len()
-            == output
-                .messages
-                .iter()
-                .map(|message| message.parts.len())
-                .sum::<usize>()
+        && original_parts.len() == original_part_count
     {
         return Ok(());
     }

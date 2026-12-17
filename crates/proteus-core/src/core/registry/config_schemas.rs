@@ -1,10 +1,10 @@
 //! Read-only configuration discovery, independent of behavior slot dispatch.
-use crate::domain::ModuleConfigSchema;
-use std::{collections::BTreeMap, sync::Arc};
+use crate::process_adapters::ComponentConfigSchemas;
+use std::sync::Arc;
 
 #[derive(Default)]
 pub(crate) struct ConfigSchemas {
-    pub schemas: BTreeMap<(String, String), ModuleConfigSchema>,
+    pub schemas: ComponentConfigSchemas,
     pub errors: Vec<String>,
 }
 
@@ -39,7 +39,7 @@ impl super::RuntimeRegistry {
         {
             Ok(result) => result,
             Err(error) => ConfigSchemas {
-                schemas: BTreeMap::new(),
+                schemas: Vec::new(),
                 errors: vec![format!("Не удалось прочитать описание настроек: {error}")],
             },
         }

@@ -51,7 +51,7 @@ pub(crate) enum CatalogRead {
 pub struct ProcessModel {
     client: Arc<ProcessExportClient>,
     adapter_id: String,
-    descriptions: StdMutex<BTreeMap<(String, String), ProcessModelDescriptor>>,
+    descriptions: StdMutex<BTreeMap<String, BTreeMap<String, ProcessModelDescriptor>>>,
     stream: bool,
 }
 
@@ -70,25 +70,22 @@ impl ProcessModel {
             cwd,
             timeout_ms,
         )?);
+        let request = crate::contracts::ProcessModelDescribeRequest { model };
         let descriptor: ProcessModelDescriptor = client
             .with_timeout_cap(MODEL_METADATA_BUDGET)
-            .invoke_bootstrap(
-                PROCESS_MODEL_DESCRIBE_METHOD,
-                &crate::contracts::ProcessModelDescribeRequest {
-                    model: model.clone(),
-                },
-            )?;
+            .invoke_bootstrap(PROCESS_MODEL_DESCRIBE_METHOD, &request)?;
         crate::contracts::validate_model_session_options(&descriptor.session_options)?;
         if descriptor.adapter_id.trim().is_empty() {
             client.reset();
             bail!("model describe returned an empty adapter_id");
         }
+        let model = request.model;
         Ok(Self {
             client,
             adapter_id: descriptor.adapter_id.clone(),
             descriptions: StdMutex::new(BTreeMap::from([(
-                (model.provider, model.model),
-                descriptor,
+                model.provider,
+                BTreeMap::from([(model.model, descriptor)]),
             )])),
             stream,
         })
@@ -99,28 +96,35 @@ impl ProcessModel {
         model: &ModelRef,
         select: impl FnOnce(&ProcessModelDescriptor) -> T,
     ) -> Result<T> {
-        let key = (model.provider.clone(), model.model.clone());
-        if let Some(descriptor) = self.descriptions.lock().unwrap().get(&key) {
+        if let Some(descriptor) = self
+            .descriptions
+            .lock()
+            .unwrap()
+            .get(model.provider.as_str())
+            .and_then(|provider| provider.get(model.model.as_str()))
+        {
             return Ok(select(descriptor));
         }
         // Never hold the cache lock across a broker call: another export of the
         // same component can be the active parent of this callback-free probe.
+        let request = crate::contracts::ProcessModelDescribeRequest { model: model.clone() };
         let descriptor: ProcessModelDescriptor = self
             .client
             .with_timeout_cap(MODEL_METADATA_BUDGET)
-            .invoke_blocking(
-                PROCESS_MODEL_DESCRIBE_METHOD,
-                &crate::contracts::ProcessModelDescribeRequest {
-                    model: model.clone(),
-                },
-            )?;
+            .invoke_blocking(PROCESS_MODEL_DESCRIBE_METHOD, &request)?;
         crate::contracts::validate_model_session_options(&descriptor.session_options)?;
         if descriptor.adapter_id != self.adapter_id {
             self.client.reset();
             bail!("model describe changed adapter_id for the same export");
         }
         let selected = select(&descriptor);
-        self.descriptions.lock().unwrap().insert(key, descriptor);
+        let model = request.model;
+        self.descriptions
+            .lock()
+            .unwrap()
+            .entry(model.provider)
+            .or_default()
+            .insert(model.model, descriptor);
         Ok(selected)
     }
 }

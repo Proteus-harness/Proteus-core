@@ -182,10 +182,14 @@ fn run(cli: Cli) -> Result<()> {
         let notifications = notifications
             .into_iter()
             .map(|notification| {
-                json!({
-                    "method": notification.method,
-                    "params": notification.params
-                })
+                Value::Object(
+                    [
+                        ("method".to_owned(), Value::String(notification.method)),
+                        ("params".to_owned(), notification.params),
+                    ]
+                    .into_iter()
+                    .collect(),
+                )
             })
             .collect::<Vec<_>>();
         report["probe"] = json!({
@@ -193,9 +197,10 @@ fn run(cli: Cli) -> Result<()> {
             "method": method,
             "invocation_id": invocation_id,
             "terminal": "success",
-            "notifications": notifications,
+            "notifications": null,
             "result": output
         });
+        report["probe"]["notifications"] = Value::Array(notifications);
     }
 
     println!("{}", serde_json::to_string_pretty(&report)?);

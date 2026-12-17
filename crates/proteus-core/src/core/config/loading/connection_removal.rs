@@ -40,7 +40,7 @@ impl AppConfig {
             {
                 merge_config_value(
                     &mut merged,
-                    load_config_path_value(&file, &mut stack, &mut inputs)?,
+                    load_config_path_value(&file, &mut stack, &mut inputs, None)?,
                 );
             }
             merge_config_value(

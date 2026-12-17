@@ -646,7 +646,7 @@ impl ProcessExportConfig {
         let launch = &self.launcher.config;
         let spec = launch.process_spec(workspace)?;
         let binding = self.binding();
-        let bytes = serde_json::to_vec(&(
+        let digest = crate::digest_hex::json_digest(&(
             workspace,
             &spec.cwd,
             self.component_id(),
@@ -656,7 +656,7 @@ impl ProcessExportConfig {
             &binding.contract_version,
             &binding.module_config,
         ))?;
-        Ok(ring::digest::digest(&ring::digest::SHA256, &bytes)
+        Ok(digest
             .as_ref()
             .try_into()
             .expect("SHA-256 digest length"))

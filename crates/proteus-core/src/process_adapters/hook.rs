@@ -88,22 +88,17 @@ struct HookInvocation {
     reuse_input_messages: Option<bool>,
 }
 
-fn decode_hook_failure(error: anyhow::Error) -> anyhow::Error {
-    let rpc = error
-        .downcast_ref::<proteus_module_protocol::ProcessModuleRpcError>()
-        .or_else(|| {
-            match error
-                .downcast_ref::<super::ProcessInvocationError>()?
-                .failure()
-            {
-                super::ProcessInvocationFailure::Module(rpc) => Some(rpc),
-                _ => None,
-            }
-        });
-    let Some(rpc) = rpc else {
-        return error;
+fn decode_hook_failure(mut error: anyhow::Error) -> anyhow::Error {
+    let data = if let Some(rpc) =
+        error.downcast_mut::<proteus_module_protocol::ProcessModuleRpcError>()
+    {
+        rpc.data.take()
+    } else {
+        error
+            .downcast_mut::<super::ProcessInvocationError>()
+            .and_then(super::ProcessInvocationError::take_module_data)
     };
-    let Some(data) = rpc.data.clone() else {
+    let Some(data) = data else {
         return error;
     };
     match serde_json::from_value::<crate::model_standard::ModelFailure>(data) {
