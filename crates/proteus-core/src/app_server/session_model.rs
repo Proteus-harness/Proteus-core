@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::{AppServerHandle, prepare_assembly};
 use crate::{
     contracts::PROCESS_MODEL_DESCRIBE_METHOD,
-    core::{AppConfig, PreparedAssembly, RuntimeRegistry},
+    core::{AppConfig, PreparedAssembly, ProviderProfileConfig, RuntimeRegistry},
     domain::{ModelRef, ReasoningConfig},
     process_adapters::{ProcessInvocationError, ProcessInvocationFailure},
 };
@@ -176,26 +176,26 @@ async fn prepare_with_admission(
 ) -> Result<(PreparedAssembly, Configuration)> {
     // The caller may choose only a route configured for this session. Rebinding a
     // different adapter requires a real assembly, never just a changed ModelRef.
-    // Prefer an exact preset. The provider's first alias is only a transport
-    // template: replacing it with a catalog-only choice would erase its model
-    // and reasoning settings from later same-provider picker transitions.
-    let routes = baseline
+    // A catalog-only choice gets a private binding. The authored profile
+    // remains the source of truth for admission and future picker changes.
+    let exact = baseline
         .active_provider
         .as_ref()
         .and_then(|id| baseline.providers.get_key_value(id))
         .into_iter()
         .chain(&baseline.providers)
-        .filter(|(_, profile)| profile.provider == selected.model.provider);
-    let (alias, template) = routes
-        .clone()
-        .find(|(_, profile)| profile.model == selected.model.model)
-        .or_else(|| routes.into_iter().next())
-        .context("selected model provider is not configured for this agent")?;
+        .find(|(_, profile)| {
+            profile.provider == selected.model.provider && profile.model == selected.model.model
+        });
+    ensure!(
+        exact.is_some() || has_route(baseline, &selected.model.provider),
+        "selected model provider is not configured for this agent"
+    );
     // Rebind the owned overlay, not a second copy of it. Admission still
     // checks the source provider list, never the route we just selected.
     let mut effective = with_behavior();
     let target = Arc::make_mut(&mut effective);
-    let alias = if template.model == selected.model.model {
+    let alias = if let Some((alias, _)) = exact {
         alias.clone()
     } else {
         // Private to this assembly. Never replace a user alias or write this
@@ -207,11 +207,13 @@ async fn prepare_with_admission(
         id
     };
     target.active_provider = Some(alias.clone());
-    let profile = target.providers.entry(alias).or_insert_with(|| {
-        let mut profile = template.clone();
-        profile.reasoning_efforts.clear();
-        profile
-    });
+    let profile = target
+        .providers
+        .entry(alias)
+        .or_insert_with(|| ProviderProfileConfig {
+            provider: selected.model.provider.clone(),
+            ..Default::default()
+        });
     profile.model = selected.model.model.clone();
     profile.reasoning = selected.reasoning.clone();
     profile.stream = selected.stream;
@@ -228,6 +230,11 @@ async fn prepare_with_admission(
     Ok((assembly, selected))
 }
 
+fn has_route(config: &AppConfig, provider: &str) -> bool {
+    config.providers.values().any(|p| p.provider == provider)
+        || config.model_connections().any(|id| id == provider)
+}
+
 async fn validate(
     registry: &RuntimeRegistry,
     baseline: &AppConfig,
@@ -240,10 +247,7 @@ async fn validate(
         "model provider and name must not be empty"
     );
     ensure!(
-        baseline
-            .providers
-            .values()
-            .any(|profile| profile.provider == selected.model.provider),
+        has_route(baseline, &selected.model.provider),
         "selected model provider is not configured for this agent"
     );
     if let Some(effort) = &selected.reasoning.effort {
@@ -265,7 +269,18 @@ async fn validate(
         Some(first == effort || options.any(|item| item == effort))
     };
     let catalog = match admission {
-        Admission::Exact => registry.model_catalog().await?,
+        Admission::Exact => {
+            let catalog = registry.model_catalog().await?;
+            ensure!(
+                catalog.is_some()
+                    || baseline
+                        .providers
+                        .values()
+                        .any(|p| p.provider == selected.model.provider),
+                "selected model is absent from the configured provider models"
+            );
+            catalog
+        }
         Admission::Picker => {
             let configured = profiles().next().is_some();
             let available = registry
@@ -415,10 +430,9 @@ pub(super) async fn select(server: &AppServerHandle, model: ModelRef) -> Result<
             .providers
             .values()
             .filter(|profile| profile.provider == model.provider);
-        let first = profiles
-            .next()
-            .context("selected model provider is not configured for this agent")?;
-        let exact = std::iter::once(first)
+        let first = profiles.next();
+        let exact = first
+            .into_iter()
             .chain(profiles)
             .find(|profile| profile.model == model.model);
         let selected = Configuration {
@@ -426,7 +440,9 @@ pub(super) async fn select(server: &AppServerHandle, model: ModelRef) -> Result<
             reasoning: exact
                 .map(|profile| profile.reasoning.clone())
                 .unwrap_or_default(),
-            stream: exact.unwrap_or(first).stream,
+            stream: exact
+                .or(first)
+                .map_or_else(|| ProviderProfileConfig::default().stream, |p| p.stream),
             model,
             interactive: true,
         };

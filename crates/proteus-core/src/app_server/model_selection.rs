@@ -210,6 +210,12 @@ pub(super) fn configured_inactive_model_groups<'a>(
 ) -> ConfiguredModelGroups<'a> {
     let mut seen = BTreeSet::new();
     let mut groups = ConfiguredModelGroups::new();
+    // Keep an empty fallback for connections that only have a remote catalog.
+    for provider in config.model_connections() {
+        if active.is_none_or(|model| model.provider != provider) {
+            groups.entry(provider).or_default();
+        }
+    }
     for (_, profile) in configured_profiles(config) {
         let provider = profile.provider.as_str();
         let model = profile.model.as_str();

@@ -154,6 +154,7 @@ impl super::AppServerHandle {
             let active_provider = model_ref.as_ref().map(|model| model.provider.clone());
             let _ = tokio::task::spawn_blocking(move || {
                 let mut providers = std::collections::BTreeSet::new();
+                providers.extend(snapshot.assembly_plan.config().model_connections());
                 providers.extend(
                     snapshot
                         .assembly_plan

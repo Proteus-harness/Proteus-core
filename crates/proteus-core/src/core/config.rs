@@ -311,6 +311,16 @@ impl AppConfig {
             .filter(move |(_, component)| component.export(slot, id).is_some())
     }
 
+    /// Connections are declared by model exports. A new connection can have
+    /// a discoverable catalog before the user creates its first named model.
+    pub(crate) fn model_connections(&self) -> impl Iterator<Item = &str> {
+        self.components
+            .iter()
+            .filter(|(id, _)| self.component_enabled(id))
+            .flat_map(|(_, component)| component.exports())
+            .filter_map(|(slot, id, _)| (slot == "model").then_some(id))
+    }
+
     /// Execution inputs shared by the two independent model preference bindings.
     pub(crate) fn model_route_identity<'a>(
         &'a self,

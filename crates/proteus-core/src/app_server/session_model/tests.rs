@@ -1365,6 +1365,63 @@ async fn cold_name_stays_bound_to_the_provider_that_listed_it() {
 }
 
 #[tokio::test]
+async fn connection_without_presets_discovers_selects_and_restores_a_catalog_model() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut baseline = config();
+    baseline.providers.remove("cheap");
+    let server = launch(baseline.clone(), root.path(), cwd.path()).await;
+    let local = server.local_config_summary().await;
+    assert!(
+        local["model_options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["provider"] != "second")
+    );
+    let full = server.config_summary().await;
+    let names = full["model_options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["provider"] == "second")
+        .map(|row| row["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["second-default", "second-other"]);
+    for provider in ["second", "unknown"] {
+        assert!(
+            select(&server, ModelRef::new(provider, "absent"))
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(
+        server.runtime.model_ref().await,
+        Some(ModelRef::new("first", "first-default"))
+    );
+    let target = ModelRef::new("second", "second-other");
+    select(&server, target.clone()).await.unwrap();
+    assert_eq!(server.runtime.model_ref().await, Some(target.clone()));
+    assert_eq!(
+        server.authored_profile().await.providers,
+        baseline.providers
+    );
+    let dir = server.session_dir_path().unwrap();
+    server.shutdown().await;
+    drop(server);
+    let resumed = AgentAppServer::launch_resumed(
+        baseline,
+        cwd.path().into(),
+        Some(&root.path().join("agent.json")),
+        dir,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resumed.runtime.model_ref().await, Some(target));
+    resumed.shutdown().await;
+}
+
+#[tokio::test]
 async fn catalog_switch_preserves_the_providers_original_preset() {
     let root = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
