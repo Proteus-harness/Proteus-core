@@ -1,4 +1,5 @@
 //! Lossless journal representation; live hook and analysis DTOs keep their wire format.
+use super::MAX_HOOK_TRACE_BYTES as MAX_BYTES;
 use crate::{
     contracts::{
         HookEvent, HookInput, HookResponse, HookStep, HookStepOutcome, HookTrace, OperationOwner,
@@ -15,7 +16,6 @@ use std::{
 
 const ENCODING: &str = "shared_hook_messages_v1";
 const SHARED_INPUT_ENCODING: &str = "shared_hook_input_v2";
-const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MIN_SHARED_BYTES: usize = 4096;
 const MAX_REFERENCES: usize = 4096;
 

@@ -9,6 +9,97 @@ use crate::{
 };
 use serde_json::json;
 
+#[tokio::test]
+#[ignore = "exercises the production journal limit with a 38 MiB synthetic conversation"]
+async fn large_compaction_commits_and_reopens_with_the_accepted_hook_decision() {
+    use crate::{
+        contracts::{ContextPreparationInput, ContextPreparationOutput, ExecutionRecorder},
+        core::{AppConfig, configured_session_storage},
+        domain::{HistoryCompactionReport, new_thread_id},
+        model_standard::{CanonicalMessage, MessageRole},
+    };
+
+    let config_dir = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut config = AppConfig::default();
+    config.modules.session_storage = Some("conversation".into());
+    config.components.insert(
+        "storage".into(),
+        serde_json::from_value(json!({
+            "command": std::env::var("PROTEUS_TEST_SESSION_STORAGE_MODULE").unwrap(),
+            "exports": {"session_storage": {"conversation": {}}},
+            "transport": {"max_frame_bytes": 134217728}
+        }))
+        .unwrap(),
+    );
+    let storage = || configured_session_storage(&config, workspace.path()).unwrap();
+    let store = SessionStore::new(
+        storage(),
+        config_dir.path(),
+        workspace.path(),
+        new_session_id(),
+    )
+    .unwrap();
+    let path = store.session_dir().to_owned();
+    let thread = new_thread_id();
+    let question = CanonicalMessage::text(MessageRole::User, "next question");
+    let history = vec![
+        CanonicalMessage::text(MessageRole::Assistant, "x".repeat(38 * 1024 * 1024)),
+        question.clone(),
+    ];
+    store.append_history(thread, None, &history).await.unwrap();
+    let prepared = ContextPreparationOutput::changed(vec![question], Some("summary".into()));
+    let source = ContextPreparationInput::new(history, None).with_reason("manual");
+    let report = HistoryCompactionReport::from_context_preparation_output(&source, &prepared);
+    let execution_id = new_execution_id();
+    let input = HookInput {
+        attribution: ExecutionAttribution::detached(execution_id),
+        cwd: workspace.path().into(),
+        conversation: None,
+        event: HookEvent::BeforeContext {
+            output: ContextPreparationOutput::unchanged(source.messages.clone()),
+            input: source,
+            model_capabilities: None,
+            target: None,
+        },
+    };
+    let response = HookResponse::ContextPreparation {
+        output: prepared.clone(),
+    };
+    let trace = HookTrace {
+        owner: crate::contracts::OperationOwner::Workflow,
+        output: Some(apply_hook_response(&input.event, &response).unwrap()),
+        input,
+        steps: vec![HookStep {
+            invocation_id: uuid::Uuid::new_v4(),
+            module_id: "working_context".into(),
+            outcome: HookStepOutcome::Accepted { response },
+        }],
+    };
+    SessionExecutionRecorder::detached(store.clone(), execution_id)
+        .hook_recorded(&trace)
+        .await
+        .unwrap();
+    let steps = trace.steps;
+    drop((trace.input, trace.output));
+    store
+        .replace_history(thread, None, &prepared.messages, Some(report))
+        .await
+        .unwrap();
+    drop(store);
+    let reopened = SessionStore::open(storage(), path).unwrap();
+    let cold = reopened.load_projection().unwrap();
+    assert_eq!(cold.history, prepared.messages);
+    let JournalEntry::HookInvoked(recorded) = &cold.records[1].entry else {
+        panic!()
+    };
+    assert_eq!(recorded.steps, steps);
+    let Some(HookEvent::BeforeContext { output, .. }) = &recorded.output else {
+        panic!()
+    };
+    assert_eq!(output, &prepared);
+}
+
 fn trace(schema: serde_json::Value, args: serde_json::Value) -> HookTrace {
     let mut spec = ToolSpec::new("fixture", "fixture", schema, ToolSafety::ReadOnly);
     spec.metadata = json!({"password": "spec-secret"});

@@ -150,11 +150,9 @@ impl ExecutionRecorder for SessionExecutionRecorder {
         {
             bail!("hook trace conflicts with its execution recorder owner");
         }
+        let entry = super::context_trace::journal_entry(trace)?;
         self.store
-            .append_execution_journal_entry(
-                trace.input.attribution,
-                JournalEntry::HookInvoked(trace.clone()),
-            )
+            .append_execution_journal_entry(trace.input.attribution, entry)
             .await?;
         Ok(())
     }

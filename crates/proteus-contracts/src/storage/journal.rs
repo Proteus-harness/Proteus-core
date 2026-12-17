@@ -24,6 +24,8 @@ pub use replay::{
 struct StoredHookTrace(#[serde(with = "hook_trace")] crate::contracts::HookTrace);
 
 pub const JOURNAL_SCHEMA_VERSION: u32 = 21;
+/// Maximum expanded hook payload, before sharing repeated message arrays on disk.
+pub const MAX_HOOK_TRACE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]

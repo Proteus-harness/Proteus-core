@@ -1,4 +1,5 @@
 //! Canonical execution facts and host recorders; physical storage is external.
+mod context_trace;
 mod recorder;
 pub use proteus_contracts::storage::journal::*;
 pub use proteus_session_semantics::JournalProjection;
