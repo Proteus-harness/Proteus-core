@@ -35,6 +35,17 @@ impl TerminalRegistry {
 
 #[async_trait]
 impl ToolTerminalHost for TerminalRegistry {
+    async fn registered_terminal_ids(&self) -> Option<Vec<Uuid>> {
+        Some(
+            self.entries
+                .lock()
+                .await
+                .iter()
+                .map(|(id, _)| *id)
+                .collect(),
+        )
+    }
+
     async fn publish(
         &self,
         descriptor: ToolTerminalDescriptor,
@@ -220,6 +231,9 @@ mod tests {
                 .await
                 .is_err()
         );
+        let ids = registry.registered_terminal_ids().await.unwrap();
+        assert_eq!(ids.len(), 32);
+        assert!(ids.contains(&id));
         // The original capability remains usable despite the full registry.
         registry.control(id, ToolTerminalAction::Stop).await?;
         Ok(())
@@ -265,6 +279,8 @@ mod eviction_tests {
             .publish(descriptor(), Arc::new(Record(false)))
             .await?;
         assert_eq!(registry.entries.lock().await.len(), 32);
+        let ids = registry.registered_terminal_ids().await.unwrap();
+        assert!(!ids.contains(&expired.id) && ids.contains(&live.id));
         assert!(
             registry
                 .control(expired.id, ToolTerminalAction::Stop)

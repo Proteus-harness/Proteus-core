@@ -95,6 +95,12 @@ pub trait ToolTerminalController: Send + Sync {
 /// Runtime-owned registration; clients never receive the private module handle.
 #[async_trait]
 pub trait ToolTerminalHost: Send + Sync {
+    /// A complete snapshot of this session's public bindings. No handle or
+    /// process state. Hosts without an authoritative registry return None.
+    async fn registered_terminal_ids(&self) -> Option<Vec<Uuid>> {
+        None
+    }
+
     async fn publish(
         &self,
         descriptor: ToolTerminalDescriptor,

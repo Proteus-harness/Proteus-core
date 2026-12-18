@@ -83,6 +83,10 @@ impl ToolExecutionBinding {
         self
     }
 
+    pub(super) fn terminal_registry(&self) -> Option<&dyn crate::contracts::ToolTerminalHost> {
+        self.presentation.as_ref()?.terminal_registry.as_deref()
+    }
+
     pub fn scope(&self) -> &ExecutionScope {
         &self.scope
     }

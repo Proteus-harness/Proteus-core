@@ -742,3 +742,78 @@ fn projection_does_not_hide_edits_or_reordering() {
         "injected"
     )]));
 }
+
+#[tokio::test]
+async fn terminal_hint_is_scoped_to_history_and_rejects_workflow_supplied_ids() {
+    use crate::contracts::{
+        ContextPreparationInput, ContextPreparationOutput, ToolTerminalController,
+        ToolTerminalDescriptor, ToolTerminalHost, ToolTerminalRef,
+    };
+    use crate::domain::ToolResult;
+    use crate::model_standard::{CanonicalMessage, ContentPart, MessageRole};
+    use serde_json::json;
+    use uuid::Uuid;
+    struct Registry(Uuid);
+    #[async_trait]
+    impl ToolTerminalHost for Registry {
+        async fn registered_terminal_ids(&self) -> Option<Vec<Uuid>> {
+            Some(vec![self.0, Uuid::new_v4()])
+        }
+        async fn publish(
+            &self,
+            _: ToolTerminalDescriptor,
+            _: Arc<dyn ToolTerminalController>,
+        ) -> Result<ToolTerminalRef> {
+            unreachable!()
+        }
+    }
+    let registry = Registry(Uuid::new_v4());
+    let old = Uuid::new_v4();
+    let row = |id, exited| {
+        CanonicalMessage::new(
+            MessageRole::Tool,
+            vec![ContentPart::ToolResult {
+                result: ToolResult::ok("call".into(), "sample")
+                    .with_metadata(json!({"tool_terminal":{"id":id},"exited":exited})),
+            }],
+        )
+    };
+    let mut request = CanonicalModelRequest::new(
+        ModelRef::new("test", "test"),
+        vec![
+            row(old, false),
+            row(registry.0, false),
+            row(Uuid::new_v4(), true),
+        ],
+    );
+    let key = "proteus/unbound_terminals_v1";
+    request.metadata = json!({(key): [registry.0],"other":42});
+    let mut event = HookEvent::BeforeModel {
+        origin: ModelCallOrigin::Direct,
+        request: request.clone(),
+    };
+    terminal_hint(&mut event, None).await;
+    let HookEvent::BeforeModel { request: clean, .. } = &event else {
+        panic!()
+    };
+    assert_eq!(clean.metadata, json!({"other":42}));
+    terminal_hint(&mut event, Some(&registry)).await;
+    let HookEvent::BeforeModel {
+        request: hinted, ..
+    } = event
+    else {
+        panic!()
+    };
+    assert_eq!(hinted.metadata, json!({"other":42,(key):[old]}));
+    let mut event = HookEvent::BeforeContext {
+        output: ContextPreparationOutput::unchanged(request.messages.clone()),
+        input: ContextPreparationInput::from_request(request),
+        model_capabilities: None,
+        target: None,
+    };
+    terminal_hint(&mut event, Some(&registry)).await;
+    let HookEvent::BeforeContext { input, .. } = event else {
+        panic!()
+    };
+    assert_eq!(input.request.unwrap().metadata, hinted.metadata);
+}

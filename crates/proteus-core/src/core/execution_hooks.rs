@@ -164,7 +164,7 @@ impl ExecutionHooks for RuntimeHookChain {
                 continue;
             }
             let event = accepted.as_ref().unwrap_or(&trace.input.event);
-            let invocation = HookInput {
+            let mut invocation = HookInput {
                 event: event.clone(),
                 attribution: trace.input.attribution,
                 cwd: trace.input.cwd.clone(),
@@ -177,6 +177,18 @@ impl ExecutionHooks for RuntimeHookChain {
                     trace.input.conversation.clone()
                 },
             };
+            if matches!(
+                kind,
+                HookEventKind::BeforeModel | HookEventKind::BeforeContext
+            ) && handler.projects_model_context()
+                && invocation.attribution.agent.is_some()
+            {
+                let registry = self
+                    .operations
+                    .get()
+                    .and_then(|ops| ops.tools.binding().terminal_registry());
+                terminal_hint(&mut invocation.event, registry).await;
+            }
             let invocation_id = uuid::Uuid::new_v4();
             let host = Arc::new(super::extension_operations::InvocationOperations {
                 operations: self.operations.get().cloned(),
@@ -344,6 +356,55 @@ impl ExecutionHooks for RuntimeHookChain {
         trace.output = Some(accepted.unwrap_or_else(|| trace.input.event.clone()));
         self.record_trace(&mut trace).await?;
         Ok(trace.output.expect("completed hook trace has an output"))
+    }
+}
+
+/// Only the handler's scratch copy receives this hint. The canonical
+/// request, original hook input, journal and model never receive it. A
+/// missing binding says nothing about the command's exit status.
+async fn terminal_hint(
+    event: &mut HookEvent,
+    registry: Option<&dyn crate::contracts::ToolTerminalHost>,
+) {
+    use crate::model_standard::ContentPart;
+    use serde_json::Value;
+    const KEY: &str = "proteus/unbound_terminals_v1";
+    let (meta, messages) = match event {
+        HookEvent::BeforeModel { request, .. } => (&mut request.metadata, &request.messages),
+        HookEvent::BeforeContext { input, output, .. } => {
+            let Some(request) = &mut input.request else {
+                return;
+            };
+            (&mut request.metadata, &output.messages)
+        }
+        _ => return,
+    };
+    if let Some(fields) = meta.as_object_mut() {
+        fields.remove(KEY);
+    } else if !meta.is_null() {
+        return;
+    }
+    let Some(registry) = registry else { return };
+    let Some(ids) = registry.registered_terminal_ids().await else {
+        return;
+    };
+    // Intersect with the history already visible to this handler. Never
+    // disclose unrelated terminals or probe a process to make a prompt.
+    let mut unbound = Vec::new();
+    for part in messages.iter().flat_map(|m| &m.parts) {
+        if let ContentPart::ToolResult { result } = &part.payload
+            && result.metadata["exited"] == false
+            && let Some(raw) = result.metadata["tool_terminal"]["id"].as_str()
+            && let Ok(id) = uuid::Uuid::parse_str(raw)
+            && id.get_version_num() == 4
+            && id.to_string() == raw
+            && !ids.contains(&id)
+        {
+            unbound.push(Value::String(raw.into()));
+        }
+    }
+    if !unbound.is_empty() {
+        meta[KEY] = Value::Array(unbound);
     }
 }
 

@@ -431,6 +431,22 @@ async fn working_context_does_not_journal_a_second_copy_of_the_prompt() {
             .any(|r| matches!(&r.entry, JournalEntry::ModelRequestRecorded(model)
                    if serde_json::to_string(&model.request).unwrap().contains("transient-projection-test-4242")))
     );
+    for row in &projection.records {
+        if let JournalEntry::ModelRequestRecorded(model) = &row.entry {
+            assert!(
+                model
+                    .request
+                    .metadata
+                    .get("proteus/unbound_terminals_v1")
+                    .is_none()
+            );
+            assert!(
+                !serde_json::to_string(&model.request.messages)
+                    .unwrap()
+                    .contains("$PROTEUS_CONTEXT/meter.json")
+            );
+        }
+    }
     let duplicated = projection.records.iter().any(|row| {
         matches!(&row.entry, JournalEntry::HookInvoked(hook)
             if matches!(hook.input.event, HookEvent::BeforeModel { .. }))
