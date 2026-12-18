@@ -182,13 +182,15 @@ pub(super) async fn history_response(
     }
 
     let storage = state.storage_service()?;
-    tokio::task::spawn_blocking(move || {
-        let store = read_store(storage, session_dir, opened)?;
-        let body = history_body(&store, None, Vec::new())?;
-        Ok(encoded_json_response(StatusCode::OK, body))
-    })
-    .await
-    .map_err(|error| anyhow!("cold history task failed: {error}"))?
+    let body = read_display(
+        move || read_store(storage, session_dir, opened),
+        |error| anyhow!("cold history task failed: {error}"),
+        #[cfg(unix)]
+        |store| Ok(cached_history_body(store, None, &[])),
+        |store| history_body(store, None, Vec::new()),
+    )
+    .await?;
+    Ok(encoded_json_response(StatusCode::OK, body))
 }
 
 fn history_body(

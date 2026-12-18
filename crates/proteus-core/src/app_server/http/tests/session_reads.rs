@@ -961,3 +961,125 @@ async fn live_history_matches_cold_journal_after_turn_settlement() {
     assert_eq!(live_bytes, response_bytes(cold).await);
     assert_eq!(std::fs::read(journal_path).unwrap(), journal);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn full_page_and_conversation_share_one_cold_repair() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::{
+        contracts::{
+            SessionStorage, SessionStorageRequest as Req, SessionStorageResponse as Res,
+        },
+        core::{SessionStore, StorageService, session_read_cache::SourceFingerprint},
+        domain::{new_session_id, new_thread_id},
+        model_standard::{CanonicalMessage, MessageRole},
+    };
+
+    struct Storage {
+        inner: StorageService,
+        misses: tokio::sync::mpsc::UnboundedSender<()>,
+        builds: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionStorage for Storage {
+        fn supports_display_projection(&self) -> bool {
+            self.inner.supports_display_projection()
+        }
+
+        fn supports_display_tail(&self) -> bool {
+            self.inner.supports_display_tail()
+        }
+
+        async fn execute(&self, request: Req) -> anyhow::Result<Res> {
+            self.inner.execute(request).await
+        }
+
+        fn execute_blocking(&self, request: Req) -> anyhow::Result<Res> {
+            let head = matches!(&request, Req::ReadCache { key, .. } if key == "display-view-v2-head");
+            if matches!(&request, Req::OpenDisplaySnapshot { .. }) {
+                self.builds.fetch_add(1, Ordering::SeqCst);
+            }
+            let response = self.inner.execute_blocking(request)?;
+            if head && matches!(&response, Res::Metadata { document: None }) {
+                let _ = self.misses.send(());
+            }
+            Ok(response)
+        }
+    }
+
+    let (mut state, _server, root) = test_state().await;
+    let storage = state.storage_service().unwrap();
+    assert!(storage.supports_display_projection());
+    let seed = SessionStore::new(storage.clone(), root.path(), root.path(), new_session_id()).unwrap();
+    seed.append_history(
+        new_thread_id(),
+        None,
+        &[CanonicalMessage::text(MessageRole::User, "shared cold repair")],
+    )
+    .await
+    .unwrap();
+    let revision = SourceFingerprint::try_read(&seed).unwrap().revision().unwrap();
+    let before = std::fs::read(seed.journal_path()).unwrap();
+    let (misses, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let builds = Arc::new(AtomicUsize::new(0));
+    let tracked: StorageService = Arc::new(Storage {
+        inner: storage,
+        misses,
+        builds: builds.clone(),
+    });
+    state.storage = Some(tracked.clone());
+    let same_generation = SessionStore::open(tracked, seed.session_dir().to_owned()).unwrap();
+    let first = same_generation.lock_display_repair().await;
+    let paths = ["/history", "/history", "/history/page", "/conversation"];
+    let calls: Vec<_> = paths.iter().map(|path| {
+        let state = state.clone();
+        let uri = format!("{path}?session_dir={}", seed.session_dir().display());
+        let req = authed_get_request(&uri);
+        tokio::spawn(async move { route_request(state, req).await.unwrap() })
+    }).collect();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for _ in 0..calls.len() {
+            seen.recv().await.unwrap();
+        }
+    })
+    .await
+    .expect("four requests reached the absent HEAD");
+    assert_eq!(builds.load(Ordering::SeqCst), 0);
+    drop(first);
+
+    let mut history = None;
+    for (path, call) in paths.into_iter().zip(calls) {
+        let response = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response_bytes(response).await;
+        match path {
+            "/history" => {
+                let rows: Vec<proteus_contracts::app_protocol::AppTranscriptMessage> =
+                    serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(rows[0].text, "shared cold repair");
+                let expected = history.get_or_insert_with(|| bytes.clone());
+                assert_eq!(bytes.as_ref(), expected.as_ref());
+            }
+            "/history/page" => {
+                let page: proteus_contracts::app_protocol::AppTranscriptPage =
+                    serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(page.revision, revision);
+                assert_eq!(page.messages[0].text, "shared cold repair");
+            }
+            "/conversation" => {
+                let raw: Value = serde_json::from_slice(&bytes).unwrap();
+                assert!(raw.is_object());
+                assert!(std::str::from_utf8(&bytes).unwrap().contains("shared cold repair"));
+            }
+            _ => unreachable!(),
+        }
+    }
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    assert_eq!(std::fs::read(seed.journal_path()).unwrap(), before);
+    shutdown_test_servers(&state).await;
+}
