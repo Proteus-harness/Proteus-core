@@ -1,7 +1,7 @@
 # Доверенная process-композиция общего Codex runtime.
 
 [components.reference-workflow]
-transport.max_frame_bytes = 67108864
+transport.max_frame_bytes = 134217728
 command = "proteus-coding-workflow-module"
 release_when_idle = true
 
@@ -91,7 +91,7 @@ env_allowlist = ["HOME", "PROTEUS_HOME"]
 
 [components.codex-context-preparation]
 command = "proteus-codex-context-preparation-module"
-transport.max_frame_bytes = 67108864
+transport.max_frame_bytes = 134217728
 release_when_idle = true
 env_allowlist = ["HOME", "PROTEUS_HOME"]
 
