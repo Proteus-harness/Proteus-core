@@ -182,7 +182,8 @@ fn tool(row: AppTranscriptTool, at: u64) -> Value {
         }
         "done" | "success" | "completed" => {
             time["completed"] = json!(at);
-            let mut state = json!({"status":"completed","input":null,"content":[{"type":"text","text":null}]});
+            let mut state =
+                json!({"status":"completed","input":null,"content":[{"type":"text","text":null}]});
             state["content"][0]["text"] = Value::String(output());
             state
         }
@@ -362,6 +363,8 @@ mod tests {
         rows.rows[1].timestamp_ms = Some(101);
         rows.rows[1].turn_metrics =
             Some(Box::new(proteus_contracts::app_protocol::AppTurnMetrics {
+                input_tokens: None,
+                cached_input_tokens: None,
                 models: vec![],
                 output_tokens: Some(10),
                 elapsed_ms: Some(22),
@@ -395,6 +398,8 @@ mod tests {
         row.role = "assistant".into();
         row.timestamp_ms = None;
         row.turn_metrics = Some(Box::new(proteus_contracts::app_protocol::AppTurnMetrics {
+            input_tokens: None,
+            cached_input_tokens: None,
             models: vec![],
             output_tokens: Some(24),
             elapsed_ms: Some(800),

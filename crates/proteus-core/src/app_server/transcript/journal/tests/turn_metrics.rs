@@ -235,6 +235,8 @@ fn settled_root_turn_metrics_use_its_direct_exchanges_from_the_journal_ledger() 
                 "first answer",
                 AppTurnMetrics {
                     models: vec![prior],
+                    input_tokens: Some(200),
+                    cached_input_tokens: None,
                     output_tokens: Some(30),
                     elapsed_ms: Some(1000),
                 }
@@ -243,8 +245,10 @@ fn settled_root_turn_metrics_use_its_direct_exchanges_from_the_journal_ledger() 
                 "second answer",
                 AppTurnMetrics {
                     models: vec![next],
+                    input_tokens: None,
+                    cached_input_tokens: None,
                     output_tokens: None,
-                    elapsed_ms: None,
+                    elapsed_ms: Some(100),
                 }
             ),
         ]
@@ -307,8 +311,50 @@ fn staged_causal_metrics_follow_the_last_committed_row() {
         last.turn_metrics.as_deref(),
         Some(&AppTurnMetrics {
             models: vec![model],
+            input_tokens: Some(100),
+            cached_input_tokens: None,
             output_tokens: Some(15),
             elapsed_ms: Some(200),
         })
     );
+}
+
+#[test]
+fn cache_totals_are_weighted_by_actual_input_and_do_not_require_a_clock() {
+    for (cached, expected) in [(Some(50), Some(140)), (None, None), (Some(101), None)] {
+        let mut fixture = JournalFixture::new();
+        fixture.open(1, "prompt");
+        let model = ModelRef::new("fixture", "model");
+        for (start, hit) in [(10, Some(90)), (100, cached)] {
+            let response = fixture.exchange(
+                fixture.root,
+                ModelCallOrigin::Direct,
+                &model,
+                (start, start),
+                Some(17),
+                "text",
+            );
+            let JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
+                outcome: ModelResponseOutcome::Response { response: body },
+                ..
+            }) = &mut fixture.records.last_mut().unwrap().entry
+            else {
+                panic!()
+            };
+            body.usage.as_mut().unwrap().cached_input_tokens = hit;
+            fixture.append(start + 1, response);
+        }
+        fixture.settle(200);
+        let rows = fixture.render(true);
+        let footer = rows.last().unwrap().turn_metrics.as_ref().unwrap();
+        assert_eq!(
+            (
+                footer.cached_input_tokens,
+                footer.input_tokens,
+                footer.output_tokens,
+                footer.elapsed_ms
+            ),
+            (expected, Some(200), Some(34), None)
+        );
+    }
 }

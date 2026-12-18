@@ -38,11 +38,16 @@ pub struct AppTranscriptBase {
     pub common_prefix: usize,
 }
 
-/// Direct, completed model calls of a settled root turn. Both totals are
-/// absent if any successful call lacks provider usage or a valid duration.
+/// Direct, completed model calls of a settled root turn. Counters are
+/// independent: absent provider data is not zero, and missing timestamps
+/// suppress the rate but not the reported output count.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AppTurnMetrics {
     pub models: Vec<crate::domain::ModelRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub elapsed_ms: Option<u64>,
 }

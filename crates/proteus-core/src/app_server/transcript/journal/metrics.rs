@@ -129,6 +129,8 @@ impl Turn {
         let metrics = self.metrics.get_or_insert_with(|| {
             Box::new(AppTurnMetrics {
                 models: Vec::new(),
+                input_tokens: Some(0),
+                cached_input_tokens: Some(0),
                 output_tokens: Some(0),
                 elapsed_ms: Some(0),
             })
@@ -140,19 +142,20 @@ impl Turn {
             .finished_at_ms
             .and_then(|end| end.checked_sub(request.started_at_ms))
             .filter(|ms| *ms > 0);
-        // Partial usage would overstate or understate the rate. Keep the
-        // actual model names even when the totals cannot be established.
-        let totals = metrics
-            .output_tokens
-            .zip(metrics.elapsed_ms)
-            .zip(request.usage.as_ref())
-            .zip(elapsed)
-            .and_then(|(((tokens, ms), usage), duration)| {
-                Some((
-                    tokens.checked_add(u64::from(usage.output_tokens))?,
-                    ms.checked_add(duration as u64)?,
-                ))
-            });
-        (metrics.output_tokens, metrics.elapsed_ms) = totals.unzip();
+        // A missing measurement invalidates only the affected aggregate.
+        let usage = request.usage.as_ref();
+        let add = |total: Option<u64>, part: Option<u32>| total?.checked_add(u64::from(part?));
+        metrics.input_tokens = add(metrics.input_tokens, usage.map(|u| u.input_tokens));
+        metrics.output_tokens = add(metrics.output_tokens, usage.map(|u| u.output_tokens));
+        metrics.cached_input_tokens = add(
+            metrics.cached_input_tokens,
+            usage.and_then(|u| {
+                u.cached_input_tokens
+                    .filter(|&cached| cached <= u.input_tokens)
+            }),
+        );
+        metrics.elapsed_ms = metrics
+            .elapsed_ms
+            .and_then(|ms| ms.checked_add(elapsed? as u64));
     }
 }
