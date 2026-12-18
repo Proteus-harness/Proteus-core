@@ -1,7 +1,7 @@
 //! Последнее состояние очереди публикуется под её mutation lock. Watch
 //! сохраняет его даже без читателей и не зависит от доставки runtime events.
 
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 use tokio::sync::watch;
 
 use super::{QueuedUserMessage, SessionSteering, SteeringQueueState};
@@ -22,8 +22,10 @@ impl SessionSteering {
         self.snapshots.subscribe()
     }
 
-    pub(super) fn publish_queue_snapshot(&self, state: &SteeringQueueState) {
+    // The workflow's lock-free count and the UI's watch describe one mutation.
+    pub(super) fn publish_queue_state(&self, state: &SteeringQueueState) -> usize {
         let queued = state.queued.len();
+        self.queued_count.store(queued, Ordering::Release);
         let rows = state
             .queued
             .iter()
@@ -39,6 +41,7 @@ impl SessionSteering {
             snapshot.rows = rows;
             true
         });
+        queued
     }
 }
 

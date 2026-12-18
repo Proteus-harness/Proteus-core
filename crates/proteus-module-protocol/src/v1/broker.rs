@@ -387,12 +387,8 @@ impl ComponentBroker {
                 "component-v1 runtime invocation requires an active Tokio runtime",
             )
         })?;
-        let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
-            ComponentBrokerError::new(
-                ComponentBrokerErrorKind::InvalidInput,
-                "component-v1 invocation deadline overflowed",
-            )
-        })?;
+        let deadline = call_deadline(timeout, "component-v1 invocation deadline overflowed")?;
+        let nested = parent.is_some();
         let (terminal_tx, terminal_rx) = oneshot::channel();
         let terminal_rx =
             super::invocation::TerminalReceiver::new(terminal_rx, self.inner.control_tx.wake());
@@ -406,7 +402,7 @@ impl ComponentBroker {
             method: method.to_owned(),
             params,
             deadline,
-            parent: parent.clone(),
+            parent,
             dispatcher,
             executor: Some(executor),
             terminal: TerminalSender::Async(terminal_tx),
@@ -414,7 +410,7 @@ impl ComponentBroker {
             ack: StartAck::Async(ack_tx),
             bootstrap: false,
         };
-        if parent.is_some() {
+        if nested {
             match self
                 .inner
                 .control_tx
@@ -533,12 +529,8 @@ impl ComponentBroker {
         bootstrap: bool,
     ) -> Result<InvocationTerminal, ComponentBrokerError> {
         validate_call(method, timeout)?;
-        let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
-            ComponentBrokerError::new(
-                ComponentBrokerErrorKind::InvalidInput,
-                "component-v1 blocking invocation deadline overflowed",
-            )
-        })?;
+        let deadline = call_deadline(timeout, "component-v1 blocking invocation deadline overflowed")?;
+        let nested = parent.is_some();
         let (terminal_tx, terminal_rx) = mpsc::channel();
         let (notifications, _notification_rx) =
             NotificationSink::channel(self.inner.options.notification_limits);
@@ -549,7 +541,7 @@ impl ComponentBroker {
             method: method.to_owned(),
             params,
             deadline,
-            parent: parent.clone(),
+            parent,
             dispatcher: Arc::new(NoAsyncHostRequests),
             executor: None,
             terminal: TerminalSender::Blocking(terminal_tx),
@@ -557,7 +549,7 @@ impl ComponentBroker {
             ack: StartAck::Blocking(ack_tx),
             bootstrap,
         };
-        if parent.is_some() {
+        if nested {
             self.inner
                 .control_tx
                 .try_send(ControlCommand::StartNested(Box::new(request)))
@@ -645,6 +637,12 @@ impl ComponentBroker {
             })?
             .map_err(|_| ComponentBrokerError::stopped("component broker dropped idle release"))?
     }
+}
+
+fn call_deadline(timeout: Duration, overflow: &'static str) -> Result<Instant, ComponentBrokerError> {
+    Instant::now().checked_add(timeout).ok_or_else(|| {
+        ComponentBrokerError::new(ComponentBrokerErrorKind::InvalidInput, overflow)
+    })
 }
 
 fn validate_call(method: &str, timeout: Duration) -> Result<(), ComponentBrokerError> {

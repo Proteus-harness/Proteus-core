@@ -20,12 +20,28 @@ pub(crate) enum TranscriptRowRef<'a> {
     Text(&'a CompactTextRow),
 }
 
-impl DisplayRows {
-    pub(super) fn visit(&self, mut visit: impl FnMut(TranscriptRowRef<'_>)) {
+impl<'a> TranscriptRowRef<'a> {
+    pub(crate) fn preview_input(self) -> (bool, &'a str) {
         match self {
-            Self::Full(rows) => rows.iter().for_each(|row| visit(TranscriptRowRef::Full(row))),
-            Self::Text(rows) => rows.iter().for_each(|row| visit(TranscriptRowRef::Text(row))),
+            Self::Full(row) => (row.role == "user", row.text.as_str()),
+            Self::Text(row) => (row.role == MessageRole::User, row.text.as_str()),
         }
+    }
+}
+
+impl DisplayRows {
+    fn rows(&self) -> impl Iterator<Item = TranscriptRowRef<'_>> {
+        let (full, text): (&[_], &[_]) = match self {
+            Self::Full(rows) => (rows, &[]),
+            Self::Text(rows) => (&[], rows),
+        };
+        full.iter()
+            .map(TranscriptRowRef::Full)
+            .chain(text.iter().map(TranscriptRowRef::Text))
+    }
+
+    pub(super) fn visit(&self, visit: impl FnMut(TranscriptRowRef<'_>)) {
+        self.rows().for_each(visit);
     }
 
     pub(super) fn len(&self) -> usize {
@@ -37,32 +53,15 @@ impl DisplayRows {
 
     pub(super) fn preview(&self) -> super::TextPreview {
         let mut preview = super::TextPreview::default();
-        match self {
-            Self::Full(rows) => preview.observe_rows(
-                rows.iter()
-                    .map(|row| (row.role == "user", row.text.as_str())),
-            ),
-            Self::Text(rows) => preview.observe_rows(
-                rows.iter()
-                    .map(|row| (row.role == MessageRole::User, row.text.as_str())),
-            ),
-        }
+        preview.observe_rows(self.rows().map(TranscriptRowRef::preview_input));
         preview
     }
 
     pub(super) fn user_rows(&self) -> Vec<usize> {
-        match self {
-            Self::Full(rows) => rows
-                .iter()
-                .enumerate()
-                .filter_map(|(ix, row)| (row.role == "user").then_some(ix))
-                .collect(),
-            Self::Text(rows) => rows
-                .iter()
-                .enumerate()
-                .filter_map(|(ix, row)| (row.role == MessageRole::User).then_some(ix))
-                .collect(),
-        }
+        self.rows()
+            .enumerate()
+            .filter_map(|(index, row)| row.preview_input().0.then_some(index))
+            .collect()
     }
 
     pub(super) fn copy_range(&self, range: std::ops::Range<usize>) -> Vec<AppTranscriptMessage> {

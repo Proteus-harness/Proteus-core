@@ -1,4 +1,4 @@
-use crate::core::transcript_role;
+use crate::core::{TranscriptRowRef, transcript_role};
 
 use serde_json::Value;
 
@@ -22,7 +22,7 @@ pub use proteus_contracts::app_protocol::{
 
 pub(super) fn preview_rows(rows: &[AppTranscriptMessage]) -> impl Iterator<Item = (bool, &str)> {
     rows.iter()
-        .map(|row| (row.role == "user", row.text.as_str()))
+        .map(|row| TranscriptRowRef::Full(row).preview_input())
 }
 
 #[cfg(test)]

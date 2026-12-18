@@ -8,7 +8,7 @@ use proteus_contracts::{
 
 use super::{
     HttpAppState,
-    query::{percent_decode_query_value, required_session_query},
+    query::{addressed_param, required_session_query},
 };
 use crate::core::{
     JournalEntry, JournalRecord, ModelResponseOutcome, SessionStore, ToolCallRecordPhase,
@@ -34,16 +34,7 @@ pub(super) async fn read(state: &HttpAppState, query: Option<&str>) -> Result<Ap
 
 fn parse(query: Option<&str>) -> Result<(PathBuf, Option<TurnId>)> {
     let session_dir = canonicalize_session_dir_path(required_session_query(query)?)?;
-    let mut requested = None;
-    for pair in query.unwrap_or_default().split('&') {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        if key == "turn_id" {
-            if requested.is_some() {
-                return Err(anyhow!("duplicate turn_id query parameter"));
-            }
-            requested = Some(percent_decode_query_value(value)?.parse::<TurnId>()?);
-        }
-    }
+    let requested = addressed_param(query, "turn_id", |value| Ok(value.parse::<TurnId>()?))?;
     Ok((session_dir, requested))
 }
 

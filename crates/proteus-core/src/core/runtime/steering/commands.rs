@@ -59,11 +59,9 @@ impl SessionSteering {
         } else {
             items.remove(index).expect("pending index");
             *queued_bytes -= old_len;
-            self.queued_count
-                .store(state.queued.len(), Ordering::Release);
         }
-        self.publish_queue_snapshot(&state);
-        Ok((active_turn_id, state.queued.len()))
+        let queued_count = self.publish_queue_state(&state);
+        Ok((active_turn_id, queued_count))
     }
 }
 

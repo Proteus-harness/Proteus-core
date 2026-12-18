@@ -81,12 +81,37 @@ pub async fn run_http_app_server(
     fresh_session: bool,
     http_config: HttpServerConfig,
 ) -> Result<()> {
+    run_http_with_protocol(config, cwd, config_path, resume_session_dir, fresh_session, http_config, false).await
+}
+
+// Only the CLI's managed child launches this private extension of /request.
+#[doc(hidden)]
+pub async fn run_managed_tui_http_app_server(
+    config: AppConfig,
+    cwd: PathBuf,
+    config_path: Option<PathBuf>,
+    resume_session_dir: Option<PathBuf>,
+    fresh_session: bool,
+    http_config: HttpServerConfig,
+) -> Result<()> {
+    run_http_with_protocol(config, cwd, config_path, resume_session_dir, fresh_session, http_config, true).await
+}
+
+async fn run_http_with_protocol(
+    config: AppConfig,
+    cwd: PathBuf,
+    config_path: Option<PathBuf>,
+    resume_session_dir: Option<PathBuf>,
+    fresh_session: bool,
+    http_config: HttpServerConfig,
+    managed_tui: bool,
+) -> Result<()> {
     http_config.validate()?;
     let (shutdown, mut shutdown_rx) = broadcast::channel(1);
     let security = HttpSecurity::from_config(&http_config);
     #[cfg(feature = "memory-diagnostics")]
     crate::memory_diagnostics::point("startup.http.launch.begin", &[]);
-    let state = if config.modules.session_storage.is_none()
+    let mut state = if config.modules.session_storage.is_none()
         && config.app_server.standalone_operations.is_some()
     {
         anyhow::ensure!(
@@ -123,6 +148,7 @@ pub async fn run_http_app_server(
         );
         HttpAppState::new_for_workspace(server, default_workspace, shutdown, security).await?
     };
+    state.managed_tui = managed_tui;
     let listener = TcpListener::bind(http_config.bind).await?;
     #[cfg(feature = "memory-diagnostics")]
     crate::memory_diagnostics::point("startup.http.launch.ready", &[]);
@@ -279,10 +305,10 @@ where
                 Err(_) => error_response(StatusCode::BAD_REQUEST, "invalid terminal operation"),
             }
         }
-        (Method::POST, "/request") => json_command!(
-            command,
-            execute_app_request(&state, command, query.as_deref()).await
-        ),
+        (Method::POST, "/request") => match read_json(request).await {
+            Ok(command) => commands::app_request_response(&state, command, query.as_deref()).await,
+            Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
+        },
         (Method::POST, "/send" | "/send-async") => json_command!(
             SendRequest {
                 id,

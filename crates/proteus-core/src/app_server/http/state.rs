@@ -31,6 +31,7 @@ pub(super) struct HttpAppState {
     pub(super) storage: Option<crate::core::StorageService>,
     pub(super) operations: Operations,
     pub(super) operations_only: bool,
+    pub(super) managed_tui: bool,
     // Only operations on the same session must wait for terminal settlement.
     // Owners/waiters keep gates alive; the registry keeps only weak references.
     session_lifecycle: Arc<StdMutex<PathGates>>,
@@ -119,6 +120,7 @@ impl HttpAppState {
             storage: server.as_ref().and_then(|server| server.storage.clone()),
             operations,
             operations_only: server.is_none(),
+            managed_tui: false,
             session_lifecycle: Arc::default(),
             session_servers: Arc::new(Mutex::new(session_servers)),
             activity_events,

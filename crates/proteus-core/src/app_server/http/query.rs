@@ -32,12 +32,7 @@ pub(super) fn query_params_for<const N: usize>(
     context: &str,
 ) -> Result<[Option<String>; N]> {
     let mut found = [const { None }; N];
-    for pair in query
-        .unwrap_or_default()
-        .split('&')
-        .filter(|s| !s.is_empty())
-    {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+    for (key, value) in query_pairs(query) {
         if matches!(key, "session_dir" | "token") {
             continue;
         }
@@ -51,29 +46,47 @@ pub(super) fn query_params_for<const N: usize>(
     Ok(found)
 }
 
-pub(super) fn required_session_query(query: Option<&str>) -> Result<PathBuf> {
-    let mut session_dir = None;
-    for pair in query
+fn query_pairs(query: Option<&str>) -> impl Iterator<Item = (&str, &str)> {
+    query
         .unwrap_or_default()
         .split('&')
-        .filter(|part| !part.is_empty())
-    {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        if key == "session_dir" {
-            if session_dir.is_some() {
-                return Err(anyhow!("duplicate session_dir query parameter"));
-            }
-            let path = PathBuf::from(percent_decode_query_value(value)?);
-            if !path.is_absolute() {
-                return Err(anyhow!("session_dir must be an absolute path"));
-            }
-            session_dir = Some(path);
-        }
-    }
-    session_dir.ok_or_else(|| anyhow!("missing required session_dir query parameter"))
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
 }
 
-pub(super) fn percent_decode_query_value(value: &str) -> Result<String> {
+/// Read one decoded parameter without claiming ownership of unrelated keys.
+pub(super) fn addressed_param<T>(
+    query: Option<&str>,
+    name: &str,
+    parse: impl Fn(String) -> Result<T>,
+) -> Result<Option<T>> {
+    let mut found = None;
+    for (key, value) in query_pairs(query).filter(|(key, _)| *key == name) {
+        if found.is_some() {
+            bail!("duplicate {key} query parameter");
+        }
+        found = Some(parse(percent_decode_query_value(value)?)?);
+    }
+    Ok(found)
+}
+
+pub(super) fn required_session_query(query: Option<&str>) -> Result<PathBuf> {
+    addressed_param(query, "session_dir", |value| {
+        let path = PathBuf::from(value);
+        anyhow::ensure!(path.is_absolute(), "session_dir must be an absolute path");
+        Ok(path)
+    })?
+    .ok_or_else(|| anyhow!("missing required session_dir query parameter"))
+}
+
+pub(super) fn has_query_flag(query: Option<&str>, raw_pair: &str) -> bool {
+    query
+        .unwrap_or_default()
+        .split('&')
+        .any(|pair| pair == raw_pair)
+}
+
+fn percent_decode_query_value(value: &str) -> Result<String> {
     // Only percent escapes can produce bytes that need UTF-8 validation.
     if value.as_bytes().contains(&b'%') {
         decode_percent_escapes(value)

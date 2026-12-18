@@ -99,6 +99,26 @@ impl RemoteJournalSnapshot {
             None => self.scan_from(0, is_display_kind, consume),
         }
     }
+    pub(crate) fn scan_display_witnessing_large_tool_results(
+        &mut self,
+        consume: impl FnMut(JournalRecord) -> Result<()>,
+    ) -> Result<()> {
+        match &mut self.display_records {
+            Some(records) => records.scan_witnessing_large_tool_results(consume),
+            None => self.scan_from(0, is_display_kind, consume),
+        }
+    }
+
+    pub(crate) fn scan_display_skipping_witnessed_tool_results(
+        &mut self,
+        consume: impl FnMut(JournalRecord) -> Result<()>,
+    ) -> Result<()> {
+        match &mut self.display_records {
+            Some(records) => records.scan_skipping_witnessed_tool_results(consume),
+            None => self.scan_from(0, is_display_kind, consume),
+        }
+    }
+
     pub(crate) fn scan_display_capturing_prefix(
         &mut self,
         mut consume: impl FnMut(StagedRenderRecord) -> Result<()>,

@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use anyhow::{Result, ensure};
 
@@ -266,17 +269,46 @@ impl HistoryCapture {
         call_id: &str,
         message: impl FnOnce(&WorkflowToolResultBinding) -> CanonicalMessage,
     ) -> Result<Option<usize>> {
-        let Some(index) = self
-            .calls
-            .iter()
-            .position(|(binding, _)| binding.call_id == call_id)
-        else {
+        let Some(slot) = self.result_slot(call_id) else {
             return Ok(None);
         };
-        let offset = self.calls[..index]
-            .iter()
-            .filter(|(_, recorded)| *recorded)
-            .count();
+        self.insert_message_at(history, slot, message).map(Some)
+    }
+
+    pub(super) fn record_shared(
+        capture: &mut Arc<Self>,
+        history: &mut Arc<Vec<CanonicalMessage>>,
+        result: &ToolResult,
+    ) -> Result<Option<usize>> {
+        // Borrow first: a result without a binding must not copy the history
+        // or the binding list. The chosen slot is preserved by copy-on-write.
+        let Some(slot) = capture.result_slot(&result.call_id) else {
+            return Ok(None);
+        };
+        Arc::make_mut(capture)
+            .insert_message_at(Arc::make_mut(history), slot, |binding| {
+                binding.message(result.clone())
+            })
+            .map(Some)
+    }
+
+    fn result_slot(&self, call_id: &str) -> Option<(usize, usize)> {
+        let mut offset = 0;
+        for (index, (binding, recorded)) in self.calls.iter().enumerate() {
+            if binding.call_id == call_id {
+                return Some((index, offset));
+            }
+            offset += usize::from(*recorded);
+        }
+        None
+    }
+
+    fn insert_message_at(
+        &mut self,
+        history: &mut Vec<CanonicalMessage>,
+        (index, offset): (usize, usize),
+        message: impl FnOnce(&WorkflowToolResultBinding) -> CanonicalMessage,
+    ) -> Result<usize> {
         let (binding, recorded) = &self.calls[index];
         ensure!(!*recorded, "checkpoint received a duplicate tool result");
         ensure!(
@@ -300,7 +332,7 @@ impl HistoryCapture {
         }
         history.insert(position, message(binding));
         self.calls[index].1 = true;
-        Ok(Some(position))
+        Ok(position)
     }
 }
 

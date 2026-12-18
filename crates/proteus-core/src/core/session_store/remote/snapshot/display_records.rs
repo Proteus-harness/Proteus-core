@@ -48,6 +48,8 @@ fn single_record_reserve(count: usize, written: u64) -> usize {
 // Outliers use the ordinary renderer. The optional staging metadata must not
 // grow in proportion to an arbitrarily long journal.
 const MAX_STAGED_ROOTS: usize = 4096;
+const MIN_TOOL_RESULT_WITNESS_BYTES: usize = 64 * 1024;
+const MAX_TOOL_RESULT_WITNESSES: usize = 256;
 
 type RootBindings = HashMap<TurnId, ThreadId>;
 
@@ -293,6 +295,7 @@ impl DisplayRecordWriter {
             },
             causal_roots,
             prefix_witness: None,
+            tool_result_witnesses: Vec::new(),
             compact_text: self.compact_text,
         })
     }
@@ -322,6 +325,7 @@ pub(crate) struct DisplayRecords {
     final_multi_line_reserve: usize,
     causal_roots: Option<RootBindings>,
     prefix_witness: Option<PrefixWitness>,
+    tool_result_witnesses: Vec<ToolResultWitness>,
     compact_text: bool,
 }
 
@@ -330,6 +334,14 @@ pub(crate) struct DisplayRecords {
 struct PrefixWitness {
     sha256: ring::digest::Digest,
     prefix: PrefixIdentities,
+}
+
+// Trusted only for the next selection pass on this staged file. Matching
+// complete bytes have already passed the ordinary strict JournalRecord decoder.
+struct ToolResultWitness {
+    index: usize,
+    bytes: usize,
+    sha256: ring::digest::Digest,
 }
 
 impl DisplayRecords {
@@ -357,6 +369,61 @@ impl DisplayRecords {
         mut consume: impl FnMut(JournalRecord) -> Result<()>,
     ) -> Result<()> {
         self.scan_lines(|line, release, _| {
+            let record = serde_json::from_slice(line)?;
+            release_scan_line(line, release);
+            consume(record)
+        })
+    }
+
+    pub(super) fn scan_witnessing_large_tool_results(
+        &mut self,
+        mut consume: impl FnMut(JournalRecord) -> Result<()>,
+    ) -> Result<()> {
+        self.tool_result_witnesses.clear();
+        let mut witnesses = Vec::new();
+        self.scan_lines(|line, release, index| {
+            let record: JournalRecord = serde_json::from_slice(line)?;
+            if line.len() >= MIN_TOOL_RESULT_WITNESS_BYTES
+                && witnesses.len() < MAX_TOOL_RESULT_WITNESSES
+                && matches!(
+                    record.entry,
+                    JournalEntry::ToolResultRecorded(_) | JournalEntry::ToolEffectRecorded(_)
+                )
+            {
+                witnesses.push(ToolResultWitness {
+                    index,
+                    bytes: line.len(),
+                    sha256: ring::digest::digest(&ring::digest::SHA256, line),
+                });
+            }
+            release_scan_line(line, release);
+            consume(record)
+        })?;
+        self.tool_result_witnesses = witnesses;
+        Ok(())
+    }
+
+    pub(super) fn scan_skipping_witnessed_tool_results(
+        &mut self,
+        mut consume: impl FnMut(JournalRecord) -> Result<()>,
+    ) -> Result<()> {
+        let mut witnesses = std::mem::take(&mut self.tool_result_witnesses)
+            .into_iter()
+            .peekable();
+        if witnesses.peek().is_none() {
+            return self.scan(consume);
+        }
+        self.scan_lines(|line, release, index| {
+            if witnesses.peek().is_some_and(|witness| witness.index == index) {
+                let witness = witnesses.next().expect("witness present at this index");
+                if line.len() == witness.bytes
+                    && ring::digest::digest(&ring::digest::SHA256, line).as_ref()
+                        == witness.sha256.as_ref()
+                {
+                    release_scan_line(line, release);
+                    return Ok(());
+                }
+            }
             let record = serde_json::from_slice(line)?;
             release_scan_line(line, release);
             consume(record)

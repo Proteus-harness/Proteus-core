@@ -31,37 +31,43 @@ impl JournalValidationState {
     /// Same row order as checking a fully materialized append. The streaming
     /// fold may validate the borrowed tail before transferring its owners.
     pub(super) fn check_owned_append_ids(&mut self, appended: &[CanonicalMessage]) -> Result<()> {
-        let mut ids = match self.active_ids.take() {
-            Some(ids) => ids,
-            None => {
-                let mut ids = ActiveIds::default();
-                ids.extend(&self.history)?;
-                Arc::new(ids)
-            }
+        let previous = self.active_ids.take();
+        let prefix = if previous.is_none() {
+            self.history.as_slice()
+        } else {
+            &[]
         };
-        Arc::make_mut(&mut ids).extend(appended)?;
-        self.active_ids = Some(ids);
-        Ok(())
+        Self::validate_index(&mut self.active_ids, previous, prefix, appended)
     }
 
     pub(super) fn check_replacement_ids(&mut self, messages: &[CanonicalMessage]) -> Result<()> {
         self.active_ids = None;
-        let mut ids = ActiveIds::default();
-        ids.extend(messages)?;
-        self.active_ids = Some(Arc::new(ids));
-        Ok(())
+        Self::validate_index(&mut self.active_ids, None, &[], messages)
     }
 
     pub(super) fn check_active_ids(&mut self, appended: Option<usize>) -> Result<()> {
         // Take the index before checking. A rejected mutation can leave the
         // history invalid; the next operation must then check the whole history.
         let previous = self.active_ids.take();
-        let (mut ids, rows) = match (appended, previous) {
-            (Some(count), Some(ids)) => (ids, &self.history[self.history.len() - count..]),
-            _ => (Arc::default(), self.history.as_slice()),
+        let (previous, rows) = match (appended, previous) {
+            (Some(count), Some(ids)) => (Some(ids), &self.history[self.history.len() - count..]),
+            _ => (None, self.history.as_slice()),
         };
-        Arc::make_mut(&mut ids).extend(rows)?;
-        self.active_ids = Some(ids);
+        Self::validate_index(&mut self.active_ids, previous, &[], rows)
+    }
+
+    /// Publish an index only after both ordered spans pass validation.
+    fn validate_index(
+        destination: &mut Option<Arc<ActiveIds>>,
+        previous: Option<Arc<ActiveIds>>,
+        prefix: &[CanonicalMessage],
+        rows: &[CanonicalMessage],
+    ) -> Result<()> {
+        let mut ids = previous.unwrap_or_default();
+        let writable = Arc::make_mut(&mut ids);
+        writable.extend(prefix)?;
+        writable.extend(rows)?;
+        *destination = Some(ids);
         Ok(())
     }
 }

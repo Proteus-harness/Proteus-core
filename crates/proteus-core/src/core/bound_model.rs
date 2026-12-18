@@ -283,32 +283,27 @@ impl BoundModel {
         let cancellation =
             crate::core::model_call_scope::operation_cancellation(&self.binding.scope.cancellation);
         let recorder = self.binding.recorder();
-        let stream = tokio::select! {
+        let initial_stream = tokio::select! {
             biased;
             _ = cancellation.cancelled() => {
                 let failure = crate::model_standard::ModelFailure::from_error(&model_cancelled());
                 return Err(record_failure(&recorder, exchange_id, failure).await?.into());
             },
             _ = wait_for_deadline(deadline), if deadline.is_some() => {
-                let error = model_timeout(self.model_timeout_ms);
+                Err(model_timeout(self.model_timeout_ms))
+            },
+            // Keep invoking the adapter inside the polled branch, not while
+            // constructing select futures before checking cancellation.
+            result = async { self.adapter.stream(request).await } => result,
+        };
+        let stream = match initial_stream {
+            Ok(stream) => stream,
+            Err(error) => {
                 let failure = progress.attach_to_failure(
                     crate::model_standard::ModelFailure::from_error(&error),
                 );
-                let failure = record_failure(&recorder, exchange_id, failure).await?;
-                return Err(anyhow::Error::new(failure));
+                return Err(record_failure(&recorder, exchange_id, failure).await?.into());
             }
-            // Keep invoking the adapter inside the polled branch, not while
-            // constructing select futures before checking cancellation.
-            result = async { self.adapter.stream(request).await } => match result {
-                Ok(stream) => stream,
-                Err(error) => {
-                    let failure = progress.attach_to_failure(
-                        crate::model_standard::ModelFailure::from_error(&error),
-                    );
-                    let failure = record_failure(&recorder, exchange_id, failure).await?;
-                    return Err(anyhow::Error::new(failure));
-                }
-            },
         };
 
         Ok(bound_recording_stream(

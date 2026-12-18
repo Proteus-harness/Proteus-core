@@ -312,26 +312,30 @@ impl Chat {
                 id: Some(run.clone()),
                 text: text.clone(),
             };
-            let reply = self.api.command(&self.dir, &request).await?;
-            match serde_json::from_value(reply)? {
-                CommandOutput::Prompt { text: prompt } => {
+            let config = matches!(name, "status" | "mode" | "model");
+            let reply = if config {
+                self.api.config_command(&self.dir, &request).await?
+            } else {
+                self.api.command(&self.dir, &request).await?
+            };
+            match command_reply(reply, config)? {
+                CommandReply::Prompt(prompt) => {
                     text = prompt;
                     if !existing {
                         item.inbox["payload"]["text"] = json!(text);
                     }
                     item.command = None;
                 }
-                CommandOutput::Display { text: reply } => {
-                    if matches!(name, "status" | "mode" | "model")
-                        && let Ok(cfg) = serde_json::from_str::<ConfigSummary>(&reply)
-                    {
-                        display = Some(summary(&cfg, name));
-                        selection = Some(cfg);
-                    } else if name == "usage" {
-                        display = Some(usage_summary(&reply));
+                CommandReply::Config(cfg) => {
+                    display = Some(summary(&cfg, name));
+                    selection = Some(cfg);
+                }
+                CommandReply::Display(reply) => {
+                    display = Some(if name == "usage" {
+                        usage_summary(&reply)
                     } else {
-                        display = Some(reply);
-                    }
+                        reply
+                    });
                 }
             }
         }
@@ -399,7 +403,7 @@ impl Chat {
         if let Some(config) = selection {
             let previous = catalog::selection(&state.config);
             let model = catalog::selection(&config);
-            state.config = Arc::new(config);
+            state.config = config;
             if previous != model {
                 out.emit(
                     "session.model.selected",
@@ -512,6 +516,37 @@ fn usage_summary(value: &str) -> String {
     format!(
         "Токены · {input} на входе · {output} на выходе\n\nДанные получены для {reported} из {total} запросов"
     )
+}
+
+enum CommandReply {
+    Prompt(String),
+    Display(String),
+    Config(Arc<ConfigSummary>),
+}
+
+fn command_reply(reply: Value, wants_config: bool) -> Result<CommandReply> {
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+    enum TypedReply {
+        Config { config: ConfigSummary },
+    }
+
+    // This is a reply after a potentially committed command. An invalid
+    // structured receipt is an error, never a reason to send the command again.
+    if wants_config && reply.get("kind").and_then(Value::as_str) == Some("config") {
+        let TypedReply::Config { config } = serde_json::from_value(reply)?;
+        return Ok(CommandReply::Config(Arc::new(config)));
+    }
+    Ok(match serde_json::from_value(reply)? {
+        CommandOutput::Prompt { text } => CommandReply::Prompt(text),
+        CommandOutput::Display { text } => {
+            if wants_config && let Ok(config) = serde_json::from_str(&text) {
+                CommandReply::Config(Arc::new(config))
+            } else {
+                CommandReply::Display(text)
+            }
+        }
+    })
 }
 
 fn summary(cfg: &ConfigSummary, name: &str) -> String {
@@ -738,6 +773,116 @@ mod tests {
                 .contains("not present in frontend card")
         );
         assert_eq!(chat.info().await["tokens"], json!({"input":99}));
+    }
+
+    #[tokio::test]
+    async fn config_command_receipts_are_opt_in_and_never_retry_after_a_reply() {
+        use proteus_contracts::app_protocol::{StdioOutput, config::ConfigModel};
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+
+        let socket = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let mut chat = chat();
+        chat.api = Client::new(addr, "fixture".into());
+        let mut events = chat.output.tx.subscribe();
+        let config = |name: &str| ConfigSummary {
+            model: Some(ConfigModel {
+                provider: "test".into(),
+                name: name.into(),
+                label: name.into(),
+            }),
+            ..ConfigSummary::default()
+        };
+        let server = tokio::spawn(async move {
+            for (name, args, output, error) in [
+                ("model", "typed", json!({"kind":"config","config":config("typed")}), None),
+                ("model", "legacy", json!({"kind":"display","text":serde_json::to_string_pretty(&config("legacy")).unwrap()}), None),
+                ("model", "raw", json!({"kind":"display","text":"raw display"}), None),
+                ("model", "bad", json!({"kind":"config","config":{}}), None),
+                ("model", "refused", Value::Null, Some("duplicate command: /other")),
+                ("custom", "", json!({"kind":"display","text":"custom display"}), None),
+            ] {
+                let (tcp, _) = socket.accept().await.unwrap();
+                let mut stream = BufReader::new(tcp);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let expected = if name == "model" { "&tui_config=1" } else { "" };
+                assert_eq!(line, format!("POST /request?session_dir=synthetic{expected} HTTP/1.1\r\n"));
+                let mut len = None;
+                let mut authorized = false;
+                loop {
+                    line.clear();
+                    if stream.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    let (key, value) = line.split_once(':').unwrap();
+                    if key.eq_ignore_ascii_case("content-length") {
+                        len = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                    if key.eq_ignore_ascii_case("authorization") {
+                        authorized = value.trim() == "Bearer fixture";
+                    }
+                }
+                assert!(authorized);
+                let mut body = vec![0; len.unwrap()];
+                stream.read_exact(&mut body).await.unwrap();
+                let StdioRequest::ExecuteCommand { id, text } = serde_json::from_slice(&body).unwrap() else {
+                    panic!("expected one ExecuteCommand");
+                };
+                assert_eq!(text, format!("/{name} {args}").trim_end());
+                let body = serde_json::to_string(&StdioOutput::Response {
+                    id, ok: error.is_none(), output: Some(output), error: error.map(str::to_owned),
+                }).unwrap();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.get_mut().write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        timeout(Duration::from_secs(4), async {
+            for name in ["typed", "legacy", "raw", "bad", "refused", "custom"] {
+                let input = if name == "custom" {
+                    json!({"name":"custom", "id":"msg_custom"})
+                } else {
+                    json!({"name":"model", "id":format!("msg_{name}"), "text":name})
+                };
+                let actual = chat.submit(&input, true).await;
+                let mut emitted = Vec::new();
+                while let Ok(frame) = events.try_recv() {
+                    let data: Value = serde_json::from_slice(&frame[b"data: ".len()..]).unwrap();
+                    emitted.push(data["type"].as_str().unwrap().to_owned());
+                }
+                if matches!(name, "bad" | "refused") {
+                    let error = actual.unwrap_err().to_string();
+                    if name == "refused" {
+                        assert_eq!(error, "duplicate command: /other");
+                    }
+                    assert!(emitted.is_empty());
+                } else {
+                    assert!(actual.is_ok());
+                    assert_eq!(emitted.first().map(String::as_str), Some("session.inbox.enqueued"));
+                    if matches!(name, "typed" | "legacy") {
+                        assert_eq!(&emitted[1..3], ["session.model.selected", "session.execution.started"]);
+                    } else {
+                        assert!(!emitted.iter().any(|e| e == "session.model.selected"));
+                    }
+                }
+                let expected_model = if name == "typed" { "typed" } else { "legacy" };
+                assert_eq!(chat.info().await["model"]["id"], expected_model);
+            }
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            command_reply(json!({"kind":"prompt","text":"expanded"}), true).unwrap(),
+            CommandReply::Prompt(text) if text == "expanded"
+        ));
     }
 
     fn test_item(id: &str) -> Item {

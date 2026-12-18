@@ -9,7 +9,7 @@ use std::{
 use anyhow::Result;
 use tokio::sync::watch;
 
-use super::{AppConfig, ConfigInputs, Polling, metadata_allows_skip};
+use super::{AppConfig, ConfigInputs, LastProfileScan, Polling};
 use crate::{digest_hex::json_digest, standalone_operations::Generation};
 
 type Active = Option<Arc<Generation>>;
@@ -73,8 +73,7 @@ async fn watch_profile(
     path: PathBuf,
 ) {
     let mut polling = Polling::new();
-    let mut inputs = None;
-    let mut last_scan = None;
+    let mut scan = LastProfileScan::default();
     let mut pending = None;
     let mut failed = None;
     let mut invalid = None;
@@ -86,8 +85,8 @@ async fn watch_profile(
                 None => return,
             },
         };
-        let source_current = poll.inputs_current(inputs.as_ref());
-        if metadata_allows_skip(pending.is_some(), last_scan, poll.now, || source_current) {
+        let source_current = poll.inputs_current(scan.observed());
+        if scan.should_skip(pending.is_some(), poll.now, |_| source_current) {
             continue;
         }
         // Re-saving a rejected selection is an explicit retry, even if the
@@ -95,12 +94,11 @@ async fn watch_profile(
         if !source_current {
             failed = None;
         }
-        last_scan = Some(poll.now);
-        let mut observed = ConfigInputs::watching();
-        let candidate = AppConfig::load_observed(Some(&path), &mut observed)
+        let candidate = scan
+            .load(&path, poll.now)
             .await
+            .0
             .and_then(|config| Ok((fingerprint(&config)?, config)));
-        inputs = Some(observed);
         let (key, config) = match candidate {
             Ok(candidate) => candidate,
             Err(error) => {
@@ -143,7 +141,7 @@ async fn watch_profile(
             result = prepare => result,
         };
         // Do not publish a stale selection after a long handshake.
-        if !inputs.as_ref().is_some_and(ConfigInputs::is_current) {
+        if !scan.observed().is_some_and(ConfigInputs::is_current) {
             continue;
         }
         match candidate {

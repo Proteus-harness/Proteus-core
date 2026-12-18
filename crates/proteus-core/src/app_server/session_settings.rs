@@ -1,11 +1,13 @@
 //! Session setting presentation and mutation shared by HTTP, extensions and ACP.
 
+use std::borrow::Borrow;
+
 use anyhow::Result;
 use proteus_contracts::app_protocol::settings::{
     SessionSetting, SessionSettingChoice, SessionSettingControl, SessionSettingUpdate,
 };
 
-use super::model_selection::{SelectionSummary, selection_summary};
+use super::model_selection::{ModelOption, SelectionSummary, selection_summary};
 use super::session_selection::SelectionUpdate;
 use crate::core::{ModelNameScope, RuntimeExecutionState};
 use crate::domain::{ModelRef, PermissionMode, ReasoningConfig};
@@ -78,18 +80,41 @@ pub(super) fn render(
     reasoning: &ReasoningConfig,
     summary: &SelectionSummary,
 ) -> Vec<SessionSetting> {
+    render_catalog(
+        mode,
+        active,
+        reasoning,
+        summary.models.iter(),
+        &summary.efforts,
+        summary.error.is_some(),
+        |model| choice(&model.name, &model.label, model.description.clone()),
+    )
+}
+
+// Discovery is transport-specific; the admitted rows and settings are not.
+// Borrow HTTP's rows and move ACP's without copying either full catalogue.
+fn render_catalog<T: Borrow<ModelOption>>(
+    mode: PermissionMode,
+    active: &Option<ModelRef>,
+    reasoning: &ReasoningConfig,
+    models: impl Iterator<Item = T>,
+    efforts: &[String],
+    catalog_failed: bool,
+    into_choice: impl FnMut(T) -> SessionSettingChoice,
+) -> Vec<SessionSetting> {
     let active_name = active.as_ref().map(|model| model.model.as_str());
     render_selection(
         mode,
         active_name,
         reasoning.effort.as_deref(),
-        summary
-            .models
-            .iter()
-            .filter(|model| model_visible(&model.name, model.hidden, active_name))
-            .map(|model| choice(&model.name, &model.label, model.description.clone())),
-        &summary.efforts,
-        summary.error.is_some(),
+        models
+            .filter(|model| {
+                let model = model.borrow();
+                model_visible(&model.name, model.hidden, active_name)
+            })
+            .map(into_choice),
+        efforts,
+        catalog_failed,
     )
 }
 
@@ -296,18 +321,14 @@ impl super::AppServerHandle {
             catalog,
         );
         summary.project_active_reasoning(&snapshot.registry, active.as_ref(), &mut state.reasoning);
-        let active_name = active.as_ref().map(|model| model.model.as_str());
-        let settings = render_selection(
+        let settings = render_catalog(
             state.permission_mode,
-            active_name,
-            state.reasoning.effort.as_deref(),
-            summary
-                .models
-                .into_iter()
-                .filter(|model| model_visible(&model.name, model.hidden, active_name))
-                .map(|model| choice(model.name, model.label, model.description)),
+            active,
+            &state.reasoning,
+            summary.models.into_iter(),
             &summary.efforts,
             summary.error.is_some(),
+            |model| choice(model.name, model.label, model.description),
         );
         with_behavior(self, &state, settings).await
     }
@@ -378,113 +399,104 @@ impl super::AppServerHandle {
         if !matches!(update.id.as_str(), "model" | "reasoning_effort") {
             return Err(InvalidSessionSetting::unavailable(&update.id).into());
         }
-        let RuntimeExecutionState {
-            runtime: snapshot,
-            model_ref: active,
-            reasoning,
-            ..
-        } = self.runtime.configuration_view().await;
-        let model = active
+        let state = self.runtime.configuration_view().await;
+        let model = state
+            .model_ref
             .as_ref()
             .ok_or_else(|| InvalidSessionSetting::unavailable(&update.id))?;
-        if update.id == "reasoning_effort" && update.value == DEFAULT_EFFORT {
-            return self.set_reasoning_effort(None).await;
-        }
-        let config = snapshot.assembly_plan.config();
-        let from_catalog = |catalog: &crate::contracts::ModelCatalog,
-                            scope: fn(String) -> ModelNameScope| {
-            let names = catalog
-                .models
-                .iter()
-                .filter(|row| model_visible(&row.id, row.hidden, Some(&model.model)))
-                .map(|row| row.id.as_str());
-            let efforts = || {
-                catalog
+        let config = state.runtime.assembly_plan.config();
+        let registry = &state.runtime.registry;
+        if update.id == "reasoning_effort" {
+            if update.value == DEFAULT_EFFORT {
+                return self.set_reasoning_effort(None).await;
+            }
+            let offered = |catalog: &crate::contracts::ModelCatalog| {
+                let choices = catalog
                     .models
                     .iter()
                     .find(|row| row.id == model.model)
                     .map(|row| row.reasoning_efforts.as_slice())
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                strict_effort(&update.value, choices)
             };
-            preference(&update, model, scope, names, efforts)
+            let known = registry.admit_cached_model_choice(&model.provider, |catalog| offered(catalog).ok());
+            let (effort, catalog) = match known {
+                Some((effort, catalog)) => (effort, Some(catalog)),
+                None => {
+                    let effort = match registry.interactive_model_catalog().await {
+                        Ok(Some(catalog)) => offered(&catalog)?,
+                        Ok(None) => {
+                            let local = selection_summary(config, &state.model_ref, &state.reasoning, Ok(None));
+                            strict_effort(&update.value, &local.efforts)?
+                        }
+                        Err(_) => return Err(InvalidSessionSetting::unavailable(&update.id).into()),
+                    };
+                    (effort, None)
+                }
+            };
+            return self
+                .update_selection(SelectionUpdate::AdmittedReasoningEffort { state, effort, catalog })
+                .await;
+        }
+        let from_catalog = |catalog: &crate::contracts::ModelCatalog,
+                            scope: fn(String) -> ModelNameScope| {
+            let names = catalog.models.iter()
+                .filter(|row| model_visible(&row.id, row.hidden, Some(&model.model)))
+                .map(|row| row.id.as_str());
+            model_preference(&update.value, model, scope, names)
         };
-        // A cached miss is not a rejection. The picker owns known choices; only
-        // refresh when its own catalogue (or the local defaults) cannot admit one.
-        let known = match snapshot.registry.last_shared_model_catalog(&model.provider) {
+        let known = match registry.last_shared_model_catalog(&model.provider) {
             Some(catalog) => from_catalog(&catalog, ModelNameScope::Picker),
-            None => preference(
-                &update,
+            None => model_preference(
+                &update.value,
                 model,
                 ModelNameScope::Picker,
-                config
-                    .providers
-                    .values()
-                    .filter(|profile| profile.provider == model.provider)
+                config.providers.values().filter(|profile| profile.provider == model.provider)
                     .map(|profile| profile.model.as_str()),
-                || &[],
             ),
         };
         let selection = if let Ok(known) = known {
             known
         } else {
-            match snapshot.registry.interactive_model_catalog().await {
+            match registry.interactive_model_catalog().await {
                 Ok(Some(catalog)) => from_catalog(&catalog, ModelNameScope::Discovered)?,
                 Ok(None) => {
-                    let local = selection_summary(config, &active, &reasoning, Ok(None));
-                    preference(
-                        &update,
-                        model,
-                        ModelNameScope::Discovered,
-                        local.models.iter().map(|row| row.name.as_str()),
-                        || &local.efforts,
-                    )?
+                    let local = selection_summary(config, &state.model_ref, &state.reasoning, Ok(None));
+                    model_preference(&update.value, model, ModelNameScope::Discovered, local.models.iter().map(|row| row.name.as_str()))?
                 }
                 Err(_) => return Err(InvalidSessionSetting::unavailable(&update.id).into()),
             }
         };
-        drop(snapshot);
+        drop(state);
         self.update_selection(selection).await
     }
 }
 
-// Admit against catalogue IDs, without constructing client controls, allocating
-// labels or reading unrelated behavior and provider documents.
-fn preference<'a>(
-    update: &SessionSettingUpdate,
+// Admit against IDs without constructing client controls and labels.
+fn model_preference<'a>(
+    value: &serde_json::Value,
     active: &ModelRef,
     scope: fn(String) -> ModelNameScope,
     visible: impl Iterator<Item = &'a str>,
-    efforts: impl FnOnce() -> &'a [String],
 ) -> Result<SelectionUpdate, InvalidSessionSetting> {
-    let unavailable = || InvalidSessionSetting::unavailable(&update.id);
-    let absent = || InvalidSessionSetting::absent(&update.id);
-    let value = || {
-        update
-            .value
-            .as_str()
-            .ok_or_else(InvalidSessionSetting::wrong_type)
-    };
-    if update.id == "model" {
-        let mut visible = visible.peekable();
-        visible.peek().ok_or_else(unavailable)?;
-        let value = value()?;
-        if !visible.any(|name| name == value) {
-            return Err(absent());
-        }
-        return Ok(SelectionUpdate::Model {
-            model: value.to_owned(),
-            scope: scope(active.provider.clone()),
-        });
+    let mut visible = visible.peekable();
+    visible.peek().ok_or_else(|| InvalidSessionSetting::unavailable("model"))?;
+    let value = value.as_str().ok_or_else(InvalidSessionSetting::wrong_type)?;
+    if !visible.any(|name| name == value) {
+        return Err(InvalidSessionSetting::absent("model"));
     }
-    let choices = efforts();
+    Ok(SelectionUpdate::Model { model: value.to_owned(), scope: scope(active.provider.clone()) })
+}
+
+fn strict_effort(value: &serde_json::Value, choices: &[String]) -> Result<String, InvalidSessionSetting> {
     if choices.is_empty() {
-        return Err(unavailable());
+        return Err(InvalidSessionSetting::unavailable("reasoning_effort"));
     }
-    let effort = value()?
+    value.as_str().ok_or_else(InvalidSessionSetting::wrong_type)?
         .strip_prefix("effort:")
         .filter(|effort| choices.iter().any(|choice| choice == effort))
-        .ok_or_else(absent)?;
-    Ok(SelectionUpdate::ReasoningEffort(Some(effort.to_owned())))
+        .map(str::to_owned)
+        .ok_or_else(|| InvalidSessionSetting::absent("reasoning_effort"))
 }
 
 #[cfg(test)]

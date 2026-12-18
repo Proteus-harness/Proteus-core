@@ -30,6 +30,38 @@ fn metadata_allows_skip(
         && inputs_current()
 }
 
+/// A scan's source stamps and start time always describe the same attempt.
+#[derive(Default)]
+struct LastProfileScan(Option<(Instant, ConfigInputs)>);
+
+impl LastProfileScan {
+    fn observed(&self) -> Option<&ConfigInputs> {
+        self.0.as_ref().map(|(_, inputs)| inputs)
+    }
+
+    fn should_skip(
+        &self,
+        pending: bool,
+        now: Instant,
+        current: impl FnOnce(Option<&ConfigInputs>) -> bool,
+    ) -> bool {
+        metadata_allows_skip(
+            pending,
+            self.0.as_ref().map(|(started, _)| *started),
+            now,
+            || current(self.observed()),
+        )
+    }
+
+    async fn load(&mut self, path: &Path, started: Instant) -> (Result<AppConfig>, &mut ConfigInputs) {
+        let mut inputs = ConfigInputs::watching();
+        let config = AppConfig::load_observed(Some(path), &mut inputs).await;
+        // A slow scan does not earn another full interval after finishing.
+        let (_, observed) = self.0.insert((started, inputs));
+        (config, observed)
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -91,10 +123,9 @@ async fn start_with_polling(handle: &AppServerHandle, path: PathBuf, mut polling
     // stack; this owner can be started from deeply nested transport futures.
     tokio::spawn(Box::pin(async move {
         let physical = crate::core::physical_config_path(&path);
-        let mut last_scan_started = None;
+        let mut scan = LastProfileScan::default();
         let mut seen = None;
         let mut failed = None;
-        let mut inputs: Option<ConfigInputs> = None;
         let mut pending = false;
         let mut source_seen = physical.exists();
         loop {
@@ -112,22 +143,17 @@ async fn start_with_polling(handle: &AppServerHandle, path: PathBuf, mut polling
                 continue;
             };
             source_seen = true;
-            if metadata_allows_skip(pending, last_scan_started, poll.now, || {
-                poll.inputs_current(inputs.as_ref())
-            }) {
+            if scan.should_skip(pending, poll.now, |inputs| poll.inputs_current(inputs)) {
                 continue;
             }
-            // Only actual semantic attempts advance the age, including failures.
-            // A slow attempt does not earn another full interval after finishing.
-            last_scan_started = Some(poll.now);
             #[cfg(test)]
             poll.wait_before_observation().await;
             poll.record_scan();
-            let mut observed = ConfigInputs::watching();
-            let input = match AppConfig::load_observed(Some(&path), &mut observed).await {
+            let (config, observed) = scan.load(&path, poll.now).await;
+            let input = match config {
                 Ok(config) => {
                     agent_plugins::observe_inputs(
-                        &mut observed,
+                        observed,
                         agent_plugins::configured_roots(&config.addons),
                         &cwd,
                     );
@@ -145,7 +171,7 @@ async fn start_with_polling(handle: &AppServerHandle, path: PathBuf, mut polling
                 }
                 Err(error) => {
                     agent_plugins::observe_inputs(
-                        &mut observed,
+                        observed,
                         plugin_paths.iter().map(PathBuf::as_path),
                         &cwd,
                     );
@@ -155,7 +181,6 @@ async fn start_with_polling(handle: &AppServerHandle, path: PathBuf, mut polling
             if stop.is_cancelled() {
                 break;
             }
-            inputs = Some(observed);
             // Editors may temporarily write an incomplete file. A stable failure
             // is reported once; it never replaces the last validated assembly.
             if seen.as_ref() != Some(&input) {

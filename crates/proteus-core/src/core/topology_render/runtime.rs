@@ -3,8 +3,8 @@ use std::fmt::{self, Display, Write as _};
 use crate::core::{ToolTopology, TopologySnapshot};
 
 use super::helpers::{
-    finish_plain_text, mermaid_label, plain_text, selected_module, write_config_and_hooks,
-    write_profile, write_warnings,
+    finish_plain_text, mermaid_label, ordered_hooks, plain_text, profile_node_label, selected_module,
+    write_config_and_hooks, write_profile, write_warnings,
 };
 
 pub fn render_topology_runtime_path(snapshot: &TopologySnapshot) -> String {
@@ -54,12 +54,8 @@ pub fn render_topology_runtime_mermaid(snapshot: &TopologySnapshot) -> String {
         "    classDef output fill:#14261f,stroke:#3fbf7f,color:#e6e7ea\n",
         "    classDef warning fill:#2a1f13,stroke:#d8a21e,color:#e6e7ea\n",
     ));
-    let profile = if snapshot.profile.trim().is_empty() {
-        "default"
-    } else {
-        snapshot.profile.as_str()
-    };
-    Config.write(&mut out, format_args!("config<br/>{}", mermaid_label(profile)));
+    let profile = mermaid_label(profile_node_label(snapshot));
+    Config.write(&mut out, format_args!("config<br/>{profile}"));
     Output.write(&mut out, "Final output");
     for (node, slot) in [
         (Context, "context"),
@@ -179,15 +175,10 @@ fn runtime_mermaid_slot_label<'a>(
     fmt::from_fn(move |out| {
         if slot_id == "hook" {
             out.write_str("hook<br/>")?;
-            let mut hooks = snapshot.hooks.iter();
-            let Some(first) = hooks.next() else {
+            if snapshot.hooks.is_empty() {
                 return out.write_str("none");
-            };
-            write!(out, "{}", mermaid_label(first))?;
-            for hook in hooks {
-                write!(out, " -> {}", mermaid_label(hook))?;
             }
-            return Ok(());
+            return write!(out, "{}", ordered_hooks(snapshot, mermaid_label));
         }
         let (active, source) = match snapshot.slots.iter().find(|slot| slot.id == slot_id) {
             Some(slot) => selected_module(slot, |_| &snapshot.modules, "unknown").unwrap_or((

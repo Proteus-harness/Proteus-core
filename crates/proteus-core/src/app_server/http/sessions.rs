@@ -241,10 +241,7 @@ pub(super) async fn context_response(
     state: &HttpAppState,
     query: Option<&str>,
 ) -> Result<HttpResponse> {
-    let usage_only = query
-        .unwrap_or_default()
-        .split('&')
-        .any(|pair| pair == "view=usage");
+    let usage_only = super::query::has_query_flag(query, "view=usage");
     let (session_dir, opened) = resolve_read(state, query).await?;
     if let Some(server) = state.server_for_session_dir(&session_dir).await {
         if usage_only {
@@ -547,9 +544,11 @@ fn latest_usage<'a>(
 pub(super) async fn history_page_json(
     state: &HttpAppState,
     query: Option<&str>,
+    mobile_archive: bool,
 ) -> Result<AppTranscriptPage> {
     let (dir, opened) = resolve_read(state, query).await?;
     let [before, revision, limit] = query_params(query, ["before", "revision", "limit"])?;
+    let mobile_archive = mobile_archive && revision.as_deref().is_some_and(|name| !name.is_empty());
     let before = before.map(|value| value.parse::<usize>()).transpose()?;
     let rows = limit
         .map(|value| value.parse::<usize>())
@@ -557,27 +556,42 @@ pub(super) async fn history_page_json(
         .unwrap_or(proteus_contracts::app_protocol::HISTORY_PAGE_ROWS);
     let window = crate::core::session_read_cache::TranscriptWindow::new(before, rows)?;
     let storage = state.storage_service()?;
-    read_display(
+    #[cfg(unix)]
+    let expected = revision.clone();
+    let mut page = read_display(
         move || read_store(storage, dir, opened),
         |error| anyhow!("history page task failed: {error}"),
         #[cfg(unix)]
-        move |store| match revision.as_deref() {
-            // Retained named revisions need not match the current journal.
-            Some(revision) => {
-                crate::app_server::read_model::transcript_page(store, window, Some(revision))
-                    .map(Some)
-            }
-            None => store.read_saved_transcript_page(window, None),
-        },
+        move |store| store.read_saved_transcript_page(window, revision.as_deref()),
         #[cfg(unix)]
-        move |store| crate::app_server::read_model::transcript_page(store, window, None),
+        // Hits on a retained revision do not take the lock or consult today's
+        // source. A miss can repair only that requested revision.
+        move |store| crate::app_server::read_model::transcript_page(store, window, expected.as_deref()),
         #[cfg(not(unix))]
         move |store| {
             let _ = (store, window, revision);
             anyhow::bail!("paged history requires a source fingerprint on this platform")
         },
     )
-    .await
+    .await?;
+    if mobile_archive {
+        omit_large_archive_results(&mut page);
+    }
+    Ok(page)
+}
+
+fn omit_large_archive_results(page: &mut AppTranscriptPage) {
+    const MAX_INLINE_TOOL_RESULT_BYTES: usize = 64 * 1024;
+    for row in &mut page.messages {
+        if let Some(tool) = &mut row.tool
+            && tool
+                .result
+                .as_ref()
+                .is_some_and(|result| result.len() > MAX_INLINE_TOOL_RESULT_BYTES)
+        {
+            tool.result = None;
+        }
+    }
 }
 
 /// Read the prompt positions in a named projection without opening a runtime.

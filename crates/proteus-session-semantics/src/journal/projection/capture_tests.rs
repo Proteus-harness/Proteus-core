@@ -227,6 +227,43 @@ fn capture_reports_the_inserted_index_not_the_last_message() {
 }
 
 #[test]
+fn uncaptured_result_preserves_shared_history_then_bound_results_keep_order() {
+    let mut fixture = Fixture::new();
+    let call = ToolCall::new("auxiliary", "probe", json!({}));
+    for phase in [
+        ToolCallRecordPhase::Requested {
+            owner: OperationOwner::Workflow,
+        },
+        ToolCallRecordPhase::Resolved {
+            resolution: ToolCallResolution::Allowed,
+        },
+    ] {
+        fixture.apply(JournalEntry::ToolCallRecorded(ToolCallRecorded {
+            call: call.clone(),
+            phase,
+        }));
+    }
+    let retained_history = Arc::clone(&fixture.state.history);
+    let retained_capture = Arc::clone(&fixture.state.capture);
+    let auxiliary = fixture.completion(ToolResult::ok(call.id, "not captured"), false);
+    fixture.state.apply(&auxiliary).unwrap();
+    assert!(Arc::ptr_eq(&retained_history, &fixture.state.history));
+    assert!(Arc::ptr_eq(&retained_capture, &fixture.state.capture));
+    assert_eq!(fixture.state.history_revision, 1);
+
+    let first = ToolResult::ok("first".into(), "first result");
+    let second = ToolResult::ok("second".into(), "second result");
+    for result in [&second, &first] {
+        let completion = fixture.completion(result.clone(), false);
+        fixture.state.apply(&completion).unwrap();
+    }
+    assert_eq!(retained_history.len(), 2);
+    assert_eq!(fixture.state.history_revision, 3);
+    assert_eq!(fixture.state.history[2], fixture.bindings[0].message(first));
+    assert_eq!(fixture.state.history[3], fixture.bindings[1].message(second));
+}
+
+#[test]
 fn root_settlement_releases_its_effect_without_discarding_a_child_effect() {
     let mut fixture = Fixture::new();
     let child = new_thread_id();

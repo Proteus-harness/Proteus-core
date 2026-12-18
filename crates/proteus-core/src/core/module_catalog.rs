@@ -1,4 +1,8 @@
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap, btree_map::Entry},
+    path::Path,
+    sync::Arc,
+};
 
 use anyhow::Result;
 use proteus_contracts::standard_process_authority::{
@@ -9,14 +13,17 @@ mod components;
 mod tools;
 
 use crate::{
-    contracts::{ApprovalPolicy, ContextBuilder, HookHandler, Model, SessionStorage, Workflow},
+    contracts::{
+        ApprovalPolicy, ContextBuilder, HookHandler, Model, SessionStorage, ToolSource, Workflow,
+    },
     core::{AppConfig, ModelConfig},
-    domain::{ModuleKind, ModuleManifest, SlotId, slot},
+    domain::{ModuleKind, ModuleManifest, SlotId, ToolSafety, slot},
     process_adapters::{
         ContextProviders, ProcessApprovalPolicy, ProcessComponentLauncher, ProcessContextBuilder,
         ProcessContextProvider, ProcessExportConfig, ProcessHookAdapter, ProcessModel,
         ProcessSessionStorage, ProcessWorkflowAdapter,
     },
+    tools::RequestUserInputTool,
 };
 
 /// The settings catalog describes tools; execution keeps the complete ToolSpec.
@@ -62,27 +69,77 @@ impl ToolInventory {
     }
 
     pub(crate) fn new(
-        registered: Vec<(crate::contracts::ToolSource, ToolListing)>,
-        discovered: Vec<(crate::contracts::ToolSource, ToolListing)>,
+        registered: impl IntoIterator<Item = (ToolSource, ToolListing)>,
+        discovered: Vec<(ToolSource, ToolListing)>,
     ) -> Self {
-        // Preserve the last registered row and otherwise the first discovery.
-        // Keep only the owners needed for fallback diagnostics, in offer order.
-        let mut rows = std::collections::BTreeMap::new();
-        for row in registered {
-            rows.insert(row.1.name.clone(), row);
+        // A live spec can report a name different from its registration key.
+        // Resolve ties as before: greatest source label, last sample on equal labels.
+        let mut rows = BTreeMap::<String, (ToolSource, String, ToolSafety)>::new();
+        for (
+            source,
+            ToolListing {
+                name,
+                description,
+                safety,
+            },
+        ) in registered
+        {
+            match rows.entry(name) {
+                Entry::Vacant(slot) => {
+                    slot.insert((source, description, safety));
+                }
+                Entry::Occupied(mut slot) if slot.get().0.label() <= source.label() => {
+                    slot.insert((source, description, safety));
+                }
+                Entry::Occupied(_) => {}
+            }
         }
+        for builtin in RequestUserInputTool::ALL {
+            let name = builtin.name();
+            if !rows.contains_key(name) {
+                rows.insert(
+                    name.to_owned(),
+                    (
+                        RequestUserInputTool::source(),
+                        RequestUserInputTool::DESCRIPTION.to_owned(),
+                        RequestUserInputTool::SAFETY,
+                    ),
+                );
+            }
+        }
+
         let mut conflicts = Vec::new();
-        for (source, spec) in discovered {
-            if let Some((chosen, _)) = rows.get(&spec.name) {
+        for (
+            source,
+            ToolListing {
+                name,
+                description,
+                safety,
+            },
+        ) in discovered
+        {
+            if let Some((chosen, _, _)) = rows.get(&name) {
                 if chosen.process_owner() != source.process_owner() {
-                    conflicts.push((spec.name, chosen.clone(), source));
+                    conflicts.push((name, chosen.clone(), source));
                 }
             } else {
-                rows.insert(spec.name.clone(), (source, spec));
+                rows.insert(name, (source, description, safety));
             }
         }
         Self {
-            rows: rows.into_values().collect(),
+            rows: rows
+                .into_iter()
+                .map(|(name, (source, description, safety))| {
+                    (
+                        source,
+                        ToolListing {
+                            name,
+                            description,
+                            safety,
+                        },
+                    )
+                })
+                .collect(),
             conflicts,
         }
     }
@@ -418,6 +475,83 @@ impl ModuleCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_inventory_keeps_registered_priority_and_offer_order() {
+        use crate::contracts::ProcessToolOwner;
+
+        let process = |component_id: &str, module_id: &str| ToolSource::Process {
+            owner: ProcessToolOwner {
+                component_id: component_id.into(),
+                module_id: module_id.into(),
+            },
+        };
+        let row = |source, name: &str, description: &str| {
+            (
+                source,
+                ToolListing {
+                    name: name.into(),
+                    description: description.into(),
+                    safety: ToolSafety::ReadOnly,
+                },
+            )
+        };
+        let equal_first = process("team/project", "tool");
+        let equal_last = process("team", "project/tool");
+        let other = process("other", "tool");
+        let active_prompt = ToolSource::builtin("active-prompt");
+        assert_eq!(equal_first.label(), equal_last.label());
+        assert_ne!(equal_first, equal_last);
+        let inventory = ToolInventory::new(
+            [
+                row(equal_first.clone(), "shared", "first high label"),
+                row(equal_last.clone(), "shared", "last high label"),
+                row(other.clone(), "shared", "last sample but lower label"),
+                row(active_prompt.clone(), "AskUserQuestion", "live prompt"),
+            ],
+            vec![
+                row(equal_first.clone(), "new", "first offer"),
+                row(other.clone(), "new", "later offer"),
+                row(equal_last.clone(), "shared", "same owner"),
+                row(equal_first.clone(), "shared", "collision"),
+                row(other.clone(), "request_user_input", "not a builtin"),
+            ],
+        );
+
+        assert_eq!(
+            inventory
+                .rows
+                .iter()
+                .map(|(_, row)| row.name.as_str())
+                .collect::<Vec<_>>(),
+            ["AskUserQuestion", "new", "request_user_input", "shared"]
+        );
+        let (source, spec) = inventory.by_name("shared").unwrap();
+        assert_eq!(source, &equal_last);
+        assert_eq!(spec.description, "last high label");
+        let (source, spec) = inventory.by_name("new").unwrap();
+        assert_eq!(source, &equal_first);
+        assert_eq!(spec.description, "first offer");
+        let (source, spec) = inventory.by_name("AskUserQuestion").unwrap();
+        assert_eq!(source, &active_prompt);
+        assert_eq!(spec.description, "live prompt");
+        let (source, spec) = inventory.by_name("request_user_input").unwrap();
+        assert_eq!(source, &RequestUserInputTool::source());
+        assert_eq!(spec.description, RequestUserInputTool::DESCRIPTION);
+
+        assert_eq!(
+            inventory.conflicts,
+            [
+                ("new".into(), equal_first.clone(), other.clone()),
+                ("shared".into(), equal_last, equal_first),
+                (
+                    "request_user_input".into(),
+                    RequestUserInputTool::source(),
+                    other,
+                ),
+            ]
+        );
+    }
 
     #[test]
     fn same_id_selects_the_implementation_of_the_requested_slot() {

@@ -124,6 +124,14 @@ impl PreparedSession {
 
     fn open(service: StorageService, session_dir: PathBuf, preview: bool) -> Result<Self> {
         let store = RemoteSessionStore::open(service, session_dir)?;
+        Self::from_store_for_resume(store, preview)
+    }
+
+    pub(crate) fn from_store_for_http(store: RemoteSessionStore) -> Result<Self> {
+        Self::from_store_for_resume(store, true)
+    }
+
+    fn from_store_for_resume(store: RemoteSessionStore, preview: bool) -> Result<Self> {
         if preview && store.service.supports_display_tail() {
             let cached = store.saved_startup_candidate();
             let (records, source_matches) = store

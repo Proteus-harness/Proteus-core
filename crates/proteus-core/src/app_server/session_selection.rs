@@ -80,14 +80,7 @@ impl Selection {
 
 pub(super) fn resolved_path(path: &Path) -> Result<PathBuf> {
     let selection = crate::core::config_selection(path)?;
-    let absolute = std::path::absolute(crate::core::physical_config_path(path))?;
-    let resolved = absolute
-        .ancestors()
-        .find_map(|ancestor| {
-            std::fs::canonicalize(ancestor)
-                .ok()
-                .map(|root| root.join(absolute.strip_prefix(ancestor).expect("ancestor")))
-        })
+    let resolved = super::path_utils::config_file_identity(path)?
         .context("cannot resolve selection profile path")?;
     crate::core::with_config_selection(resolved, selection)
 }
@@ -350,6 +343,11 @@ pub(super) enum SelectionUpdate {
     },
     ReasoningEnabled(bool),
     ReasoningEffort(Option<String>),
+    AdmittedReasoningEffort {
+        state: crate::core::RuntimeExecutionState,
+        effort: String,
+        catalog: Option<Arc<crate::contracts::ModelCatalog>>,
+    },
     DefaultReasoningEffort {
         model: ModelRef,
         effort: String,
@@ -416,6 +414,17 @@ impl super::AppServerHandle {
                         .set_reasoning_effort_with_commit(effort, |config, model, reasoning| {
                             server.persist_selection(config, model, reasoning, true)
                         })
+                        .await
+                }
+                SelectionUpdate::AdmittedReasoningEffort { state, effort, catalog } => {
+                    server
+                        .runtime
+                        .set_admitted_reasoning_effort_with_commit(
+                            effort,
+                            &state,
+                            catalog.as_ref(),
+                            |config, model, reasoning| server.persist_selection(config, model, reasoning, true),
+                        )
                         .await
                 }
                 SelectionUpdate::DefaultReasoningEffort { model, effort } => {

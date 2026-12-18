@@ -3,12 +3,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use crate::{
     core::{
-        JournalEntry, JournalRecord, ModelResponseOutcome, SessionStore, ToolCallRecordPhase,
-        TurnSettlementStatus,
+        JournalEntry, JournalRecord, ModelResponseOutcome, ToolCallRecordPhase, TurnSettlementStatus,
+        session_store::read_canonical_journal,
     },
     domain::{ToolCall, ToolCallResolution},
 };
@@ -48,15 +48,7 @@ pub fn read_eval_report(
     storage: crate::core::StorageService,
     path: impl AsRef<Path>,
 ) -> Result<EvalReport> {
-    let session_dir = path.as_ref().to_path_buf();
-    let store = SessionStore::open(storage, session_dir.clone()).with_context(|| {
-        format!(
-            "failed to open canonical session journal at {}",
-            session_dir.display()
-        )
-    })?;
-    // Use the shared corruption/linkage gate without projecting unused state.
-    let records = store.load_validated_records()?;
+    let (store, records) = read_canonical_journal(storage, path.as_ref())?;
     let mut report = EvalReport {
         journal_path: PathBuf::new(),
         records: records.len(),
@@ -239,6 +231,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::core::SessionStore;
     use crate::{
         contracts::{ExecutionAttribution, ModelCallOrigin},
         core::{

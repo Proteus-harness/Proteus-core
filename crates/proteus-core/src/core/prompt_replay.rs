@@ -5,13 +5,13 @@ use std::{
     time::Instant,
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     contracts::Model,
-    core::{JournalEntry, ModelResponseOutcome, SessionStore},
+    core::{JournalEntry, ModelResponseOutcome, session_store::read_canonical_journal},
     domain::{ExchangeId, ExecutionId, ModelRef, SessionId, ThreadId, ToolSurface, TurnId},
     model_standard::{
         CanonicalModelRequest, CanonicalModelResponse, ContentPart, ModelResponseValidationContext,
@@ -117,16 +117,8 @@ pub async fn replay_prompt(
     model: Arc<dyn Model>,
     options: PromptReplayOptions,
 ) -> Result<PromptReplayReport> {
-    let session_dir = path.as_ref().to_path_buf();
-    let store = SessionStore::open(storage, session_dir.clone()).with_context(|| {
-        format!(
-            "failed to open canonical session journal at {}",
-            session_dir.display()
-        )
-    })?;
-    // Validate the entire journal even when the requested exchange is near the start.
-    let (request, exchange) =
-        select_exchange(store.load_validated_records()?, options.exchange_id)?;
+    let (store, records) = read_canonical_journal(storage, path.as_ref())?;
+    let (request, exchange) = select_exchange(records, options.exchange_id)?;
     let request_hosted_tools = hosted_tool_names(&request);
     if !request_hosted_tools.is_empty() && !options.allow_hosted_tools {
         bail!(

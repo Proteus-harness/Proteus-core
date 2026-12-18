@@ -33,6 +33,14 @@ fn row(role: &str, text: String) -> Row {
     }
 }
 
+pub(super) struct AdmittedRuntime(EventEnvelope);
+
+impl AdmittedRuntime {
+    pub(super) fn event(&self) -> &Event {
+        &self.0.event
+    }
+}
+
 impl Transcript {
     pub fn replace(&mut self, snapshot: AppSessionSnapshot) {
         if self.session == Some(snapshot.session_id)
@@ -65,7 +73,11 @@ impl Transcript {
         self.rows.push(message);
     }
 
-    pub fn accepts(&mut self, envelope: &EventEnvelope) -> bool {
+    pub(super) fn admit(&mut self, envelope: EventEnvelope) -> Option<AdmittedRuntime> {
+        self.accepts(&envelope).then_some(AdmittedRuntime(envelope))
+    }
+
+    fn accepts(&mut self, envelope: &EventEnvelope) -> bool {
         if self.session != Some(envelope.session_id) {
             return false;
         }
@@ -92,10 +104,7 @@ impl Transcript {
         self.root == Some(envelope.thread_id)
     }
 
-    pub fn apply(&mut self, envelope: EventEnvelope) {
-        if !self.accepts(&envelope) {
-            return;
-        }
+    pub(super) fn apply_admitted(&mut self, AdmittedRuntime(envelope): AdmittedRuntime) {
         self.activity = match &envelope.event {
             Event::TurnStarted { .. } => Some("Подготовка"),
             Event::ModelRequestPrepared { .. } => Some("Ожидаю модель"),
@@ -273,6 +282,14 @@ impl Transcript {
 mod tests {
     use super::*;
     use proteus_contracts::domain::{EventContext, new_message_id, new_session_id, new_thread_id};
+
+    impl Transcript {
+        fn apply(&mut self, envelope: EventEnvelope) {
+            if let Some(admitted) = self.admit(envelope) {
+                self.apply_admitted(admitted);
+            }
+        }
+    }
 
     #[test]
     fn a_child_binding_crosses_threads_only_after_the_parent_announces_it() {

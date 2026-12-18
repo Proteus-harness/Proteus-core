@@ -115,7 +115,76 @@ enum ResumeCache {
 async fn assert_streamed_resume_history(cache: ResumeCache) {
     use proteus_contracts::app_protocol::http::ResumeUpdate;
 
-    let (state, server, root) = test_state().await;
+    use crate::contracts::{SessionStorage, SessionStorageRequest, SessionStorageResponse};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingStorage {
+        inner: crate::core::StorageService,
+        opens: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionStorage for CountingStorage {
+        fn supports_model_request_summary(&self) -> bool {
+            self.inner.supports_model_request_summary()
+        }
+
+        fn supports_checkpoint_suffix(&self) -> bool {
+            self.inner.supports_checkpoint_suffix()
+        }
+
+        fn supports_display_projection(&self) -> bool {
+            self.inner.supports_display_projection()
+        }
+
+        fn supports_display_tail(&self) -> bool {
+            self.inner.supports_display_tail()
+        }
+
+        fn supports_workspace_health(&self) -> bool {
+            self.inner.supports_workspace_health()
+        }
+
+        fn supports_attachment_retention(&self) -> bool {
+            self.inner.supports_attachment_retention()
+        }
+
+        fn supports_delete_closed(&self) -> bool {
+            self.inner.supports_delete_closed()
+        }
+
+        async fn execute(
+            &self,
+            request: SessionStorageRequest,
+        ) -> anyhow::Result<SessionStorageResponse> {
+            if matches!(request, SessionStorageRequest::Open { .. }) {
+                self.opens.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.execute(request).await
+        }
+
+        async fn execute_borrowed(
+            &self,
+            request: &SessionStorageRequest,
+        ) -> anyhow::Result<SessionStorageResponse> {
+            if matches!(request, SessionStorageRequest::Open { .. }) {
+                self.opens.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.execute_borrowed(request).await
+        }
+
+        fn execute_blocking(
+            &self,
+            request: SessionStorageRequest,
+        ) -> anyhow::Result<SessionStorageResponse> {
+            if matches!(request, SessionStorageRequest::Open { .. }) {
+                self.opens.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.execute_blocking(request)
+        }
+    }
+
+    let (mut state, server, root) = test_state().await;
     let storage = server.storage.clone().unwrap();
     let supports_display_tail = storage.supports_display_tail();
     let store = crate::core::SessionStore::new(
@@ -170,12 +239,21 @@ async fn assert_streamed_resume_history(cache: ResumeCache) {
         store.saved_display_page().is_some(),
         cache != ResumeCache::Missing
     );
-    let before = std::fs::read(store.journal_path()).unwrap();
+    let dir = store.session_dir().to_owned();
+    let journal = store.journal_path().to_owned();
+    let session_id = store.session_id();
+    let before = std::fs::read(&journal).unwrap();
+    drop(store);
+    let opens = Arc::new(AtomicUsize::new(0));
+    state.storage = Some(Arc::new(CountingStorage {
+        inner: state.storage_service().unwrap(),
+        opens: opens.clone(),
+    }));
     let request = Request::post("/resume/stream")
         .header(AUTHORIZATION, "Bearer session-secret")
         .body(Full::new(Bytes::from(
             serde_json::to_vec(&json!({
-                "id": "streamed-open", "session_dir": store.session_dir()
+                "id": "streamed-open", "session_dir": dir
             }))
             .unwrap(),
         )))
@@ -191,7 +269,7 @@ async fn assert_streamed_resume_history(cache: ResumeCache) {
     assert_eq!(matches!(first, ResumeUpdate::History { .. }), expects_page);
     let (page, finished) = match first {
         ResumeUpdate::History { session_dir, page } => {
-            assert_eq!(session_dir, store.session_dir());
+            assert_eq!(session_dir, dir);
             assert_eq!((page.start, page.total), (0, total));
             let done = body.frame().await.unwrap().unwrap().into_data().unwrap();
             (Some(page), serde_json::from_slice(&done).unwrap())
@@ -203,10 +281,16 @@ async fn assert_streamed_resume_history(cache: ResumeCache) {
             response: StdioOutput::Response { ok: true, id: Some(id), .. }
         } if id == "streamed-open"));
     assert!(body.frame().await.is_none());
+    assert_eq!(
+        opens.load(Ordering::SeqCst),
+        1,
+        "cold canonical resume must reuse the gated Open"
+    );
     let live = state
-        .server_for_session_dir(store.session_dir())
+        .server_for_session_dir(&dir)
         .await
         .unwrap();
+    assert_eq!(live.session_id(), session_id);
     let rows = live.transcript().await.unwrap();
     assert_eq!(rows.len(), total);
     assert_eq!(rows.last().unwrap().text, "cold streamed history");
@@ -219,7 +303,7 @@ async fn assert_streamed_resume_history(cache: ResumeCache) {
             serde_json::to_vec(&page.messages).unwrap(),
         );
     }
-    assert_eq!(std::fs::read(store.journal_path()).unwrap(), before);
+    assert_eq!(std::fs::read(journal).unwrap(), before);
     shutdown_test_servers(&state).await;
 }
 
@@ -285,7 +369,7 @@ async fn paged_snapshot_full_history_and_revision_checked_pages_agree() {
         store.session_dir().display(),
         cursor.revision
     );
-    let page = super::super::sessions::history_page_json(&state, Some(&query))
+    let page = super::super::sessions::history_page_json(&state, Some(&query), false)
         .await
         .unwrap();
     assert_eq!((page.start, page.messages.len()), (21, 50));
@@ -302,7 +386,7 @@ async fn paged_snapshot_full_history_and_revision_checked_pages_agree() {
             store.session_dir().display(),
             cursor.revision
         );
-        let window = super::super::sessions::history_page_json(&state, Some(&request))
+        let window = super::super::sessions::history_page_json(&state, Some(&request), false)
             .await
             .unwrap();
         assert_eq!(window.revision, cursor.revision);
@@ -319,7 +403,7 @@ async fn paged_snapshot_full_history_and_revision_checked_pages_agree() {
     for invalid in ["0", "101", "-1", "huge", "18446744073709551616"] {
         let request = format!("{query}&limit={invalid}");
         assert!(
-            super::super::sessions::history_page_json(&state, Some(&request))
+            super::super::sessions::history_page_json(&state, Some(&request), false)
                 .await
                 .is_err()
         );
@@ -364,7 +448,7 @@ async fn paged_snapshot_full_history_and_revision_checked_pages_agree() {
                     "{damage}: active history summary"
                 );
             } else {
-                let recovered = super::super::sessions::history_page_json(&state, Some(&query))
+                let recovered = super::super::sessions::history_page_json(&state, Some(&query), false)
                     .await
                     .unwrap();
                 assert_eq!(recovered.revision, cursor.revision, "{damage}");
@@ -387,13 +471,13 @@ async fn paged_snapshot_full_history_and_revision_checked_pages_agree() {
         store.session_dir().display()
     );
     assert!(
-        super::super::sessions::history_page_json(&state, Some(&query))
+        super::super::sessions::history_page_json(&state, Some(&query), false)
             .await
             .is_err()
     );
     let query = format!("session_dir={}&before=abc", store.session_dir().display());
     assert!(
-        super::super::sessions::history_page_json(&state, Some(&query))
+        super::super::sessions::history_page_json(&state, Some(&query), false)
             .await
             .is_err()
     );
@@ -426,7 +510,7 @@ async fn paged_snapshot_full_history_and_revision_checked_pages_agree() {
         store.session_dir().display(),
         cursor.revision
     );
-    let reopened = super::super::sessions::history_page_json(&state, Some(&query))
+    let reopened = super::super::sessions::history_page_json(&state, Some(&query), false)
         .await
         .unwrap();
     assert_eq!(

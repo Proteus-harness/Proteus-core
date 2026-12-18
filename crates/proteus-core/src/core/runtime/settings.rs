@@ -1,4 +1,21 @@
 use super::*;
+use super::execution::ExecutionAdmissionSnapshot;
+
+enum EffortSource<'a> {
+    Direct,
+    ConditionalDefault(&'a ModelRef),
+    Admitted {
+        state: &'a RuntimeExecutionState,
+        catalog: Option<&'a Arc<crate::contracts::ModelCatalog>>,
+    },
+}
+
+fn same_effort_source(current: &ExecutionAdmissionSnapshot, expected: &RuntimeExecutionState) -> bool {
+    // Conservatively refuse a replaced runtime, including a tools/profile reload.
+    Arc::ptr_eq(&current.runtime, &expected.runtime)
+        && current.model_ref == expected.model_ref
+        && current.reasoning == expected.reasoning
+}
 
 impl AgentRuntime {
     pub(crate) async fn set_permission_mode_with_commit<F, Fut>(
@@ -290,7 +307,27 @@ impl AgentRuntime {
         F: FnOnce(Arc<AppConfig>, ModelRef, ReasoningConfig) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
-        self.apply_reasoning_effort(effort, None, commit).await
+        self.apply_reasoning_effort(effort, EffortSource::Direct, commit).await
+    }
+
+    /// Commit an explicit session choice only in the state its catalog admitted.
+    pub(crate) async fn set_admitted_reasoning_effort_with_commit<F, Fut>(
+        &self,
+        effort: String,
+        admitted: &RuntimeExecutionState,
+        catalog: Option<&Arc<crate::contracts::ModelCatalog>>,
+        commit: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(Arc<AppConfig>, ModelRef, ReasoningConfig) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        self.apply_reasoning_effort(
+            Some(effort),
+            EffortSource::Admitted { state: admitted, catalog },
+            commit,
+        )
+        .await
     }
 
     /// A client-supplied fallback is scoped to this model and runtime.
@@ -299,14 +336,16 @@ impl AgentRuntime {
         model: &ModelRef,
         effort: String,
     ) -> Result<()> {
-        self.apply_reasoning_effort(Some(effort), Some(model), |_, _, _| async { Ok(()) })
-            .await
+        self.apply_reasoning_effort(Some(effort), EffortSource::ConditionalDefault(model), |_, _, _| async {
+            Ok(())
+        })
+        .await
     }
 
     async fn apply_reasoning_effort<F, Fut>(
         &self,
         effort: Option<String>,
-        default_for: Option<&ModelRef>,
+        source: EffortSource<'_>,
         commit: F,
     ) -> Result<()>
     where
@@ -315,14 +354,20 @@ impl AgentRuntime {
     {
         let _guard = self.services.reload_lock.lock().await;
         let admission = self.capture_execution_snapshot(None).await;
-        if let Some(model) = default_for
+        if let EffortSource::ConditionalDefault(model) = source
             && (admission.model_ref.as_ref() != Some(model) || admission.reasoning.effort.is_some())
         {
             return Ok(());
         }
+        if let EffortSource::Admitted { state: expected, .. } = source {
+            anyhow::ensure!(
+                same_effort_source(&admission, expected),
+                "model or reasoning settings changed during selection; retry selection"
+            );
+        }
         let snapshot = admission.runtime;
-        let catalog = match (admission.model_ref.as_ref(), effort.as_deref(), default_for) {
-            (Some(active), Some(effort), Some(_)) => {
+        let catalog = match (admission.model_ref.as_ref(), effort.as_deref(), &source) {
+            (Some(active), Some(effort), EffortSource::ConditionalDefault(_)) => {
                 let Some(catalog) = snapshot
                     .registry
                     .last_shared_model_catalog(&active.provider)
@@ -341,7 +386,13 @@ impl AgentRuntime {
                 }
                 Some(catalog)
             }
-            (Some(active), Some(effort), None) => {
+            (Some(active), Some(_), EffortSource::Admitted { catalog: Some(expected), .. })
+                if snapshot.registry.choice_catalog_is_current(&active.provider, expected) =>
+            {
+                // Same runtime overlay and the same raw cache record admitted the exact choice.
+                None
+            }
+            (Some(active), Some(effort), EffortSource::Direct | EffortSource::Admitted { .. }) => {
                 snapshot
                     .registry
                     .model_catalog_for_choice(&active.provider, false, |catalog| {
@@ -402,8 +453,7 @@ impl AgentRuntime {
             None => reasoning.effort = None,
         }
         let model = state.model_ref.clone();
-        let config = default_for
-            .is_none()
+        let config = (!matches!(source, EffortSource::ConditionalDefault(_)))
             .then(|| state.runtime.assembly_plan.shared_config());
         drop(state);
         if let (Some(config), Some(model)) = (config, model) {

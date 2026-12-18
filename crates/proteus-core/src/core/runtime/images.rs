@@ -78,19 +78,9 @@ impl ImageStore {
                 std::fs::File::open(&self.root)?.sync_all()?;
             }
             let path = std::fs::canonicalize(path)?;
-            parts.push(ContentPart::Image {
-                image: ImageRef {
-                    id,
-                    name: image.name,
-                    mime_type: image.mime_type,
-                    path,
-                },
-            });
+            parts.push(image_part(id, path, image.name, image.mime_type));
         }
-        if !input.text.is_empty() {
-            parts.push(ContentPart::Text { text: input.text });
-        }
-        Ok(CanonicalMessage::new(MessageRole::User, parts))
+        Ok(user_message(input.text, parts))
     }
 
     pub(super) async fn admit_to_session(
@@ -100,42 +90,50 @@ impl ImageStore {
         let mut parts = Vec::new();
         for image in input.decoded {
             let (id, path) = store.put_blob(image.bytes).await?;
-            parts.push(ContentPart::Image {
-                image: ImageRef {
-                    id,
-                    name: image.name,
-                    mime_type: image.mime_type,
-                    path,
-                },
-            });
+            parts.push(image_part(id, path, image.name, image.mime_type));
         }
-        if !input.text.is_empty() {
-            parts.push(ContentPart::Text { text: input.text });
-        }
-        Ok(CanonicalMessage::new(MessageRole::User, parts))
+        Ok(user_message(input.text, parts))
     }
 
-    pub(super) fn read(&self, id: &str) -> Result<(Vec<u8>, &'static str)> {
+    fn read(&self, id: &str) -> Result<Vec<u8>> {
         ensure!(
             id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit()),
             "invalid image id"
         );
-        let bytes = std::fs::read(self.root.join(id))?;
-        let mime = crate::domain::image_mime_type(&bytes)
-            .ok_or_else(|| anyhow::anyhow!("invalid stored image"))?;
-        Ok((bytes, mime))
+        Ok(std::fs::read(self.root.join(id))?)
     }
+}
+
+// Filesystem and SessionStore admission have distinct durability policies,
+// but project the same accepted attachments into the user message.
+fn image_part(id: String, path: PathBuf, name: String, mime_type: String) -> ContentPart {
+    ContentPart::Image {
+        image: ImageRef {
+            id,
+            name,
+            mime_type,
+            path,
+        },
+    }
+}
+
+fn user_message(text: String, mut parts: Vec<ContentPart>) -> CanonicalMessage {
+    if !text.is_empty() {
+        parts.push(ContentPart::Text { text });
+    }
+    CanonicalMessage::new(MessageRole::User, parts)
 }
 
 impl super::AgentRuntime {
     pub fn image_bytes(&self, id: &str) -> Result<(Vec<u8>, &'static str)> {
-        if let Some(store) = &self.session.session_store {
-            let bytes = store.read_blob_by_hash(id.to_owned(), MAX_IMAGE_BYTES as u64)?;
-            let mime = crate::domain::image_mime_type(&bytes)
-                .ok_or_else(|| anyhow::anyhow!("invalid stored image"))?;
-            return Ok((bytes, mime));
-        }
-        self.services.images.read(id)
+        let bytes = if let Some(store) = &self.session.session_store {
+            store.read_blob_by_hash(id.to_owned(), MAX_IMAGE_BYTES as u64)?
+        } else {
+            self.services.images.read(id)?
+        };
+        let mime = crate::domain::image_mime_type(&bytes)
+            .ok_or_else(|| anyhow::anyhow!("invalid stored image"))?;
+        Ok((bytes, mime))
     }
 
     pub async fn run_input(

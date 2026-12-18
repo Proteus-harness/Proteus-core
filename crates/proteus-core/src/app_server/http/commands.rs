@@ -12,6 +12,60 @@ use crate::{
 use super::super::{command_response, to_payload};
 use super::{config::new_request_id, sessions::server_for_session, state::HttpAppState};
 
+pub(super) async fn app_request_response(
+    state: &HttpAppState,
+    request: StdioRequest,
+    query: Option<&str>,
+) -> super::HttpResponse {
+    use hyper::StatusCode;
+    use super::responses::json_response;
+    use crate::app_server::commands::CommandReply;
+
+    // A generic authenticated /request caller keeps exactly the old response.
+    // Only the managed child and an explicit client opt-in may use this form.
+    if state.managed_tui
+        && query.is_some_and(|query| query.split('&').any(|part| part == "tui_config=1"))
+        && let StdioRequest::ExecuteCommand { id, text } = request
+    {
+        let result = async {
+            super::sessions::server_for_query(state, query)
+                .await?
+                .execute_command_reply(id.clone(), &text, true)
+                .await
+        }
+        .await;
+        let result = match result {
+            Ok(CommandReply::Config(config)) => {
+                #[derive(serde::Serialize)]
+                struct ConfigOutput {
+                    kind: &'static str,
+                    config: Box<proteus_contracts::app_protocol::config::ConfigSummary>,
+                }
+                #[derive(serde::Serialize)]
+                struct ConfigResponse {
+                    #[serde(rename = "type")]
+                    kind: &'static str,
+                    id: Option<String>,
+                    ok: bool,
+                    output: ConfigOutput,
+                    error: Option<String>,
+                }
+                return json_response(StatusCode::OK, &ConfigResponse {
+                    kind: "response",
+                    id,
+                    ok: true,
+                    output: ConfigOutput { kind: "config", config },
+                    error: None,
+                });
+            }
+            Ok(CommandReply::Legacy(output)) => to_payload(output),
+            Err(error) => Err(error),
+        };
+        return json_response(StatusCode::OK, &command_response(id, result));
+    }
+    json_response(StatusCode::OK, &execute_app_request(state, request, query).await)
+}
+
 pub(super) async fn execute_app_request(
     state: &HttpAppState,
     request: StdioRequest,

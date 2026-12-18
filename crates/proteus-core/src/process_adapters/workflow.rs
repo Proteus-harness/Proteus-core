@@ -20,18 +20,18 @@ use crate::{
         WORKFLOW_HOST_VISIBLE_TOOLS_METHOD, Workflow, WorkflowBuildContextRequest,
         WorkflowCompleteModelRequest, WorkflowEmitEventRequest, WorkflowExecuteToolRequest,
         WorkflowExecuteToolsRequest, WorkflowHistoryCheckpoint, WorkflowHostAck,
-        WorkflowInvocationContext, WorkflowModelStreamCursor, WorkflowOutput,
+        WorkflowInvocationContext, WorkflowModelStreamCursor, WorkflowModelStreamItem, WorkflowOutput,
         WorkflowPrepareContextRequest, WorkflowRuntimeStatusRequest, WorkflowSelectToolsRequest,
         WorkflowVisibleToolsRequest,
     },
     core::workflow_host::WorkflowHostRuntime,
     domain::AgentTask,
-    model_standard::CanonicalMessage,
+    model_standard::{CanonicalMessage, CanonicalModelResponse},
 };
 
 use super::{
     ProcessExportClient, ProcessExportConfig,
-    host_rpc::{decode, encode, encode_operation},
+    host_rpc::{decode, encode, encode_operation_with},
 };
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
@@ -130,19 +130,66 @@ struct ProcessWorkflowDispatcher {
     runtime: Arc<WorkflowHostRuntime>,
 }
 
+fn encode_model_response(
+    response: CanonicalModelResponse,
+    method: &str,
+) -> Result<serde_json::Value, ProcessModuleRpcError> {
+    encode_with_model_metadata(response, method, &["provider_metadata"], |response| Some(response))
+}
+
+fn encode_model_stream_item(
+    item: WorkflowModelStreamItem,
+    method: &str,
+) -> Result<serde_json::Value, ProcessModuleRpcError> {
+    encode_with_model_metadata(item, method, &["response", "provider_metadata"], |item| {
+        match item {
+            WorkflowModelStreamItem::Response { response } => Some(response),
+            _ => None,
+        }
+    })
+}
+
+fn encode_with_model_metadata<T: serde::Serialize>(
+    mut value: T,
+    method: &str,
+    path: &[&str],
+    response: impl Fn(&mut T) -> Option<&mut CanonicalModelResponse>,
+) -> Result<serde_json::Value, ProcessModuleRpcError> {
+    let Some(model) = response(&mut value) else {
+        return encode(value, method);
+    };
+    if model.provider_metadata.is_null() {
+        return encode(value, method);
+    }
+    // Encode the typed callback result normally, then move its opaque
+    // provider tree into the existing field rather than copying it.
+    let metadata = std::mem::take(&mut model.provider_metadata);
+    let mut encoded = encode(&value, method)?;
+    let slot = path.iter().try_fold(&mut encoded, |value, key| value.get_mut(*key));
+    if let Some(slot) = slot.filter(|slot| slot.is_null()) {
+        *slot = metadata;
+        return Ok(encoded);
+    }
+    response(&mut value).expect("unchanged response variant").provider_metadata = metadata;
+    encode(value, method)
+}
+
 impl AsyncHostRequestDispatcher for ProcessWorkflowDispatcher {
     fn dispatch(&self, request: ComponentHostRequest) -> HostRequestFuture {
         let method = request.method;
         // Decode before retaining the runtime. Keep each host call in its own future.
         macro_rules! call {
-            ($request:ty, |$host:ident, $input:ident| $operation:expr) => {{
+            ($request:ty, |$host:ident, $input:ident| $operation:expr) => {
+                call!($request, |$host, $input| $operation, encode)
+            };
+            ($request:ty, |$host:ident, $input:ident| $operation:expr, $encode:ident) => {{
                 let $input = match decode::<$request>(request.params, &method) {
                     Ok(input) => input,
                     Err(error) => return Box::pin(async move { Err(error) }),
                 };
                 let $host = Arc::clone(&self.runtime);
                 Box::pin(async move {
-                    encode_operation($operation, &method, "model failure serialization")
+                    encode_operation_with($operation, &method, "model failure serialization", $encode)
                 })
             }};
         }
@@ -158,9 +205,11 @@ impl AsyncHostRequestDispatcher for ProcessWorkflowDispatcher {
                 })
             }
             WORKFLOW_HOST_COMPLETE_MODEL_METHOD => {
-                call!(WorkflowCompleteModelRequest, |host, input| {
-                    host.complete_model(input.request).await
-                })
+                call!(
+                    WorkflowCompleteModelRequest,
+                    |host, input| host.complete_model(input.request).await,
+                    encode_model_response
+                )
             }
             WORKFLOW_HOST_START_MODEL_STREAM_METHOD => {
                 call!(WorkflowCompleteModelRequest, |host, input| {
@@ -168,9 +217,11 @@ impl AsyncHostRequestDispatcher for ProcessWorkflowDispatcher {
                 })
             }
             WORKFLOW_HOST_NEXT_MODEL_STREAM_METHOD => {
-                call!(WorkflowModelStreamCursor, |host, input| {
-                    host.next_model_stream(input).await
-                })
+                call!(
+                    WorkflowModelStreamCursor,
+                    |host, input| host.next_model_stream(input).await,
+                    encode_model_stream_item
+                )
             }
             WORKFLOW_HOST_PREPARE_CONTEXT_METHOD => {
                 call!(WorkflowPrepareContextRequest, |host, input| {

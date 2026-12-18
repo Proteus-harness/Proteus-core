@@ -536,6 +536,11 @@ async fn selected_storage(config: Arc<AppConfig>, cwd: &Path) -> Result<Option<S
 pub struct AgentAppServer;
 type ResumePreview = Box<dyn FnOnce(&Path, AppTranscriptPage) -> AppTranscriptPage + Send>;
 
+enum ResumeSource {
+    Path { dir: PathBuf, provisional_tail: bool },
+    GatedHttpStore(crate::core::SessionStore),
+}
+
 // Only child sessions can forward process-peer events. The child can still
 // use the ordinary session bridge when the parent did not request forwarding.
 struct StdioChild<'a> {
@@ -705,12 +710,38 @@ impl AgentAppServer {
         preview: Option<ResumePreview>,
         provisional_tail: bool,
     ) -> Result<AppServerHandle> {
+        Self::launch_resume_source(
+            config,
+            cwd,
+            config_path,
+            storage,
+            preview,
+            ResumeSource::Path {
+                dir: session_dir,
+                provisional_tail,
+            },
+        )
+        .await
+    }
+
+    async fn launch_resume_source(
+        config: Arc<AppConfig>,
+        cwd: PathBuf,
+        config_path: Option<&Path>,
+        storage: StorageService,
+        preview: Option<ResumePreview>,
+        source: ResumeSource,
+    ) -> Result<AppServerHandle> {
         let selected = storage.clone();
-        let resumed = tokio::task::spawn_blocking(move || {
-            if provisional_tail {
-                crate::core::PreparedSession::from_dir_for_http(selected, session_dir)
-            } else {
-                crate::core::PreparedSession::from_dir(selected, session_dir)
+        let resumed = tokio::task::spawn_blocking(move || match source {
+            ResumeSource::GatedHttpStore(store) => {
+                crate::core::PreparedSession::from_store_for_http(store)
+            }
+            ResumeSource::Path { dir, provisional_tail: true } => {
+                crate::core::PreparedSession::from_dir_for_http(selected, dir)
+            }
+            ResumeSource::Path { dir, provisional_tail: false } => {
+                crate::core::PreparedSession::from_dir(selected, dir)
             }
         })
         .await

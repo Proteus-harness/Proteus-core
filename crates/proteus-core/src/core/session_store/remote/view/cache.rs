@@ -1331,14 +1331,11 @@ pub(super) fn summary_with(
         descriptor.session == store.descriptor.session,
         "storage summary belongs to another session"
     );
-    let mut summary = AppSessionSummary::new(
+    Ok(super::super::catalog::project_summary(
+        descriptor,
         store.session_dir().to_owned(),
-        store.session_id(),
-        descriptor.workspace_path,
+        store.parent_session_id(),
         message_count,
-        u64::try_from(descriptor.updated_at_ms).ok(),
         make_preview(),
-    );
-    summary.parent_session_id = store.parent_session_id();
-    Ok(summary)
+    ))
 }

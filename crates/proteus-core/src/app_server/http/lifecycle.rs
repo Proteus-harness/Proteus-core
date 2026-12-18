@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use super::responses::{ndjson_line, ndjson_response};
 use super::state::HttpAppState;
 use crate::{
-    app_server::{AgentAppServer, AppServerHandle, ResumePreview, StdioOutput, command_response},
+    app_server::{AgentAppServer, AppServerHandle, ResumePreview, ResumeSource, StdioOutput, command_response},
     core::{canonicalize_session_dir_path, config_store_root, delete_stored_session},
 };
 
@@ -213,24 +213,40 @@ async fn resume_session(
     session_dir: PathBuf,
     preview: Option<ResumePreview>,
 ) -> Result<Value> {
-    let session_dir = state
-        .resolve_session_dir(canonicalize_session_dir_path(session_dir)?)
-        .await?;
-    let _lifecycle = state.lock_session_lifecycle(&session_dir).await;
+    let requested_key = canonicalize_session_dir_path(session_dir)?;
+    let requested_gate = state.lock_session_lifecycle(&requested_key).await;
+    let (session_dir, opened) = state.resolve_session_read(requested_key.clone()).await?;
+    let (_lifecycle, opened) = if session_dir == requested_key {
+        // This successful Open was already protected by the same gate used
+        // by delete. Keep its locator through preparation and registration.
+        (requested_gate, opened)
+    } else {
+        // A storage/journal alias may resolve to a different key. Its reader
+        // was not protected by the canonical gate; never reuse it there.
+        drop(opened);
+        drop(requested_gate);
+        (state.lock_session_lifecycle(&session_dir).await, None)
+    };
     if let Some(existing) = state.server_for_session_dir(&session_dir).await {
         return session_opened(&existing).await;
     }
     let launch = &state.launch;
     let config = current_launch_config(state).await?;
     ensure_storage_binding(state, &config)?;
-    let next = AgentAppServer::launch_resumed_with_preview(
+    let source = match opened {
+        Some(store) => ResumeSource::GatedHttpStore(store),
+        None => ResumeSource::Path {
+            dir: session_dir,
+            provisional_tail: true,
+        },
+    };
+    let next = AgentAppServer::launch_resume_source(
         config,
         launch.cwd.clone(),
         launch.config_path.as_deref(),
-        session_dir,
         state.storage_service()?,
         preview,
-        true,
+        source,
     )
     .await?;
     state.remember_server(next.clone()).await;

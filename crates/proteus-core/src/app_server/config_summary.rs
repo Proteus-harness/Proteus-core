@@ -103,19 +103,26 @@ fn registered_tool_summaries(tools: &ToolRegistry) -> Vec<ConfigTool> {
 
 impl super::AppServerHandle {
     pub async fn config_summary(&self) -> Value {
-        self.with_full_config_summary(|summary| {
+        self.with_discovered_config_summary(CatalogScope::All, |summary| {
             serde_json::to_value(summary).expect("config summary JSON")
         })
         .await
     }
 
-    pub(super) async fn config_status_text(&self) -> serde_json::Result<String> {
-        let summary = self.with_full_config_summary(std::convert::identity).await;
-        serde_json::to_string_pretty(&summary)
+    pub(super) async fn config_status_summary(
+        &self,
+        catalog: CatalogScope,
+    ) -> ConfigSummary {
+        self.with_discovered_config_summary(catalog, std::convert::identity)
+            .await
     }
 
-    async fn with_full_config_summary<T>(&self, prepare: impl FnOnce(ConfigSummary) -> T) -> T {
-        let (summary, _) = self.project_config_summary(CatalogScope::All).await;
+    async fn with_discovered_config_summary<T>(
+        &self,
+        catalog: CatalogScope,
+        prepare: impl FnOnce(ConfigSummary) -> T,
+    ) -> T {
+        let (summary, _) = self.project_config_summary(catalog).await;
         let output = prepare(summary);
         self.rearm_idle_worker_retirement().await;
         output
@@ -180,41 +187,33 @@ impl super::AppServerHandle {
             })
         };
         let last_catalog = |provider: &str| snapshot.registry.last_shared_model_catalog(provider);
-        let mut catalog_pending = false;
-        let (mut selection, inactive_options) = match catalog {
-            CatalogScope::Local | CatalogScope::Cached => {
-                let inactive = configured_inactive_model_groups(config, model_ref.as_ref());
-                let inactive = cached_inactive_model_options(inactive, last_catalog);
-                let display = model_ref
-                    .as_ref()
-                    .and_then(|model| snapshot.registry.model_catalog_for_display(&model.provider));
-                // A cached negative uses the same configured rows as a miss,
-                // but only a miss is pending discovery.
-                catalog_pending = model_ref.is_some() && display.is_none();
-                (
-                    selection_summary(config, model_ref, &state.reasoning, Ok(display.flatten())),
-                    inactive,
-                )
-            }
-            CatalogScope::Active => {
-                let inactive = configured_inactive_model_groups(config, model_ref.as_ref());
-                let active = snapshot.registry.discover_active_model_catalog().await;
-                (
-                    selection_summary(config, model_ref, &state.reasoning, active_catalog(active)),
-                    cached_inactive_model_options(inactive, last_catalog),
-                )
-            }
+        let (active, inactive_options, catalog_pending) = match catalog {
             CatalogScope::All => {
                 let (active, inactive) = tokio::join!(
                     snapshot.registry.discover_active_model_catalog(),
                     inactive_model_options(config, model_ref.as_ref(), &snapshot.registry),
                 );
-                (
-                    selection_summary(config, model_ref, &state.reasoning, active_catalog(active)),
-                    inactive,
-                )
+                (active_catalog(active), inactive, false)
+            }
+            scope => {
+                let groups = configured_inactive_model_groups(config, model_ref.as_ref());
+                let cached_inactive = || cached_inactive_model_options(groups, last_catalog);
+                if matches!(scope, CatalogScope::Active) {
+                    let active = snapshot.registry.discover_active_model_catalog().await;
+                    (active_catalog(active), cached_inactive(), false)
+                } else {
+                    let inactive = cached_inactive();
+                    let display = model_ref.as_ref().and_then(|model| {
+                        snapshot.registry.model_catalog_for_display(&model.provider)
+                    });
+                    // A cached negative uses the same configured rows as a miss,
+                    // but only a miss is pending discovery.
+                    let pending = model_ref.is_some() && display.is_none();
+                    (Ok(display.flatten()), inactive, pending)
+                }
             }
         };
+        let mut selection = selection_summary(config, model_ref, &state.reasoning, active);
         selection.project_active_reasoning(
             &snapshot.registry,
             model_ref.as_ref(),

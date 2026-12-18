@@ -2,10 +2,7 @@ use std::{num::ParseIntError, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
-use serde::{
-    Serialize,
-    ser::{SerializeSeq, Serializer},
-};
+use serde::{Serialize, Serializer, ser::SerializeSeq};
 
 use super::{super::MAX_ENTRIES, command::run, has_head, repository};
 
@@ -111,32 +108,30 @@ fn encode_branches(current: Option<&str>, truncated: bool, mut bytes: Vec<u8>) -
     let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
     bytes.truncate(end);
     let text = super::compact_display_text(bytes);
-    let mut lines = text.split('\n').filter(|line| !line.is_empty());
-    // Encode each borrowed row once. The response buffer stays private until
-    // the last accepted record has parsed and the truncation flag is known.
-    let mut body = Vec::with_capacity(128);
-    body.extend_from_slice(br#"{"current":"#);
-    serde_json::to_writer(&mut body, &current)?;
-    body.extend_from_slice(br#","branches":"#);
-    let mut encoder = serde_json::Serializer::new(&mut body);
-    let mut encoded = encoder.serialize_seq(None)?;
-    for line in lines.by_ref().take(MAX_ENTRIES) {
-        let mut fields = line.split('\0');
-        let (Some([name, upstream, time, author, summary]), None) =
-            (super::take_fields(&mut fields), fields.next())
-        else {
-            anyhow::bail!("invalid Git branch record");
-        };
-        encoded.serialize_element(&Branch {
-            name,
-            upstream: (!upstream.is_empty()).then_some(upstream),
-            last_commit_time: parse_commit_time(time).ok(),
-            last_commit_summary: summary,
-            author,
-        })?;
-    }
-    encoded.end()?;
-    let suffix = if truncated || lines.next().is_some() {
+    let lines = text.split('\n').filter(|line| !line.is_empty());
+    let (mut body, truncated) = encode_window(
+        (br#"{"current":"#, br#","branches":"#),
+        current,
+        lines,
+        MAX_ENTRIES,
+        truncated,
+        |line| {
+            let mut fields = line.split('\0');
+            let (Some([name, upstream, time, author, summary]), None) =
+                (super::take_fields(&mut fields), fields.next())
+            else {
+                anyhow::bail!("invalid Git branch record");
+            };
+            Ok(Branch {
+                name,
+                upstream: (!upstream.is_empty()).then_some(upstream),
+                last_commit_time: parse_commit_time(time).ok(),
+                last_commit_summary: summary,
+                author,
+            })
+        },
+    )?;
+    let suffix = if truncated {
         br#","truncated":true}"#.as_slice()
     } else {
         br#","truncated":false}"#.as_slice()
@@ -145,6 +140,29 @@ fn encode_branches(current: Option<&str>, truncated: bool, mut bytes: Vec<u8>) -
     body.reserve_exact(suffix.len());
     body.extend_from_slice(suffix);
     Ok(body.into())
+}
+
+/// Encode only complete accepted rows; inspect at most one sentinel row,
+/// without parsing it, to report whether the bounded display is incomplete.
+pub(super) fn encode_window<Item, Row: Serialize>(
+    (header, rows_key): (&[u8], &[u8]),
+    selected: Option<&str>,
+    mut rows: impl Iterator<Item = Item>,
+    limit: usize,
+    truncated: bool,
+    mut parse: impl FnMut(Item) -> Result<Row>,
+) -> Result<(Vec<u8>, bool)> {
+    let mut body = Vec::with_capacity(128);
+    body.extend_from_slice(header);
+    serde_json::to_writer(&mut body, &selected)?;
+    body.extend_from_slice(rows_key);
+    let mut encoder = serde_json::Serializer::new(&mut body);
+    let mut encoded = encoder.serialize_seq(None)?;
+    for row in rows.by_ref().take(limit) {
+        encoded.serialize_element(&parse(row)?)?;
+    }
+    encoded.end()?;
+    Ok((body, truncated || rows.next().is_some()))
 }
 
 #[cfg(test)]

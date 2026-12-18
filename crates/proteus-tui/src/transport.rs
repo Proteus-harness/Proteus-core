@@ -9,7 +9,7 @@ use hyper::{Request, body::Incoming, client::conn::http1};
 use hyper_util::rt::TokioIo;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use proteus_contracts::app_protocol::{
-    AppBootstrap, AppServerEvent, AppTranscriptPage, StdioOutput, StdioRequest,
+    AppBootstrap, AppServerEvent, AppTranscriptPage, MAX_HISTORY_PAGE_ROWS, StdioOutput, StdioRequest,
     config::ConfigSummary,
     http::{NewSessionRequest, ResumeSessionRequest, SessionOpened, SetSessionSettingRequest},
     settings::SessionSettingUpdate,
@@ -109,6 +109,13 @@ impl Client {
         self.post(&route("/request", dir)?, request).await
     }
 
+    /// Ask for structured config receipts on this bridge's owned connection.
+    /// Older Core versions ignore the query flag and reply on the same POST.
+    pub async fn config_command(&self, dir: &Path, request: &StdioRequest) -> Result<Value> {
+        let path = format!("{}&tui_config=1", route("/request", dir)?);
+        self.post(&path, request).await
+    }
+
     pub async fn shutdown(&self) -> Result<()> {
         self.post("/shutdown", &()).await?;
         Ok(())
@@ -169,9 +176,11 @@ impl Client {
         dir: &Path,
         revision: &str,
         before: usize,
+        missing: usize,
     ) -> Result<AppTranscriptPage> {
+        let limit = missing.min(MAX_HISTORY_PAGE_ROWS);
         let path = format!(
-            "{}&revision={}&before={before}&limit=100",
+            "{}&revision={}&before={before}&limit={limit}",
             route("/history/page", dir)?,
             encode(revision)
         );

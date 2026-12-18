@@ -88,6 +88,40 @@ enum RequestUserInputOptionArg {
     Label(String),
 }
 
+/// Both argument forms accept the same option shape. Only their guidance differs.
+fn option_schema(detailed: bool) -> Value {
+    let description = if detailed {
+        "Provide 2-4 choices. Put the recommended option first and suffix its label with \"(Recommended)\". Do not include an \"Other\" option; the client adds free-form Other automatically. Options may be strings or objects with label and description."
+    } else {
+        "Single-question form."
+    };
+    let text_field = |hint: &str| {
+        if detailed {
+            json!({"type": "string", "description": hint})
+        } else {
+            json!({"type": "string"})
+        }
+    };
+    json!({
+        "type": "array",
+        "description": description,
+        "items": {
+            "anyOf": [
+                { "type": "string" },
+                {
+                    "type": "object",
+                    "properties": {
+                        "label": text_field("User-facing label (1-5 words)."),
+                        "description": text_field("One short sentence explaining impact/tradeoff if selected."),
+                        "preview": text_field("Optional markdown preview for richer clients.")
+                    },
+                    "required": ["label"]
+                }
+            ]
+        }
+    })
+}
+
 #[async_trait]
 impl Tool for RequestUserInputTool {
     fn spec(&self) -> ToolSpec {
@@ -119,35 +153,7 @@ impl Tool for RequestUserInputTool {
                                     "type": "boolean",
                                     "description": "Optional. Set true when choices are not mutually exclusive."
                                 },
-                                "options": {
-                                    "type": "array",
-                                    "description": "Provide 2-4 choices. Put the recommended option first and suffix its label with \"(Recommended)\". Do not include an \"Other\" option; the client adds free-form Other automatically. Options may be strings or objects with label and description.",
-                                    "items": {
-                                        "anyOf": [
-                                            {
-                                                "type": "string"
-                                            },
-                                            {
-                                                "type": "object",
-                                                "properties": {
-                                                    "label": {
-                                                        "type": "string",
-                                                        "description": "User-facing label (1-5 words)."
-                                                    },
-                                                    "description": {
-                                                        "type": "string",
-                                                        "description": "One short sentence explaining impact/tradeoff if selected."
-                                                    },
-                                                    "preview": {
-                                                        "type": "string",
-                                                        "description": "Optional markdown preview for richer clients."
-                                                    }
-                                                },
-                                                "required": ["label"]
-                                            }
-                                        ]
-                                    }
-                                }
+                                "options": option_schema(true)
                             },
                             "required": ["header", "question", "options"]
                         }
@@ -168,24 +174,7 @@ impl Tool for RequestUserInputTool {
                         "type": "boolean",
                         "description": "Single-question form. Set true when choices are not mutually exclusive."
                     },
-                    "options": {
-                        "type": "array",
-                        "description": "Single-question form.",
-                        "items": {
-                            "anyOf": [
-                                { "type": "string" },
-                                {
-                                    "type": "object",
-                                    "properties": {
-                                        "label": { "type": "string" },
-                                        "description": { "type": "string" },
-                                        "preview": { "type": "string" }
-                                    },
-                                    "required": ["label"]
-                                }
-                            ]
-                        }
-                    }
+                    "options": option_schema(false)
                 }
             }),
             Self::SAFETY,

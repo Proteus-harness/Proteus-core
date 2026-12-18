@@ -33,41 +33,28 @@ impl PresetEfforts {
         levels
     }
 
-    fn fallback(
-        &self,
-        provider: &str,
-        catalog: &ModelCatalog,
-    ) -> Option<&HashMap<String, Vec<String>>> {
-        let levels = self.0.get(provider)?;
-        catalog
-            .models
-            .iter()
-            .any(|row| {
-                row.reasoning_efforts.is_empty()
-                    && row.default_reasoning_effort.is_none()
-                    && levels.contains_key(&row.id)
-            })
-            .then_some(levels)
-    }
-
-    fn merge(levels: &HashMap<String, Vec<String>>, catalog: &mut ModelCatalog) {
-        for row in &mut catalog.models {
-            if row.reasoning_efforts.is_empty()
-                && row.default_reasoning_effort.is_none()
-                && let Some(values) = levels.get(&row.id)
-            {
-                row.reasoning_efforts.clone_from(values);
-            }
-        }
-    }
-
     pub(super) fn shared(
         &self,
         provider: &str,
         mut catalog: Arc<ModelCatalog>,
     ) -> Arc<ModelCatalog> {
-        if let Some(levels) = self.fallback(provider, &catalog) {
-            Self::merge(levels, Arc::make_mut(&mut catalog));
+        let Some(levels) = self.0.get(provider) else {
+            return catalog;
+        };
+        let fallback = |row: &crate::contracts::ModelCatalogEntry| {
+            if row.reasoning_efforts.is_empty() && row.default_reasoning_effort.is_none() {
+                levels.get(&row.id)
+            } else {
+                None
+            }
+        };
+        // Only detach the provider's shared snapshot if a row will change.
+        if catalog.models.iter().any(|row| fallback(row).is_some()) {
+            for row in &mut Arc::make_mut(&mut catalog).models {
+                if let Some(values) = fallback(row) {
+                    row.reasoning_efforts.clone_from(values);
+                }
+            }
         }
         catalog
     }

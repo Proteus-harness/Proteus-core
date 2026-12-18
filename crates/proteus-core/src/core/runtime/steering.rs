@@ -216,9 +216,7 @@ impl SessionSteering {
             text: Arc::new(text.clone()),
             origin: active_turn_id,
         });
-        let queued_count = state.queued.len();
-        self.queued_count.store(queued_count, Ordering::Release);
-        self.publish_queue_snapshot(&state);
+        let queued_count = self.publish_queue_state(&state);
         Ok(UserMessageReservation::Queued(SteeringQueueReceipt {
             message_id,
             text,
@@ -259,7 +257,7 @@ impl SessionSteering {
         let mut reserved = reserve_root(state, message, text, options);
         reserved.delivery = Some(SteeringDeliveryKind::FollowUp);
         state.opening = Some(queued);
-        self.publish_queue_snapshot(state);
+        self.publish_queue_state(state);
         reserved
     }
 
@@ -278,19 +276,12 @@ impl SessionSteering {
             state.active_turn_id == Some(turn_id),
             "steering delivery targeted a stale root turn"
         );
-        let queued = self.pop_queued(&mut state);
+        let queued = state.queued.pop_front();
         if let Some(item) = &queued {
             state.queued_bytes = state.queued_bytes.saturating_sub(item.text.len());
-            self.publish_queue_snapshot(&state);
+            self.publish_queue_state(&state);
         }
         Ok(queued)
-    }
-
-    fn pop_queued(&self, state: &mut SteeringQueueState) -> Option<QueuedUserMessage> {
-        let queued = state.queued.pop_front()?;
-        self.queued_count
-            .store(state.queued.len(), Ordering::Release);
-        Some(queued)
     }
 
     pub(crate) async fn settle_and_take_followup(
@@ -303,7 +294,7 @@ impl SessionSteering {
             state.active_turn_id == Some(turn_id),
             "root turn settlement targeted a stale reservation"
         );
-        let Some(queued) = self.pop_queued(&mut state) else {
+        let Some(queued) = state.queued.pop_front() else {
             drop(state);
             return Ok(RootTurnSettlement::Complete(finalization_guard));
         };
@@ -329,8 +320,7 @@ impl SessionSteering {
         let _finalization_guard = self.finalization_gate.lock().await;
         let mut state = self.state.lock().expect("steering state lock");
         *state = SteeringQueueState::default();
-        self.queued_count.store(0, Ordering::Release);
-        self.publish_queue_snapshot(&state);
+        self.publish_queue_state(&state);
     }
 
     fn retain_undelivered(&self) {
@@ -349,9 +339,8 @@ impl SessionSteering {
             retained.push_back(opening);
         }
         retained.append(queued);
-        self.queued_count.store(0, Ordering::Release);
         if moved {
-            self.publish_queue_snapshot(&state);
+            self.publish_queue_state(&state);
         }
     }
 

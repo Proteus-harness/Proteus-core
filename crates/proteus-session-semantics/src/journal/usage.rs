@@ -19,38 +19,46 @@ impl UsageProjection {
     pub fn apply(&mut self, record: &JournalRecord) {
         match &record.entry {
             JournalEntry::TurnOpened(_) => self.latest_turn_id = record.turn_id,
-            JournalEntry::ModelRequestRecorded(model) => {
+            entry @ (JournalEntry::ModelRequestRecorded(_)
+            | JournalEntry::ModelRequestSummaryRecorded(_)) => {
+                // Full and compact records differ only in where these facts
+                // come from; the usage row has one initial lifecycle.
+                let (exchange_id, origin, model, limits, reasoning, message_count, tool_count) =
+                    match entry {
+                        JournalEntry::ModelRequestRecorded(full) => (
+                            full.exchange_id,
+                            full.origin,
+                            &full.request.model,
+                            &full.request.limits,
+                            &full.request.reasoning,
+                            full.request.messages.len(),
+                            full.request.tools.len(),
+                        ),
+                        JournalEntry::ModelRequestSummaryRecorded(summary) => (
+                            summary.exchange_id,
+                            summary.origin,
+                            &summary.model,
+                            &summary.limits,
+                            &summary.reasoning,
+                            summary.message_count,
+                            summary.tool_count,
+                        ),
+                        _ => unreachable!(),
+                    };
                 self.record_request(ModelRequestUsage {
-                    exchange_id: model.exchange_id,
+                    exchange_id,
                     turn_id: record.turn_id,
-                    model: model.request.model.clone(),
-                    origin: model.origin,
+                    model: model.clone(),
+                    origin,
                     started_at_ms: record.timestamp_ms,
                     finished_at_ms: None,
                     status: ModelUsageStatus::Unfinished,
                     finish_reason: None,
                     usage: None,
-                    message_count: model.request.messages.len(),
-                    tool_count: model.request.tools.len(),
-                    reasoning_effort: model.request.reasoning.effort.clone(),
-                    max_output_tokens: model.request.limits.max_output_tokens,
-                });
-            }
-            JournalEntry::ModelRequestSummaryRecorded(model) => {
-                self.record_request(ModelRequestUsage {
-                    exchange_id: model.exchange_id,
-                    turn_id: record.turn_id,
-                    model: model.model.clone(),
-                    origin: model.origin,
-                    started_at_ms: record.timestamp_ms,
-                    finished_at_ms: None,
-                    status: ModelUsageStatus::Unfinished,
-                    finish_reason: None,
-                    usage: None,
-                    message_count: model.message_count,
-                    tool_count: model.tool_count,
-                    reasoning_effort: model.reasoning.effort.clone(),
-                    max_output_tokens: model.limits.max_output_tokens,
+                    message_count,
+                    tool_count,
+                    reasoning_effort: reasoning.effort.clone(),
+                    max_output_tokens: limits.max_output_tokens,
                 });
             }
             JournalEntry::ModelResponseRecorded(model) => {
@@ -117,5 +125,70 @@ impl UsageProjection {
             latest_turn_id: self.latest_turn_id,
             requests,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        contracts::{ModelCallOrigin, OperationOwner},
+        domain::{ModelRef, new_record_id},
+        model_standard::{CanonicalMessage, CanonicalModelRequest, MessageRole},
+    };
+    use proteus_contracts::storage::journal::{
+        JOURNAL_SCHEMA_VERSION, ModelRequestRecorded, ModelRequestSummaryRecorded,
+    };
+
+    #[test]
+    fn full_and_compact_requests_have_the_same_usage_lifecycle() {
+        let mut request = CanonicalModelRequest::new(
+            ModelRef::new("fixture", "usage-model"),
+            vec![CanonicalMessage::text(MessageRole::User, "usage request")],
+        );
+        request.reasoning.effort = Some("high".into());
+        request.limits.max_output_tokens = Some(321);
+        let exchange_id = ExchangeId::from_u128(4);
+        let compact = JournalEntry::ModelRequestSummaryRecorded(ModelRequestSummaryRecorded {
+            exchange_id,
+            origin: ModelCallOrigin::Direct,
+            owner: OperationOwner::Workflow,
+            model: request.model.clone(),
+            operation: request.operation,
+            limits: request.limits.clone(),
+            reasoning: request.reasoning.clone(),
+            message_count: request.messages.len(),
+            tool_count: request.tools.len(),
+            encoded_request_bytes: 123,
+        });
+        let mut row = JournalRecord {
+            schema_version: JOURNAL_SCHEMA_VERSION,
+            record_id: new_record_id(),
+            session_seq: 7,
+            timestamp_ms: 100,
+            session_id: SessionId::from_u128(1),
+            execution_id: None,
+            thread_id: None,
+            turn_id: Some(TurnId::from_u128(2)),
+            entry: JournalEntry::ModelRequestRecorded(ModelRequestRecorded {
+                exchange_id,
+                origin: ModelCallOrigin::Direct,
+                owner: OperationOwner::Workflow,
+                request,
+            }),
+        };
+        let mut full = UsageProjection::default();
+        let mut summarized = UsageProjection::default();
+        full.apply(&row);
+        row.entry = compact;
+        summarized.apply(&row);
+        let expected = full.snapshot(row.session_id);
+        assert_eq!(expected, summarized.into_snapshot(row.session_id));
+        let usage = &expected.requests[0];
+        assert_eq!(usage.status, ModelUsageStatus::Unfinished);
+        assert_eq!(usage.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(usage.max_output_tokens, Some(321));
+        assert_eq!(usage.message_count, 1);
+        assert_eq!(usage.finished_at_ms, None);
     }
 }

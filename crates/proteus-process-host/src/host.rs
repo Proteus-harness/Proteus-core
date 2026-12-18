@@ -145,31 +145,26 @@ impl<F: Framing> ProcessHost<F> {
     }
 
     pub fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
-        let mut session = self.ensure_session()?;
-        let lifecycle = session.lifecycle();
-        let result = session.request(method, params, timeout);
-        drop(session);
-        if result.is_err() {
-            self.reset_generation(&lifecycle);
-        }
-        result
+        self.with_reset_on_error(|session| session.request(method, params, timeout))
     }
 
     pub fn notify(&self, method: &str, params: Value) -> Result<()> {
-        let mut session = self.ensure_session()?;
-        let lifecycle = session.lifecycle();
-        let result = session.notify(method, params);
-        drop(session);
-        if result.is_err() {
-            self.reset_generation(&lifecycle);
-        }
-        result
+        self.with_reset_on_error(|session| session.notify(method, params))
     }
 
     pub fn wait_notification(&self, method: &str, timeout: Duration) -> Result<Value> {
+        self.with_reset_on_error(|session| session.wait_notification(method, timeout))
+    }
+
+    // Bind cleanup to the failed generation, after releasing the session lock.
+    // Raw frame operations intentionally retain their separate no-reset policy.
+    fn with_reset_on_error<T>(
+        &self,
+        operation: impl FnOnce(&mut ProcessSession<F>) -> Result<T>,
+    ) -> Result<T> {
         let mut session = self.ensure_session()?;
         let lifecycle = session.lifecycle();
-        let result = session.wait_notification(method, timeout);
+        let result = operation(&mut session);
         drop(session);
         if result.is_err() {
             self.reset_generation(&lifecycle);

@@ -209,7 +209,7 @@ mod tests {
             stale["revision"] = json!("r2");
             let mut overlap = earlier.clone();
             overlap["start"] = json!(1);
-            let older = "/history/page?session_dir=%2Fview%2Fchild&revision=r1&before=1&limit=100";
+            let older = "/history/page?session_dir=%2Fview%2Fchild&revision=r1&before=1&limit=1";
             let mut replies = vec![("/context?", &context)];
             for page in [&earlier, &stale, &overlap] {
                 replies.extend([

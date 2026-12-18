@@ -1,4 +1,6 @@
 //! Shared command catalog and interpretation. No module-specific algorithms.
+use super::config_summary::CatalogScope;
+
 use super::{AppRememberResult, AppServerHandle, StdioRequest, to_payload};
 use crate::domain::{ToolCall, new_call_id};
 use anyhow::{Result, anyhow, ensure};
@@ -28,6 +30,17 @@ const BUILTINS: &[(&str, &str, &str)] = &[
         "[normal|plan|full_access]",
     ),
 ];
+
+pub(super) enum CommandReply {
+    Legacy(CommandOutput),
+    Config(Box<proteus_contracts::app_protocol::config::ConfigSummary>),
+}
+
+impl From<CommandOutput> for CommandReply {
+    fn from(output: CommandOutput) -> Self {
+        Self::Legacy(output)
+    }
+}
 
 impl AppServerHandle {
     // Only commands with identical session effects and replies belong here. Each
@@ -191,6 +204,18 @@ impl AppServerHandle {
     }
 
     pub async fn execute_command(&self, id: Option<String>, text: &str) -> Result<CommandOutput> {
+        match self.execute_command_reply(id, text, false).await? {
+            CommandReply::Legacy(output) => Ok(output),
+            CommandReply::Config(_) => unreachable!("legacy command reply"),
+        }
+    }
+
+    pub(super) async fn execute_command_reply(
+        &self,
+        id: Option<String>,
+        text: &str,
+        typed_config: bool,
+    ) -> Result<CommandReply> {
         let (name, args) = parse_command(text)?;
         let (catalog, has_remember_tool) = self.validated_command_catalog().await?;
         let kind = command_position(&catalog, name)
@@ -202,7 +227,7 @@ impl AppServerHandle {
                 let commands = advertised_commands(catalog, has_remember_tool);
                 return Ok(CommandOutput::Display {
                     text: render_command_help(&commands),
-                });
+                }.into());
             }
         }
         // Only /help needs descriptions; unrelated actions may await a service.
@@ -220,7 +245,7 @@ impl AppServerHandle {
                     !text.trim().is_empty(),
                     "prompt command /{name} produced an empty message"
                 );
-                return Ok(CommandOutput::Prompt { text });
+                return Ok(CommandOutput::Prompt { text }.into());
             }
             CommandKind::Tool => {
                 let result = self
@@ -233,12 +258,12 @@ impl AppServerHandle {
                 );
                 return Ok(CommandOutput::Display {
                     text: result.output,
-                });
+                }.into());
             }
             CommandKind::Service => {}
         }
         let text = match name {
-            "status" => self.config_status_text().await?,
+            "status" => return self.config_command_reply(typed_config, CatalogScope::All).await,
             "history" => format!("messages: {}", self.history_summary().await.messages),
             "clear" => {
                 self.clear_history().await?;
@@ -256,8 +281,13 @@ impl AppServerHandle {
             "model" => {
                 if !args.is_empty() {
                     self.set_model_name(args.to_owned()).await?;
+                    // The managed TUI loads its provider picker separately.
+                    // An acknowledged write need not warm inactive providers.
+                    if typed_config {
+                        return self.config_command_reply(true, CatalogScope::Active).await;
+                    }
                 }
-                self.config_status_text().await?
+                return self.config_command_reply(typed_config, CatalogScope::All).await;
             }
             "mode" => {
                 if !args.is_empty() {
@@ -270,7 +300,7 @@ impl AppServerHandle {
                     };
                     self.set_permission_mode(mode).await?;
                 }
-                self.config_status_text().await?
+                return self.config_command_reply(typed_config, CatalogScope::All).await;
             }
             REMEMBER_COMMAND => {
                 ensure!(!args.is_empty(), "usage: /remember [fact|preference] TEXT");
@@ -286,7 +316,20 @@ impl AppServerHandle {
             }
             _ => unreachable!(),
         };
-        Ok(CommandOutput::Display { text })
+        Ok(CommandOutput::Display { text }.into())
+    }
+
+    async fn config_command_reply(
+        &self,
+        typed: bool,
+        catalog: CatalogScope,
+    ) -> Result<CommandReply> {
+        let config = self.config_status_summary(catalog).await;
+        if typed {
+            return Ok(CommandReply::Config(Box::new(config)));
+        }
+        let text = serde_json::to_string_pretty(&config)?;
+        Ok(CommandOutput::Display { text }.into())
     }
 }
 

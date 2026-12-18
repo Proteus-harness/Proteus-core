@@ -15,7 +15,7 @@ use super::{
     empty_tree,
     history::{DETAIL_COMMIT_FORMAT, parse_commit_time},
     prefix,
-    stats::{parse_matching_numstat, parse_numstat},
+    stats::visible_numstat,
 };
 
 #[derive(Serialize)]
@@ -256,14 +256,11 @@ fn files(top: &Path, base: &str, hash: &str) -> Result<(Vec<CommitFile>, bool)> 
             deleted: None,
         });
     }
-    // Git may return many more numstat rows than this bounded card displays.
-    let counts = if truncated {
-        let visible: std::collections::HashSet<_> =
-            files.iter().map(|file| file.path.as_str()).collect();
-        parse_matching_numstat(&numstat.bytes, |path| visible.contains(path))
-    } else {
-        parse_numstat(&numstat.bytes)
-    };
+    let counts = visible_numstat(
+        &numstat.bytes,
+        truncated,
+        files.iter().map(|file| file.path.as_str()),
+    );
     for file in &mut files {
         if let Some(Some((added, deleted))) = counts.get(file.path.as_str()) {
             file.added = Some(*added);

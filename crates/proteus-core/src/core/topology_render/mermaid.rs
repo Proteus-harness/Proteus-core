@@ -3,7 +3,7 @@ use std::fmt::{self, Write as _};
 
 use crate::core::{SlotTopology, TopologySnapshot};
 
-use super::helpers::{mermaid_label, ordered_slots};
+use super::helpers::{mermaid_label, ordered_slots, profile_node_label};
 
 /// Diagnostic Mermaid map: slots по `category`/`order`, ToolRegistry как
 /// контейнер реальных tool нод и runtime/uses edges из snapshot.
@@ -28,14 +28,7 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
     writeln!(
         out,
         "    {config_id}([\"{}\"])",
-        quoted_node_label([
-            "config<br/>",
-            if snapshot.profile.trim().is_empty() {
-                "default"
-            } else {
-                snapshot.profile.as_str()
-            },
-        ])
+        quoted_node_label(["config<br/>", profile_node_label(snapshot)])
     )
     .expect("writing to String cannot fail");
     classes.push((config_id, "config"));

@@ -572,6 +572,80 @@ async fn model_admission_shares_catalog_but_owned_consumers_cannot_edit_it() {
 }
 
 #[tokio::test]
+async fn refreshed_catalog_revalidates_admitted_effort_on_the_same_runtime() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let catalog_path = root.path().join("catalog.json");
+    let staged_catalog = root.path().join("staged-catalog.json");
+    let mut baseline = config();
+    let first = baseline
+        .module_config
+        .get_mut("model")
+        .unwrap()
+        .get_mut("first")
+        .unwrap();
+    let mut catalog = first["catalog"].clone();
+    first["catalog_path"] = json!(catalog_path);
+    std::fs::write(&catalog_path, catalog.to_string()).unwrap();
+
+    let server = launch(baseline, root.path(), cwd.path()).await;
+    let admitted = server.runtime.configuration_view().await;
+    let registry = &admitted.runtime.registry;
+    registry.model_catalog().await.unwrap().unwrap();
+    let (_, witness) = registry
+        .admit_cached_model_choice("first", |catalog| {
+            let model = catalog.models.iter().find(|row| row.id == "first-default")?;
+            model.reasoning_efforts.iter().any(|effort| effort == "high").then_some(())
+        })
+        .expect("positive cache witness");
+    assert!(registry.choice_catalog_is_current("first", &witness));
+
+    catalog["models"][0]["reasoning_efforts"] = json!(["low"]);
+    std::fs::write(&staged_catalog, catalog.to_string()).unwrap();
+    std::fs::rename(&staged_catalog, &catalog_path).unwrap();
+    let refreshed = registry.model_catalog().await.unwrap().unwrap();
+    assert_eq!(refreshed.models[0].reasoning_efforts, ["low"]);
+    assert!(!registry.choice_catalog_is_current("first", &witness));
+    let current = server.runtime.configuration_view().await;
+    assert!(Arc::ptr_eq(&current.runtime, &admitted.runtime));
+    assert_eq!(current.model_ref, admitted.model_ref);
+    assert_eq!(current.reasoning, admitted.reasoning);
+    let commits = AtomicUsize::new(0);
+    let commit = |_, _, _| {
+        commits.fetch_add(1, Ordering::SeqCst);
+        async { Ok(()) }
+    };
+    let rejected = server
+        .runtime
+        .set_admitted_reasoning_effort_with_commit("high".into(), &admitted, Some(&witness), commit)
+        .await
+        .expect_err("the newer catalog no longer admits high");
+    assert!(rejected.to_string().contains("unsupported reasoning effort"));
+    assert_eq!(commits.load(Ordering::SeqCst), 0);
+    assert_eq!(server.runtime.reasoning().await, admitted.reasoning);
+
+    // Changing cache identity alone is not a conflict when the fresh catalog
+    // still admits the same effort. Exercise the ordinary fallback, not a new witness.
+    catalog["models"][0]["reasoning_efforts"] = json!(["low", "high"]);
+    catalog["models"][0]["display_name"] = json!("refreshed label");
+    std::fs::write(&staged_catalog, catalog.to_string()).unwrap();
+    std::fs::rename(&staged_catalog, &catalog_path).unwrap();
+    let refreshed = registry.model_catalog().await.unwrap().unwrap();
+    assert_eq!(refreshed.models[0].reasoning_efforts, ["low", "high"]);
+    assert!(!registry.choice_catalog_is_current("first", &witness));
+    server
+        .runtime
+        .set_admitted_reasoning_effort_with_commit("high".into(), &admitted, Some(&witness), commit)
+        .await
+        .expect("changed catalog now admits high");
+    assert_eq!(commits.load(Ordering::SeqCst), 1);
+    assert_eq!(server.runtime.reasoning().await.effort.as_deref(), Some("high"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn exact_configuration_rebinds_provider_and_preserves_source_and_permission() {
     let root = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();

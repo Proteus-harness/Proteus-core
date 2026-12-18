@@ -69,8 +69,10 @@ impl Window {
         let mut rows = VecDeque::from(rows);
         while rows.len() < self.end - self.start {
             let before = self.end - rows.len();
-            let page = api.older(dir, revision, before).await?;
-            for row in page.messages.into_iter().rev().take(before - self.start) {
+            let missing = before - self.start;
+            let page = api.older(dir, revision, before, missing).await?;
+            // Keep the window exact even if an older backend over-returns.
+            for row in page.messages.into_iter().rev().take(missing) {
                 rows.push_front(row);
             }
         }
@@ -290,6 +292,96 @@ fn message(
 mod tests {
     use super::*;
     use crate::transcript::Transcript;
+
+    #[tokio::test]
+    async fn older_reads_only_missing_rows_and_accepts_legacy_oversized_pages() {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+            time::{Duration, timeout},
+        };
+
+        fn rows(range: Range<usize>) -> Vec<AppTranscriptMessage> {
+            let mut transcript = Transcript::default();
+            for row in range {
+                transcript.user(row.to_string(), Vec::new());
+            }
+            transcript.rows
+        }
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let api = Client::new(listener.local_addr().unwrap(), "fixture".into());
+        let server = tokio::spawn(async move {
+            // before, requested rows, actual rows, response revision.
+            for (before, limit, returned, revision) in [
+                (220, 20, 20, "r1"),
+                (213, 13, 13, "r1"),
+                (220, 100, 100, "r1"),
+                (120, 100, 100, "r1"),
+                (20, 20, 20, "r1"),
+                (200, 20, 100, "r1"), // legacy over-return
+                (200, 20, 20, "wrong"),
+                (200, 20, 0, "r1"),
+            ] {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(tcp);
+                let mut first = String::new();
+                socket.read_line(&mut first).await.unwrap();
+                assert_eq!(
+                    first,
+                    format!("GET /history/page?session_dir=%2Ffixture%2Fchat&revision=r1&before={before}&limit={limit} HTTP/1.1\r\n")
+                );
+                loop {
+                    let mut line = String::new();
+                    if socket.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let start = before - returned;
+                let body = json!({
+                    "revision": revision, "start": start, "total": 220,
+                    "messages": rows(start..before),
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.get_mut().write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        timeout(Duration::from_secs(5), async {
+            let dir = Path::new("/fixture/chat");
+            for (query, limit, resident) in [
+                ("", 20, 220..220),
+                ("", 20, 213..220),
+                ("order=asc", usize::MAX, 220..220), // Deep export.
+                ("cursor=db_200", 20, 200..200),
+            ] {
+                let window = Window::new(query, 220, limit).unwrap();
+                let found = window
+                    .load_older(&api, dir, "r1", rows(resident))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    found.iter().map(|row| &row.text).collect::<Vec<_>>(),
+                    rows(window.start..window.end).iter().map(|row| &row.text).collect::<Vec<_>>()
+                );
+            }
+            let window = Window::new("cursor=db_200", 220, 20).unwrap();
+            // A mismatched revision or a non-progressing empty response is still an error.
+            for _ in 0..2 {
+                assert!(
+                    window.load_older(&api, dir, "r1", Vec::new()).await.is_err()
+                );
+            }
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
     fn page(sid: &str, rows: &Transcript, model: &Value, window: Window) -> Value {
         let idle = rows.activity.is_none();
         let rows = rows.rows[window.resident(0)].to_vec();

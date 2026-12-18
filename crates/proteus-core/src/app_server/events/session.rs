@@ -414,23 +414,27 @@ impl AppEventPublisher {
     /// Keep the visible turn when the archive is still being reconstructed.
     /// This local window has no cursor and never authorizes a historical read.
     pub(in crate::app_server) fn settle_preview(&self) -> Option<Weak<CompletedTranscript>> {
-        let mut view = self.lock_view();
+        let mut guard = self.lock_view();
+        let view = &mut *guard;
         view.progress.turn_identity()?;
         let previous = view.history.as_ref().ok()?;
         if !previous.provisional {
             return None;
         }
-        let mut messages = previous.messages.clone();
         let rows = view.progress.take_completed_rows();
         view.settled_preview_rows = view.settled_preview_rows.saturating_add(rows.len());
-        messages.extend(rows);
         const WINDOW: usize = 50;
         if view.settled_preview_rows > WINDOW {
             view.preview_archive = None;
         }
-        if messages.len() > WINDOW {
-            messages.drain(..messages.len() - WINDOW);
-        }
+        // Take only rows that survive the same window trim. An evicted row
+        // can contain a large response and never needs its text cloned.
+        let live = rows.len().min(WINDOW);
+        let prior = previous.messages.len().min(WINDOW - live);
+        let mut messages = Vec::with_capacity(prior + live);
+        messages.extend_from_slice(&previous.messages[previous.messages.len() - prior..]);
+        let skip = rows.len() - live;
+        messages.extend(rows.into_iter().skip(skip));
         let history = Arc::new(CompletedTranscript {
             messages,
             provisional: true,
@@ -439,7 +443,7 @@ impl AppEventPublisher {
         let ticket = Arc::downgrade(&history);
         view.seq = view.seq.checked_add(1).expect("session sequence");
         let old = std::mem::replace(&mut view.history, Ok(history));
-        drop(view);
+        drop(guard);
         drop(old);
         Some(ticket)
     }

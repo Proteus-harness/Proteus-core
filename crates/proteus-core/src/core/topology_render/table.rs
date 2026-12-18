@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use crate::{core::TopologySnapshot, diagnostic_table::write_table};
 
-use super::helpers::{module_candidates, ordered_slots, selected_module, yes_no};
+use super::helpers::{module_candidates, ordered_hooks, ordered_slots, selected_module, yes_no};
 
 pub fn render_topology_table(snapshot: &TopologySnapshot) -> String {
     let mut out = String::from("Proteus topology\n");
@@ -14,13 +14,8 @@ pub fn render_topology_table(snapshot: &TopologySnapshot) -> String {
         writeln!(out, "model: {}/{}", model.provider, model.name)
             .expect("writing to a String cannot fail");
     }
-    out.push_str("\nHooks (ordered): ");
-    for (index, hook) in snapshot.hooks.iter().enumerate() {
-        if index != 0 {
-            out.push_str(" -> ");
-        }
-        out.push_str(hook);
-    }
+    write!(out, "\nHooks (ordered): {}", ordered_hooks(snapshot, |hook| hook))
+        .expect("writing to a String cannot fail");
     out.push_str("\nActive slots:\n");
     {
         let slots = ordered_slots(snapshot);

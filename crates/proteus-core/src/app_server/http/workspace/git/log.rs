@@ -7,7 +7,7 @@ use serde::{Serialize, Serializer, ser::SerializeSeq};
 
 use super::{
     command::run,
-    history::{LOG_COMMIT_FORMAT, parse_commit_time},
+    history::{LOG_COMMIT_FORMAT, encode_window, parse_commit_time},
     repository,
 };
 
@@ -88,31 +88,26 @@ pub(crate) fn log_json(root: &Path, query: LogQuery) -> Result<Bytes> {
 }
 
 fn encode_log(head: Option<&str>, text: &str, limit: usize, truncated: bool) -> Result<Bytes> {
-    // The buffer is returned only after every accepted row and the page
-    // footer have encoded successfully.
-    let mut body = Vec::with_capacity(128);
-    body.extend_from_slice(br#"{"head":"#);
-    serde_json::to_writer(&mut body, &head)?;
-    body.extend_from_slice(br#","entries":"#);
-    let mut encoder = serde_json::Serializer::new(&mut body);
-    let mut entries = encoder.serialize_seq(None)?;
-    let mut rows = log_records(text);
-    for [hash, short, parents, author, email, time, refs, summary] in rows.by_ref().take(limit) {
-        entries.serialize_element(&LogEntry {
-            hash,
-            short,
-            parents,
-            summary,
-            author,
-            email,
-            time: parse_commit_time(time).context("invalid Git commit time")?,
-            refs,
-        })?;
-    }
-    entries.end()?;
-    // A complete extra row signals pagination, but is not part of this page
-    // and is deliberately not parsed. A capped capture always has more.
-    let footer = if truncated || rows.next().is_some() {
+    let (mut body, more) = encode_window(
+        (br#"{"head":"#, br#","entries":"#),
+        head,
+        log_records(text),
+        limit,
+        truncated,
+        |[hash, short, parents, author, email, time, refs, summary]| {
+            Ok(LogEntry {
+                hash,
+                short,
+                parents,
+                summary,
+                author,
+                email,
+                time: parse_commit_time(time).context("invalid Git commit time")?,
+                refs,
+            })
+        },
+    )?;
+    let footer = if more {
         br#","has_more":true}"#.as_slice()
     } else {
         br#","has_more":false}"#.as_slice()

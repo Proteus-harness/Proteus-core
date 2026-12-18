@@ -37,6 +37,10 @@ type NamedTest = (&'static str, fn() -> Result<()>);
 fn run_tests() -> Result<()> {
     let tests: &[NamedTest] = &[
         (
+            "host_notification_timeout_resets_generation_but_raw_timeout_does_not",
+            host_notification_timeout_resets_generation_but_raw_timeout_does_not,
+        ),
+        (
             "request_response_newline_framing",
             request_response_newline_framing,
         ),
@@ -208,6 +212,23 @@ fn raw_frame_round_trip() -> Result<()> {
 
     assert_eq!(response["id"], "raw-1");
     assert_eq!(response["result"], json!({ "raw": true }));
+    Ok(())
+}
+
+fn host_notification_timeout_resets_generation_but_raw_timeout_does_not() -> Result<()> {
+    let host = ProcessHost::new(mock_spec("newline")?, NewlineJsonFraming::default());
+    let pid = host.request("pid", json!({}), SHORT_TIMEOUT)?;
+    let timeout = Duration::from_millis(20);
+
+    let error = host.recv_frame(timeout).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<ReceiveFrameError>(),
+        Some(ReceiveFrameError::Timeout { .. })
+    ));
+    assert_eq!(host.request("pid", json!({}), SHORT_TIMEOUT)?, pid);
+
+    host.wait_notification("mock/absent", timeout).unwrap_err();
+    assert_ne!(host.request("pid", json!({}), SHORT_TIMEOUT)?, pid);
     Ok(())
 }
 

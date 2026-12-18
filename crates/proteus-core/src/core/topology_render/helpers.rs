@@ -97,20 +97,38 @@ pub(super) fn write_profile(out: &mut String, snapshot: &TopologySnapshot) {
         .expect("writing to String cannot fail");
 }
 
+/// Render the same ordered sequence without allocating or sharing escaping rules.
+pub(super) fn ordered_hooks<'a, D: Display + 'a>(
+    snapshot: &'a TopologySnapshot,
+    render: impl Fn(&'a str) -> D + 'a,
+) -> impl Display + 'a {
+    fmt::from_fn(move |out| {
+        for (index, hook) in snapshot.hooks.iter().enumerate() {
+            if index != 0 {
+                out.write_str(" -> ")?;
+            }
+            write!(out, "{}", render(hook))?;
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn profile_node_label(snapshot: &TopologySnapshot) -> &str {
+    if snapshot.profile.trim().is_empty() {
+        "default"
+    } else {
+        &snapshot.profile
+    }
+}
+
 pub(super) fn write_config_and_hooks(out: &mut String, snapshot: &TopologySnapshot) {
     if let Some(config_path) = &snapshot.config_path {
         writeln!(out, "config: {}", plain_text(config_path))
             .expect("writing to String cannot fail");
     }
 
-    out.push_str("hooks (ordered): ");
-    for (index, hook) in snapshot.hooks.iter().enumerate() {
-        if index != 0 {
-            out.push_str(" -> ");
-        }
-        write!(out, "{}", plain_text(hook)).expect("writing to String cannot fail");
-    }
-    out.push('\n');
+    writeln!(out, "hooks (ordered): {}", ordered_hooks(snapshot, plain_text))
+        .expect("writing to String cannot fail");
 }
 
 pub(super) fn write_warnings(out: &mut String, snapshot: &TopologySnapshot) {

@@ -65,6 +65,30 @@ impl HostBridge {
         self.exchange(method, params, false).map(|(value, _)| value)
     }
 
+    fn call_json(
+        &self,
+        method: &str,
+        params: Value,
+        map_error: fn(anyhow::Error) -> ProcessModuleError,
+    ) -> Result<String, ProcessModuleError> {
+        let response = self.call(method, params).map_err(map_error)?;
+        json_string(response).map_err(ProcessModuleError::new)
+    }
+
+    fn call_null_ack(
+        &self,
+        method: &str,
+        params: impl serde::Serialize,
+        invalid_ack: &str,
+    ) -> Result<(), ProcessModuleError> {
+        let params = workflow_value(&params)?;
+        let reply = self.call(method, params).map_err(callback_error)?;
+        if !reply.is_null() {
+            return Err(ProcessModuleError::new(invalid_ack));
+        }
+        Ok(())
+    }
+
     fn exchange(
         &self,
         method: &str,
@@ -126,18 +150,11 @@ impl proteus_contracts::process_module::ModelModuleHost for ModelHostBridge {
         &self,
         event: proteus_contracts::contracts::ProcessModelEvent,
     ) -> Result<(), ProcessModuleError> {
-        let params = serde_json::to_value(event)
-            .map_err(|error| ProcessModuleError::new(error.to_string()))?;
-        let result = self
-            .0
-            .call(proteus_contracts::contracts::MODEL_HOST_EMIT_METHOD, params)
-            .map_err(|error| ProcessModuleError::new(format!("{error:#}")))?;
-        if !result.is_null() {
-            return Err(ProcessModuleError::new(
-                "model event acknowledgement must be null",
-            ));
-        }
-        Ok(())
+        self.0.call_null_ack(
+            proteus_contracts::contracts::MODEL_HOST_EMIT_METHOD,
+            event,
+            "model event acknowledgement must be null",
+        )
     }
 }
 
@@ -153,21 +170,11 @@ impl ToolModuleHost for ToolHostBridge {
         &self,
         descriptor: proteus_contracts::contracts::ToolTerminalDescriptor,
     ) -> Result<(), ProcessModuleError> {
-        let params = serde_json::to_value(descriptor)
-            .map_err(|error| ProcessModuleError::new(error.to_string()))?;
-        let value = self
-            .0
-            .call(
-                proteus_contracts::contracts::TOOL_HOST_PUBLISH_TERMINAL_METHOD,
-                params,
-            )
-            .map_err(|error| ProcessModuleError::new(format!("{error:#}")))?;
-        if !value.is_null() {
-            return Err(ProcessModuleError::new(
-                "terminal acknowledgement must be null",
-            ));
-        }
-        Ok(())
+        self.0.call_null_ack(
+            proteus_contracts::contracts::TOOL_HOST_PUBLISH_TERMINAL_METHOD,
+            descriptor,
+            "terminal acknowledgement must be null",
+        )
     }
 
     fn execute_tool_json(&self, call_json: String) -> Result<String, ProcessModuleError> {
@@ -189,27 +196,21 @@ impl ToolModuleHost for ToolHostBridge {
     }
 
     fn conversation_snapshot_json(&self) -> Result<String, ProcessModuleError> {
-        let value = self
-            .0
-            .call(
-                proteus_contracts::contracts::TOOL_HOST_CONVERSATION_SNAPSHOT_METHOD,
-                serde_json::json!({}),
-            )
-            .map_err(|error| ProcessModuleError::new(format!("{error:#}")))?;
-        serde_json::to_string(&value).map_err(|error| ProcessModuleError::new(error.to_string()))
+        self.0.call_json(
+            proteus_contracts::contracts::TOOL_HOST_CONVERSATION_SNAPSHOT_METHOD,
+            json!({}),
+            callback_error,
+        )
     }
     fn is_cancelled(&self) -> Result<bool, ProcessModuleError> {
         Ok(self.0.is_cancelled())
     }
     fn read_conversation_json(&self) -> Result<String, ProcessModuleError> {
-        let value = self
-            .0
-            .call(
-                proteus_contracts::contracts::TOOL_HOST_READ_CONVERSATION_METHOD,
-                serde_json::json!({}),
-            )
-            .map_err(|error| ProcessModuleError::new(format!("{error:#}")))?;
-        serde_json::to_string(&value).map_err(|error| ProcessModuleError::new(error.to_string()))
+        self.0.call_json(
+            proteus_contracts::contracts::TOOL_HOST_READ_CONVERSATION_METHOD,
+            json!({}),
+            callback_error,
+        )
     }
 }
 
@@ -255,11 +256,7 @@ impl ContextBuilderModuleHost for ContextHostBridge {
 
 impl ContextHostBridge {
     fn context_provider_response(&self, input: Value) -> Result<String, ProcessModuleError> {
-        let value = self
-            .0
-            .call(CONTEXT_HOST_PROVIDER_METHOD, input)
-            .map_err(|error| ProcessModuleError::new(format!("{error:#}")))?;
-        json_string(value).map_err(ProcessModuleError::new)
+        self.0.call_json(CONTEXT_HOST_PROVIDER_METHOD, input, callback_error)
     }
 }
 
@@ -275,14 +272,11 @@ impl HookModuleHost for HookHostBridge {
         request_json: String,
     ) -> Result<String, ProcessModuleError> {
         let request = parse_value(request_json).map_err(ProcessModuleError::new)?;
-        let value = self
-            .0
-            .call(
-                proteus_contracts::contracts::HOOK_HOST_ESTIMATE_MODEL_INPUT_METHOD,
-                request,
-            )
-            .map_err(model_callback_error)?;
-        serde_json::to_string(&value).map_err(|error| ProcessModuleError::new(error.to_string()))
+        self.0.call_json(
+            proteus_contracts::contracts::HOOK_HOST_ESTIMATE_MODEL_INPUT_METHOD,
+            request,
+            model_callback_error,
+        )
     }
 
     fn execute_tool_json(&self, call_json: String) -> Result<String, ProcessModuleError> {
@@ -308,6 +302,10 @@ impl HookModuleHost for HookHostBridge {
     }
 }
 
+fn callback_error(error: anyhow::Error) -> ProcessModuleError {
+    ProcessModuleError::new(format!("{error:#}"))
+}
+
 fn model_callback_error(mut error: anyhow::Error) -> ProcessModuleError {
     if let Some(rpc) = error.downcast_mut::<proteus_module_protocol::ProcessModuleRpcError>()
         && let Some(data) = rpc.data.take()
@@ -320,7 +318,7 @@ fn model_callback_error(mut error: anyhow::Error) -> ProcessModuleError {
             }
         };
     }
-    ProcessModuleError::new(format!("{error:#}"))
+    callback_error(error)
 }
 
 pub struct WorkflowHostBridge(pub HostBridge);
@@ -513,10 +511,7 @@ fn model_aware_call(
     payload: String,
 ) -> Result<String, ProcessModuleError> {
     let value = parse_value(payload).map_err(ProcessModuleError::new)?;
-    match bridge.call(method, single_param(field, value)) {
-        Ok(value) => json_string(value).map_err(ProcessModuleError::new),
-        Err(error) => Err(model_callback_error(error)),
-    }
+    bridge.call_json(method, single_param(field, value), model_callback_error)
 }
 
 fn single_param(field: &str, value: Value) -> Value {

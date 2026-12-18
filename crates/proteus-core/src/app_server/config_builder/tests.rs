@@ -385,9 +385,11 @@ fn only_live_and_initial_names_satisfy_assembled_mode_diagnostics() {
             .map(|row| (row.name.as_str(), row.enabled, row.registered))
             .collect::<Vec<_>>(),
         [
+            ("AskUserQuestion", false, false),
             ("disabled", false, false),
             ("late", false, false),
-            ("live", true, true)
+            ("live", true, true),
+            ("request_user_input", false, false)
         ]
     );
 }

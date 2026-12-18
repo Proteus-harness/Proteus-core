@@ -177,10 +177,29 @@ impl RuntimeRegistry {
     /// A choice the picker has already advertised remains usable while a
     /// refresh is pending. A miss still goes through ordinary discovery.
     pub(crate) fn last_shared_model_catalog(&self, provider: &str) -> Option<Arc<ModelCatalog>> {
-        self.model_exports
-            .get(provider)?
-            .last_model_catalog(&self.cwd)
+        self.last_raw_model_catalog(provider)
             .map(|catalog| self.preset_efforts.shared(provider, catalog))
+    }
+
+    fn last_raw_model_catalog(&self, provider: &str) -> Option<Arc<ModelCatalog>> {
+        self.model_exports.get(provider)?.last_model_catalog(&self.cwd)
+    }
+
+    /// Evaluate the same view the picker displays, but hold its raw cache identity.
+    /// Preset overlays can clone the view, so that view cannot be the witness.
+    pub(crate) fn admit_cached_model_choice<T>(
+        &self,
+        provider: &str,
+        admit: impl FnOnce(&ModelCatalog) -> Option<T>,
+    ) -> Option<(T, Arc<ModelCatalog>)> {
+        let raw = self.last_raw_model_catalog(provider)?;
+        let projected = self.preset_efforts.shared(provider, raw.clone());
+        Some((admit(&projected)?, raw))
+    }
+
+    pub(crate) fn choice_catalog_is_current(&self, provider: &str, expected: &Arc<ModelCatalog>) -> bool {
+        self.last_raw_model_catalog(provider)
+            .is_some_and(|current| Arc::ptr_eq(&current, expected))
     }
 
     pub(crate) fn preload_model_catalog(&self, provider: &str) {
@@ -323,29 +342,10 @@ impl RuntimeRegistry {
             )?;
         }
 
-        // Project each live spec before sorting, not the full schemas of all tools at once.
-        let mut tool_inventory = super::ToolListing::sorted(
+        let tool_inventory = Arc::new(super::ToolInventory::new(
             tools
                 .iter()
-                .map(|entry| (entry.source.clone(), entry.tool.spec().into()))
-                .collect(),
-        );
-        use crate::tools::RequestUserInputTool;
-        for builtin in RequestUserInputTool::ALL {
-            let name = builtin.name();
-            if !tool_inventory.iter().any(|(_, row)| row.name == name) {
-                tool_inventory.push((
-                    RequestUserInputTool::source(),
-                    super::ToolListing {
-                        name: name.to_owned(),
-                        description: RequestUserInputTool::DESCRIPTION.to_owned(),
-                        safety: RequestUserInputTool::SAFETY,
-                    },
-                ));
-            }
-        }
-        let tool_inventory = Arc::new(super::ToolInventory::new(
-            tool_inventory,
+                .map(|entry| (entry.source.clone(), entry.tool.spec().into())),
             surface.process_tool_specs,
         ));
         let tool_allowlist = config.behavior_tools.as_ref().map(|names| {

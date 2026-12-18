@@ -31,7 +31,7 @@ impl ModuleCatalog {
         cwd: &Path,
     ) -> Result<ToolRegistry> {
         let addons = crate::core::agent_plugins::resolve(&config.addons, cwd);
-        self.build_tools(config, cwd, &addons.skills, &addons.servers)
+        self.build_tool_surface(config, cwd, &addons.skills, &addons.servers, false)
             .map(|surface| surface.tools)
     }
 
@@ -39,7 +39,7 @@ impl ModuleCatalog {
         &self,
         cwd: &Path,
     ) -> Result<(Vec<(ToolSource, ToolListing)>, Vec<anyhow::Error>)> {
-        Ok(process_specs(&self.process_tools, cwd, |_, _| {}))
+        Ok(process_specs(&self.process_tools, cwd, true, |_, _| {}))
     }
 
     pub(crate) fn build_tools(
@@ -48,6 +48,17 @@ impl ModuleCatalog {
         cwd: &Path,
         skills: &crate::domain::SkillRuntimeSettings,
         plugin_servers: &[crate::domain::ConfiguredMcpServerConfig],
+    ) -> Result<BuiltToolSurface> {
+        self.build_tool_surface(config, cwd, skills, plugin_servers, true)
+    }
+
+    fn build_tool_surface(
+        &self,
+        config: &AppConfig,
+        cwd: &Path,
+        skills: &crate::domain::SkillRuntimeSettings,
+        plugin_servers: &[crate::domain::ConfiguredMcpServerConfig],
+        record_inventory: bool,
     ) -> Result<BuiltToolSurface> {
         let mut tools = ToolRegistry::new();
         let filtered;
@@ -87,17 +98,18 @@ impl ModuleCatalog {
             }
         }
         let mut shared_skills = None;
-        let (process_tool_specs, failures) = process_specs(candidates, cwd, |pack, definition| {
-            let name = &definition.spec.name;
-            if let Some(matches) = offers.get_mut(name.as_str())
-                && owners
-                    .get(name)
-                    .is_none_or(|owner| pack.source.process_owner() == Some(owner))
-            {
-                let settings = shared_skills.get_or_insert_with(|| Arc::new(skills.clone()));
-                matches.push(pack.bind(definition, Arc::clone(settings)));
-            }
-        });
+        let (process_tool_specs, failures) =
+            process_specs(candidates, cwd, record_inventory, |pack, definition| {
+                let name = &definition.spec.name;
+                if let Some(matches) = offers.get_mut(name.as_str())
+                    && owners
+                        .get(name)
+                        .is_none_or(|owner| pack.source.process_owner() == Some(owner))
+                {
+                    let settings = shared_skills.get_or_insert_with(|| Arc::new(skills.clone()));
+                    matches.push(pack.bind(definition, Arc::clone(settings)));
+                }
+            });
         let mut selected_process_tools = Vec::new();
         for name in selected {
             let Some(matches) = offers.get(name.as_str()) else {
@@ -169,11 +181,12 @@ impl ModuleCatalog {
     }
 }
 
-// Keep the full settings inventory, even when a different owner was
-// selected. Registration still resolves ambiguity in enabled-list order.
+// Registration always receives every definition in discovery order. Only
+// settings callers also need the separately owned and sorted inventory.
 fn process_specs<'a>(
     configs: impl IntoIterator<Item = &'a ProcessExportConfig>,
     cwd: &Path,
+    record_inventory: bool,
     mut offer: impl FnMut(&ProcessToolPack<'_>, ProcessToolDefinition),
 ) -> (Vec<(ToolSource, ToolListing)>, Vec<anyhow::Error>) {
     let mut specs = Vec::new();
@@ -187,15 +200,17 @@ fn process_specs<'a>(
             }
         };
         for definition in definitions {
-            let spec = &definition.spec;
-            specs.push((
-                pack.source.clone(),
-                ToolListing {
-                    name: spec.name.clone(),
-                    description: spec.description.clone(),
-                    safety: spec.safety.clone(),
-                },
-            ));
+            if record_inventory {
+                let spec = &definition.spec;
+                specs.push((
+                    pack.source.clone(),
+                    ToolListing {
+                        name: spec.name.clone(),
+                        description: spec.description.clone(),
+                        safety: spec.safety.clone(),
+                    },
+                ));
+            }
             offer(&pack, definition);
         }
     }

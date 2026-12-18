@@ -93,7 +93,25 @@ fn changed_preset_fields<'a>(
     .flatten()
 }
 
+fn changed_presets<'a>(
+    presets: &'a BTreeMap<String, ProviderProfileConfig>,
+    before: Option<&'a AppConfig>,
+) -> impl Iterator<Item = (&'a String, &'a ProviderProfileConfig, Option<&'a ProviderProfileConfig>)> {
+    presets.iter().filter_map(move |(name, preset)| {
+        let old = before.and_then(|config| config.providers.get(name));
+        (old != Some(preset)).then_some((name, preset, old))
+    })
+}
+
 const REASONING_KEYS: [&str; 3] = ["effort", "summary", "budget_tokens"];
+
+fn write_reasoning_at_root(
+    historically_flat: bool,
+    root_has_key: bool,
+    nested_has_key: impl FnOnce() -> bool,
+) -> bool {
+    root_has_key || (historically_flat && !nested_has_key())
+}
 
 // Omit unchanged fields; a yielded None removes a field from its authored location.
 fn changed_reasoning_fields<V>(
@@ -130,11 +148,7 @@ pub(in crate::app_server::config_builder) fn toml_presets(
 ) -> Result<()> {
     let entries = toml_fields::retain_catalogue(document, key, presets)
         .context("model catalogue must be a table")?;
-    for (name, preset) in presets {
-        let old = baseline.and_then(|b| b.providers.get(name));
-        if old == Some(preset) {
-            continue;
-        }
+    for (name, preset, old) in changed_presets(presets, baseline) {
         let table =
             toml_fields::child_table(entries, name).context("model preset must be a table")?;
         for (key, field) in changed_preset_fields(old, preset) {
@@ -147,12 +161,9 @@ pub(in crate::app_server::config_builder) fn toml_presets(
         }
         let flat = REASONING_KEYS.iter().any(|key| table.contains_key(key));
         for (key, item) in changed_reasoning_fields::<toml_edit::Item>(old, preset) {
-            let nested_has_key = table
-                .get("reasoning")
-                .and_then(|item| item.get(key))
-                .is_some();
-            let use_flat = table.contains_key(key) || (flat && !nested_has_key);
-            if use_flat {
+            if write_reasoning_at_root(flat, table.contains_key(key), || {
+                table.get("reasoning").and_then(|item| item.get(key)).is_some()
+            }) {
                 assign_optional(table, key, item);
             } else {
                 let nested = toml_fields::child_table(table, "reasoning")
@@ -172,11 +183,7 @@ pub(in crate::app_server::config_builder) fn json_presets(
 ) -> Result<()> {
     let entries = json_child(source, key).context("model catalogue must be an object")?;
     entries.retain(|name, _| presets.contains_key(name));
-    for (name, preset) in presets {
-        let old = baseline.and_then(|b| b.providers.get(name));
-        if old == Some(preset) {
-            continue;
-        }
+    for (name, preset, old) in changed_presets(presets, baseline) {
         if old.is_none() || !entries.contains_key(name) {
             entries.insert(name.clone(), serde_json::to_value(preset)?);
             continue;
@@ -195,11 +202,12 @@ pub(in crate::app_server::config_builder) fn json_presets(
         }
         let flat = REASONING_KEYS.iter().any(|key| fields.contains_key(*key));
         for (key, value) in changed_reasoning_fields::<Value>(old, preset) {
-            let nested = fields
-                .get("reasoning")
-                .and_then(Value::as_object)
-                .is_some_and(|table| table.contains_key(key));
-            let target = if fields.contains_key(key) || (flat && !nested) {
+            let target = if write_reasoning_at_root(flat, fields.contains_key(key), || {
+                fields
+                    .get("reasoning")
+                    .and_then(Value::as_object)
+                    .is_some_and(|table| table.contains_key(key))
+            }) {
                 &mut *fields
             } else {
                 json_child(fields, "reasoning").context("model reasoning must be an object")?

@@ -1,6 +1,7 @@
 //! Canonical journal fact transitions, shared by cold validation and durable append.
 use super::*;
 use anyhow::ensure;
+use crate::journal::HistoryCapture;
 
 impl JournalValidationState {
     pub fn apply(&mut self, record: &JournalRecord) -> Result<()> {
@@ -488,12 +489,9 @@ impl JournalValidationState {
     }
 
     fn capture_tool_result(&mut self, result: &ToolResult) -> Result<()> {
-        if !self.capture.contains_call(&result.call_id) {
-            return Ok(());
-        }
-        let index =
-            Arc::make_mut(&mut self.capture).record_at(Arc::make_mut(&mut self.history), result)?;
-        if let Some(index) = index {
+        if let Some(index) =
+            HistoryCapture::record_shared(&mut self.capture, &mut self.history, result)?
+        {
             self.explicit_history_prefix_len = self.explicit_history_prefix_len.min(index);
             self.history_revision = self.history_revision.saturating_add(1);
             self.check_captured_active_ids(index)?;

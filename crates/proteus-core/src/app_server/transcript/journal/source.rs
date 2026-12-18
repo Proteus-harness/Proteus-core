@@ -77,11 +77,34 @@ fn render_source(
             requests,
         );
     }
-    transcript_from_scan(|visit| source.scan_display(visit), None, requests).map(DisplayRows::Full)
+    transcript_from_passes(
+        |pass, visit| match pass {
+            ScanPass::Discover => source.scan_display_witnessing_large_tool_results(visit),
+            ScanPass::Select => source.scan_display_skipping_witnessed_tool_results(visit),
+            ScanPass::Render => source.scan_display(visit),
+        },
+        None,
+        requests,
+    )
+    .map(DisplayRows::Full)
 }
 
 pub(super) fn transcript_from_scan(
     mut scan: impl FnMut(&mut dyn FnMut(JournalRecord) -> Result<()>) -> Result<()>,
+    live_turn_id: Option<TurnId>,
+    requests: &[ModelRequestUsage],
+) -> Result<Vec<AppTranscriptMessage>> {
+    transcript_from_passes(|_, visit| scan(visit), live_turn_id, requests)
+}
+
+enum ScanPass {
+    Discover,
+    Select,
+    Render,
+}
+
+fn transcript_from_passes(
+    mut scan: impl FnMut(ScanPass, &mut dyn FnMut(JournalRecord) -> Result<()>) -> Result<()>,
     live_turn_id: Option<TurnId>,
     requests: &[ModelRequestUsage],
 ) -> Result<Vec<AppTranscriptMessage>> {
@@ -92,7 +115,7 @@ pub(super) fn transcript_from_scan(
     let mut last_response_with_calls = None;
     let mut final_results = std::collections::HashSet::new();
     let mut subagent_bindings = std::collections::HashMap::new();
-    scan(&mut |record| {
+    scan(ScanPass::Discover, &mut |record| {
         if !(live_turn_id.is_some() && record.turn_id == live_turn_id)
             && matches!(
                 &record.entry,
@@ -163,7 +186,7 @@ pub(super) fn transcript_from_scan(
             final_results,
             subagent_bindings,
         };
-        scan(&mut |mut record| {
+        scan(ScanPass::Render, &mut |mut record| {
             replay.state.timestamps.collect_record::<false>(&record);
             replay.render_final_record(&mut record, live_turn_id);
             Ok(())
@@ -181,7 +204,8 @@ pub(super) fn transcript_from_scan(
     let mut committed_parts = std::collections::HashSet::new();
     let mut workflow_root_calls = std::collections::HashSet::new();
     let mut timestamps = TranscriptTimestamps::default();
-    scan(&mut |record| {
+    // This pass does not inspect ToolResultRecorded or ToolEffectRecorded.
+    scan(ScanPass::Select, &mut |record| {
         if let JournalEntry::ToolCallRecorded(tool) = record.entry {
             if let ToolCallRecordPhase::Requested { owner } = tool.phase
                 && visibility.is_root_record(record.thread_id, record.turn_id)
@@ -216,7 +240,7 @@ pub(super) fn transcript_from_scan(
 
     // Resolve first occurrences in journal order, including model-message
     // records and retained parts rehosted by replacement or compaction.
-    scan(&mut |record| {
+    scan(ScanPass::Render, &mut |record| {
         timestamps.collect_record::<true>(&record);
         if record.session_seq >= start
             && visibility.is_root_record(record.thread_id, record.turn_id)
@@ -238,7 +262,7 @@ pub(super) fn transcript_from_scan(
         final_results,
         subagent_bindings,
     };
-    scan(&mut |mut record| {
+    scan(ScanPass::Render, &mut |mut record| {
         if record.session_seq >= start {
             replay.render_final_record(&mut record, live_turn_id);
         }

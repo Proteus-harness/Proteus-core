@@ -36,6 +36,15 @@ pub(super) fn encode_operation<T: Serialize>(
     method: &str,
     failure_context: &'static str,
 ) -> Result<Value, ProcessModuleRpcError> {
+    encode_operation_with(result, method, failure_context, encode)
+}
+
+pub(super) fn encode_operation_with<T>(
+    result: anyhow::Result<T>,
+    method: &str,
+    failure_context: &'static str,
+    encode: impl FnOnce(T, &str) -> Result<Value, ProcessModuleRpcError>,
+) -> Result<Value, ProcessModuleRpcError> {
     let value = result.map_err(|error| {
         let rpc = callback_error(method, &error);
         if let Some(failure) = error.downcast_ref::<crate::model_standard::ModelFailure>() {

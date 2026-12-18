@@ -41,20 +41,14 @@ pub(super) fn annotate(
         .as_ref()
         .filter(|output| output.success || output.truncated)
         .map(|output| {
-            if truncated {
-                // Numstat can describe far more paths than the bounded status reply.
-                // Keep Git's full diff for rename detection; retain only visible rows.
-                let mut paths = HashSet::with_capacity(entries.len());
-                paths.extend(
-                    entries
-                        .iter()
-                        .filter(|entry| !entry.untracked())
-                        .map(|entry| entry.path.as_str()),
-                );
-                parse_matching_numstat(&output.bytes, |path| paths.contains(path))
-            } else {
-                parse_numstat(&output.bytes)
-            }
+            visible_numstat(
+                &output.bytes,
+                truncated,
+                entries
+                    .iter()
+                    .filter(|entry| !entry.untracked())
+                    .map(|entry| entry.path.as_str()),
+            )
         })
         .unwrap_or_default();
     let mut budget = MAX_UNTRACKED_TOTAL_BYTES;
@@ -98,12 +92,22 @@ fn tracked_numstat(root: &Path, head: Option<&str>) -> Result<Output> {
     )
 }
 
-/// `-z` numstat keyed by the new path; a record cut at the output cap is dropped.
-pub(super) fn parse_numstat(bytes: &[u8]) -> HashMap<Cow<'_, str>, LineCounts> {
-    parse_matching_numstat(bytes, |_| true)
+/// A truncated display needs counts only for rows it actually retained.
+pub(super) fn visible_numstat<'bytes, 'path>(
+    bytes: &'bytes [u8],
+    truncated: bool,
+    paths: impl Iterator<Item = &'path str>,
+) -> HashMap<Cow<'bytes, str>, LineCounts> {
+    if !truncated {
+        return parse_matching_numstat(bytes, |_| true);
+    }
+    let mut visible = HashSet::with_capacity(paths.size_hint().1.unwrap_or(0));
+    visible.extend(paths);
+    parse_matching_numstat(bytes, |path| visible.contains(path))
 }
 
-pub(super) fn parse_matching_numstat(
+/// `-z` numstat keyed by the new path; a record cut at the output cap is dropped.
+fn parse_matching_numstat(
     bytes: &[u8],
     mut include: impl FnMut(&str) -> bool,
 ) -> HashMap<Cow<'_, str>, LineCounts> {
@@ -195,8 +199,10 @@ mod tests {
 
     #[test]
     fn numstat_borrows_valid_paths_and_keeps_lossy_rename_and_truncation_rules() {
-        let counts = parse_numstat(
+        let counts = visible_numstat(
             b"1\t2\tordinary\x003\t4\t\x00old\x00new\x005\t6\t\x00old2\x00invalid\xff\x00-\t-\tbinary\x007\t8\tcut",
+            false,
+            std::iter::empty(),
         );
         for (path, expected) in [("ordinary", (1, 2)), ("new", (3, 4))] {
             let (key, lines) = counts.get_key_value(path).unwrap();

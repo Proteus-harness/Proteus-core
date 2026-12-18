@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use proteus_contracts::domain::PermissionMode;
 use proteus_core::{
-    app_server::http::{HttpServerConfig, run_http_app_server},
+    app_server::http::{HttpServerConfig, run_managed_tui_http_app_server},
     core::AppConfig,
 };
 
@@ -114,7 +114,7 @@ pub(crate) async fn serve(
             let _ = closed.send(());
         })?;
     tokio::select! {
-        result = run_http_app_server(config, cwd, config_path, resume, fresh, http) => result,
+        result = run_managed_tui_http_app_server(config, cwd, config_path, resume, fresh, http) => result,
         _ = disconnected => Ok(()),
     }
 }

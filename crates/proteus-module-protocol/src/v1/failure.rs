@@ -137,7 +137,7 @@ impl LoopState {
         affected.sort_by_key(|item| std::cmp::Reverse(item.0));
         let affected_ids = affected
             .iter()
-            .map(|(_, id)| id.clone())
+            .map(|(_, id)| id.as_str())
             .collect::<std::collections::HashSet<_>>();
         if !self.abort_callbacks_for(&affected_ids) {
             return Ok(());
@@ -197,11 +197,11 @@ impl LoopState {
         false
     }
 
-    fn abort_callbacks_for(&mut self, invocation_ids: &std::collections::HashSet<String>) -> bool {
+    fn abort_callbacks_for(&mut self, invocation_ids: &std::collections::HashSet<&str>) -> bool {
         let callback_ids = self
             .callbacks
             .iter()
-            .filter(|(_, callback)| invocation_ids.contains(&callback.parent_id))
+            .filter(|(_, callback)| invocation_ids.contains(callback.parent_id.as_str()))
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
         for callback_id in callback_ids {

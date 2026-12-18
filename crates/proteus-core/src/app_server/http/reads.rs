@@ -28,7 +28,7 @@ pub(super) async fn route_get(
         if path == "/workspace/commit" && super::workspace::routes::wants_inspector(headers) {
             super::workspace::routes::commit_inspector(state, query).await
         } else {
-            read(state, path, query).await
+            read(state, path, query, headers).await
         };
     match result {
         Ok(response) => response,
@@ -43,7 +43,12 @@ pub(super) async fn route_get(
     }
 }
 
-async fn read(state: &HttpAppState, path: &str, query: Option<&str>) -> Result<HttpResponse> {
+async fn read(
+    state: &HttpAppState,
+    path: &str,
+    query: Option<&str>,
+    headers: &hyper::HeaderMap,
+) -> Result<HttpResponse> {
     let response = match path {
         "/terminals/read" => {
             json_response(StatusCode::OK, &super::terminals::read(state, query).await?)
@@ -70,7 +75,14 @@ async fn read(state: &HttpAppState, path: &str, query: Option<&str>) -> Result<H
         "/history" => history_response(state, query).await?,
         "/history/page" => json_response(
             StatusCode::OK,
-            &super::sessions::history_page_json(state, query).await?,
+            &super::sessions::history_page_json(
+                state,
+                query,
+                headers
+                    .get("x-proteus-history-view")
+                    .is_some_and(|value| value.as_bytes() == b"mobile_archive"),
+            )
+            .await?,
         ),
         "/history/turns" => json_response(
             StatusCode::OK,
@@ -129,12 +141,12 @@ async fn read(state: &HttpAppState, path: &str, query: Option<&str>) -> Result<H
             match view {
                 View::Events => sse_response(state.clone(), server).await,
                 View::Config { local } => {
-                    let scope = match (local, query) {
-                        (true, _) => CatalogScope::Local,
-                        (_, Some(q)) if q.split('&').any(|p| p == "catalog=active") => {
-                            CatalogScope::Active
-                        }
-                        _ => CatalogScope::All,
+                    let scope = if local {
+                        CatalogScope::Local
+                    } else if super::query::has_query_flag(query, "catalog=active") {
+                        CatalogScope::Active
+                    } else {
+                        CatalogScope::All
                     };
                     let summary = config_summary_with_activity(&server, scope).await;
                     json_response(StatusCode::OK, &summary)

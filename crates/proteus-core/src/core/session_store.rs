@@ -3,7 +3,7 @@ use crate::{
     contracts::SessionStorage,
     core::{AppConfig, ModuleCatalog},
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -95,6 +95,17 @@ pub(crate) fn session_storage_binding(config: &AppConfig) -> Result<Option<serde
         ("config".into(), config.process_export_config(slot, id)?),
     ]))))
 }
+/// Read-only diagnostics validate the whole journal without projecting state.
+pub(super) fn read_canonical_journal(
+    storage: StorageService,
+    path: &Path,
+) -> Result<(SessionStore, Vec<super::JournalRecord>)> {
+    let store = SessionStore::open(storage, path.to_path_buf())
+        .with_context(|| format!("failed to open canonical session journal at {}", path.display()))?;
+    let records = store.load_validated_records()?;
+    Ok((store, records))
+}
+
 pub fn list_session_summaries(
     service: StorageService,
     root: &Path,

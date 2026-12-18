@@ -127,3 +127,48 @@ async fn failed_profile_commit_keeps_reasoning_defaults_until_successful_publica
     assert_eq!(runtime.reasoning().await, ReasoningConfig::default());
     assert!(runtime.model_ref().await.is_none());
 }
+
+#[tokio::test]
+async fn admitted_effort_commits_once_only_for_its_captured_state() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let cwd = tempfile::tempdir().expect("workspace");
+    let first = ReasoningConfig::new(Some("low".into()), true);
+    let config = profile_with_reasoning(first);
+    let catalog = crate::test_support::module_catalog_for(&config);
+    let runtime = AgentRuntime::builder(config, cwd.path().to_path_buf())
+        .with_module_catalog(catalog)
+        .build()
+        .expect("runtime");
+    let stale = runtime.configuration_view().await;
+    runtime.set_reasoning_effort(None).await.unwrap();
+
+    let commits = AtomicUsize::new(0);
+    let commit = |_, _, _| {
+        commits.fetch_add(1, Ordering::SeqCst);
+        async { Ok(()) }
+    };
+    let rejected = runtime
+        .set_admitted_reasoning_effort_with_commit("medium".into(), &stale, None, commit)
+        .await
+        .expect_err("a stale selection must not commit");
+    assert!(rejected.to_string().contains("changed during selection"));
+    assert_eq!(commits.load(Ordering::SeqCst), 0);
+    let current = runtime.configuration_view().await;
+    assert!(current.reasoning.effort.is_none());
+
+    let rejected = runtime
+        .set_admitted_reasoning_effort_with_commit("medium".into(), &current, None, |_, _, _| async {
+            anyhow::bail!("persistence refused")
+        })
+        .await
+        .expect_err("a failed persistence must not change the runtime");
+    assert!(rejected.to_string().contains("persistence refused"));
+    assert_eq!(runtime.reasoning().await, current.reasoning);
+    runtime
+        .set_admitted_reasoning_effort_with_commit("medium".into(), &current, None, commit)
+        .await
+        .expect("same-state admitted choice commits");
+    assert_eq!(commits.load(Ordering::SeqCst), 1);
+    assert_eq!(runtime.reasoning().await.effort.as_deref(), Some("medium"));
+}

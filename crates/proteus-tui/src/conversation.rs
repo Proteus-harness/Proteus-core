@@ -189,16 +189,19 @@ impl State {
                     self.settle(out, run.status, run.error.as_deref());
                 }
             }
-            Runtime { envelope } if self.transcript.accepts(&envelope) => {
+            Runtime { envelope } => {
+                let Some(admitted) = self.transcript.admit(*envelope) else {
+                    return;
+                };
                 if let Event::SteeringDelivered {
                     message_id, text, ..
-                } = &envelope.event
+                } = admitted.event()
                 {
                     self.user(out, text, Some(*message_id))
                 }
                 self.live
-                    .apply(out, &|| catalog::selection(&self.config), &envelope.event);
-                self.transcript.apply(*envelope);
+                    .apply(out, &|| catalog::selection(&self.config), admitted.event());
+                self.transcript.apply_admitted(admitted);
             }
             TurnOutput { output } => self.answer = Some(output.text),
             PendingRequestsUpdated { snapshot } if self.pending.update(out, &snapshot) => {

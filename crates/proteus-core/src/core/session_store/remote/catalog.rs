@@ -9,7 +9,7 @@ pub(crate) fn list(
 ) -> Result<Vec<AppSessionSummary>> {
     list_entries(service, config_root, workspace_path, audit)?
         .into_iter()
-        .map(|entry| session_summary(entry.descriptor, entry.message_count, entry.preview))
+        .map(|entry| catalog_summary(entry.descriptor, entry.message_count, entry.preview))
         .collect()
 }
 
@@ -64,26 +64,46 @@ pub(crate) fn list_display(
         .map(|descriptor| {
             let (message_count, preview) =
                 RemoteSessionStore::catalog_hint(&service, &descriptor).unwrap_or_default();
-            session_summary(descriptor, message_count, preview)
+            catalog_summary(descriptor, message_count, preview)
         })
         .collect()
 }
 
-fn session_summary(
-    descriptor: StorageSessionDescriptor,
+fn catalog_summary(
+    mut descriptor: StorageSessionDescriptor,
     message_count: usize,
     preview: Option<String>,
 ) -> Result<AppSessionSummary> {
-    Ok(AppSessionSummary {
-        session_id: descriptor.session.session_id,
-        parent_session_id: descriptor.parent_session_id,
-        session_dir: catalog_locator(descriptor.local_path)?,
-        workspace_path: descriptor.workspace_path,
+    let session_dir = catalog_locator(descriptor.local_path.take())?;
+    let parent = descriptor.parent_session_id;
+    Ok(project_summary(
+        descriptor,
+        session_dir,
+        parent,
         message_count,
         preview,
-        updated_at_ms: u64::try_from(descriptor.updated_at_ms).ok(),
-        activity: None,
-    })
+    ))
+}
+
+// Storage supplies shared metadata, but each caller selects its own
+// display locator and inherited parent identity.
+pub(super) fn project_summary(
+    descriptor: StorageSessionDescriptor,
+    session_dir: PathBuf,
+    parent: Option<SessionId>,
+    message_count: usize,
+    preview: Option<String>,
+) -> AppSessionSummary {
+    let mut summary = AppSessionSummary::new(
+        session_dir,
+        descriptor.session.session_id,
+        descriptor.workspace_path,
+        message_count,
+        u64::try_from(descriptor.updated_at_ms).ok(),
+        preview,
+    );
+    summary.parent_session_id = parent;
+    summary
 }
 
 fn catalog_locator(path: Option<PathBuf>) -> Result<PathBuf> {

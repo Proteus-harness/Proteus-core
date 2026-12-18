@@ -5,14 +5,7 @@ use tokio::sync::Mutex;
 
 pub(in crate::app_server) fn path_lock(path: &Path) -> Result<Arc<Mutex<()>>> {
     static LOCKS: OnceLock<StdMutex<PathGates>> = OnceLock::new();
-    let absolute = std::path::absolute(crate::core::physical_config_path(path))?;
-    let key = absolute
-        .ancestors()
-        .find_map(|ancestor| {
-            std::fs::canonicalize(ancestor).ok().map(|canonical| {
-                canonical.join(absolute.strip_prefix(ancestor).expect("path ancestor"))
-            })
-        })
+    let key = crate::app_server::path_utils::config_file_identity(path)?
         .ok_or_else(|| anyhow!("cannot resolve config path {}", path.display()))?;
     let mut locks = LOCKS
         .get_or_init(StdMutex::default)

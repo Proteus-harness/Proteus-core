@@ -93,6 +93,27 @@ pub struct Bridge {
     children: crate::children::Children,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatalogScope {
+    Current,
+    Global,
+}
+
+impl CatalogScope {
+    fn for_filters(
+        root: &Path,
+        root_project: &str,
+        project: Option<&str>,
+        directory: Option<&str>,
+    ) -> Self {
+        if project == Some(root_project) || directory.is_some_and(|d| Path::new(d) == root) {
+            Self::Current
+        } else {
+            Self::Global
+        }
+    }
+}
+
 impl Bridge {
     pub async fn start(api: Client, resume: bool) -> Result<Arc<Self>> {
         let boot = api.bootstrap().await?;
@@ -156,17 +177,23 @@ impl Bridge {
 
     /// A terminal location is a selector over Core's own catalog. It must not
     /// provide an arbitrary directory for session creation or file access.
-    async fn workspace(&self, directory: Option<&str>) -> Result<PathBuf> {
+    async fn workspace(
+        &self,
+        directory: Option<&str>,
+    ) -> Result<(PathBuf, Option<CatalogScope>)> {
         let Some(directory) = directory.filter(|s| !s.is_empty()) else {
-            return Ok(self.root.clone());
+            return Ok((self.root.clone(), None));
         };
         if Path::new(directory) == self.root {
-            return Ok(self.root.clone());
+            return Ok((self.root.clone(), None));
         }
         for refill in [false, true] {
-            if refill {
-                self.refresh(true).await?;
-            }
+            let refreshed = if refill {
+                self.refresh(CatalogScope::Global).await?;
+                Some(CatalogScope::Global)
+            } else {
+                None
+            };
             if let Some(chat) = self
                 .registry
                 .lock()
@@ -175,8 +202,9 @@ impl Bridge {
                 .values()
                 .find(|chat| chat.output.location["directory"] == directory)
             {
-                return Ok(PathBuf::from(
-                    chat.output.location["directory"].as_str().unwrap(),
+                return Ok((
+                    PathBuf::from(chat.output.location["directory"].as_str().unwrap()),
+                    refreshed,
                 ));
             }
         }
@@ -227,7 +255,19 @@ impl Bridge {
             .as_slice())
     }
 
-    async fn refresh(&self, all: bool) -> Result<()> {
+    async fn refresh_for_request(
+        &self,
+        scope: CatalogScope,
+        refreshed: Option<CatalogScope>,
+    ) -> Result<()> {
+        if refreshed != Some(scope) {
+            self.refresh(scope).await?;
+        }
+        Ok(())
+    }
+
+    async fn refresh(&self, scope: CatalogScope) -> Result<()> {
+        let all = scope == CatalogScope::Global;
         let rows: Vec<AppSessionSummary> = if all {
             self.api.get("/sessions").await?
         } else {
@@ -266,11 +306,11 @@ impl Bridge {
         if let Some(chat) = self.registry.lock().await.chats.get(id) {
             return Ok(Some(chat.clone()));
         }
-        self.refresh(false).await?;
+        self.refresh(CatalogScope::Current).await?;
         if let Some(chat) = self.registry.lock().await.chats.get(id).cloned() {
             return Ok(Some(chat));
         }
-        self.refresh(true).await?;
+        self.refresh(CatalogScope::Global).await?;
         Ok(self.registry.lock().await.chats.get(id).cloned())
     }
 
@@ -282,7 +322,7 @@ impl Bridge {
             Start::ById(id) => Some(id.to_owned()),
             Start::Latest => {
                 let mut latest = None;
-                for chat in self.catalog_chats(Some(&self.project), None).await? {
+                for chat in self.catalog_chats(Some(&self.project), None, None).await? {
                     let updated = chat.updated().await;
                     // Match the stable descending /session sort, including ties.
                     if latest.as_ref().is_none_or(|(prior, _)| updated > *prior) {
@@ -312,7 +352,7 @@ impl Bridge {
             .map(String::from)
             .unwrap_or_else(|| events::id("ses"));
         ensure!(session_id(&sid), "Некорректный идентификатор чата");
-        let workspace = self
+        let (workspace, _) = self
             .workspace(input["location"]["directory"].as_str())
             .await?;
         let aliases = self.aliases_for(&workspace)?;
@@ -348,17 +388,17 @@ impl Bridge {
         &self,
         project: Option<&'a str>,
         directory: Option<&'a str>,
+        refreshed: Option<CatalogScope>,
     ) -> Result<impl Iterator<Item = Arc<Chat>> + 'a> {
-        let current = project == Some(self.project.as_str())
-            || directory.is_some_and(|d| Path::new(d) == self.root);
-        self.refresh(!current).await?;
+        let scope = CatalogScope::for_filters(&self.root, &self.project, project, directory);
+        self.refresh_for_request(scope, refreshed).await?;
         Ok(self.all().await.into_iter().filter(move |chat| {
             project.is_none_or(|id| chat.project == id)
                 && directory.is_none_or(|dir| chat.output.location["directory"] == dir)
         }))
     }
 
-    async fn sessions(&self, qs: &str) -> Result<Value> {
+    async fn sessions(&self, qs: &str, refreshed: Option<CatalogScope>) -> Result<Value> {
         // OpenCode represents a request for top-level sessions as
         // parentID=null. Only an actual parent selects a list of children.
         if has_parent(qs) {
@@ -367,7 +407,7 @@ impl Bridge {
         let project = query(qs, "project");
         let directory = query(qs, "directory");
         let chats = self
-            .catalog_chats(project.as_deref(), directory.as_deref())
+            .catalog_chats(project.as_deref(), directory.as_deref(), refreshed)
             .await?;
         let mut list = vec![];
         let search = query(qs, "search").unwrap_or_default().to_lowercase();
@@ -401,7 +441,9 @@ impl Bridge {
     ) -> Result<Option<Value>> {
         let parts: Vec<_> = path.split('/').collect();
         let location_hint = query(qs, "location[directory]");
-        let workspace = self.workspace(location_hint.as_deref()).await?;
+        // Only reuse the successful fill from validating this very request's
+        // location, never an earlier admission or a different scope.
+        let (workspace, refreshed) = self.workspace(location_hint.as_deref()).await?;
         // Move the rendered data into the envelope; json!(data) rebuilds the entire tree.
         let local = |data: Value| {
             let mut reply = json!({"location":{"directory":workspace}});
@@ -416,7 +458,7 @@ impl Bridge {
                 json!({"directory":workspace,"project":{"id":stable("project",&workspace.to_string_lossy()),"directory":workspace,"canonical":workspace}})
             }
             ("GET", ["project"]) => {
-                self.refresh(true).await?;
+                self.refresh_for_request(CatalogScope::Global, refreshed).await?;
                 // Borrow project IDs and paths until duplicate chats have
                 // collapsed to a single project, preserving the last row.
                 let chats = self.all().await;
@@ -481,7 +523,7 @@ impl Bridge {
                 json!({"data":[]})
             }
             ("POST", ["rpc", "opencode.goal", "get"]) => json!({"output":null}),
-            ("GET", ["session"]) => self.sessions(qs).await?,
+            ("GET", ["session"]) => self.sessions(qs, refreshed).await?,
             ("GET", ["session", "active"]) => {
                 let mut active = json!({});
                 for chat in self.all().await {
@@ -571,6 +613,118 @@ fn session_page(mut list: Vec<crate::conversation::SessionCard>, qs: &str) -> Va
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn location_catalog_reuse_is_request_local_and_scope_exact() {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+            time::{Duration, timeout},
+        };
+
+        for (endpoint, filter, expected) in [
+            ("project", "", vec!["/sessions"]),
+            ("session", "&limit=1", vec!["/sessions"]),
+            ("session", "&directory=/fixture-foreign", vec!["/sessions"]),
+            (
+                "session",
+                "&project=fixture-root",
+                vec!["/sessions", "/sessions/current?"],
+            ),
+            (
+                "session",
+                "&directory=/fixture-root",
+                vec!["/sessions", "/sessions/current?"],
+            ),
+        ] {
+            let server = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let address = server.local_addr().unwrap();
+            let api = Client::new(address, "test".into());
+            let aliases = tempfile::tempdir().unwrap();
+            let bridge = Bridge {
+                root: "/fixture-root".into(),
+                resume: None,
+                events: broadcast::channel(4).0,
+                stream_id: "fixture".into(),
+                project: "fixture-root".into(),
+                api,
+                initial: "/fixture-unlisted".into(),
+                config: Arc::new(ConfigSummary::default()),
+                models: OnceCell::new(),
+                aliases: Aliases(aliases.path().into()),
+                registry: Mutex::new(Registry {
+                    unused: false,
+                    chats: HashMap::new(),
+                    paths: HashMap::new(),
+                }),
+                children: Default::default(),
+            };
+            let foreign = AppSessionSummary::new(
+                "/fixture-chat".into(),
+                uuid::Uuid::new_v4(),
+                "/fixture-foreign".into(),
+                1,
+                Some(42),
+                Some("foreign chat".into()),
+            );
+            let task = tokio::spawn(async move {
+                // The later, distinct project request must still perform its own
+                // global scan, even though this workspace is now in the registry.
+                for path in expected.into_iter().chain(["/sessions", "/sessions"]) {
+                    let (tcp, _) = server.accept().await.unwrap();
+                    let mut socket = BufReader::new(tcp);
+                    let mut first = String::new();
+                    socket.read_line(&mut first).await.unwrap();
+                    let url = first.split_whitespace().nth(1).unwrap();
+                    let matches = if path.ends_with('?') { url.starts_with(path) } else { url == path };
+                    assert!(matches, "expected {path}, got {first}");
+                    loop {
+                        let mut line = String::new();
+                        if socket.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let reply = if path.ends_with('?') { json!([]) } else { json!([&foreign]) };
+                    let reply = reply.to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    socket.get_mut().write_all(response.as_bytes()).await.unwrap();
+                }
+            });
+            timeout(Duration::from_secs(5), async {
+                let first = bridge
+                    .route(
+                        "GET",
+                        endpoint,
+                        &format!("location[directory]=/fixture-foreign{filter}"),
+                        Value::Null,
+                        address,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if endpoint == "project" {
+                    assert_eq!(first.as_array().unwrap().len(), 2);
+                } else {
+                    let size = if filter.ends_with("fixture-root") { 0 } else { 1 };
+                    assert_eq!(first["data"].as_array().unwrap().len(), size);
+                }
+                let projects = bridge
+                    .route("GET", "project", "location[directory]=/fixture-foreign", Value::Null, address)
+                    .await.unwrap().unwrap();
+                assert_eq!(projects.as_array().unwrap().len(), 2);
+                let denied = bridge
+                    .route("GET", "session", "location[directory]=/not-in-catalog", Value::Null, address)
+                    .await;
+                assert!(denied.is_err());
+                task.await.unwrap();
+            })
+            .await
+            .unwrap();
+        }
+    }
+
     #[test]
     fn root_sessions_are_distinct_from_children() {
         for query in [

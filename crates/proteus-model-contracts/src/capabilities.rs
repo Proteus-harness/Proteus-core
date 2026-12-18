@@ -31,21 +31,12 @@ impl ModelCapabilities {
     /// Базовая capability: только текст + tools, без streaming/image/etc.
     pub fn basic_text_and_tools() -> Self {
         Self {
-            supports_compaction: false,
             supports_tools: true,
-            supports_parallel_tool_calls: false,
-            supports_freeform_tools: false,
-            supports_streaming: false,
-            supports_json_schema: false,
             supports_system_role: true,
             supports_developer_role: true,
-            supports_cache_hints: false,
-            supports_reasoning_config: false,
-            supports_image_input: false,
-            supports_file_input: false,
-            provider_hosted_tools: Vec::new(),
             max_input_tokens: Some(16_000),
             max_output_tokens: Some(2_048),
+            ..Self::empty()
         }
     }
 
