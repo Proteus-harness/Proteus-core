@@ -67,6 +67,7 @@ fn cancel_tree_defers_admission_failure_and_next_generation_remains_usable() -> 
     let (control_tx, _) = crate::v1::signal::channel(options.control_command_capacity, &wake);
     let mut state = LoopState::new(spec, binding.clone(), options, control_tx, wake);
     state.worker = Some(WorkerGeneration {
+        chunks: None,
         stored: None,
         history: None,
         transport,

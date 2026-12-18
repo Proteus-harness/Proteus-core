@@ -4,7 +4,10 @@ use std::{
     time::Instant,
 };
 
-use proteus_process_host::{FrameDispatch, NewlineJsonFraming, ProcessTransport, ProcessWake};
+use proteus_process_host::{
+    BatchBudget, FrameDispatch, NewlineJsonFraming, ProcessFrameLane, ProcessTransport,
+    ProcessWake, SendFrameError,
+};
 use serde_json::Value;
 use tokio::{runtime::Handle, sync::oneshot, task::AbortHandle};
 
@@ -13,6 +16,7 @@ use crate::{ProcessComponentBinding, ProcessContractAuthority, ProcessModuleRpcE
 use super::{
     broker::ControlCommand,
     config::ComponentBrokerOptions,
+    history::chunks,
     invocation::{AsyncHostRequestDispatcher, CancelCause, InvocationRef, InvocationTerminal},
     notification::NotificationSink,
     signal::CommandSender,
@@ -101,10 +105,55 @@ pub(super) struct PendingCallback {
 }
 
 pub(super) struct WorkerGeneration {
+    pub chunks: Option<HistoryTransfers>,
     pub stored: Option<super::history::Stored>,
     pub history: Option<(FrameDispatch, super::history::Base)>,
     pub transport: ProcessTransport<NewlineJsonFraming>,
     pub manifest: proteus_kernel_contracts::process_module::ProcessComponentManifest,
+}
+
+pub(super) struct HistoryTransfers {
+    pub incoming: chunks::Receiver,
+    outgoing: BatchBudget,
+}
+
+impl Default for HistoryTransfers {
+    fn default() -> Self {
+        Self {
+            incoming: chunks::Receiver::default(),
+            outgoing: BatchBudget::new(chunks::MAX_BATCH_BYTES),
+        }
+    }
+}
+
+impl WorkerGeneration {
+    pub fn queue(
+        &self,
+        frame: Value,
+        lane: ProcessFrameLane,
+        limit: usize,
+    ) -> Result<FrameDispatch, SendFrameError> {
+        let writer = self.transport.frame_writer();
+        let frame = if let Some(transfers) = &self.chunks {
+            match chunks::split(frame, limit).map_err(|(bytes, max_frame_bytes)| {
+                SendFrameError::FrameTooLarge {
+                    bytes,
+                    max_frame_bytes,
+                }
+            })? {
+                chunks::Outgoing::Single(frame) => frame,
+                chunks::Outgoing::Batch(frames) => {
+                    return writer.queue_batch(frames, lane, &transfers.outgoing);
+                }
+            }
+        } else {
+            frame
+        };
+        match lane {
+            ProcessFrameLane::Data => writer.queue_frame(frame),
+            ProcessFrameLane::Control => writer.queue_control_frame(frame),
+        }
+    }
 }
 
 pub(super) struct LoopState {

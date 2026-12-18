@@ -6,6 +6,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;
 
+pub mod chunks;
+
 pub const FEATURE: &str = "proteus/history_delta_v1";
 const MIN_BYTES: usize = 64 * 1024;
 const MAX_BYTES: usize = 32 * 1024 * 1024;

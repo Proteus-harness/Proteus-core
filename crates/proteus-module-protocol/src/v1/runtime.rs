@@ -7,7 +7,9 @@ use std::{
 };
 
 use anyhow::Result;
-use proteus_process_host::{NewlineJsonFraming, ProcessTransport, SendFrameError};
+use proteus_process_host::{
+    NewlineJsonFraming, ProcessFrameLane, ProcessTransport, SendFrameError,
+};
 
 use super::{
     broker::{ComponentBrokerSnapshot, ControlCommand, RootCommand, StartRequest},
@@ -562,9 +564,11 @@ impl LoopState {
             .worker
             .as_ref()
             .expect("active invocation requires a worker")
-            .transport
-            .frame_writer()
-            .queue_frame(frame);
+            .queue(
+                frame,
+                ProcessFrameLane::Data,
+                self.options.max_outbound_frame_bytes,
+            );
         let dispatch = match dispatch {
             Ok(dispatch) => dispatch,
             Err(SendFrameError::FrameTooLarge {

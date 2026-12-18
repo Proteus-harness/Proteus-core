@@ -302,10 +302,28 @@ impl FrameDispatch {
 
 enum WriterCommand {
     Frame {
-        value: Value,
+        frames: Frames,
         dispatch: FrameDispatch,
         _permit: WriterPermit,
     },
+}
+
+enum Frames {
+    Single(Value),
+    Batch(Vec<Value>),
+}
+
+/// Separate aggregate budget for a protocol's multipart writes. Share one
+/// instance across all producers and both lanes of a process generation.
+pub struct BatchBudget(Arc<WriterBudget>);
+
+impl BatchBudget {
+    pub fn new(max_bytes: usize) -> Self {
+        Self(Arc::new(WriterBudget {
+            max_bytes,
+            queued_bytes: Mutex::new(0),
+        }))
+    }
 }
 
 #[derive(Debug)]
@@ -416,6 +434,35 @@ impl ProcessFrameWriter {
         value: Value,
         lane: ProcessFrameLane,
     ) -> std::result::Result<FrameDispatch, SendFrameError> {
+        let budget = match lane {
+            ProcessFrameLane::Control => &self.control_budget,
+            ProcessFrameLane::Data => &self.data_budget,
+        };
+        self.enqueue(Frames::Single(value), lane, budget)
+    }
+
+    /// One dispatch, one cancellation point and no interleaving, even with
+    /// control traffic. Check every frame before admitting the first byte.
+    pub fn queue_batch(
+        &self,
+        frames: Vec<Value>,
+        lane: ProcessFrameLane,
+        budget: &BatchBudget,
+    ) -> std::result::Result<FrameDispatch, SendFrameError> {
+        if frames.len() < 2 {
+            return Err(SendFrameError::InvalidFrame {
+                reason: "multipart write needs at least two frames".into(),
+            });
+        }
+        self.enqueue(Frames::Batch(frames), lane, &budget.0)
+    }
+
+    fn enqueue(
+        &self,
+        frames: Frames,
+        lane: ProcessFrameLane,
+        budget: &Arc<WriterBudget>,
+    ) -> std::result::Result<FrameDispatch, SendFrameError> {
         if self.stopping.load(Ordering::Acquire) {
             return Err(self.status.failure());
         }
@@ -423,20 +470,24 @@ impl ProcessFrameWriter {
             return Err(self.status.fail(reason));
         }
 
-        let bytes = compact_json_len(&value).map_err(|error| SendFrameError::InvalidFrame {
-            reason: error.to_string(),
-        })?;
-        if bytes > self.max_frame_bytes {
-            return Err(SendFrameError::FrameTooLarge {
-                bytes,
-                max_frame_bytes: self.max_frame_bytes,
-            });
-        }
-        let budget = match lane {
-            ProcessFrameLane::Control => &self.control_budget,
-            ProcessFrameLane::Data => &self.data_budget,
+        let values = match &frames {
+            Frames::Single(value) => std::slice::from_ref(value),
+            Frames::Batch(values) => values.as_slice(),
         };
-        let permit = budget.reserve(lane, bytes)?;
+        let mut total = 0usize;
+        for value in values {
+            let bytes = compact_json_len(value).map_err(|error| SendFrameError::InvalidFrame {
+                reason: error.to_string(),
+            })?;
+            if bytes > self.max_frame_bytes {
+                return Err(SendFrameError::FrameTooLarge {
+                    bytes,
+                    max_frame_bytes: self.max_frame_bytes,
+                });
+            }
+            total = total.saturating_add(bytes);
+        }
+        let permit = budget.reserve(lane, total)?;
 
         let dispatch = FrameDispatch::queued(
             self.status.clone(),
@@ -444,7 +495,7 @@ impl ProcessFrameWriter {
             self.wake.clone(),
         );
         let command = WriterCommand::Frame {
-            value,
+            frames,
             dispatch: dispatch.clone(),
             _permit: permit,
         };
@@ -526,7 +577,7 @@ where
             };
             match command {
                 WriterCommand::Frame {
-                    value,
+                    frames,
                     dispatch,
                     _permit,
                 } => {
@@ -537,7 +588,13 @@ where
                         dispatch.finish(Err(status.fail("process transport stopped")));
                         break;
                     }
-                    match framing.write_frame(&mut stdin, &value) {
+                    let result = match frames {
+                        Frames::Single(value) => framing.write_frame(&mut stdin, &value),
+                        Frames::Batch(values) => values
+                            .into_iter()
+                            .try_for_each(|value| framing.write_frame(&mut stdin, &value)),
+                    };
+                    match result {
                         Ok(()) => dispatch.finish(Ok(())),
                         Err(error) => {
                             let failure = status

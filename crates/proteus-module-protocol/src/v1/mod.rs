@@ -15,6 +15,7 @@ mod frame;
 mod handshake;
 #[cfg(feature = "host")]
 mod invocation;
+mod json_size;
 #[cfg(feature = "host")]
 mod notification;
 #[cfg(feature = "host")]

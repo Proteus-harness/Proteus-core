@@ -3,6 +3,7 @@ use std::sync::{Arc, mpsc::TrySendError};
 use proteus_kernel_contracts::process_module::{
     PROCESS_MODULE_ACTIVITY_METHOD, PROCESS_MODULE_PROGRESS_METHOD,
 };
+use proteus_process_host::ProcessFrameLane;
 use serde_json::Value;
 
 use crate::ProcessModuleRpcError;
@@ -11,7 +12,7 @@ use super::{
     ComponentFrame, WireDirection,
     broker::ControlCommand,
     invocation::ComponentHostRequest,
-    notification::serialized_payload_len,
+    json_size::serialized_payload_len,
     parse_component_frame, parse_wire_id,
     pending::{LoopState, PendingCallback},
     wire::{self, CallbackParams, NotificationParams},
@@ -19,6 +20,18 @@ use super::{
 
 impl LoopState {
     pub(super) fn handle_frame(&mut self, frame: Value) {
+        let frame = if let Some(transfers) = self.worker.as_mut().and_then(|w| w.chunks.as_mut()) {
+            match transfers.incoming.receive(frame) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => return,
+                Err(error) => {
+                    self.protocol_failure(format!("invalid history transfer: {error:#}"));
+                    return;
+                }
+            }
+        } else {
+            frame
+        };
         let incoming = match parse_component_frame(frame) {
             Ok(incoming) => incoming,
             Err(error) => {
@@ -318,10 +331,13 @@ impl LoopState {
             Ok(value) => wire::callback_result(callback_id, value),
             Err(error) => wire::callback_error(callback_id, &error),
         };
-        let send_result = self
-            .worker
-            .as_ref()
-            .map(|worker| worker.transport.frame_writer().queue_control_frame(frame));
+        let send_result = self.worker.as_ref().map(|worker| {
+            worker.queue(
+                frame,
+                ProcessFrameLane::Control,
+                self.options.max_outbound_frame_bytes,
+            )
+        });
         if let Some(Err(error)) = send_result {
             self.resource_failure(format!(
                 "failed to queue callback response {callback_id}: {error}"

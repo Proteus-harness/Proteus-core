@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use proteus_contracts::contracts::ProcessModuleCallbackParams;
-use proteus_module_protocol::ProcessModuleRpcError;
+use proteus_module_protocol::{ProcessModuleRpcError, v1::history::chunks};
 use serde_json::{Value, json};
 
 const MAX_PENDING_CALLBACKS: usize = 256;
@@ -64,6 +64,7 @@ pub struct ModuleTransport {
     callbacks: Mutex<HashMap<String, mpsc::SyncSender<CallbackResult>>>,
     next_callback_sequence: AtomicU64,
     max_frame_bytes: usize,
+    chunks: bool,
 }
 
 impl ModuleTransport {
@@ -71,6 +72,7 @@ impl ModuleTransport {
         generation: u64,
         writer: impl Write + Send + 'static,
         max_frame_bytes: usize,
+        chunks: bool,
     ) -> Self {
         Self {
             generation,
@@ -79,22 +81,39 @@ impl ModuleTransport {
             callbacks: Mutex::new(HashMap::new()),
             next_callback_sequence: AtomicU64::new(1),
             max_frame_bytes,
+            chunks,
         }
     }
 
-    pub fn write(&self, value: &Value) -> Result<()> {
-        // Reject an oversized result before writing any part of its frame.
-        // Counting streams the canonical JSON without retaining another payload.
-        let mut counter = FrameByteCounter {
-            remaining: self.max_frame_bytes.saturating_sub(1),
+    pub fn write(&self, value: Value) -> Result<()> {
+        let outgoing = if self.chunks {
+            chunks::split(value, self.max_frame_bytes).map_err(|(bytes, limit)| {
+                anyhow!("worker history transfer requires {bytes} bytes, limit {limit}")
+            })?
+        } else {
+            chunks::Outgoing::Single(value)
         };
-        serde_json::to_writer(&mut counter, value)?;
+        // split has preflighted every part, including the final envelope.
+        if let chunks::Outgoing::Single(value) = &outgoing {
+            let mut counter = FrameByteCounter {
+                remaining: self.max_frame_bytes.saturating_sub(1),
+            };
+            serde_json::to_writer(&mut counter, value)?;
+        }
+        // Do not interleave invocation threads inside a multipart exchange.
         let mut writer = self
             .writer
             .lock()
             .map_err(|_| anyhow!("worker writer lock poisoned"))?;
-        serde_json::to_writer(&mut *writer, value)?;
-        writer.write_all(b"\n")?;
+        let mut emit = |frame: Value| -> Result<()> {
+            serde_json::to_writer(&mut *writer, &frame)?;
+            writer.write_all(b"\n")?;
+            Ok(())
+        };
+        match outgoing {
+            chunks::Outgoing::Single(frame) => emit(frame)?,
+            chunks::Outgoing::Batch(frames) => frames.into_iter().try_for_each(emit)?,
+        }
         writer.flush()?;
         Ok(())
     }
@@ -122,7 +141,7 @@ impl ModuleTransport {
             }
         }
         // Do not retain the encoded request while waiting for the host.
-        if let Err(error) = self.write(&callback_request(
+        if let Err(error) = self.write(callback_request(
             &id,
             method,
             ProcessModuleCallbackParams {
@@ -275,10 +294,10 @@ mod tests {
     #[test]
     fn oversized_output_is_rejected_before_any_frame_bytes_are_written() {
         let bytes = Arc::new(Mutex::new(Vec::new()));
-        let transport = ModuleTransport::new(1, Capture(bytes.clone()), 64);
-        assert!(transport.write(&json!({"large":"x".repeat(64)})).is_err());
+        let transport = ModuleTransport::new(1, Capture(bytes.clone()), 64, false);
+        assert!(transport.write(json!({"large":"x".repeat(64)})).is_err());
         assert!(bytes.lock().unwrap().is_empty());
-        transport.write(&json!({"ok":true})).unwrap();
+        transport.write(json!({"ok":true})).unwrap();
         assert_eq!(&*bytes.lock().unwrap(), b"{\"ok\":true}\n");
     }
 }

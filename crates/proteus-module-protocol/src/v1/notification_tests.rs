@@ -1,4 +1,6 @@
+use super::super::json_size::{JsonByteCounter, serialized_payload_len};
 use super::*;
+use std::io::Write;
 
 use serde::ser::{SerializeSeq, Serializer};
 use serde_json::json;

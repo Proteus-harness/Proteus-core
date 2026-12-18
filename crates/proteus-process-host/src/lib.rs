@@ -33,7 +33,7 @@ pub use spec::{DEFAULT_ENV_ALLOWLIST, ProcessSpec};
 pub use transport::{ProcessFrameReader, ProcessTransport, ProcessTransportLimits};
 pub use wake::ProcessWake;
 pub use writer::{
-    DEFAULT_MAX_QUEUED_CONTROL_WRITE_BYTES, DEFAULT_MAX_QUEUED_CONTROL_WRITES,
+    BatchBudget, DEFAULT_MAX_QUEUED_CONTROL_WRITE_BYTES, DEFAULT_MAX_QUEUED_CONTROL_WRITES,
     DEFAULT_MAX_QUEUED_WRITE_BYTES, DEFAULT_MAX_QUEUED_WRITES, FrameDispatch, ProcessFrameLane,
     ProcessFrameWriter, SendFrameError,
 };

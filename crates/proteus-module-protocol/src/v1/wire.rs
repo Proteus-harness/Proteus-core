@@ -68,7 +68,9 @@ pub(crate) fn cancel_notification(id: &str, cause: CancelCause) -> Value {
 }
 
 pub(crate) fn callback_result(id: &str, result: Value) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "result": result})
+    let mut frame = json!({"jsonrpc": "2.0", "id": id});
+    frame["result"] = result;
+    frame
 }
 
 pub(crate) fn callback_error(id: &str, error: &ProcessModuleRpcError) -> Value {

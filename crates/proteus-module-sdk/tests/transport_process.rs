@@ -22,6 +22,9 @@ use proteus_module_sdk::{
 use proteus_process_host::ProcessSpec;
 use serde_json::json;
 
+#[path = "transport_process/history.rs"]
+mod history;
+
 const CHILD_ENV: &str = "PROTEUS_SDK_TRANSPORT_TEST_CHILD";
 const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -49,6 +52,9 @@ impl SessionStorageModule for EchoCache {
 fn main() -> Result<()> {
     if std::env::var_os(CHILD_ENV).is_some() {
         return proteus_module_sdk::run(|binding| {
+            if binding.slot == "workflow" {
+                return Ok(Box::new(history::Workflow(binding)) as Box<dyn Export>);
+            }
             Ok(
                 Box::new(SessionStorageExport::new(binding, EchoCache::default())?)
                     as Box<dyn Export>,
@@ -60,7 +66,10 @@ fn main() -> Result<()> {
     rejected(64 * 1024, 64 * 1024, 128 * 1024)?;
     // The host permits this request, but the child must enforce its own bound.
     rejected(16 * 1024 * 1024, 8 * 1024 * 1024, 9 * 1024 * 1024)?;
-    Ok(())
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?
+        .block_on(history::exercise())
 }
 
 fn request(bytes: usize) -> SessionStorageRequest {

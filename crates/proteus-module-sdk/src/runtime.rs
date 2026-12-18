@@ -360,7 +360,13 @@ fn serve_worker(
     }
     // Preserve the map's wire order without rebuilding the validated manifests.
     manifests.sort_unstable_by(|a, b| (&a.slot, &a.module_id).cmp(&(&b.slot, &b.module_id)));
-    let manifest = ProcessComponentManifest {
+    let chunks = binding
+        .metadata
+        .0
+        .get(history::chunks::FEATURE)
+        .and_then(Value::as_bool)
+        == Some(true);
+    let mut manifest = ProcessComponentManifest {
         protocol_version: PROCESS_COMPONENT_PROTOCOL_VERSION.to_owned(),
         component_id: binding.component_id.clone(),
         exports: manifests,
@@ -372,15 +378,19 @@ fn serve_worker(
             ),
         ])),
     };
+    if chunks {
+        manifest
+            .metadata
+            .0
+            .insert(history::chunks::FEATURE.into(), Value::Bool(true));
+    }
     let transport = Arc::new(ModuleTransport::new(
         initialize_wire_id.generation,
         writer,
         transport.max_frame_bytes,
+        chunks,
     ));
-    transport.write(&rpc_success(
-        &initialize_id,
-        serde_json::to_value(manifest)?,
-    ))?;
+    transport.write(rpc_success(&initialize_id, serde_json::to_value(manifest)?))?;
 
     let runtime = Arc::new(ModuleRuntime {
         stored: Mutex::new(None),
@@ -397,7 +407,16 @@ fn serve_worker(
     // including when this library is embedded rather than the process exiting.
     let _shutdown = RuntimeShutdown(Arc::clone(&runtime));
     let mut history = None;
+    let mut incoming = history::chunks::Receiver::default();
     while let Some(value) = reader.read()? {
+        let value = if chunks {
+            let Some(frame) = incoming.receive(value)? else {
+                continue;
+            };
+            frame
+        } else {
+            value
+        };
         match parse_component_frame(value)? {
             ComponentFrame::Request { id, method, params } => {
                 runtime.start_invocation(id, method, params, &mut history)?;
@@ -408,7 +427,7 @@ fn serve_worker(
             }
         }
     }
-    Ok(())
+    incoming.finish()
 }
 
 struct RuntimeShutdown(Arc<ModuleRuntime>);
@@ -441,7 +460,8 @@ impl ModuleRuntime {
             lineage,
             budget_ms,
             mut params,
-        } = serde_json::from_value(params).context("invalid process component invocation params")?;
+        } = serde_json::from_value(params)
+            .context("invalid process component invocation params")?;
         // Read order, not thread scheduling or completion order, defines the
         // next base. This also covers a subsequent capacity rejection.
         let history = history::Base::receive(
@@ -466,7 +486,7 @@ impl ModuleRuntime {
             validate_lineage(&request_id, &lineage, &active, self.generation)?;
             if active.len() >= MAX_ACTIVE_INVOCATIONS {
                 drop(active);
-                self.transport.write(&rpc_error(
+                self.transport.write(rpc_error(
                     &request_id,
                     ProcessModuleRpcError::new(
                         -32014,
@@ -512,7 +532,7 @@ impl ModuleRuntime {
                         format!("failed to start invocation task: {error}"),
                     ),
                 );
-                self.transport.write(&response)?;
+                self.transport.write(response)?;
                 self.finish_invocation(&invocation_id)?;
             }
         }
@@ -573,7 +593,7 @@ impl ModuleRuntime {
             }
         };
         if !self.transport.is_closed()
-            && let Err(error) = self.transport.write(&response)
+            && let Err(error) = self.transport.write(response)
             && !self.transport.is_closed()
         {
             eprintln!("proteus-module-sdk: failed to write invocation response: {error:#}");

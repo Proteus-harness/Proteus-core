@@ -1150,7 +1150,8 @@ async fn oversized_outbound_request_leaves_sibling_and_worker_alive() -> Result<
         .start_invocation(
             &workflow,
             PROCESS_WORKFLOW_METHOD,
-            json!({"op":"echo", "value":"x".repeat(4096)}),
+            // This legacy worker did not acknowledge multipart history.
+            json!({"op":"echo", "history":[{"text":"x".repeat(4096)}]}),
             INVOCATION_TIMEOUT,
         )
         .await?;
