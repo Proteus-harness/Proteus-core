@@ -189,6 +189,8 @@ struct SessionState {
     interrupted_turns: Arc<Mutex<Vec<crate::contracts::WorkflowHistoryInterruption>>>,
     session_store: Option<SessionStore>,
     deferred_resume_validation: Mutex<bool>,
+    // The writer's immutable display boundary before the first admitted turn.
+    initial_display: std::sync::OnceLock<Option<String>>,
     steering: Arc<SessionSteering>,
 }
 
@@ -214,6 +216,7 @@ impl SessionState {
             interrupted_turns: Default::default(),
             session_store,
             deferred_resume_validation: Mutex::new(false),
+            initial_display: Default::default(),
             steering: Arc::new(SessionSteering::default()),
         }
     }

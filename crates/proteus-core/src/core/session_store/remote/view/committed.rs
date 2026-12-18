@@ -6,7 +6,18 @@ use proteus_contracts::{
     contracts::{StorageResumeState, StorageSnapshot},
 };
 
-use super::super::snapshot::DisplayRecords;
+use super::super::{
+    Request, Response,
+    snapshot::{DisplayRecordWriter, DisplayRecords, RemoteJournalCursor, is_display_kind},
+};
+
+type RenderAppend = fn(
+    &mut DisplayRecords,
+    &mut PrefixIdentities,
+    &[[u8; 32]],
+    usize,
+    &[ModelRequestUsage],
+) -> Result<Option<SessionTranscriptAppend>>;
 
 pub(crate) struct CommittedDisplay {
     pub(in crate::core::session_store::remote) start: StorageSnapshot,
@@ -16,34 +27,112 @@ pub(crate) struct CommittedDisplay {
 }
 
 impl RemoteSessionStore {
+    /// A shutdown in the middle of a turn leaves a valid index behind the
+    /// journal head. Recover only the missing records against a fixed snapshot.
+    pub(crate) fn resume_appended_view(
+        &self,
+        base: RemoteCacheSource,
+        page: SessionReadView,
+        render_append: RenderAppend,
+    ) -> Option<(RemoteCacheSource, SessionReadView)> {
+        let previous = cache::header_for_append(self)?;
+        if previous.source != base || previous.prefix.is_none() {
+            return None;
+        }
+        let mut snapshot = self.snapshot().ok()?;
+        let source = RemoteCacheSource::from_cursor(snapshot.cursor());
+        let start = RemoteJournalCursor {
+            snapshot: base.snapshot,
+        };
+        let gap = source
+            .snapshot
+            .revision
+            .session_seq
+            .checked_sub(start.last_session_seq())?;
+        if !(1..=4096).contains(&gap) {
+            return None;
+        }
+        let mut records = DisplayRecordWriter::new()?;
+        if !snapshot
+            .scan_selected_after(&start, is_display_kind, |record| {
+                records.push(&record);
+                Ok(())
+            })
+            .ok()?
+        {
+            return None;
+        }
+        let records = records.finish()?;
+        let Response::Usage { usage } = self
+            .request(Request::ReadUsage {
+                snapshot: source.snapshot.clone(),
+            })
+            .ok()?
+        else {
+            return None;
+        };
+        let conversation = snapshot
+            .conversation(proteus_contracts::contracts::StorageHistoryPoint::Current)
+            .ok()?;
+        drop(snapshot);
+        let view = self.extend_display(
+            previous,
+            &source,
+            conversation,
+            usage,
+            records,
+            render_append,
+            Some(page),
+        )?;
+        Some((source, view))
+    }
+
     pub(crate) fn publish_committed_view(
         &self,
         committed: CommittedDisplay,
-        render_append: impl FnOnce(
-            &mut DisplayRecords,
-            &mut PrefixIdentities,
-            &[[u8; 32]],
-            usize,
-            &[ModelRequestUsage],
-        ) -> Result<Option<SessionTranscriptAppend>>,
+        render_append: RenderAppend,
     ) -> Option<SessionReadView> {
         let CommittedDisplay {
             start,
             end,
             state,
-            mut records,
+            records,
         } = committed;
         let previous = cache::header_for_append(self)?;
         let baseline_source = RemoteCacheSource { snapshot: start };
         let source = RemoteCacheSource { snapshot: end };
-        if previous.source != baseline_source
-            || source.snapshot.revision != state.conversation.revision
+        if previous.source != baseline_source {
+            return None;
+        }
+        self.extend_display(
+            previous,
+            &source,
+            state.conversation,
+            state.usage,
+            records,
+            render_append,
+            None,
+        )
+    }
+
+    fn extend_display(
+        &self,
+        previous: cache::Header<()>,
+        source: &RemoteCacheSource,
+        conversation: proteus_contracts::contracts::StorageConversation,
+        usage: SessionUsageSnapshot,
+        mut records: DisplayRecords,
+        render_append: RenderAppend,
+        fallback: Option<SessionReadView>,
+    ) -> Option<SessionReadView> {
+        if source.snapshot.revision != conversation.revision
+            || usage.session_id != self.session_id()
         {
             return None;
         }
         let mut prefix = cache::read_prefix(self, previous.prefix.as_deref()?)?;
         let count = previous.conversation.rows;
-        let history = &state.conversation.messages;
+        let history = &conversation.messages;
         let baseline = std::mem::take(&mut prefix.history);
         // Independent display appends always preserve the canonical prefix; a
         // compaction, reset or different content requires a complete projection.
@@ -63,7 +152,7 @@ impl RemoteSessionStore {
             &mut prefix,
             &baseline,
             history.len(),
-            &state.usage.requests,
+            &usage.requests,
         )
         .ok()??;
         // The staged journal file is no longer an input to cache publication.
@@ -75,33 +164,49 @@ impl RemoteSessionStore {
         for message in &history[count..] {
             prefix.history.push(history_message_sha256(message).ok()?);
         }
-        let mut next = previous.with_usage(state.usage);
+        let mut next = previous.with_usage(usage);
         let base = AppTranscriptBase {
             revision: next.source.revision()?,
             common_prefix: next.transcript.rows,
         };
         next.source = source.clone();
         next.summary = cache::summary(self, history).ok()?;
-        next.revision = state.conversation.revision.history_revision;
+        next.revision = conversation.revision.history_revision;
         next.context_summary = crate::core::summarize_context_history(history);
-        next.conversation = cache::extend_known_section(self, &source, next.conversation, history)?;
-        // Only the saved sections are needed after these last uses. Do not
-        // keep the decoded conversation or context alive during later cache I/O.
-        drop(state.conversation.messages);
-        next.transcript = cache::append_section(self, &source, next.transcript, &added.transcript)?;
-        next.context = cache::write_section(self, &source, &state.conversation.model_context)?;
-        drop(state.conversation.model_context);
-        next.cursor = Some(super::super::snapshot::RemoteJournalCursor {
-            snapshot: source.snapshot.clone(),
-        });
-        next.base = Some(base);
-        next.prefix = cache::write_prefix(self, &source, &prefix);
-        drop(prefix);
-        cache::update_tools(self, &source, &mut next.tools, &added.transcript)?;
-        drop(added);
-        cache::publish(self, &next)?;
-        // Read-back validates a fresh header; do not retain both inventories.
-        drop(next);
-        cache::load_published_view(self, &source)
+        let publish = || {
+            next.conversation = cache::extend_known_section(
+                self,
+                source,
+                next.conversation,
+                &conversation.messages,
+            )?;
+            // Only the saved sections are needed after these last uses. Do not
+            // keep the decoded conversation or context alive during later cache I/O.
+            drop(conversation.messages);
+            next.transcript =
+                cache::append_section(self, source, next.transcript, &added.transcript)?;
+            next.context = cache::write_section(self, source, &conversation.model_context)?;
+            drop(conversation.model_context);
+            next.cursor = Some(super::super::snapshot::RemoteJournalCursor {
+                snapshot: source.snapshot.clone(),
+            });
+            next.base = Some(base);
+            next.prefix = cache::write_prefix(self, source, &prefix);
+            drop(prefix);
+            cache::update_tools(self, source, &mut next.tools, &added.transcript)?;
+            cache::publish(self, &next)?;
+            // Read-back validates a fresh header; do not retain both inventories.
+            drop(next);
+            cache::load_published_view(self, source)
+        };
+        publish().or_else(|| {
+            // A live send can advance the head before cache publication. The
+            // verified suffix is still contiguous with the old named page.
+            let mut view = fallback?;
+            view.summary.message_count = count + added.conversation_appended;
+            view.revision = source.snapshot.revision.history_revision;
+            view.transcript.extend(added.transcript);
+            Some(view)
+        })
     }
 }

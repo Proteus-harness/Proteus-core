@@ -161,7 +161,8 @@ impl AgentRuntime {
                 prepared = async {
                     self.validate_cached_resume().await?;
                     if let Some(store) = store {
-                        store.begin_display_capture().await;
+                        let source = store.begin_display_capture().await;
+                        self.session.initial_display.get_or_init(|| source?.revision());
                     }
                     Ok::<_, anyhow::Error>(())
                 } => prepared?,

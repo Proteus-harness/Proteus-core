@@ -428,15 +428,20 @@ impl RemoteSessionStore {
         tokio::spawn(async move { operation(&mut writer).await }).await?
     }
 
-    pub(crate) async fn begin_display_capture(&self) {
+    pub(crate) async fn begin_display_capture(&self) -> Option<view::RemoteCacheSource> {
         let mut writer = self.handles.writer.lock().await;
         writer.display_capture = None;
         if writer.lease.is_some()
             && let Some(records) = DisplayRecordWriter::new()
             && let Some(start) = writer.display_source().await
         {
-            writer.display_capture = Some(DisplayCapture { start, records });
+            writer.display_capture = Some(DisplayCapture {
+                start: start.clone(),
+                records,
+            });
+            return Some(view::RemoteCacheSource { snapshot: start });
         }
+        None
     }
 
     pub(crate) async fn finish_display_capture(&self) -> Option<CommittedDisplay> {

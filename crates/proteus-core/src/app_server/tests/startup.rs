@@ -565,6 +565,84 @@ async fn http_resume_exposes_preview_while_strict_history_is_blocked() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn resumed_pages_extend_a_saved_prefix_without_reading_its_records_again() {
+    use crate::contracts::{
+        SessionStorage, SessionStorageRequest as Request, SessionStorageResponse as Response,
+    };
+    struct SuffixReader(crate::core::StorageService);
+    #[async_trait::async_trait]
+    impl SessionStorage for SuffixReader {
+        fn supports_display_tail(&self) -> bool {
+            true
+        }
+        fn supports_display_projection(&self) -> bool {
+            true
+        }
+        async fn execute(&self, request: Request) -> Result<Response> {
+            self.0.execute(request).await
+        }
+        fn execute_blocking(&self, request: Request) -> Result<Response> {
+            match &request {
+                Request::OpenDisplaySnapshot { .. } | Request::ReadRecords { after_seq: 0, .. } => {
+                    panic!("replayed archived records instead of resuming the saved page")
+                }
+                _ => self.0.execute_blocking(request),
+            }
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let store = saved_startup_store(root.path(), workspace.path(), "first").await;
+    let messages = (1..130)
+        .map(|i| CanonicalMessage::text(MessageRole::User, format!("saved {i}")))
+        .collect::<Vec<_>>();
+    store
+        .append_history(new_thread_id(), None, &messages)
+        .await
+        .unwrap();
+    let projected = store.clone();
+    let before =
+        tokio::task::spawn_blocking(move || read_model::project_completed_transcript(&projected))
+            .await
+            .unwrap()
+            .unwrap()
+            .cursor
+            .unwrap();
+    store
+        .append_history(
+            new_thread_id(),
+            None,
+            &[CanonicalMessage::text(MessageRole::User, "unfinished")],
+        )
+        .await
+        .unwrap();
+    let handle = AgentAppServer::launch_resumed_with_preview(
+        crate::test_model::config().into(),
+        workspace.path().into(),
+        Some(&root.path().join("config.toml")),
+        store.session_dir().into(),
+        Arc::new(SuffixReader(store.storage_service())),
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    handle.wait_for_display_refresh().await.unwrap();
+    let snapshot = handle.events.session_snapshot().unwrap();
+    let cursor = snapshot.history.unwrap();
+    assert_eq!(cursor.before, 81);
+    assert_eq!(cursor.base.unwrap().revision, before.revision);
+    assert_eq!(snapshot.transcript.last().unwrap().text, "unfinished");
+    let rows = handle.transcript().await.unwrap();
+    assert_eq!(rows.len(), 131);
+    assert_eq!(rows[0].text, "first");
+    assert_eq!(rows[129].text, "saved 129");
+    assert_eq!(rows[130].text, "unfinished");
+    handle.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn unconfirmed_preview_reuses_only_a_snapshot_checked_display() {
     use crate::contracts::{
         SessionStorage, SessionStorageRequest as Request, SessionStorageResponse as Response,

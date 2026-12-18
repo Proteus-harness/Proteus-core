@@ -36,11 +36,12 @@ pub(crate) enum DisplayRestore {
     CheckCached(RemoteCacheSource),
     // Only a full source comparison can promote this already decoded page.
     CheckPreview(Box<(RemoteCacheSource, SessionReadView)>),
+    ExtendPreview(Box<(RemoteCacheSource, SessionReadView)>),
     RebuildPreview { prefer_records: bool },
 }
 
 pub(crate) enum RefreshedDisplay {
-    ConfirmedPreview(SessionReadView),
+    ConfirmedPreview(RemoteCacheSource, SessionReadView),
     Project(RemoteValidatedRead),
 }
 
@@ -49,13 +50,16 @@ impl DisplayRestore {
         records: &[JournalRecord],
         candidate: Option<Box<(RemoteCacheSource, SessionReadView)>>,
     ) -> Self {
-        // A newer row makes this candidate impossible, not merely unconfirmed.
-        // Only a candidate that could still match reserves the comparison path.
+        // A newer row rules out an exact hit, but the published page can
+        // still be the start of an independently verifiable extension.
         match candidate {
             Some(candidate)
                 if !tail_has_advanced(records, candidate.0.snapshot.revision.session_seq) =>
             {
                 Self::CheckPreview(candidate)
+            }
+            Some(candidate) if candidate.1.cursor.is_some() && !prefer_record_pages(records) => {
+                Self::ExtendPreview(candidate)
             }
             _ => Self::RebuildPreview {
                 prefer_records: prefer_record_pages(records),
@@ -67,12 +71,29 @@ impl DisplayRestore {
         !matches!(self, Self::CheckCached(_))
     }
 
-    pub(crate) fn reconcile(self, store: RemoteSessionStore) -> Result<Option<RefreshedDisplay>> {
+    pub(crate) fn reconcile(
+        self,
+        store: RemoteSessionStore,
+        extend: impl FnOnce(
+            &RemoteSessionStore,
+            RemoteCacheSource,
+            SessionReadView,
+        ) -> Option<(RemoteCacheSource, SessionReadView)>,
+    ) -> Result<Option<RefreshedDisplay>> {
         let (source, candidate) = match self {
             Self::CheckCached(source) => (source, None),
             Self::CheckPreview(candidate) => {
                 let (source, view) = *candidate;
                 (source, Some(view))
+            }
+            Self::ExtendPreview(candidate) => {
+                let (base, page) = *candidate;
+                if let Some((source, view)) = extend(&store, base, page) {
+                    return Ok(Some(RefreshedDisplay::ConfirmedPreview(source, view)));
+                }
+                return Ok(Some(RefreshedDisplay::Project(
+                    RemoteValidatedRead::open_for_display(store)?,
+                )));
             }
             Self::RebuildPreview { prefer_records } => {
                 let read = if prefer_records {
@@ -86,7 +107,7 @@ impl DisplayRestore {
         Ok(
             match RemoteValidatedRead::open_for_display_if_changed(store, &source)? {
                 Some(read) => Some(RefreshedDisplay::Project(read)),
-                None => candidate.map(RefreshedDisplay::ConfirmedPreview),
+                None => candidate.map(|view| RefreshedDisplay::ConfirmedPreview(source, view)),
             },
         )
     }

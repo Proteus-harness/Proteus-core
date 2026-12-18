@@ -31,6 +31,10 @@ pub(super) struct SessionView {
     // Completed turns are projected from the validated journal at attachment
     // and each turn boundary. Reconnect snapshots must not reread it under this lock.
     pub(super) history: Result<Arc<CompletedTranscript>, Arc<String>>,
+    // While startup is still reading, short turns can settle into the preview.
+    // Count only these local rows, never the unverified storage tail.
+    settled_preview_rows: usize,
+    preview_archive: Option<Arc<CompletedTranscript>>,
 }
 
 pub(in crate::app_server) struct TranscriptParts {
@@ -136,6 +140,8 @@ impl SessionView {
             progress: TurnProgress::default(),
             execution: AppExecutionState::default(),
             history: Ok(Arc::new(CompletedTranscript::default())),
+            settled_preview_rows: 0,
+            preview_archive: None,
         }
     }
 
@@ -217,6 +223,43 @@ impl AppEventPublisher {
         Ok(true)
     }
 
+    pub(in crate::app_server) fn refresh_startup_history(
+        &self,
+        baseline: &Weak<CompletedTranscript>,
+        history: CompletedTranscript,
+        source: Option<&str>,
+    ) -> Result<()> {
+        let mut view = self.lock_view();
+        let Ok(current) = &view.history else {
+            return Ok(());
+        };
+        let original = std::ptr::eq(Arc::as_ptr(current), baseline.as_ptr());
+        if !original || view.run_is_active() {
+            // A snapshot opened after TurnStarted can include the live input.
+            // Only join an archive that ends exactly where this writer started.
+            if !current.provisional
+                || !view.runtime.upgrade().is_some_and(|runtime| {
+                    source.is_some_and(|key| runtime.matches_initial_display(key))
+                })
+            {
+                return Ok(());
+            }
+        }
+        if original {
+            replace_history_and_unlock(view, Ok(history));
+        } else {
+            // Keep the post-turn repair ticket and its provisional status. A
+            // clipped local suffix cannot be spliced without hiding a gap.
+            if view.settled_preview_rows > current.messages.len() {
+                return Ok(());
+            }
+            view.preview_archive = Some(Arc::new(history));
+            view.seq = view.seq.checked_add(1).expect("session sequence");
+            drop(view);
+        }
+        self.publish_snapshot()
+    }
+
     pub(in crate::app_server) fn attach_runtime(
         &self,
         runtime: &Arc<AgentRuntime>,
@@ -293,17 +336,30 @@ impl AppEventPublisher {
         let seq = view.seq;
         let root_thread_id = view.progress.thread_id();
         let transcript = view.transcript_parts()?;
+        let archive = transcript
+            .history
+            .provisional
+            .then(|| view.preview_archive.clone())
+            .flatten();
+        let settled = view.settled_preview_rows;
         let execution = view.execution.clone();
         drop(view);
 
         let ticket = ticket(&transcript.history);
-        let history = transcript.history.cursor.clone();
+        let (history, transcript) = if let Some(archive) = archive {
+            let skip = transcript.history.messages.len() - settled;
+            let mut rows = archive.messages.clone();
+            rows.extend(transcript.into_rows_after(skip));
+            (archive.cursor.clone(), rows)
+        } else {
+            (transcript.history.cursor.clone(), transcript.into_rows())
+        };
         let snapshot = AppSessionSnapshot {
             session_id,
             stream_id,
             seq,
             root_thread_id,
-            transcript: transcript.into_rows(),
+            transcript,
             history,
             execution,
         };
@@ -366,8 +422,12 @@ impl AppEventPublisher {
         }
         let mut messages = previous.messages.clone();
         let rows = view.progress.take_completed_rows();
+        view.settled_preview_rows = view.settled_preview_rows.saturating_add(rows.len());
         messages.extend(rows);
         const WINDOW: usize = 50;
+        if view.settled_preview_rows > WINDOW {
+            view.preview_archive = None;
+        }
         if messages.len() > WINDOW {
             messages.drain(..messages.len() - WINDOW);
         }
@@ -416,7 +476,10 @@ fn replace_history_and_unlock(
         .map(Arc::new)
         .map_err(|error| Arc::new(format!("{error:#}")));
     let previous = std::mem::replace(&mut view.history, history);
+    let archive = view.preview_archive.take();
+    view.settled_preview_rows = 0;
     drop(view);
+    drop(archive);
     drop(previous);
 }
 

@@ -53,18 +53,22 @@ async fn start(
     result
 }
 
-#[tokio::test]
-async fn cold_turns_complete_while_the_initial_display_is_blocked() {
+#[derive(Clone, Copy)]
+enum PauseAt {
+    Snapshot,
+    CacheWrite,
+}
+
+async fn paused_startup(
+    root: &std::path::Path,
+    cwd: &std::path::Path,
+    step: PauseAt,
+    messages: &[CanonicalMessage],
+) -> (AppServerHandle, std::sync::mpsc::Sender<()>) {
     use crate::contracts::{
         SessionStorage, SessionStorageRequest as Request, SessionStorageResponse as Response,
     };
     use std::sync::{Arc, Mutex, mpsc};
-
-    #[derive(Clone, Copy)]
-    enum PauseAt {
-        Snapshot,
-        CacheWrite,
-    }
 
     struct PausedDisplay {
         inner: crate::core::StorageService,
@@ -111,43 +115,120 @@ async fn cold_turns_complete_while_the_initial_display_is_blocked() {
         }
     }
 
+    let inner = crate::test_support::storage(cwd);
+    let (entered, paused) = oneshot::channel();
+    let (resume, gate) = mpsc::channel();
+    let storage = Arc::new(PausedDisplay {
+        inner,
+        step,
+        gate: Mutex::new(Some((entered, gate))),
+    });
+    let store = SessionStore::new(storage.clone(), root, cwd, new_session_id()).unwrap();
+    store
+        .append_history(new_thread_id(), None, messages)
+        .await
+        .unwrap();
+    let dir = store.session_dir().to_owned();
+    drop(store);
+
+    let prepared = crate::core::PreparedSession::from_dir_for_http(storage.clone(), dir).unwrap();
+    let server = crate::app_server::AgentAppServer::launch_prepared_with_storage(
+        finalization_config().into(),
+        cwd.into(),
+        Some(&root.join("config.toml")),
+        prepared,
+        storage.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    bounded(paused).await.unwrap();
+    (server, resume)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cold_scroll_recovers_during_a_live_turn_without_replaying_its_input() {
+    for (step, earlier_turn) in [(PauseAt::Snapshot, false), (PauseAt::CacheWrite, true)] {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let messages: Vec<_> = (0..125)
+            .map(|n| CanonicalMessage::text(MessageRole::User, format!("archived {n}")))
+            .collect();
+        let (server, resume) = paused_startup(root.path(), cwd.path(), step, &messages).await;
+        assert!(server.events.session_snapshot().unwrap().history.is_none());
+        if earlier_turn {
+            bounded(start(&server, "previous", "short turn").await)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let mut events = server.subscribe();
+        let result = start(&server, "live", "wait until canceled").await;
+        bounded(async {
+            loop {
+                if matches!(events.recv().await.unwrap(), AppServerEvent::Runtime { envelope }
+                    if matches!(envelope.event, Event::TurnStarted { .. }))
+                {
+                    break;
+                }
+            }
+        })
+        .await;
+        resume.send(()).unwrap();
+        bounded(server.wait_for_display_refresh()).await.unwrap();
+        let snapshot = server.events.session_snapshot().unwrap();
+        let cursor = snapshot
+            .history
+            .expect("live snapshot must expose older pages");
+        assert_eq!(snapshot.execution.active.unwrap().run_id, "live");
+        assert_eq!(cursor.before, 75);
+        let store = server.runtime.session_store().unwrap().clone();
+        let mut rows = tokio::task::spawn_blocking(move || {
+            let page = super::super::super::read_model::transcript_page(
+                &store,
+                crate::core::session_read_cache::TranscriptWindow::new(Some(cursor.before), 100)
+                    .unwrap(),
+                Some(&cursor.revision),
+            )
+            .unwrap();
+            assert_eq!((page.start, page.total), (0, 125));
+            page.messages
+        })
+        .await
+        .unwrap();
+        rows.extend(snapshot.transcript);
+        let mut expected: Vec<_> = (0..125).map(|n| format!("archived {n}")).collect();
+        if earlier_turn {
+            expected.extend(["short turn".to_owned(), "completed".to_owned()]);
+        }
+        expected.push("wait until canceled".to_owned());
+        assert_eq!(
+            rows.iter().map(|row| &row.text).collect::<Vec<_>>(),
+            expected.iter().collect::<Vec<_>>()
+        );
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(event,
+            AppServerEvent::SessionSnapshot { snapshot } if snapshot.history.is_some()))
+        );
+        bounded(server.cancel_run("live")).await.unwrap();
+        assert!(bounded(result).await.unwrap().is_err());
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn cold_turns_complete_while_the_initial_display_is_blocked() {
     for step in [PauseAt::Snapshot, PauseAt::CacheWrite] {
         let root = tempfile::tempdir().unwrap();
         let cwd = tempfile::tempdir().unwrap();
-        let inner = crate::test_support::storage(cwd.path());
-        let (entered, paused) = oneshot::channel();
-        let (resume, gate) = mpsc::channel();
-        let storage = Arc::new(PausedDisplay {
-            inner,
+        let (server, resume) = paused_startup(
+            root.path(),
+            cwd.path(),
             step,
-            gate: Mutex::new(Some((entered, gate))),
-        });
-        let store =
-            SessionStore::new(storage.clone(), root.path(), cwd.path(), new_session_id()).unwrap();
-        store
-            .append_history(
-                new_thread_id(),
-                None,
-                &[CanonicalMessage::text(MessageRole::User, "old user input")],
-            )
-            .await
-            .unwrap();
-        let dir = store.session_dir().to_owned();
-        drop(store);
-
-        let prepared =
-            crate::core::PreparedSession::from_dir_for_http(storage.clone(), dir).unwrap();
-        let server = crate::app_server::AgentAppServer::launch_prepared_with_storage(
-            finalization_config().into(),
-            cwd.path().into(),
-            Some(&root.path().join("config.toml")),
-            prepared,
-            storage.clone(),
-            None,
+            &[CanonicalMessage::text(MessageRole::User, "old user input")],
         )
-        .await
-        .unwrap();
-        bounded(paused).await.unwrap();
+        .await;
         for (id, input) in [
             ("first", "first input after reopening"),
             ("next", "second input after reopening"),

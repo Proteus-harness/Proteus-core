@@ -263,7 +263,31 @@ impl RemoteSessionStore {
         }
         #[cfg(feature = "memory-diagnostics")]
         trace.sample("startup.display.cache_publish.begin", &[]);
-        let _ = projection.save(self, &source, &usage, transcript.for_cache());
+        let context_summary = projection.context_summary.clone();
+        let saved = projection.save(self, &source, &usage, transcript.for_cache());
+        // A send can advance the journal between opening the snapshot and
+        // saving its index. Serve that immutable revision to scrolling clients
+        // under the same memory budget as deferred publication, never as HEAD.
+        if saved.is_none()
+            && paged
+            && defer_publication
+            && self.has_live_display_writer()
+            && transcript.len() > proteus_contracts::app_protocol::HISTORY_PAGE_ROWS
+            && let Some((permit, key)) = publishing::reserve(&source)
+        {
+            let pending = std::sync::Arc::new(PublishingTranscript::new(
+                key,
+                transcript,
+                context_summary,
+                usage,
+                permit,
+            ));
+            let page = pending
+                .page(None.into())
+                .expect("tail of validated transcript");
+            *self.handles.publishing.lock().unwrap() = Some(pending);
+            return Ok(SessionReadView::from_page(summary, revision, page));
+        }
         // Reading the named page can decode the same request ledger again.
         drop(usage);
         #[cfg(feature = "memory-diagnostics")]

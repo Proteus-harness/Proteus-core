@@ -355,13 +355,32 @@ pub(super) fn refresh_in_background(
             let Some(store) = server.runtime.session_store().cloned() else {
                 return Ok(());
             };
-            let Some(display) = server.runtime.refresh_cached_resume(restore).await? else {
+            let Some(display) = server
+                .runtime
+                .refresh_cached_resume(restore, |store, base, page| {
+                    store.resume_appended_view(
+                        base,
+                        page,
+                        super::transcript::journal_transcript_append_committed,
+                    )
+                })
+                .await?
+            else {
                 return Ok(());
             };
-            let transcript = tokio::task::spawn_blocking(move || {
+            let (transcript, source) = tokio::task::spawn_blocking(move || {
                 use crate::core::RefreshedDisplay;
+                let source = match &display {
+                    RefreshedDisplay::ConfirmedPreview(source, _) => source.revision(),
+                    RefreshedDisplay::Project(read) => {
+                        crate::core::session_read_cache::SourceFingerprint::from_cursor(
+                            read.cursor(),
+                        )
+                        .revision()
+                    }
+                };
                 let view = match display {
-                    RefreshedDisplay::ConfirmedPreview(view) => Ok(view),
+                    RefreshedDisplay::ConfirmedPreview(_, view) => Ok(view),
                     RefreshedDisplay::Project(read) => {
                         // A verified preview refresh can serve the same pinned
                         // pages as initial startup while its disk cache fills.
@@ -378,12 +397,12 @@ pub(super) fn refresh_in_background(
                         result
                     }
                 }?;
-                Ok::<_, anyhow::Error>(CompletedTranscript::from_projection(view, false))
+                Ok::<_, anyhow::Error>((CompletedTranscript::from_projection(view, false), source))
             })
             .await??;
-            // A refresh may have read a prefix from before the turn, or
-            // included records from a turn still represented by live events.
-            server.events.refresh_idle_history(&baseline, transcript)?;
+            server
+                .events
+                .refresh_startup_history(&baseline, transcript, source.as_deref())?;
             Ok(())
         }
         .await;

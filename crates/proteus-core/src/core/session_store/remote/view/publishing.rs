@@ -20,11 +20,12 @@ pub(super) fn admit(
     if rows.len() < 4_096 {
         return None;
     }
-    Some((
-        Handle::try_current().ok()?,
-        SLOT.try_acquire().ok()?,
-        source.revision()?,
-    ))
+    let (permit, revision) = reserve(source)?;
+    Some((Handle::try_current().ok()?, permit, revision))
+}
+
+pub(super) fn reserve(source: &RemoteCacheSource) -> Option<(SemaphorePermit<'static>, String)> {
+    Some((SLOT.try_acquire().ok()?, source.revision()?))
 }
 
 pub(in super::super) struct PublishingTranscript {

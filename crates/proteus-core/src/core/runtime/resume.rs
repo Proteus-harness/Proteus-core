@@ -4,7 +4,10 @@ use std::sync::atomic::Ordering::SeqCst;
 
 use crate::{
     contracts::StorageResumeState,
-    core::{DisplayRestore, RefreshedDisplay, model_context::ModelContextState},
+    core::{
+        DisplayRestore, RefreshedDisplay, SessionReadView, SessionStore,
+        model_context::ModelContextState, session_read_cache::SourceFingerprint,
+    },
 };
 
 use super::AgentRuntime;
@@ -30,34 +33,57 @@ impl AgentRuntime {
         Ok(())
     }
 
+    pub(crate) fn matches_initial_display(&self, revision: &str) -> bool {
+        // Until capture begins the admitted send cannot have written anything.
+        // A failed capture (Some(None)) is not evidence of a matching source.
+        self.session
+            .initial_display
+            .get()
+            .is_none_or(|source| source.as_deref() == Some(revision))
+    }
+
     pub(crate) async fn refresh_cached_resume(
         &self,
         restore: DisplayRestore,
+        extend: impl FnOnce(
+            &SessionStore,
+            SourceFingerprint,
+            SessionReadView,
+        ) -> Option<(SourceFingerprint, SessionReadView)>
+        + Send
+        + 'static,
     ) -> anyhow::Result<Option<RefreshedDisplay>> {
-        if self
-            .session
-            .deferred_resume_validation
-            .try_lock()
-            .is_ok_and(|deferred| !*deferred)
+        let preview = restore.is_preview();
+        if !preview
+            && self
+                .session
+                .deferred_resume_validation
+                .try_lock()
+                .is_ok_and(|deferred| !*deferred)
         {
             return Ok(None);
         }
         let Some(store) = self.session.session_store.clone() else {
             return Ok(None);
         };
-        let display = tokio::task::spawn_blocking(move || restore.reconcile(store)).await??;
+        let display =
+            tokio::task::spawn_blocking(move || restore.reconcile(store, extend)).await??;
         // Refresh only the display hints while the writer has yet to validate.
         // All journal I/O is outside this gate, and only the writer can install
         // the conversation and context used by execution.
         let deferred = self.session.deferred_resume_validation.try_lock();
         if deferred.as_ref().is_ok_and(|deferred| !**deferred) {
-            return Ok(None);
+            // Execution owns its state now. A preview still needs its archive;
+            // the event publisher checks its source against the writer boundary.
+            return Ok(if preview { display } else { None });
         }
         if deferred.is_ok()
             && let Some(display) = &display
         {
             let (count, revision) = match display {
-                RefreshedDisplay::ConfirmedPreview(view) => (view.summary.message_count, view.revision),
+                RefreshedDisplay::ConfirmedPreview(_, view) => {
+                    (view.summary.message_count, view.revision)
+                }
                 RefreshedDisplay::Project(read) => (read.history().len(), read.history_revision()),
             };
             self.session.history_count.store(count, SeqCst);
