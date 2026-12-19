@@ -743,6 +743,55 @@ fn projection_does_not_hide_edits_or_reordering() {
     )]));
 }
 
+#[test]
+fn per_result_meter_markers_still_use_the_single_request_record() {
+    use crate::model_standard::{CanonicalMessage, ContentPart, MessageRole};
+    let mut event = model_event();
+    let HookEvent::BeforeModel { request, .. } = &mut event else {
+        unreachable!()
+    };
+    let mark = || {
+        CanonicalMessage::new(
+            MessageRole::User,
+            vec![ContentPart::Context {
+                chunk: crate::domain::ContextChunk::new("OCM", "step"),
+            }],
+        )
+    };
+    let original = mark();
+    request.messages = vec![original.clone()];
+    let mut projected = vec![original, mark(), mark()];
+    for i in 0..50 {
+        let result = CanonicalMessage::new(
+            MessageRole::Tool,
+            vec![ContentPart::ToolResult {
+                result: crate::domain::ToolResult::ok(format!("t{i}"), "ok"),
+            }],
+        );
+        request.messages.push(result.clone());
+        projected.extend([result, mark()]);
+    }
+    projected.push(mark());
+    let eligible = |messages| {
+        request_projection(
+            &event,
+            &HookResponse::ModelContext {
+                messages,
+                instructions: vec![],
+            },
+        )
+    };
+    assert!(eligible(projected.clone()));
+    let mut repeated = projected.clone();
+    repeated[4] = repeated[6].clone();
+    assert!(!eligible(repeated));
+    let mut reused = projected.clone();
+    reused[4].id = projected[5].id;
+    assert!(!eligible(reused));
+    projected.push(mark());
+    assert!(!eligible(projected));
+}
+
 #[tokio::test]
 async fn terminal_hint_is_scoped_to_history_and_rejects_workflow_supplied_ids() {
     use crate::contracts::{

@@ -429,32 +429,36 @@ fn request_projection(event: &HookEvent, response: &HookResponse) -> bool {
     if request.operation != ModelOperation::Complete || request.instructions != *instructions {
         return false;
     }
-    let mut original = request.messages.iter().peekable();
-    // Up to three small request-only annotations (header, notes, alert).
-    // Bound the extra ID scans independently of the size of the hook output.
-    let mut inserted = [None; 3];
+    // A hook may annotate each completed group in addition to the three
+    // free-standing notes (header, memory, alert). Check identities in two
+    // linear passes, not one full scan for every step in a long session.
+    let mut original = request.messages.iter();
+    let mut additions = std::collections::HashSet::new();
+    let mut standalone = 0;
+    let mut after_result = false;
     for message in messages {
-        if original.peek().is_some_and(|m| *m == message) {
-            original.next();
-            continue;
-        }
         if message.role == MessageRole::User
             && let [part] = message.parts.as_slice()
             && part.scope == crate::model_standard::PartScope::Request
             && part.provenance == crate::model_standard::PartProvenance::ContextBuilder
             && matches!(part.payload, ContentPart::Context { .. })
-            && !inserted.contains(&Some(message.id))
-            && let Some(slot) = inserted.iter_mut().find(|id| id.is_none())
-            && !request.messages.iter().any(|m| m.id == message.id)
         {
-            *slot = Some(message.id);
-            continue;
-        }
-        if !original.any(|m| m == message) {
+            // Request context already injected by the workflow is an original
+            // message, not a new annotation. Match it without skipping rows.
+            if original.as_slice().first() == Some(message) {
+                original.next();
+            } else {
+                standalone += usize::from(!after_result);
+                if standalone > 3 || !additions.insert(message.id) {
+                    return false;
+                }
+            }
+        } else if !original.any(|m| m == message) {
             return false;
         }
+        after_result = message.role == MessageRole::Tool;
     }
-    true
+    !request.messages.iter().any(|m| additions.contains(&m.id))
 }
 
 #[cfg(test)]

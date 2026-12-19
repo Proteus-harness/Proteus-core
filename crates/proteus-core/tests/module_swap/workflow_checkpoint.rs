@@ -370,6 +370,11 @@ async fn working_context_does_not_journal_a_second_copy_of_the_prompt() {
     config.modules.workflow = Some("coding.codex_loop".into());
     config.modules.context = Some("simple".into());
     config.modules.hooks = vec!["working_context".into()];
+    config
+        .module_config
+        .entry("hook".into())
+        .or_default()
+        .insert("working_context".into(), json!({"target_tokens": 73000}));
     config.modules.hook_events = serde_json::from_value(json!({
         "working_context": ["before_context", "before_model"]
     }))
@@ -409,9 +414,11 @@ async fn working_context_does_not_journal_a_second_copy_of_the_prompt() {
         .unwrap()
         .unwrap()
         .path();
-    let draft = project
-        .join(runtime.session_id().to_string())
-        .join("work/memory.json");
+    let working = project.join(runtime.session_id().to_string());
+    let meter: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(working.join("meter.json")).unwrap()).unwrap();
+    assert_eq!(meter["targetTokens"], 73000);
+    let draft = working.join("work/memory.json");
     let mut memory: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&draft).unwrap()).unwrap();
     memory["notes"] = json!("transient-projection-test-4242");
@@ -433,6 +440,12 @@ async fn working_context_does_not_journal_a_second_copy_of_the_prompt() {
     );
     for row in &projection.records {
         if let JournalEntry::ModelRequestRecorded(model) = &row.entry {
+            assert!(
+                serde_json::to_string(&model.request.messages)
+                    .unwrap()
+                    .contains("73000 input tokens")
+            );
+            assert_ne!(model.request.limits.max_input_tokens, Some(73000));
             assert!(
                 model
                     .request
