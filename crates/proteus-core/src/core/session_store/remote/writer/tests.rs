@@ -23,6 +23,9 @@ enum Step {
     Found,
     Unknown,
     Release,
+    ResumeDisplay(StorageWriterLease),
+    OpenDisplay(StorageSnapshot),
+    ReleaseDisplay(StorageSnapshot),
 }
 
 struct Script {
@@ -120,6 +123,34 @@ impl SessionStorage for Fixture {
                 }
             }
             (Step::Release, Request::ReleaseWriter { .. }) => Ok(Response::Done),
+            (Step::ResumeDisplay(expected), Request::Resume { lease }) => {
+                assert_eq!(lease, expected);
+                Ok(Response::Resumed {
+                    state: StorageResumeState {
+                        conversation: proteus_contracts::contracts::StorageConversation {
+                            messages: vec![],
+                            revision: START,
+                            model_context: vec![],
+                        },
+                        usage: proteus_contracts::domain::SessionUsageSnapshot {
+                            session_id: lease.session.session_id,
+                            revision: 0,
+                            latest_turn_id: None,
+                            requests: vec![],
+                        },
+                        last_history_turn: None,
+                        interrupted_turns: vec![],
+                    },
+                })
+            }
+            (Step::OpenDisplay(snapshot), Request::OpenSnapshot { session }) => {
+                assert_eq!(session, snapshot.session);
+                Ok(Response::Snapshot { snapshot })
+            }
+            (Step::ReleaseDisplay(expected), Request::ReleaseSnapshot { snapshot }) => {
+                assert_eq!(snapshot, expected);
+                Ok(Response::Done)
+            }
             _ => panic!("unexpected operation in recovery sequence"),
         }
     }
@@ -289,4 +320,251 @@ async fn loss_during_the_single_retry_still_checks_for_a_committed_record() {
     .await
     .unwrap_err();
     assert!(error.to_string().contains("operation not found"));
+}
+
+#[tokio::test]
+async fn sealed_display_never_resumes_on_discard_busy_or_changed_writer_and_rechecks_end() {
+    for scenario in ["discard", "busy", "lease", "revision", "digest", "same"] {
+        let fixture = Arc::new(Fixture(Mutex::new(Script {
+            steps: VecDeque::new(),
+            submitted: None,
+        })));
+        let session = SessionLocator {
+            session_id: Uuid::from_u128(42),
+            key: "sealed-display-fixture".into(),
+        };
+        let store = RemoteSessionStore::from_descriptor(
+            fixture.clone(),
+            proteus_contracts::contracts::StorageSessionDescriptor {
+                session: session.clone(),
+                parent_session_id: None,
+                workspace_path: PathBuf::from("/workspace"),
+                local_path: Some(PathBuf::from("/sealed-display-fixture")),
+                record_location: None,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            },
+        );
+        let lease = StorageWriterLease {
+            session: session.clone(),
+            token: Uuid::from_u128(1),
+            generation: Uuid::from_u128(99),
+        };
+        let start = StorageSnapshot {
+            session: session.clone(),
+            snapshot_id: "start".into(),
+            revision: StorageRevision {
+                session_seq: START.session_seq - 1,
+                ..START
+            },
+            content_sha256: format!("{:064x}", 1),
+        };
+        let end = StorageSnapshot {
+            session,
+            snapshot_id: "sealed".into(),
+            revision: START,
+            content_sha256: format!("{:064x}", 2),
+        };
+        {
+            let mut writer = store.handles.writer.lock().await;
+            writer.revision = START;
+            writer.lease = Some(lease.clone());
+            writer.begin_live_display_capture(DisplayCapture {
+                start: start.clone(),
+                records: DisplayRecordWriter::new().unwrap(),
+            });
+        }
+        fixture.0.lock().unwrap().steps.extend([
+            Step::OpenDisplay(end.clone()),
+            Step::ReleaseDisplay(end.clone()),
+        ]);
+        let sealed = store.defer_display_capture().await.unwrap();
+        assert_eq!(sealed.start, start);
+        assert_eq!(sealed.end, end);
+        assert!(!store.has_live_display_writer());
+        assert!(fixture.0.lock().unwrap().steps.is_empty());
+
+        match scenario {
+            "discard" => drop(sealed),
+            "busy" => {
+                let _busy = store.handles.writer.lock().await;
+                assert!(store.hydrate_display_capture(sealed).await.is_none());
+            }
+            "lease" | "revision" => {
+                {
+                    let mut writer = store.handles.writer.lock().await;
+                    if scenario == "lease" {
+                        writer.lease.as_mut().unwrap().generation = Uuid::from_u128(100);
+                    } else {
+                        writer.revision.session_seq += 1;
+                    }
+                }
+                assert!(store.hydrate_display_capture(sealed).await.is_none());
+            }
+            "digest" | "same" => {
+                let mut tip = end.clone();
+                tip.snapshot_id = "checked-again".into();
+                if scenario == "digest" {
+                    tip.content_sha256 = format!("{:064x}", 3);
+                }
+                fixture.0.lock().unwrap().steps.extend([
+                    Step::ResumeDisplay(lease),
+                    Step::OpenDisplay(tip.clone()),
+                    Step::ReleaseDisplay(tip.clone()),
+                ]);
+                let ready = store.hydrate_display_capture(sealed).await;
+                if scenario == "same" {
+                    assert_eq!(ready.unwrap().end, tip);
+                } else {
+                    assert!(ready.is_none());
+                }
+            }
+            _ => unreachable!(),
+        }
+        assert!(fixture.0.lock().unwrap().steps.is_empty());
+        fixture.0.lock().unwrap().steps.push_back(Step::Release);
+        drop(store);
+        assert!(fixture.0.lock().unwrap().steps.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn accepted_destructive_history_disables_append_but_keeps_live_capture() {
+    for (mutation, compaction, publishable) in [
+        (HistoryMutationKind::Append, None, true),
+        (HistoryMutationKind::Replace, None, false),
+        (
+            HistoryMutationKind::Checkpoint,
+            Some(crate::domain::HistoryCompactionReport::unchanged(1, None)),
+            false,
+        ),
+    ] {
+        let fixture = Arc::new(Fixture(Mutex::new(Script {
+            steps: [Step::Acquire(1, START), Step::Commit, Step::Release].into(),
+            submitted: None,
+        })));
+        let session = SessionLocator {
+            session_id: Uuid::from_u128(42),
+            key: "display-veto-fixture".into(),
+        };
+        let mut writer = RemoteWriter::new(fixture.clone(), session.clone());
+        writer.acquire().await.unwrap();
+        let start = StorageSnapshot {
+            session,
+            snapshot_id: "capture-start".into(),
+            revision: START,
+            content_sha256: "0".repeat(64),
+        };
+        writer.display_capture = Some(DisplayCapture {
+            start: start.clone(),
+            records: DisplayRecordWriter::new().unwrap(),
+        });
+        let ack = writer
+            .commit(
+                StorageRecordAttribution {
+                    execution_id: None,
+                    thread_id: Some(Uuid::from_u128(10)),
+                    turn_id: None,
+                },
+                JournalEntry::HistoryMutated(HistoryMutated {
+                    previous_revision: START.history_revision,
+                    new_revision: START.history_revision + 1,
+                    mutation,
+                    messages: vec![CanonicalMessage::text(MessageRole::User, "saved")],
+                    compaction,
+                    tool_results: Vec::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(writer.revision.session_seq, START.session_seq + 1);
+        assert!(writer.lease.is_some());
+        let capture = writer.display_capture.take().expect("capture remains live");
+        assert_eq!(capture.start, start);
+        match capture.records.finish() {
+            Some(mut staged) => {
+                assert!(publishable);
+                let mut rows = 0;
+                staged
+                    .scan(|record| {
+                        assert_eq!(record, ack);
+                        rows += 1;
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(rows, 1);
+            }
+            None => assert!(!publishable),
+        }
+        drop(writer);
+        assert!(fixture.0.lock().unwrap().steps.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn live_display_ownership_follows_the_writer_not_mutex_contention() {
+    let fixture = Arc::new(Fixture(Mutex::new(Script {
+        steps: VecDeque::new(),
+        submitted: None,
+    })));
+    let session = SessionLocator {
+        session_id: Uuid::from_u128(42),
+        key: "live-display-contention-fixture".into(),
+    };
+    let descriptor = proteus_contracts::contracts::StorageSessionDescriptor {
+        session: session.clone(),
+        parent_session_id: None,
+        workspace_path: PathBuf::from("/workspace"),
+        local_path: Some(PathBuf::from("/live-display-contention-fixture")),
+        record_location: None,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
+    let store = RemoteSessionStore::from_descriptor(fixture.clone(), descriptor.clone());
+    let peer = RemoteSessionStore::from_descriptor(fixture.clone(), descriptor);
+    let start = StorageSnapshot {
+        session: session.clone(),
+        snapshot_id: "capture".into(),
+        revision: START,
+        content_sha256: "0".repeat(64),
+    };
+    {
+        let mut writer = store.handles.writer.lock().await;
+        assert!(!peer.has_live_display_writer());
+        writer.lease = Some(StorageWriterLease {
+            session,
+            token: Uuid::from_u128(1),
+            generation: Uuid::from_u128(99),
+        });
+        writer.revision = START;
+        assert!(
+            !peer.has_live_display_writer(),
+            "a lease alone is not a capture"
+        );
+        writer.begin_live_display_capture(DisplayCapture {
+            start: start.clone(),
+            records: DisplayRecordWriter::new().unwrap(),
+        });
+        assert!(peer.has_live_display_writer());
+        writer.display_capture.as_mut().unwrap().records.discard();
+        assert!(
+            peer.has_live_display_writer(),
+            "vetoing an append is not retiring its owner"
+        );
+    }
+    assert!(peer.has_live_display_writer());
+    assert!(store.finish_display_capture().await.is_none());
+    assert!(!peer.has_live_display_writer());
+    {
+        let mut writer = store.handles.writer.lock().await;
+        writer.begin_live_display_capture(DisplayCapture {
+            start,
+            records: DisplayRecordWriter::new().unwrap(),
+        });
+        assert!(peer.has_live_display_writer());
+        writer.clear_lease();
+        assert!(!peer.has_live_display_writer());
+        assert!(writer.display_capture.is_none());
+    }
+    assert!(fixture.0.lock().unwrap().steps.is_empty());
 }

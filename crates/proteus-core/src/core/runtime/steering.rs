@@ -270,15 +270,17 @@ impl SessionSteering {
         Ok(())
     }
 
-    fn take_for_steering(&self, turn_id: TurnId) -> Result<Option<QueuedUserMessage>> {
+    fn take_for_steering(&self, turn_id: TurnId) -> Result<VecDeque<QueuedUserMessage>> {
         let mut state = self.state.lock().expect("steering state lock");
         ensure!(
             state.active_turn_id == Some(turn_id),
             "steering delivery targeted a stale root turn"
         );
-        let queued = state.queued.pop_front();
-        if let Some(item) = &queued {
-            state.queued_bytes = state.queued_bytes.saturating_sub(item.text.len());
+        // One cut under the admission lock: new arrivals belong to a later
+        // boundary. Retained drafts and pending promotions stay charged.
+        let queued = std::mem::take(&mut state.queued);
+        if !queued.is_empty() {
+            state.queued_bytes -= queued.iter().map(|item| item.text.len()).sum::<usize>();
             self.publish_queue_state(&state);
         }
         Ok(queued)
@@ -488,31 +490,34 @@ impl SteeringModel {
     ) -> Result<CanonicalModelRequest> {
         let mut deliveries = self.deliveries.lock().await;
         weave_deliveries_into_request(&mut request.messages, &mut deliveries);
-        let queued = if self.ready_after_tool_response.swap(false, Ordering::AcqRel) {
-            self.queue.take_for_steering(self.turn_id)?
-        } else {
-            None
-        };
-        if let Some(QueuedUserMessage { message, text, .. }) = queued {
-            let message_id = message.id;
-            let images = message.image_refs().cloned().collect();
+        if !self.ready_after_tool_response.swap(false, Ordering::AcqRel) {
+            return Ok(request);
+        }
+        let queued = self.queue.take_for_steering(self.turn_id)?;
+        // Record the whole batch before yielding to the event sink. Even if
+        // the sink fails, failure history must not lose the rest of the batch.
+        let mut events = Vec::with_capacity(queued.len());
+        for QueuedUserMessage { message, text, .. } in queued {
+            events.push(Event::SteeringDelivered {
+                message_id: message.id,
+                text: Arc::unwrap_or_clone(text),
+                images: message.image_refs().cloned().collect(),
+                kind: SteeringDeliveryKind::Steering,
+                queued_count: 0,
+            });
             request.messages.push(message.clone());
             deliveries.make_mut().push(SteeringDeliveryRecord {
                 message,
                 before_message_id: None,
                 awaiting_anchor: true,
             });
-            drop(deliveries);
+        }
+        drop(deliveries);
+        for event in events {
             self.events
                 .emit(
                     EventContext::new(self.session_id, self.thread_id, Some(self.turn_id)),
-                    Event::SteeringDelivered {
-                        message_id,
-                        text: Arc::unwrap_or_clone(text),
-                        images,
-                        kind: SteeringDeliveryKind::Steering,
-                        queued_count: self.queue.queued_count.load(Ordering::Acquire),
-                    },
+                    event,
                 )
                 .await?;
         }

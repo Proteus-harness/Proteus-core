@@ -542,6 +542,43 @@ fn collaboration_subagent_survives_parent_turn_and_keeps_late_tools_nested() {
             call: ToolCall::new("child-1", "read_file", json!({ "path": "src/lib.rs" })),
         },
     ));
+    let effective =
+        json!({"path": "src/effective.rs", "text": "λ\n".repeat(MAX_BACKGROUND_TOOL_JSON_BYTES)});
+    let encoded = effective.to_string();
+    let expected = json!({
+        "truncated": true,
+        "preview": truncate_utf8(&encoded, MAX_BACKGROUND_TOOL_JSON_BYTES),
+    });
+    assert!(
+        progress.snapshot()[0].subagent.as_ref().unwrap().tools[0]
+            .effective_args
+            .is_none()
+    );
+    let short = json!({"path": "src/resolved.rs"});
+    for (args, projected) in [
+        (short.clone(), short),
+        (serde_json::Value::Null, serde_json::Value::Null),
+        (effective, expected.clone()),
+    ] {
+        let event = envelope(
+            child_thread_id,
+            Event::ToolCallResolved {
+                call: ToolCall::new("child-1", "read_file", args.clone()),
+            },
+        );
+        progress.apply(&event);
+        let Event::ToolCallResolved { call } = &event.event else {
+            unreachable!()
+        };
+        assert_eq!(call.args, args);
+        let snapshot = progress.snapshot();
+        assert_eq!(
+            snapshot[0].subagent.as_ref().unwrap().tools[0]
+                .effective_args
+                .as_ref(),
+            Some(&projected)
+        );
+    }
     progress.apply(&envelope(
         child_thread_id,
         Event::ToolFinished {
@@ -559,6 +596,7 @@ fn collaboration_subagent_survives_parent_turn_and_keeps_late_tools_nested() {
     assert_eq!(subagent.status, "running");
     assert_eq!(subagent.tools.len(), 1);
     assert_eq!(subagent.tools[0].status, "done");
+    assert_eq!(subagent.tools[0].effective_args.as_ref(), Some(&expected));
 
     apply(
         &mut progress,

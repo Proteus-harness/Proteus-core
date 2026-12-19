@@ -139,8 +139,12 @@ impl TurnProgress {
                 );
             }
             Event::ToolCallResolved { call } => {
-                self.update_tool(envelope.thread_id, &call.id, &|tool, _| {
-                    tool.effective_args = Some(call.args.clone());
+                self.update_tool(envelope.thread_id, &call.id, &|tool, compact| {
+                    tool.effective_args = Some(if compact {
+                        compact_json(&call.args, MAX_BACKGROUND_TOOL_JSON_BYTES)
+                    } else {
+                        call.args.clone()
+                    });
                 });
             }
             Event::ToolTerminalBound { call_id, terminal } => {

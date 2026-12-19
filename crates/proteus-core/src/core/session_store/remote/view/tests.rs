@@ -796,3 +796,114 @@ fn confirmed_http_reopen_and_latest_page_do_not_open_history_snapshots() {
     backend.append(1);
     assert!(cache::latest_transcript_page(&store, None.into(), false).is_none());
 }
+
+#[cfg(unix)]
+#[test]
+fn startup_receipt_reuses_only_persisted_named_tail_at_that_exact_source() {
+    let (backend, store) = Backend::store();
+    backend.append(51);
+    let before = store.project_read_view(full, append).unwrap();
+    let old_revision = before.cursor.unwrap().revision;
+    backend.append(1);
+
+    let read = RemoteValidatedRead::open_for_display(store.clone()).unwrap();
+    let (startup, receipt) = store
+        .project_startup_view_with_receipt(read, true, true, |snapshot, usage, _| {
+            full(snapshot, usage).map(DisplayRows::Full)
+        })
+        .unwrap();
+    let receipt = receipt.expect("small startup persisted synchronously");
+    let key = receipt.revision().unwrap();
+    let named_key = format!("display-revision-{key}");
+    let head_key = "display-view-v2-head";
+    let expect_cursor = startup.cursor.unwrap();
+    assert_eq!(expect_cursor.base.as_ref().unwrap().revision, old_revision);
+    let expected_rows = serde_json::to_value(startup.transcript).unwrap();
+
+    backend.0.lock().unwrap().cache_reads.clear();
+    let reused = store.current_startup_receipt_view(&receipt).unwrap();
+    assert_eq!(reused.cursor.unwrap(), expect_cursor);
+    assert_eq!(
+        serde_json::to_value(reused.transcript).unwrap(),
+        expected_rows
+    );
+    let (head, named, last_leaf_key) = {
+        let mut state = backend.0.lock().unwrap();
+        let reads = std::mem::take(&mut state.cache_reads);
+        assert_eq!(&reads[..2], [head_key, named_key.as_str()]);
+        let leaf = reads
+            .iter()
+            .rfind(|key| key.starts_with("display-data-"))
+            .unwrap();
+        (
+            state.cache[head_key].clone(),
+            state.cache[&named_key].clone(),
+            leaf.clone(),
+        )
+    };
+
+    backend.0.lock().unwrap().cache.remove(head_key);
+    assert!(store.current_startup_receipt_view(&receipt).is_none());
+    backend
+        .0
+        .lock()
+        .unwrap()
+        .cache
+        .insert(head_key.into(), head.clone());
+    backend.0.lock().unwrap().cache.remove(&named_key);
+    assert!(store.current_startup_receipt_view(&receipt).is_none());
+    let mut different = named.clone();
+    different["base"]["common_prefix"] = serde_json::json!(1);
+    backend
+        .0
+        .lock()
+        .unwrap()
+        .cache
+        .insert(named_key.clone(), different);
+    assert!(store.current_startup_receipt_view(&receipt).is_none());
+    backend
+        .0
+        .lock()
+        .unwrap()
+        .cache
+        .insert(named_key.clone(), named);
+
+    let leaf = backend
+        .0
+        .lock()
+        .unwrap()
+        .cache
+        .insert(last_leaf_key.clone(), serde_json::json!(null));
+    assert!(store.current_startup_receipt_view(&receipt).is_none());
+    backend
+        .0
+        .lock()
+        .unwrap()
+        .cache
+        .insert(last_leaf_key.clone(), leaf.unwrap());
+
+    backend.0.lock().unwrap().append_on_cache_read = Some(last_leaf_key);
+    assert!(store.current_startup_receipt_view(&receipt).is_none());
+    assert!(store.saved_transcript_page(None, Some(&key)).is_some());
+    assert!(
+        store
+            .saved_transcript_page(None, Some(&old_revision))
+            .is_some()
+    );
+    assert_eq!(backend.0.lock().unwrap().cache[head_key], head);
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_receipt_is_absent_if_publishing_head_failed() {
+    let (backend, store) = Backend::store();
+    backend.append(2);
+    backend.0.lock().unwrap().fail_head = true;
+    let read = RemoteValidatedRead::open_for_display(store.clone()).unwrap();
+    let (_, receipt) = store
+        .project_startup_view_with_receipt(read, true, true, |snapshot, usage, _| {
+            full(snapshot, usage).map(DisplayRows::Full)
+        })
+        .unwrap();
+    assert!(receipt.is_none());
+}

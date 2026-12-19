@@ -3,7 +3,7 @@ use super::*;
 use crate::core::history_message_sha256;
 use proteus_contracts::{
     app_protocol::AppTranscriptBase,
-    contracts::{StorageResumeState, StorageSnapshot},
+    contracts::{StorageResumeState, StorageSnapshot, StorageWriterLease},
 };
 
 use super::super::{
@@ -23,6 +23,18 @@ pub(crate) struct CommittedDisplay {
     pub(in crate::core::session_store::remote) start: StorageSnapshot,
     pub(in crate::core::session_store::remote) end: StorageSnapshot,
     pub(in crate::core::session_store::remote) state: StorageResumeState,
+    pub(in crate::core::session_store::remote) records: DisplayRecords,
+}
+
+pub(crate) enum FinishedDisplayCapture {
+    Ready(CommittedDisplay),
+    Deferred(SealedDisplayCapture),
+}
+
+pub(crate) struct SealedDisplayCapture {
+    pub(in crate::core::session_store::remote) start: StorageSnapshot,
+    pub(in crate::core::session_store::remote) end: StorageSnapshot,
+    pub(in crate::core::session_store::remote) lease: StorageWriterLease,
     pub(in crate::core::session_store::remote) records: DisplayRecords,
 }
 

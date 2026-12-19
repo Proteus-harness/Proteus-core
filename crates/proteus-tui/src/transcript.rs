@@ -12,9 +12,12 @@ use proteus_contracts::{
 pub(crate) struct Transcript {
     pub rows: Vec<Row>,
     pub cursor: Option<AppTranscriptCursor>,
+    pub cursor_scope: crate::history::CursorScope,
     pub usage: Option<(u32, Option<u32>)>,
     pub activity: Option<&'static str>,
     session: Option<SessionId>,
+    stream: String,
+    paged_extent: usize,
     root: Option<ThreadId>,
 }
 
@@ -42,8 +45,41 @@ impl AdmittedRuntime {
 }
 
 impl Transcript {
-    pub fn replace(&mut self, snapshot: AppSessionSnapshot) {
-        if self.session == Some(snapshot.session_id)
+    /// Return whether an already-open transcript just gained access to an older archive.
+    pub fn replace(&mut self, snapshot: AppSessionSnapshot) -> bool {
+        let same_session = self.session == Some(snapshot.session_id);
+        let named = snapshot.history.as_ref().filter(|cursor| cursor.before > 0);
+        let previous = self.cursor.as_ref().filter(|cursor| cursor.before > 0);
+        let gained_older = same_session && previous.is_none() && named.is_some();
+        let total = snapshot
+            .history
+            .as_ref()
+            .map_or(0, |cursor| cursor.before)
+            .saturating_add(snapshot.transcript.len());
+        let archive_prefix = match (previous, named) {
+            (Some(old), Some(next)) if old.revision != next.revision => {
+                next.base.as_ref().is_some_and(|base| {
+                    base.revision == old.revision && base.common_prefix >= self.paged_extent
+                })
+            }
+            _ => true,
+        };
+        let old_total = self
+            .cursor
+            .as_ref()
+            .map_or(0, |cursor| cursor.before)
+            .saturating_add(self.rows.len());
+        let same_coordinates = same_session
+            && self.stream == snapshot.stream_id
+            && previous.is_some() == named.is_some()
+            && total >= old_total
+            && archive_prefix;
+        self.cursor_scope.update(named.is_some(), same_coordinates);
+        if !same_coordinates {
+            self.paged_extent = 0;
+        }
+        self.stream = snapshot.stream_id;
+        if same_session
             && let (Some(cursor), Some(next)) = (&self.cursor, &snapshot.history)
             && cursor.revision == next.revision
             && cursor.before == next.before
@@ -57,6 +93,13 @@ impl Transcript {
         self.session = Some(snapshot.session_id);
         self.root = snapshot.root_thread_id;
         self.activity = None;
+        gained_older
+    }
+
+    pub(crate) fn own_page(&mut self, total: usize) {
+        // Count the entire visible coordinate extent, not only the page or its
+        // cursor cuts. In-flight pages are covered before dropping the lock.
+        self.paged_extent = self.paged_extent.max(total);
     }
 
     pub fn has_answer(&self) -> bool {
@@ -367,6 +410,138 @@ mod tests {
         assert_eq!(chat.rows.len(), 2);
         assert_eq!(chat.rows[0].text, "Итог");
         assert!(!chat.rows[0].streaming);
+    }
+
+    #[test]
+    fn snapshot_coordinate_transition_is_narrower_than_revision_change() {
+        let mut chat = Transcript::default();
+        let mut snapshot = AppSessionSnapshot {
+            session_id: new_session_id(),
+            stream_id: "s".into(),
+            seq: 0,
+            root_thread_id: None,
+            transcript: vec![row("user", "first".into())],
+            history: None,
+            execution: Default::default(),
+        };
+        assert!(!chat.replace(snapshot.clone()));
+        let initial = chat.cursor_scope;
+        chat.user("append".into(), vec![]);
+        assert_eq!(chat.cursor_scope, initial);
+        snapshot.history = Some(AppTranscriptCursor {
+            revision: "n1".into(),
+            before: 2,
+            base: None,
+        });
+        assert!(chat.replace(snapshot.clone()));
+        let named = chat.cursor_scope;
+        assert_ne!(named, initial);
+        snapshot.history.as_mut().unwrap().revision = "n2".into();
+        snapshot.history.as_mut().unwrap().before += 1;
+        assert!(!chat.replace(snapshot.clone()));
+        assert_ne!(
+            chat.cursor_scope, named,
+            "the new revision has no prefix proof"
+        );
+        let rebased = chat.cursor_scope;
+        snapshot.session_id = new_session_id();
+        assert!(!chat.replace(snapshot.clone()));
+        assert_ne!(chat.cursor_scope, rebased);
+        let other = chat.cursor_scope;
+        snapshot.history = None;
+        assert!(!chat.replace(snapshot));
+        assert_ne!(chat.cursor_scope, other);
+    }
+
+    #[test]
+    fn named_cursor_epoch_survives_only_a_direct_proof_of_the_whole_extent() {
+        use crate::history::{StaleCursor, Window, page};
+        use proteus_contracts::app_protocol::AppTranscriptBase;
+        use serde_json::Value;
+
+        let mut chat = Transcript::default();
+        let mut snapshot = AppSessionSnapshot {
+            session_id: new_session_id(),
+            stream_id: "s".into(),
+            seq: 1,
+            root_thread_id: None,
+            transcript: vec![row("user", "first".into())],
+            history: Some(AppTranscriptCursor {
+                revision: "R".into(),
+                before: 8,
+                base: None,
+            }),
+            execution: Default::default(),
+        };
+        let head = |chat: &mut Transcript| {
+            let total = chat.cursor.as_ref().unwrap().before + chat.rows.len();
+            let window = Window::new_scoped("", total, 1, chat.cursor_scope).unwrap();
+            chat.own_page(window.total);
+            let value = page(
+                "fixture",
+                Vec::new(),
+                &Value::Null,
+                window,
+                true,
+                &Default::default(),
+            );
+            format!("cursor={}", value["cursor"]["next"].as_str().unwrap())
+        };
+        chat.replace(snapshot.clone());
+        let old_token = head(&mut chat);
+        let old_scope = chat.cursor_scope;
+        snapshot.seq += 1;
+        snapshot.transcript.push(row("assistant", "append".into()));
+        chat.replace(snapshot.clone()); // same named revision, no proof required
+        assert_eq!(chat.cursor_scope, old_scope);
+        let cursor = snapshot.history.as_mut().unwrap();
+        cursor.revision = "S".into();
+        cursor.base = Some(AppTranscriptBase {
+            revision: "R".into(),
+            common_prefix: 9,
+        });
+        chat.replace(snapshot.clone()); // previous maximum exposed extent was 9
+        assert_eq!(chat.cursor_scope, old_scope);
+        assert!(Window::new_scoped(&old_token, 10, 1, chat.cursor_scope).is_ok());
+
+        // An in-flight page admitted now may expose the full 10, including the
+        // resident suffix. A later same-size snapshot proof stopping at nine
+        // must not retain its epoch, nor should a new HEAD repeat the old token.
+        let now = head(&mut chat);
+        snapshot.transcript[1].text = "replacement".into();
+        let cursor = snapshot.history.as_mut().unwrap();
+        cursor.revision = "T".into();
+        cursor.base = Some(AppTranscriptBase {
+            revision: "S".into(),
+            common_prefix: 9,
+        });
+        chat.replace(snapshot.clone());
+        let fresh = head(&mut chat);
+        assert_ne!(fresh, now);
+        assert!(Window::new_scoped(&fresh, 10, 1, chat.cursor_scope).is_ok());
+        assert!(
+            Window::new_scoped(&now, 10, 1, chat.cursor_scope)
+                .unwrap_err()
+                .is::<StaleCursor>()
+        );
+
+        let old_scope = chat.cursor_scope;
+        let cursor = snapshot.history.as_mut().unwrap();
+        cursor.revision = "U".into();
+        cursor.base = Some(AppTranscriptBase {
+            revision: "S".into(),
+            common_prefix: 10,
+        });
+        chat.replace(snapshot.clone()); // no direct proof from T
+        assert_ne!(chat.cursor_scope, old_scope);
+        let old_scope = chat.cursor_scope;
+        snapshot.stream_id = "new-stream".into();
+        chat.replace(snapshot.clone());
+        assert_ne!(chat.cursor_scope, old_scope);
+        let old_scope = chat.cursor_scope;
+        snapshot.transcript.pop();
+        chat.replace(snapshot);
+        assert_ne!(chat.cursor_scope, old_scope);
     }
 
     #[test]

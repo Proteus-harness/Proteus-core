@@ -25,8 +25,8 @@ pub(crate) use remote::{
     },
     snapshot::{DisplayRecords, StagedRenderRecord, StagedTextRow},
     view::{
-        CommittedDisplay, CompactTextRow, DisplayRows, PrefixIdentities, SessionReadView,
-        SessionTranscriptAppend, TranscriptRowRef, transcript_role,
+        CommittedDisplay, CompactTextRow, DisplayRows, FinishedDisplayCapture, PrefixIdentities,
+        SessionReadView, SessionTranscriptAppend, TranscriptRowRef, transcript_role,
     },
 };
 pub use workspace_dir::{decode_workspace_path, encode_workspace_path};
@@ -100,8 +100,12 @@ pub(super) fn read_canonical_journal(
     storage: StorageService,
     path: &Path,
 ) -> Result<(SessionStore, Vec<super::JournalRecord>)> {
-    let store = SessionStore::open(storage, path.to_path_buf())
-        .with_context(|| format!("failed to open canonical session journal at {}", path.display()))?;
+    let store = SessionStore::open(storage, path.to_path_buf()).with_context(|| {
+        format!(
+            "failed to open canonical session journal at {}",
+            path.display()
+        )
+    })?;
     let records = store.load_validated_records()?;
     Ok((store, records))
 }

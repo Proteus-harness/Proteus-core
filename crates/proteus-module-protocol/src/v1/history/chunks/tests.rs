@@ -112,3 +112,70 @@ fn reject_missing_duplicate_mixed_or_reordered_parts_before_dispatch() -> Result
     }
     Ok(())
 }
+
+#[test]
+fn receive_part_moves_existing_storage_rows_and_nested_arrays() -> Result<()> {
+    let payload = json!([
+        {"entry": {"payload": {"messages":[{"parts":[{"text":"новая строка 🦀"}]}]}}},
+        {"entry": {"payload": {"messages":[{"parts":[{"text":"second"}]}]}}}
+    ]);
+    let array = payload.as_array().unwrap().as_ptr();
+    let nested = payload
+        .pointer("/0/entry/payload/messages/0/parts")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .as_ptr();
+    let frame = part("m:1:2", 14, 17, payload);
+    let mut frame = frame;
+    let parsed = Part::from_frame_params(frame["params"].take())?;
+    assert_eq!(
+        (parsed.id.as_str(), parsed.field, parsed.offset),
+        ("m:1:2", 14, 17)
+    );
+    assert_eq!(parsed.rows.as_array().unwrap().as_ptr(), array);
+    assert_eq!(
+        parsed
+            .rows
+            .pointer("/0/entry/payload/messages/0/parts")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .as_ptr(),
+        nested,
+    );
+
+    round_trip(json!({
+        "jsonrpc":"2.0",
+        "id":"m:1:2",
+        "result":{"projection":{"state":{"conversation":{"messages":rows()}}}}
+    }))
+}
+
+#[test]
+fn receive_part_preserves_strict_serde_results_for_noncanonical_headers() {
+    let examples = [
+        json!({"id":"m:1:2","field":1,"offset":2,"rows":[{"text":"готово"}]}),
+        json!({"id":"m:1:2","field":u32::MAX as u64 + 1,"offset":0,"rows":[]}),
+        json!({"id":"m:1:2","field":1.0,"offset":2,"rows":[]}),
+        json!({"id":"m:1:2","field":"1","offset":2,"rows":[]}),
+        json!({"id":"m:1:2","field":1,"offset":null,"rows":[]}),
+        json!({"id":"m:1:2","field":1,"offset":2,"row":[]}),
+        json!({"id":"m:1:2","field":1,"offset":2,"rows":[],"comment":"typo"}),
+        json!({"id":"m:1:2","field":1,"offset":2,"rows":{"start":0,"total":4,"text":"null"}}),
+        json!({"field":1,"offset":0,"rows":[]}),
+        json!(null),
+    ];
+    for value in examples {
+        let stock = serde_json::from_value::<Part>(value.clone());
+        let candidate = Part::from_frame_params(value);
+        match (stock, candidate) {
+            (Ok(old), Ok(new)) => assert_eq!(
+                (old.id, old.field, old.offset, old.rows),
+                (new.id, new.field, new.offset, new.rows),
+            ),
+            (Err(old), Err(new)) => assert_eq!(old.to_string(), new.to_string()),
+            _ => panic!("Part decoding disagreed with the stock decoder"),
+        }
+    }
+}

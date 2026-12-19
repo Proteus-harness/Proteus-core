@@ -12,6 +12,9 @@ from build_module import build, build_binary, build_packages
 from sources import ROOT, check_pin, select_source
 
 
+SDK_SMOKE_ARTIFACT_RECEIPT = 1
+
+
 def test_env():
     env = os.environ.copy()
     env.setdefault("CARGO_BUILD_JOBS", "2")

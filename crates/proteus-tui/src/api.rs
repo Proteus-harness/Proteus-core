@@ -38,7 +38,7 @@ pub async fn serve(listener: TcpListener, app: Arc<Bridge>, password: String) ->
                         async move {
                             let reply = match respond(app, here, &expected, request).await {
                                 Ok(reply)=>reply,
-                                Err(error)=>error_reply(StatusCode::BAD_REQUEST,&format!("{error:#}")),
+                                Err(error)=>route_error(error),
                             };
                             Ok::<_,Infallible>(reply)
                         }
@@ -75,12 +75,33 @@ fn error_reply(status: StatusCode, message: &str) -> Res {
     )
 }
 
-fn stream(app: &Bridge) -> Res {
+fn route_error(error: anyhow::Error) -> Res {
+    if error.is::<crate::history::StaleCursor>() {
+        let tag = crate::history::STALE_CURSOR_TAG;
+        let message = error.to_string();
+        return response(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "_tag": tag, "name": tag, "message": message, "data": {"message": message}
+            }),
+        );
+    }
+    error_reply(StatusCode::BAD_REQUEST, &format!("{error:#}"))
+}
+
+fn stream(app: Arc<Bridge>) -> Res {
     let mut rx = app.events.subscribe();
     let stream_id = app.stream_id.clone();
     let frames = async_stream::stream! {
         let start=event("server.connected",json!({"stream":stream_id}),None);
         yield Ok::<_,Infallible>(Frame::data(start));
+        // Subscribe first: a confirmation during this snapshot can be seen
+        // twice, under the same event identity, but cannot fall between them.
+        let hints = app.archive_hints().await;
+        drop(app);
+        for hint in hints {
+            yield Ok(Frame::data(hint));
+        }
         loop {
             let buf=match timeout(Duration::from_secs(10),rx.recv()).await {
                 Ok(Ok(buf))=>buf,
@@ -124,7 +145,7 @@ async fn respond(
     };
     let method = head.method.as_str();
     if method == "GET" && path == "event" {
-        return Ok(stream(&app));
+        return Ok(stream(app));
     }
     let raw = timeout(
         Duration::from_secs(20),
@@ -161,6 +182,22 @@ async fn respond(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn stale_cursor_keeps_declared_status_and_private_tag() {
+        let reply = route_error(crate::history::StaleCursor.into());
+        assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+        let raw = reply.into_body().collect().await.unwrap().to_bytes();
+        let value: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(value["_tag"], crate::history::STALE_CURSOR_TAG);
+        assert_eq!(value["name"], crate::history::STALE_CURSOR_TAG);
+        let generic = route_error(anyhow::anyhow!("ordinary paging error"));
+        assert_eq!(generic.status(), StatusCode::BAD_REQUEST);
+        let raw = generic.into_body().collect().await.unwrap().to_bytes();
+        let value: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(value["name"], "ProteusError");
+        assert!(value.get("_tag").is_none());
+    }
+
     #[test]
     fn private_loopback_only() {
         let addr = "127.0.0.1:48884".parse().unwrap();

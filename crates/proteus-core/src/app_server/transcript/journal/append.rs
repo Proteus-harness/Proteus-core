@@ -9,6 +9,7 @@ use anyhow::Result;
 use crate::core::{
     HistoryMutationKind, JournalEntry, JournalReadCursor, JournalReadSnapshot, JournalRecord,
     PrefixIdentities, SessionTranscriptAppend, history_message_sha256,
+    history_requires_full_display,
 };
 
 use super::source::transcript_from_scan;
@@ -153,12 +154,11 @@ fn inspect_suffix(
 ) -> Result<bool> {
     let mut independent = true;
     if let JournalEntry::HistoryMutated(mutation) = &record.entry {
-        if mutation.compaction.is_some() {
-            independent = false;
-        }
+        independent = !history_requires_full_display(mutation);
         match mutation.mutation {
-            HistoryMutationKind::Append | HistoryMutationKind::CheckpointSuffix { .. } => {}
-            HistoryMutationKind::Replace => independent = false,
+            HistoryMutationKind::Append
+            | HistoryMutationKind::CheckpointSuffix { .. }
+            | HistoryMutationKind::Replace => {}
             HistoryMutationKind::Checkpoint => {
                 if mutation.messages.len() < baseline.len() {
                     independent = false;

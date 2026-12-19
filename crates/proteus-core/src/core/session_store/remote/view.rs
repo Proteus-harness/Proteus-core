@@ -20,7 +20,7 @@ use super::{
 mod cache;
 mod committed;
 mod incremental;
-pub(crate) use committed::CommittedDisplay;
+pub(crate) use committed::{CommittedDisplay, FinishedDisplayCapture, SealedDisplayCapture};
 mod prefix;
 mod publishing;
 use proteus_session_semantics::session_preview::TextPreview;
@@ -166,6 +166,21 @@ impl RemoteSessionStore {
             &mut dyn FnMut(usize, &mut CompactTextRow),
         ) -> Result<DisplayRows>,
     ) -> Result<SessionReadView> {
+        self.project_startup_view_with_receipt(read, paged, defer_publication, render)
+            .map(|(view, _)| view)
+    }
+
+    pub(crate) fn project_startup_view_with_receipt(
+        &self,
+        read: RemoteValidatedRead,
+        paged: bool,
+        defer_publication: bool,
+        render: impl FnOnce(
+            &mut RemoteJournalSnapshot,
+            &[ModelRequestUsage],
+            &mut dyn FnMut(usize, &mut CompactTextRow),
+        ) -> Result<DisplayRows>,
+    ) -> Result<(SessionReadView, Option<RemoteCacheSource>)> {
         #[cfg(feature = "memory-diagnostics")]
         let trace = crate::memory_diagnostics::Scope::new("startup.display.cold");
         let source = RemoteCacheSource::from_cursor(read.cursor());
@@ -259,7 +274,7 @@ impl RemoteSessionStore {
                 drop(pending);
                 crate::release_unused_allocator_pages();
             });
-            return Ok(SessionReadView::from_page(summary, revision, page));
+            return Ok((SessionReadView::from_page(summary, revision, page), None));
         }
         #[cfg(feature = "memory-diagnostics")]
         trace.sample("startup.display.cache_publish.begin", &[]);
@@ -286,7 +301,7 @@ impl RemoteSessionStore {
                 .page(None.into())
                 .expect("tail of validated transcript");
             *self.handles.publishing.lock().unwrap() = Some(pending);
-            return Ok(SessionReadView::from_page(summary, revision, page));
+            return Ok((SessionReadView::from_page(summary, revision, page), None));
         }
         // Reading the named page can decode the same request ledger again.
         drop(usage);
@@ -304,13 +319,19 @@ impl RemoteSessionStore {
             None
         };
         Ok(match page {
-            Some(page) => SessionReadView::from_page(summary, revision, page),
-            None => SessionReadView {
-                summary,
-                revision,
-                transcript: transcript.into_full(),
-                cursor: None,
-            },
+            Some(page) => (
+                SessionReadView::from_page(summary, revision, page),
+                saved.is_some().then_some(source),
+            ),
+            None => (
+                SessionReadView {
+                    summary,
+                    revision,
+                    transcript: transcript.into_full(),
+                    cursor: None,
+                },
+                None,
+            ),
         })
     }
 
@@ -392,6 +413,14 @@ impl RemoteSessionStore {
     #[cfg(test)]
     pub(crate) fn save_read_model(&self, source: &RemoteCacheSource, model: &SessionReadModel) {
         let _ = cache::save_model(self, source, model, None);
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn current_startup_receipt_view(
+        &self,
+        expected: &RemoteCacheSource,
+    ) -> Option<SessionReadView> {
+        cache::load_startup_receipt_view(self, expected)
     }
 
     pub(super) fn cached_startup_view(&self) -> Option<(RemoteCacheSource, SessionReadView)> {

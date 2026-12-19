@@ -260,6 +260,40 @@ struct Part {
     rows: Value,
 }
 
+impl Part {
+    fn from_frame_params(value: Value) -> serde_json::Result<Self> {
+        // A decoded frame already owns every history row. Serde's Value
+        // visitor would recursively rebuild its arrays and maps here.
+        fn index(value: &Value) -> Option<usize> {
+            value.as_u64()?.try_into().ok()
+        }
+
+        let Value::Object(mut fields) = value else {
+            return serde_json::from_value(value);
+        };
+        if fields.len() == 4
+            && fields.get("id").is_some_and(Value::is_string)
+            && fields.contains_key("rows")
+            && let Some(field) = fields.get("field").and_then(index)
+            && let Some(offset) = fields.get("offset").and_then(index)
+        {
+            let Some(Value::String(id)) = fields.remove("id") else {
+                unreachable!("checked part id")
+            };
+            let rows = fields.remove("rows").expect("checked part rows");
+            return Ok(Self {
+                id,
+                field,
+                offset,
+                rows,
+            });
+        }
+        // Keep the strict original decoder and its validation order and
+        // diagnostics for every other field layout.
+        serde_json::from_value(Value::Object(fields))
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Fragment {
@@ -289,7 +323,7 @@ impl Receiver {
                 "invalid history chunk envelope"
             );
             let size = bytes(&frame) + 1;
-            let part: Part = serde_json::from_value(frame["params"].take())?;
+            let part = Part::from_frame_params(frame["params"].take())?;
             ensure!(
                 part.id.len() <= 43 && parse_wire_id(&part.id)?.sequence != 0,
                 "invalid history chunk"

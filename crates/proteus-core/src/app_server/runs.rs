@@ -413,13 +413,24 @@ impl AppServerHandle {
                 if let Some(pause) = pause {
                     let _ = pause.await;
                 }
-                let display = server.runtime.finish_run_display(keep_warm).await;
+                let startup_pending = server
+                    .display_refresh
+                    .as_ref()
+                    .is_some_and(|refresh| refresh.borrow().is_none());
+                let display = server
+                    .runtime
+                    .finish_run_display(keep_warm, startup_pending)
+                    .await;
                 // A cache miss while the initial projection is pending would
                 // queue another complete scan behind it and block the next turn.
                 let provisional = server.events.settle_preview();
                 let (history, deferred) = if provisional.is_some() {
                     (None, display)
                 } else {
+                    let display = match display {
+                        Some(capture) => server.runtime.hydrate_run_display(capture).await,
+                        None => None,
+                    };
                     (
                         Some(
                             completed_transcript_from_commit(server.runtime.clone(), display).await,

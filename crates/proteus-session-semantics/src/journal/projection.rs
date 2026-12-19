@@ -114,6 +114,12 @@ impl JournalValidationState {
         &self.history
     }
 
+    /// Pin this accepted history while encoding a read outside a storage lock.
+    /// Drop the pin after encoding: concurrent history mutation may copy on write.
+    pub fn history_snapshot(&self) -> Arc<Vec<CanonicalMessage>> {
+        Arc::clone(&self.history)
+    }
+
     /// Rows before this boundary already appeared in explicit history records.
     pub fn explicit_history_prefix_len(&self) -> usize {
         self.explicit_history_prefix_len
@@ -134,12 +140,16 @@ impl JournalValidationState {
     ) -> (Vec<CanonicalMessage>, usize) {
         (
             self.history.as_ref().clone(),
-            self.opened_turns
-                .get(&turn_id)
-                .filter(|turn| turn.root_thread_id == thread_id)
-                .map(|turn| turn.history_compactions)
-                .unwrap_or(0),
+            self.committed_compactions(thread_id, turn_id),
         )
+    }
+
+    pub fn committed_compactions(&self, thread_id: ThreadId, turn_id: TurnId) -> usize {
+        self.opened_turns
+            .get(&turn_id)
+            .filter(|turn| turn.root_thread_id == thread_id)
+            .map(|turn| turn.history_compactions)
+            .unwrap_or(0)
     }
 
     fn validate_part_id_stability(

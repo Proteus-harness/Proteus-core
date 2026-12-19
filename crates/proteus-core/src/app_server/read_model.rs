@@ -5,7 +5,10 @@ use super::{
 };
 use crate::{
     contracts::ConversationSnapshot,
-    core::{SessionReadView, SessionStore, summarize_context_history},
+    core::{
+        SessionReadView, SessionStore, session_read_cache::SourceFingerprint,
+        summarize_context_history,
+    },
 };
 
 use proteus_contracts::app_protocol::{
@@ -278,19 +281,19 @@ pub(super) fn project_completed_transcript(
     result
 }
 
-pub(super) type DisplayRefresh =
-    tokio::sync::watch::Receiver<Option<Result<(), std::sync::Arc<str>>>>;
+type StartupDisplayResult = Result<Option<SourceFingerprint>, std::sync::Arc<str>>;
+pub(super) type DisplayRefresh = tokio::sync::watch::Receiver<Option<StartupDisplayResult>>;
 
 /// Coalesce turns sent during cold recovery. Only the latest idle window
 /// can replace its rows. The execution queue never joins this work.
 pub(super) fn refresh_after_turn(
     server: &AppServerHandle,
     ticket: std::sync::Weak<CompletedTranscript>,
-    mut committed: Option<crate::core::CommittedDisplay>,
+    mut committed: Option<crate::core::FinishedDisplayCapture>,
 ) {
     let server = server.clone();
     tokio::spawn(async move {
-        // Don't retain multiple whole resume states behind a cold read.
+        // Do not hydrate or retain another capture behind a cold read.
         if server
             .display_refresh
             .as_ref()
@@ -298,7 +301,7 @@ pub(super) fn refresh_after_turn(
         {
             committed = None;
         }
-        let _ = server.wait_for_display_refresh().await;
+        let receipt = server.wait_for_display_refresh().await.ok().flatten();
         // Let an immediately following /send acquire its reservation. Never
         // hold the display repair lock while waiting for a run to finish.
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -323,14 +326,29 @@ pub(super) fn refresh_after_turn(
         let Some(store) = server.runtime.session_store().cloned() else {
             return;
         };
+        let committed = match committed {
+            Some(capture) => server.runtime.hydrate_run_display(capture).await,
+            None => None,
+        };
         #[cfg(unix)]
         let _repair = store.lock_display_repair().await;
         if !current() {
             return;
         }
-        let result =
-            tokio::task::spawn_blocking(move || project_committed_transcript(&store, committed))
-                .await;
+        let result = tokio::task::spawn_blocking(move || {
+            #[cfg(unix)]
+            if committed.is_none()
+                && let Some(view) = receipt
+                    .as_ref()
+                    .and_then(|source| store.current_startup_receipt_view(source))
+            {
+                return Ok(CompletedTranscript::from_projection(view, false));
+            }
+            #[cfg(not(unix))]
+            let _ = receipt;
+            project_committed_transcript(&store, committed)
+        })
+        .await;
         match result {
             Ok(Ok(history)) => {
                 let _ = server.events.refresh_idle_history(&ticket, history);
@@ -344,16 +362,16 @@ pub(super) fn refresh_after_turn(
 pub(super) fn refresh_in_background(
     server: &AppServerHandle,
     restore: crate::core::DisplayRestore,
-    ready: tokio::sync::watch::Sender<Option<Result<(), std::sync::Arc<str>>>>,
+    ready: tokio::sync::watch::Sender<Option<StartupDisplayResult>>,
 ) {
     let server = server.clone();
     let Some(baseline) = server.events.completed_history_identity() else {
         return;
     };
     tokio::spawn(async move {
-        let result: anyhow::Result<()> = async {
+        let result: anyhow::Result<Option<SourceFingerprint>> = async {
             let Some(store) = server.runtime.session_store().cloned() else {
-                return Ok(());
+                return Ok(None);
             };
             let Some(display) = server
                 .runtime
@@ -366,9 +384,9 @@ pub(super) fn refresh_in_background(
                 })
                 .await?
             else {
-                return Ok(());
+                return Ok(None);
             };
-            let (transcript, source) = tokio::task::spawn_blocking(move || {
+            let (transcript, source, receipt) = tokio::task::spawn_blocking(move || {
                 use crate::core::RefreshedDisplay;
                 let source = match &display {
                     RefreshedDisplay::ConfirmedPreview(source, _) => source.revision(),
@@ -379,13 +397,13 @@ pub(super) fn refresh_in_background(
                         .revision()
                     }
                 };
-                let view = match display {
-                    RefreshedDisplay::ConfirmedPreview(_, view) => Ok(view),
+                let (view, receipt) = match display {
+                    RefreshedDisplay::ConfirmedPreview(_, view) => Ok((view, None)),
                     RefreshedDisplay::Project(read) => {
                         // A verified preview refresh can serve the same pinned
                         // pages as initial startup while its disk cache fills.
                         let large = read.history().len() >= 4_096;
-                        let result = store.project_startup_view(
+                        let result = store.project_startup_view_with_receipt(
                             read,
                             cfg!(unix),
                             true,
@@ -397,19 +415,23 @@ pub(super) fn refresh_in_background(
                         result
                     }
                 }?;
-                Ok::<_, anyhow::Error>((CompletedTranscript::from_projection(view, false), source))
+                Ok::<_, anyhow::Error>((
+                    CompletedTranscript::from_projection(view, false),
+                    source,
+                    receipt,
+                ))
             })
             .await??;
             server
                 .events
                 .refresh_startup_history(&baseline, transcript, source.as_deref())?;
-            Ok(())
+            Ok(receipt)
         }
         .await;
         ready.send_replace(Some(
             result
                 .as_ref()
-                .map(|_| ())
+                .map(Clone::clone)
                 .map_err(|error| format!("{error:#}").into()),
         ));
         if let Err(error) = result {

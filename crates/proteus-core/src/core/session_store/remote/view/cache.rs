@@ -211,7 +211,7 @@ impl RemoteSessionStore {
                 (supported_formats.contains(&format)
                     && source.snapshot.session == descriptor.session
                     && summary_matches(descriptor, &summary))
-                    .then_some((summary.message_count, summary.preview))
+                .then_some((summary.message_count, summary.preview))
             })
     }
 }
@@ -486,7 +486,9 @@ pub(super) fn load_model(store: &RemoteSessionStore) -> Option<SessionReadModel>
     let checked = fresh_checked_header(store)?;
     let conversation = read_conversation(store, &checked)?;
     let transcript = checked.transcript().read_full(store)?;
-    checked.confirm_read(store, conversation.messages.len()).then_some(())?;
+    checked
+        .confirm_read(store, conversation.messages.len())
+        .then_some(())?;
     let CheckedHeader(header) = checked;
     Some(SessionReadModel {
         summary: header.summary,
@@ -720,6 +722,33 @@ pub(super) fn load_published_view(
     (expected.display_is_current(store)).then_some(view)
 }
 
+#[cfg(unix)]
+pub(super) fn load_startup_receipt_view(
+    store: &RemoteSessionStore,
+    expected: &RemoteCacheSource,
+) -> Option<SessionReadView> {
+    if store.publishing_transcript(None).is_some() {
+        return None;
+    }
+    let revision = expected.revision()?;
+    // Startup publishes identical named and HEAD values, including usage,
+    // context, tool indexes and the original base. Compare the actual bodies
+    // one at a time, not metadata hints from the worker.
+    let head_digest = hash(&read_value(store, HEAD)?)?;
+    let named = read_value(store, &format!("display-revision-{revision}"))?;
+    if hash(&named)? != head_digest {
+        return None;
+    }
+    let checked = check_without_ledger(store, named)?;
+    if &checked.0.source != expected {
+        return None;
+    }
+    let (_, view) = read_saved_view(store, checked)?;
+    // A source witness is only authoritative after the actual named tail read.
+    (expected.display_is_current(store) && store.publishing_transcript(None).is_none())
+        .then_some(view)
+}
+
 pub(super) fn load_startup_view(
     store: &RemoteSessionStore,
 ) -> Option<(RemoteCacheSource, SessionReadView)> {
@@ -762,7 +791,8 @@ pub(super) fn latest_transcript_page(
     window: crate::core::session_read_cache::TranscriptWindow,
     stale_display: bool,
 ) -> Option<CachedTranscriptPage> {
-    let head = StoredTranscript::from_header(store, checked_header_without_ledger(store, HEAD)?, None);
+    let head =
+        StoredTranscript::from_header(store, checked_header_without_ledger(store, HEAD)?, None);
     if stale_display {
         return head.page(window);
     }

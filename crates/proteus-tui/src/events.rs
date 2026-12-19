@@ -72,9 +72,13 @@ pub struct Output {
 }
 
 impl Output {
-    pub fn emit(&self, kind: &str, mut data: Value) {
+    pub fn frame(&self, kind: &str, mut data: Value) -> Bytes {
         data["sessionID"] = json!(self.id);
-        let _ = self.tx.send(event(kind, data, Some(self)));
+        event(kind, data, Some(self))
+    }
+
+    pub fn emit(&self, kind: &str, data: Value) {
+        let _ = self.tx.send(self.frame(kind, data));
     }
 }
 pub fn error(message: &str) -> Value {

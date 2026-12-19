@@ -9,18 +9,112 @@ use proteus_contracts::app_protocol::{AppTranscriptMessage, AppTranscriptTool};
 use serde_json::{Value, json};
 use std::{collections::VecDeque, ops::Range, path::Path};
 
+pub(crate) const STALE_CURSOR_TAG: &str = "ProteusHistoryCursorStale";
+
+#[derive(Debug)]
+pub(crate) struct StaleCursor;
+
+impl std::fmt::Display for StaleCursor {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("История обновилась. Нажмите End, чтобы перейти к последним сообщениям.")
+    }
+}
+
+impl std::error::Error for StaleCursor {}
+
+/// Private coordinate space for a chat, not a storage revision token.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CursorScope {
+    epoch: u128,
+    named: bool,
+}
+
+impl Default for CursorScope {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl CursorScope {
+    fn new(named: bool) -> Self {
+        Self {
+            epoch: uuid::Uuid::new_v4().as_u128(),
+            named,
+        }
+    }
+
+    pub(crate) fn update(&mut self, named: bool, same_coordinates: bool) {
+        if self.named != named || !same_coordinates {
+            *self = Self::new(named);
+        }
+    }
+
+    pub(crate) fn require(self, current: Self) -> anyhow::Result<()> {
+        if self != current {
+            return Err(StaleCursor.into());
+        }
+        Ok(())
+    }
+
+    fn validate(self, suffix: Option<&str>) -> anyhow::Result<()> {
+        let Some(suffix) = suffix else {
+            // Chat positions without an epoch cannot be verified as
+            // belonging to any coordinate space. Child cursors are separate.
+            return Err(StaleCursor.into());
+        };
+        let mode = suffix.as_bytes().first().copied();
+        anyhow::ensure!(
+            matches!(mode, Some(b'p' | b'n')),
+            "Некорректная позиция в истории"
+        );
+        let number = &suffix[1..];
+        anyhow::ensure!(
+            !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()),
+            "Некорректная позиция в истории"
+        );
+        let epoch = number.parse::<u128>()?;
+        if mode != Some(self.mode() as u8) || epoch != self.epoch {
+            return Err(StaleCursor.into());
+        }
+        Ok(())
+    }
+
+    fn mode(self) -> char {
+        if self.named { 'n' } else { 'p' }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Window {
     pub start: usize,
     pub end: usize,
     pub asc: bool,
     pub total: usize,
+    scope: Option<CursorScope>,
 }
 
 impl Window {
     /// A cursor also encodes whether a page lies before or after its cut.
     /// OpenCode only sends `order` on the first request, including Home.
     pub fn new(query: &str, total: usize, limit: usize) -> anyhow::Result<Self> {
+        Self::new_in(query, total, limit, None)
+    }
+
+    pub(crate) fn new_scoped(
+        query: &str,
+        total: usize,
+        limit: usize,
+        scope: CursorScope,
+    ) -> anyhow::Result<Self> {
+        Self::new_in(query, total, limit, Some(scope))
+    }
+
+    fn new_in(
+        query: &str,
+        total: usize,
+        limit: usize,
+        scope: Option<CursorScope>,
+    ) -> anyhow::Result<Self> {
         use crate::bridge::query as get;
         let (asc, before, index) = if let Some(cursor) = get(query, "cursor") {
             let (code, n) = cursor
@@ -30,11 +124,17 @@ impl Window {
                 matches!(code, "ab" | "aa" | "db" | "da"),
                 "Некорректное направление"
             );
-            (
-                code.starts_with('a'),
-                code.ends_with('b'),
-                n.parse::<usize>()?.min(total),
-            )
+            let index = if let Some(scope) = scope {
+                let (index, suffix) = n
+                    .split_once('.')
+                    .map_or((n, None), |(idx, suffix)| (idx, Some(suffix)));
+                let index = index.parse::<usize>()?;
+                scope.validate(suffix)?;
+                index
+            } else {
+                n.parse::<usize>()?
+            };
+            (code.starts_with('a'), code.ends_with('b'), index.min(total))
         } else {
             let asc = get(query, "order").as_deref() == Some("asc");
             (asc, !asc, if asc { 0 } else { total })
@@ -49,6 +149,7 @@ impl Window {
             end,
             asc,
             total,
+            scope,
         })
     }
 
@@ -81,10 +182,12 @@ impl Window {
 
     fn cursors(self) -> Value {
         let order = if self.asc { 'a' } else { 'd' };
-        let older =
-            (self.start > 0 && self.start < self.end).then(|| format!("{order}b_{}", self.start));
-        let newer = (self.end < self.total && self.start < self.end)
-            .then(|| format!("{order}a_{}", self.end));
+        let cursor = |side, index| match self.scope {
+            Some(scope) => format!("{order}{side}_{index}.{}{}", scope.mode(), scope.epoch),
+            None => format!("{order}{side}_{index}"),
+        };
+        let older = (self.start > 0 && self.start < self.end).then(|| cursor('b', self.start));
+        let newer = (self.end < self.total && self.start < self.end).then(|| cursor('a', self.end));
         let (next, previous) = if self.asc {
             (newer, older)
         } else {
@@ -329,7 +432,9 @@ mod tests {
                 socket.read_line(&mut first).await.unwrap();
                 assert_eq!(
                     first,
-                    format!("GET /history/page?session_dir=%2Ffixture%2Fchat&revision=r1&before={before}&limit={limit} HTTP/1.1\r\n")
+                    format!(
+                        "GET /history/page?session_dir=%2Ffixture%2Fchat&revision=r1&before={before}&limit={limit} HTTP/1.1\r\n"
+                    )
                 );
                 loop {
                     let mut line = String::new();
@@ -347,7 +452,11 @@ mod tests {
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
                 );
-                socket.get_mut().write_all(response.as_bytes()).await.unwrap();
+                socket
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
             }
         });
 
@@ -366,14 +475,20 @@ mod tests {
                     .unwrap();
                 assert_eq!(
                     found.iter().map(|row| &row.text).collect::<Vec<_>>(),
-                    rows(window.start..window.end).iter().map(|row| &row.text).collect::<Vec<_>>()
+                    rows(window.start..window.end)
+                        .iter()
+                        .map(|row| &row.text)
+                        .collect::<Vec<_>>()
                 );
             }
             let window = Window::new("cursor=db_200", 220, 20).unwrap();
             // A mismatched revision or a non-progressing empty response is still an error.
             for _ in 0..2 {
                 assert!(
-                    window.load_older(&api, dir, "r1", Vec::new()).await.is_err()
+                    window
+                        .load_older(&api, dir, "r1", Vec::new())
+                        .await
+                        .is_err()
                 );
             }
             server.await.unwrap();
@@ -503,6 +618,72 @@ mod tests {
         let partial = message("a", 0, row.clone(), &Value::Null, None);
         assert!(partial["time"].get("completed").is_none());
         assert!(partial.get("finish").is_none());
+    }
+
+    #[test]
+    fn scoped_chat_cursors_keep_direction_across_append_and_fence_rebase() {
+        let mut scope = CursorScope::default();
+        let first = Window::new_scoped("", 3, 1, scope).unwrap();
+        let cursor = first.cursors()["next"].as_str().unwrap().to_owned();
+        assert!(cursor.starts_with("db_2.p"));
+        let query = format!("cursor={cursor}");
+        let page = Window::new_scoped(&query, 4, 1, scope).unwrap();
+        assert_eq!((page.start, page.end), (1, 2));
+        assert!(
+            page.cursors()["previous"]
+                .as_str()
+                .unwrap()
+                .starts_with("da_2.p")
+        );
+
+        assert!(
+            Window::new_scoped("cursor=db_2", 3, 1, scope)
+                .unwrap_err()
+                .is::<StaleCursor>()
+        );
+        let prior = scope;
+        scope.update(true, true);
+        for query in [query.as_str(), "cursor=db_2"] {
+            assert!(
+                Window::new_scoped(query, 8, 1, scope)
+                    .unwrap_err()
+                    .is::<StaleCursor>()
+            );
+        }
+        assert!(prior.require(scope).unwrap_err().is::<StaleCursor>());
+        let named = Window::new_scoped("", 8, 1, scope).unwrap().cursors();
+        assert!(named["next"].as_str().unwrap().starts_with("db_7.n"));
+        let named_query = format!("cursor={}", named["next"].as_str().unwrap());
+        assert!(Window::new_scoped(&named_query, 8, 1, scope).is_ok());
+        assert!(
+            Window::new_scoped(&named_query, 8, 1, CursorScope::new(true))
+                .unwrap_err()
+                .is::<StaleCursor>()
+        );
+        for malformed in [
+            "cursor=db_1.p",
+            "cursor=db_1.q2",
+            "cursor=db_1.p2.n3",
+            "cursor=db_x",
+        ] {
+            assert!(
+                !Window::new_scoped(malformed, 8, 1, scope)
+                    .unwrap_err()
+                    .is::<StaleCursor>()
+            );
+        }
+        scope.update(false, true);
+        assert!(
+            Window::new_scoped(&named_query, 8, 1, scope)
+                .unwrap_err()
+                .is::<StaleCursor>()
+        );
+        assert!(
+            Window::new_scoped("cursor=db_2", 8, 1, scope)
+                .unwrap_err()
+                .is::<StaleCursor>()
+        );
+        assert_eq!(Window::new("cursor=db_2", 8, 1).unwrap().start, 1);
     }
 
     #[test]

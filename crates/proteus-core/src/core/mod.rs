@@ -78,7 +78,6 @@ pub use runtime::{
 };
 #[cfg(test)]
 pub(crate) use session_journal::ModelMessageRecorded;
-pub(crate) use session_journal::is_display_kind;
 pub use session_journal::{
     ContextRequestRecorded, ContextResponseRecorded, DEFAULT_BLOB_THRESHOLD_BYTES, HistoryMutated,
     HistoryMutationKind, JOURNAL_FILE, JOURNAL_SCHEMA_VERSION, JournalEntry, JournalKind,
@@ -88,6 +87,7 @@ pub use session_journal::{
     TurnSettlementStatus,
 };
 pub(crate) use session_journal::{JournalReadCursor, JournalReadSnapshot, history_message_sha256};
+pub(crate) use session_journal::{history_requires_full_display, is_display_kind};
 pub(crate) use session_store::canonicalize_session_dir_ref;
 pub(crate) use session_store::list_display_session_summaries;
 pub(crate) use session_store::read_cache as session_read_cache;
@@ -95,10 +95,10 @@ pub(crate) use session_store::read_cache as session_read_cache;
 pub(crate) use session_store::subscribe_catalog_updates;
 pub(crate) use session_store::{
     CommittedDisplay, CompactTextRow, DisplayRecords, DisplayRestore, DisplayRows,
-    PrefixIdentities, PreparedSession, RefreshedDisplay, SessionReadView, SessionTranscriptAppend,
-    StagedRenderRecord, StagedTextRow, TranscriptRowRef, delete_stored_session,
-    prepare_latest_workspace_session,
-    session_storage_binding, transcript_role,
+    FinishedDisplayCapture, PrefixIdentities, PreparedSession, RefreshedDisplay, SessionReadView,
+    SessionTranscriptAppend, StagedRenderRecord, StagedTextRow, TranscriptRowRef,
+    delete_stored_session, prepare_latest_workspace_session, session_storage_binding,
+    transcript_role,
 };
 pub use session_store::{
     SessionStore, StorageService, canonicalize_session_dir_path, configured_session_storage,

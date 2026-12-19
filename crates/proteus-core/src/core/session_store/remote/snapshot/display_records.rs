@@ -223,6 +223,14 @@ impl DisplayRecordWriter {
         Some(stage)
     }
 
+    pub(in crate::core::session_store::remote) fn discard(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            // Unlike dropping BufWriter, into_parts does not flush discarded bytes.
+            let _ = writer.into_parts();
+        }
+        self.causal_stage = None;
+    }
+
     pub(in crate::core::session_store::remote) fn push(&mut self, record: &JournalRecord) {
         if self.writer.is_none() {
             return;
@@ -414,7 +422,10 @@ impl DisplayRecords {
             return self.scan(consume);
         }
         self.scan_lines(|line, release, index| {
-            if witnesses.peek().is_some_and(|witness| witness.index == index) {
+            if witnesses
+                .peek()
+                .is_some_and(|witness| witness.index == index)
+            {
                 let witness = witnesses.next().expect("witness present at this index");
                 if line.len() == witness.bytes
                     && ring::digest::digest(&ring::digest::SHA256, line).as_ref()

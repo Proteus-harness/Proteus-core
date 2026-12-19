@@ -26,3 +26,9 @@ mod tests;
 mod hooks_tests;
 
 pub(crate) use crate::core::session_store::remote::snapshot::is_display_kind;
+
+// No previous prefix can be extended across either of these acknowledged
+// mutations. Other shapes still require the full append-proof checks.
+pub(crate) fn history_requires_full_display(mutation: &HistoryMutated) -> bool {
+    mutation.compaction.is_some() || mutation.mutation == HistoryMutationKind::Replace
+}

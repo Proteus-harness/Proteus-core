@@ -177,10 +177,7 @@ impl Bridge {
 
     /// A terminal location is a selector over Core's own catalog. It must not
     /// provide an arbitrary directory for session creation or file access.
-    async fn workspace(
-        &self,
-        directory: Option<&str>,
-    ) -> Result<(PathBuf, Option<CatalogScope>)> {
+    async fn workspace(&self, directory: Option<&str>) -> Result<(PathBuf, Option<CatalogScope>)> {
         let Some(directory) = directory.filter(|s| !s.is_empty()) else {
             return Ok((self.root.clone(), None));
         };
@@ -427,6 +424,25 @@ impl Bridge {
         Ok(session_page(list, qs))
     }
 
+    pub(crate) async fn archive_hints(&self) -> Vec<Bytes> {
+        let watching: Vec<_> = self
+            .registry
+            .lock()
+            .await
+            .chats
+            .values()
+            .filter(|chat| chat.watching())
+            .cloned()
+            .collect();
+        let mut hints = Vec::new();
+        for chat in watching {
+            if let Some(hint) = chat.archive_hint().await {
+                hints.push(hint);
+            }
+        }
+        hints
+    }
+
     async fn all(&self) -> Vec<Arc<Chat>> {
         self.registry.lock().await.chats.values().cloned().collect()
     }
@@ -458,7 +474,8 @@ impl Bridge {
                 json!({"directory":workspace,"project":{"id":stable("project",&workspace.to_string_lossy()),"directory":workspace,"canonical":workspace}})
             }
             ("GET", ["project"]) => {
-                self.refresh_for_request(CatalogScope::Global, refreshed).await?;
+                self.refresh_for_request(CatalogScope::Global, refreshed)
+                    .await?;
                 // Borrow project IDs and paths until duplicate chats have
                 // collapsed to a single project, preserving the last row.
                 let chats = self.all().await;
@@ -502,11 +519,17 @@ impl Bridge {
                         .command(&self.initial, &StdioRequest::CommandCatalog { id: None })
                         .await?,
                 )?;
-                local(Value::Array(commands.into_iter().map(|c| {
-                    let mut card = json!({"name":c.name.trim_start_matches('/'),"description":null});
-                    card["description"] = Value::String(c.description);
-                    card
-                }).collect()))
+                local(Value::Array(
+                    commands
+                        .into_iter()
+                        .map(|c| {
+                            let mut card =
+                                json!({"name":c.name.trim_start_matches('/'),"description":null});
+                            card["description"] = Value::String(c.description);
+                            card
+                        })
+                        .collect(),
+                ))
             }
             (
                 "GET",
@@ -675,7 +698,11 @@ mod tests {
                     let mut first = String::new();
                     socket.read_line(&mut first).await.unwrap();
                     let url = first.split_whitespace().nth(1).unwrap();
-                    let matches = if path.ends_with('?') { url.starts_with(path) } else { url == path };
+                    let matches = if path.ends_with('?') {
+                        url.starts_with(path)
+                    } else {
+                        url == path
+                    };
                     assert!(matches, "expected {path}, got {first}");
                     loop {
                         let mut line = String::new();
@@ -683,13 +710,21 @@ mod tests {
                             break;
                         }
                     }
-                    let reply = if path.ends_with('?') { json!([]) } else { json!([&foreign]) };
+                    let reply = if path.ends_with('?') {
+                        json!([])
+                    } else {
+                        json!([&foreign])
+                    };
                     let reply = reply.to_string();
                     let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}",
                         reply.len()
                     );
-                    socket.get_mut().write_all(response.as_bytes()).await.unwrap();
+                    socket
+                        .get_mut()
+                        .write_all(response.as_bytes())
+                        .await
+                        .unwrap();
                 }
             });
             timeout(Duration::from_secs(5), async {
@@ -707,15 +742,33 @@ mod tests {
                 if endpoint == "project" {
                     assert_eq!(first.as_array().unwrap().len(), 2);
                 } else {
-                    let size = if filter.ends_with("fixture-root") { 0 } else { 1 };
+                    let size = if filter.ends_with("fixture-root") {
+                        0
+                    } else {
+                        1
+                    };
                     assert_eq!(first["data"].as_array().unwrap().len(), size);
                 }
                 let projects = bridge
-                    .route("GET", "project", "location[directory]=/fixture-foreign", Value::Null, address)
-                    .await.unwrap().unwrap();
+                    .route(
+                        "GET",
+                        "project",
+                        "location[directory]=/fixture-foreign",
+                        Value::Null,
+                        address,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(projects.as_array().unwrap().len(), 2);
                 let denied = bridge
-                    .route("GET", "session", "location[directory]=/not-in-catalog", Value::Null, address)
+                    .route(
+                        "GET",
+                        "session",
+                        "location[directory]=/not-in-catalog",
+                        Value::Null,
+                        address,
+                    )
                     .await;
                 assert!(denied.is_err());
                 task.await.unwrap();
@@ -723,6 +776,110 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn late_subscriber_receives_the_same_archive_hint_without_a_new_core_read() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use proteus_contracts::app_protocol::{
+            AppServerEvent, AppSessionSnapshot, AppTranscriptCursor, StdioOutput,
+        };
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+            net::{TcpListener, TcpStream},
+            sync::oneshot,
+            time::{Duration, timeout},
+        };
+
+        timeout(Duration::from_secs(5), async {
+            let core = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = core.local_addr().unwrap();
+            let aliases = tempfile::tempdir().unwrap();
+            let bridge = Arc::new(Bridge {
+                root: "/fixture-root".into(),
+                resume: None,
+                events: broadcast::channel(4).0,
+                stream_id: "fixture".into(),
+                project: "fixture-root".into(),
+                api: Client::new(address, "test".into()),
+                initial: "/fixture-chat".into(),
+                config: Arc::new(ConfigSummary::default()),
+                models: OnceCell::new(),
+                aliases: Aliases(aliases.path().into()),
+                registry: Mutex::new(Registry {
+                    unused: false,
+                    chats: HashMap::new(),
+                    paths: HashMap::new(),
+                }),
+                children: Default::default(),
+            });
+            let chat = {
+                let mut registry = bridge.registry.lock().await;
+                bridge.register(&mut registry,"ses_fixture".into(),bridge.initial.clone(),&bridge.root,None,true);
+                registry.chats.get("ses_fixture").unwrap().clone()
+            };
+            let (go, gate) = oneshot::channel();
+            let publish = |seq, history| format!("data: {}\n\n", serde_json::to_string(&StdioOutput::Event {
+                event: Box::new(AppServerEvent::SessionSnapshot { snapshot:Box::new(AppSessionSnapshot {
+                    session_id: "00000000-0000-0000-0000-000000000102".parse().unwrap(),
+                    stream_id: "one-watch".into(),
+                    seq, root_thread_id:None, transcript:vec![], history, execution:Default::default(),
+                })}),
+            }).unwrap());
+            let send = tokio::spawn(async move {
+                for (endpoint, config) in [("/config/local", true), ("/events", false)] {
+                    let (tcp, _) = core.accept().await.unwrap();
+                    let mut reader = BufReader::new(tcp);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    assert!(line.split_whitespace().nth(1).unwrap().starts_with(endpoint), "{line}");
+                    loop {
+                        line.clear();
+                        assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                        if line == "\r\n" { break; }
+                    }
+                    let mut tcp = reader.into_inner();
+                    if config {
+                        let body = serde_json::to_string(&ConfigSummary::default()).unwrap();
+                        tcp.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+                    } else {
+                        tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await.unwrap();
+                        tcp.write_all(publish(1, None).as_bytes()).await.unwrap();
+                        gate.await.unwrap();
+                        tcp.write_all(publish(2, Some(AppTranscriptCursor {
+                            revision:"confirmed".into(),before:25,base:None,
+                        })).as_bytes()).await.unwrap();
+                        let shutdown = serde_json::to_string(&StdioOutput::Event{event:Box::new(AppServerEvent::Shutdown)}).unwrap();
+                        tcp.write_all(format!("data: {shutdown}\n\n").as_bytes()).await.unwrap();
+                        break;
+                    }
+                }
+            });
+            chat.ready().await.unwrap();
+            assert!(bridge.archive_hints().await.is_empty());
+            go.send(()).unwrap();
+            let retained = loop {
+                if let Some(frame) = bridge.archive_hints().await.pop() { break frame; }
+                tokio::task::yield_now().await;
+            };
+            assert_eq!(bridge.events.receiver_count(),0);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let here = listener.local_addr().unwrap();
+            let adapter = tokio::spawn(crate::api::serve(listener,bridge.clone(),"test".into()));
+            let mut client = TcpStream::connect(here).await.unwrap();
+            let basic = STANDARD.encode("opencode:test");
+            client.write_all(format!("GET /api/event HTTP/1.1\r\nHost: {here}\r\nAuthorization: Basic {basic}\r\n\r\n").as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            let mut block = [0u8;4096];
+            while !response.windows(retained.len()).any(|bytes| bytes==retained.as_ref()) {
+                let n = client.read(&mut block).await.unwrap();
+                assert!(n > 0 && response.len() < 16384);
+                response.extend_from_slice(&block[..n]);
+            }
+            assert!(String::from_utf8_lossy(&response).contains("\"server.connected\""));
+            adapter.abort();
+            send.await.unwrap();
+        }).await.unwrap();
     }
 
     #[test]

@@ -19,7 +19,7 @@ use proteus_contracts::{
     app_protocol::{
         AppRunStatus, AppServerEvent, AppSessionSummary, StdioRequest, config::ConfigSummary,
     },
-    domain::{Event, MessageId},
+    domain::{Event, MessageId, SessionId},
 };
 use serde_json::{Value, json};
 use std::{
@@ -34,6 +34,7 @@ use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard, OnceCell, oneshot};
 struct State {
     config: Arc<ConfigSummary>,
     transcript: Transcript,
+    archive_ready: Option<(SessionId, bytes::Bytes)>,
     pending: Pending,
     live: Live,
     title: Option<String>,
@@ -74,6 +75,7 @@ impl ChatState {
                     answer: None,
                     advance: false,
                     transcript: Transcript::default(),
+                    archive_ready: None,
                     pending: Pending::default(),
                     live: Live::default(),
                     submitted: VecDeque::new(),
@@ -174,7 +176,25 @@ impl State {
                 {
                     self.name(out, &first.text);
                 }
-                self.transcript.replace(*snapshot);
+                let session = snapshot.session_id;
+                if self.transcript.replace(*snapshot) {
+                    // Private to the embedded pair. A normal V2 client ignores
+                    // the unknown hint, and the page endpoint still owns reads.
+                    let frame = out.frame("proteus.history.archive_ready", json!({}));
+                    self.archive_ready = Some((session, frame.clone()));
+                    let _ = out.tx.send(frame);
+                } else if self
+                    .transcript
+                    .cursor
+                    .as_ref()
+                    .is_none_or(|c| c.before == 0)
+                    || self
+                        .archive_ready
+                        .as_ref()
+                        .is_some_and(|(owner, _)| *owner != session)
+                {
+                    self.archive_ready = None;
+                }
             }
             UserMessageSubmitted { text, images } => {
                 self.user(out, &text, None);
@@ -428,6 +448,19 @@ impl Chat {
         }
     }
 
+    pub(crate) fn watching(&self) -> bool {
+        self.watching.get().is_some()
+    }
+
+    /// Close the gap between the first HEAD read and /event subscription.
+    /// Retain only the hint, never a history page or an archive grant.
+    pub(crate) async fn archive_hint(&self) -> Option<bytes::Bytes> {
+        match &*self.state.0.lock().await {
+            StateSlot::Seed { .. } => None,
+            StateSlot::Live(state) => state.archive_ready.as_ref().map(|(_, hint)| hint.clone()),
+        }
+    }
+
     pub async fn running(&self) -> bool {
         matches!(&*self.state.0.lock().await, StateSlot::Live(state) if state.active.is_some())
     }
@@ -439,33 +472,42 @@ impl Chat {
     }
     async fn page(&self, qs: &str, limit: usize) -> Result<Value> {
         // Snapshot only this window and release the session before HTTP.
-        let (window, model, idle, revision, mut rows) = {
-            let state = self.state.lock().await;
-            let source = &state.transcript;
+        let (scope, window, model, idle, revision, rows) = {
+            let mut state = self.state.lock().await;
+            let source = &mut state.transcript;
             let cursor = source.cursor.as_ref();
             let base = cursor.map_or(0, |c| c.before);
-            let window = history::Window::new(qs, base + source.rows.len(), limit)?;
+            let scope = source.cursor_scope;
+            let window = history::Window::new_scoped(qs, base + source.rows.len(), limit, scope)?;
             let revision = cursor
                 .filter(|_| window.start < base)
                 .map(|c| c.revision.clone());
             let rows = source.rows[window.resident(base)].to_vec();
-            let model = catalog::selection(&state.config);
             let idle = source.activity.is_none();
-            (window, model, idle, revision, rows)
+            source.own_page(window.total);
+            let model = catalog::selection(&state.config);
+            (scope, window, model, idle, revision, rows)
         };
-        if let Some(revision) = revision {
-            rows = window
+        let rows = if let Some(revision) = revision {
+            let archived = window
                 .load_older(&self.api, &self.dir, &revision, rows)
-                .await?;
-        }
-        Ok(history::page(
+                .await;
+            // A coordinate change can also invalidate a failed archive read.
+            scope.require(self.state.lock().await.transcript.cursor_scope)?;
+            archived?
+        } else {
+            rows
+        };
+        let page = history::page(
             &self.output.id,
             rows,
             &model,
             window,
             idle,
             &self.output.children,
-        ))
+        );
+        scope.require(self.state.lock().await.transcript.cursor_scope)?;
+        Ok(page)
     }
     pub async fn export(&self) -> Result<Value> {
         let mut page = self.page("order=asc", usize::MAX).await?;

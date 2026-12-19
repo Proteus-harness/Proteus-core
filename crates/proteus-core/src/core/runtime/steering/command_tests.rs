@@ -79,19 +79,16 @@ async fn queue_edit_validates_size_without_changing_order_or_budget_on_failure()
     assert!(queue.state.lock().unwrap().queued[1].message.parts.iter().any(|part| matches!(&part.payload, crate::model_standard::ContentPart::Image { image: kept } if kept == &image)));
     assert_eq!(queue.state.lock().unwrap().queued_bytes, 11);
     assert_eq!(queue.queued_count.load(Ordering::Acquire), 2);
-    let delivered = queue
-        .take_for_steering(first.active_turn_id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(delivered.message.id, first.message_id);
-    assert_eq!(delivered.text.as_str(), "short");
-    assert_eq!(queue.state.lock().unwrap().queued_bytes, "longer".len());
-    assert_eq!(queue.queued_count.load(Ordering::Acquire), 1);
+    let delivered = queue.take_for_steering(first.active_turn_id).unwrap();
+    assert_eq!(delivered.len(), 2);
+    assert_eq!(delivered[0].message.id, first.message_id);
+    assert_eq!(delivered[0].text.as_str(), "short");
+    assert_eq!(delivered[1].message.id, third.message_id);
+    assert_eq!(delivered[1].text.as_str(), "longer");
+    assert_eq!(queue.state.lock().unwrap().queued_bytes, 0);
+    assert_eq!(queue.queued_count.load(Ordering::Acquire), 0);
     assert_eq!(snapshots.borrow().revision, 7);
-    assert_eq!(
-        snapshots.borrow().rows,
-        vec![(third.message_id, Arc::new("longer".into()), 1)]
-    );
+    assert!(snapshots.borrow().rows.is_empty());
     assert!(queue.update_pending(first.message_id, None).is_err());
     assert!(
         queue
@@ -181,7 +178,7 @@ async fn retained_attachment_requires_explicit_resend_and_survives_an_interrupte
         queue
             .take_for_steering(unrelated.turn_id)
             .unwrap()
-            .is_none()
+            .is_empty()
     );
     assert!(
         queue

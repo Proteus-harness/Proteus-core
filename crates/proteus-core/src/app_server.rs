@@ -416,13 +416,18 @@ impl AppServerHandle {
         Ok(resident(parts))
     }
 
-    async fn wait_for_display_refresh(&self) -> Result<()> {
-        if let Some(mut refresh) = self.display_refresh.clone()
-            && let Some(Err(error)) = refresh.wait_for(Option::is_some).await?.as_ref()
-        {
-            anyhow::bail!("{error}");
+    async fn wait_for_display_refresh(
+        &self,
+    ) -> Result<Option<crate::core::session_read_cache::SourceFingerprint>> {
+        let Some(mut refresh) = self.display_refresh.clone() else {
+            return Ok(None);
+        };
+        let ready = refresh.wait_for(Option::is_some).await?;
+        match ready.as_ref() {
+            Some(Ok(receipt)) => Ok(receipt.clone()),
+            Some(Err(error)) => anyhow::bail!("{error}"),
+            None => Ok(None),
         }
-        Ok(())
     }
 
     pub(in crate::app_server) async fn transcript_summary(
@@ -537,7 +542,10 @@ pub struct AgentAppServer;
 type ResumePreview = Box<dyn FnOnce(&Path, AppTranscriptPage) -> AppTranscriptPage + Send>;
 
 enum ResumeSource {
-    Path { dir: PathBuf, provisional_tail: bool },
+    Path {
+        dir: PathBuf,
+        provisional_tail: bool,
+    },
     GatedHttpStore(crate::core::SessionStore),
 }
 
@@ -737,12 +745,14 @@ impl AgentAppServer {
             ResumeSource::GatedHttpStore(store) => {
                 crate::core::PreparedSession::from_store_for_http(store)
             }
-            ResumeSource::Path { dir, provisional_tail: true } => {
-                crate::core::PreparedSession::from_dir_for_http(selected, dir)
-            }
-            ResumeSource::Path { dir, provisional_tail: false } => {
-                crate::core::PreparedSession::from_dir(selected, dir)
-            }
+            ResumeSource::Path {
+                dir,
+                provisional_tail: true,
+            } => crate::core::PreparedSession::from_dir_for_http(selected, dir),
+            ResumeSource::Path {
+                dir,
+                provisional_tail: false,
+            } => crate::core::PreparedSession::from_dir(selected, dir),
         })
         .await
         .map_err(|error| anyhow!("session restore task failed: {error}"))??;

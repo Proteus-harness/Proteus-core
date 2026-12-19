@@ -10,13 +10,19 @@ use proteus_contracts::{
     storage::journal::{HistoryMutated, HistoryMutationKind, JournalEntry, JournalRecord},
 };
 use proteus_module_protocol::v1::ComponentFailure;
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
-use crate::process_adapters::{ProcessInvocationError, ProcessInvocationFailure};
+use crate::{
+    core::history_requires_full_display,
+    process_adapters::{ProcessInvocationError, ProcessInvocationFailure},
+};
 
 use super::{
-    snapshot::{DisplayRecordWriter, is_display_kind},
-    view::CommittedDisplay,
+    snapshot::{DisplayRecordWriter, DisplayRecords, is_display_kind},
+    view::{CommittedDisplay, SealedDisplayCapture},
 };
 
 #[cfg(test)]
@@ -58,6 +64,7 @@ pub(super) struct RemoteWriter {
     revision: StorageRevision,
     retired: bool,
     display_capture: Option<DisplayCapture>,
+    display_writer_live: Arc<AtomicBool>,
     draft_metadata: Option<HashMap<String, DraftMetadata>>,
     promoted_etags: HashMap<String, (String, String)>,
 }
@@ -65,6 +72,7 @@ pub(super) struct RemoteWriter {
 // A newly opened read handle and a live runtime can address the same session.
 pub(super) struct SessionHandles {
     writer: Arc<tokio::sync::Mutex<RemoteWriter>>,
+    display_writer_live: Arc<AtomicBool>,
     pub(super) publishing: std::sync::Mutex<Option<Arc<view::PublishingTranscript>>>,
     // No result lives here. Only competing cold HTTP display repairs use this lock.
     #[cfg(unix)]
@@ -91,11 +99,10 @@ pub(super) fn shared_handles(
         return writer;
     }
     writers.retain(|_, writer| writer.strong_count() != 0);
+    let writer = RemoteWriter::new(service.clone(), session.clone());
     let writer = Arc::new(SessionHandles {
-        writer: Arc::new(tokio::sync::Mutex::new(RemoteWriter::new(
-            service.clone(),
-            session.clone(),
-        ))),
+        display_writer_live: writer.display_writer_live.clone(),
+        writer: Arc::new(tokio::sync::Mutex::new(writer)),
         publishing: Default::default(),
         #[cfg(unix)]
         display_repair: Default::default(),
@@ -116,9 +123,26 @@ impl RemoteWriter {
             revision: StorageRevision::default(),
             retired: false,
             display_capture: None,
+            display_writer_live: Arc::new(AtomicBool::new(false)),
             draft_metadata: None,
             promoted_etags: HashMap::new(),
         }
+    }
+
+    fn begin_live_display_capture(&mut self, capture: DisplayCapture) {
+        debug_assert!(self.lease.is_some() && self.display_capture.is_none());
+        self.display_capture = Some(capture);
+        self.display_writer_live.store(true, Ordering::Release);
+    }
+
+    fn take_display_capture(&mut self) -> Option<DisplayCapture> {
+        self.display_writer_live.store(false, Ordering::Release);
+        self.display_capture.take()
+    }
+
+    fn clear_lease(&mut self) {
+        self.take_display_capture();
+        self.lease = None;
     }
 
     async fn acquire(&mut self) -> Result<StorageWriterLease> {
@@ -163,7 +187,7 @@ impl RemoteWriter {
     }
 
     async fn acquire_lease(&mut self) -> Result<StorageWriterLease> {
-        self.display_capture = None;
+        self.take_display_capture();
         match self
             .service
             .execute(Request::AcquireWriter {
@@ -201,12 +225,44 @@ impl RemoteWriter {
         let lease = self.acquire().await?;
         match self.service.execute(request(lease)).await {
             Err(error) if lease_lost(&error) => {
-                self.lease = None;
+                self.clear_lease();
                 let lease = self.acquire().await?;
                 self.service.execute(request(lease)).await
             }
             result => result,
         }
+    }
+
+    fn seal_display_records(
+        &mut self,
+    ) -> Option<(StorageSnapshot, StorageWriterLease, DisplayRecords)> {
+        let capture = self.take_display_capture()?;
+        if self.revision == capture.start.revision {
+            return None;
+        }
+        let lease = self.lease.clone()?;
+        // A vetoed or failed stage cannot publish an append.
+        Some((capture.start, lease, capture.records.finish()?))
+    }
+
+    async fn read_committed_display(
+        &self,
+        start: StorageSnapshot,
+        lease: StorageWriterLease,
+        records: DisplayRecords,
+    ) -> Option<CommittedDisplay> {
+        let Response::Resumed { state } =
+            self.service.execute(Request::Resume { lease }).await.ok()?
+        else {
+            return None;
+        };
+        let end = self.display_source().await?;
+        Some(CommittedDisplay {
+            start,
+            end,
+            state,
+            records,
+        })
     }
 
     async fn display_source(&self) -> Option<StorageSnapshot> {
@@ -243,9 +299,10 @@ impl RemoteWriter {
                 Ok(_) => bail!("storage returned an unexpected commit response"),
                 Err(error) => error,
             };
-            self.display_capture = None;
             if lease_lost(&original) {
-                self.lease = None;
+                self.clear_lease();
+            } else {
+                self.take_display_capture();
             }
             let (detail, retry) = if can_retry && invalid_writer_lease(&original) {
                 // The storage writer rejects a stale token before appending.
@@ -338,7 +395,14 @@ impl RemoteWriter {
         if let Some(capture) = &mut self.display_capture
             && is_display_kind(kind)
         {
-            capture.records.push(&ack.record);
+            if let JournalEntry::HistoryMutated(mutation) = &ack.record.entry
+                && history_requires_full_display(mutation)
+            {
+                // Retain capture ownership for readers, not the unpublishable stage.
+                capture.records.discard();
+            } else {
+                capture.records.push(&ack.record);
+            }
         }
         if matches!(
             &ack.record.entry,
@@ -352,6 +416,7 @@ impl RemoteWriter {
 
 impl Drop for RemoteWriter {
     fn drop(&mut self) {
+        self.take_display_capture();
         let Some(lease) = self.lease.take() else {
             return;
         };
@@ -384,10 +449,9 @@ impl RemoteSessionStore {
     // A running turn already has a current usage projection. Its published
     // display page is generally one or more commits behind.
     pub(crate) fn has_live_display_writer(&self) -> bool {
-        self.handles
-            .writer
-            .try_lock()
-            .is_ok_and(|writer| writer.display_capture.is_some() && writer.lease.is_some())
+        // The writer alone publishes its capture transitions. A busy mutex
+        // neither proves a live capture nor makes an existing one disappear.
+        self.handles.display_writer_live.load(Ordering::Acquire)
     }
 
     pub(super) fn read_current_usage_blocking(
@@ -430,12 +494,12 @@ impl RemoteSessionStore {
 
     pub(crate) async fn begin_display_capture(&self) -> Option<view::RemoteCacheSource> {
         let mut writer = self.handles.writer.lock().await;
-        writer.display_capture = None;
+        writer.take_display_capture();
         if writer.lease.is_some()
             && let Some(records) = DisplayRecordWriter::new()
             && let Some(start) = writer.display_source().await
         {
-            writer.display_capture = Some(DisplayCapture {
+            writer.begin_live_display_capture(DisplayCapture {
                 start: start.clone(),
                 records,
             });
@@ -446,29 +510,42 @@ impl RemoteSessionStore {
 
     pub(crate) async fn finish_display_capture(&self) -> Option<CommittedDisplay> {
         let mut writer = self.handles.writer.lock().await;
-        let capture = writer.display_capture.take()?;
-        if writer.revision == capture.start.revision {
-            return None;
-        }
-        let lease = writer.lease.clone()?;
-        // A refused or unflushable stage cannot publish a display. Do not
-        // fetch the full resume state just to discard it in that case.
-        let records = capture.records.finish()?;
-        let Response::Resumed { state } = writer
-            .service
-            .execute(Request::Resume { lease })
-            .await
-            .ok()?
-        else {
-            return None;
-        };
+        let (start, lease, records) = writer.seal_display_records()?;
+        writer.read_committed_display(start, lease, records).await
+    }
+
+    pub(crate) async fn defer_display_capture(&self) -> Option<SealedDisplayCapture> {
+        let mut writer = self.handles.writer.lock().await;
+        let (start, lease, records) = writer.seal_display_records()?;
         let end = writer.display_source().await?;
-        Some(CommittedDisplay {
-            start: capture.start,
+        Some(SealedDisplayCapture {
+            start,
             end,
-            state,
+            lease,
             records,
         })
+    }
+
+    pub(crate) async fn hydrate_display_capture(
+        &self,
+        sealed: SealedDisplayCapture,
+    ) -> Option<CommittedDisplay> {
+        let SealedDisplayCapture {
+            start,
+            end,
+            lease,
+            records,
+        } = sealed;
+        let writer = self.handles.writer.try_lock().ok()?;
+        if writer.lease.as_ref() != Some(&lease) || writer.revision != end.revision {
+            return None;
+        }
+        let ready = writer.read_committed_display(start, lease, records).await?;
+        // The handle is disposable. The sealed content identity is not.
+        let expected = view::RemoteCacheSource { snapshot: end };
+        (expected.matches_snapshot_source(&ready.end)
+            && ready.state.conversation.revision == ready.end.revision)
+            .then_some(ready)
     }
 
     pub async fn append_journal_entry(
@@ -852,6 +929,7 @@ impl RemoteSessionStore {
                     "session has an active local writer"
                 );
                 if writer.lease.is_none() && writer.draft_metadata.take().is_some() {
+                    writer.take_display_capture();
                     writer.retired = true;
                     return Ok(());
                 }
@@ -865,7 +943,7 @@ impl RemoteSessionStore {
                     .await?
                 {
                     Response::Done => {
-                        writer.lease = None;
+                        writer.clear_lease();
                         writer.retired = true;
                         super::catalog::notify_update();
                         Ok(())

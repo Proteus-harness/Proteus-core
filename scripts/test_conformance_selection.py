@@ -3,8 +3,10 @@ import json
 import sys
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import build_module
 import test as runner
@@ -14,6 +16,55 @@ STORAGE = str(Path("/fixture/session-storage").resolve())
 
 
 class ConformanceSelection(unittest.TestCase):
+    def test_cargo_checker_receipt_requires_one_normal_executable_and_success(self):
+        with TemporaryDirectory() as directory:
+            cwd = Path(directory)
+            manifest = cwd / "expected/Cargo.toml"
+            executable = cwd / "not-a-target-layout/checker"
+            executable.parent.mkdir()
+            executable.touch()
+            executable.chmod(0o700)
+            artifact = {"reason": "compiler-artifact", "manifest_path": "expected/Cargo.toml",
+                        "target": {"name": "checker", "kind": ["bin"]}, "profile": {"test": False},
+                        "executable": "not-a-target-layout/checker"}
+            finished = {"reason": "build-finished", "success": True}
+            other = dict(artifact, manifest_path="other/Cargo.toml")
+            harness = dict(artifact, profile={"test": True})
+
+            def run(*events, code=0):
+                child = MagicMock()
+                child.__enter__.return_value = SimpleNamespace(returncode=code, stdout=[
+                    event if isinstance(event, str) else json.dumps(event) for event in events])
+                with patch.object(build_module.subprocess, "Popen", return_value=child) as popen:
+                    result = build_module.build_binary(cwd, "sdk", "checker", [], manifest)
+                    popen.assert_called_once_with(
+                        ["cargo", "build", "--locked", "-p", "sdk", "--bin", "checker",
+                         "--message-format=json-render-diagnostics"],
+                        cwd=cwd, env=None, stdout=runner.subprocess.PIPE, encoding="utf-8")
+                    return result
+
+            self.assertEqual(run(other, harness, artifact, finished), str(executable))
+            for events in ((artifact,), (artifact, finished, finished),
+                           (artifact, dict(finished, success=False)), (artifact, dict(finished, success=1)),
+                           (artifact, artifact, finished), (finished, artifact), (other, finished),
+                           (harness, finished), (artifact, dict(artifact, manifest_path=None), finished),
+                           (artifact, dict(artifact, profile={"test": 0}), finished),
+                           (artifact, dict(artifact, profile={}), finished),
+                           (artifact, dict(artifact, executable=None), finished),
+                           (artifact, {"reason": "compiler-message", "message": []}, finished),
+                           (artifact, "broken JSON", finished), (artifact, [], finished)):
+                with self.subTest(events=events), self.assertRaisesRegex(SystemExit, "successful build"):
+                    run(*events)
+            with self.assertRaises(SystemExit) as failed:
+                run("broken JSON", code=101)
+            self.assertEqual(failed.exception.code, 101)
+            executable.chmod(0o600)
+            with self.assertRaisesRegex(SystemExit, "successful build"):
+                run(artifact, finished)
+            executable.unlink()
+            with self.assertRaisesRegex(SystemExit, "successful build"):
+                run(artifact, finished)
+
     def test_sdk_smoke_uses_both_emitted_paths_without_resolving_modules(self):
         env = {"CARGO_TARGET_DIR": "custom cache"}
         with (patch.object(runner, "test_env", return_value=env),

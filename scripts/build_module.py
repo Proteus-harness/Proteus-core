@@ -2,6 +2,7 @@
 """Build Core and SDK binaries, a process fixture or the production Modules bundle."""
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -30,30 +31,56 @@ def build_binary(cwd, package, binary, flags, manifest, *, env=None):
     """Resolve one normal executable from this Cargo invocation, not a target layout."""
     command = ["cargo", "build", "--locked", *flags, "-p", package, "--bin", binary,
                "--message-format=json-render-diagnostics"]
-    outputs, finished = [], []
+    outputs, finished, invalid = [], [], False
     with subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE, encoding="utf-8") as child:
         for line in child.stdout:
-            message = json.loads(line)
+            try:
+                message = json.loads(line)
+            except ValueError:
+                invalid = True
+                continue
+            if not isinstance(message, dict):
+                invalid = True
+                continue
             reason = message.get("reason")
             if reason == "compiler-message":
-                print(message["message"].get("rendered", ""), end="", file=sys.stderr)
+                diagnostic = message.get("message")
+                if not isinstance(diagnostic, dict):
+                    invalid = True
+                    continue
+                rendered = diagnostic.get("rendered")
+                if isinstance(rendered, str):
+                    print(rendered, end="", file=sys.stderr)
+                elif rendered is not None:
+                    invalid = True
             elif reason == "build-finished":
                 finished.append(message.get("success"))
             elif reason == "compiler-artifact":
-                target = message["target"]
-                if (target["name"] != binary or target["kind"] != ["bin"]
-                        or message["profile"].get("test") is not False):
+                target, profile = message.get("target"), message.get("profile")
+                if not isinstance(target, dict) or not isinstance(profile, dict):
+                    invalid = True
                     continue
-                if manifest is not None and (cwd / message["manifest_path"]).resolve() != manifest:
+                if target.get("name") != binary or target.get("kind") != ["bin"]:
+                    continue
+                if manifest is not None:
+                    emitted_manifest = message.get("manifest_path")
+                    if not isinstance(emitted_manifest, str) or not emitted_manifest:
+                        invalid = True
+                        continue
+                    if (cwd / emitted_manifest).resolve() != manifest:
+                        continue
+                if profile.get("test") is True:
                     continue
                 executable = message.get("executable")
-                if not isinstance(executable, str) or not executable:
-                    raise SystemExit(f"Cargo did not report an executable path for {binary}")
-                outputs.append(cwd / executable)
+                if (finished or profile.get("test") is not False
+                        or not isinstance(executable, str) or not executable):
+                    invalid = True
+                    continue
+                outputs.append((cwd / executable).resolve())
     if child.returncode:
         raise SystemExit(child.returncode)
-    if (len(finished) != 1 or finished[0] is not True
-            or len(outputs) != 1 or not outputs[0].is_file()):
+    if (invalid or len(finished) != 1 or finished[0] is not True
+            or len(outputs) != 1 or not outputs[0].is_file() or not os.access(outputs[0], os.X_OK)):
         raise SystemExit(f"Cargo did not report a successful build with one existing {binary} executable")
     return str(outputs[0])
 

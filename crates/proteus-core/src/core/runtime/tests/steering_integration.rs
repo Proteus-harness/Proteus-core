@@ -175,7 +175,7 @@ impl Workflow for TwoRoundSteeringWorkflow {
 
         self.first_response_received.notify_one();
         self.continue_second_request.notified().await;
-        assert_eq!(ctx.queued_user_messages(), 1);
+        assert!(ctx.queued_user_messages() > 0);
 
         let mut second_messages = history;
         second_messages.extend(first.messages.iter().cloned());
@@ -296,7 +296,7 @@ impl Workflow for BlockingFollowupWorkflow {
 }
 
 #[tokio::test]
-async fn queued_message_is_delivered_before_model_call_after_tool_boundary() {
+async fn queued_messages_share_the_next_model_call_after_tool_boundary() {
     let cwd = tempfile::tempdir().expect("temp dir");
     let event_sink = Arc::new(RuntimeEventSink::default());
     let runtime = Arc::new(
@@ -397,6 +397,13 @@ async fn queued_message_is_delivered_before_model_call_after_tool_boundary() {
         runtime.queued_user_messages().await,
         vec![(receipt.message_id, "steer now".into())]
     );
+    let UserMessageReservation::Queued(extra) = runtime
+        .reserve_user_message("second supplement".into())
+        .await
+        .unwrap()
+    else {
+        panic!("expected a second queued input");
+    };
     workflow.continue_second_request.notify_one();
 
     let output = running.await.expect("join").expect("turn output");
@@ -409,11 +416,17 @@ async fn queued_message_is_delivered_before_model_call_after_tool_boundary() {
             .iter()
             .map(message_text_for_test)
             .collect::<Vec<_>>();
-        assert_eq!(second_text.last().map(String::as_str), Some("steer now"));
+        assert_eq!(
+            &second_text[second_text.len() - 2..],
+            ["steer now", "second supplement"]
+        );
+        assert_eq!(requests[1].messages.last().unwrap().id, extra.message_id);
         assert_eq!(
             requests[1]
                 .messages
-                .last()
+                .iter()
+                .rev()
+                .nth(1)
                 .unwrap()
                 .image_refs()
                 .collect::<Vec<_>>(),
@@ -432,11 +445,14 @@ async fn queued_message_is_delivered_before_model_call_after_tool_boundary() {
             &MessageRole::Assistant,
             &MessageRole::Tool,
             &MessageRole::User,
+            &MessageRole::User,
             &MessageRole::Assistant,
         ]
     );
     assert_eq!(message_text_for_test(&history[3]), "steer now");
     assert_eq!(history[3].id, receipt.message_id);
+    assert_eq!(history[4].id, extra.message_id);
+    assert!(runtime.queued_user_messages().await.is_empty());
     assert!(
         runtime
             .edit_queued_user_message(receipt.message_id, "too late".into())
@@ -474,6 +490,18 @@ async fn queued_message_is_delivered_before_model_call_after_tool_boundary() {
     };
     assert_eq!(images, &vec![queued_image]);
     assert!(queued.seq < delivered.seq);
+    let batch = events
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::SteeringDelivered {
+                message_id,
+                queued_count,
+                ..
+            } => Some((*message_id, *queued_count)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(batch, [(receipt.message_id, 0), (extra.message_id, 0)]);
     assert!(events.iter().any(|event| matches!(&event.event, Event::SteeringEdited { message_id, text, .. } if *message_id == receipt.message_id && text == "steer now")));
     assert!(events.iter().any(|event| matches!(&event.event, Event::SteeringRemoved { message_id, .. } if *message_id == removed.message_id)));
 }
@@ -531,6 +559,10 @@ async fn delivered_message_and_completed_work_survive_model_failure_in_history_a
             .expect("queue steering"),
         UserMessageReservation::Queued(_)
     ));
+    runtime
+        .reserve_user_message("keep this too".into())
+        .await
+        .unwrap();
     workflow.continue_second_request.notify_one();
 
     let error = running
@@ -548,11 +580,13 @@ async fn delivered_message_and_completed_work_survive_model_failure_in_history_a
             MessageRole::User,
             MessageRole::Assistant,
             MessageRole::Tool,
+            MessageRole::User,
             MessageRole::User
         ]
     );
     assert_eq!(message_text_for_test(&history[0]), "initial");
     assert_eq!(message_text_for_test(&history[3]), "keep this instruction");
+    assert_eq!(message_text_for_test(&history[4]), "keep this too");
     let stored = runtime
         .session
         .session_store
