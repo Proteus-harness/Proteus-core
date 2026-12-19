@@ -688,6 +688,40 @@ fn named_read_reuses_only_a_revision_verified_against_the_header() {
 }
 
 #[test]
+fn evicted_named_header_uses_only_an_identical_head_without_replay() {
+    let (backend, store) = Backend::store();
+    backend.append(121);
+    store.project_read_model(full).unwrap();
+    let revision = cache::header(&store).unwrap().source.revision().unwrap();
+    let page = store
+        .saved_transcript_page(Some(50), Some(&revision))
+        .unwrap();
+    let reads = {
+        let mut state = backend.0.lock().unwrap();
+        state
+            .cache
+            .remove(&format!("display-revision-{revision}"))
+            .unwrap();
+        state.record_reads
+    };
+    let recovered = store
+        .saved_transcript_page(Some(50), Some(&revision))
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(recovered).unwrap(),
+        serde_json::to_value(page).unwrap()
+    );
+    assert_eq!(backend.0.lock().unwrap().record_reads, reads);
+    backend.append(1);
+    store.project_read_model(full).unwrap();
+    assert!(
+        store
+            .saved_transcript_page(Some(50), Some(&revision))
+            .is_none()
+    );
+}
+
+#[test]
 fn named_turns_cover_unloaded_pages_and_reuse_the_compact_index() {
     let (backend, store) = Backend::store();
     let positions = [0, 11, 25, 37, 52, 69, 72, 91, 110];

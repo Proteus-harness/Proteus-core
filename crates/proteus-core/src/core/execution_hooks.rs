@@ -188,6 +188,14 @@ impl ExecutionHooks for RuntimeHookChain {
                     .get()
                     .and_then(|ops| ops.tools.binding().terminal_registry());
                 terminal_hint(&mut invocation.event, registry).await;
+                // Only this handler's scratch copy sees the host's recording
+                // capability. Older hosts count all insertions against three
+                // slots and would journal the entire unprojected prompt.
+                if let HookEvent::BeforeModel { request, .. } = &mut invocation.event
+                    && (request.metadata.is_null() || request.metadata.is_object())
+                {
+                    request.metadata["proteus/per_result_projection_v1"] = true.into();
+                }
             }
             let invocation_id = uuid::Uuid::new_v4();
             let host = Arc::new(super::extension_operations::InvocationOperations {

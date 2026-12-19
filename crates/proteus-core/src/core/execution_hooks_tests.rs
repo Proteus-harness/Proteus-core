@@ -627,6 +627,10 @@ async fn only_a_successful_single_request_projection_can_use_the_model_record() 
             let HookEvent::BeforeModel { mut request, .. } = input.event else {
                 unreachable!()
             };
+            assert_eq!(
+                request.metadata["proteus/per_result_projection_v1"] == true,
+                self.enabled
+            );
             request.messages.remove(0);
             request.messages.push(CanonicalMessage::new(
                 MessageRole::User,
@@ -675,7 +679,13 @@ async fn only_a_successful_single_request_projection_can_use_the_model_record() 
             CanonicalMessage::text(MessageRole::User, "x".repeat(128 * 1024)),
         ];
         let keep = request.messages[1].clone();
-        let result = chain.apply(bound_input(&chain, event.clone())).await;
+        let mut invocation = bound_input(&chain, event.clone());
+        invocation.attribution.agent = Some(crate::contracts::AgentTurnAttribution::new(
+            crate::domain::new_session_id(),
+            crate::domain::new_thread_id(),
+            crate::domain::new_turn_id(),
+        ));
+        let result = chain.apply(invocation).await;
         assert_eq!(result.is_err(), fail);
         let traces = recorded.0.lock().unwrap();
         assert_eq!(traces.len(), expected);
@@ -684,6 +694,12 @@ async fn only_a_successful_single_request_projection_can_use_the_model_record() 
             assert_eq!(trace.output.as_ref(), result.as_ref().ok());
         }
         if let Ok(HookEvent::BeforeModel { request, .. }) = result {
+            assert!(
+                request
+                    .metadata
+                    .get("proteus/per_result_projection_v1")
+                    .is_none()
+            );
             assert_eq!(request.messages.len(), 2);
             assert_eq!(request.messages[0], keep);
             assert!(matches!(

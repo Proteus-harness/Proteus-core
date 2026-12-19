@@ -367,7 +367,13 @@ fn checked_header_without_ledger(
     store: &RemoteSessionStore,
     key: &str,
 ) -> Option<CheckedHeader<SessionId>> {
-    let mut value = read_value(store, key)?;
+    check_without_ledger(store, read_value(store, key)?)
+}
+
+fn check_without_ledger(
+    store: &RemoteSessionStore,
+    mut value: Value,
+) -> Option<CheckedHeader<SessionId>> {
     if let Some(Value::Array(rows)) = value
         .get_mut("usage")
         .and_then(|usage| usage.get_mut("requests"))
@@ -407,7 +413,11 @@ fn checked_header_at_revision(
     if revision.len() != 64 || !revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
-    let header = checked_header_without_ledger(store, &format!("display-revision-{revision}"))?;
+    // The named copy can be evicted separately from HEAD. Both were published
+    // from the same manifest; accept HEAD only for the exact requested source.
+    let value = read_value(store, &format!("display-revision-{revision}"))
+        .or_else(|| read_value(store, HEAD))?;
+    let header = check_without_ledger(store, value)?;
     let verified_revision = header.0.source.revision()?;
     (verified_revision == revision).then_some((header, verified_revision))
 }
