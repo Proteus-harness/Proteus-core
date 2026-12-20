@@ -103,7 +103,7 @@ impl AgentRuntime {
             .store(state.conversation.messages.len(), SeqCst);
         // The writer owns validation history; this is the sole additional owned
         // history for execution. No raw projection or third copy is created.
-        *history = state.conversation.messages;
+        *history = state.conversation.messages.into();
         *model_context = ModelContextState::from_snapshot(state.conversation.model_context);
         self.session.history_resident.store(true, SeqCst);
         self.session

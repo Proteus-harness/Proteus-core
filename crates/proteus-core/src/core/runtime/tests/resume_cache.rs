@@ -130,7 +130,7 @@ async fn cached_runtime(store: SessionStore, config: &std::path::Path) -> AgentR
         .unwrap();
     // Only this fixture has stale decoded messages alongside the display metadata.
     let stale = CanonicalMessage::text(MessageRole::User, "incorrect cached context");
-    runtime.session.history.lock().await.push(stale);
+    Arc::make_mut(&mut *runtime.session.history.lock().await).push(stale);
     runtime
         .session
         .history_resident

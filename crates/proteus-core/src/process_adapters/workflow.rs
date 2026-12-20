@@ -84,20 +84,21 @@ impl Workflow for ProcessWorkflowAdapter {
         };
         let cancellation = ctx.execution().scope.cancellation.clone();
         let runtime = Arc::new(WorkflowHostRuntime::new(ctx, cwd));
-        let dispatcher: Arc<dyn AsyncHostRequestDispatcher> = Arc::new(ProcessWorkflowDispatcher {
-            prefix: (input.history.len() >= 32
-                && input.runtime.continuation.is_none()
-                && self.client.supports_feature(WORKFLOW_CHECKPOINT_TAIL))
-            .then(|| Arc::new(input.history.clone())),
-            runtime: runtime.clone(),
-        });
-
         let response: Result<ProcessWorkflowResponse> = self
             .client
-            .invoke_with_dispatcher_and_cancellation(
+            .invoke_with_dispatcher_factory(
                 PROCESS_WORKFLOW_METHOD,
                 input,
-                dispatcher,
+                |input| {
+                    Arc::new(ProcessWorkflowDispatcher {
+                        prefix: checkpoint_prefix(
+                            input.history,
+                            input.runtime.continuation.is_some(),
+                            || self.client.supports_feature(WORKFLOW_CHECKPOINT_TAIL),
+                        ),
+                        runtime: runtime.clone(),
+                    })
+                },
                 &cancellation,
             )
             .await;
@@ -128,6 +129,16 @@ impl Workflow for ProcessWorkflowAdapter {
 struct ProcessWorkflowDispatcher {
     prefix: Option<Arc<Vec<CanonicalMessage>>>,
     runtime: Arc<WorkflowHostRuntime>,
+}
+
+// The request is already encoded. Only the negotiated ACK comparison
+// needs the original history, and it never mutates the messages.
+fn checkpoint_prefix(
+    history: Vec<CanonicalMessage>,
+    continuation: bool,
+    supports_tail: impl FnOnce() -> bool,
+) -> Option<Arc<Vec<CanonicalMessage>>> {
+    (history.len() >= 32 && !continuation && supports_tail()).then(|| Arc::new(history))
 }
 
 fn encode_model_response(
@@ -287,6 +298,22 @@ fn compact_checkpoint(
     {
         ack.messages.clear();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn checkpoint_prefix_reuses_only_the_negotiated_initial_history() {
+    use crate::model_standard::MessageRole;
+    let row = CanonicalMessage::text(MessageRole::User, "request");
+    let history = vec![row.clone(); 32];
+    let original = history.as_ptr();
+    let encoded = serde_json::to_value(&history).unwrap();
+    let prefix = checkpoint_prefix(history, false, || true).unwrap();
+    assert_eq!(prefix.as_ptr(), original);
+    assert_eq!(serde_json::to_value(&*prefix).unwrap(), encoded);
+    assert!(checkpoint_prefix(vec![row.clone(); 31], false, || unreachable!()).is_none());
+    assert!(checkpoint_prefix(vec![row.clone(); 32], true, || unreachable!()).is_none());
+    assert!(checkpoint_prefix(vec![row; 32], false, || false).is_none());
 }
 
 #[cfg(test)]

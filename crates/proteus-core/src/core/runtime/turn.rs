@@ -491,7 +491,7 @@ impl AgentRuntime {
         let workflow = super::reviewed_workflow::run(
             snapshot.runtime.registry.workflow.as_ref(),
             task,
-            checkpoint_recorder.initial_history.clone(),
+            checkpoint_recorder.initial_history.to_vec(),
             workflow_context,
             &checkpoint_recorder,
         );
@@ -564,10 +564,8 @@ impl AgentRuntime {
                 }
             };
         // An external workflow may still retain its recorder after returning.
-        let history = match Arc::try_unwrap(checkpoint_recorder) {
-            Ok(recorder) => recorder.initial_history,
-            Err(shared) => shared.initial_history.clone(),
-        };
+        let history = Arc::clone(&checkpoint_recorder.initial_history);
+        drop(checkpoint_recorder);
         // Terminal rows have no checkpoint acknowledgement left to retain
         // them. Move the validated payload into the commit's history.
         let history_update = match prepare_owned_history_update(
@@ -595,7 +593,7 @@ impl AgentRuntime {
         turn_id: crate::domain::TurnId,
         user_message: &CanonicalMessage,
         config_snapshot: Option<&SessionConfigSnapshot>,
-    ) -> Result<Vec<CanonicalMessage>> {
+    ) -> Result<Arc<Vec<CanonicalMessage>>> {
         let mut history = self.session.history.lock().await;
         if let Some(session_store) = &self.session.session_store {
             session_store
@@ -608,12 +606,18 @@ impl AgentRuntime {
             self.persist_config_snapshot_for_session(config_snapshot)
                 .await;
         }
-        history.push(user_message.clone());
+        let rows = Arc::make_mut(&mut *history);
+        // A freshly restored conversation is usually exactly full. Avoid
+        // doubling its entire buffer to admit one prompt before a checkpoint.
+        if self.session.session_store.is_some() && rows.len() >= 1024 {
+            rows.reserve_exact(1);
+        }
+        rows.push(user_message.clone());
         self.session
             .history_revision
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         *self.session.history_turn.lock().await = Some(turn_id);
-        Ok(history.clone())
+        Ok(Arc::clone(&history))
     }
 }
 
@@ -644,5 +648,39 @@ pub(crate) fn turn_settlement_status(
         crate::core::TurnSettlementStatus::Canceled
     } else {
         crate::core::TurnSettlementStatus::Error
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{core::AppConfig, domain::new_turn_id, model_standard::MessageRole};
+
+    #[tokio::test]
+    async fn turn_open_shares_rows_until_live_history_changes() {
+        let workspace = tempfile::tempdir().unwrap();
+        let runtime = AgentRuntime::builder(AppConfig::default(), workspace.path().to_owned())
+            .with_module_catalog(crate::test_support::module_catalog())
+            .build()
+            .unwrap();
+        let prompt = CanonicalMessage::text(MessageRole::User, "first");
+        let opening = runtime
+            .persist_current_user_message(new_turn_id(), &prompt, None)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &opening,
+            &*runtime.session.history.lock().await
+        ));
+
+        // A retained recorder must continue to see its own original request.
+        let next = CanonicalMessage::text(MessageRole::User, "second");
+        let live = runtime
+            .persist_current_user_message(new_turn_id(), &next, None)
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&opening, &live));
+        assert_eq!(opening.as_slice(), std::slice::from_ref(&prompt));
+        assert_eq!(live.as_slice(), [prompt, next]);
     }
 }

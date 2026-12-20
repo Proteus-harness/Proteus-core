@@ -284,11 +284,7 @@ async fn run_errors_when_workflow_returns_no_turn_messages() {
         .expect("runtime");
 
     replace_workflow_for_test(&runtime, Arc::new(ShortHistoryWorkflow)).await;
-    runtime
-        .session
-        .history
-        .lock()
-        .await
+    Arc::make_mut(&mut *runtime.session.history.lock().await)
         .push(CanonicalMessage::text(MessageRole::User, "previous"));
 
     let error = runtime
@@ -357,6 +353,7 @@ async fn compaction_replaces_runtime_and_session_history() {
     replace_workflow_for_test(&runtime, Arc::new(CompactingWorkflow)).await;
     {
         let mut history = runtime.session.history.lock().await;
+        let history = Arc::make_mut(&mut *history);
         history.push(CanonicalMessage::text(MessageRole::User, "old request"));
         history.push(CanonicalMessage::text(MessageRole::Assistant, "old answer"));
     }

@@ -174,12 +174,17 @@ struct RuntimeServices {
     user_input: Arc<dyn UserInputTransport>,
 }
 
+// The outer Arc shares the revision lock with readers and recorders. The
+// inner Arc pins the opening rows for a turn until a checkpoint replaces
+// them. In-place writers detach only when the opening snapshot is still live.
+type ResidentHistory = Arc<Mutex<Arc<Vec<CanonicalMessage>>>>;
+
 struct SessionState {
     session_id: SessionId,
     thread_id: ThreadId,
     run_lock: Arc<Mutex<()>>,
     session_started: Mutex<bool>,
-    history: Arc<Mutex<Vec<CanonicalMessage>>>,
+    history: ResidentHistory,
     history_resident: Arc<std::sync::atomic::AtomicBool>,
     history_count: std::sync::atomic::AtomicUsize,
     history_revision: Arc<std::sync::atomic::AtomicU64>,
@@ -209,7 +214,7 @@ impl SessionState {
             session_started: Mutex::new(session_started),
             history_count: std::sync::atomic::AtomicUsize::new(history.len()),
             history_resident: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            history: Arc::new(Mutex::new(history)),
+            history: Arc::new(Mutex::new(Arc::new(history))),
             history_revision: Default::default(),
             history_turn: Default::default(),
             model_context: Default::default(),
@@ -441,7 +446,7 @@ impl AgentRuntime {
                             anyhow::anyhow!("{error:#}; additionally failed to recover history after clear: {recovery:#}")
                         })?;
                         history::refresh_committed_history(
-                            &mut *session.history.lock().await,
+                            Arc::make_mut(&mut *session.history.lock().await),
                             state.conversation.messages,
                         )?;
                         *session.model_context.lock().await =
@@ -453,7 +458,7 @@ impl AgentRuntime {
                     }
                 }
                 session.steering.abort().await;
-                *session.history.lock().await = Vec::new();
+                *session.history.lock().await = Arc::default();
                 *session.history_turn.lock().await = None;
                 session.interrupted_turns.lock().await.clear();
                 *session.model_context.lock().await = Default::default();
@@ -487,7 +492,7 @@ impl AgentRuntime {
             .history_resident
             .load(std::sync::atomic::Ordering::SeqCst)
         {
-            return Ok(history.clone());
+            return Ok(history.to_vec());
         }
         let store = self
             .session

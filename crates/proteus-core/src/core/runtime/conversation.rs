@@ -1,8 +1,5 @@
 //! Root-owned read capability. No session lookup or cross-thread access.
-use crate::{
-    contracts::{ConversationReader, ConversationSnapshot},
-    model_standard::CanonicalMessage,
-};
+use crate::contracts::{ConversationReader, ConversationSnapshot};
 use anyhow::Result;
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -30,7 +27,7 @@ impl super::SessionState {
 }
 
 pub(super) struct TurnConversation {
-    history: Arc<Mutex<Vec<CanonicalMessage>>>,
+    history: super::ResidentHistory,
     resident: Arc<std::sync::atomic::AtomicBool>,
     revision: Arc<std::sync::atomic::AtomicU64>,
     store: Option<crate::core::SessionStore>,
@@ -64,7 +61,7 @@ impl ConversationReader for TurnConversation {
             None => None,
         };
         Ok(ConversationSnapshot {
-            messages: messages.clone(),
+            messages: messages.to_vec(),
             revision: stored_revision
                 .unwrap_or_else(|| self.revision.load(std::sync::atomic::Ordering::SeqCst)),
             model_context: context.snapshot(),

@@ -18,7 +18,7 @@ impl super::SessionState {
             "release.before_history_drop",
             &[("history", history.len())],
         );
-        *history = Vec::new();
+        *history = Default::default();
         #[cfg(feature = "memory-diagnostics")]
         crate::memory_diagnostics::point("release.after_history_drop", &[]);
         *self.model_context.lock().await = Default::default();
