@@ -27,7 +27,6 @@ mod cli_init;
 mod cli_prompt_replay;
 mod cli_tui;
 mod diagnostic_table;
-mod process_memory;
 mod tool_diagnostics;
 
 use cli_app::CliAppClient;
@@ -119,7 +118,7 @@ fn validate_parent_session(cli: &Cli, command: &CliCommand) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    process_memory::initialize();
+    proteus_module_sdk::process_memory::initialize_history();
     #[cfg(unix)]
     if let Some(result) = proteus_core::aggregate_execution::internal_worker() {
         return result;

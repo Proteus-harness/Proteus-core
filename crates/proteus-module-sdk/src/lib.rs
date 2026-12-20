@@ -13,6 +13,7 @@ mod transport;
 
 pub mod aggregate;
 pub mod hosts;
+pub mod process_memory;
 pub mod session_storage;
 pub mod tool;
 

@@ -2267,6 +2267,11 @@ tradeoff, а не гарантированный deadline.
 две malloc-арены: это уменьшает удержание свободной памяти при множестве
 процессов и потоков. Явные `MALLOC_ARENA_MAX` и
 `GLIBC_TUNABLES=glibc.malloc.arena_max=...` сохраняют приоритет.
+Core и процесс Session Storage также задают порог `mmap` 1 МиБ, чтобы после
+восстановления большой истории glibc не удерживала следующие временные
+буферы в аренах. Явные настройки `MALLOC_MMAP_THRESHOLD_`, `MALLOC_MMAP_MAX_`,
+`MALLOC_TRIM_THRESHOLD_`, `MALLOC_TOP_PAD_` или их аналоги в `GLIBC_TUNABLES`
+отключают эту настройку порога. Прочие платформы не затрагиваются.
 
 `POST /config/builder` публикует новый assembly, смену provider model и
 permission mode одной записью runtime state. Уже admitted Turn продолжает
