@@ -62,6 +62,12 @@ pub enum HistoryMutationKind {
     CheckpointSuffix {
         prefix_len: usize,
     },
+    /// Like a full Checkpoint with an omitted, already explicit prefix. Streamed
+    /// assistant items may precede results captured since that checkpoint.
+    /// Reapply the same binding and immutable-result checks as a full rebase.
+    CheckpointRebase {
+        prefix_len: usize,
+    },
 }
 
 impl HistoryMutationKind {

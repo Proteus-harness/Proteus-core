@@ -254,6 +254,45 @@ async fn bound_checkpoints_write_only_the_following_rows_and_replay_exactly() {
 }
 
 #[tokio::test]
+async fn streamed_checkpoints_never_resend_the_prefix_after_early_results() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = with_conversation(preparation_probe_config());
+    let path = workspace.path().join("config.toml");
+    let runtime = AgentRuntime::builder(config.clone(), workspace.path().into())
+        .with_config_path(Some(&path))
+        .build_async()
+        .await
+        .unwrap();
+    runtime.run("large_seed".into()).await.unwrap();
+    runtime.run("streamed_tools".into()).await.unwrap();
+    let session = runtime.session_dir().unwrap().to_owned();
+    let expected = runtime.history().await.unwrap();
+    drop(runtime);
+    let service =
+        proteus_core::core::configured_session_storage(&config, workspace.path()).unwrap();
+    assert!(service.supports_checkpoint_rebase());
+    let projection = SessionStore::open(service, session)
+        .unwrap()
+        .load_projection()
+        .unwrap();
+    assert_eq!(projection.history, expected);
+    let turn = projection.records.last().unwrap().turn_id;
+    let mut rebases = vec![];
+    for row in projection.records.iter().filter(|row| row.turn_id == turn) {
+        if let JournalEntry::HistoryMutated(change) = &row.entry {
+            assert!(!change.mutation.is_full_history());
+            if let HistoryMutationKind::CheckpointRebase { prefix_len } = change.mutation {
+                assert_eq!(change.messages, expected[prefix_len..prefix_len + 1]);
+                rebases.push((prefix_len, change.tool_results.len()));
+            }
+        }
+    }
+    assert_eq!(rebases.len(), 2);
+    assert_eq!(rebases[0].1, 2);
+    assert_eq!(rebases[1], (rebases[0].0 + 1, 3));
+}
+
+#[tokio::test]
 async fn terminal_repeat_preserves_revision_until_history_changes() {
     let workspace = tempfile::tempdir().unwrap();
     let config_path = workspace.path().join("config.toml");

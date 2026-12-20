@@ -671,7 +671,7 @@ impl RemoteSessionStore {
         thread_id: ThreadId,
         turn_id: TurnId,
         revision: u64,
-        prefix_len: usize,
+        mutation: HistoryMutationKind,
         messages: &[CanonicalMessage],
         tool_results: Vec<proteus_contracts::contracts::WorkflowToolResultBinding>,
     ) -> Result<()> {
@@ -679,10 +679,7 @@ impl RemoteSessionStore {
             thread_id,
             Some(turn_id),
             messages.to_vec(),
-            (
-                HistoryMutationKind::CheckpointSuffix { prefix_len },
-                Some(revision),
-            ),
+            (mutation, Some(revision)),
             None,
             tool_results,
         )

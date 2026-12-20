@@ -103,6 +103,7 @@ pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
             SESSION_STORAGE_COMPACT_COMMIT_ACK_FEATURE,
             SESSION_STORAGE_COMMIT_PREFIX_FEATURE,
             crate::contracts::SESSION_STORAGE_CHECKPOINT_SUFFIX_FEATURE,
+            crate::contracts::SESSION_STORAGE_CHECKPOINT_REBASE_FEATURE,
             crate::contracts::SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE,
             crate::contracts::SESSION_STORAGE_WORKSPACE_HEALTH_FEATURE,
         ],
@@ -302,6 +303,7 @@ mod tests {
                 SESSION_STORAGE_COMPACT_COMMIT_ACK_FEATURE,
                 SESSION_STORAGE_COMMIT_PREFIX_FEATURE,
                 crate::contracts::SESSION_STORAGE_CHECKPOINT_SUFFIX_FEATURE,
+                crate::contracts::SESSION_STORAGE_CHECKPOINT_REBASE_FEATURE,
                 crate::contracts::SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE,
                 crate::contracts::SESSION_STORAGE_WORKSPACE_HEALTH_FEATURE,
             ]

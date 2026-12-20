@@ -1,7 +1,7 @@
 //! Canonical journal fact transitions, shared by cold validation and durable append.
 use super::*;
-use anyhow::ensure;
 use crate::journal::HistoryCapture;
+use anyhow::ensure;
 
 impl JournalValidationState {
     pub fn apply(&mut self, record: &JournalRecord) -> Result<()> {
@@ -98,11 +98,38 @@ impl JournalValidationState {
                         self.prepare_history_replacement(mutation)?;
                         self.history = Arc::new(mutation.messages.clone());
                     }
-                    HistoryMutationKind::Checkpoint => {
+                    HistoryMutationKind::Checkpoint
+                    | HistoryMutationKind::CheckpointRebase { .. } => {
                         let owner = self.checkpoint_owner(record, &mutation.tool_results)?;
+                        let proposal;
+                        let messages = match mutation.mutation {
+                            HistoryMutationKind::CheckpointRebase { prefix_len } => {
+                                ensure!(
+                                    mutation.compaction.is_none(),
+                                    "checkpoint rebase cannot compact history"
+                                );
+                                ensure!(
+                                    self.capture_owner == Some(owner),
+                                    "checkpoint rebase belongs to a different turn"
+                                );
+                                ensure!(
+                                    prefix_len > 0
+                                        && prefix_len <= self.explicit_history_prefix_len,
+                                    "checkpoint rebase elided a captured tool result"
+                                );
+                                let prefix = self.history.get(..prefix_len).ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "checkpoint rebase prefix exceeds current history"
+                                    )
+                                })?;
+                                proposal = [prefix, &mutation.messages].concat();
+                                &proposal
+                            }
+                            _ => &mutation.messages,
+                        };
                         let (capture, history) = self.capture.rebase(
                             &self.history,
-                            &mutation.messages,
+                            messages,
                             &mutation.tool_results,
                             mutation
                                 .compaction
@@ -112,7 +139,8 @@ impl JournalValidationState {
                         self.capture = Arc::new(capture);
                         self.history = Arc::new(history);
                         self.capture_owner = Some(owner);
-                        self.explicit_history_prefix_len = mutation.messages.len();
+                        // Carried results remain implicit until the workflow drains them.
+                        self.explicit_history_prefix_len = messages.len();
                     }
                     HistoryMutationKind::CheckpointSuffix { prefix_len } => {
                         ensure!(
@@ -420,7 +448,9 @@ impl JournalValidationState {
         self.check_message_content(&mutation.messages, decoded, true)?;
         if !matches!(
             mutation.mutation,
-            HistoryMutationKind::Checkpoint | HistoryMutationKind::CheckpointSuffix { .. }
+            HistoryMutationKind::Checkpoint
+                | HistoryMutationKind::CheckpointSuffix { .. }
+                | HistoryMutationKind::CheckpointRebase { .. }
         ) && !mutation.tool_results.is_empty()
         {
             bail!("only a workflow checkpoint may bind tool results");

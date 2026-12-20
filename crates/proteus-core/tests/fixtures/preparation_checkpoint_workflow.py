@@ -35,9 +35,10 @@ def invoke(context, method, params):
         return success("seeded", [message("seed " + str(i)) for i in range(40)])
     if mode == "seed":
         return success("seeded", [message("OLD ASSISTANT")])
-    if mode in ("bound_tools", "growth_tools"):
+    if mode in ("bound_tools", "growth_tools", "streamed_tools"):
         rows = []
-        for step in range(12 if mode == "growth_tools" else 2):
+        pending, captured = [], []
+        for step in range({"growth_tools": 12, "streamed_tools": 3}.get(mode, 2)):
             call = {"id": str(uuid.uuid4()), "name": "checkpoint_probe", "args": {}, "surface": "function", "raw_arguments": None}
             if mode == "growth_tools":
                 call["args"] = {"payload": str(step) + "x" * 8192}
@@ -45,14 +46,22 @@ def invoke(context, method, params):
             assistant = message("")
             assistant["parts"][0]["payload"] = {"ToolCall": {"call": call}}
             rows.append(assistant)
-            checkpoint(context, None, rows, [], None, [binding])
+            pending.append(binding)
+            ack = checkpoint(context, None, rows, [], None, pending)
+            if mode == "streamed_tools" and ack["messages"] != history + rows + captured:
+                raise ProtocolError("checkpoint omitted or reordered a captured result")
             result = context.host_call("host.tools.execute", {"task": params["task"], "call": call})
             if not result["ok"]:
                 raise ProtocolError(f"probe tool failed: {result}")
-            rows.append({"id": binding["message_id"], "role": "Tool", "phase": None, "name": None,
+            captured.append({"id": binding["message_id"], "role": "Tool", "phase": None, "name": None,
                          "tool_call_id": call["id"], "metadata": None,
                          "parts": [{"part_id": binding["part_id"], "provenance": "tool", "scope": "conversation",
-                                    "payload": {"ToolResult": {"result": result}}}]})
+                                     "payload": {"ToolResult": {"result": result}}}]})
+            if mode != "streamed_tools":
+                rows.extend(captured)
+                captured.clear()
+                pending.clear()
+        rows.extend(captured)
         rows.append(message("accepted"))
         checkpoint(context, None, rows, [], None)
         return success("accepted", rows)

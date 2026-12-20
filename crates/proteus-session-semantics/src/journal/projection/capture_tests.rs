@@ -208,6 +208,79 @@ fn checkpoint_suffix_preserves_captured_history_and_rebases_pending_results() {
 }
 
 #[test]
+fn streamed_item_before_an_early_result_replays_like_a_full_checkpoint() {
+    let mut fixture = Fixture::new();
+    let prefix_len = fixture.state.history.len();
+    // The second call finishes first, while the model is emitting a third.
+    fixture.apply(JournalEntry::ToolResultRecorded(ToolResultRecorded {
+        result: ToolResult::ok("second".into(), "early"),
+    }));
+    let third = WorkflowToolResultBinding::new(ToolCall::new("third", "probe", json!({})));
+    let item = CanonicalMessage::new(
+        MessageRole::Assistant,
+        vec![ContentPart::ToolCall {
+            call: third.execution_call.clone(),
+        }],
+    );
+    let revision = fixture.state.history_revision;
+    let mut bindings = fixture.bindings.clone();
+    bindings.push(third);
+    let delta = HistoryMutated {
+        previous_revision: revision,
+        new_revision: revision + 1,
+        mutation: HistoryMutationKind::CheckpointRebase { prefix_len },
+        messages: vec![item],
+        compaction: None,
+        tool_results: bindings,
+    };
+    let mut expected = fixture.state.clone();
+    let mut full = delta.clone();
+    full.mutation = HistoryMutationKind::Checkpoint;
+    full.messages = [&fixture.state.history[..prefix_len], &full.messages].concat();
+    expected
+        .apply(&fixture.record(JournalEntry::HistoryMutated(full)))
+        .unwrap();
+
+    let rejected = |change| {
+        assert!(
+            fixture
+                .state
+                .clone()
+                .apply(&fixture.record(JournalEntry::HistoryMutated(change)))
+                .is_err()
+        );
+    };
+    let mut bad = delta.clone();
+    bad.mutation = HistoryMutationKind::CheckpointRebase {
+        prefix_len: prefix_len + 1,
+    };
+    rejected(bad);
+    let mut bad = delta.clone();
+    bad.tool_results.remove(1);
+    rejected(bad);
+    let mut bad = delta.clone();
+    bad.tool_results[1].part_id = crate::domain::new_part_id();
+    rejected(bad);
+    let mut bad = delta.clone();
+    bad.mutation = HistoryMutationKind::CheckpointSuffix { prefix_len };
+    rejected(bad);
+    let mut changed_result = fixture.state.history[prefix_len].clone();
+    changed_result.metadata = json!({"changed":true});
+    let mut bad = delta.clone();
+    bad.tool_results.remove(1);
+    bad.messages.push(changed_result);
+    rejected(bad);
+    fixture.apply(JournalEntry::HistoryMutated(delta));
+    assert_eq!(fixture.state.history, expected.history);
+    assert_eq!(fixture.state.explicit_history_prefix_len(), prefix_len + 1);
+    let later = fixture.completion(ToolResult::ok("first".into(), "late"), false);
+    fixture.state.apply(&later).unwrap();
+    expected.apply(&later).unwrap();
+    assert_eq!(fixture.state.history, expected.history);
+    assert_eq!(fixture.state.history_revision, expected.history_revision);
+}
+
+#[test]
 fn capture_reports_the_inserted_index_not_the_last_message() {
     let fixture = Fixture::new();
     let mut capture = fixture.state.capture.as_ref().clone();
@@ -260,7 +333,10 @@ fn uncaptured_result_preserves_shared_history_then_bound_results_keep_order() {
     assert_eq!(retained_history.len(), 2);
     assert_eq!(fixture.state.history_revision, 3);
     assert_eq!(fixture.state.history[2], fixture.bindings[0].message(first));
-    assert_eq!(fixture.state.history[3], fixture.bindings[1].message(second));
+    assert_eq!(
+        fixture.state.history[3],
+        fixture.bindings[1].message(second)
+    );
 }
 
 #[test]

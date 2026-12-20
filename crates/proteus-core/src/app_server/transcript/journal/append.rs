@@ -158,6 +158,7 @@ fn inspect_suffix(
         match mutation.mutation {
             HistoryMutationKind::Append
             | HistoryMutationKind::CheckpointSuffix { .. }
+            | HistoryMutationKind::CheckpointRebase { .. }
             | HistoryMutationKind::Replace => {}
             HistoryMutationKind::Checkpoint => {
                 if mutation.messages.len() < baseline.len() {

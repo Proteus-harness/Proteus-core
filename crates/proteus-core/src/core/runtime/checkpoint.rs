@@ -9,7 +9,7 @@ use crate::{
         ExecutionAttribution, ToolExecutionRecorder, WorkflowCheckpointAck,
         WorkflowHistoryCheckpoint, WorkflowHistoryRecorder, WorkflowHistoryUpdate,
     },
-    core::{SessionStore, session_journal::history_capture::HistoryCapture},
+    core::{HistoryMutationKind, SessionStore, session_journal::history_capture::HistoryCapture},
     domain::{ToolCall, ToolCallResolution, ToolResult},
     model_standard::CanonicalMessage,
 };
@@ -253,21 +253,32 @@ impl TurnHistoryRecorder {
                 && compaction.is_none()
                 && let Some(prefix_len) = state.explicit_prefix_len
                 && prefix_len != 0
-                && prefix_len <= history.len()
-                && prepared.final_messages.starts_with(history.as_slice())
+                && let Some(prefix) = history.get(..prefix_len)
+                && let Some(tail) = prepared.final_messages.strip_prefix(prefix)
                 && store.service.supports_checkpoint_suffix()
+                && let Some(mutation) = if tail.starts_with(&history[prefix_len..]) {
+                    Some(HistoryMutationKind::CheckpointSuffix { prefix_len })
+                } else if state.has_bindings && store.service.supports_checkpoint_rebase() {
+                    // A fast tool finished while the model was still emitting calls.
+                    // rebase() above verified the same immutable prefix and bindings.
+                    Some(HistoryMutationKind::CheckpointRebase { prefix_len })
+                } else {
+                    None
+                }
             {
                 store
                     .checkpoint_history_suffix(
                         agent.thread_id,
                         agent.turn_id,
                         current_revision,
-                        prefix_len,
-                        &prepared.final_messages[prefix_len..],
+                        mutation,
+                        tail,
                         checkpoint.tool_results,
                     )
                     .await?;
-                Some(prepared.final_messages)
+                // ACK the canonical order, including any result not yet drained
+                // by the workflow. The proposed rows alone would lose that result.
+                Some(prepared.final_messages).filter(|rows| rows.len() == next_history.len())
             } else {
                 store
                     .checkpoint_history(
