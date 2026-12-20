@@ -3,6 +3,12 @@ use std::sync::atomic::Ordering;
 
 impl super::SessionState {
     pub(super) async fn release_history(&self) {
+        self.unload_history(false).await;
+    }
+
+    /// A failed run must revalidate before continuing. Its last display can
+    /// still use the verified storage fold until HTTP idle retirement.
+    pub(super) async fn unload_history(&self, defer_writer: bool) {
         let Some(store) = &self.session_store else {
             return;
         };
@@ -25,7 +31,12 @@ impl super::SessionState {
         #[cfg(feature = "memory-diagnostics")]
         crate::memory_diagnostics::point("release.after_model_context_drop", &[]);
         self.history_resident.store(false, Ordering::SeqCst);
-        store.hibernate_writer().await;
+        if defer_writer {
+            self.writer_retirement_pending.store(true, Ordering::SeqCst);
+        } else {
+            store.hibernate_writer().await;
+            self.writer_retirement_pending.store(false, Ordering::SeqCst);
+        }
         #[cfg(feature = "memory-diagnostics")]
         crate::memory_diagnostics::point("release.after_writer_hibernate", &[]);
         drop(history);
@@ -53,7 +64,8 @@ impl super::AgentRuntime {
         let runtime = self.snapshot().await;
         let released = runtime.registry.tools.release_idle_validators();
         if self.session.session_store.is_some()
-            && self.session.history_resident.load(Ordering::SeqCst)
+            && (self.session.history_resident.load(Ordering::SeqCst)
+                || self.session.writer_retirement_pending.load(Ordering::SeqCst))
         {
             self.session.release_history().await;
         } else if released != 0 {

@@ -168,7 +168,7 @@ mod tests {
         edit(|m| m.tool_call_id = None);
         edit(|m| m.metadata = json!({}));
         edit(|m| m.parts.clear());
-        edit(|m| m.parts.push(m.parts[0].clone()));
+        edit(|m| { let extra = m.parts[0].clone(); m.parts.push(extra); });
         edit(|m| m.parts[0].part_id = new_part_id());
         edit(|m| m.parts[0].provenance = PartProvenance::Runtime);
         edit(|m| m.parts[0].scope = PartScope::Trace);

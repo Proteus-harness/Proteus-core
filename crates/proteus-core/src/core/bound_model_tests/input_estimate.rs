@@ -55,7 +55,7 @@ fn estimate_request() -> ModelInputEstimateRequest {
                 data: serde_json::json!({"encrypted":"untouched"}),
             }],
         )
-        .parts,
+        .parts.into(),
     }
 }
 

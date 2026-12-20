@@ -104,7 +104,7 @@ impl AgentRuntime {
             })
             .await?;
         if capture_display && !completion.canceled_during_preparation {
-            self.finish_run_display(false).await;
+            self.finish_run_display(false, false).await;
         }
         Ok(completion)
     }
@@ -222,18 +222,27 @@ impl AgentRuntime {
         }
     }
 
-    pub(crate) async fn finish_run_display(&self, keep_warm: bool) -> Option<SealedDisplayCapture> {
+    pub(crate) async fn finish_run_display(
+        &self,
+        managed_idle: bool,
+        success: bool,
+    ) -> Option<SealedDisplayCapture> {
         let _run_guard = self.session.run_lock.lock().await;
         // The next writer may start as soon as the acknowledged records and
         // their exact end have been detached. No conversation read here.
-        let display = self
+        let mut display = self
             .session
             .session_store
             .as_ref()?
             .defer_display_capture()
             .await;
-        if !keep_warm {
-            self.session.release_history().await;
+        if let Some(capture) = &mut display {
+            capture.local = self.session.history.lock().await.clone();
+        }
+        if !managed_idle || !success {
+            // Never reuse failed execution state. Do not evict its storage
+            // projection immediately before reading that same revision.
+            self.session.unload_history(managed_idle).await;
         }
         display
     }

@@ -191,7 +191,7 @@ impl super::AgentRuntime {
         if let Some(store) = &self.session.session_store {
             // A callback can lose its acknowledgement after its journal append.
             let (committed_history, recorded_compactions) = store
-                .committed_history(self.session.thread_id, turn_id)
+                .committed_history_with_local(self.session.thread_id, turn_id, history.clone())
                 .await?;
             if recorded_compactions > update.changed_count {
                 // The journal has superseded this whole proposal.
@@ -284,7 +284,10 @@ impl super::SessionState {
         let Some(store) = &self.session_store else {
             return Ok(());
         };
-        let (committed, _) = store.committed_history(self.thread_id, turn_id).await?;
+        let local = self.history.lock().await.clone();
+        let (committed, _) = store
+            .committed_history_with_local(self.thread_id, turn_id, local)
+            .await?;
         refresh_committed_history(Arc::make_mut(&mut *self.history.lock().await), committed)
     }
 }

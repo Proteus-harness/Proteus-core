@@ -17,6 +17,14 @@ pub fn redacted_history(
 ) -> anyhow::Result<Vec<crate::model_standard::CanonicalMessage>> {
     let mut redacted = Vec::with_capacity(messages.len());
     for message in messages {
+        // Preserve the immutable page (including its identity) when serialization
+        // cannot hide a value. Unknown payloads still take the full serde path.
+        if !has_sensitive_key(&message.metadata)
+            && message.parts.iter().all(|part| shareable(&part.payload))
+        {
+            redacted.push(message.clone());
+            continue;
+        }
         // This row still occupies messages[] in the journal document.
         let mut row = serde_json::to_value(message)?;
         let mut path = Vec::with_capacity(8);
@@ -25,6 +33,36 @@ pub fn redacted_history(
         redacted.push(serde_json::from_value(row)?);
     }
     Ok(redacted)
+}
+
+fn has_sensitive_key(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map
+            .iter()
+            .any(|(key, item)| is_sensitive_key(key) || has_sensitive_key(item)),
+        Value::Array(items) => items.iter().any(has_sensitive_key),
+        _ => false,
+    }
+}
+
+fn shareable(payload: &crate::model_standard::ContentPart) -> bool {
+    use crate::{domain::ToolContent, model_standard::ContentPart};
+    match payload {
+        ContentPart::Text { .. }
+        | ContentPart::Reasoning { .. }
+        | ContentPart::ReasoningSummary { .. } => true,
+        ContentPart::ToolResult { result } => {
+            !has_sensitive_key(&result.metadata)
+                && result.content.iter().all(|item| match item {
+                    ToolContent::Text { .. }
+                    | ToolContent::Image { .. }
+                    | ToolContent::Binary { .. } => true,
+                    ToolContent::Json { value } => !has_sensitive_key(value),
+                    _ => false,
+                })
+        }
+        _ => false,
+    }
 }
 
 fn redact_at_path<'a>(value: &'a mut Value, path: &mut Vec<PathSegment<'a>>) -> bool {
@@ -137,6 +175,35 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn share_only_clean_tool_rows_and_keep_nested_redaction() {
+        use crate::{
+            domain::{ToolContent, ToolResult},
+            model_standard::{CanonicalMessage, ContentPart, MessageRole},
+        };
+        let output = "a".repeat(16_384);
+        for (meta, nested, clean) in [
+            (json!({"elapsed":3}), json!([{"ok":true}]), true),
+            (json!({"elapsed":3}), json!([{"API-Key":"secret"}]), false),
+            (
+                json!({"data":[{"cookie":"test", "password":"hidden"}]}),
+                json!(null),
+                false,
+            ),
+        ] {
+            let result = ToolResult::ok("call".into(), &output)
+                .with_metadata(meta)
+                .with_content(vec![ToolContent::Json { value: nested }]);
+            let row =
+                CanonicalMessage::new(MessageRole::Tool, vec![ContentPart::ToolResult { result }]);
+            let mut expected = json!({"messages":[&row]});
+            redact_sensitive_values(&mut expected);
+            let rows = redacted_history(std::slice::from_ref(&row)).unwrap();
+            assert_eq!(serde_json::to_value(&rows).unwrap(), expected["messages"]);
+            assert_eq!(rows[0].parts.as_ptr() == row.parts.as_ptr(), clean);
+        }
+    }
 
     #[test]
     fn message_rows_keep_their_journal_path() {

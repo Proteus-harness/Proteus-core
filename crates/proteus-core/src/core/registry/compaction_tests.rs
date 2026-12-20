@@ -89,7 +89,7 @@ impl HookHandler for NestedPreparation {
             let estimate = host
                 .estimate_model_input(crate::contracts::ModelInputEstimateRequest {
                     model: template.model.clone(),
-                    parts,
+                    parts: parts.into(),
                 })
                 .await?
                 .unwrap();

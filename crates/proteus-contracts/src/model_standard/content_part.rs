@@ -1,5 +1,10 @@
 use std::path::PathBuf;
 
+mod message_hash;
+pub use message_hash::history_message_sha256;
+mod shared;
+pub use shared::MessageParts;
+
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
@@ -34,7 +39,7 @@ pub struct CanonicalMessage {
     /// that the provider did not classify the message; consumers keep the
     /// ordinary final-message fallback for such models.
     pub phase: Option<MessagePhase>,
-    pub parts: Vec<CanonicalPart>,
+    pub parts: MessageParts,
     pub name: Option<String>,
     pub tool_call_id: Option<CallId>,
     pub metadata: serde_json::Value,
@@ -191,7 +196,7 @@ impl CanonicalMessage {
             id: crate::domain::new_message_id(),
             role,
             phase: None,
-            parts,
+            parts: parts.into(),
             name: None,
             tool_call_id: None,
             metadata: serde_json::Value::Null,

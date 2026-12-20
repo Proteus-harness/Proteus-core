@@ -28,10 +28,45 @@ pub(crate) struct CommittedDisplay {
 }
 
 pub(crate) struct SealedDisplayCapture {
+    /// A hint only: storage validates the exact pinned end before any reuse.
+    pub(crate) local: std::sync::Arc<Vec<crate::model_standard::CanonicalMessage>>,
     pub(in crate::core::session_store::remote) start: StorageSnapshot,
     pub(in crate::core::session_store::remote) end: StorageSnapshot,
     pub(in crate::core::session_store::remote) lease: StorageWriterLease,
     pub(in crate::core::session_store::remote) records: DisplayRecords,
+}
+
+impl RemoteJournalSnapshot {
+    /// A named display may lag by more than one turn after a shutdown or
+    /// overlapping refreshes. The old prefix and *all* missing records must
+    /// belong to this exact snapshot. Never join a new spool to a stale head.
+    pub(in crate::core::session_store::remote) fn verified_display_suffix(
+        &mut self,
+        base: &RemoteCacheSource,
+    ) -> Option<DisplayRecords> {
+        let gap = self
+            .descriptor()
+            .revision
+            .session_seq
+            .checked_sub(base.snapshot.revision.session_seq)?;
+        if !(1..=4096).contains(&gap) {
+            return None;
+        }
+        let start = RemoteJournalCursor {
+            snapshot: base.snapshot.clone(),
+        };
+        let mut records = DisplayRecordWriter::new()?;
+        if !self
+            .scan_selected_after(&start, is_display_kind, |record| {
+                records.push(&record);
+                Ok(())
+            })
+            .ok()?
+        {
+            return None;
+        }
+        records.finish()
+    }
 }
 
 impl RemoteSessionStore {
@@ -49,28 +84,7 @@ impl RemoteSessionStore {
         }
         let mut snapshot = self.snapshot().ok()?;
         let source = RemoteCacheSource::from_cursor(snapshot.cursor());
-        let start = RemoteJournalCursor {
-            snapshot: base.snapshot,
-        };
-        let gap = source
-            .snapshot
-            .revision
-            .session_seq
-            .checked_sub(start.last_session_seq())?;
-        if !(1..=4096).contains(&gap) {
-            return None;
-        }
-        let mut records = DisplayRecordWriter::new()?;
-        if !snapshot
-            .scan_selected_after(&start, is_display_kind, |record| {
-                records.push(&record);
-                Ok(())
-            })
-            .ok()?
-        {
-            return None;
-        }
-        let records = records.finish()?;
+        let records = snapshot.verified_display_suffix(&base)?;
         let Response::Usage { usage } = self
             .request(Request::ReadUsage {
                 snapshot: source.snapshot.clone(),
@@ -101,10 +115,8 @@ impl RemoteSessionStore {
         render_append: RenderAppend,
     ) -> Option<SessionReadView> {
         let previous = cache::header_for_append(self)?;
-        if previous.prefix.is_none() || !previous.source.matches_snapshot_source(&sealed.start) {
-            return None;
-        }
-        let committed = self.hydrate_display_capture(sealed)?;
+        previous.prefix.as_ref()?;
+        let committed = self.hydrate_display_capture(sealed, &previous.source)?;
         self.publish_committed_view(previous, committed, render_append)
     }
 

@@ -222,12 +222,26 @@ impl RemoteWriter {
         &mut self,
         request: impl Fn(StorageWriterLease) -> Request,
     ) -> Result<Response> {
+        self.read_state_with_history(request, &[]).await
+    }
+
+    async fn read_state_with_history(
+        &mut self,
+        request: impl Fn(StorageWriterLease) -> Request,
+        local: &[CanonicalMessage],
+    ) -> Result<Response> {
         let lease = self.acquire().await?;
-        match self.service.execute(request(lease)).await {
+        match self
+            .service
+            .execute_with_history(request(lease), local)
+            .await
+        {
             Err(error) if lease_lost(&error) => {
                 self.clear_lease();
                 let lease = self.acquire().await?;
-                self.service.execute(request(lease)).await
+                self.service
+                    .execute_with_history(request(lease), local)
+                    .await
             }
             result => result,
         }
@@ -493,6 +507,7 @@ impl RemoteSessionStore {
         let (start, lease, records) = writer.seal_display_records()?;
         let end = writer.display_source().await?;
         Some(SealedDisplayCapture {
+            local: Default::default(),
             start,
             end,
             lease,
@@ -505,8 +520,10 @@ impl RemoteSessionStore {
     pub(super) fn hydrate_display_capture(
         &self,
         sealed: SealedDisplayCapture,
+        base: &view::RemoteCacheSource,
     ) -> Option<CommittedDisplay> {
         let SealedDisplayCapture {
+            local,
             start,
             end,
             lease,
@@ -523,12 +540,40 @@ impl RemoteSessionStore {
         if !unchanged() {
             return None;
         }
-        let snapshot = self.snapshot().ok()?;
+        let mut snapshot = self.snapshot().ok()?;
         let end = snapshot.descriptor().clone();
         if !expected.matches_snapshot_source(&end) {
             return None;
         }
-        let conversation = snapshot.conversation(StorageHistoryPoint::Current).ok()?;
+        let (start, records) = if base.matches_snapshot_source(&start) {
+            (start, records)
+        } else {
+            // An earlier projection lost the race to this turn. Read only
+            // the verified gap, without taking the writer away from a sender.
+            if base.snapshot.revision.session_seq >= start.revision.session_seq {
+                return None;
+            }
+            drop(records);
+            let records = snapshot.verified_display_suffix(base)?;
+            if !unchanged() {
+                return None;
+            }
+            (base.snapshot.clone(), records)
+        };
+        let response = self
+            .service
+            .execute_blocking_with_history(
+                Request::ReadConversation {
+                    snapshot: end.clone(),
+                    point: StorageHistoryPoint::Current,
+                },
+                &local,
+            )
+            .ok()?;
+        drop(local);
+        let Response::Conversation { conversation } = response else {
+            return None;
+        };
         if conversation.revision != end.revision || !unchanged() {
             return None;
         }
@@ -739,19 +784,33 @@ impl RemoteSessionStore {
         })
         .await
     }
+    #[cfg(test)]
     pub(crate) async fn committed_history(
         &self,
         thread_id: ThreadId,
         turn_id: TurnId,
     ) -> Result<(Vec<CanonicalMessage>, usize)> {
+        self.committed_history_with_local(thread_id, turn_id, Default::default())
+            .await
+    }
+
+    pub(crate) async fn committed_history_with_local(
+        &self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        local: Arc<Vec<CanonicalMessage>>,
+    ) -> Result<(Vec<CanonicalMessage>, usize)> {
         self.transaction(move |writer| {
             Box::pin(async move {
                 match writer
-                    .read_state(|lease| Request::ReadCommittedTurn {
-                        lease,
-                        thread_id,
-                        turn_id,
-                    })
+                    .read_state_with_history(
+                        |lease| Request::ReadCommittedTurn {
+                            lease,
+                            thread_id,
+                            turn_id,
+                        },
+                        &local,
+                    )
                     .await?
                 {
                     Response::CommittedTurn { state } => {

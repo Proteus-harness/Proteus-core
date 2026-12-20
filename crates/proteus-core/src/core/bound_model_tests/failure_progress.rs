@@ -345,7 +345,8 @@ async fn invalid_embedded_progress_records_protocol_failure_with_prior_progress(
     let mut reused_part = completed("reused part id", MessagePhase::Commentary);
     reused_part.parts[0].part_id = first.parts[0].part_id;
     let mut duplicate_part = completed("duplicate part id", MessagePhase::Commentary);
-    duplicate_part.parts.push(duplicate_part.parts[0].clone());
+    let duplicate = duplicate_part.parts[0].clone();
+    duplicate_part.parts.push(duplicate);
     let current_request = request("failure-progress", "invalid embedded");
     let mut request_part = completed("request part id", MessagePhase::Commentary);
     request_part.parts[0].part_id = current_request.messages[0].parts[0].part_id;

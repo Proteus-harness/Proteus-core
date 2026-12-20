@@ -569,5 +569,24 @@ pub trait SessionStorage: Send + Sync {
         self.execute(request.clone()).await
     }
 
+    /// A local hint for a committed-turn read, never an authority. Implementations
+    /// must return the same durable, redacted state as an unconditional read.
+    async fn execute_with_history(
+        &self,
+        request: SessionStorageRequest,
+        _local: &[CanonicalMessage],
+    ) -> Result<SessionStorageResponse> {
+        self.execute(request).await
+    }
+
     fn execute_blocking(&self, request: SessionStorageRequest) -> Result<SessionStorageResponse>;
+
+    /// Blocking counterpart for the display worker's pinned conversation read.
+    fn execute_blocking_with_history(
+        &self,
+        request: SessionStorageRequest,
+        _local: &[CanonicalMessage],
+    ) -> Result<SessionStorageResponse> {
+        self.execute_blocking(request)
+    }
 }

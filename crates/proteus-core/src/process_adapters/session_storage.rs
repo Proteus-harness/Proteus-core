@@ -23,6 +23,10 @@ use crate::contracts::{
     SessionStorage, SessionStorageFailure, SessionStorageRequest, SessionStorageResponse,
 };
 
+mod history_match;
+use crate::model_standard::CanonicalMessage;
+use history_match::Candidate;
+
 use super::{
     ProcessExportClient, ProcessExportConfig, ProcessInvocationError, ProcessInvocationFailure,
 };
@@ -177,6 +181,37 @@ impl SessionStorage for ProcessSessionStorage {
     fn supports_delete_closed(&self) -> bool {
         self.client
             .supports_feature(SESSION_STORAGE_DELETE_CLOSED_FEATURE)
+    }
+
+    async fn execute_with_history(
+        &self,
+        request: SessionStorageRequest,
+        local: &[CanonicalMessage],
+    ) -> Result<SessionStorageResponse> {
+        let client = self.client_for(&request);
+        let Some((params, candidate)) = Candidate::prepare(client, &request, local)? else {
+            return self.execute(request).await;
+        };
+        let value = client
+            .invoke_value(PROCESS_SESSION_STORAGE_EXECUTE_METHOD, params)
+            .await
+            .map_err(|error| storage_failure(error, &request))?;
+        candidate.decode(&request, value)
+    }
+
+    fn execute_blocking_with_history(
+        &self,
+        request: SessionStorageRequest,
+        local: &[CanonicalMessage],
+    ) -> Result<SessionStorageResponse> {
+        let client = self.client_for(&request);
+        let Some((params, candidate)) = Candidate::prepare(client, &request, local)? else {
+            return self.execute_blocking(request);
+        };
+        let value = client
+            .invoke_blocking_value(PROCESS_SESSION_STORAGE_EXECUTE_METHOD, params)
+            .map_err(|error| storage_failure(error, &request))?;
+        candidate.decode(&request, value)
     }
 
     async fn execute(&self, request: SessionStorageRequest) -> Result<SessionStorageResponse> {

@@ -350,7 +350,7 @@ fn model_context_distinguishes_reused_parts_from_repeated_messages() {
     let added = CanonicalMessage::text(MessageRole::User, "new");
     let original = std::slice::from_ref(&existing);
     for message in [&existing, &added] {
-        let mut other = CanonicalMessage::from_parts(MessageRole::User, message.parts.clone());
+        let mut other = CanonicalMessage::from_parts(MessageRole::User, message.parts.clone().into());
         validate_model_context(original, &[message.clone(), other.clone()]).unwrap();
         other.parts[0].payload = ContentPart::Text {
             text: "different".into(),

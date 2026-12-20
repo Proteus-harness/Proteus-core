@@ -15,7 +15,7 @@ fn request() -> ModelInputEstimateRequest {
     );
     ModelInputEstimateRequest {
         model: ModelRef::new("selected", "model"),
-        parts: message.parts,
+        parts: message.parts.into(),
     }
 }
 
@@ -49,7 +49,7 @@ fn estimates_accept_zero_partial_results_and_reject_unknown_or_duplicate_identit
     let mut request = request;
     request.parts.push(request.parts[0].clone());
     assert!(request.validate().is_err());
-    request.parts = CanonicalMessage::text(MessageRole::User, "text").parts;
+    request.parts = CanonicalMessage::text(MessageRole::User, "text").parts.into();
     assert!(request.validate().is_err());
 }
 

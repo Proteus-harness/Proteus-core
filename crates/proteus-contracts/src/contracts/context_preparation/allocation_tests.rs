@@ -5,7 +5,7 @@ use super::*;
 use crate::{domain::ModelRef, model_standard::MessageRole, test_alloc};
 
 #[test]
-fn composition_allocates_one_result_payload_without_cloning_bound_request() {
+fn composition_shares_result_pages_without_copying_bound_request() {
     const ROWS: usize = 512;
     const BYTES: usize = 8192;
     let messages: Vec<_> = (0..ROWS)
@@ -27,10 +27,9 @@ fn composition_allocates_one_result_payload_without_cloning_bound_request() {
     });
     assert_eq!(previous, expected);
     let payload = ROWS * BYTES;
-    // One owned result is required. Identity indices and borrowed material
-    // should fit in another payload's worth, independently of string content.
+    // The result owns row descriptors, not another copy of the payload.
     assert!(
-        new.bytes < 2 * payload,
+        new.bytes < payload,
         "composition allocation traffic {new:?} for payload {payload}"
     );
     assert!(
@@ -97,7 +96,20 @@ fn legacy_compose_outputs(
         }
     }
     let mut material = input.clone();
+    // Model the pre-COW representation rather than using today's cheap clone
+    // in the negative control. Force the owned part vectors of both inputs
+    // and the composed result, as the former Vec clone would have done.
+    let detach = |rows: &mut [CanonicalMessage]| {
+        for row in rows {
+            let _ = row.parts.as_mut_slice();
+        }
+    };
+    detach(&mut material.messages);
+    if let Some(request) = &mut material.request {
+        detach(&mut request.messages);
+    }
     material.messages = previous.messages.clone();
+    detach(&mut material.messages);
     if candidate.changed {
         for message in &input.messages {
             if !material.messages.iter().any(|old| old.id == message.id) {
@@ -107,6 +119,7 @@ fn legacy_compose_outputs(
     }
     crate::contracts::validate_context_preparation_output(&material, candidate)?;
     let mut composed = candidate.clone();
+    detach(&mut composed.messages);
     composed.changed |= previous.changed;
     if !candidate.changed && previous.changed {
         composed = previous.clone();

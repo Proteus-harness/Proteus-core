@@ -364,15 +364,18 @@ impl AppServerHandle {
             // run, without holding the registry across storage operations.
             let persisted = capture_display && server.runtime.session_store().is_some();
             let display = if persisted {
-                let keep_warm = completion.as_ref().is_ok_and(|run| run.error().is_none())
-                    && server
-                        .runs
-                        .lock()
-                        .await
-                        .worker_idle_since
-                        .as_ref()
-                        .is_some_and(|sender| sender.receiver_count() != 0);
-                server.runtime.finish_run_display(keep_warm).await
+                let success = completion.as_ref().is_ok_and(|run| run.error().is_none());
+                let managed_idle = server
+                    .runs
+                    .lock()
+                    .await
+                    .worker_idle_since
+                    .as_ref()
+                    .is_some_and(|sender| sender.receiver_count() != 0);
+                server
+                    .runtime
+                    .finish_run_display(managed_idle, success)
+                    .await
             } else {
                 None
             };

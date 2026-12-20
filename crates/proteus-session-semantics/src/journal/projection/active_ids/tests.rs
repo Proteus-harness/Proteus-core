@@ -150,7 +150,8 @@ fn batch_append_matches_first_duplicate_in_full_check() {
     let mut old_message = row("different");
     old_message.id = prefix[1].id;
     let mut internal_parts = row("multi");
-    internal_parts.parts.push(internal_parts.parts[0].clone());
+    let duplicate = internal_parts.parts[0].clone();
+    internal_parts.parts.push(duplicate);
     let mut empty = row("empty");
     empty.parts.clear();
     for a in [&fresh, &old_part, &old_message, &internal_parts, &empty] {

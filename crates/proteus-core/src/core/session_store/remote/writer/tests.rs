@@ -389,6 +389,9 @@ async fn sealed_display_never_resumes_on_discard_busy_or_changed_writer_and_rech
         let sealed = store.defer_display_capture().await.unwrap();
         assert_eq!(sealed.start, start);
         assert_eq!(sealed.end, end);
+        let base = view::RemoteCacheSource {
+            snapshot: start.clone(),
+        };
         assert!(!store.has_live_display_writer());
         assert!(fixture.0.lock().unwrap().steps.is_empty());
 
@@ -396,7 +399,7 @@ async fn sealed_display_never_resumes_on_discard_busy_or_changed_writer_and_rech
             "discard" => drop(sealed),
             "busy" => {
                 let _busy = store.handles.writer.lock().await;
-                assert!(store.hydrate_display_capture(sealed).is_none());
+                assert!(store.hydrate_display_capture(sealed, &base).is_none());
             }
             "lease" | "revision" => {
                 {
@@ -407,7 +410,7 @@ async fn sealed_display_never_resumes_on_discard_busy_or_changed_writer_and_rech
                         writer.revision.session_seq += 1;
                     }
                 }
-                assert!(store.hydrate_display_capture(sealed).is_none());
+                assert!(store.hydrate_display_capture(sealed, &base).is_none());
             }
             "digest" | "same" => {
                 let mut tip = end.clone();
@@ -424,7 +427,7 @@ async fn sealed_display_never_resumes_on_discard_busy_or_changed_writer_and_rech
                 }
                 steps.push(Step::ReleaseDisplay(tip.clone()));
                 fixture.0.lock().unwrap().steps.extend(steps);
-                let ready = store.hydrate_display_capture(sealed);
+                let ready = store.hydrate_display_capture(sealed, &base);
                 if scenario == "same" {
                     assert_eq!(ready.unwrap().end, tip);
                 } else {

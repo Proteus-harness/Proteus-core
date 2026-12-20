@@ -220,6 +220,65 @@ fn acknowledged_turn_updates_saved_pages_without_reading_the_journal() {
 }
 
 #[test]
+fn a_lagging_display_reads_only_the_verified_gap_and_keeps_both_turns() {
+    use crate::core::JournalEntry;
+    use proteus_contracts::contracts::StorageConversation;
+    let (backend, store) = Backend::store();
+    backend.append(75);
+    let (baseline, _) = store.project_read_model(full).unwrap();
+    let previous = cache::header_for_append(&store).unwrap();
+    let base = previous.source.clone();
+    backend.append(2);
+    backend.append(2);
+    let mut snapshot = store.snapshot().unwrap();
+    let reads = backend.0.lock().unwrap().record_reads;
+    let mut invalid = base.clone();
+    invalid.snapshot.content_sha256 = "f".repeat(64);
+    assert!(snapshot.verified_display_suffix(&invalid).is_none());
+    assert_eq!(backend.0.lock().unwrap().record_reads, reads);
+    let mut records = snapshot.verified_display_suffix(&base).unwrap();
+    let mut messages = baseline.conversation.messages;
+    let mut seqs = Vec::new();
+    records
+        .scan(|record| {
+            seqs.push(record.session_seq);
+            let JournalEntry::HistoryMutated(m) = record.entry else {
+                panic!()
+            };
+            messages.extend(m.messages);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(seqs, [2, 3]);
+    let end = snapshot.descriptor().clone();
+    let view = store
+        .publish_committed_view(
+            previous,
+            CommittedDisplay {
+                start: base.snapshot,
+                conversation: StorageConversation {
+                    messages,
+                    revision: end.revision,
+                    model_context: vec![],
+                },
+                end,
+                usage: baseline.usage,
+                records,
+            },
+            crate::app_server::journal_transcript_append_committed,
+        )
+        .unwrap();
+    assert_eq!(view.cursor.unwrap().base.unwrap().common_prefix, 75);
+    assert_eq!(view.summary.message_count, 79);
+    assert_eq!(backend.0.lock().unwrap().record_reads, reads + 1);
+    let saved = store.fresh_read_model().unwrap();
+    assert_eq!(
+        serde_json::to_value(saved.transcript).unwrap(),
+        serde_json::to_value(full(&mut snapshot, &[]).unwrap()).unwrap()
+    );
+}
+
+#[test]
 fn remote_display_append_reuses_prefix_pages_and_matches_full_projection() {
     let (backend, store) = Backend::store();
     backend.append(75);

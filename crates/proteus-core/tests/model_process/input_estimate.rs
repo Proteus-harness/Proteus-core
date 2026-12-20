@@ -13,7 +13,7 @@ fn estimate_request() -> ModelInputEstimateRequest {
                 data: json!({"ciphertext":"unchanged"}),
             }],
         )
-        .parts,
+        .parts.into(),
     }
 }
 

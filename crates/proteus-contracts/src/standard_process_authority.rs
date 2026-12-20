@@ -24,6 +24,8 @@ pub use proteus_kernel_contracts::process_authority::ProcessContractAuthority;
 pub const SESSION_STORAGE_COMPACT_COMMIT_ACK_FEATURE: &str = "compact_commit_ack";
 
 pub const SESSION_STORAGE_COMMIT_PREFIX_FEATURE: &str = "commit_prefix_v1";
+/// Compare a read against the caller's durable history without transferring it.
+pub const SESSION_STORAGE_HISTORY_MATCH_FEATURE: &str = "history_match_v1";
 pub const WORKFLOW_CHECKPOINT_TAIL: &str = "checkpoint_tail_v1";
 const NO_HOST_METHODS: &[&str] = &[];
 const NO_PROTOCOL_FEATURES: &[&str] = &[];
@@ -102,6 +104,7 @@ pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
             crate::contracts::SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE,
             SESSION_STORAGE_COMPACT_COMMIT_ACK_FEATURE,
             SESSION_STORAGE_COMMIT_PREFIX_FEATURE,
+            SESSION_STORAGE_HISTORY_MATCH_FEATURE,
             crate::contracts::SESSION_STORAGE_CHECKPOINT_SUFFIX_FEATURE,
             crate::contracts::SESSION_STORAGE_CHECKPOINT_REBASE_FEATURE,
             crate::contracts::SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE,
@@ -302,6 +305,7 @@ mod tests {
                 crate::contracts::SESSION_STORAGE_ATTACHMENT_RETENTION_FEATURE,
                 SESSION_STORAGE_COMPACT_COMMIT_ACK_FEATURE,
                 SESSION_STORAGE_COMMIT_PREFIX_FEATURE,
+                SESSION_STORAGE_HISTORY_MATCH_FEATURE,
                 crate::contracts::SESSION_STORAGE_CHECKPOINT_SUFFIX_FEATURE,
                 crate::contracts::SESSION_STORAGE_CHECKPOINT_REBASE_FEATURE,
                 crate::contracts::SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE,
