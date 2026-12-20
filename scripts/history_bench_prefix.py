@@ -64,14 +64,17 @@ def verify(data, session_id, step, hidden, notes):
     return items, req
 
 
-def run(root, folder, *, with_usage=False):
+def run(root, folder, *, with_usage=False, previous=None):
     workspace = root / 'work'
     workspace.mkdir()
     (workspace / 'fixture.txt').write_text(bench.RESULT)
     paths = {k: folder / f'proteus-{v[0]}-module' for k, v in bench.MODULES.items()}
     paths['core'] = folder / 'proteus'
-    env = bench.environment(root, folder)
-    desc, memory, ids, _, _ = seed(paths['storage'], env, workspace, MIB // 2, False)
+    # Create an old writer checkpoint using actual old components, then
+    # reopen it in a fresh process with no legacy telemetry to lean on.
+    opening = {key: previous / path.name for key, path in paths.items()} if previous else paths
+    env = bench.environment(root, previous or folder)
+    desc, memory, ids, _, _ = seed(opening['storage'], env, workspace, MIB // 2, False)
     session = desc['local_path']
     before, controls, hidden, notes = [], None, (), ''
     stats = []
@@ -81,7 +84,7 @@ def run(root, folder, *, with_usage=False):
         worker = threading.Thread(target=model.serve_forever, daemon=True)
         worker.start()
         try:
-            with bench.backend(paths, root, env, workspace, session, model) as server:
+            with bench.backend(opening, root, env, workspace, session, model) as server:
                 pending = pool.submit(server.post, '/send', id='prefix', session_dir=session, text=bench.PROMPT)
                 for step in range(STEPS):
                     _, data = bench.await_request(model, pending)
@@ -103,7 +106,8 @@ def run(root, folder, *, with_usage=False):
                             f'wrong visible receipt count: step={step}, usage={with_usage}, count={receipts}')
                     # A second receipt file would let a warm run pass but silently
                     # lose the original prefix when moving the session to a new host.
-                    require(not (memory / 'step-usage.json').exists(), 'hook wrote a shadow usage history')
+                    if not previous:
+                        require(not (memory / 'step-usage.json').exists(), 'hook wrote a shadow usage history')
                     if with_usage:
                         for i in range(step):
                             stamp = f'Previous input={8_000 + 256*i} tokens, cached={7_800 + 256*i}.'
@@ -126,6 +130,9 @@ def run(root, folder, *, with_usage=False):
             # Compromised or stale disposable telemetry cannot supply usage for an
             # execution backed by the authoritative response projection.
             legacy = memory / 'step-usage.json'
+            if previous:
+                require(legacy.exists(), 'previous build did not produce legacy usage')
+                env['PATH'] = f'{folder}:/usr/bin:/bin'
             legacy.write_bytes(b'not valid usage')
             with bench.backend(paths, root, env, workspace, session, model) as server:
                 pending = pool.submit(server.post, '/send', id='resume', session_dir=session, text=bench.PROMPT)
@@ -148,6 +155,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bin-dir', type=Path, required=True)
     parser.add_argument('--work-dir', type=Path)
+    parser.add_argument('--previous-bin-dir', type=Path, help='also open a session made by a pre-index usage build')
     args = parser.parse_args()
     require(os.getenv('PROTEUS_FORGE_VERSION'), 'run through scripts/with-forge')
     results = {}
@@ -155,6 +163,10 @@ def main():
         with tempfile.TemporaryDirectory(prefix='prefix-', dir=args.work_dir) as tmp:
             results[variant] = run(Path(tmp).resolve(), args.bin_dir.resolve(strict=True),
                                    with_usage=variant == 'metered')
+    if args.previous_bin_dir:
+        with tempfile.TemporaryDirectory(prefix='upgrade-', dir=args.work_dir) as tmp:
+            results['upgrade'] = run(Path(tmp).resolve(), args.bin_dir.resolve(strict=True),
+                                     with_usage=True, previous=args.previous_bin_dir.resolve(strict=True))
     print(json.dumps(results))
 
 
