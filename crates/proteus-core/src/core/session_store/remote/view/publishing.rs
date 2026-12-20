@@ -71,7 +71,11 @@ impl PublishingTranscript {
         window: crate::core::session_read_cache::TranscriptWindow,
     ) -> CachedTranscriptPage {
         let total = self.rows.len();
-        let range = window.range(total)?;
+        let mut range = window.range(total)?;
+        match &self.rows {
+            DisplayRows::Full(rows) => window.bound_live_tail(rows, &mut range),
+            DisplayRows::Text(rows) => window.bound_live_tail(rows, &mut range),
+        }
         Ok(AppTranscriptPage {
             revision: self.revision.clone(),
             start: range.start,

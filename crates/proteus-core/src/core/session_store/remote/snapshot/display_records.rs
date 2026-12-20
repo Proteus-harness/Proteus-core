@@ -231,6 +231,10 @@ impl DisplayRecordWriter {
         self.causal_stage = None;
     }
 
+    pub(super) fn written_bytes(&self) -> u64 {
+        MAX_STAGING_BYTES - self.remaining
+    }
+
     pub(in crate::core::session_store::remote) fn push(&mut self, record: &JournalRecord) {
         if self.writer.is_none() {
             return;

@@ -6,6 +6,7 @@ use super::{PAGE_ROWS, RemoteCacheSource, RemoteSessionStore, read_content};
 use crate::json_size::encoded_len;
 
 mod packs;
+pub(super) use packs::decode_singleton;
 use packs::{LeafScratch, PackRef, PendingPack};
 
 const NORMAL_PAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -29,6 +30,24 @@ pub(in crate::core::session_store::remote::view) struct Section {
 }
 
 impl Section {
+    /// The live tail stays resident between turns. Fifty rows can span fifty
+    /// multi-MiB leaves; start at a leaf boundary before decoding the tail.
+    /// Explicit browse/seek windows keep their exact requested coordinates.
+    pub(super) fn bounded_range(&self, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+        let mut start = self.rows;
+        let mut left = NORMAL_PAGE_BYTES;
+        for page in self.pages.iter().rev() {
+            if start <= range.start || (page.bytes > left && start < range.end) {
+                break;
+            }
+            start = start.saturating_sub(page.rows);
+            if start < range.end {
+                left = left.saturating_sub(page.bytes);
+            }
+        }
+        start.max(range.start)..range.end
+    }
+
     /// A page sealed by either budget must keep its original reference.
     fn take_partial_tail(&mut self) -> Option<PageRef> {
         self.pages

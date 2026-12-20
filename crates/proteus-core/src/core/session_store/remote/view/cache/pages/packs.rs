@@ -1,6 +1,6 @@
 //! Several sealed logical leaves can share one content-addressed storage value.
-//! Singletons (especially every leaf touching the latest UI page) retain their
-//! original key and payload. No duplicate copy of a packed leaf is required.
+//! Singletons retain their original logical key. A large leaf can independently
+//! compress its payload without changing the manifest or requiring a second copy.
 use super::super::{hash, read_value, write_content_value};
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -18,6 +18,22 @@ const FRAME_OVERHEAD: usize = br#"{"deflate_v1":[]}"#.len();
 
 const MAX_LEAVES: usize = 8;
 const MAX_BYTES: usize = 256 * 1024;
+
+/// A compressed singleton is addressed by the digest of the *decoded* array.
+/// Never decompress a user-defined object that happens to have a similar key.
+pub(in super::super) fn decode_singleton(value: Value) -> Option<Value> {
+    let Some(frame) = value.get("display_leaf_deflate_v1") else {
+        return Some(value);
+    };
+    if value.as_object()?.len() != 1 || frame.as_str()?.len() > NORMAL_PAGE_BYTES / 2 {
+        return None;
+    }
+    let compressed = STANDARD.decode(frame.as_str()?).ok()?;
+    drop(value);
+    let raw = decompress_to_vec_with_limit(&compressed, NORMAL_PAGE_BYTES).ok()?;
+    let decoded: Value = serde_json::from_slice(&raw).ok()?;
+    decoded.is_array().then_some(decoded)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -201,6 +217,20 @@ impl PendingPack {
         }
         if !historical || bytes + 2 > MAX_BYTES {
             self.flush(store, source, section)?;
+            // A few very large transcript rows can exhaust the entire disposable
+            // cache and evict their own first pages. Keep the existing hash and
+            // bounded fallback for incompressible or exceptionally large rows.
+            let value = if (MAX_BYTES..=NORMAL_PAGE_BYTES).contains(&bytes)
+                && let Some(data) = scratch.encode(&value, bytes).ok()?
+                && data.len() <= bytes / 2
+            {
+                Value::Object(Map::from_iter([(
+                    "display_leaf_deflate_v1".into(),
+                    Value::String(data),
+                )]))
+            } else {
+                value
+            };
             return write_content_value(store, source, &section.pages[index].hash, value);
         }
         let Some(frame) = scratch.encode(&value, bytes).ok()? else {

@@ -64,49 +64,61 @@ pub(crate) fn summarize_context_history(messages: &[CanonicalMessage]) -> AppCon
     for message in messages {
         bytes += value_bytes(&message.metadata) + 4;
         note_role(&mut summary, &message.role);
-        for part in &message.parts {
-            match &part.payload {
-                ContentPart::Text { text }
-                | ContentPart::ReasoningSummary { text }
-                | ContentPart::Reasoning { text, .. } => {
-                    bytes += text.len();
-                }
-                ContentPart::Context { chunk } => {
-                    bytes += chunk.source.len()
-                        + chunk
-                            .path
-                            .as_ref()
-                            .map(|path| path_display_bytes(path))
-                            .unwrap_or_default()
-                        + chunk.content.len()
-                        + value_bytes(&chunk.metadata);
-                }
-                ContentPart::FileRef { path, content } => {
-                    bytes +=
-                        path_display_bytes(path) + content.as_deref().unwrap_or_default().len();
-                }
-                ContentPart::ToolCall { call } => {
-                    bytes += call.name.len() + value_bytes(&call.args);
-                }
-                ContentPart::ToolResult { result } => {
+        if let Some(len) = message.parts.stored_plain_body_bytes() {
+            bytes += len;
+            message.parts.for_each_binding(|_, _, result| {
+                if result.is_some() {
                     summary.tool_results += 1;
-                    bytes += result.output.len()
-                        + result.error.as_deref().unwrap_or_default().len()
-                        + value_bytes(&result.metadata)
-                        + result.content.iter().map(json_bytes).sum::<usize>();
+                    bytes += NULL_JSON_BYTES;
                 }
-                ContentPart::Patch { patch } => {
-                    bytes += patch.content.len();
-                }
-                ContentPart::HostedToolActivity { activity } => {
-                    bytes += json_bytes(activity);
-                }
-                ContentPart::Citation { citation } => {
-                    bytes += json_bytes(citation);
-                }
-                _ => {}
-            }
+            });
+            continue;
         }
+        message.parts.with_parts(|parts| {
+            for part in parts {
+                match &part.payload {
+                    ContentPart::Text { text }
+                    | ContentPart::ReasoningSummary { text }
+                    | ContentPart::Reasoning { text, .. } => {
+                        bytes += text.len();
+                    }
+                    ContentPart::Context { chunk } => {
+                        bytes += chunk.source.len()
+                            + chunk
+                                .path
+                                .as_ref()
+                                .map(|path| path_display_bytes(path))
+                                .unwrap_or_default()
+                            + chunk.content.len()
+                            + value_bytes(&chunk.metadata);
+                    }
+                    ContentPart::FileRef { path, content } => {
+                        bytes +=
+                            path_display_bytes(path) + content.as_deref().unwrap_or_default().len();
+                    }
+                    ContentPart::ToolCall { call } => {
+                        bytes += call.name.len() + value_bytes(&call.args);
+                    }
+                    ContentPart::ToolResult { result } => {
+                        summary.tool_results += 1;
+                        bytes += result.output.len()
+                            + result.error.as_deref().unwrap_or_default().len()
+                            + value_bytes(&result.metadata)
+                            + result.content.iter().map(json_bytes).sum::<usize>();
+                    }
+                    ContentPart::Patch { patch } => {
+                        bytes += patch.content.len();
+                    }
+                    ContentPart::HostedToolActivity { activity } => {
+                        bytes += json_bytes(activity);
+                    }
+                    ContentPart::Citation { citation } => {
+                        bytes += json_bytes(citation);
+                    }
+                    _ => {}
+                }
+            }
+        });
     }
     summary.estimated_tokens = estimate_tokens_from_bytes(bytes);
     summary

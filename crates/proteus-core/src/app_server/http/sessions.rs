@@ -223,7 +223,8 @@ fn cached_history_body(
         }
     };
     store.visit_cached_transcript(revision, &mut encode)?;
-    tail.iter().for_each(|row| encode(TranscriptRowRef::Full(row)));
+    tail.iter()
+        .for_each(|row| encode(TranscriptRowRef::Full(row)));
     Some(match error {
         Some(error) => Err(error),
         None => seq.end().map(|()| body),
@@ -543,20 +544,38 @@ fn latest_usage<'a>(
     LatestUsage { requests: row }
 }
 
+#[cfg(test)]
 pub(super) async fn history_page_json(
     state: &HttpAppState,
     query: Option<&str>,
     mobile_archive: bool,
 ) -> Result<AppTranscriptPage> {
+    history_page_view(
+        state,
+        query,
+        mobile_archive.then_some(b"mobile_archive".as_slice()),
+    )
+    .await
+}
+
+pub(super) async fn history_page_view(
+    state: &HttpAppState,
+    query: Option<&str>,
+    view: Option<&[u8]>,
+) -> Result<AppTranscriptPage> {
     let (dir, opened) = resolve_read(state, query).await?;
     let [before, revision, limit] = query_params(query, ["before", "revision", "limit"])?;
-    let mobile_archive = mobile_archive && revision.as_deref().is_some_and(|name| !name.is_empty());
+    let mobile_archive =
+        view == Some(b"mobile_archive") && revision.as_deref().is_some_and(|name| !name.is_empty());
     let before = before.map(|value| value.parse::<usize>()).transpose()?;
     let rows = limit
         .map(|value| value.parse::<usize>())
         .transpose()?
         .unwrap_or(proteus_contracts::app_protocol::HISTORY_PAGE_ROWS);
-    let window = crate::core::session_read_cache::TranscriptWindow::new(before, rows)?;
+    let mut window = crate::core::session_read_cache::TranscriptWindow::new(before, rows)?;
+    if view == Some(b"bounded_older") {
+        window = window.bounded();
+    }
     let storage = state.storage_service()?;
     #[cfg(unix)]
     let expected = revision.clone();
@@ -568,7 +587,9 @@ pub(super) async fn history_page_json(
         #[cfg(unix)]
         // Hits on a retained revision do not take the lock or consult today's
         // source. A miss can repair only that requested revision.
-        move |store| crate::app_server::read_model::transcript_page(store, window, expected.as_deref()),
+        move |store| {
+            crate::app_server::read_model::transcript_page(store, window, expected.as_deref())
+        },
         #[cfg(not(unix))]
         move |store| {
             let _ = (store, window, revision);

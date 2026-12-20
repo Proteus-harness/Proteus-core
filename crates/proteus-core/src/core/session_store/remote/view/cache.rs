@@ -244,7 +244,7 @@ pub(super) fn read_content<T: DeserializeOwned>(
 }
 
 fn read_content_value(store: &RemoteSessionStore, expected: &str) -> Option<Value> {
-    let value = read_value(store, &format!("display-data-{expected}"))?;
+    let value = pages::decode_singleton(read_value(store, &format!("display-data-{expected}"))?)?;
     (hash(&value).as_deref() == Some(expected)).then_some(value)
 }
 
@@ -303,7 +303,7 @@ fn write_content_value(
 ) -> Option<()> {
     let key = format!("display-data-{digest}");
     // Unchanged payload pages remain in the backend; only new content is sent.
-    if read_value(store, &key).is_some_and(|existing| hash(&existing).as_deref() == Some(digest)) {
+    if read_content_value(store, digest).is_some() {
         return Some(());
     }
     write_value(store, source, &key, value)
@@ -647,6 +647,7 @@ impl<'a> StoredTranscript<'a> {
         window: crate::core::session_read_cache::TranscriptWindow,
     ) -> Option<CachedTranscriptPage> {
         let range = match window.range(self.section.rows) {
+            Ok(range) if window.has_byte_limit() => self.section.bounded_range(range),
             Ok(range) => range,
             Err(error) => return Some(Err(error)),
         };
@@ -823,7 +824,7 @@ fn read_saved_view(
         )
     };
     // Startup uses the internal tail, not a client-selected window.
-    let tail = section.rows.saturating_sub(PAGE_ROWS)..section.rows;
+    let tail = section.bounded_range(section.rows.saturating_sub(PAGE_ROWS)..section.rows);
     let page = CheckedSection(&section).read_page(store, tail, base, &source, None)?;
     Some((source, SessionReadView::from_page(summary, revision, page)))
 }

@@ -75,12 +75,12 @@ async fn read(
         "/history" => history_response(state, query).await?,
         "/history/page" => json_response(
             StatusCode::OK,
-            &super::sessions::history_page_json(
+            &super::sessions::history_page_view(
                 state,
                 query,
                 headers
                     .get("x-proteus-history-view")
-                    .is_some_and(|value| value.as_bytes() == b"mobile_archive"),
+                    .map(|value| value.as_bytes()),
             )
             .await?,
         ),

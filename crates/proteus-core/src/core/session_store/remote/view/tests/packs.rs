@@ -176,6 +176,13 @@ fn historical_packs_obey_actual_json_byte_cap_and_large_leaf_remains_readable() 
         cache::read_section::<String>(&store, &section, 248, 268).unwrap(),
         rows[248..268]
     );
+    let name = key(large["hash"].as_str().unwrap());
+    let saved = backend.0.lock().unwrap().cache.remove(&name).unwrap();
+    assert!(serde_json::to_vec(&saved).unwrap().len() < 32 * 1024);
+    let mut broken = saved;
+    broken["display_leaf_deflate_v1"] = json!("broken");
+    backend.0.lock().unwrap().cache.insert(name, broken);
+    assert!(cache::read_section::<String>(&store, &section, 248, 268).is_none());
 }
 
 #[test]

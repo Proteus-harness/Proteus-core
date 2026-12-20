@@ -38,15 +38,47 @@ pub(crate) mod read_cache {
     pub(crate) struct TranscriptWindow {
         before: Option<usize>,
         rows: usize,
+        bounded: bool,
     }
 
     impl TranscriptWindow {
+        pub(crate) fn bounded(mut self) -> Self {
+            self.bounded = true;
+            self
+        }
+
+        pub(crate) fn has_byte_limit(self) -> bool {
+            self.bounded || self.before.is_none()
+        }
+
+        pub(crate) fn bound_live_tail<T: serde::Serialize>(
+            self,
+            rows: &[T],
+            range: &mut std::ops::Range<usize>,
+        ) {
+            if !self.has_byte_limit() {
+                return;
+            }
+            let mut budget = 4 * 1024 * 1024;
+            for i in range.clone().rev() {
+                let Some(bytes) = crate::json_size::encoded_len(&rows[i], budget) else {
+                    range.start = (i + 1).min(range.end - 1);
+                    return;
+                };
+                budget -= bytes;
+            }
+        }
+
         pub(crate) fn new(before: Option<usize>, rows: usize) -> anyhow::Result<Self> {
             anyhow::ensure!(
                 (1..=MAX_HISTORY_PAGE_ROWS).contains(&rows),
                 "history page limit must be between 1 and {MAX_HISTORY_PAGE_ROWS}"
             );
-            Ok(Self { before, rows })
+            Ok(Self {
+                before,
+                rows,
+                bounded: false,
+            })
         }
 
         // Report the position error only after the caller verifies the source.
@@ -63,6 +95,7 @@ pub(crate) mod read_cache {
             Self {
                 before,
                 rows: HISTORY_PAGE_ROWS,
+                bounded: false,
             }
         }
     }

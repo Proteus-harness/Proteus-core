@@ -144,7 +144,8 @@ pub(super) fn transcript_page(
     }
     let (revision, page) = rebuild_transcript(store, expected, |messages| {
         let total = messages.len();
-        window.range(total).map(|range| {
+        window.range(total).map(|mut range| {
+            window.bound_live_tail(&messages, &mut range);
             // Do not let the response reuse the full archive allocation.
             let mut page = Vec::with_capacity(range.len());
             page.extend(messages.into_iter().skip(range.start).take(range.len()));

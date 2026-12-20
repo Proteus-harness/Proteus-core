@@ -393,6 +393,8 @@ impl RemoteValidatedRead {
             .map(|previous| previous.last_session_seq());
         let mut prefix_history_fingerprints = prefix_seq.filter(|seq| *seq == 0).map(|_| vec![]);
         let mut validation = proteus_session_semantics::JournalValidationState::default();
+        let pages = crate::model_standard::HistoryPages::default();
+        let mut cooled_at = 0;
         let mut usage = proteus_session_semantics::UsageProjection::default();
         let mut context = proteus_session_semantics::ModelContextProjection::current_only();
         let mut next_seq = 1;
@@ -418,6 +420,16 @@ impl RemoteValidatedRead {
                     }
                 },
             )?;
+            // A large display bypasses the worker's single-response projection.
+            // Bound the validated copy during replay as well as during Resume.
+            // Use the actual staged byte count so tiny appends don't rescan the
+            // growing prefix at every journal record.
+            if let Some(stage) = &display
+                && stage.written_bytes() - cooled_at >= 4 * 1024 * 1024
+            {
+                cooled_at = stage.written_bytes();
+                let _ = validation.evict_history(&pages);
+            }
             if prefix_seq == Some(record_seq) {
                 prefix_history_fingerprints = Some(
                     validation

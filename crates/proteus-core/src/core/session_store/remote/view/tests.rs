@@ -419,6 +419,16 @@ fn cache_pages_have_a_byte_budget_and_tool_index_repairs_without_journal_scan() 
         header.transcript.pages.len() >= 2,
         "byte limits must split a small number of large rows"
     );
+    let tail = store.saved_transcript_page(None, None).unwrap();
+    assert_eq!((tail.start, tail.messages.len(), tail.total), (3, 1, 4));
+    let archive = store
+        .saved_transcript_page(Some(tail.start), Some(&tail.revision))
+        .unwrap();
+    assert_eq!(archive.start + archive.messages.len(), tail.start);
+    assert_eq!(archive.start, 0);
+    let bounded = crate::core::session_read_cache::TranscriptWindow::new(Some(tail.start), 50).unwrap().bounded();
+    let adjacent = store.read_saved_transcript_page(bounded, Some(&tail.revision)).unwrap().unwrap();
+    assert_eq!((adjacent.start, adjacent.messages.len()), (2, 1));
     let tool = header.tools.get("edit").unwrap();
     backend
         .0

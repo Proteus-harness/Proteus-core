@@ -21,6 +21,7 @@ impl StartupHistory {
         // donor before moving it; mixed histories keep their original owner.
         if !try_plain
             || !(4_096..=65_536).contains(&history.len())
+            || history.iter().any(|row| row.parts.is_cold())
             || !history.iter().all(PlainHistoryMessage::accepts)
         {
             return Self::Full(history);

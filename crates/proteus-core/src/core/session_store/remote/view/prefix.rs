@@ -119,31 +119,33 @@ impl PrefixIdentities {
         let mut independent = identity(&mut self.messages, message.id, suffix);
         // Include every part, regardless of scope or provenance. Hidden parts
         // can be rehosted and still determine the first durable occurrence.
-        for part in &message.parts {
-            if suffix {
-                independent &= !self.parts.contains_key(&part.part_id);
-            } else if explicit {
-                self.parts.insert(part.part_id, true);
-            } else {
-                // A later model observation must not undo an earlier commit.
-                self.parts.entry(part.part_id).or_insert(false);
+        message.parts.with_parts(|parts| {
+            for part in parts {
+                if suffix {
+                    independent &= !self.parts.contains_key(&part.part_id);
+                } else if explicit {
+                    self.parts.insert(part.part_id, true);
+                } else {
+                    // A later model observation must not undo an earlier commit.
+                    self.parts.entry(part.part_id).or_insert(false);
+                }
+                match &part.payload {
+                    ContentPart::ToolCall { call } => {
+                        independent &= self.visit_call(&call.id, suffix);
+                    }
+                    ContentPart::ToolResult { result } => {
+                        independent &= self.visit_call(&result.call_id, suffix);
+                    }
+                    ContentPart::HostedToolActivity { activity } => {
+                        independent &= self.visit_call(activity.id(), suffix);
+                    }
+                    // Citation rendering searches backwards by tool name, without
+                    // an explicit identity; it could update an old hosted card.
+                    ContentPart::Citation { .. } if suffix => independent = false,
+                    _ => {}
+                }
             }
-            match &part.payload {
-                ContentPart::ToolCall { call } => {
-                    independent &= self.visit_call(&call.id, suffix);
-                }
-                ContentPart::ToolResult { result } => {
-                    independent &= self.visit_call(&result.call_id, suffix);
-                }
-                ContentPart::HostedToolActivity { activity } => {
-                    independent &= self.visit_call(activity.id(), suffix);
-                }
-                // Citation rendering searches backwards by tool name, without
-                // an explicit identity; it could update an old hosted card.
-                ContentPart::Citation { .. } if suffix => independent = false,
-                _ => {}
-            }
-        }
+        });
         independent
     }
 }
