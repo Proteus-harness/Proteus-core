@@ -280,8 +280,12 @@ impl AgentRuntime {
         let config_snapshot = snapshot.config_snapshot.as_deref();
         let (interrupted_turns, explicit_history_prefix_len) =
             if let Some(session_store) = &self.session.session_store {
-                let (base_history_revision, interrupted_turns, explicit_history_prefix_len) =
-                    session_store.execution_state().await?;
+                let (
+                    base_history_revision,
+                    interrupted_turns,
+                    explicit_history_prefix_len,
+                    model_steps,
+                ) = session_store.execution_state().await?;
                 if admission.scope().cancellation.is_cancelled() {
                     return Err(TurnAbort::Canceled.into());
                 }
@@ -299,12 +303,17 @@ impl AgentRuntime {
                     .await?;
                 // A cold resume and every admitted turn keep a revision alongside
                 // the live history. Never skip rows from an older live projection.
-                let prefix = explicit_history_prefix_len.filter(|_| {
-                    self.session
-                        .history_revision
-                        .load(std::sync::atomic::Ordering::SeqCst)
-                        == base_history_revision
-                });
+                let current = self
+                    .session
+                    .history_revision
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    == base_history_revision;
+                self.session
+                    .model_context
+                    .lock()
+                    .await
+                    .restore_steps(model_steps.filter(|_| current));
+                let prefix = explicit_history_prefix_len.filter(|_| current);
                 (interrupted_turns, prefix)
             } else {
                 (self.session.interrupted_turns.lock().await.clone(), None)

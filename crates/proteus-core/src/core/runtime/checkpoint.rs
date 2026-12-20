@@ -298,7 +298,7 @@ impl TurnHistoryRecorder {
             Some(prepared.final_messages).filter(|rows| rows.len() == next_history.len())
         };
         if compaction.is_some() {
-            self.model_context.lock().await.compacted();
+            self.model_context.lock().await.compacted_to(&next_history);
             self.interrupted_turns.lock().await.clear();
         }
         let revision = match &self.store {

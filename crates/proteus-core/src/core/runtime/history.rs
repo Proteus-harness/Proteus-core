@@ -237,7 +237,11 @@ impl super::AgentRuntime {
                         pending_compaction.cloned(),
                     )
                     .await?;
-                self.session.model_context.lock().await.compacted();
+                self.session
+                    .model_context
+                    .lock()
+                    .await
+                    .compacted_to(&history);
             }
             if had_compactions {
                 self.session.interrupted_turns.lock().await.clear();
@@ -275,7 +279,11 @@ impl super::AgentRuntime {
             }
         }
         if replace_history {
-            self.session.model_context.lock().await.compacted();
+            self.session
+                .model_context
+                .lock()
+                .await
+                .compacted_to(&update.final_messages);
         }
         if had_compactions {
             self.session.interrupted_turns.lock().await.clear();

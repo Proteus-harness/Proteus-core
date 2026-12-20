@@ -234,10 +234,20 @@ impl ExecutionHooks for RuntimeHookChain {
                 // Only this handler's scratch copy sees the host's recording
                 // capability. Older hosts count all insertions against three
                 // slots and would journal the entire unprojected prompt.
-                if let HookEvent::BeforeModel { request, .. } = &mut invocation.event
+                if let HookEvent::BeforeModel { request, origin } = &mut invocation.event
                     && (request.metadata.is_null() || request.metadata.is_object())
                 {
                     request.metadata["proteus/per_result_projection_v1"] = true.into();
+                    // A workflow cannot supply a historical receipt. Only the
+                    // recorder sees the accepted responses and the admitted cut.
+                    let key = crate::contracts::MODEL_STEPS_KEY;
+                    request.metadata.as_object_mut().unwrap().remove(key);
+                    if *origin == crate::contracts::ModelCallOrigin::Direct
+                        && request.operation == crate::model_standard::ModelOperation::Complete
+                        && let Some(steps) = self.recorder.model_steps(&request.messages).await
+                    {
+                        request.metadata[key] = serde_json::to_value(steps)?;
+                    }
                 }
             }
             let invocation_id = uuid::Uuid::new_v4();

@@ -21,10 +21,12 @@ impl AgentRuntime {
         turn_id: TurnId,
     ) -> anyhow::Result<AgentWorkflowContext> {
         if let Some(store) = &self.session.session_store {
-            *self.session.model_context.lock().await =
-                crate::core::model_context::ModelContextState::from_snapshot(
-                    store.model_context_before_turn(turn_id).await?,
-                );
+            let observations = store.model_context_before_turn(turn_id).await?;
+            self.session
+                .model_context
+                .lock()
+                .await
+                .reset_observations(observations);
         }
         let model_context = self.session.model_context.lock().await.snapshot();
         let snapshot = admission.binding();

@@ -101,6 +101,14 @@ def run(root, folder, *, with_usage=False):
                     receipts = sum('Previous input=' in str(item) for item in items)
                     require(receipts == (step - len(hidden) if with_usage else 0),
                             f'wrong visible receipt count: step={step}, usage={with_usage}, count={receipts}')
+                    # A second receipt file would let a warm run pass but silently
+                    # lose the original prefix when moving the session to a new host.
+                    require(not (memory / 'step-usage.json').exists(), 'hook wrote a shadow usage history')
+                    if with_usage:
+                        for i in range(step):
+                            stamp = f'Previous input={8_000 + 256*i} tokens, cached={7_800 + 256*i}.'
+                            require(data.count(stamp.encode()) == int(i not in hidden),
+                                    f'wrong step association: step={step}, group={i}')
                     if step == min(EDITS):
                         initial = items
                     if step == max(EDITS) + 1:
@@ -115,11 +123,16 @@ def run(root, folder, *, with_usage=False):
                                                    input_tokens_details=dict(cached_tokens=7_800 + 256 * step))
                     model.answers.put(bench.final_answer() if step + 1 == STEPS else bench.next_call(step))
                 require(pending.result(timeout=60)['ok'], 'prefix run did not finish')
+            # Compromised or stale disposable telemetry cannot supply usage for an
+            # execution backed by the authoritative response projection.
+            legacy = memory / 'step-usage.json'
+            legacy.write_bytes(b'not valid usage')
             with bench.backend(paths, root, env, workspace, session, model) as server:
                 pending = pool.submit(server.post, '/send', id='resume', session_dir=session, text=bench.PROMPT)
                 _, data = bench.await_request(model, pending)
                 items, routing = verify(data, desc['session']['session_id'], STEPS - 1, (), '')
                 require(wire(items[:len(before)]) == wire(before), 'cold continuation lost the visible prefix')
+                require(legacy.read_bytes() == b'not valid usage', 'legacy file changed on resume')
                 require(routing['client_metadata']['turn_id'] != controls['client_metadata']['turn_id'],
                         'fixture did not start a fresh turn')
                 model.answers.put(bench.final_answer())

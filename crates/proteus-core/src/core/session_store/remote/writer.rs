@@ -759,6 +759,7 @@ impl RemoteSessionStore {
         u64,
         Vec<proteus_contracts::contracts::WorkflowHistoryInterruption>,
         Option<usize>,
+        Option<crate::contracts::ModelSteps>,
     )> {
         self.transaction(|writer| {
             Box::pin(async move {
@@ -770,12 +771,14 @@ impl RemoteSessionStore {
                         revision,
                         interrupted_turns,
                         explicit_history_prefix_len,
+                        model_steps,
                     } => {
                         writer.revision = revision;
                         Ok((
                             revision.history_revision,
                             interrupted_turns,
                             explicit_history_prefix_len,
+                            model_steps,
                         ))
                     }
                     _ => bail!("storage returned an unexpected execution state"),

@@ -24,6 +24,13 @@ pub(crate) struct ContextExecutionRecorder {
 
 #[async_trait]
 impl ExecutionRecorder for ContextExecutionRecorder {
+    async fn model_steps(
+        &self,
+        rows: &[crate::model_standard::CanonicalMessage],
+    ) -> Option<crate::contracts::ModelSteps> {
+        self.context.lock().await.steps_for(rows)
+    }
+
     async fn context_request_recorded(
         &self,
         invocation_id: uuid::Uuid,

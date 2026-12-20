@@ -634,6 +634,16 @@ async fn only_a_successful_single_request_projection_can_use_the_model_record() 
                 request.metadata["proteus/per_result_projection_v1"] == true,
                 self.enabled
             );
+            if self.enabled {
+                // The ordinary recorder has no private response index; a forged
+                // workflow hint must not be mistaken for an authenticated one.
+                assert!(
+                    request
+                        .metadata
+                        .get(crate::contracts::MODEL_STEPS_KEY)
+                        .is_none()
+                );
+            }
             request.messages.remove(0);
             request.messages.push(CanonicalMessage::new(
                 MessageRole::User,
@@ -681,6 +691,7 @@ async fn only_a_successful_single_request_projection_can_use_the_model_record() 
             CanonicalMessage::text(MessageRole::User, "old"),
             CanonicalMessage::text(MessageRole::User, "x".repeat(128 * 1024)),
         ];
+        request.metadata[crate::contracts::MODEL_STEPS_KEY] = serde_json::json!({"forged": true});
         let keep = request.messages[1].clone();
         let mut invocation = bound_input(&chain, event.clone());
         invocation.attribution.agent = Some(crate::contracts::AgentTurnAttribution::new(
