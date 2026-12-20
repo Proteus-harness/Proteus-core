@@ -521,7 +521,7 @@ pub(super) fn visit_transcript(
     mut visit: impl FnMut(TranscriptRowRef<'_>),
 ) -> Option<()> {
     project_transcript(store, |section| {
-        section.visit_full(store, |row: AppTranscriptMessage| {
+        section.visit_from(store, 0, |row: AppTranscriptMessage| {
             visit(TranscriptRowRef::Full(&row));
             Some(())
         })
@@ -636,7 +636,7 @@ impl<'a> StoredTranscript<'a> {
 
     fn visit(&self, mut visit: impl FnMut(&AppTranscriptMessage)) -> Option<()> {
         // Validate every typed row, even after the consumer has enough metadata.
-        CheckedSection(&self.section).visit_full(self.store, |row: AppTranscriptMessage| {
+        CheckedSection(&self.section).visit_from(self.store, 0, |row: AppTranscriptMessage| {
             visit(&row);
             Some(())
         })
@@ -661,28 +661,70 @@ impl<'a> StoredTranscript<'a> {
             .map(Ok)
     }
 
-    /// Keep the navigation index separate so page reads and startup never decode it.
-    fn turns(self) -> Option<AppTranscriptTurns> {
+    fn cached_turns(&self) -> Option<AppTranscriptTurns> {
         let revision = self.verified_revision.as_deref()?;
         let key = format!("display-turns-v1-{revision}");
-        let total = self.section.rows;
-        if let Some(turns) = read_value(self.store, &key)
-            .and_then(|value| serde_json::from_value::<AppTranscriptTurns>(value).ok())
-            && turns.revision == revision
-            && turns.total == total
-            && turns.user_rows.last().is_none_or(|&last| last < total)
-            && turns.user_rows.windows(2).all(|pair| pair[0] < pair[1])
+        let turns: AppTranscriptTurns =
+            serde_json::from_value(read_value(self.store, &key)?).ok()?;
+        (turns.revision == revision
+            && turns.total == self.section.rows
+            && turns
+                .user_rows
+                .last()
+                .is_none_or(|&last| last < turns.total)
+            && turns.user_rows.windows(2).all(|pair| pair[0] < pair[1]))
+        .then_some(turns)
+    }
+
+    /// A new turn normally rewrites just the partial last page. Reuse the
+    /// previous navigation index only over identical whole pages of this
+    /// session. Never chase an ancestor chain or trust the prefix hint alone.
+    fn indexed_prefix(&self) -> Option<(usize, Vec<usize>)> {
+        let base = self.base.as_ref()?;
+        if base.common_prefix < 2 * PAGE_ROWS
+            || base.common_prefix > self.section.rows
+            || base.revision == self.verified_revision.as_deref()?
         {
+            return None;
+        }
+        let previous = Self::read_named(self.store, &base.revision)?;
+        let mut start = 0;
+        for (old, current) in previous.section.pages.iter().zip(&self.section.pages) {
+            if old.rows != current.rows
+                || old.hash != current.hash
+                || start + current.rows > base.common_prefix
+            {
+                break;
+            }
+            start += current.rows;
+        }
+        if start == 0 || start < previous.section.rows / 2 {
+            return None;
+        }
+        let mut positions = previous.cached_turns()?.user_rows;
+        positions.truncate(positions.partition_point(|&row| row < start));
+        // Deserialization often yields a full vector. A single new prompt
+        // should not double the allocation for an entire long conversation.
+        let remaining = self.section.rows - start;
+        if remaining <= PAGE_ROWS && positions.len() >= PAGE_ROWS {
+            let _ = positions.try_reserve_exact(remaining);
+        }
+        Some((start, positions))
+    }
+
+    /// Keep the navigation index separate so page reads and startup never decode it.
+    fn turns(self) -> Option<AppTranscriptTurns> {
+        if let Some(turns) = self.cached_turns() {
             return Some(turns);
         }
-
-        let mut user_rows = Vec::new();
-        let mut ix = 0;
-        self.visit(|row| {
+        let total = self.section.rows;
+        let (mut ix, mut user_rows) = self.indexed_prefix().unwrap_or_default();
+        CheckedSection(&self.section).visit_from(self.store, ix, |row: AppTranscriptMessage| {
             if row.role == "user" {
                 user_rows.push(ix);
             }
             ix += 1;
+            Some(())
         })?;
         let turns = AppTranscriptTurns {
             revision: self.verified_revision?,

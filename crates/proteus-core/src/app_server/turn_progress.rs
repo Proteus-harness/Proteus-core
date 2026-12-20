@@ -140,11 +140,7 @@ impl TurnProgress {
             }
             Event::ToolCallResolved { call } => {
                 self.update_tool(envelope.thread_id, &call.id, &|tool, compact| {
-                    tool.effective_args = Some(if compact {
-                        compact_json(&call.args, MAX_BACKGROUND_TOOL_JSON_BYTES)
-                    } else {
-                        call.args.clone()
-                    });
+                    tool.effective_args = Some(tool_card_json(&call.args, compact));
                 });
             }
             Event::ToolTerminalBound { call_id, terminal } => {
@@ -473,11 +469,7 @@ fn append_subagent_tool(
                 .unwrap_or(0);
             subagent.tools.remove(index);
         }
-        let args = if compact {
-            compact_json(&call.args, MAX_BACKGROUND_TOOL_JSON_BYTES)
-        } else {
-            call.args.clone()
-        };
+        let args = tool_card_json(&call.args, compact);
         subagent.tools.push(requested_tool(call, parent, args));
     }
     true
@@ -526,11 +518,15 @@ fn finish_tool(tool: &mut AppTranscriptTool, result: &ToolResult, compact: bool)
             .ok()
             .or(tool.terminal.take());
     }
-    tool.metadata = if compact {
-        compact_json(&result.metadata, MAX_BACKGROUND_TOOL_JSON_BYTES)
+    tool.metadata = tool_card_json(&result.metadata, compact);
+}
+
+fn tool_card_json(value: &serde_json::Value, compact: bool) -> serde_json::Value {
+    if compact {
+        compact_json(value, MAX_BACKGROUND_TOOL_JSON_BYTES)
     } else {
-        result.metadata.clone()
-    };
+        value.clone()
+    }
 }
 
 fn truncate_utf8(value: &str, max_bytes: usize) -> &str {

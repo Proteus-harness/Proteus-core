@@ -1,5 +1,5 @@
 //! Incremental context facts from committed journal records; no message payloads retained.
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
 use super::ModelContextState;
 use crate::{
@@ -70,6 +70,32 @@ impl ModelContextProjection {
                     self.root_executions.insert(turn, (thread, execution));
                 }
             }
+            JournalEntry::TurnSettled(_) if record.execution_id.is_none() => {
+                // Validation rejects later root exchanges for this turn.
+                // Child threads may finish later, but never contribute facts.
+                if let Some((turn, thread)) = record.turn_id.zip(record.thread_id)
+                    && let Entry::Occupied(root) = self.root_executions.entry(turn)
+                    && root.get().0 == thread
+                {
+                    root.remove();
+                    // Concurrent roots can still receive responses. Legacy
+                    // checkpoints may also retain older roots, so wait for
+                    // proof that no root can finish a pending exchange.
+                    if self.root_executions.is_empty() {
+                        // Reuse small tables between turns. A burst of
+                        // cancellations must not pin their peak capacity.
+                        const REUSE_LIMIT: usize = 64;
+                        if self.context.requests.capacity() > REUSE_LIMIT {
+                            self.context.requests = HashMap::new();
+                        } else {
+                            self.context.requests.clear();
+                        }
+                        if self.root_executions.capacity() > REUSE_LIMIT {
+                            self.root_executions = HashMap::new();
+                        }
+                    }
+                }
+            }
             JournalEntry::HistoryMutated(mutation) => {
                 if mutation
                     .compaction
@@ -114,7 +140,7 @@ mod tests {
         domain::{
             AgentTask, new_execution_id, new_record_id, new_session_id, new_thread_id, new_turn_id,
         },
-        journal::{JOURNAL_SCHEMA_VERSION, TurnOpened},
+        journal::{JOURNAL_SCHEMA_VERSION, TurnOpened, TurnSettled, TurnSettlementStatus},
     };
 
     fn opened(turn: TurnId) -> JournalRecord {
@@ -135,6 +161,166 @@ mod tests {
                 config_snapshot: serde_json::json!({}),
             }),
         }
+    }
+
+    fn settled(root: &JournalRecord) -> JournalRecord {
+        JournalRecord {
+            execution_id: None,
+            entry: JournalEntry::TurnSettled(TurnSettled {
+                status: TurnSettlementStatus::Success,
+                output: None,
+                error: None,
+            }),
+            ..root.clone()
+        }
+    }
+
+    #[test]
+    fn only_the_matching_root_can_retire_a_turn() {
+        let mut projection = ModelContextProjection::current_only();
+        let root = opened(new_turn_id());
+        projection.apply(&root);
+        let mut invalid = settled(&root);
+        invalid.thread_id = Some(new_thread_id());
+        projection.apply(&invalid);
+        assert!(projection.is_root_exchange(&root));
+        invalid.thread_id = root.thread_id;
+        invalid.execution_id = root.execution_id;
+        projection.apply(&invalid);
+        assert!(projection.is_root_exchange(&root));
+        projection.apply(&settled(&root));
+        assert!(projection.root_executions.is_empty());
+    }
+
+    #[test]
+    fn settlement_keeps_open_roots_and_replays_legacy_lineage() {
+        use crate::{
+            JournalValidationState,
+            contracts::{ModelCallOrigin, OperationOwner},
+            domain::{ModelRef, new_exchange_id},
+            journal::{ModelRequestRecorded, ModelResponseRecorded},
+            model_standard::{CanonicalModelRequest, ModelFailure, ModelFailureKind},
+        };
+        let first = opened(new_turn_id());
+        let second = opened(new_turn_id());
+        let mut validation = JournalValidationState::default();
+        let mut next = 1;
+        let mut validated = |mut row: JournalRecord| {
+            row.record_id = new_record_id();
+            row.session_id = first.session_id;
+            row.session_seq = next;
+            validation
+                .apply_sequenced(first.session_id, &row, &mut next)
+                .unwrap();
+            row
+        };
+        let exchange = |source: &JournalRecord, limit| {
+            let exchange_id = new_exchange_id();
+            let mut request = CanonicalModelRequest::new(ModelRef::new("fixture", "model"), vec![]);
+            request.limits.max_input_tokens = Some(limit);
+            [
+                JournalEntry::ModelRequestRecorded(ModelRequestRecorded {
+                    exchange_id,
+                    origin: ModelCallOrigin::Direct,
+                    owner: OperationOwner::Workflow,
+                    request,
+                }),
+                JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
+                    exchange_id,
+                    outcome: ModelResponseOutcome::Error {
+                        failure: ModelFailure::new(ModelFailureKind::ContextWindowExceeded, "full"),
+                    },
+                }),
+            ]
+            .map(|entry| JournalRecord {
+                entry,
+                ..source.clone()
+            })
+        };
+        let mut live = ModelContextProjection::default();
+        let [abandoned, late] = exchange(&first, 50);
+        let [pending, response] = exchange(&second, 200);
+        let prefix = [first.clone(), second.clone(), abandoned, pending].map(&mut validated);
+        for row in &prefix {
+            live.apply(row);
+        }
+        let cold = ModelContextState::from_records(&prefix, None);
+        assert_eq!(cold.requests.capacity(), 0);
+        // Old checkpoints kept both roots after settling the first turn.
+        let old = serde_json::to_vec(&live).unwrap();
+        let mut canceled = settled(&first);
+        if let JournalEntry::TurnSettled(end) = &mut canceled.entry {
+            end.status = TurnSettlementStatus::Canceled;
+        }
+        live.apply(&validated(canceled));
+        assert_eq!(live.root_executions.len(), 1);
+        assert!(live.is_root_exchange(&second));
+        let mut legacy: ModelContextProjection = serde_json::from_slice(&old).unwrap();
+        let mut restored: ModelContextProjection =
+            serde_json::from_slice(&serde_json::to_vec(&live).unwrap()).unwrap();
+
+        let child = JournalRecord {
+            thread_id: Some(new_thread_id()),
+            ..first.clone()
+        };
+        for row in exchange(&child, 100).into_iter().chain([response.clone()]) {
+            let row = validated(row);
+            for projection in [&mut legacy, &mut restored] {
+                projection.apply(&row);
+            }
+        }
+        // A late response is invalid even with a second root open. That
+        // second root also cannot complete the same exchange twice.
+        for mut invalid in [late, response] {
+            invalid.record_id = new_record_id();
+            invalid.session_id = first.session_id;
+            invalid.session_seq = next;
+            assert!(validation.clone().apply(&invalid).is_err());
+        }
+        let mut end = settled(&second);
+        end.record_id = new_record_id();
+        end.session_id = first.session_id;
+        end.session_seq = next;
+        validation
+            .apply_sequenced(first.session_id, &end, &mut next)
+            .unwrap();
+        for projection in [&mut legacy, &mut restored] {
+            projection.apply(&end);
+            assert_eq!(
+                projection.before_turn(second.turn_id.unwrap()),
+                Some(vec![])
+            );
+            assert_eq!(
+                projection.snapshot(),
+                [ModelContextObservation::ContextWindowExceeded {
+                    max_input_tokens: 200
+                }]
+            );
+        }
+        assert!(restored.root_executions.is_empty());
+        assert!(restored.context.requests.is_empty());
+        assert_eq!(legacy.context.requests.len(), 1);
+    }
+
+    #[test]
+    fn completed_batches_release_large_pending_tables() {
+        use crate::{contracts::ModelCallOrigin, domain::new_exchange_id};
+
+        let mut projection = ModelContextProjection::current_only();
+        let roots: Vec<_> = (0..128).map(|_| opened(new_turn_id())).collect();
+        for root in &roots {
+            projection.apply(root);
+            projection.context.request_limits(
+                new_exchange_id(),
+                ModelCallOrigin::Direct,
+                Some(100),
+            );
+        }
+        for root in &roots {
+            projection.apply(&settled(root));
+        }
+        assert_eq!(projection.root_executions.capacity(), 0);
+        assert_eq!(projection.context.requests.capacity(), 0);
     }
 
     #[test]

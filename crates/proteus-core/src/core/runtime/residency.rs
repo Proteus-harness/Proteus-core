@@ -18,7 +18,7 @@ impl super::SessionState {
             "release.before_history_drop",
             &[("history", history.len())],
         );
-        *history = Vec::new();
+        *history = Default::default();
         #[cfg(feature = "memory-diagnostics")]
         crate::memory_diagnostics::point("release.after_history_drop", &[]);
         *self.model_context.lock().await = Default::default();
@@ -48,14 +48,17 @@ impl super::AgentRuntime {
         let Ok(_run) = self.session.run_lock.try_lock() else {
             return Ok(0);
         };
-        if self.session.history_resident.load(Ordering::SeqCst) {
+        // Retain one generation without holding the settings lock across
+        // storage or broker I/O. History reclamation already trims the heap.
+        let runtime = self.snapshot().await;
+        let released = runtime.registry.tools.release_idle_validators();
+        if self.session.session_store.is_some()
+            && self.session.history_resident.load(Ordering::SeqCst)
+        {
             self.session.release_history().await;
+        } else if released != 0 {
+            crate::release_unused_allocator_pages();
         }
-        let state = self.services.execution_state.read().await;
-        state
-            .runtime
-            .registry
-            .release_idle_component_workers()
-            .await
+        runtime.registry.release_idle_component_workers().await
     }
 }

@@ -39,6 +39,19 @@ pub(super) struct CheckpointState {
 }
 
 impl CheckpointState {
+    fn record_result(
+        &mut self,
+        history: &mut Arc<Vec<CanonicalMessage>>,
+        result: &ToolResult,
+    ) -> Result<bool> {
+        // Unbound calls do not insert a row. Avoid copying a shared opening
+        // history for the common no-binding case.
+        if Arc::strong_count(history) != 1 && !self.capture.contains_call(&result.call_id) {
+            return Ok(false);
+        }
+        self.capture.record(Arc::make_mut(history), result)
+    }
+
     pub(super) fn at_turn_open(explicit_prefix_len: Option<usize>) -> Self {
         Self {
             explicit_prefix_len,
@@ -52,11 +65,11 @@ impl CheckpointState {
 pub(super) struct TurnHistoryRecorder {
     pub(super) attribution: ExecutionAttribution,
     pub(super) store: Option<SessionStore>,
-    pub(super) history: Arc<Mutex<Vec<CanonicalMessage>>>,
+    pub(super) history: super::ResidentHistory,
     pub(super) revision: Arc<std::sync::atomic::AtomicU64>,
     pub(super) model_context: Arc<Mutex<crate::core::model_context::ModelContextState>>,
     pub(super) interrupted_turns: Arc<Mutex<Vec<crate::contracts::WorkflowHistoryInterruption>>>,
-    pub(super) initial_history: Vec<CanonicalMessage>,
+    pub(super) initial_history: Arc<Vec<CanonicalMessage>>,
     pub(super) current_user: CanonicalMessage,
     pub(super) steering: Option<SteeringModel>,
     pub(super) tools: Arc<dyn ToolExecutionRecorder>,
@@ -106,7 +119,7 @@ impl TurnHistoryRecorder {
         let mut history = self.history.lock().await;
         let mut inserted = false;
         for result in effects.drain(..) {
-            inserted |= state.capture.record(&mut history, &result)?;
+            inserted |= state.record_result(&mut history, &result)?;
         }
         if in_memory_history_changed(&history, inserted) {
             self.revision
@@ -193,7 +206,7 @@ impl TurnHistoryRecorder {
             .is_some_and(|(revision, digest)| {
                 *revision == current_revision
                     && bindings.as_ref() == Some(digest)
-                    && *history == prepared.final_messages
+                    && **history == prepared.final_messages
             });
         // A plain extension needs no rebase in storage. Binding changes must
         // still reach the durable capture, even after the last result landed.
@@ -279,7 +292,7 @@ impl TurnHistoryRecorder {
         let revision = match &self.store {
             Some(store) => store.history_revision().await?,
             None => {
-                if *history != next_history {
+                if **history != next_history {
                     current_revision.saturating_add(1)
                 } else {
                     current_revision
@@ -288,7 +301,7 @@ impl TurnHistoryRecorder {
         };
         self.revision
             .store(revision, std::sync::atomic::Ordering::SeqCst);
-        *history = next_history;
+        *history = Arc::new(next_history);
         *state = CheckpointState {
             capture: next_capture,
             has_bindings,
@@ -396,7 +409,7 @@ impl ToolExecutionRecorder for TurnHistoryRecorder {
         if attribution == self.attribution {
             let mut effects = self.pending_effects.lock().await;
             let mut history = self.history.lock().await;
-            let inserted = state.capture.record(&mut history, result)?;
+            let inserted = state.record_result(&mut history, result)?;
             if self.store.is_none() && in_memory_history_changed(&history, inserted) {
                 self.revision
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

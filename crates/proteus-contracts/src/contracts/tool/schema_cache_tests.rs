@@ -33,6 +33,39 @@ fn registry(schema: Value) -> (ToolRegistry, Arc<Mutex<ToolSpec>>) {
 }
 
 #[test]
+fn idle_retirement_skips_shared_and_in_use_validators_then_rechecks_the_schema() {
+    let (source, state) = registry(json!({"type": "integer"}));
+    let clone = source.clone();
+    assert_eq!(source.release_idle_validators(), 0);
+    drop(clone);
+    let mut selected = ToolRegistry::new();
+    selected.register_from(&source, "probe").unwrap();
+    assert_eq!(source.release_idle_validators(), 0);
+    drop(selected);
+
+    let spec = source.spec("probe").unwrap();
+    let live = source.tools["probe"].schema_cache.validator(&spec).unwrap();
+    let weak = Arc::downgrade(&live);
+    assert_eq!(source.release_idle_validators(), 0);
+    drop(live);
+    assert_eq!(source.release_idle_validators(), 1);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(source.release_idle_validators(), 0);
+
+    state.lock().unwrap().input_schema = json!({"type": "string"});
+    let mut next = ToolRegistry::new();
+    next.register_from(&source, "probe").unwrap();
+    let spec = next.spec("probe").unwrap();
+    for raw in ["123", r#""abc""#, "{"] {
+        let call = ToolCall::new("call", "probe", json!(1)).with_raw_arguments(raw);
+        assert_eq!(
+            next.validate_call_args(&call, &spec),
+            crate::domain::validate_tool_call_args(&call, &spec)
+        );
+    }
+}
+
+#[test]
 fn reselection_shares_compilation_but_does_not_freeze_dynamic_specs() {
     let (source, state) = registry(json!({"type": "integer", "minimum": 1}));
     let original = source.spec("probe").unwrap();

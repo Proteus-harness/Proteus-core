@@ -494,6 +494,60 @@ fn compact_tool_json_keeps_the_escaped_prefix_or_the_original_value() {
 }
 
 #[test]
+fn only_background_cards_preview_large_resolved_arguments() {
+    let large = json!({"body": "я".repeat(MAX_BACKGROUND_TOOL_JSON_BYTES / 2)});
+    let small = json!({"body": "edited"});
+    let preview = json!({
+        "truncated": true,
+        "preview": truncate_utf8(&large.to_string(), MAX_BACKGROUND_TOOL_JSON_BYTES),
+    });
+    for parent in ["task", "spawn_agent"] {
+        let mut progress = TurnProgress::default();
+        let request = |id, name| Event::ToolCallRequested {
+            parent_call_id: None,
+            call: ToolCall::new(id, name, json!({})),
+        };
+        apply(&mut progress, request("parent", parent));
+        apply(
+            &mut progress,
+            Event::ToolCallResolved {
+                call: ToolCall::new("parent", parent, large.clone()),
+            },
+        );
+        let child = child_thread_id();
+        apply(
+            &mut progress,
+            Event::SubagentStarted {
+                role: "explore".into(),
+                description: None,
+                child_thread_id: child,
+            },
+        );
+        for (id, args) in [("small", &small), ("large", &large)] {
+            progress.apply(&envelope(child, request(id, "write_file")));
+            progress.apply(&envelope(
+                child,
+                Event::ToolCallResolved {
+                    call: ToolCall::new(id, "write_file", args.clone()),
+                },
+            ));
+        }
+        let rows = progress.snapshot();
+        let root = rows[0].tool.as_ref().unwrap();
+        let tools = &rows[1].subagent.as_ref().unwrap().tools;
+        assert_eq!(root.effective_args.as_ref(), Some(&large));
+        assert_eq!(tools[0].effective_args.as_ref(), Some(&small));
+        assert_eq!(tools[1].args, json!({}));
+        let expected = if parent == "spawn_agent" {
+            &preview
+        } else {
+            &large
+        };
+        assert_eq!(tools[1].effective_args.as_ref(), Some(expected));
+    }
+}
+
+#[test]
 fn collaboration_subagent_survives_parent_turn_and_keeps_late_tools_nested() {
     let mut progress = TurnProgress::default();
     let child_thread_id = child_thread_id();

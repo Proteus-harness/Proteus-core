@@ -118,7 +118,7 @@ impl ProcessExportClient {
         self.invoke_with_cancellation_source(
             method,
             params,
-            dispatcher,
+            move |_| dispatcher,
             CancellationSource::Check {
                 check: is_cancelled,
                 poll: None,
@@ -139,10 +139,27 @@ impl ProcessExportClient {
         P: Serialize,
         R: DeserializeOwned,
     {
+        self.invoke_with_dispatcher_factory(method, params, move |_| dispatcher, cancellation)
+            .await
+    }
+
+    /// Encoding borrows the input. Give its owner to the dispatcher factory
+    /// before admission so a callback can keep selected fields without copying.
+    pub(super) async fn invoke_with_dispatcher_factory<P, R>(
+        &self,
+        method: &str,
+        params: P,
+        make_dispatcher: impl FnOnce(P) -> Arc<dyn AsyncHostRequestDispatcher>,
+        cancellation: &CancellationToken,
+    ) -> Result<R>
+    where
+        P: Serialize,
+        R: DeserializeOwned,
+    {
         self.invoke_with_cancellation_source(
             method,
             params,
-            dispatcher,
+            make_dispatcher,
             CancellationSource::<fn() -> bool>::Token(cancellation),
         )
         .await
@@ -152,7 +169,7 @@ impl ProcessExportClient {
         &self,
         method: &str,
         params: P,
-        dispatcher: Arc<dyn AsyncHostRequestDispatcher>,
+        make_dispatcher: impl FnOnce(P) -> Arc<dyn AsyncHostRequestDispatcher>,
         mut cancellation: CancellationSource<'_, F>,
     ) -> Result<R>
     where
@@ -167,7 +184,7 @@ impl ProcessExportClient {
             );
         }
         let value = self.encode(method, &params)?;
-        drop(params);
+        let dispatcher = make_dispatcher(params);
         let mut handle = {
             let start = self.start(method, value, dispatcher);
             tokio::pin!(start);

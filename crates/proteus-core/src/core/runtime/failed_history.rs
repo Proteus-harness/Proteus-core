@@ -101,7 +101,7 @@ impl AgentRuntime {
                 .append_history(self.session.thread_id, Some(turn_id), &messages)
                 .await?;
         }
-        history.extend(messages);
+        std::sync::Arc::make_mut(&mut *history).extend(messages);
         self.session
             .history_revision
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

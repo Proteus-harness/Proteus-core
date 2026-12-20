@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::HashSet};
+use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
 mod compacted_user;
 
@@ -36,7 +36,7 @@ fn prepare_history_update<'a>(
     runtime_user_messages: &HashSet<MessageId>,
 ) -> Result<PreparedHistoryUpdate<'a>> {
     prepare_owned_history_update(
-        current_history.to_vec(),
+        Arc::new(current_history.to_vec()),
         persisted_user_message,
         new_messages.to_vec(),
         history_replacement.map(<[_]>::to_vec),
@@ -46,7 +46,7 @@ fn prepare_history_update<'a>(
 }
 
 pub(super) fn prepare_owned_history_update<'a>(
-    current_history: Vec<CanonicalMessage>,
+    current_history: Arc<Vec<CanonicalMessage>>,
     persisted_user_message: &CanonicalMessage,
     new_messages: Vec<CanonicalMessage>,
     history_replacement: Option<Vec<CanonicalMessage>>,
@@ -57,8 +57,19 @@ pub(super) fn prepare_owned_history_update<'a>(
         !new_messages.is_empty(),
         "workflow returned no new persistent turn messages"
     );
+    // A checkpoint may already have installed a new live history. Reuse the
+    // opening buffer in that case. Otherwise borrow it until validation has
+    // selected a prefix, so replacement never copies the discarded messages.
+    let shared;
+    let prefix = match Arc::try_unwrap(current_history) {
+        Ok(rows) => Cow::Owned(rows),
+        Err(rows) => {
+            shared = rows;
+            Cow::Borrowed(shared.as_slice())
+        }
+    };
     prepare_update(
-        Cow::Owned(current_history),
+        prefix,
         persisted_user_message,
         Cow::Owned(new_messages),
         history_replacement.map(Cow::Owned),
@@ -185,7 +196,7 @@ impl super::AgentRuntime {
             if recorded_compactions > update.changed_count {
                 // The journal has superseded this whole proposal.
                 drop(update);
-                refresh_committed_history(&mut history, committed_history)?;
+                refresh_committed_history(Arc::make_mut(&mut history), committed_history)?;
                 ensure!(
                     preserve_completed_suffix,
                     "successful workflow discarded a committed preparation checkpoint"
@@ -195,7 +206,7 @@ impl super::AgentRuntime {
             if recorded_compactions == update.changed_count {
                 pending_compaction = None;
             }
-            refresh_committed_history(&mut history, committed_history)?;
+            refresh_committed_history(Arc::make_mut(&mut history), committed_history)?;
         }
         if history.starts_with(&update.final_messages) {
             ensure!(
@@ -263,7 +274,7 @@ impl super::AgentRuntime {
         self.session
             .history_revision
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        *history = update.final_messages;
+        *history = Arc::new(update.final_messages);
         Ok(())
     }
 }
@@ -274,7 +285,7 @@ impl super::SessionState {
             return Ok(());
         };
         let (committed, _) = store.committed_history(self.thread_id, turn_id).await?;
-        refresh_committed_history(&mut *self.history.lock().await, committed)
+        refresh_committed_history(Arc::make_mut(&mut *self.history.lock().await), committed)
     }
 }
 
@@ -572,7 +583,7 @@ mod tests {
             let replacement_rows = replacement.as_ref().map(Vec::as_ptr);
             let reports = compacted.then(changed_report);
             let update = prepare_owned_history_update(
-                vec![user.clone()],
+                Arc::new(vec![user.clone()]),
                 &user,
                 vec![assistant],
                 replacement,

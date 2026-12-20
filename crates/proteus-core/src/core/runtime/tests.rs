@@ -253,6 +253,33 @@ impl Workflow for SnapshotProbeWorkflow {
 }
 
 #[tokio::test]
+async fn idle_retirement_respects_the_run_lock_and_reclaims_rebuilt_validators() {
+    let cwd = tempfile::tempdir().unwrap();
+    let mut config = AppConfig::default();
+    config.active_provider = None;
+    config.tools.enabled = vec!["request_user_input".to_owned()];
+    let runtime = AgentRuntime::builder(config, cwd.path().to_owned())
+        .with_module_catalog(ModuleCatalog::default())
+        .build()
+        .unwrap();
+    let snapshot = runtime.snapshot().await;
+    let registry = &snapshot.registry;
+    let run = runtime.session.run_lock.lock().await;
+    assert_eq!(runtime.release_idle_component_workers().await.unwrap(), 0);
+    assert!(registry.tools.release_idle_validators() > 0);
+    drop(run);
+
+    for _ in 0..2 {
+        let selected = registry.tools_for_model(None).unwrap();
+        assert!(selected.get("request_user_input").is_some());
+        drop(selected);
+        // The public result still counts workers only.
+        assert_eq!(runtime.release_idle_component_workers().await.unwrap(), 0);
+        assert_eq!(registry.tools.release_idle_validators(), 0);
+    }
+}
+
+#[tokio::test]
 async fn turn_creates_unique_execution_scope() {
     let cwd = tempfile::tempdir().expect("temp dir");
     let runtime = AgentRuntime::builder(AppConfig::default(), cwd.path().to_path_buf())
@@ -284,11 +311,7 @@ async fn run_errors_when_workflow_returns_no_turn_messages() {
         .expect("runtime");
 
     replace_workflow_for_test(&runtime, Arc::new(ShortHistoryWorkflow)).await;
-    runtime
-        .session
-        .history
-        .lock()
-        .await
+    Arc::make_mut(&mut *runtime.session.history.lock().await)
         .push(CanonicalMessage::text(MessageRole::User, "previous"));
 
     let error = runtime
@@ -357,6 +380,7 @@ async fn compaction_replaces_runtime_and_session_history() {
     replace_workflow_for_test(&runtime, Arc::new(CompactingWorkflow)).await;
     {
         let mut history = runtime.session.history.lock().await;
+        let history = Arc::make_mut(&mut *history);
         history.push(CanonicalMessage::text(MessageRole::User, "old request"));
         history.push(CanonicalMessage::text(MessageRole::Assistant, "old answer"));
     }
