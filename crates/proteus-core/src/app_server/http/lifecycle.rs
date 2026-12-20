@@ -249,6 +249,12 @@ async fn resume_session(
         source,
     )
     .await?;
+    // A cold resume needs the discovered bindings, not a warm execution pool
+    // for every chat visited. The path gate still owns this new server: no
+    // admission can race retirement. Never do this on the live fast path.
+    if let Err(error) = next.release_idle_component_workers().await {
+        eprintln!("warning: could not park workers after HTTP resume: {error:#}");
+    }
     state.remember_server(next.clone()).await;
     session_opened(&next).await
 }

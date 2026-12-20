@@ -858,3 +858,72 @@ async fn new_session_loads_published_profile_before_starting_components() {
     next.shutdown().await;
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn cold_http_resume_parks_opted_in_workers_but_live_resume_keeps_them_warm() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("config.toml");
+    let mut config = crate::test_model::config();
+    config.modules.workflow = Some("finalization_probe".into());
+    config.components.insert(
+        "workflow".into(),
+        serde_json::from_value(json!({
+            "command": "python3",
+            "args": [std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/finalization_workflow.py")],
+            "release_when_idle": true,
+            "exports": {"workflow": {"finalization_probe": {}}}
+        }))
+        .unwrap(),
+    );
+    let launch = || AgentAppServer::launch(config.clone(), root.path().into(), Some(&profile));
+    let seed = launch().await.unwrap();
+    seed.send_user_message("first".into()).await.unwrap();
+    let dir = seed.session_dir_path().unwrap();
+    seed.shutdown().await;
+    drop(seed);
+
+    let (shutdown, _) = broadcast::channel(1);
+    let state = HttpAppState::new(launch().await.unwrap(), shutdown, test_security()).await;
+    let resume = || execute_resume(&state, None, dir.clone());
+    assert!(matches!(
+        resume().await,
+        StdioOutput::Response { ok: true, .. }
+    ));
+    let chat = state.server_for_session_dir(&dir).await.unwrap();
+    let runtime = chat.runtime.snapshot().await;
+    assert_eq!(
+        runtime
+            .registry
+            .release_idle_component_workers()
+            .await
+            .unwrap(),
+        0
+    );
+    // Reading the archived rows needs no execution workers. A real request
+    // must still start the workflow, and a second resume must not stop it.
+    assert!(
+        chat.transcript()
+            .await
+            .unwrap()
+            .iter()
+            .any(|m| m.text == "first")
+    );
+    assert_eq!(
+        chat.send_user_message("second".into()).await.unwrap().text,
+        "completed"
+    );
+    assert!(matches!(
+        resume().await,
+        StdioOutput::Response { ok: true, .. }
+    ));
+    assert_eq!(
+        runtime
+            .registry
+            .release_idle_component_workers()
+            .await
+            .unwrap(),
+        1
+    );
+    shutdown_test_servers(&state).await;
+}
