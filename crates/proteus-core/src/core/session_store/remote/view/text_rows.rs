@@ -30,7 +30,7 @@ impl<'a> TranscriptRowRef<'a> {
 }
 
 impl DisplayRows {
-    fn rows(&self) -> impl Iterator<Item = TranscriptRowRef<'_>> {
+    pub(super) fn rows(&self) -> impl Iterator<Item = TranscriptRowRef<'_>> {
         let (full, text): (&[_], &[_]) = match self {
             Self::Full(rows) => (rows, &[]),
             Self::Text(rows) => (&[], rows),

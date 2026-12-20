@@ -147,6 +147,19 @@ pub(super) fn write_transcript_iter<T: Serialize>(
     Some(section)
 }
 
+pub(super) fn write_staged(
+    store: &RemoteSessionStore,
+    source: &RemoteCacheSource,
+    rows: &super::Staged,
+) -> Option<Section> {
+    let mut section = Section::default();
+    let pack_before = rows.len().saturating_sub(PAGE_ROWS);
+    let iter = (0..rows.len()).map_while(|i| rows.read(i));
+    write_pages(store, source, iter, &mut section, pack_before)?;
+    // A failed read can leave orphaned leaves, never a partial manifest.
+    (section.rows == rows.len()).then_some(section)
+}
+
 /// Existing complete pages are immutable; only a bounded partial tail is read.
 pub(in crate::core::session_store::remote::view) fn append_section<
     T: Serialize + DeserializeOwned,

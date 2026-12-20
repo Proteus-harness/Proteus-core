@@ -37,10 +37,23 @@ impl SessionStorage for PausedCache {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn immediate_scroll_and_pinned_history_survive_publication_or_concurrent_append() {
     use crate::core::PreparedSession;
-    for advance in [false, true] {
+    for (advance, heavy) in [(false, false), (true, false), (false, true), (true, true)] {
         let (backend, original) = Backend::store();
         backend.append(2048);
         backend.append(2049);
+        if heavy {
+            let mut state = backend.0.lock().unwrap();
+            for record in &mut state.records {
+                let crate::core::JournalEntry::HistoryMutated(change) = &mut record.entry else {
+                    unreachable!()
+                };
+                let row = change.messages.last_mut().unwrap();
+                *row = crate::model_standard::CanonicalMessage::text(
+                    crate::model_standard::MessageRole::User,
+                    "🦀".repeat(1024 * 1024 + 1),
+                );
+            }
+        }
         let path = original.session_dir().to_owned();
         let (entered, writing) = mpsc::channel();
         let (resume, paused) = mpsc::channel();
@@ -53,11 +66,21 @@ async fn immediate_scroll_and_pinned_history_survive_publication_or_concurrent_a
         let prepared = PreparedSession::from_dir(service.clone(), path.clone()).unwrap();
         let (live, view, _) = prepared.into_display_view(full).unwrap();
         let cursor = view.cursor.unwrap();
-        assert_eq!(view.transcript.len(), 50);
-        assert_eq!(cursor.before, 4047);
+        assert_eq!(view.transcript.len(), if heavy { 1 } else { 50 });
+        assert_eq!(cursor.before, if heavy { 4096 } else { 4047 });
         writing.recv_timeout(Duration::from_secs(15)).unwrap();
 
         let reader = RemoteSessionStore::open(service, path).unwrap();
+        assert_eq!(
+            matches!(
+                &reader
+                    .publishing_transcript(Some(&cursor.revision))
+                    .unwrap()
+                    .rows,
+                super::super::publishing::PendingRows::Staged(_)
+            ),
+            heavy
+        );
         let pending_turns = reader.saved_transcript_turns(&cursor.revision).unwrap();
         assert_eq!(pending_turns.user_rows.len(), 4097);
         if advance {

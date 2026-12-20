@@ -426,8 +426,13 @@ fn cache_pages_have_a_byte_budget_and_tool_index_repairs_without_journal_scan() 
         .unwrap();
     assert_eq!(archive.start + archive.messages.len(), tail.start);
     assert_eq!(archive.start, 0);
-    let bounded = crate::core::session_read_cache::TranscriptWindow::new(Some(tail.start), 50).unwrap().bounded();
-    let adjacent = store.read_saved_transcript_page(bounded, Some(&tail.revision)).unwrap().unwrap();
+    let bounded = crate::core::session_read_cache::TranscriptWindow::new(Some(tail.start), 50)
+        .unwrap()
+        .bounded();
+    let adjacent = store
+        .read_saved_transcript_page(bounded, Some(&tail.revision))
+        .unwrap()
+        .unwrap();
     assert_eq!((adjacent.start, adjacent.messages.len()), (2, 1));
     let tool = header.tools.get("edit").unwrap();
     backend

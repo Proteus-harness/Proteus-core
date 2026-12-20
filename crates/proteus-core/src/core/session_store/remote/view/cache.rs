@@ -19,6 +19,7 @@ use serde_json::Value;
 
 use super::super::StorageService;
 use super::super::plain_history::PlainHistoryMessage;
+use super::publishing::{PendingRows, Staged};
 use super::*;
 use crate::core::session_store::remote::snapshot::RemoteJournalCursor;
 pub(super) use proteus_session_semantics::session_preview::canonical as session_preview;
@@ -561,14 +562,24 @@ impl<'a> NamedTranscript<'a> {
 
     pub(super) fn rows(self) -> Option<Vec<AppTranscriptMessage>> {
         match self {
-            Self::Pending(pending) => Some(pending.rows.copy_range(0..pending.rows.len())),
+            Self::Pending(pending) => match &pending.rows {
+                PendingRows::Memory(rows) => Some(rows.copy_range(0..rows.len())),
+                PendingRows::Staged(rows) => rows.range(0..rows.len()),
+            },
             Self::Saved(saved) => CheckedSection(&saved.section).read_full(saved.store),
         }
     }
 
     pub(super) fn visit(self, mut visit: impl FnMut(TranscriptRowRef<'_>)) -> Option<()> {
         match self {
-            Self::Pending(pending) => pending.rows.visit(visit),
+            Self::Pending(pending) => match &pending.rows {
+                PendingRows::Memory(rows) => rows.visit(visit),
+                PendingRows::Staged(rows) => {
+                    for i in 0..rows.len() {
+                        visit(TranscriptRowRef::Full(&rows.read(i)?));
+                    }
+                }
+            },
             Self::Saved(saved) => saved.visit(|row| visit(TranscriptRowRef::Full(row)))?,
         }
         Some(())
@@ -576,7 +587,17 @@ impl<'a> NamedTranscript<'a> {
 
     pub(super) fn summary(self) -> Option<(usize, TextPreview)> {
         match self {
-            Self::Pending(pending) => Some((pending.rows.len(), pending.rows.preview())),
+            Self::Pending(pending) => match &pending.rows {
+                PendingRows::Memory(rows) => Some((rows.len(), rows.preview())),
+                PendingRows::Staged(rows) => {
+                    let mut preview = TextPreview::default();
+                    for i in 0..rows.len() {
+                        let row = rows.read(i)?;
+                        preview.observe(row.role == "user", &row.text);
+                    }
+                    Some((rows.len(), preview))
+                }
+            },
             Self::Saved(saved) => {
                 let mut preview = TextPreview::default();
                 saved.visit(|row| preview.observe(row.role == "user", &row.text))?;
@@ -982,6 +1003,7 @@ pub(super) fn save_startup_model(
 pub(super) enum RowsRef<'a> {
     Full(&'a [AppTranscriptMessage]),
     Text(&'a [CompactTextRow]),
+    Staged(&'a Staged),
 }
 
 impl DisplayRows {
@@ -1109,6 +1131,7 @@ fn save_model_sections(
     let transcript = match rows {
         RowsRef::Full(rows) => write_transcript(store, source, rows)?,
         RowsRef::Text(rows) => write_transcript(store, source, rows)?,
+        RowsRef::Staged(rows) => pages::write_staged(store, source, rows)?,
     };
     let context = write_section(store, source, observations.as_ref())?;
     drop(observations);
@@ -1126,12 +1149,21 @@ fn save_model_sections(
                         rows.get(i)
                     })?
                 }
+                RowsRef::Staged(rows) => {
+                    common_prefix(store, &old_transcript, &transcript, rows.len(), |i| {
+                        rows.read(i)
+                    })?
+                }
             },
         })
     });
     let mut tools = BTreeMap::new();
     if let RowsRef::Full(rows) = rows {
         update_tools(store, source, &mut tools, rows)?;
+    } else if let RowsRef::Staged(rows) = rows {
+        for &index in rows.tools.values() {
+            update_tools(store, source, &mut tools, &[rows.read(index)?])?;
+        }
     }
     let header = Header {
         format: FORMAT,
@@ -1264,7 +1296,7 @@ pub(super) fn update_tools(
 
 const PLAN_TOOL: &str = "update_plan";
 
-fn accepted(name: &str, status: &str) -> bool {
+pub(super) fn accepted(name: &str, status: &str) -> bool {
     if name == PLAN_TOOL {
         // Match the Plan panel's saved view, not its optimistic live preview.
         status == "done"
@@ -1276,8 +1308,12 @@ fn accepted(name: &str, status: &str) -> bool {
 pub(super) fn tool_state(store: &RemoteSessionStore, name: &str) -> Option<AppLatestToolState> {
     if let Some(pending) = store.publishing_transcript(None) {
         let tool = match &pending.rows {
-            DisplayRows::Text(_) => None,
-            DisplayRows::Full(rows) => rows
+            PendingRows::Staged(rows) => match rows.tools.get(name) {
+                Some(&i) => Some(AppToolState::from(rows.read(i)?.tool.as_ref()?)),
+                None => None,
+            },
+            PendingRows::Memory(DisplayRows::Text(_)) => None,
+            PendingRows::Memory(DisplayRows::Full(rows)) => rows
                 .iter()
                 .rev()
                 .filter_map(|row| row.tool.as_ref())

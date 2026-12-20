@@ -1,8 +1,10 @@
 //! Serve verified startup rows while their disposable disk index is being written.
 use super::{
     AppContextHistorySummary, AppTranscriptPage, AppTranscriptTurns, CachedTranscriptPage,
-    DisplayRows, RemoteCacheSource, RemoteSessionStore, SessionUsageSnapshot,
+    DisplayRows, RemoteCacheSource, RemoteSessionStore, SessionUsageSnapshot, cache,
 };
+mod staged;
+pub(super) use staged::Staged;
 use std::sync::Arc;
 use tokio::{
     runtime::Handle,
@@ -30,10 +32,24 @@ pub(super) fn reserve(source: &RemoteCacheSource) -> Option<(SemaphorePermit<'st
 
 pub(in super::super) struct PublishingTranscript {
     pub(super) revision: String,
-    pub(super) rows: DisplayRows,
+    pub(super) rows: PendingRows,
     pub(super) context_summary: AppContextHistorySummary,
     pub(super) usage: Arc<SessionUsageSnapshot>,
     _permit: SemaphorePermit<'static>,
+}
+
+pub(super) enum PendingRows {
+    Memory(DisplayRows),
+    Staged(Staged),
+}
+
+impl PendingRows {
+    pub(super) fn for_cache(&self) -> cache::RowsRef<'_> {
+        match self {
+            Self::Memory(rows) => rows.for_cache(),
+            Self::Staged(rows) => cache::RowsRef::Staged(rows),
+        }
+    }
 }
 
 impl PublishingTranscript {
@@ -44,6 +60,15 @@ impl PublishingTranscript {
         usage: SessionUsageSnapshot,
         permit: SemaphorePermit<'static>,
     ) -> Self {
+        // A send may displace HEAD while the background upload is still in
+        // flight. The original cursor then lives until the reader closes.
+        let rows = if let Some(stage) = Staged::large(&rows) {
+            drop(rows);
+            crate::release_unused_allocator_pages();
+            PendingRows::Staged(stage)
+        } else {
+            PendingRows::Memory(rows)
+        };
         Self {
             revision,
             rows,
@@ -59,10 +84,14 @@ impl PublishingTranscript {
     }
 
     pub(super) fn turns(&self) -> AppTranscriptTurns {
+        let (total, user_rows) = match &self.rows {
+            PendingRows::Memory(rows) => (rows.len(), rows.user_rows()),
+            PendingRows::Staged(rows) => (rows.len(), rows.users.clone()),
+        };
         AppTranscriptTurns {
             revision: self.revision.clone(),
-            total: self.rows.len(),
-            user_rows: self.rows.user_rows(),
+            total,
+            user_rows,
         }
     }
 
@@ -70,9 +99,13 @@ impl PublishingTranscript {
         &self,
         window: crate::core::session_read_cache::TranscriptWindow,
     ) -> CachedTranscriptPage {
-        let total = self.rows.len();
+        let rows = match &self.rows {
+            PendingRows::Staged(stage) => return stage.page(window, &self.revision),
+            PendingRows::Memory(rows) => rows,
+        };
+        let total = rows.len();
         let mut range = window.range(total)?;
-        match &self.rows {
+        match rows {
             DisplayRows::Full(rows) => window.bound_live_tail(rows, &mut range),
             DisplayRows::Text(rows) => window.bound_live_tail(rows, &mut range),
         }
@@ -80,7 +113,7 @@ impl PublishingTranscript {
             revision: self.revision.clone(),
             start: range.start,
             total,
-            messages: self.rows.copy_range(range),
+            messages: rows.copy_range(range),
             base: None,
         })
     }

@@ -244,9 +244,7 @@ impl RemoteSessionStore {
                 usage,
                 permit,
             ));
-            let page = pending
-                .page(None.into())
-                .expect("tail of validated transcript");
+            let page = pending.page(None.into()).map_err(anyhow::Error::msg)?;
             *self.handles.publishing.lock().unwrap() = Some(pending.clone());
             let store = self.clone();
             runtime.spawn_blocking(move || {
@@ -297,9 +295,7 @@ impl RemoteSessionStore {
                 usage,
                 permit,
             ));
-            let page = pending
-                .page(None.into())
-                .expect("tail of validated transcript");
+            let page = pending.page(None.into()).map_err(anyhow::Error::msg)?;
             *self.handles.publishing.lock().unwrap() = Some(pending);
             return Ok((SessionReadView::from_page(summary, revision, page), None));
         }
