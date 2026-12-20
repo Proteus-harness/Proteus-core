@@ -11,6 +11,7 @@ use crate::ProcessModuleRpcError;
 use super::{
     ComponentFrame, WireDirection,
     broker::ControlCommand,
+    history::trace::Sample,
     invocation::ComponentHostRequest,
     json_size::serialized_payload_len,
     parse_component_frame, parse_wire_id,
@@ -20,6 +21,7 @@ use super::{
 
 impl LoopState {
     pub(super) fn handle_frame(&mut self, frame: Value) {
+        let trace = Sample::incoming(self, &frame);
         let frame = if let Some(transfers) = self.worker.as_mut().and_then(|w| w.chunks.as_mut()) {
             let canceled = super::history::chunks::Receiver::reply_id(&frame)
                 .and_then(|id| self.pending.get(id))
@@ -43,9 +45,9 @@ impl LoopState {
             }
         };
         match incoming {
-            ComponentFrame::Response { id, result } => self.handle_response(id, result),
+            ComponentFrame::Response { id, result } => self.handle_response(id, result, trace),
             ComponentFrame::Request { id, method, params } => {
-                self.handle_callback(id, method, params)
+                self.handle_callback(id, method, params, trace)
             }
             ComponentFrame::Notification { method, params } => {
                 self.handle_notification(method, params)
@@ -53,7 +55,12 @@ impl LoopState {
         }
     }
 
-    fn handle_response(&mut self, id: String, mut result: Result<Value, ProcessModuleRpcError>) {
+    fn handle_response(
+        &mut self,
+        id: String,
+        mut result: Result<Value, ProcessModuleRpcError>,
+        trace: Option<Sample>,
+    ) {
         let wire_id = match parse_wire_id(&id) {
             Ok(wire_id) => wire_id,
             Err(error) => {
@@ -113,11 +120,20 @@ impl LoopState {
                 }
             }
         }
+        if let (Some(sample), Ok(body)) = (trace, &result) {
+            sample.received(body);
+        }
         let terminal = pending.terminal_from_response(result);
         self.finish(&id, terminal);
     }
 
-    fn handle_callback(&mut self, id: String, method: String, params: Value) {
+    fn handle_callback(
+        &mut self,
+        id: String,
+        method: String,
+        params: Value,
+        trace: Option<Sample>,
+    ) {
         let wire_id = match parse_wire_id(&id) {
             Ok(wire_id) => wire_id,
             Err(error) => {
@@ -204,7 +220,7 @@ impl LoopState {
                     parent.authority.slot, parent.authority.contract_version
                 ),
             );
-            self.queue_callback_response(&id, Err(error));
+            self.queue_callback_response(&id, Err(error), None);
             self.protocol_failure(format!(
                 "callback {id} requested forbidden host method {method:?}"
             ));
@@ -225,7 +241,7 @@ impl LoopState {
                     self.options.max_pending_callbacks_per_root
                 ),
             );
-            self.queue_callback_response(&id, Err(error));
+            self.queue_callback_response(&id, Err(error), None);
             return;
         }
         if self.callbacks.len() >= self.options.max_pending_callbacks {
@@ -236,7 +252,7 @@ impl LoopState {
                     self.options.max_pending_callbacks
                 ),
             );
-            self.queue_callback_response(&id, Err(error));
+            self.queue_callback_response(&id, Err(error), None);
             return;
         }
         let Some(executor) = parent.executor.clone() else {
@@ -244,7 +260,7 @@ impl LoopState {
                 -32601,
                 "host callbacks are forbidden during synchronous invocation",
             );
-            self.queue_callback_response(&id, Err(error));
+            self.queue_callback_response(&id, Err(error), None);
             self.protocol_failure(format!("synchronous invocation received callback {id}"));
             return;
         };
@@ -259,25 +275,34 @@ impl LoopState {
         let callback_id = id.clone();
         let control_tx = self.control_tx.clone();
         let task = executor.spawn(async move {
-            let result = if let Some(history) = history {
+            let mut reply_trace = None;
+            let preparation = if let Some(history) = &history {
                 let base = history.lock().unwrap().clone();
-                match base.begin(&request.method, &mut request.params, false) {
-                    Ok(next) => dispatcher.dispatch(request).await.and_then(|mut value| {
-                        if let Some(next) = next {
+                base.begin(&request.method, &mut request.params, false)
+            } else {
+                Ok(None)
+            };
+            let result = match preparation {
+                Ok(next) => {
+                    if let Some(sample) = &trace {
+                        sample.received(&request.params);
+                    }
+                    dispatcher.dispatch(request).await.and_then(|mut value| {
+                        reply_trace = trace.as_ref().map(|sample| sample.reply(&value));
+                        if let (Some(next), Some(history)) = (next, history) {
                             next.finish(&mut value, true)
                                 .map_err(|e| ProcessModuleRpcError::new(-32603, e.to_string()))?;
                             *history.lock().unwrap() = next;
                         }
                         Ok(value)
-                    }),
-                    Err(e) => Err(ProcessModuleRpcError::new(-32602, e.to_string())),
+                    })
                 }
-            } else {
-                dispatcher.dispatch(request).await
+                Err(e) => Err(ProcessModuleRpcError::new(-32602, e.to_string())),
             };
             let command = ControlCommand::CallbackComplete {
                 generation,
                 callback_id,
+                trace: reply_trace.filter(|_| result.is_ok()),
                 result,
             };
             match control_tx.try_send(command) {
@@ -315,6 +340,7 @@ impl LoopState {
         generation: u64,
         callback_id: &str,
         result: Result<Value, ProcessModuleRpcError>,
+        trace: Option<Sample>,
     ) {
         if generation != self.generation {
             return;
@@ -326,13 +352,14 @@ impl LoopState {
             return;
         };
         parent.outstanding_callbacks.remove(callback_id);
-        self.queue_callback_response(callback_id, result);
+        self.queue_callback_response(callback_id, result, trace);
     }
 
     fn queue_callback_response(
         &mut self,
         callback_id: &str,
         result: Result<Value, ProcessModuleRpcError>,
+        trace: Option<Sample>,
     ) {
         let frame = match result {
             Ok(value) => wire::callback_result(callback_id, value),
@@ -343,6 +370,7 @@ impl LoopState {
                 frame,
                 ProcessFrameLane::Control,
                 self.options.max_outbound_frame_bytes,
+                trace,
             )
         });
         if let Some(Err(error)) = send_result {

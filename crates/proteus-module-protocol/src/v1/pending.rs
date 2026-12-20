@@ -16,7 +16,7 @@ use crate::{ProcessComponentBinding, ProcessContractAuthority, ProcessModuleRpcE
 use super::{
     broker::ControlCommand,
     config::ComponentBrokerOptions,
-    history::chunks,
+    history::{chunks, trace::Sample},
     invocation::{AsyncHostRequestDispatcher, CancelCause, InvocationRef, InvocationTerminal},
     notification::NotificationSink,
     signal::CommandSender,
@@ -134,7 +134,11 @@ impl WorkerGeneration {
         frame: Value,
         lane: ProcessFrameLane,
         limit: usize,
+        mut trace: Option<Sample>,
     ) -> Result<FrameDispatch, SendFrameError> {
+        if let Some(sample) = &mut trace {
+            sample.outgoing(self, &frame);
+        }
         let writer = self.transport.frame_writer();
         let frame = if let Some(transfers) = &self.chunks {
             match chunks::split(frame, limit).map_err(|error| match error {
@@ -151,18 +155,34 @@ impl WorkerGeneration {
                 chunks::Outgoing::Single(frame) => frame,
                 chunks::Outgoing::Batch(batch) => {
                     let (file, bytes) = batch.into_parts();
-                    return self
-                        .transport
-                        .queue_json_lines(file, bytes, lane, &transfers.outgoing);
+                    let dispatch =
+                        self.transport
+                            .queue_json_lines(file, bytes, lane, &transfers.outgoing)?;
+                    if let Some(sample) = trace {
+                        sample.queued(bytes, "batch", transfers.outgoing.byte_usage());
+                    }
+                    return Ok(dispatch);
                 }
             }
         } else {
             frame
         };
-        match lane {
+        let trace = trace.map(|sample| {
+            let bytes = super::json_size::serialized_payload_len(&frame).unwrap_or_default() + 1;
+            (sample, bytes)
+        });
+        let dispatch = match lane {
             ProcessFrameLane::Data => writer.queue_frame(frame),
             ProcessFrameLane::Control => writer.queue_control_frame(frame),
+        }?;
+        if let Some((sample, bytes)) = trace {
+            let queue = match lane {
+                ProcessFrameLane::Data => "data",
+                ProcessFrameLane::Control => "control",
+            };
+            sample.queued(bytes, queue, writer.byte_usage(lane));
         }
+        Ok(dispatch)
     }
 }
 

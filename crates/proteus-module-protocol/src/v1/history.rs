@@ -9,6 +9,8 @@ use std::sync::Arc;
 pub mod chunks;
 mod reference;
 mod spool;
+#[cfg(feature = "host")]
+pub(super) mod trace;
 use reference::HistoryRef;
 pub use reference::{REF_FEATURE, Scope};
 

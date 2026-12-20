@@ -330,6 +330,11 @@ enum Frames {
 pub struct BatchBudget(Arc<WriterBudget>);
 
 impl BatchBudget {
+    /// Snapshot of (reserved, capacity) in bytes, including the active write.
+    pub fn byte_usage(&self) -> (usize, usize) {
+        self.0.byte_usage()
+    }
+
     pub fn new(max_bytes: usize) -> Self {
         Self(Arc::new(WriterBudget {
             max_bytes,
@@ -345,6 +350,11 @@ struct WriterBudget {
 }
 
 impl WriterBudget {
+    fn byte_usage(&self) -> (usize, usize) {
+        let queued = self.queued_bytes.lock().unwrap_or_else(|e| e.into_inner());
+        (*queued, self.max_bytes)
+    }
+
     fn reserve(
         self: &Arc<Self>,
         lane: ProcessFrameLane,
@@ -422,6 +432,14 @@ impl fmt::Debug for ProcessFrameWriter {
 }
 
 impl ProcessFrameWriter {
+    /// Single-frame lane (reserved, capacity), excluding separate batch budgets.
+    pub fn byte_usage(&self, lane: ProcessFrameLane) -> (usize, usize) {
+        match lane {
+            ProcessFrameLane::Control => self.control_budget.byte_usage(),
+            ProcessFrameLane::Data => self.data_budget.byte_usage(),
+        }
+    }
+
     pub fn send_frame(&self, value: Value) -> std::result::Result<(), SendFrameError> {
         self.queue_frame(value)?.wait()
     }

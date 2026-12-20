@@ -104,6 +104,7 @@ pub(crate) enum ControlCommand {
         generation: u64,
         callback_id: String,
         result: Result<Value, crate::ProcessModuleRpcError>,
+        trace: Option<Box<super::history::trace::Sample>>,
     },
     Inspect {
         ack: mpsc::Sender<ComponentBrokerSnapshot>,

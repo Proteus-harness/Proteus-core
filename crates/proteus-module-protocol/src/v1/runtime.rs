@@ -161,7 +161,8 @@ impl LoopState {
                 generation,
                 callback_id,
                 result,
-            } => self.complete_callback(generation, &callback_id, result),
+                trace,
+            } => self.complete_callback(generation, &callback_id, result, trace.map(|s| *s)),
             ControlCommand::Inspect { ack } => {
                 let _ = ack.send(self.snapshot());
             }
@@ -503,6 +504,11 @@ impl LoopState {
                 .and_then(serde_json::Value::as_bool)
                 == Some(true)
         });
+        let trace = super::history::trace::Sample::invocation(
+            &pending.invocation.target.slot,
+            &pending.method,
+            params,
+        );
         let history = self.worker.as_ref().and_then(|worker| {
             if worker
                 .manifest
@@ -571,6 +577,7 @@ impl LoopState {
                 frame,
                 ProcessFrameLane::Data,
                 self.options.max_outbound_frame_bytes,
+                trace,
             );
         let dispatch = match dispatch {
             Ok(dispatch) => dispatch,

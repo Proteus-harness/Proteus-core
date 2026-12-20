@@ -426,6 +426,12 @@ pub struct Receiver {
 }
 
 impl Receiver {
+    /// Already charged compact JSON lines, excluding the final envelope.
+    #[cfg(feature = "host")]
+    pub(crate) fn staged_bytes(&self) -> usize {
+        self.budget.bytes
+    }
+
     /// Cancel an in-progress terminal reply. Keep consuming and checking the
     /// atomic stream to its envelope so the next invocation stays in sync.
     pub fn cancel(&mut self, id: &str) {
