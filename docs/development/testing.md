@@ -5,6 +5,10 @@
 [таблица](#evidence-matrix). При разборе сбоя в приложении пригодится
 [ручная диагностика](dogfood-gate.md).
 
+Изменения транспорта, проекции и хранения проверяйте на [стенде скрытой
+истории](history-benchmark.md). [Трассировка по методам](history-wire-tracing.md)
+показывает, какие вызовы передают массивы повторно.
+
 В Core GitHub Actions запускаются вручную через `workflow_dispatch`.
 Для общей Linux-поставки есть отдельный
 [процесс сборки Desktop](https://github.com/Proteus-harness/Proteus-desktop/blob/main/.github/workflows/release.yml).
