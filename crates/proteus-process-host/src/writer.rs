@@ -1,6 +1,7 @@
 use std::{
     error::Error,
-    fmt, io,
+    fmt,
+    io::{self, BufRead, Read},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -156,9 +157,19 @@ const DISPATCH_WRITTEN: u8 = 2;
 const DISPATCH_CANCELED: u8 = 3;
 const DISPATCH_FAILED: u8 = 4;
 
-#[derive(Debug)]
 struct DispatchCompletion {
     result: Mutex<Option<std::result::Result<(), SendFrameError>>>,
+    // Admission may be canceled behind a blocked pipe. Release both the
+    // payload (including any temporary file) and its byte permit immediately.
+    queued: Mutex<Option<(Frames, WriterPermit)>>,
+}
+
+impl fmt::Debug for DispatchCompletion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DispatchCompletion")
+            .field("result", &self.result)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Completion token for one frame accepted into a bounded writer lane.
@@ -176,11 +187,18 @@ pub struct FrameDispatch {
 }
 
 impl FrameDispatch {
-    fn queued(status: WriterStatus, lifecycle: ProcessLifecycle, wake: ProcessWake) -> Self {
+    fn queued(
+        status: WriterStatus,
+        lifecycle: ProcessLifecycle,
+        wake: ProcessWake,
+        frames: Frames,
+        permit: WriterPermit,
+    ) -> Self {
         Self {
             state: Arc::new(AtomicU8::new(DISPATCH_QUEUED)),
             completion: Arc::new(DispatchCompletion {
                 result: Mutex::new(None),
+                queued: Mutex::new(Some((frames, permit))),
             }),
             status,
             lifecycle,
@@ -202,6 +220,7 @@ impl FrameDispatch {
         {
             return false;
         }
+        self.completion.queued.lock().unwrap().take();
         self.complete(Err(SendFrameError::CanceledBeforeWrite));
         true
     }
@@ -300,17 +319,10 @@ impl FrameDispatch {
     }
 }
 
-enum WriterCommand {
-    Frame {
-        frames: Frames,
-        dispatch: FrameDispatch,
-        _permit: WriterPermit,
-    },
-}
-
 enum Frames {
     Single(Value),
     Batch(Vec<Value>),
+    JsonLines(std::fs::File, usize),
 }
 
 /// Separate aggregate budget for a protocol's multipart writes. Share one
@@ -383,8 +395,8 @@ impl Drop for WriterPermit {
 /// concurrent callers cannot interleave bytes from different frames.
 #[derive(Clone)]
 pub struct ProcessFrameWriter {
-    control_commands: SyncSender<WriterCommand>,
-    data_commands: SyncSender<WriterCommand>,
+    control_commands: SyncSender<FrameDispatch>,
+    data_commands: SyncSender<FrameDispatch>,
     status: WriterStatus,
     stopping: Arc<AtomicBool>,
     lifecycle: ProcessLifecycle,
@@ -457,6 +469,21 @@ impl ProcessFrameWriter {
         self.enqueue(Frames::Batch(frames), lane, &budget.0)
     }
 
+    pub(crate) fn queue_json_lines(
+        &self,
+        file: std::fs::File,
+        bytes: usize,
+        lane: ProcessFrameLane,
+        budget: &BatchBudget,
+    ) -> std::result::Result<FrameDispatch, SendFrameError> {
+        if bytes == 0 || file.metadata().map(|m| m.len()).ok() != Some(bytes as u64) {
+            return Err(SendFrameError::InvalidFrame {
+                reason: "invalid JSON batch length".into(),
+            });
+        }
+        self.enqueue(Frames::JsonLines(file, bytes), lane, &budget.0)
+    }
+
     fn enqueue(
         &self,
         frames: Frames,
@@ -470,11 +497,15 @@ impl ProcessFrameWriter {
             return Err(self.status.fail(reason));
         }
 
+        let mut total = 0usize;
         let values = match &frames {
             Frames::Single(value) => std::slice::from_ref(value),
             Frames::Batch(values) => values.as_slice(),
+            Frames::JsonLines(_, bytes) => {
+                total = *bytes;
+                &[]
+            }
         };
-        let mut total = 0usize;
         for value in values {
             let bytes = compact_json_len(value).map_err(|error| SendFrameError::InvalidFrame {
                 reason: error.to_string(),
@@ -493,17 +524,14 @@ impl ProcessFrameWriter {
             self.status.clone(),
             self.lifecycle.clone(),
             self.wake.clone(),
-        );
-        let command = WriterCommand::Frame {
             frames,
-            dispatch: dispatch.clone(),
-            _permit: permit,
-        };
+            permit,
+        );
         let (sender, max_queued_writes) = match lane {
             ProcessFrameLane::Control => (&self.control_commands, self.max_queued_control_writes),
             ProcessFrameLane::Data => (&self.data_commands, self.max_queued_writes),
         };
-        match sender.try_send(command) {
+        match sender.try_send(dispatch.clone()) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
                 return Err(SendFrameError::QueueFull {
@@ -519,6 +547,30 @@ impl ProcessFrameWriter {
     }
 }
 
+fn write_json_lines(
+    writer: &mut impl io::Write,
+    file: std::fs::File,
+    mut remaining: usize,
+    limit: usize,
+) -> anyhow::Result<()> {
+    let mut reader = io::BufReader::new(file);
+    let mut line = Vec::new();
+    while remaining > 0 {
+        line.clear();
+        let len = (&mut reader)
+            .take(limit.min(remaining) as u64)
+            .read_until(b'\n', &mut line)?;
+        anyhow::ensure!(
+            line.last() == Some(&b'\n'),
+            "oversized or truncated newline batch"
+        );
+        writer.write_all(&line)?;
+        remaining -= len;
+    }
+    writer.flush()?;
+    Ok(())
+}
+
 pub(crate) fn spawn_writer<W, F>(
     mut stdin: W,
     framing: F,
@@ -531,8 +583,9 @@ where
     W: io::Write + Send + 'static,
     F: Framing,
 {
-    let (control_tx, control_commands) = mpsc::sync_channel(limits.max_queued_control_writes);
-    let (data_tx, data_commands) = mpsc::sync_channel(limits.max_queued_writes);
+    let (control_tx, control_commands) =
+        mpsc::sync_channel::<FrameDispatch>(limits.max_queued_control_writes);
+    let (data_tx, data_commands) = mpsc::sync_channel::<FrameDispatch>(limits.max_queued_writes);
     let status = WriterStatus::default();
     let control_budget = Arc::new(WriterBudget {
         max_bytes: limits.max_queued_control_write_bytes,
@@ -564,7 +617,7 @@ where
             if stopping.load(Ordering::Acquire) {
                 break;
             }
-            let command = match control_commands.try_recv() {
+            let dispatch = match control_commands.try_recv() {
                 Ok(command) => command,
                 Err(_) => match data_commands.try_recv() {
                     Ok(command) => command,
@@ -575,43 +628,47 @@ where
                     }
                 },
             };
-            match command {
-                WriterCommand::Frame {
-                    frames,
-                    dispatch,
-                    _permit,
-                } => {
-                    if !dispatch.begin_write() {
-                        continue;
-                    }
-                    if stopping.load(Ordering::Acquire) {
-                        dispatch.finish(Err(status.fail("process transport stopped")));
-                        break;
-                    }
-                    let result = match frames {
-                        Frames::Single(value) => framing.write_frame(&mut stdin, &value),
-                        Frames::Batch(values) => values
-                            .into_iter()
-                            .try_for_each(|value| framing.write_frame(&mut stdin, &value)),
-                    };
-                    match result {
-                        Ok(()) => dispatch.finish(Ok(())),
-                        Err(error) => {
-                            let failure = status
-                                .fail(format!("failed to write frame to child stdin: {error}"));
-                            dispatch.finish(Err(failure));
-                            break;
-                        }
-                    }
+            if !dispatch.begin_write() {
+                continue;
+            }
+            let (frames, _permit) = dispatch
+                .completion
+                .queued
+                .lock()
+                .unwrap()
+                .take()
+                .expect("claimed frame");
+            if stopping.load(Ordering::Acquire) {
+                dispatch.finish(Err(status.fail("process transport stopped")));
+                break;
+            }
+            let result = match frames {
+                Frames::Single(value) => framing.write_frame(&mut stdin, &value),
+                Frames::Batch(values) => values
+                    .into_iter()
+                    .try_for_each(|value| framing.write_frame(&mut stdin, &value)),
+                Frames::JsonLines(file, bytes) => {
+                    write_json_lines(&mut stdin, file, bytes, limits.max_frame_bytes)
+                }
+            };
+            match result {
+                Ok(()) => dispatch.finish(Ok(())),
+                Err(error) => {
+                    let failure =
+                        status.fail(format!("failed to write frame to child stdin: {error}"));
+                    dispatch.finish(Err(failure));
+                    break;
                 }
             }
         }
         stopping.store(true, Ordering::Release);
         let failure = status.fail("child stdin writer stopped");
         wake.notify();
-        for command in control_commands.try_iter().chain(data_commands.try_iter()) {
-            let WriterCommand::Frame { dispatch, .. } = command;
-            dispatch.finish(Err(failure.clone()));
+        for dispatch in control_commands.try_iter().chain(data_commands.try_iter()) {
+            if dispatch.begin_write() {
+                dispatch.completion.queued.lock().unwrap().take();
+                dispatch.finish(Err(failure.clone()));
+            }
         }
     });
     (writer, thread)

@@ -8,7 +8,7 @@ use crate::{ProcessComponentBinding, handshake::validate_manifest};
 
 use super::{
     COMPONENT_PROTOCOL_V3, ComponentFrame, WireDirection,
-    history::chunks,
+    history::{REF_FEATURE, Scope, chunks},
     parse_component_frame, parse_wire_id,
     pending::WorkerGeneration,
     wire::{host_id, initialize_request},
@@ -23,6 +23,11 @@ pub(super) fn initialize_transport(
 ) -> Result<WorkerGeneration> {
     let started = Instant::now();
     let mut initialize = binding.initialize();
+    let scope = Scope::new()?;
+    initialize
+        .metadata
+        .0
+        .insert(REF_FEATURE.into(), scope.offer());
     initialize
         .metadata
         .0
@@ -67,14 +72,25 @@ pub(super) fn initialize_transport(
         serde_json::from_value(result.map_err(anyhow::Error::from)?)
             .context("component-v1 initialize returned an invalid manifest")?;
     validate_manifest(&manifest, binding, COMPONENT_PROTOCOL_V3)?;
-    Ok(WorkerGeneration {
-        chunks: (manifest
+    let mut transfers = (manifest
+        .metadata
+        .0
+        .get(chunks::FEATURE)
+        .and_then(serde_json::Value::as_bool)
+        == Some(true))
+    .then(super::pending::HistoryTransfers::default);
+    if let Some(transfers) = &mut transfers
+        && manifest
             .metadata
             .0
-            .get(chunks::FEATURE)
-            .and_then(serde_json::Value::as_bool)
-            == Some(true))
-        .then(Default::default),
+            .get(REF_FEATURE)
+            .and_then(Scope::from_offer)
+            == Some(scope)
+    {
+        transfers.scope = Some(scope);
+    }
+    Ok(WorkerGeneration {
+        chunks: transfers,
         stored: None,
         history: None,
         transport,

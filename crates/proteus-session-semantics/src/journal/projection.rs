@@ -120,6 +120,15 @@ impl JournalValidationState {
         Arc::clone(&self.history)
     }
 
+    /// Change only the backing of accepted rows. Never expose mutable history
+    /// (which would invalidate the identity indexes), or modify an older pin.
+    pub fn evict_history(
+        &mut self,
+        pages: &proteus_contracts::model_standard::HistoryPages,
+    ) -> std::io::Result<usize> {
+        pages.evict(Arc::make_mut(&mut self.history).as_mut_slice())
+    }
+
     /// Rows before this boundary already appeared in explicit history records.
     pub fn explicit_history_prefix_len(&self) -> usize {
         self.explicit_history_prefix_len

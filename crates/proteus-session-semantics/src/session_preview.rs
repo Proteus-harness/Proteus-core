@@ -12,12 +12,14 @@ const PREVIEW_CHARS: usize = 160;
 /// A catalogue excerpt from canonical conversation messages.
 pub fn canonical(messages: &[CanonicalMessage]) -> Option<String> {
     let preview = |message: &CanonicalMessage| {
-        message.parts.iter().find_map(|part| match &part.payload {
-            ContentPart::Text { text }
-            | ContentPart::Reasoning { text, .. }
-            | ContentPart::ReasoningSummary { text } => session_preview_text(text),
-            ContentPart::ToolResult { result } => preview_tool_result(result),
-            _ => None,
+        message.parts.with_parts(|parts| {
+            parts.iter().find_map(|part| match &part.payload {
+                ContentPart::Text { text }
+                | ContentPart::Reasoning { text, .. }
+                | ContentPart::ReasoningSummary { text } => session_preview_text(text),
+                ContentPart::ToolResult { result } => preview_tool_result(result),
+                _ => None,
+            })
         })
     };
     messages

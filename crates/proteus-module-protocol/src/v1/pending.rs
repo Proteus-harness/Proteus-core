@@ -113,6 +113,7 @@ pub(super) struct WorkerGeneration {
 }
 
 pub(super) struct HistoryTransfers {
+    pub scope: Option<super::history::Scope>,
     pub incoming: chunks::Receiver,
     outgoing: BatchBudget,
 }
@@ -120,6 +121,7 @@ pub(super) struct HistoryTransfers {
 impl Default for HistoryTransfers {
     fn default() -> Self {
         Self {
+            scope: None,
             incoming: chunks::Receiver::default(),
             outgoing: BatchBudget::new(chunks::MAX_BATCH_BYTES),
         }
@@ -135,15 +137,23 @@ impl WorkerGeneration {
     ) -> Result<FrameDispatch, SendFrameError> {
         let writer = self.transport.frame_writer();
         let frame = if let Some(transfers) = &self.chunks {
-            match chunks::split(frame, limit).map_err(|(bytes, max_frame_bytes)| {
-                SendFrameError::FrameTooLarge {
-                    bytes,
-                    max_frame_bytes,
+            match chunks::split(frame, limit).map_err(|error| match error {
+                chunks::SplitError::Limit(bytes, max_frame_bytes) => {
+                    SendFrameError::FrameTooLarge {
+                        bytes,
+                        max_frame_bytes,
+                    }
                 }
+                chunks::SplitError::Spool(error) => SendFrameError::InvalidFrame {
+                    reason: error.to_string(),
+                },
             })? {
                 chunks::Outgoing::Single(frame) => frame,
-                chunks::Outgoing::Batch(frames) => {
-                    return writer.queue_batch(frames, lane, &transfers.outgoing);
+                chunks::Outgoing::Batch(batch) => {
+                    let (file, bytes) = batch.into_parts();
+                    return self
+                        .transport
+                        .queue_json_lines(file, bytes, lane, &transfers.outgoing);
                 }
             }
         } else {

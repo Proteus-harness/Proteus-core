@@ -4,13 +4,17 @@
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::{
+    fs::File,
+    io::{self, BufReader, BufWriter, Read, Seek, Write},
+};
 
 use super::super::{MAX_COMPONENT_FRAME_BYTES, json_size::serialized_payload_len, parse_wire_id};
-use super::weight;
+use super::{spool, weight};
 
 pub const FEATURE: &str = "proteus/history_chunks_v1";
 const METHOD: &str = "$/proteus/historyChunk";
-const TARGET: usize = 4 * 1024 * 1024;
+const TARGET: usize = 512 * 1024;
 pub const MAX_BATCH_BYTES: usize = 512 * 1024 * 1024;
 const MAX_WEIGHT: usize = 2 * MAX_BATCH_BYTES;
 const MAX_PARTS: usize = 65_536;
@@ -50,10 +54,22 @@ fn paths(frame: &Value) -> &'static [&'static str] {
                 .and_then(Value::as_str)
                 == Some("commit") =>
         {
-            &[
+            const COMMIT: &[&str] = &[
                 "/params/params/commit/entry/payload/messages",
                 "/params/params/commit/entry/payload/request/messages",
-            ]
+                "/params/params/commit/entry/payload/input/event/request/messages",
+                "/params/params/commit/entry/payload/output/request/messages",
+            ];
+            // These last two field indices are only understood by peers
+            // that negotiated history_ref_v1. Legacy commits keep their paths.
+            if frame
+                .pointer(COMMIT[2])
+                .is_some_and(|v| v.get("history_ref").is_some())
+            {
+                COMMIT
+            } else {
+                &COMMIT[..2]
+            }
         }
         None if frame.get("result").is_some() => &[
             "/result/messages",
@@ -82,7 +98,7 @@ fn field<'a>(frame: &'a mut Value, path: &str) -> Option<&'a mut Value> {
     let value = frame.pointer_mut(path)?;
     if value.get("history_seed").is_some() {
         value.get_mut("history_seed")
-    } else if value.get("history_base").is_some() {
+    } else if value.get("history_base").is_some() || value.get("history_ref").is_some() {
         value.get_mut("added")
     } else {
         Some(value)
@@ -102,12 +118,59 @@ fn part(id: &str, field: usize, offset: usize, rows: Value) -> Value {
 
 pub enum Outgoing {
     Single(Value),
-    Batch(Vec<Value>),
+    Batch(Batch),
+}
+
+/// A preflighted newline stream, never a queue of decoded pages. The writer
+/// owns the only handle and reads at pipe speed under one dispatch token.
+pub struct Batch {
+    file: File,
+    len: usize,
+}
+
+impl Batch {
+    pub fn into_parts(self) -> (File, usize) {
+        (self.file, self.len)
+    }
+
+    pub fn write_to(mut self, writer: &mut impl Write) -> io::Result<()> {
+        if io::copy(&mut self.file, writer)? != self.len as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated history batch",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub enum SplitError {
+    Limit(usize, usize),
+    Spool(io::Error),
+}
+
+impl From<io::Error> for SplitError {
+    fn from(error: io::Error) -> Self {
+        Self::Spool(error)
+    }
+}
+
+impl From<serde_json::Error> for SplitError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Spool(error.into())
+    }
+}
+
+fn write_part(out: &mut impl Write, frame: &Value) -> Result<(), SplitError> {
+    serde_json::to_writer(&mut *out, frame)?;
+    out.write_all(b"\n")?;
+    Ok(())
 }
 
 /// Move complete rows into pages. Leave small exchanges byte-for-byte intact.
-/// Error = (required bytes, limit); no frame has been published at this point.
-pub fn split(mut frame: Value, limit: usize) -> Result<Outgoing, (usize, usize)> {
+/// Neither a budget violation nor an I/O failure publishes a partial batch.
+pub fn split(mut frame: Value, limit: usize) -> Result<Outgoing, SplitError> {
     let fields = paths(&frame);
     let target = TARGET.min(limit);
     // At most six bytes per byte of string (a JSON control escape). Don't
@@ -124,7 +187,7 @@ pub fn split(mut frame: Value, limit: usize) -> Result<Outgoing, (usize, usize)>
     let Some(id) = frame.get("id").and_then(Value::as_str).map(str::to_owned) else {
         return Ok(Outgoing::Single(frame));
     };
-    let mut parts = Vec::new();
+    let mut out = BufWriter::with_capacity(64 * 1024, spool::create()?);
     let mut budget = Budget::default();
     for (index, path) in fields.iter().enumerate() {
         let Some(value) =
@@ -145,29 +208,27 @@ pub fn split(mut frame: Value, limit: usize) -> Result<Outgoing, (usize, usize)>
             if !page.is_empty() && size + 1 + len > target {
                 let next = offset + page.len();
                 budget.charge(size, weight_rows(&page))?;
-                parts.push(part(
-                    &id,
-                    index,
-                    offset,
-                    Value::Array(std::mem::take(&mut page)),
-                ));
+                write_part(
+                    &mut out,
+                    &part(&id, index, offset, Value::Array(std::mem::take(&mut page))),
+                )?;
                 offset = next;
                 size = header(offset);
             }
             size += usize::from(!page.is_empty()) + len;
-            if size > limit {
+            if size > target {
                 if len > MAX_COMPONENT_FRAME_BYTES {
-                    return Err((len, MAX_COMPONENT_FRAME_BYTES));
+                    return Err(SplitError::Limit(len, MAX_COMPONENT_FRAME_BYTES));
                 }
                 budget.charge_weight(weight(&row))?;
                 fragment_row(
                     &row,
+                    len,
                     target,
                     |fragment| {
                         let frame = part(&id, index, offset, fragment);
                         budget.charge(bytes(&frame) + 1, 0)?;
-                        parts.push(frame);
-                        Ok(())
+                        write_part(&mut out, &frame)
                     },
                     header(offset) - 2,
                 )?;
@@ -179,46 +240,96 @@ pub fn split(mut frame: Value, limit: usize) -> Result<Outgoing, (usize, usize)>
         }
         if !page.is_empty() {
             budget.charge(size, weight_rows(&page))?;
-            parts.push(part(&id, index, offset, Value::Array(page)));
+            write_part(&mut out, &part(&id, index, offset, Value::Array(page)))?;
         }
     }
-    if parts.is_empty() {
+    if budget.parts == 0 {
         return Ok(Outgoing::Single(frame));
     }
     // Missing all parts (or a whole field) must not look like a normal RPC.
-    frame["history_chunk_count"] = Value::from(parts.len());
+    frame["history_chunk_count"] = Value::from(budget.parts);
     let size = bytes(&frame) + 1;
     if size > limit {
-        return Err((size, limit));
+        return Err(SplitError::Limit(size, limit));
     }
     budget.charge(size, weight(&frame))?;
-    parts.push(frame);
-    Ok(Outgoing::Batch(parts))
+    write_part(&mut out, &frame)?;
+    out.flush()?;
+    let mut file = out.into_inner().map_err(|e| e.into_error())?;
+    file.rewind()?;
+    Ok(Outgoing::Batch(Batch {
+        file,
+        len: budget.bytes,
+    }))
 }
 
-// Only an individual oversized row needs a byte buffer. The compact JSON
-// contains no raw controls, so quoting it can at most double the byte count.
+// Serialize straight into a bounded UTF-8 window. Compact JSON contains no
+// raw controls; quoting a fragment can at most double its byte count.
 fn fragment_row(
     row: &Value,
+    total: usize,
     target: usize,
-    mut emit: impl FnMut(Value) -> Result<(), (usize, usize)>,
+    mut emit: impl FnMut(Value) -> Result<(), SplitError>,
     envelope: usize,
-) -> Result<(), (usize, usize)> {
-    let encoded = serde_json::to_string(row).expect("JSON Value");
+) -> Result<(), SplitError> {
+    let overhead = envelope + bytes(&json!({"start":total,"total":total,"text":""}));
+    let capacity = target.saturating_sub(overhead) / 2;
+    if capacity < 4 {
+        return Err(SplitError::Limit(overhead + 8, target));
+    }
     let mut start = 0;
-    while start < encoded.len() {
-        let mut fragment = json!({"start":start,"total":encoded.len(),"text":""});
-        let overhead = envelope + bytes(&fragment);
-        let end = encoded
-            .floor_char_boundary((start + target.saturating_sub(overhead) / 2).min(encoded.len()));
-        if start == end {
-            return Err((overhead + 8, target));
-        }
-        fragment["text"] = Value::String(encoded[start..end].to_owned());
-        emit(fragment)?;
-        start = end;
+    let mut sink = FragmentWriter {
+        buffer: String::with_capacity(capacity),
+        capacity,
+        error: None,
+        emit: |text: String| {
+            let mut fragment = json!({"start":start,"total":total});
+            start += text.len();
+            fragment["text"] = Value::String(text);
+            emit(fragment)
+        },
+    };
+    let result = serde_json::to_writer(&mut sink, row);
+    if let Some(error) = sink.error {
+        return Err(error);
+    }
+    result?;
+    if !sink.buffer.is_empty() {
+        (sink.emit)(sink.buffer)?;
     }
     Ok(())
+}
+
+struct FragmentWriter<F> {
+    buffer: String,
+    capacity: usize,
+    error: Option<SplitError>,
+    emit: F,
+}
+
+impl<F: FnMut(String) -> Result<(), SplitError>> Write for FragmentWriter<F> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        // serde_json's compact formatter writes complete UTF-8 string slices
+        // and ASCII escapes. Do not copy or rescan an arbitrarily large row.
+        let mut text = std::str::from_utf8(data).map_err(io::Error::other)?;
+        while !text.is_empty() {
+            let n = text.floor_char_boundary(self.capacity - self.buffer.len());
+            self.buffer.push_str(&text[..n]);
+            text = &text[n..];
+            if !text.is_empty() {
+                let full =
+                    std::mem::replace(&mut self.buffer, String::with_capacity(self.capacity));
+                if let Err(error) = (self.emit)(full) {
+                    self.error = Some(error);
+                    return Err(io::Error::other("failed to emit history fragment"));
+                }
+            }
+        }
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 fn weight_rows(rows: &[Value]) -> usize {
@@ -233,19 +344,19 @@ struct Budget {
 }
 
 impl Budget {
-    fn charge(&mut self, size: usize, weight: usize) -> Result<(), (usize, usize)> {
+    fn charge(&mut self, size: usize, weight: usize) -> Result<(), SplitError> {
         self.parts += 1;
         self.bytes = self.bytes.saturating_add(size);
         if self.parts > MAX_PARTS || self.bytes > MAX_BATCH_BYTES {
-            return Err((self.bytes, MAX_BATCH_BYTES));
+            return Err(SplitError::Limit(self.bytes, MAX_BATCH_BYTES));
         }
         self.charge_weight(weight)
     }
 
-    fn charge_weight(&mut self, weight: usize) -> Result<(), (usize, usize)> {
+    fn charge_weight(&mut self, weight: usize) -> Result<(), SplitError> {
         self.weight = self.weight.saturating_add(weight);
         if self.weight > MAX_WEIGHT {
-            return Err((self.weight, MAX_WEIGHT));
+            return Err(SplitError::Limit(self.weight, MAX_WEIGHT));
         }
         Ok(())
     }
@@ -305,18 +416,54 @@ struct Fragment {
 #[derive(Default)]
 pub struct Receiver {
     id: Option<String>,
-    fields: Vec<(usize, Vec<Value>)>,
-    fragment: Option<(usize, String)>,
+    fields: Vec<(usize, usize)>,
+    fragment: Option<(usize, usize)>,
+    spool: Option<BufWriter<File>>,
+    discard: bool,
     budget: Budget,
 }
 
 impl Receiver {
+    /// Cancel an in-progress terminal reply. Keep consuming and checking the
+    /// atomic stream to its envelope so the next invocation stays in sync.
+    pub fn cancel(&mut self, id: &str) {
+        if self.id.as_deref() == Some(id) {
+            self.spool = None;
+            self.discard = true;
+        }
+    }
+
+    #[cfg(feature = "host")]
+    pub(crate) fn reply_id(frame: &Value) -> Option<&str> {
+        if frame.get("method")?.as_str()? != METHOD {
+            return None;
+        }
+        frame.pointer("/params/id")?.as_str()
+    }
+
     pub fn finish(&self) -> Result<()> {
         ensure!(self.id.is_none(), "incomplete history transfer");
         Ok(())
     }
 
-    pub fn receive(&mut self, mut frame: Value) -> Result<Option<Value>> {
+    pub fn receive(&mut self, frame: Value) -> Result<Option<Value>> {
+        self.receive_or_discard(frame, false)
+    }
+
+    pub(crate) fn receive_or_discard(
+        &mut self,
+        frame: Value,
+        canceled: bool,
+    ) -> Result<Option<Value>> {
+        self.discard |= canceled;
+        let result = self.accept(frame);
+        if !matches!(result, Ok(None)) {
+            *self = Self::default();
+        }
+        result
+    }
+
+    fn accept(&mut self, mut frame: Value) -> Result<Option<Value>> {
         if frame.get("method").and_then(Value::as_str) == Some(METHOD) {
             ensure!(
                 frame["jsonrpc"] == "2.0" && frame.as_object().unwrap().len() == 3,
@@ -341,47 +488,61 @@ impl Receiver {
                 .is_none_or(|(index, _)| *index < part.field)
             {
                 ensure!(self.fragment.is_none(), "interrupted history row");
-                self.fields.push((part.field, Vec::new()));
+                self.fields.push((part.field, 0));
             }
             let (index, rows) = self.fields.last_mut().unwrap();
             ensure!(
-                *index == part.field && rows.len() == part.offset,
+                *index == part.field && *rows == part.offset,
                 "out-of-order history chunk"
             );
-            let page = match part.rows {
+            if self.spool.is_none() && !self.discard {
+                self.spool = Some(BufWriter::with_capacity(64 * 1024, spool::create()?));
+            }
+            match part.rows {
                 Value::Array(page) => {
                     ensure!(
                         self.fragment.is_none() && !page.is_empty(),
                         "invalid history page"
                     );
-                    page
+                    self.budget
+                        .charge_weight(weight_rows(&page))
+                        .map_err(|_| anyhow::anyhow!("history transfer exceeded memory budget"))?;
+                    *rows += page.len();
+                    let Some(spool) = self.spool.as_mut() else {
+                        return Ok(None);
+                    };
+                    for row in page {
+                        let len = bytes(&row);
+                        ensure!(len <= MAX_COMPONENT_FRAME_BYTES, "oversized history row");
+                        spool.write_all(&(len as u32).to_le_bytes())?;
+                        serde_json::to_writer(&mut *spool, &row)?;
+                    }
                 }
                 value => {
                     let Fragment { start, total, text } = serde_json::from_value(value)?;
-                    let (expected, buffer) =
-                        self.fragment.get_or_insert_with(|| (total, String::new()));
+                    let (expected, buffer) = self.fragment.get_or_insert((total, 0));
                     ensure!(
                         total <= MAX_COMPONENT_FRAME_BYTES
                             && total == *expected
                             && !text.is_empty()
-                            && start == buffer.len()
+                            && start == *buffer
                             && text.len() <= total.saturating_sub(start),
                         "invalid history fragment"
                     );
-                    buffer.push_str(&text);
-                    if buffer.len() < total {
+                    if let Some(spool) = self.spool.as_mut() {
+                        if start == 0 {
+                            spool.write_all(&(total as u32).to_le_bytes())?;
+                        }
+                        spool.write_all(text.as_bytes())?;
+                    }
+                    *buffer += text.len();
+                    if *buffer < total {
                         return Ok(None);
                     }
-                    let row =
-                        serde_json::from_str(buffer).context("invalid fragmented history row")?;
                     self.fragment = None;
-                    vec![row]
+                    *rows += 1;
                 }
-            };
-            self.budget
-                .charge_weight(weight_rows(&page))
-                .map_err(|_| anyhow::anyhow!("history transfer exceeded memory budget"))?;
-            rows.extend(page);
+            }
             return Ok(None);
         }
         let Some(id) = self.id.take() else {
@@ -404,18 +565,56 @@ impl Receiver {
             .map_err(|_| anyhow::anyhow!("history transfer exceeded budget"))?;
         frame.as_object_mut().unwrap().remove("history_chunk_count");
         let paths = paths(&frame);
-        for (index, rows) in self.fields.drain(..) {
+        for &(index, rows) in &self.fields {
             let target = paths
                 .get(index)
                 .and_then(|path| field(&mut frame, path))
                 .context("invalid history field")?;
             ensure!(
-                *target == json!({"history_chunks":rows.len()}),
+                *target == json!({"history_chunks":rows}),
                 "incomplete history field"
             );
-            *target = Value::Array(rows);
         }
-        self.budget = Budget::default();
+        for (i, path) in paths.iter().enumerate() {
+            if field(&mut frame, path).is_some_and(|v| v.get("history_chunks").is_some()) {
+                ensure!(
+                    self.fields.iter().any(|(index, _)| *index == i),
+                    "missing history field"
+                );
+            }
+        }
+        if self.discard {
+            ensure!(
+                frame.get("result").is_some() && frame.get("method").is_none(),
+                "expected canceled terminal response"
+            );
+            frame["result"] = Value::Null;
+            return Ok(Some(frame));
+        }
+        // Validate the entire envelope before constructing the one array
+        // required by the existing RPC interface. Recount fragmented values
+        // from their decoded representation as well as ordinary rows.
+        let spool = self.spool.as_mut().context("missing history spool")?;
+        spool.flush()?;
+        spool.rewind()?;
+        let mut reader = BufReader::with_capacity(64 * 1024, spool.get_ref());
+        let mut scratch = Vec::new();
+        self.budget.weight = weight(&frame);
+        for &(index, count) in &self.fields {
+            let mut rows = Vec::with_capacity(count.min(4096));
+            for _ in 0..count {
+                let mut len = [0; 4];
+                reader.read_exact(&mut len)?;
+                let row =
+                    spool::read_json(&mut reader, u32::from_le_bytes(len) as usize, &mut scratch)
+                        .context("invalid history spool row")?;
+                self.budget
+                    .charge_weight(weight(&row))
+                    .map_err(|_| anyhow::anyhow!("history transfer exceeded memory budget"))?;
+                rows.push(row);
+            }
+            *field(&mut frame, paths[index]).unwrap() = Value::Array(rows);
+        }
         Ok(Some(frame))
     }
 }

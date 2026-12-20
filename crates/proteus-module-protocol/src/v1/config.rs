@@ -131,7 +131,14 @@ impl ComponentBrokerOptions {
     }
 
     pub(crate) fn transport_limits(self) -> ProcessTransportLimits {
-        ProcessTransportLimits::new(self.receive_limits, self.data_writer_capacity)
+        // Decoded JSON can greatly outweigh its wire bytes. With a dedicated
+        // broker consumer, let the pipe pace the producer after two frames.
+        let window = ReceiveLimits::new(
+            self.receive_limits.max_buffered_frames().min(2),
+            self.receive_limits.max_buffered_bytes(),
+        );
+        ProcessTransportLimits::new(window, self.data_writer_capacity)
+            .with_receive_backpressure()
             .with_control_queue(self.control_writer_capacity)
             .with_write_byte_limits(
                 self.max_outbound_frame_bytes,

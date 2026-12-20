@@ -11,8 +11,10 @@ host = ["dep:proteus-process-host", "dep:tokio"]
 proteus-kernel-contracts = { path = "../proteus-kernel-contracts" }
 proteus-process-host = { path = "../proteus-process-host", optional = true }
 anyhow = "1"
+ring = "0.17"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
+tempfile = "3"
 tokio = { version = "1", features = ["rt", "sync", "time"], optional = true }
 
 [dev-dependencies]

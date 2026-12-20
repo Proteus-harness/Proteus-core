@@ -17,8 +17,60 @@ pub const HOOK_CONTEXT_PREPARATION_DIAGNOSTICS_FEATURE: &str =
 pub const HOOK_SHARED_CONTEXT_MESSAGES_FEATURE: &str = "hook_shared_context_messages_v1";
 pub const HOOK_MODEL_INSTRUCTIONS_FEATURE: &str = "hook.model_instructions.v1";
 pub const HOOK_REQUEST_PROJECTION_FEATURE: &str = "hook.request_projection.v1";
+pub const HOOK_INDEXED_HISTORY_FEATURE: &str = "hook.indexed_history.v1";
+pub const HISTORY_REF_KEY: &str = "proteus/history_ref_v1";
 pub const HOOK_NO_CONVERSATION_FEATURE: &str = "hook.no_conversation.v1";
 pub const PROCESS_HOOK_INVOKE_METHOD: &str = "hook.invoke";
+
+/// A preflight is read-only. The response is scoped to this invocation;
+/// ranges index the supplied canonical rows, never a presentation transcript.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistorySelectionQuery {
+    pub cwd: PathBuf,
+    pub attribution: ExecutionAttribution,
+    pub revision: u64,
+    pub rows: Vec<HistoryRowIdentity>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryRowIdentity {
+    pub id: crate::domain::MessageId,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HistorySelection {
+    pub revision: u64,
+    /// An empty selection asks for one bounded pass to rebuild a cold index.
+    /// `None` declines indexing without reading any bodies.
+    pub hidden: Vec<std::ops::Range<usize>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryIndexPage {
+    pub cwd: PathBuf,
+    pub attribution: ExecutionAttribution,
+    pub revision: u64,
+    pub start: usize,
+    pub total: usize,
+    pub messages: Vec<CanonicalMessage>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryIndexRequest {
+    pub prime_history: HistoryIndexPage,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistorySelectionRequest {
+    pub select_history: HistorySelectionQuery,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -131,6 +183,10 @@ pub enum HookTurnStatus {
 pub enum HookResponse {
     #[serde(deserialize_with = "deserialize_continue")]
     Continue,
+    /// The indexed invocation cannot prove the projection (e.g. a live
+    /// edit restored a block). Valid only as a side-effect-free retry signal.
+    #[serde(deserialize_with = "deserialize_continue")]
+    RequireHistory,
     ToolSelection {
         output: super::ToolSelectionOutput,
     },
@@ -382,11 +438,16 @@ fn validate_model_context(
     if messages.is_empty() {
         return Ok(());
     }
-    let original_parts = original
-        .iter()
-        .flat_map(|m| &m.parts)
-        .map(|p| (p.part_id, p))
-        .collect::<HashMap<_, _>>();
+    // Cold bodies omitted from a projection are not validation inputs. Index
+    // their identities, then compare only the parts that actually survived.
+    let mut original_parts = HashMap::new();
+    for row in original {
+        let mut index = 0;
+        row.parts.for_each_binding(|id, _, _| {
+            original_parts.insert(id, (&row.parts, index));
+            index += 1;
+        });
+    }
     let mut original_messages = original
         .iter()
         .map(|m| (m.id, Some(m)))
@@ -415,8 +476,8 @@ fn validate_model_context(
             }
         }
         for part in &message.parts {
-            if let Some(previous) = original_parts.get(&part.part_id) {
-                if *previous != part {
+            if let Some((parts, index)) = original_parts.get(&part.part_id) {
+                if parts.with_parts(|previous| &previous[*index] != part) {
                     bail!("hook model context changes immutable part {}", part.part_id);
                 }
             } else if let Some(previous) = new_parts.insert(part.part_id, part) {
@@ -434,6 +495,26 @@ fn validate_model_context(
 
 #[async_trait]
 pub trait HookHandler: Send + Sync {
+    async fn prime_history(
+        &self,
+        _page: HistoryIndexPage,
+        _cancellation: &super::CancellationToken,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn indexes_history(&self) -> bool {
+        false
+    }
+
+    async fn select_history(
+        &self,
+        _query: HistorySelectionQuery,
+        _cancellation: &super::CancellationToken,
+    ) -> Result<Option<HistorySelection>> {
+        Ok(None)
+    }
+
     /// A successful context-only projection is recorded in the final model
     /// request. Errors, child operations and full diagnostics keep the trace.
     fn projects_model_context(&self) -> bool {
@@ -452,6 +533,27 @@ pub trait HookHandler: Send + Sync {
 }
 #[async_trait]
 pub trait ExecutionHooks: Send + Sync {
+    /// Replace only archived rows in the invocation's private workflow input.
+    /// The canonical recorder and every durable ACK retain the full sequence.
+    async fn project_history(
+        &self,
+        _attribution: ExecutionAttribution,
+        _cwd: &std::path::Path,
+        _revision: u64,
+        _rows: &mut [CanonicalMessage],
+        _interruptions: &[super::WorkflowHistoryInterruption],
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn project_history_ack(&self, _messages: &mut [CanonicalMessage]) -> Result<()> {
+        Ok(())
+    }
+
+    fn restore_history(&self, _messages: &mut [CanonicalMessage]) -> Result<()> {
+        Ok(())
+    }
+
     fn is_active(&self) -> bool {
         true
     }

@@ -86,9 +86,20 @@ impl ModuleTransport {
     }
 
     pub fn write(&self, value: Value) -> Result<()> {
+        // One producer at a time may stage pages. A blocked stdout applies
+        // backpressure before other producers open more temporary batches.
+        let mut writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("worker writer lock poisoned"))?;
         let outgoing = if self.chunks {
-            chunks::split(value, self.max_frame_bytes).map_err(|(bytes, limit)| {
-                anyhow!("worker history transfer requires {bytes} bytes, limit {limit}")
+            chunks::split(value, self.max_frame_bytes).map_err(|error| match error {
+                chunks::SplitError::Limit(bytes, limit) => {
+                    anyhow!("worker history transfer requires {bytes} bytes, limit {limit}")
+                }
+                chunks::SplitError::Spool(error) => {
+                    anyhow!(error).context("worker history spool failed")
+                }
             })?
         } else {
             chunks::Outgoing::Single(value)
@@ -100,19 +111,12 @@ impl ModuleTransport {
             };
             serde_json::to_writer(&mut counter, value)?;
         }
-        // Do not interleave invocation threads inside a multipart exchange.
-        let mut writer = self
-            .writer
-            .lock()
-            .map_err(|_| anyhow!("worker writer lock poisoned"))?;
-        let mut emit = |frame: Value| -> Result<()> {
-            serde_json::to_writer(&mut *writer, &frame)?;
-            writer.write_all(b"\n")?;
-            Ok(())
-        };
         match outgoing {
-            chunks::Outgoing::Single(frame) => emit(frame)?,
-            chunks::Outgoing::Batch(frames) => frames.into_iter().try_for_each(emit)?,
+            chunks::Outgoing::Single(frame) => {
+                serde_json::to_writer(&mut *writer, &frame)?;
+                writer.write_all(b"\n")?;
+            }
+            chunks::Outgoing::Batch(batch) => batch.write_to(&mut *writer)?,
         }
         writer.flush()?;
         Ok(())

@@ -136,6 +136,12 @@ impl JournalValidationState {
                                 .as_ref()
                                 .is_some_and(|report| report.changed),
                         )?;
+                        if let HistoryMutationKind::CheckpointRebase { prefix_len } =
+                            mutation.mutation
+                        {
+                            self.retain_prefix_ids(prefix_len);
+                            appended = Some(history.len() - prefix_len);
+                        }
                         self.capture = Arc::new(capture);
                         self.history = Arc::new(history);
                         self.capture_owner = Some(owner);

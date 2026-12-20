@@ -14,7 +14,124 @@ fn batch(frame: Value) -> Vec<Value> {
     let Outgoing::Batch(parts) = split(frame, LIMIT).unwrap() else {
         panic!("expected chunks")
     };
-    parts
+    let mut bytes = vec![];
+    parts.write_to(&mut bytes).unwrap();
+    serde_json::Deserializer::from_slice(&bytes)
+        .into_iter()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[test]
+fn canceled_reply_discards_spool_and_drains_without_publishing_a_partial_array() -> Result<()> {
+    let original = json!({"jsonrpc":"2.0","id":"h:1:6","result":{"messages":rows()}});
+    let parts = batch(original.clone());
+    let mut incoming = Receiver::default();
+    assert!(incoming.receive(parts[0].clone())?.is_none());
+    assert!(incoming.spool.is_some());
+    incoming.cancel("h:1:9");
+    assert!(incoming.spool.is_some());
+    incoming.cancel("h:1:6");
+    let mut result = None;
+    for frame in parts.iter().skip(1) {
+        assert!(incoming.spool.is_none());
+        assert!(result.is_none());
+        result = incoming.receive(frame.clone())?;
+    }
+    assert_eq!(
+        result,
+        Some(json!({"jsonrpc":"2.0","id":"h:1:6","result":null}))
+    );
+    incoming.finish()?;
+    for frame in parts {
+        result = incoming.receive(frame)?;
+    }
+    assert_eq!(result, Some(original));
+    assert!(incoming.spool.is_none());
+    Ok(())
+}
+
+#[cfg(feature = "host")]
+#[test]
+fn one_frame_receive_window_resumes_and_preserves_a_fragmented_utf8_row() -> Result<()> {
+    use proteus_process_host::{
+        BatchBudget, NewlineJsonFraming, ProcessFrameLane, ProcessSpec, ProcessTransport,
+        ProcessTransportLimits, ReceiveLimits,
+    };
+    use std::time::Duration;
+    let limit = 32 * 1024;
+    let mut transport = ProcessTransport::spawn_with_limits(
+        &ProcessSpec::new("python3").args(["-c", "import sys\nfor line in sys.stdin.buffer:\n sys.stdout.buffer.write(line)\n sys.stdout.buffer.flush()"]),
+        NewlineJsonFraming::new(limit),
+        ProcessTransportLimits::new(ReceiveLimits::new(1, limit), 1).with_receive_backpressure(),
+    )?;
+    let original = json!({"jsonrpc":"2.0","id":"h:2:1","method":"run","params":{"params":{"history":[{"id":"tool","text":"Ж🦀\n".repeat(90_000)}]}}});
+    let Outgoing::Batch(batch) = split(original.clone(), limit).unwrap() else {
+        panic!("expected batch")
+    };
+    let (file, bytes) = batch.into_parts();
+    let dispatch = transport.queue_json_lines(
+        file,
+        bytes,
+        ProcessFrameLane::Data,
+        &BatchBudget::new(bytes),
+    )?;
+    let mut receiver = Receiver::default();
+    loop {
+        let part = transport.recv_frame(Duration::from_secs(5))?;
+        if let Some(frame) = receiver.receive(part)? {
+            assert_eq!(frame, original);
+            break;
+        }
+    }
+    dispatch.wait()?;
+    receiver.finish()?;
+    transport.terminate()
+}
+
+#[cfg(feature = "host")]
+#[test]
+fn canceled_queued_spool_returns_byte_credit_behind_a_blocked_pipe() -> Result<()> {
+    use proteus_process_host::{
+        BatchBudget, NewlineJsonFraming, ProcessFrameLane, ProcessSpec, ProcessTransport,
+        SendFrameError,
+    };
+    use std::time::{Duration, Instant};
+    let mut transport = ProcessTransport::spawn(
+        &ProcessSpec::new("python3").args([
+            "-c",
+            "import sys\nsys.stdin.buffer.read(1)\nimport time\ntime.sleep(10)",
+        ]),
+        NewlineJsonFraming::default(),
+    )?;
+    let barrier = transport
+        .frame_writer()
+        .queue_frame(json!({"data":"X".repeat(2 * 1024 * 1024)}))?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !barrier.is_started() && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert!(barrier.is_started() && !barrier.is_written());
+    let staged = || {
+        let frame = json!({"jsonrpc":"2.0","id":"h:1:7","method":"run","params":{"params":{"history":rows()}}});
+        let Outgoing::Batch(batch) = split(frame, LIMIT).unwrap() else {
+            panic!("expected batch")
+        };
+        batch.into_parts()
+    };
+    let (file, bytes) = staged();
+    let budget = BatchBudget::new(bytes);
+    let queued = transport.queue_json_lines(file, bytes, ProcessFrameLane::Data, &budget)?;
+    assert!(matches!(
+        transport.queue_json_lines(staged().0, bytes, ProcessFrameLane::Data, &budget),
+        Err(SendFrameError::QueueBytesFull { .. })
+    ));
+    assert!(queued.cancel_before_write());
+    assert_eq!(queued.wait(), Err(SendFrameError::CanceledBeforeWrite));
+    let replacement =
+        transport.queue_json_lines(staged().0, bytes, ProcessFrameLane::Data, &budget)?;
+    assert!(replacement.cancel_before_write());
+    transport.terminate()
 }
 
 fn round_trip(frame: Value) -> Result<()> {

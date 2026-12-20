@@ -21,7 +21,10 @@ use super::{
 impl LoopState {
     pub(super) fn handle_frame(&mut self, frame: Value) {
         let frame = if let Some(transfers) = self.worker.as_mut().and_then(|w| w.chunks.as_mut()) {
-            match transfers.incoming.receive(frame) {
+            let canceled = super::history::chunks::Receiver::reply_id(&frame)
+                .and_then(|id| self.pending.get(id))
+                .is_some_and(|p| p.cancel.is_some());
+            match transfers.incoming.receive_or_discard(frame, canceled) {
                 Ok(Some(frame)) => frame,
                 Ok(None) => return,
                 Err(error) => {
@@ -83,6 +86,10 @@ impl LoopState {
             self.protocol_failure(format!(
                 "invocation {id} returned terminal response with live callbacks"
             ));
+            return;
+        }
+        if pending.cancel.is_some() {
+            self.finish(&id, pending.terminal_from_response(result));
             return;
         }
         if pending.invocation.target.slot == "hook"

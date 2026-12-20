@@ -187,22 +187,15 @@ impl HistoryCapture {
             .collect();
         for message in history.iter().chain(appended) {
             message_ids.remove(&message.id);
-            for part in &message.parts {
-                part_ids.remove(&part.part_id);
-                match &part.payload {
-                    ContentPart::ToolCall { call } => {
-                        if let Some((count, _)) = pending.get_mut(call.id.as_str()) {
-                            *count = count.saturating_add(1);
-                        }
-                    }
-                    ContentPart::ToolResult { result } => {
-                        if let Some((_, recorded)) = pending.get_mut(result.call_id.as_str()) {
-                            *recorded = true;
-                        }
-                    }
-                    _ => {}
+            message.parts.for_each_binding(|part_id, call, result| {
+                part_ids.remove(&part_id);
+                if let Some((count, _)) = call.and_then(|id| pending.get_mut(id)) {
+                    *count = count.saturating_add(1);
                 }
-            }
+                if let Some((_, recorded)) = result.and_then(|id| pending.get_mut(id)) {
+                    *recorded = true;
+                }
+            });
         }
         let mut calls = Vec::new();
         for binding in bindings {

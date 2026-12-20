@@ -31,6 +31,7 @@ use crate::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProcessTransportLimits {
     receive: ReceiveLimits,
+    receive_backpressure: bool,
     max_queued_writes: usize,
     max_queued_control_writes: usize,
     max_frame_bytes: usize,
@@ -42,6 +43,7 @@ impl ProcessTransportLimits {
     pub const fn new(receive: ReceiveLimits, max_queued_writes: usize) -> Self {
         Self {
             receive,
+            receive_backpressure: false,
             max_queued_writes,
             max_queued_control_writes: DEFAULT_MAX_QUEUED_CONTROL_WRITES,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
@@ -52,6 +54,13 @@ impl ProcessTransportLimits {
 
     pub const fn with_control_queue(mut self, max_queued_control_writes: usize) -> Self {
         self.max_queued_control_writes = max_queued_control_writes;
+        self
+    }
+
+    /// Dedicated consumers may pause the pipe reader when the aggregate
+    /// budget is full. An individually oversized frame is still rejected.
+    pub const fn with_receive_backpressure(mut self) -> Self {
+        self.receive_backpressure = true;
         self
     }
 
@@ -279,7 +288,10 @@ impl<F: Framing> ProcessTransport<F> {
         // Each queued frame holds a receive-budget permit, so the channel can grow
         // on demand while retaining the configured frame and byte bounds.
         let (frame_tx, frame_rx) = mpsc::channel();
-        let receive_budget = ReceiveBudget::new(limits.receive);
+        let mut receive_budget = ReceiveBudget::new(limits.receive);
+        if limits.receive_backpressure {
+            receive_budget.backpressure = Some(wake.clone());
+        }
         let reader_status = ReaderStatus::default();
         let reader_thread = spawn_reader(
             stdout,
@@ -397,6 +409,20 @@ impl<F: Framing> ProcessTransport<F> {
     }
 }
 
+impl ProcessTransport<crate::NewlineJsonFraming> {
+    /// Admit a preflighted, rewound JSON-lines spool as a single atomic write.
+    /// The writer checks each line bound again as it drains the file.
+    pub fn queue_json_lines(
+        &self,
+        file: std::fs::File,
+        bytes: usize,
+        lane: crate::ProcessFrameLane,
+        budget: &crate::BatchBudget,
+    ) -> std::result::Result<crate::FrameDispatch, SendFrameError> {
+        self.writer.queue_json_lines(file, bytes, lane, budget)
+    }
+}
+
 impl<F: Framing> Drop for ProcessTransport<F> {
     fn drop(&mut self) {
         // Explicit termination already joined each transport worker.
@@ -421,7 +447,7 @@ where
 {
     thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
-        loop {
+        'frames: loop {
             let value = match framing.read_frame(&mut reader) {
                 Ok(value) => value,
                 Err(error) => {
@@ -441,11 +467,18 @@ where
                     break;
                 }
             };
-            let permit = match budget.reserve(serialized_bytes) {
-                Ok(permit) => permit,
-                Err(error) => {
-                    status.fail(error);
-                    break;
+            let permit = loop {
+                let observed = wake.revision();
+                if stopping.load(Ordering::Acquire) {
+                    break 'frames;
+                }
+                match budget.reserve(serialized_bytes) {
+                    Ok(permit) => break permit,
+                    Err(_) if budget.can_wait(serialized_bytes) => wake.wait(observed, None),
+                    Err(error) => {
+                        status.fail(error);
+                        break 'frames;
+                    }
                 }
             };
             let frame = BufferedFrame::new(value, permit);

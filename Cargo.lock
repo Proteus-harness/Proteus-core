@@ -1566,8 +1566,10 @@ dependencies = [
  "proteus-contracts",
  "proteus-kernel-contracts",
  "proteus-process-host",
+ "ring",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

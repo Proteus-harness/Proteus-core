@@ -91,6 +91,7 @@ struct ActiveInvocation {
 }
 
 struct ModuleRuntime {
+    history_scope: Option<history::Scope>,
     stored: Mutex<Option<history::Stored>>,
     component: ModuleExports,
     transport: Arc<ModuleTransport>,
@@ -366,6 +367,12 @@ fn serve_worker(
         .get(history::chunks::FEATURE)
         .and_then(Value::as_bool)
         == Some(true);
+    let history_scope = binding
+        .metadata
+        .0
+        .get(history::REF_FEATURE)
+        .and_then(history::Scope::from_offer)
+        .filter(|_| chunks);
     let mut manifest = ProcessComponentManifest {
         protocol_version: PROCESS_COMPONENT_PROTOCOL_VERSION.to_owned(),
         component_id: binding.component_id.clone(),
@@ -384,6 +391,12 @@ fn serve_worker(
             .0
             .insert(history::chunks::FEATURE.into(), Value::Bool(true));
     }
+    if let Some(scope) = history_scope {
+        manifest
+            .metadata
+            .0
+            .insert(history::REF_FEATURE.into(), scope.offer());
+    }
     let transport = Arc::new(ModuleTransport::new(
         initialize_wire_id.generation,
         writer,
@@ -393,6 +406,7 @@ fn serve_worker(
     transport.write(rpc_success(&initialize_id, serde_json::to_value(manifest)?))?;
 
     let runtime = Arc::new(ModuleRuntime {
+        history_scope,
         stored: Mutex::new(None),
         component: ModuleExports {
             component_id: binding.component_id,
@@ -464,15 +478,16 @@ impl ModuleRuntime {
             .context("invalid process component invocation params")?;
         // Read order, not thread scheduling or completion order, defines the
         // next base. This also covers a subsequent capacity rejection.
-        let history = history::Base::receive(
+        let history = history::Base::receive_scoped(
+            self.history_scope,
             previous.as_ref(),
             &request_id,
             &export,
             &method,
             &mut params,
         )?;
-        if let Some(base) = &history {
-            *previous = Some(base.clone());
+        if let Some(base) = history.as_ref().and_then(history::Base::connection_base) {
+            *previous = Some(base);
         }
         let cancellation = Arc::new(AtomicBool::new(false));
         {
@@ -542,7 +557,7 @@ impl ModuleRuntime {
     fn execute_invocation(
         self: Arc<Self>,
         invocation_id: String,
-        history: Option<history::Base>,
+        mut history: Option<history::Base>,
         method: String,
         export: ProcessComponentExportRef,
         mut params: Value,
@@ -556,10 +571,11 @@ impl ModuleRuntime {
             deadline,
         );
         if export.slot == "workflow" {
-            bridge.history = history.clone().map(|base| Arc::new(Mutex::new(base)));
+            bridge.history = history.take().map(|base| Arc::new(Mutex::new(base)));
         }
         let read = if export.slot == "session_storage" {
-            history::Read::negotiate(
+            history::Read::negotiate_scoped(
+                self.history_scope,
                 self.stored.lock().unwrap().as_ref(),
                 &export,
                 &method,

@@ -3,55 +3,104 @@ use crate::model_standard::CanonicalMessage;
 use anyhow::{Context, Result};
 use ring::digest::SHA256;
 
-// Only memoize rows with a cheap, exactly comparable envelope. JSON metadata
-// equality is not byte identity (e.g. -0.0). Never key by UUID alone: a cloned
-// message can change its envelope without detaching the payload.
+// Never key by UUID alone: a clone can change its envelope without detaching
+// the payload. On disk-backed rows also cover arbitrary envelopes without
+// retaining a second copy of metadata or relying on JSON equality (-0.0).
+#[derive(Clone)]
 pub(super) struct Memo {
-    id: crate::domain::MessageId,
-    role: super::MessageRole,
-    phase: Option<super::MessagePhase>,
-    tool_call_id: Option<crate::domain::CallId>,
+    key: Key,
     digest: [u8; 32],
 }
 
-pub fn history_message_sha256(message: &CanonicalMessage) -> Result<[u8; 32]> {
+#[derive(Clone)]
+enum Key {
+    Plain {
+        id: crate::domain::MessageId,
+        role: super::MessageRole,
+        phase: Option<super::MessagePhase>,
+        tool_call_id: Option<crate::domain::CallId>,
+    },
+    Extended([u8; 32]),
+}
+
+fn plain(row: &CanonicalMessage) -> bool {
+    row.name.is_none()
+        && row.metadata.is_null()
+        && row.tool_call_id.as_ref().is_none_or(|s| s.len() <= 256)
+}
+
+fn envelope(message: &CanonicalMessage) -> Result<[u8; 32]> {
     // Exhaustive to force reviewing the key whenever the wire row changes.
     let CanonicalMessage {
         id,
         role,
         phase,
-        parts,
+        parts: _,
         name,
         tool_call_id,
         metadata,
     } = message;
-    if name.is_some() || !metadata.is_null() || tool_call_id.as_ref().is_some_and(|s| s.len() > 256)
-    {
-        return compute(message);
+    hash_json(&(id, role, phase, name, tool_call_id, metadata))
+}
+
+impl Memo {
+    fn matches(&self, row: &CanonicalMessage) -> Result<bool> {
+        Ok(match &self.key {
+            Key::Plain {
+                id,
+                role,
+                phase,
+                tool_call_id,
+            } => {
+                plain(row)
+                    && *id == row.id
+                    && *role == row.role
+                    && *phase == row.phase
+                    && *tool_call_id == row.tool_call_id
+            }
+            Key::Extended(hash) => !plain(row) && *hash == envelope(row)?,
+        })
     }
-    let cache = parts.memo();
-    if let Some(saved) = cache.get() {
-        if saved.id == *id
-            && saved.role == *role
-            && saved.phase == *phase
-            && saved.tool_call_id == *tool_call_id
+
+    pub(super) fn for_page(row: &CanonicalMessage) -> Result<Box<Self>> {
+        if let Some(saved) = row.parts.memo().get()
+            && saved.matches(row)?
         {
+            return Ok(saved.clone());
+        }
+        let key = if plain(row) {
+            Key::Plain {
+                id: row.id,
+                role: row.role.clone(),
+                phase: row.phase,
+                tool_call_id: row.tool_call_id.clone(),
+            }
+        } else {
+            Key::Extended(envelope(row)?)
+        };
+        Ok(Box::new(Self {
+            key,
+            digest: compute(row)?,
+        }))
+    }
+}
+
+pub fn history_message_sha256(message: &CanonicalMessage) -> Result<[u8; 32]> {
+    let cache = message.parts.memo();
+    if let Some(saved) = cache.get() {
+        if saved.matches(message)? {
             return Ok(saved.digest);
         }
         return compute(message);
     }
-    let digest = compute(message)?;
+    if !plain(message) {
+        return compute(message);
+    }
+    let memo = Memo::for_page(message)?;
+    let digest = memo.digest;
     // Concurrent readers may see different envelopes on the same page. Only
     // return this caller's result when another reader wins initialization.
-    cache.get_or_init(|| {
-        Box::new(Memo {
-            id: *id,
-            role: role.clone(),
-            phase: *phase,
-            tool_call_id: tool_call_id.clone(),
-            digest,
-        })
-    });
+    cache.get_or_init(|| memo);
     Ok(digest)
 }
 
@@ -63,7 +112,8 @@ fn compute(message: &CanonicalMessage) -> Result<[u8; 32]> {
     // Plain singleton rows dominate many stored conversations. Serialize just
     // these small rows in a fixed stack slice and hash their bytes once. The
     // normal streaming path remains the authority for long or complex rows.
-    if let [part] = message.parts.as_slice()
+    if !message.parts.is_cold()
+        && let [part] = message.parts.as_slice()
         && let crate::model_standard::ContentPart::Text { text } = &part.payload
         && text.len() <= MAX_TEXT_BYTES
         && message.metadata.is_null()
@@ -81,9 +131,12 @@ fn compute(message: &CanonicalMessage) -> Result<[u8; 32]> {
         }
         // If the canonical envelope grows, discard the partial encoding.
     }
+    hash_json(message).context("failed to hash canonical history message")
+}
+
+pub(super) fn hash_json(value: &(impl serde::Serialize + ?Sized)) -> Result<[u8; 32]> {
     let mut writer = HashWriter::new();
-    serde_json::to_writer(&mut writer, message)
-        .context("failed to hash canonical history message")?;
+    serde_json::to_writer(&mut writer, value)?;
     Ok(writer
         .finish()
         .as_ref()

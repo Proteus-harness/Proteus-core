@@ -1,8 +1,308 @@
 use super::*;
 use serde_json::json;
 
+#[cfg(feature = "host")]
+#[test]
+fn history_ref_handshake_requires_chunks_and_exact_echo_from_this_connection() -> Result<()> {
+    use crate::{
+        ProcessComponentBinding, ProcessExportBinding, v1::handshake::initialize_transport,
+    };
+    use proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES;
+    use proteus_process_host::{NewlineJsonFraming, ProcessSpec, ProcessTransport};
+    use std::time::Duration;
+    let binding = ProcessComponentBinding::new(
+        "history",
+        [ProcessExportBinding::new(
+            "workflow",
+            "fixture",
+            "v1",
+            json!({}),
+        )?],
+        PROCESS_CONTRACT_AUTHORITIES,
+    )?;
+    let script = r#"
+import json, sys
+request = json.loads(sys.stdin.readline())
+manifest = request['params']
+for export in manifest['exports']:
+    export.pop('module_config')
+    export['module_features'] = export.pop('host_features')
+    export['config_schema'] = None
+meta = manifest['_meta']
+meta['proteus/history_delta_v1'] = True
+if sys.argv[1] == 'legacy': del meta['proteus/history_ref_v1']
+if sys.argv[1] == 'stale': meta['proteus/history_ref_v1'][0] ^= 1
+if sys.argv[1] == 'no_chunks': del meta['proteus/history_chunks_v1']
+print(json.dumps({'jsonrpc':'2.0','id':request['id'],'result':manifest}), flush=True)
+sys.stdin.read()
+"#;
+    for mode in ["legacy", "stale", "no_chunks", "echo"] {
+        let transport = ProcessTransport::spawn(
+            &ProcessSpec::new("python3").args(["-c", script, mode]),
+            NewlineJsonFraming::default(),
+        )?;
+        let worker = initialize_transport(transport, &binding, 1, Duration::from_secs(5))?;
+        assert_eq!(
+            worker.chunks.as_ref().and_then(|c| c.scope).is_some(),
+            mode == "echo"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn history_ref_large_workflow_round_trip_compacts_tail_and_preserves_diagnostics() -> Result<()> {
+    use std::io::{BufRead, BufReader};
+    let scope = Some(Scope::new()?);
+    let export = ProcessComponentExportRef::new("workflow", "example");
+    let id = "h:1:42";
+    // Keep each row below a page. Total serialized content alone exceeds the
+    // old 32 MiB retention cutoff. Move the one input array through the test.
+    let rows = (0..132)
+        .map(|i| json!({"id":i,"tool":"x".repeat(256 * 1024)}))
+        .collect();
+    let mut params = json!({});
+    params["history"] = Value::Array(rows);
+    assert!(Base::send(None, id, &export, "run", &mut params).is_none());
+    assert!(params["history"].is_array());
+    let host = Base::send_scoped(scope, None, id, &export, "run", &mut params).unwrap();
+    assert!(host.connection_base().is_none());
+    assert!(host.messages.is_empty());
+    let (ram, disk) = host.reference.as_ref().unwrap().retained_bytes();
+    assert!(ram <= 512 * 1024 && disk > LEGACY_MAX_BYTES);
+    let mut frame = json!({"jsonrpc":"2.0","id":id,"method":"run","params":{}});
+    frame["params"]["params"] = params;
+    let chunks::Outgoing::Batch(batch) = chunks::split(frame, 8 * 1024 * 1024).unwrap() else {
+        panic!("expected paged seed")
+    };
+    let (file, bytes) = batch.into_parts();
+    assert!(bytes > LEGACY_MAX_BYTES);
+    let mut receiver = chunks::Receiver::default();
+    let mut frame = None;
+    let mut read = 0;
+    for line in BufReader::new(file).lines() {
+        let line = line?;
+        assert!(line.len() < 512 * 1024);
+        read += line.len() + 1;
+        assert!(frame.is_none());
+        frame = receiver.receive(serde_json::from_str(&line)?)?;
+    }
+    assert_eq!(read, bytes);
+    receiver.finish()?;
+    let mut params = frame.unwrap()["params"]["params"].take();
+    let worker = Base::receive_scoped(scope, None, id, &export, "run", &mut params)?.unwrap();
+    assert_eq!(worker.key(), host.key());
+    let mut prepare = json!({"input":{"target":"chat"}});
+    prepare["input"]["messages"] = params["history"].take();
+    let msgs = prepare["input"]["messages"].as_array_mut().unwrap();
+    msgs[131]["tool"] = json!("changed under same ID");
+    msgs.push(json!({"id":132,"text":"new"}));
+    let sent = worker
+        .begin("host.context.prepare", &mut prepare, true)?
+        .unwrap();
+    assert!(serde_json::to_vec(&prepare)?.len() < 512);
+    assert_eq!(prepare["input"]["messages"]["spans"], json!([[0, 0, 131]]));
+    assert_eq!(
+        prepare["input"]["messages"]["added"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let received = host
+        .begin("host.context.prepare", &mut prepare, false)?
+        .unwrap();
+    assert_eq!(
+        prepare["input"]["messages"][130]["tool"]
+            .as_str()
+            .unwrap()
+            .len(),
+        256 * 1024
+    );
+    assert_eq!(
+        prepare["input"]["messages"][131]["tool"],
+        "changed under same ID"
+    );
+    assert_eq!(prepare["input"]["messages"][132]["text"], "new");
+    let mut result = json!({"output":{"target":"chat","diagnostics":[1,2],"changed":false}});
+    result["output"]["messages"] = prepare["input"]["messages"].take();
+    received.finish(&mut result, true)?;
+    assert!(serde_json::to_vec(&result)?.len() < 512);
+    assert!(!worker.take_unchanged_preparation(&mut result));
+    assert!(sent.take_unchanged_preparation(&mut result));
+    assert_eq!(
+        result,
+        json!({"output":{"messages":[],"target":"chat","diagnostics":[1,2],"changed":false}})
+    );
+    let mut model = json!({"request":{"messages":[{"id":130,"tool":"x".repeat(256 * 1024)},{"id":132,"text":"new"}]}});
+    sent.begin("host.model.complete", &mut model, true)?;
+    assert_eq!(
+        model["request"]["messages"]["spans"],
+        json!([[0, 130, 1], [1, 132, 1]])
+    );
+    assert!(serde_json::to_vec(&model)?.len() < 512);
+    received.begin("host.model.complete", &mut model, false)?;
+    assert_eq!(model["request"]["messages"][0]["id"], 130);
+    assert_eq!(model["request"]["messages"][1]["id"], 132);
+    Ok(())
+}
+
+#[test]
+fn history_ref_rejects_replay_changed_contents_and_out_of_order_ranges() -> Result<()> {
+    let scope = Scope::new()?;
+    assert!(Scope::from_offer(&scope.offer()) == Some(scope));
+    assert!(Scope::from_offer(&json!(true)).is_none());
+    let scope = Some(scope);
+    let export = ProcessComponentExportRef::new("workflow", "fixture");
+    let mut seed = json!({"history":[{"id":"same","msg":"A"},{"id":"same","msg":"B"},null,null]});
+    let host = Base::send_scoped(scope, None, "a", &export, "run", &mut seed).unwrap();
+    for (other_scope, id) in [(None, "a"), (Some(Scope::new()?), "a"), (scope, "b")] {
+        assert!(
+            Base::receive_scoped(other_scope, None, id, &export, "run", &mut seed.clone()).is_err()
+        );
+    }
+    let worker = Base::receive_scoped(scope, None, "a", &export, "run", &mut seed)?.unwrap();
+    let mut prepare = json!({"input":{"messages":[{"id":"same","msg":"A"},"new",null,null]}});
+    let original = prepare.clone();
+    let sent = worker
+        .begin("host.context.prepare", &mut prepare, true)?
+        .unwrap();
+    assert_eq!(
+        prepare["input"]["messages"]["spans"],
+        json!([[0, 0, 1], [2, 2, 2]])
+    );
+    for (key, bad) in [
+        ("history_ref", json!("bad")),
+        ("base", json!("other")),
+        ("spans", json!([[0, 1, 1], [2, 2, 2]])),
+        ("spans", json!([[0, 0, 1], [2, 0, 2]])),
+        ("spans", json!([[0, 0, usize::MAX]])),
+        ("added", json!(["tampered"])),
+        ("extra", json!(false)),
+    ] {
+        let mut bad_frame = prepare.clone();
+        bad_frame["input"]["messages"][key] = bad;
+        assert!(
+            host.begin("host.context.prepare", &mut bad_frame, false)
+                .is_err()
+        );
+    }
+    let received = host
+        .begin("host.context.prepare", &mut prepare, false)?
+        .unwrap();
+    assert_eq!(prepare, original);
+    let mut reply = json!({"output":{"messages":[{"id":"same","msg":"A"},"edited",null,null]}});
+    let expected = reply.clone();
+    received.finish(&mut reply, true)?;
+    assert!(!sent.take_unchanged_preparation(&mut reply));
+    sent.finish(&mut reply, false)?;
+    assert_eq!(reply, expected);
+    Ok(())
+}
+
 fn messages() -> Value {
     json!([{"id":"header","text":"initial"},{"id":"tool","parts":[{"output":"x".repeat(128*1024)}]}])
+}
+
+#[test]
+fn history_ref_hook_rewrite_is_pinned_to_the_request_across_connection_updates() -> Result<()> {
+    let scope = Some(Scope::new()?);
+    let hook = ProcessComponentExportRef::new("hook", "fixture");
+    let input = |turn| {
+        json!({"event":{"event":"before_context","input":{"messages":[
+            {"id":"a","parts":[{"text":"Z".repeat(600 * 1024)}]},
+            {"id":"b","metadata":{"turn":turn,"score":1.2345678901234567}},
+            {"id":"c","extra":true}
+        ]}}})
+    };
+    let mut first = input(0);
+    let host = Base::send_scoped(scope, None, "h:1:1", &hook, "hook.invoke", &mut first).unwrap();
+    let worker =
+        Base::receive_scoped(scope, None, "h:1:1", &hook, "hook.invoke", &mut first)?.unwrap();
+    let mut second = input(1);
+    let later = Base::send_scoped(
+        scope,
+        Some(&host),
+        "h:1:2",
+        &hook,
+        "hook.invoke",
+        &mut second,
+    )
+    .unwrap();
+    assert_eq!(
+        second["event"]["input"]["messages"]["spans"],
+        json!([[0, 0, 1], [2, 2, 1]])
+    );
+    assert!(serde_json::to_vec(&second)?.len() < 512);
+    let mut second = serde_json::from_slice(&serde_json::to_vec(&second)?)?;
+    Base::receive_scoped(
+        scope,
+        Some(&worker),
+        "h:1:2",
+        &hook,
+        "hook.invoke",
+        &mut second,
+    )?
+    .unwrap();
+    assert_eq!(second, input(1));
+    let mut result = json!({"result":{"messages":first["event"]["input"]["messages"]}});
+    result["result"]["messages"][1]["metadata"]["turn"] = json!(2);
+    let expected = result.clone();
+    worker.hook_reply(&mut result, true)?;
+    assert!(serde_json::to_vec(&result)?.len() < 512);
+    assert!(later.hook_reply(&mut result.clone(), false).is_err());
+    host.hook_reply(&mut result, false)?;
+    assert_eq!(result, expected);
+    Ok(())
+}
+
+#[test]
+fn history_ref_storage_miss_reseeds_and_sender_only_keeps_the_index() -> Result<()> {
+    let scope = Some(Scope::new()?);
+    let export = ProcessComponentExportRef::new("session_storage", "fixture");
+    let mut host = None;
+    let mut worker = None;
+    for (id, session, hit) in [
+        ("a", 1, false),
+        ("b", 1, true),
+        ("c", 2, false),
+        ("d", 2, false),
+    ] {
+        if id == "d" {
+            worker = None;
+        }
+        let mut request = json!({"operation":"resume","lease":{"session":session}});
+        let reader =
+            Read::negotiate_scoped(scope, host.as_ref(), &export, "execute", &mut request, true)
+                .unwrap();
+        let writer = Read::negotiate_scoped(
+            scope,
+            worker.as_ref(),
+            &export,
+            "execute",
+            &mut request,
+            false,
+        )
+        .unwrap();
+        let mut response = json!({"state":{"conversation":{"messages":messages()}}});
+        let original = response.clone();
+        worker = writer.send(id, &mut response);
+        assert_eq!(
+            worker
+                .as_ref()
+                .unwrap()
+                .base
+                .reference
+                .as_ref()
+                .unwrap()
+                .retained_bytes(),
+            (0, 0)
+        );
+        assert_eq!(serde_json::to_vec(&response)?.len() < 512, hit);
+        host = reader.receive(id, &mut response)?;
+        assert_eq!(response, original);
+    }
+    Ok(())
 }
 
 #[test]

@@ -7,10 +7,14 @@ use serde_json::Value;
 use std::sync::Arc;
 
 pub mod chunks;
+mod reference;
+mod spool;
+use reference::HistoryRef;
+pub use reference::{REF_FEATURE, Scope};
 
 pub const FEATURE: &str = "proteus/history_delta_v1";
 const MIN_BYTES: usize = 64 * 1024;
-const MAX_BYTES: usize = 32 * 1024 * 1024;
+const LEGACY_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 // One base per worker generation. Workflow callbacks pin only their own input,
 // even if another invocation has since replaced the worker's current base.
@@ -18,6 +22,8 @@ const MAX_BYTES: usize = 32 * 1024 * 1024;
 pub struct Base {
     id: String,
     export: ProcessComponentExportRef,
+    reference: Option<HistoryRef>,
+    // Only history_delta_v1 retains a full in-memory snapshot.
     messages: Arc<[Arc<Value>]>,
 }
 
@@ -28,6 +34,13 @@ struct Delta {
     // [destination offset, source offset, length], ordered in both arrays.
     spans: Vec<[usize; 3]>,
     added: Vec<Value>,
+}
+
+#[cfg(feature = "host")]
+pub(super) fn has_history(slot: &str, method: &str, params: &Value) -> bool {
+    path(slot, method, params)
+        .and_then(|path| params.pointer(path))
+        .is_some()
 }
 
 fn path(slot: &str, method: &str, params: &Value) -> Option<&'static str> {
@@ -66,7 +79,27 @@ fn weight(v: &Value) -> usize {
         }
 }
 
+fn take_added(value: &mut Value, spans: &[[usize; 3]]) -> Value {
+    if spans.is_empty() {
+        return value.take();
+    }
+    let mut items = std::mem::take(value.as_array_mut().unwrap()).into_iter();
+    let mut added = Vec::new();
+    let mut cursor = 0;
+    for &[at, _, n] in spans {
+        added.extend(items.by_ref().take(at - cursor));
+        items.nth(n - 1);
+        cursor = at + n;
+    }
+    added.extend(items);
+    Value::Array(added)
+}
+
 impl Base {
+    pub fn owns(&self, id: &str) -> bool {
+        self.id == id
+    }
+
     fn capture(
         id: &str,
         export: &ProcessComponentExportRef,
@@ -89,8 +122,32 @@ impl Base {
         Self {
             id: id.to_owned(),
             export: export.clone(),
+            reference: None,
             messages: rows.into(),
         }
+    }
+
+    fn from_ref(id: &str, export: &ProcessComponentExportRef, reference: HistoryRef) -> Self {
+        Self {
+            id: id.to_owned(),
+            export: export.clone(),
+            reference: Some(reference),
+            messages: Arc::default(),
+        }
+    }
+
+    fn scope(&self) -> Option<Scope> {
+        self.reference.as_ref().map(|r| r.scope)
+    }
+
+    fn key(&self) -> &str {
+        self.reference.as_ref().map_or(&self.id, |r| &r.revision)
+    }
+
+    /// Workflow references belong to a single run, including its rolling
+    /// callbacks. Do not retain the run's initial spool in the connection.
+    pub fn connection_base(&self) -> Option<Self> {
+        (self.reference.is_none() || self.export.slot != "workflow").then(|| self.clone())
     }
 
     /// Called in writer admission order. Only publish this candidate if the
@@ -102,15 +159,27 @@ impl Base {
         method: &str,
         params: &mut Value,
     ) -> Option<Self> {
+        Self::send_scoped(None, previous, id, export, method, params)
+    }
+
+    pub fn send_scoped(
+        scope: Option<Scope>,
+        previous: Option<&Self>,
+        id: &str,
+        export: &ProcessComponentExportRef,
+        method: &str,
+        params: &mut Value,
+    ) -> Option<Self> {
         let ptr = path(&export.slot, method, params)?;
         let value = params.pointer_mut(ptr)?;
-        let next = Self::send_items(previous, id, export, value)?;
+        let next = Self::send_items(scope, previous, id, export, value)?;
         next.hook_trace(params, true)
             .expect("encoding existing JSON");
         Some(next)
     }
 
     fn send_items(
+        scope: Option<Scope>,
         previous: Option<&Self>,
         id: &str,
         export: &ProcessComponentExportRef,
@@ -123,10 +192,31 @@ impl Base {
         } else {
             MIN_BYTES
         };
-        if !(minimum..=MAX_BYTES).contains(&weight(value)) {
+        let size = weight(value);
+        if size < minimum {
             return None;
         }
-        let previous = previous.filter(|b| b.export == *export);
+        let previous = previous.filter(|b| b.export == *export && b.scope() == scope);
+        if let Some(scope) = scope {
+            if !HistoryRef::eligible(items) || size > 2 * chunks::MAX_BATCH_BYTES {
+                return None;
+            }
+            // A sender needs bodies only if the peer can return ranges in
+            // a callback or a reply. On local spool failure send plain JSON.
+            let reference = HistoryRef::encode(
+                scope,
+                previous.and_then(|b| b.reference.as_ref()),
+                export,
+                id,
+                value,
+                matches!(export.slot.as_str(), "workflow" | "hook"),
+            )
+            .ok()?;
+            return Some(Self::from_ref(id, export, reference));
+        }
+        if size > LEGACY_MAX_BYTES {
+            return None;
+        }
         let spans = previous.map(|b| b.matching(items)).unwrap_or_default();
         let next = Self::capture(id, export, items, previous, &spans);
         if let Some(base) = previous {
@@ -149,23 +239,47 @@ impl Base {
         method: &str,
         params: &mut Value,
     ) -> Result<Option<Self>> {
+        Self::receive_scoped(None, previous, id, export, method, params)
+    }
+
+    pub fn receive_scoped(
+        scope: Option<Scope>,
+        previous: Option<&Self>,
+        id: &str,
+        export: &ProcessComponentExportRef,
+        method: &str,
+        params: &mut Value,
+    ) -> Result<Option<Self>> {
         let Some(ptr) = path(&export.slot, method, params) else {
             return Ok(None);
         };
         let Some(value) = params.pointer_mut(ptr).filter(|v| v.is_object()) else {
             return Ok(None);
         };
-        let base = Self::receive_items(previous, id, export, value)?;
+        let base = Self::receive_items(scope, previous, id, export, value)?;
         base.hook_trace(params, false)?;
         Ok(Some(base))
     }
 
     fn receive_items(
+        scope: Option<Scope>,
         previous: Option<&Self>,
         id: &str,
         export: &ProcessComponentExportRef,
         value: &mut Value,
     ) -> Result<Self> {
+        let previous = previous.filter(|b| b.export == *export && b.scope() == scope);
+        if let Some(scope) = scope {
+            let reference = HistoryRef::decode(
+                scope,
+                previous.and_then(|b| b.reference.as_ref()),
+                export,
+                id,
+                value,
+                true,
+            )?;
+            return Ok(Self::from_ref(id, export, reference));
+        }
         let spans = if let Some(items) = value.get_mut("history_seed") {
             let items = items.take();
             ensure!(
@@ -181,7 +295,7 @@ impl Base {
                 .expand(value)?
         };
         ensure!(
-            weight(value) <= MAX_BYTES,
+            weight(value) <= LEGACY_MAX_BYTES,
             "history base exceeds retention budget"
         );
         Ok(Self::capture(
@@ -231,17 +345,9 @@ impl Base {
         if spans.is_empty() {
             return;
         }
-        let mut items = std::mem::take(value.as_array_mut().unwrap()).into_iter();
-        let mut added = Vec::new();
-        let mut cursor = 0;
-        for &[at, _, n] in spans {
-            added.extend(items.by_ref().take(at - cursor));
-            items.nth(n - 1);
-            cursor = at + n;
-        }
-        added.extend(items);
+        let added = take_added(value, spans);
         *value = serde_json::json!({"history_base":self.id,"spans":spans});
-        value["added"] = Value::Array(added);
+        value["added"] = added;
     }
 
     fn expand(&self, value: &mut Value) -> Result<Vec<[usize; 3]>> {
@@ -279,7 +385,33 @@ impl Base {
     }
 
     fn related(&self, value: &mut Value, encode: bool) -> Result<()> {
-        if encode {
+        if let Some(reference) = &self.reference {
+            if encode {
+                if value
+                    .as_array()
+                    .is_some_and(|items| HistoryRef::eligible(items))
+                    && weight(value) <= 2 * chunks::MAX_BATCH_BYTES
+                {
+                    HistoryRef::encode(
+                        reference.scope,
+                        Some(reference),
+                        &self.export,
+                        &self.id,
+                        value,
+                        false,
+                    )?;
+                }
+            } else if !value.is_array() {
+                HistoryRef::decode(
+                    reference.scope,
+                    Some(reference),
+                    &self.export,
+                    &self.id,
+                    value,
+                    false,
+                )?;
+            }
+        } else if encode {
             if let Some(items) = value.as_array() {
                 self.compact(value, &self.matching(items));
             }
@@ -339,9 +471,15 @@ impl Base {
                 .context("history step overflow")?
         );
         if encode {
-            Ok(Self::send_items(Some(self), &id, &self.export, items))
+            Ok(Self::send_items(
+                self.scope(),
+                Some(self),
+                &id,
+                &self.export,
+                items,
+            ))
         } else if items.is_object() {
-            Self::receive_items(Some(self), &id, &self.export, items).map(Some)
+            Self::receive_items(self.scope(), Some(self), &id, &self.export, items).map(Some)
         } else {
             // Plain, concurrent calls do not participate in the rolling base.
             Ok(None)
@@ -352,18 +490,23 @@ impl Base {
     /// Strip only the canonical identity delta for this particular exchange.
     /// Partial, stale or malformed replies must go through normal decoding.
     pub fn take_unchanged_preparation(&self, result: &mut Value) -> bool {
-        if self.export.slot != "workflow" || self.messages.is_empty() {
+        if self.export.slot != "workflow" {
             return false;
         }
         let Some(messages) = result.pointer_mut("/output/messages") else {
             return false;
         };
-        if messages
-            != &serde_json::json!({
-                "history_base": self.id,
-                "spans": [[0, 0, self.messages.len()]],
-                "added": [],
-            })
+        if let Some(reference) = &self.reference {
+            if reference.identity().as_ref() != Some(messages) {
+                return false;
+            }
+        } else if self.messages.is_empty()
+            || messages
+                != &serde_json::json!({
+                    "history_base": self.id,
+                    "spans": [[0, 0, self.messages.len()]],
+                    "added": [],
+                })
         {
             return false;
         }
@@ -409,6 +552,7 @@ pub struct Stored {
 }
 
 pub struct Read {
+    scope: Option<Scope>,
     session: Value,
     export: ProcessComponentExportRef,
     path: &'static str,
@@ -417,6 +561,17 @@ pub struct Read {
 
 impl Read {
     pub fn negotiate(
+        cache: Option<&Stored>,
+        export: &ProcessComponentExportRef,
+        method: &str,
+        params: &mut Value,
+        host: bool,
+    ) -> Option<Self> {
+        Self::negotiate_scoped(None, cache, export, method, params, host)
+    }
+
+    pub fn negotiate_scoped(
+        scope: Option<Scope>,
         cache: Option<&Stored>,
         export: &ProcessComponentExportRef,
         method: &str,
@@ -433,22 +588,23 @@ impl Read {
         };
         let session = params.pointer("/lease/session")?.clone();
         let base = cache
-            .filter(|s| s.session == session && s.base.export == *export)
+            .filter(|s| s.session == session && s.base.export == *export && s.base.scope() == scope)
             .map(|s| s.base.clone());
         let map = params.as_object_mut()?;
         let base = if host {
             map.insert(
                 REPLY.into(),
                 base.as_ref()
-                    .map(|s| Value::String(s.id.clone()))
+                    .map(|s| Value::String(s.key().to_owned()))
                     .unwrap_or_default(),
             );
             base
         } else {
             let requested = map.remove(REPLY)?;
-            base.filter(|s| Some(s.id.as_str()) == requested.as_str())
+            base.filter(|s| Some(s.key()) == requested.as_str())
         };
         Some(Self {
+            scope,
             session,
             export: export.clone(),
             path,
@@ -458,7 +614,7 @@ impl Read {
 
     pub fn send(&self, id: &str, result: &mut Value) -> Option<Stored> {
         let value = result.pointer_mut(self.path)?;
-        let base = Base::send_items(self.base.as_ref(), id, &self.export, value)?;
+        let base = Base::send_items(self.scope, self.base.as_ref(), id, &self.export, value)?;
         Some(Stored {
             session: self.session.clone(),
             base,
@@ -469,7 +625,7 @@ impl Read {
         let Some(value) = result.pointer_mut(self.path).filter(|v| v.is_object()) else {
             return Ok(None);
         };
-        let base = Base::receive_items(self.base.as_ref(), id, &self.export, value)?;
+        let base = Base::receive_items(self.scope, self.base.as_ref(), id, &self.export, value)?;
         Ok(Some(Stored {
             session: self.session.clone(),
             base,

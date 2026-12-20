@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 mod message_hash;
 pub use message_hash::history_message_sha256;
+mod pages;
+pub use pages::HistoryPages;
 mod shared;
 pub use shared::MessageParts;
 
@@ -153,21 +155,25 @@ impl CanonicalMessage {
 
     /// Presentation text preserves ordered text parts without exposing reasoning.
     pub fn display_text(&self) -> String {
-        join_visible_parts(self.parts.iter().filter_map(|part| match &part.payload {
-            ContentPart::Text { text } => Some(text.as_str()),
-            _ => None,
-        }))
+        self.parts.with_parts(|parts| {
+            join_visible_parts(parts.iter().filter_map(|part| match &part.payload {
+                ContentPart::Text { text } => Some(text.as_str()),
+                _ => None,
+            }))
+        })
     }
 
     /// Readable reasoning for a separate presentation channel. Opaque provider
     /// records and signatures are deliberately absent from this projection.
     pub fn reasoning_text(&self) -> String {
-        join_visible_parts(self.parts.iter().filter_map(|part| match &part.payload {
-            ContentPart::Reasoning { text, .. } | ContentPart::ReasoningSummary { text } => {
-                Some(text.as_str())
-            }
-            _ => None,
-        }))
+        self.parts.with_parts(|parts| {
+            join_visible_parts(parts.iter().filter_map(|part| match &part.payload {
+                ContentPart::Reasoning { text, .. } | ContentPart::ReasoningSummary { text } => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            }))
+        })
     }
 
     pub fn text(role: MessageRole, text: impl Into<String>) -> Self {

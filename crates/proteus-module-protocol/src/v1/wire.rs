@@ -36,20 +36,24 @@ pub(crate) fn invocation_request(
     budget_ms: Option<u64>,
     params: Value,
 ) -> Result<Value> {
-    Ok(request(
-        id,
-        method,
-        serde_json::to_value(ProcessComponentInvocation {
-            export: export.clone(),
-            lineage: ProcessInvocationLineage {
-                root_invocation_id: root_id.to_owned(),
-                parent_invocation_id: parent_id.map(str::to_owned),
-                depth,
-            },
-            budget_ms,
-            params,
-        })?,
-    ))
+    // History pages will be moved straight into the spool. Serializing the
+    // entire envelope through to_value would clone the seed before splitting.
+    let mut body = serde_json::to_value(ProcessComponentInvocation {
+        export: export.clone(),
+        lineage: ProcessInvocationLineage {
+            root_invocation_id: root_id.to_owned(),
+            parent_invocation_id: parent_id.map(str::to_owned),
+            depth,
+        },
+        budget_ms,
+        params: Value::Null,
+    })?;
+    body["params"] = if super::history::has_history(&export.slot, method, &params) {
+        params
+    } else {
+        serde_json::to_value(params)?
+    };
+    Ok(request(id, method, body))
 }
 
 pub(crate) fn cancel_notification(id: &str, cause: CancelCause) -> Value {

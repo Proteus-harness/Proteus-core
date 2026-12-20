@@ -45,6 +45,21 @@ impl JournalValidationState {
         Self::validate_index(&mut self.active_ids, None, &[], messages)
     }
 
+    // A rebase literally copies this prefix from the previous history. Remove
+    // only the old suffix; check_active_ids will validate its replacement in
+    // order, or rebuild the whole index if none was available after restore.
+    pub(super) fn retain_prefix_ids(&mut self, prefix_len: usize) {
+        if let Some(ids) = &mut self.active_ids {
+            let ids = Arc::make_mut(ids);
+            for message in &self.history[prefix_len..] {
+                ids.messages.remove(&message.id);
+                message.parts.for_each_binding(|part_id, _, _| {
+                    ids.parts.remove(&part_id);
+                });
+            }
+        }
+    }
+
     pub(super) fn check_active_ids(&mut self, appended: Option<usize>) -> Result<()> {
         // Take the index before checking. A rejected mutation can leave the
         // history invalid; the next operation must then check the whole history.
@@ -81,14 +96,18 @@ impl ActiveIds {
                     message.id
                 );
             }
-            for part in &message.parts {
-                if !self.parts.insert(part.part_id) {
-                    bail!(
-                        "active history contains duplicate part id {} at message {}",
-                        part.part_id,
-                        message.id,
-                    );
+            let mut duplicate = None;
+            message.parts.for_each_binding(|part_id, _, _| {
+                if duplicate.is_none() && !self.parts.insert(part_id) {
+                    duplicate = Some(part_id);
                 }
+            });
+            if let Some(part_id) = duplicate {
+                bail!(
+                    "active history contains duplicate part id {} at message {}",
+                    part_id,
+                    message.id,
+                );
             }
         }
         Ok(())

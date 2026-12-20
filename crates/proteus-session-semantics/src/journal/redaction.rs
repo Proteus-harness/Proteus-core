@@ -20,7 +20,10 @@ pub fn redacted_history(
         // Preserve the immutable page (including its identity) when serialization
         // cannot hide a value. Unknown payloads still take the full serde path.
         if !has_sensitive_key(&message.metadata)
-            && message.parts.iter().all(|part| shareable(&part.payload))
+            && (message.parts.stored_plain_body_bytes().is_some()
+                || message
+                    .parts
+                    .with_parts(|parts| parts.iter().all(|part| shareable(&part.payload))))
         {
             redacted.push(message.clone());
             continue;

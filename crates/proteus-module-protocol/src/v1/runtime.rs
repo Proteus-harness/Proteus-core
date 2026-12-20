@@ -514,7 +514,9 @@ impl LoopState {
             {
                 return None;
             }
-            pending.read = super::history::Read::negotiate(
+            let scope = worker.chunks.as_ref().and_then(|t| t.scope);
+            pending.read = super::history::Read::negotiate_scoped(
+                scope,
                 worker.stored.as_ref(),
                 &pending.invocation.target,
                 &pending.method,
@@ -528,7 +530,8 @@ impl LoopState {
                 .as_ref()
                 .filter(|(dispatch, _)| dispatch.is_started())
                 .map(|(_, base)| base);
-            super::history::Base::send(
+            super::history::Base::send_scoped(
+                scope,
                 previous,
                 id,
                 &pending.invocation.target,
@@ -595,7 +598,9 @@ impl LoopState {
             if matches!(pending.invocation.target.slot.as_str(), "workflow" | "hook") {
                 pending.history = Some(std::sync::Arc::new(std::sync::Mutex::new(base.clone())));
             }
-            self.worker.as_mut().unwrap().history = Some((dispatch.clone(), base));
+            if let Some(base) = base.connection_base() {
+                self.worker.as_mut().unwrap().history = Some((dispatch.clone(), base));
+            }
         }
         pending.dispatch = Dispatch::Active(dispatch);
         if pending.is_root() {

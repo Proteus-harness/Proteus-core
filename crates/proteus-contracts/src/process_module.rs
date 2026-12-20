@@ -316,6 +316,24 @@ pub trait HookModuleHost: Send + Sync {
 }
 
 pub trait HookModule: Send + Sync + 'static {
+    fn prime_history(
+        &self,
+        _page: &crate::contracts::HistoryIndexPage,
+    ) -> ProcessModuleResult<bool> {
+        Ok(false)
+    }
+
+    fn indexes_history(&self) -> bool {
+        false
+    }
+
+    fn select_history(
+        &self,
+        _query: &crate::contracts::HistorySelectionQuery,
+    ) -> ProcessModuleResult<Option<crate::contracts::HistorySelection>> {
+        Ok(None)
+    }
+
     /// A successful context-only projection is recorded in the final model
     /// request. Errors, child operations and full diagnostics keep the trace.
     fn projects_model_context(&self) -> bool {
@@ -418,6 +436,11 @@ pub trait WorkflowModuleHost: Send + Sync {
 pub type WorkflowModuleHostMut<'a> = dyn WorkflowModuleHost + 'a;
 
 pub trait WorkflowModule: Send + Sync + 'static {
+    /// The workflow can preserve opaque, host-owned rows in its opening prefix.
+    fn supports_history_refs(&self) -> bool {
+        false
+    }
+
     fn run(
         &self,
         input: WorkflowModuleInput,

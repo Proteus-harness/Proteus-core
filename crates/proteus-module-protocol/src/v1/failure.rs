@@ -156,6 +156,20 @@ impl LoopState {
                     cause,
                     deadline: Instant::now() + self.options.cancel_grace,
                 });
+                pending.history = None;
+                pending.read = None;
+                if let Some(worker) = &mut self.worker {
+                    if let Some(chunks) = &mut worker.chunks {
+                        chunks.incoming.cancel(&affected_id);
+                    }
+                    if worker
+                        .history
+                        .as_ref()
+                        .is_some_and(|(_, base)| base.owns(&affected_id))
+                    {
+                        worker.history = None;
+                    }
+                }
                 match &pending.dispatch {
                     Dispatch::Queued(_) => true,
                     Dispatch::Active(frame) => frame.cancel_before_write(),

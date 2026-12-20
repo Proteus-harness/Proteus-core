@@ -117,6 +117,7 @@ impl BufferedFrame {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ReceiveBudget {
+    pub(crate) backpressure: Option<crate::ProcessWake>,
     limits: ReceiveLimits,
     state: Arc<Mutex<ReceiveBudgetState>>,
 }
@@ -130,9 +131,14 @@ struct ReceiveBudgetState {
 impl ReceiveBudget {
     pub(crate) fn new(limits: ReceiveLimits) -> Self {
         Self {
+            backpressure: None,
             limits,
             state: Arc::new(Mutex::new(ReceiveBudgetState::default())),
         }
+    }
+
+    pub(crate) fn can_wait(&self, bytes: usize) -> bool {
+        self.backpressure.is_some() && bytes <= self.limits.max_buffered_bytes
     }
 
     pub(crate) fn reserve(&self, bytes: usize) -> Result<ReceivePermit, String> {
@@ -179,6 +185,10 @@ impl Drop for ReceivePermit {
         debug_assert!(state.bytes >= self.bytes);
         state.frames = state.frames.saturating_sub(1);
         state.bytes = state.bytes.saturating_sub(self.bytes);
+        drop(state);
+        if let Some(wake) = &self.budget.backpressure {
+            wake.notify();
+        }
     }
 }
 
