@@ -39,6 +39,8 @@ fn paths(frame: &Value) -> &'static [&'static str] {
             "/params/params/event/output/messages",
             "/params/params/conversation/messages",
             "/params/params/event/input/request/messages",
+            "/params/params/prime_history/messages",
+            "/params/params/select_history/rows",
         ],
         Some("host.context.prepare") => &[
             "/params/params/input/messages",

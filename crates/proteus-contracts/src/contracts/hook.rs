@@ -40,6 +40,20 @@ pub struct HistoryRowIdentity {
     pub sha256: String,
 }
 
+impl HistoryRowIdentity {
+    pub fn from_message(message: &CanonicalMessage) -> Result<Self> {
+        use std::fmt::Write;
+        let mut sha256 = String::with_capacity(64);
+        for byte in crate::model_standard::history_message_sha256(message)? {
+            write!(&mut sha256, "{byte:02x}")?;
+        }
+        Ok(Self {
+            id: message.id,
+            sha256,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct HistorySelection {
@@ -475,20 +489,25 @@ fn validate_model_context(
                 );
             }
         }
-        for part in &message.parts {
-            if let Some((parts, index)) = original_parts.get(&part.part_id) {
-                if parts.with_parts(|previous| &previous[*index] != part) {
-                    bail!("hook model context changes immutable part {}", part.part_id);
-                }
-            } else if let Some(previous) = new_parts.insert(part.part_id, part) {
-                if previous != part {
-                    bail!(
-                        "hook model context has conflicting part id {}",
-                        part.part_id
-                    );
+        message.parts.with_parts(|parts| -> Result<()> {
+            for (position, part) in parts.iter().enumerate() {
+                if let Some((parts, index)) = original_parts.get(&part.part_id) {
+                    if parts.with_parts(|previous| &previous[*index] != part) {
+                        bail!("hook model context changes immutable part {}", part.part_id);
+                    }
+                } else if let Some((previous, index)) =
+                    new_parts.insert(part.part_id, (&message.parts, position))
+                {
+                    if previous.with_parts(|p| &p[index] != part) {
+                        bail!(
+                            "hook model context has conflicting part id {}",
+                            part.part_id
+                        );
+                    }
                 }
             }
-        }
+            Ok(())
+        })?;
     }
     Ok(())
 }

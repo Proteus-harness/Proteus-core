@@ -21,11 +21,13 @@ impl RequestShaper {
             );
         }
         if !capabilities.supports_image_input
-            && request
-                .messages
-                .iter()
-                .flat_map(|m| &m.parts)
-                .any(|part| matches!(part.payload, super::ContentPart::Image { .. }))
+            && request.messages.iter().any(|m| {
+                m.parts.stored_plain_body_bytes().is_none()
+                    && m.parts.with_parts(|p| {
+                        p.iter()
+                            .any(|part| matches!(part.payload, super::ContentPart::Image { .. }))
+                    })
+            })
         {
             bail!(
                 "model '{}' does not support image input",
