@@ -23,6 +23,7 @@ pub const SESSION_STORAGE_DELETE_CLOSED_FEATURE: &str = "delete_closed";
 pub const SESSION_STORAGE_CHECKPOINT_SUFFIX_FEATURE: &str = "checkpoint_suffix_v1";
 pub const SESSION_STORAGE_CHECKPOINT_REBASE_FEATURE: &str = "checkpoint_rebase_v1";
 pub const SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE: &str = "model_request_summary_v1";
+pub const SESSION_STORAGE_MODEL_STEPS_FEATURE: &str = "session_storage.model_steps.v1";
 pub const SESSION_STORAGE_WORKSPACE_HEALTH_FEATURE: &str = "workspace_health_v1";
 pub const SESSION_STORAGE_MAX_DISPLAY_TAIL_RECORDS: usize = 128;
 pub const SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES: usize = 32 * 1024 * 1024;
@@ -438,6 +439,9 @@ pub enum SessionStorageResponse {
         interrupted_turns: Vec<WorkflowHistoryInterruption>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         explicit_history_prefix_len: Option<usize>,
+        /// The same writer cut as the history revision. Never part of the journal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_steps: Option<super::ModelSteps>,
     },
     CommittedTurn {
         state: StorageCommittedTurn,

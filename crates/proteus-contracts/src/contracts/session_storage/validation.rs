@@ -367,7 +367,18 @@ impl SessionStorageRequest {
                 );
             }
             (Self::ReadCommittedTurn { .. }, SessionStorageResponse::CommittedTurn { .. }) => {}
-            (Self::ReadExecutionState { .. }, SessionStorageResponse::ExecutionState { .. }) => {}
+            (
+                Self::ReadExecutionState { .. },
+                SessionStorageResponse::ExecutionState { model_steps, .. },
+            ) => {
+                if let Some(steps) = model_steps {
+                    ensure!(
+                        steps.len() <= crate::contracts::MAX_MODEL_STEPS
+                            && steps.values().all(|s| s.valid()),
+                        "invalid step usage in execution state"
+                    );
+                }
+            }
             (
                 Self::ReadModelContextBeforeTurn { .. }
                 | Self::ReadWriterModelContextBeforeTurn { .. },

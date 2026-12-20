@@ -5,11 +5,15 @@
 use std::collections::HashMap;
 
 use crate::{
-    contracts::{ModelCallOrigin, ModelContextObservation},
+    contracts::{
+        HISTORY_REF_KEY, MAX_MODEL_STEPS, ModelCallOrigin, ModelContextObservation, ModelStepUsage,
+        ModelSteps,
+    },
     domain::{ExchangeId, TurnId},
     journal::{JournalEntry, JournalRecord},
     model_standard::{
-        CanonicalModelRequest, CanonicalModelResponse, ModelFailure, ModelFailureKind,
+        CanonicalMessage, CanonicalModelRequest, CanonicalModelResponse, MessageRole, ModelFailure,
+        ModelFailureKind,
     },
 };
 
@@ -18,6 +22,12 @@ pub mod projection;
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct ModelContextState {
     observations: Vec<ModelContextObservation>,
+    // Derived only from successful responses. Old disposable checkpoints
+    // without steps still decode; the canonical journal needs no migration.
+    #[serde(default, skip_serializing_if = "ModelSteps::is_empty")]
+    steps: ModelSteps,
+    #[serde(skip)]
+    legacy_steps: bool,
     requests: HashMap<ExchangeId, (ModelCallOrigin, Option<u32>)>,
 }
 
@@ -25,8 +35,46 @@ impl ModelContextState {
     pub fn from_snapshot(observations: Vec<ModelContextObservation>) -> Self {
         Self {
             observations,
-            requests: HashMap::new(),
+            ..Self::default()
         }
+    }
+
+    /// Replace the aggregate facts at admission without losing the ordered
+    /// history cut already provided under the writer lease.
+    pub fn reset_observations(&mut self, observations: Vec<ModelContextObservation>) {
+        self.observations = observations;
+        self.requests.clear();
+    }
+
+    pub fn restore_steps(&mut self, steps: Option<ModelSteps>) {
+        self.legacy_steps = steps.is_none();
+        self.steps = steps.unwrap_or_default();
+    }
+
+    /// A step can annotate only the end of an assistant batch followed by
+    /// tool results. Never read a cold page or send usage for a reference.
+    pub fn steps_for(&self, rows: &[CanonicalMessage]) -> Option<ModelSteps> {
+        if self.legacy_steps {
+            return None;
+        }
+        if self.steps.is_empty() {
+            return Some(ModelSteps::new());
+        }
+        Some(
+            rows.windows(2)
+                .filter_map(|pair| {
+                    let (assistant, tool) = (&pair[0], &pair[1]);
+                    if assistant.role != MessageRole::Assistant
+                        || tool.role != MessageRole::Tool
+                        || assistant.metadata.get(HISTORY_REF_KEY).is_some()
+                        || tool.metadata.get(HISTORY_REF_KEY).is_some()
+                    {
+                        return None;
+                    }
+                    Some((assistant.id, *self.steps.get(&assistant.id)?))
+                })
+                .collect(),
+        )
     }
 
     pub fn snapshot(&self) -> Vec<ModelContextObservation> {
@@ -52,10 +100,24 @@ impl ModelContextState {
     }
 
     pub fn response(&mut self, exchange: ExchangeId, response: &CanonicalModelResponse) {
-        if self.requests.remove(&exchange).is_none() {
+        let Some((origin, _)) = self.requests.remove(&exchange) else {
             return;
-        }
+        };
         let Some(usage) = &response.usage else { return };
+        let counters = ModelStepUsage {
+            input: usage.input_tokens,
+            cached: usage.cached_input_tokens,
+        };
+        if origin == ModelCallOrigin::Direct
+            && !self.legacy_steps
+            && !response.tool_calls.is_empty()
+            && counters.valid()
+            && self.steps.len() < MAX_MODEL_STEPS
+            && let Some(message) = response.messages.last()
+            && message.role == MessageRole::Assistant
+        {
+            self.steps.entry(message.id).or_insert(counters);
+        }
         let tokens = u64::from(usage.input_tokens) + u64::from(usage.output_tokens);
         let last = tokens.min(u64::from(u32::MAX)) as u32;
         if let Some(ModelContextObservation::Usage {
@@ -83,6 +145,13 @@ impl ModelContextState {
             self.observations
                 .push(ModelContextObservation::ContextWindowExceeded { max_input_tokens });
         }
+    }
+
+    pub fn compacted_to(&mut self, rows: &[CanonicalMessage]) {
+        if !self.steps.is_empty() {
+            self.steps = self.steps_for(rows).unwrap_or_default();
+        }
+        self.compacted();
     }
 
     pub fn compacted(&mut self) {

@@ -16,6 +16,25 @@ pub enum ModelCallOrigin {
     Auxiliary,
 }
 
+/// Immutable provider counters for one completed direct tool-calling response.
+/// Keyed by the final assistant item, never by position or provider call ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelStepUsage {
+    pub input: u32,
+    pub cached: Option<u32>,
+}
+
+impl ModelStepUsage {
+    pub fn valid(self) -> bool {
+        self.input > 0 && self.cached.is_none_or(|n| n <= self.input)
+    }
+}
+
+pub type ModelSteps = std::collections::BTreeMap<crate::domain::MessageId, ModelStepUsage>;
+pub const MAX_MODEL_STEPS: usize = 16_384;
+pub const MODEL_STEPS_KEY: &str = "proteus/step_usage_v1";
+
 /// Execution-bound sink for generic execution lifecycle facts.
 ///
 /// The binding selects the execution owner before this surface reaches a
@@ -23,6 +42,15 @@ pub enum ModelCallOrigin {
 /// identity. Implementations may persist the facts or keep them in memory.
 #[async_trait]
 pub trait ExecutionRecorder: Send + Sync {
+    /// Only counters belonging to this request. None denotes a legacy recorder;
+    /// an empty map is a positive answer (no completed steps in this view).
+    async fn model_steps(
+        &self,
+        _messages: &[crate::model_standard::CanonicalMessage],
+    ) -> Option<ModelSteps> {
+        None
+    }
+
     /// Persist the exact context input before invoking its implementation.
     async fn context_request_recorded(
         &self,

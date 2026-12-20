@@ -111,6 +111,7 @@ pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
             crate::contracts::SESSION_STORAGE_CHECKPOINT_SUFFIX_FEATURE,
             crate::contracts::SESSION_STORAGE_CHECKPOINT_REBASE_FEATURE,
             crate::contracts::SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE,
+            crate::contracts::SESSION_STORAGE_MODEL_STEPS_FEATURE,
             crate::contracts::SESSION_STORAGE_WORKSPACE_HEALTH_FEATURE,
         ],
         required_features: NO_PROTOCOL_FEATURES,
@@ -314,6 +315,7 @@ mod tests {
                 crate::contracts::SESSION_STORAGE_CHECKPOINT_SUFFIX_FEATURE,
                 crate::contracts::SESSION_STORAGE_CHECKPOINT_REBASE_FEATURE,
                 crate::contracts::SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE,
+                crate::contracts::SESSION_STORAGE_MODEL_STEPS_FEATURE,
                 crate::contracts::SESSION_STORAGE_WORKSPACE_HEALTH_FEATURE,
             ]
         );

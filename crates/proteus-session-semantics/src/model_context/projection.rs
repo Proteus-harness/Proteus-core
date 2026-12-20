@@ -27,6 +27,13 @@ impl ModelContextProjection {
         }
     }
 
+    pub fn steps_for(
+        &self,
+        rows: &[crate::model_standard::CanonicalMessage],
+    ) -> Option<crate::contracts::ModelSteps> {
+        self.context.steps_for(rows)
+    }
+
     pub fn snapshot(&self) -> Vec<ModelContextObservation> {
         self.context.snapshot()
     }
@@ -102,7 +109,11 @@ impl ModelContextProjection {
                     .as_ref()
                     .is_some_and(|report| report.changed)
                 {
-                    self.context.compacted();
+                    if mutation.mutation.is_full_history() {
+                        self.context.compacted_to(&mutation.messages);
+                    } else {
+                        self.context.compacted();
+                    }
                 } else if mutation.mutation == HistoryMutationKind::Replace {
                     self.context = ModelContextState::default();
                 }
@@ -173,6 +184,85 @@ mod tests {
             }),
             ..root.clone()
         }
+    }
+
+    #[test]
+    fn step_usage_is_from_direct_root_responses_and_survives_replay_without_bodies() {
+        use crate::{
+            contracts::{HISTORY_REF_KEY, ModelCallOrigin, OperationOwner},
+            domain::{ModelRef, ToolCall, ToolResult, new_exchange_id},
+            journal::{ModelRequestRecorded, ModelResponseRecorded},
+            model_standard::{
+                CanonicalMessage, CanonicalModelRequest, CanonicalModelResponse, ContentPart,
+                FinishReason, MessageRole, TokenUsage,
+            },
+        };
+        let root = opened(new_turn_id());
+        let mut projection = ModelContextProjection::default();
+        projection.apply(&root);
+        let mut history = vec![];
+        let mut direct = None;
+        for (i, origin, cached) in [
+            (0, ModelCallOrigin::Direct, Some(99)),
+            (1, ModelCallOrigin::Auxiliary, Some(99)),
+            (2, ModelCallOrigin::Direct, Some(101)),
+            (3, ModelCallOrigin::Direct, None),
+            (4, ModelCallOrigin::Direct, Some(100)),
+        ] {
+            let mut record = root.clone();
+            if i == 4 {
+                record.execution_id = Some(new_execution_id());
+            }
+            let exchange_id = new_exchange_id();
+            let request = CanonicalModelRequest::new(ModelRef::new("test", "step"), vec![]);
+            record.entry = JournalEntry::ModelRequestRecorded(ModelRequestRecorded {
+                exchange_id,
+                origin,
+                owner: OperationOwner::Workflow,
+                request,
+            });
+            projection.apply(&record);
+            let call = ToolCall::new(format!("call{i}"), "read_file", serde_json::json!({}));
+            let row = CanonicalMessage::new(
+                MessageRole::Assistant,
+                vec![ContentPart::ToolCall { call: call.clone() }],
+            );
+            if i == 0 {
+                direct = Some(row.id);
+            }
+            let tool = CanonicalMessage::new(
+                MessageRole::Tool,
+                vec![ContentPart::ToolResult {
+                    result: ToolResult::ok(call.id.clone(), "ok"),
+                }],
+            );
+            let response =
+                CanonicalModelResponse::new(row.clone(), vec![call], FinishReason::ToolCalls)
+                    .with_usage(TokenUsage::new(100, 2).with_cached_input_tokens(cached));
+            record.entry = JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
+                exchange_id,
+                outcome: ModelResponseOutcome::Response { response },
+            });
+            projection.apply(&record);
+            history.extend([row, tool]);
+        }
+        let mut replay: ModelContextProjection =
+            serde_json::from_slice(&serde_json::to_vec(&projection).unwrap()).unwrap();
+        let id = direct.unwrap();
+        let steps = replay.steps_for(&history).unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[&id].cached, Some(99));
+        assert_eq!(steps[&history[6].id].cached, None);
+        assert_eq!(projection.steps_for(&history).unwrap(), steps);
+        assert!(projection.steps_for(&history[..1]).unwrap().is_empty());
+        let mut reduced = history.clone();
+        reduced[0].metadata = serde_json::json!({(HISTORY_REF_KEY): "ref"});
+        assert!(!replay.steps_for(&reduced).unwrap().contains_key(&id));
+        assert!(replay.steps_for(&history).unwrap().contains_key(&id));
+        replay.context.compacted_to(&history[..2]);
+        assert_eq!(replay.steps_for(&history).unwrap().len(), 1);
+        replay.context.restore_steps(None);
+        assert_eq!(replay.steps_for(&history), None);
     }
 
     #[test]
