@@ -217,12 +217,13 @@ impl super::CheckedSection<'_> {
         collect_section(store, self.0, 0, self.0.rows, true)
     }
 
-    pub(super) fn visit_full<T: DeserializeOwned>(
+    pub(super) fn visit_from<T: DeserializeOwned>(
         self,
         store: &RemoteSessionStore,
+        start: usize,
         visit: impl FnMut(T) -> Option<()>,
     ) -> Option<()> {
-        visit_section_impl(store, self.0, 0, self.0.rows, true, visit)
+        visit_section_impl(store, self.0, start, self.0.rows, true, visit)
     }
 
     /// Check every complete typed page and tally its decoded rows without

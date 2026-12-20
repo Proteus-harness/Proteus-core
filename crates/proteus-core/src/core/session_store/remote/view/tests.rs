@@ -735,11 +735,39 @@ fn named_turns_cover_unloaded_pages_and_reuse_the_compact_index() {
     backend.append(1);
     store.project_read_model(render).unwrap();
     let current = store.saved_transcript_page(None, None).unwrap();
+    backend.0.lock().unwrap().cache_reads.clear();
     let index = store.saved_transcript_turns(&current.revision).unwrap();
+    // Reuse two sealed pages. Recompute the old partial page, including
+    // position 110, without duplicating any positions.
+    let page_reads = || {
+        backend
+            .0
+            .lock()
+            .unwrap()
+            .cache_reads
+            .iter()
+            .filter(|key| key.starts_with("display-data-"))
+            .count()
+    };
+    assert_eq!(page_reads(), 1);
     assert_eq!(index.total, 122);
     assert_eq!(index.user_rows, [positions.as_slice(), &[121]].concat());
     assert_eq!(store.saved_transcript_turns(&first.revision), Some(turns));
     assert!(store.saved_transcript_turns(&"a".repeat(64)).is_none());
+
+    // An invalid parent index cannot supply even a single position. The
+    // current revision remains independently readable.
+    {
+        let mut state = backend.0.lock().unwrap();
+        state
+            .cache
+            .remove(&format!("display-turns-v1-{}", current.revision));
+        let previous = format!("display-turns-v1-{}", first.revision);
+        state.cache.get_mut(&previous).unwrap()["user_rows"] = serde_json::json!([1, 1]);
+        state.cache_reads.clear();
+    }
+    assert_eq!(store.saved_transcript_turns(&current.revision), Some(index));
+    assert_eq!(page_reads(), 3);
 }
 
 #[test]
@@ -761,4 +789,46 @@ fn confirmed_http_reopen_and_latest_page_do_not_open_history_snapshots() {
     assert_eq!(backend.0.lock().unwrap().handles, handles);
     backend.append(1);
     assert!(cache::latest_transcript_page(&store, None.into(), false).is_none());
+}
+
+#[test]
+#[ignore = "large in-memory navigation index benchmark"]
+fn compare_navigation_index_recovery() {
+    for count in [5_000, 50_000] {
+        let (backend, store) = Backend::store();
+        backend.append(count);
+        store.project_read_model(full).unwrap();
+        let first = store.saved_transcript_page(None, None).unwrap();
+        store.saved_transcript_turns(&first.revision).unwrap();
+        backend.append(1);
+        store.project_read_model(full).unwrap();
+        let next = store.saved_transcript_page(None, None).unwrap();
+        for reuse in [true, false] {
+            {
+                let mut state = backend.0.lock().unwrap();
+                state
+                    .cache
+                    .remove(&format!("display-turns-v1-{}", next.revision));
+                if !reuse {
+                    let header = format!("display-revision-{}", next.revision);
+                    state.cache.get_mut(&header).unwrap()["base"] = serde_json::Value::Null;
+                }
+                state.cache_reads.clear();
+            }
+            let now = std::time::Instant::now();
+            let result = store.saved_transcript_turns(&next.revision).unwrap();
+            let elapsed = now.elapsed();
+            assert_eq!(result.user_rows, (0..count + 1).collect::<Vec<_>>());
+            let state = backend.0.lock().unwrap();
+            let data_reads = state
+                .cache_reads
+                .iter()
+                .filter(|key| key.starts_with("display-data-"))
+                .count();
+            eprintln!(
+                "count={count} reuse={reuse} elapsed={elapsed:?} data_reads={data_reads} total_reads={}",
+                state.cache_reads.len()
+            );
+        }
+    }
 }
