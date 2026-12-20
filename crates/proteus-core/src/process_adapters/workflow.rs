@@ -20,9 +20,9 @@ use crate::{
         WORKFLOW_HOST_VISIBLE_TOOLS_METHOD, Workflow, WorkflowBuildContextRequest,
         WorkflowCompleteModelRequest, WorkflowEmitEventRequest, WorkflowExecuteToolRequest,
         WorkflowExecuteToolsRequest, WorkflowHistoryCheckpoint, WorkflowHostAck,
-        WorkflowInvocationContext, WorkflowModelStreamCursor, WorkflowModelStreamItem, WorkflowOutput,
-        WorkflowPrepareContextRequest, WorkflowRuntimeStatusRequest, WorkflowSelectToolsRequest,
-        WorkflowVisibleToolsRequest,
+        WorkflowInvocationContext, WorkflowModelStreamCursor, WorkflowModelStreamItem,
+        WorkflowOutput, WorkflowPrepareContextRequest, WorkflowRuntimeStatusRequest,
+        WorkflowSelectToolsRequest, WorkflowVisibleToolsRequest,
     },
     core::workflow_host::WorkflowHostRuntime,
     domain::AgentTask,
@@ -73,10 +73,39 @@ impl Workflow for ProcessWorkflowAdapter {
     async fn run(
         &self,
         task: AgentTask,
-        history: Vec<CanonicalMessage>,
+        mut history: Vec<CanonicalMessage>,
         ctx: WorkflowInvocationContext,
     ) -> Result<WorkflowOutput> {
         let cwd = task.cwd.clone();
+        // The workflow owns a private view. The recorder still validates all
+        // progress against the complete, immutable opening history.
+        if let Ok(agent) = ctx.agent()
+            && agent.continuation.is_none()
+            && task.text != "/compact"
+            && history.len() > 1
+            && self.client.supports_feature(
+                proteus_contracts::standard_process_authority::WORKFLOW_HISTORY_REFS,
+            )
+            && let Some(reader) = &agent.conversation
+        {
+            let attribution = crate::contracts::ExecutionAttribution::for_turn(
+                agent.execution.scope.execution_id,
+                agent.session_id,
+                agent.thread_id,
+                agent.turn_id,
+            );
+            agent
+                .execution
+                .hooks
+                .project_history(
+                    attribution,
+                    &cwd,
+                    reader.revision().await?,
+                    &mut history,
+                    &agent.interrupted_turns,
+                )
+                .await?;
+        }
         let input = ProcessWorkflowInput {
             task,
             history,
@@ -145,19 +174,24 @@ fn encode_model_response(
     response: CanonicalModelResponse,
     method: &str,
 ) -> Result<serde_json::Value, ProcessModuleRpcError> {
-    encode_with_model_metadata(response, method, &["provider_metadata"], |response| Some(response))
+    encode_with_model_metadata(response, method, &["provider_metadata"], |response| {
+        Some(response)
+    })
 }
 
 fn encode_model_stream_item(
     item: WorkflowModelStreamItem,
     method: &str,
 ) -> Result<serde_json::Value, ProcessModuleRpcError> {
-    encode_with_model_metadata(item, method, &["response", "provider_metadata"], |item| {
-        match item {
+    encode_with_model_metadata(
+        item,
+        method,
+        &["response", "provider_metadata"],
+        |item| match item {
             WorkflowModelStreamItem::Response { response } => Some(response),
             _ => None,
-        }
-    })
+        },
+    )
 }
 
 fn encode_with_model_metadata<T: serde::Serialize>(
@@ -176,12 +210,16 @@ fn encode_with_model_metadata<T: serde::Serialize>(
     // provider tree into the existing field rather than copying it.
     let metadata = std::mem::take(&mut model.provider_metadata);
     let mut encoded = encode(&value, method)?;
-    let slot = path.iter().try_fold(&mut encoded, |value, key| value.get_mut(*key));
+    let slot = path
+        .iter()
+        .try_fold(&mut encoded, |value, key| value.get_mut(*key));
     if let Some(slot) = slot.filter(|slot| slot.is_null()) {
         *slot = metadata;
         return Ok(encoded);
     }
-    response(&mut value).expect("unchanged response variant").provider_metadata = metadata;
+    response(&mut value)
+        .expect("unchanged response variant")
+        .provider_metadata = metadata;
     encode(value, method)
 }
 
@@ -200,7 +238,12 @@ impl AsyncHostRequestDispatcher for ProcessWorkflowDispatcher {
                 };
                 let $host = Arc::clone(&self.runtime);
                 Box::pin(async move {
-                    encode_operation_with($operation, &method, "model failure serialization", $encode)
+                    encode_operation_with(
+                        $operation,
+                        &method,
+                        "model failure serialization",
+                        $encode,
+                    )
                 })
             }};
         }

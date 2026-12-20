@@ -66,6 +66,7 @@ pub(super) struct TurnHistoryRecorder {
     pub(super) attribution: ExecutionAttribution,
     pub(super) store: Option<SessionStore>,
     pub(super) history: super::ResidentHistory,
+    pub(super) pages: super::residency::SessionPages,
     pub(super) revision: Arc<std::sync::atomic::AtomicU64>,
     pub(super) model_context: Arc<Mutex<crate::core::model_context::ModelContextState>>,
     pub(super) interrupted_turns: Arc<Mutex<Vec<crate::contracts::WorkflowHistoryInterruption>>>,
@@ -181,7 +182,7 @@ impl TurnHistoryRecorder {
             "checkpoint discarded previously reported compactions"
         );
         let compaction = prepared.latest_since(state.recorded_compactions);
-        let (next_capture, next_history) = state.capture.rebase(
+        let (next_capture, mut next_history) = state.capture.rebase(
             &history,
             &prepared.final_messages,
             &checkpoint.tool_results,
@@ -312,6 +313,18 @@ impl TurnHistoryRecorder {
         };
         self.revision
             .store(revision, std::sync::atomic::Ordering::SeqCst);
+        if compaction.is_some() {
+            self.pages.rotate();
+        } else {
+            // Cumulative updates can carry the same tool output hundreds of
+            // times. Retain the verified cold owner instead of re-spooling it.
+            for (prev, next) in history.iter().zip(&mut next_history) {
+                if prev.parts.is_cold() && !next.parts.is_cold() && prev == next {
+                    next.parts = prev.parts.clone();
+                }
+            }
+        }
+        self.pages.cool(&mut next_history);
         *history = Arc::new(next_history);
         *state = CheckpointState {
             capture: next_capture,

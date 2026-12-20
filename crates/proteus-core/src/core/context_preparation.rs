@@ -31,7 +31,7 @@ impl RuntimeContextPreparation {
 }
 #[async_trait]
 impl ContextPreparation for RuntimeContextPreparation {
-    async fn prepare(&self, input: ContextPreparationInput) -> Result<ContextPreparationResult> {
+    async fn prepare(&self, mut input: ContextPreparationInput) -> Result<ContextPreparationResult> {
         ensure!(
             !self.execution.is_cancelled(),
             "context preparation canceled"
@@ -93,6 +93,9 @@ impl ContextPreparation for RuntimeContextPreparation {
         // Validation indexes the original messages and the candidate. The
         // hook's equal copy of the input no longer needs to overlap those indexes.
         drop(accepted_input);
+        if output.changed {
+            self.execution.hooks.restore_history(&mut input.messages)?;
+        }
         validate_context_preparation_output(&input, &output)?;
         Ok(ContextPreparationResult { output, target })
     }

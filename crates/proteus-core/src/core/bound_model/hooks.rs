@@ -9,6 +9,19 @@ impl BoundModel {
         &self,
         request: CanonicalModelRequest,
     ) -> Result<CanonicalModelRequest> {
+        let has_refs = |req: &CanonicalModelRequest| {
+            req.messages.iter().any(|row| {
+                row.metadata
+                    .get(crate::contracts::HISTORY_REF_KEY)
+                    .is_some()
+            })
+        };
+        anyhow::ensure!(
+            !has_refs(&request)
+                || (current_model_call_origin() == crate::contracts::ModelCallOrigin::Direct
+                    && request.operation == ModelOperation::Complete),
+            "history reference outside direct sampling"
+        );
         if let Some(tools) = &self.tool_authority {
             tools
                 .validate_model_tools(&request.tools, &self.hook_cwd)
@@ -51,6 +64,10 @@ impl BoundModel {
         else {
             anyhow::bail!("hook changed model event kind");
         };
+        anyhow::ensure!(
+            !has_refs(&transformed),
+            "unresolved history reference in provider request"
+        );
         let mut request = shape_request(self.adapter.as_ref(), transformed)?;
         self.binding.bind_request(&mut request)?;
         if let Some(tools) = &self.tool_authority {

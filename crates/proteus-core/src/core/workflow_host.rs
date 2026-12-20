@@ -52,7 +52,14 @@ impl WorkflowHostRuntime {
             self.rejected_preparation
                 .store(result.is_err(), std::sync::atomic::Ordering::SeqCst);
         }
-        result
+        let mut ack = result?;
+        if ack.history.history_replacement.is_none() && self.ctx.agent()?.continuation.is_none() {
+            self.ctx
+                .execution()
+                .hooks
+                .project_history_ack(&mut ack.messages)?;
+        }
+        Ok(ack)
     }
     pub(crate) fn has_rejected_preparation(&self) -> bool {
         self.rejected_preparation

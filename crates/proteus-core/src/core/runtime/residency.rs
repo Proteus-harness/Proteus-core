@@ -1,6 +1,32 @@
 //! Persisted sessions retain their identity/lease while idle, not decoded history.
 use std::sync::atomic::Ordering;
 
+// Rotation releases all unreferenced file space at unload or replacement.
+// Outstanding immutable display and checkpoint snapshots retain their own
+// descriptors until the last reader drops them.
+#[derive(Clone, Default)]
+pub(super) struct SessionPages(
+    std::sync::Arc<std::sync::Mutex<crate::model_standard::HistoryPages>>,
+);
+
+impl SessionPages {
+    pub(super) fn rotate(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+    }
+
+    pub(super) fn cool(&self, rows: &mut [crate::model_standard::CanonicalMessage]) {
+        let pages = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // A full scratch volume cannot invalidate an acknowledged checkpoint:
+        // evict only swaps out a body after its backing record is complete.
+        if pages
+            .evict(rows)
+            .is_ok_and(|bytes| bytes >= 4 * 1024 * 1024)
+        {
+            crate::release_unused_allocator_pages();
+        }
+    }
+}
+
 impl super::SessionState {
     pub(super) async fn release_history(&self) {
         self.unload_history(false).await;
@@ -25,6 +51,7 @@ impl super::SessionState {
             &[("history", history.len())],
         );
         *history = Default::default();
+        self.pages.rotate();
         #[cfg(feature = "memory-diagnostics")]
         crate::memory_diagnostics::point("release.after_history_drop", &[]);
         *self.model_context.lock().await = Default::default();
@@ -35,7 +62,8 @@ impl super::SessionState {
             self.writer_retirement_pending.store(true, Ordering::SeqCst);
         } else {
             store.hibernate_writer().await;
-            self.writer_retirement_pending.store(false, Ordering::SeqCst);
+            self.writer_retirement_pending
+                .store(false, Ordering::SeqCst);
         }
         #[cfg(feature = "memory-diagnostics")]
         crate::memory_diagnostics::point("release.after_writer_hibernate", &[]);
@@ -65,7 +93,10 @@ impl super::AgentRuntime {
         let released = runtime.registry.tools.release_idle_validators();
         if self.session.session_store.is_some()
             && (self.session.history_resident.load(Ordering::SeqCst)
-                || self.session.writer_retirement_pending.load(Ordering::SeqCst))
+                || self
+                    .session
+                    .writer_retirement_pending
+                    .load(Ordering::SeqCst))
         {
             self.session.release_history().await;
         } else if released != 0 {

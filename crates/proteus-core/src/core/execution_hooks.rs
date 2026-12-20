@@ -15,6 +15,8 @@ use tokio::time::{Duration, Instant, sleep_until};
 
 const TURN_SETTLED_HOOK_BUDGET: Duration = Duration::from_secs(5);
 
+mod history;
+
 enum HookModel {
     Legacy(Arc<ModelService>),
     Adapter(Arc<dyn Model>),
@@ -37,6 +39,7 @@ pub struct RuntimeHookChain {
     model: Option<HookModel>,
     operations: OnceLock<super::extension_operations::ExtensionOperations>,
     full_trace: bool,
+    history: OnceLock<history::IndexedHistory>,
 }
 impl HookSubscriptions {
     pub(super) fn has_subscriber(
@@ -63,6 +66,7 @@ impl RuntimeHookChain {
             model: model_service.map(HookModel::Legacy),
             operations: OnceLock::new(),
             full_trace: std::env::var_os("PROTEUS_HOOK_TRACE").is_some_and(|mode| mode == "full"),
+            history: OnceLock::new(),
         }
     }
     pub(super) fn with_adapter(mut self, adapter: Option<Arc<dyn Model>>) -> Self {
@@ -81,6 +85,12 @@ impl RuntimeHookChain {
     }
 
     async fn record_trace(&self, trace: &mut HookTrace) -> Result<()> {
+        if let Some(history) = self.history.get() {
+            history.restore_event(&mut trace.input.event)?;
+            if let Some(output) = &mut trace.output {
+                history.restore_event(output)?;
+            }
+        }
         if !self.full_trace {
             // The conversation is auxiliary read-only input. Validation uses the
             // boundary event and its accepted responses.
@@ -101,6 +111,38 @@ impl RuntimeHookChain {
 }
 #[async_trait]
 impl ExecutionHooks for RuntimeHookChain {
+    async fn project_history(
+        &self,
+        attribution: crate::contracts::ExecutionAttribution,
+        cwd: &std::path::Path,
+        revision: u64,
+        rows: &mut [crate::model_standard::CanonicalMessage],
+        interruptions: &[crate::contracts::WorkflowHistoryInterruption],
+    ) -> Result<bool> {
+        self.select_prefix(attribution, cwd, revision, rows, interruptions)
+            .await
+    }
+
+    fn project_history_ack(
+        &self,
+        messages: &mut [crate::model_standard::CanonicalMessage],
+    ) -> Result<()> {
+        if let Some(bound) = self.history.get() {
+            bound.project(messages)?;
+        }
+        Ok(())
+    }
+
+    fn restore_history(
+        &self,
+        messages: &mut [crate::model_standard::CanonicalMessage],
+    ) -> Result<()> {
+        if let Some(bound) = self.history.get() {
+            bound.restore(messages)?;
+        }
+        Ok(())
+    }
+
     fn is_active(&self) -> bool {
         !self.handlers.is_empty()
     }
@@ -121,6 +163,7 @@ impl ExecutionHooks for RuntimeHookChain {
             anyhow::bail!("hook attribution conflicts with bound execution scope");
         }
         let kind = input.event.kind();
+        let indexed = self.check_refs(&input)?;
         // An unsubscribed boundary has no hook decision to journal. Keep the
         // scope check above even when the event can be returned unchanged.
         let Some(last) = self
@@ -235,6 +278,46 @@ impl ExecutionHooks for RuntimeHookChain {
             // subscriber to preserve the original for. Keep both history
             // buffers in place. Errors still take the normal recording path.
             record |= host.started_child.load(Ordering::Relaxed);
+            if let Some(bound) = indexed {
+                if matches!(outcome, Ok(HookResponse::RequireHistory)) {
+                    anyhow::ensure!(
+                        !record && trace.steps.is_empty() && accepted.is_none(),
+                        "cannot retry a hook after side effects"
+                    );
+                    // Retry only this read-only projection, never the workflow
+                    // or its tools. Preserve the private prefix on an unchanged
+                    // preparation; a real compaction returns canonical material.
+                    let mut full = trace.input.clone();
+                    bound.restore_event(&mut full.event)?;
+                    let mut retry = self.apply(full).await?;
+                    if let (
+                        HookEvent::BeforeContext { input, output, .. },
+                        HookEvent::BeforeContext {
+                            input: original, ..
+                        },
+                    ) = (&mut retry, trace.input.event)
+                    {
+                        if !output.changed {
+                            output.messages.clone_from(&original.messages);
+                        }
+                        *input = original;
+                    }
+                    return Ok(retry);
+                }
+                if let Ok(response) = &outcome {
+                    match response {
+                        HookResponse::ContextPreparationDiagnostics { .. }
+                        | HookResponse::Continue
+                            if kind == HookEventKind::BeforeContext && !record => {}
+                        HookResponse::ModelContext { messages, .. }
+                            if kind == HookEventKind::BeforeModel =>
+                        {
+                            bound.check_model_output(messages)?;
+                        }
+                        _ => anyhow::bail!("indexed hook did not resolve its history"),
+                    }
+                }
+            }
             if index == last
                 && !record
                 && accepted.is_none()
@@ -399,17 +482,21 @@ async fn terminal_hint(
     // Intersect with the history already visible to this handler. Never
     // disclose unrelated terminals or probe a process to make a prompt.
     let mut unbound = Vec::new();
-    for part in messages.iter().flat_map(|m| &m.parts) {
-        if let ContentPart::ToolResult { result } = &part.payload
-            && result.metadata["exited"] == false
-            && let Some(raw) = result.metadata["tool_terminal"]["id"].as_str()
-            && let Ok(id) = uuid::Uuid::parse_str(raw)
-            && id.get_version_num() == 4
-            && id.to_string() == raw
-            && !ids.contains(&id)
-        {
-            unbound.push(Value::String(raw.into()));
-        }
+    for row in messages {
+        row.parts.with_parts(|parts| {
+            for part in parts {
+                if let ContentPart::ToolResult { result } = &part.payload
+                    && result.metadata["exited"] == false
+                    && let Some(raw) = result.metadata["tool_terminal"]["id"].as_str()
+                    && let Ok(id) = uuid::Uuid::parse_str(raw)
+                    && id.get_version_num() == 4
+                    && id.to_string() == raw
+                    && !ids.contains(&id)
+                {
+                    unbound.push(Value::String(raw.into()));
+                }
+            }
+        });
     }
     if !unbound.is_empty() {
         meta[KEY] = Value::Array(unbound);

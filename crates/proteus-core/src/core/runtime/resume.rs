@@ -92,7 +92,8 @@ impl AgentRuntime {
         Ok(display)
     }
 
-    async fn apply_resumed_state(&self, state: StorageResumeState) {
+    async fn apply_resumed_state(&self, mut state: StorageResumeState) {
+        self.session.pages.cool(&mut state.conversation.messages);
         let mut history = self.session.history.lock().await;
         let mut model_context = self.session.model_context.lock().await;
         // Acquire every guard before installing state. A canceled resume must

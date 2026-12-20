@@ -72,11 +72,11 @@ fn archive_context_input(trace: &mut HookTrace) {
     }
     let ids: Vec<_> = input.messages.iter().map(|message| message.id).collect();
     input.messages.retain(|message| {
-        messages.contains(&message.id)
-            || message
-                .parts
-                .iter()
-                .any(|part| parts.contains(&part.part_id))
+        let mut keep = messages.contains(&message.id);
+        message
+            .parts
+            .for_each_binding(|id, _, _| keep |= parts.contains(&id));
+        keep
     });
     // The first changed response supersedes the seed, including its metadata.
     // Never annotate a handler response or the actual checkpoint.

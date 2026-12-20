@@ -121,6 +121,16 @@ fn prepare_update<'a>(
         current_history.last() == Some(persisted_user_message),
         "runtime history does not end with the persisted current user message"
     );
+    ensure!(
+        !new_messages
+            .iter()
+            .chain(history_replacement.iter().flat_map(|rows| rows.iter()))
+            .any(|row| row
+                .metadata
+                .get(crate::contracts::HISTORY_REF_KEY)
+                .is_some()),
+        "an invocation history reference is not persistent content"
+    );
     for (index, message) in new_messages.iter().enumerate() {
         ensure!(
             matches!(message.role, MessageRole::Assistant | MessageRole::Tool)
@@ -182,7 +192,7 @@ impl super::AgentRuntime {
     pub(super) async fn commit_history_update(
         &self,
         turn_id: TurnId,
-        update: PreparedHistoryUpdate<'_>,
+        mut update: PreparedHistoryUpdate<'_>,
         preserve_completed_suffix: bool,
     ) -> Result<()> {
         let mut history = self.session.history.lock().await;
@@ -274,6 +284,10 @@ impl super::AgentRuntime {
         self.session
             .history_revision
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if replace_history {
+            self.session.pages.rotate();
+        }
+        self.session.pages.cool(&mut update.final_messages);
         *history = Arc::new(update.final_messages);
         Ok(())
     }

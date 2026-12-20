@@ -480,6 +480,7 @@ impl AgentRuntime {
             ),
             store: self.session.session_store.clone(),
             history: self.session.history.clone(),
+            pages: self.session.pages.clone(),
             revision: self.session.history_revision.clone(),
             model_context: self.session.model_context.clone(),
             interrupted_turns: self.session.interrupted_turns.clone(),
@@ -623,6 +624,7 @@ impl AgentRuntime {
             rows.reserve_exact(1);
         }
         rows.push(user_message.clone());
+        self.session.pages.cool(rows);
         self.session
             .history_revision
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

@@ -36,6 +36,45 @@ impl ProcessHookAdapter {
 }
 #[async_trait]
 impl HookHandler for ProcessHookAdapter {
+    async fn prime_history(
+        &self,
+        page: crate::contracts::HistoryIndexPage,
+        cancellation: &crate::contracts::CancellationToken,
+    ) -> Result<bool> {
+        self.client
+            .invoke_with_dispatcher_and_cancellation(
+                PROCESS_HOOK_INVOKE_METHOD,
+                crate::contracts::HistoryIndexRequest {
+                    prime_history: page,
+                },
+                Arc::new(proteus_module_protocol::v1::NoAsyncHostRequests),
+                cancellation,
+            )
+            .await
+    }
+
+    fn indexes_history(&self) -> bool {
+        self.client
+            .supports_feature(crate::contracts::HOOK_INDEXED_HISTORY_FEATURE)
+    }
+
+    async fn select_history(
+        &self,
+        query: crate::contracts::HistorySelectionQuery,
+        cancellation: &crate::contracts::CancellationToken,
+    ) -> Result<Option<crate::contracts::HistorySelection>> {
+        self.client
+            .invoke_with_dispatcher_and_cancellation(
+                PROCESS_HOOK_INVOKE_METHOD,
+                crate::contracts::HistorySelectionRequest {
+                    select_history: query,
+                },
+                Arc::new(proteus_module_protocol::v1::NoAsyncHostRequests),
+                cancellation,
+            )
+            .await
+    }
+
     fn projects_model_context(&self) -> bool {
         self.client
             .supports_feature(crate::contracts::HOOK_REQUEST_PROJECTION_FEATURE)
@@ -89,15 +128,14 @@ struct HookInvocation {
 }
 
 fn decode_hook_failure(mut error: anyhow::Error) -> anyhow::Error {
-    let data = if let Some(rpc) =
-        error.downcast_mut::<proteus_module_protocol::ProcessModuleRpcError>()
-    {
-        rpc.data.take()
-    } else {
-        error
-            .downcast_mut::<super::ProcessInvocationError>()
-            .and_then(super::ProcessInvocationError::take_module_data)
-    };
+    let data =
+        if let Some(rpc) = error.downcast_mut::<proteus_module_protocol::ProcessModuleRpcError>() {
+            rpc.data.take()
+        } else {
+            error
+                .downcast_mut::<super::ProcessInvocationError>()
+                .and_then(super::ProcessInvocationError::take_module_data)
+        };
     let Some(data) = data else {
         return error;
     };

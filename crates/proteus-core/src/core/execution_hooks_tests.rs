@@ -6,6 +6,9 @@ use crate::{
     model_standard::{CanonicalModelRequest, InstructionBlock, InstructionKind, ModelCapabilities},
 };
 use std::sync::Mutex;
+
+#[path = "execution_hooks/indexed_tests.rs"]
+mod indexed;
 struct MockModel;
 #[async_trait]
 impl Model for MockModel {

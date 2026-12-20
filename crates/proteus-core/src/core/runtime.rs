@@ -185,6 +185,7 @@ struct SessionState {
     run_lock: Arc<Mutex<()>>,
     session_started: Mutex<bool>,
     history: ResidentHistory,
+    pages: residency::SessionPages,
     history_resident: Arc<std::sync::atomic::AtomicBool>,
     writer_retirement_pending: std::sync::atomic::AtomicBool,
     history_count: std::sync::atomic::AtomicUsize,
@@ -205,9 +206,11 @@ impl SessionState {
         session_id: SessionId,
         thread_id: ThreadId,
         session_store: Option<SessionStore>,
-        history: Vec<CanonicalMessage>,
+        mut history: Vec<CanonicalMessage>,
         session_started: bool,
     ) -> Self {
+        let pages = residency::SessionPages::default();
+        pages.cool(&mut history);
         Self {
             session_id,
             thread_id,
@@ -217,6 +220,7 @@ impl SessionState {
             history_resident: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             writer_retirement_pending: Default::default(),
             history: Arc::new(Mutex::new(Arc::new(history))),
+            pages,
             history_revision: Default::default(),
             history_turn: Default::default(),
             model_context: Default::default(),
@@ -461,6 +465,7 @@ impl AgentRuntime {
                 }
                 session.steering.abort().await;
                 *session.history.lock().await = Arc::default();
+                session.pages.rotate();
                 *session.history_turn.lock().await = None;
                 session.interrupted_turns.lock().await.clear();
                 *session.model_context.lock().await = Default::default();

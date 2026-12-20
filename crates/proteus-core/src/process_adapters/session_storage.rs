@@ -24,6 +24,7 @@ use crate::contracts::{
 };
 
 mod history_match;
+mod paged_resume;
 use crate::model_standard::CanonicalMessage;
 use history_match::Candidate;
 
@@ -72,6 +73,14 @@ impl ProcessSessionStorage {
     ) -> Result<SessionStorageResponse> {
         let client = self.client_for(&request);
         let method = PROCESS_SESSION_STORAGE_EXECUTE_METHOD;
+        if let Some(mut resume) = paged_resume::Resume::prepare(client, &request)? {
+            loop {
+                let reply = client.invoke_value(method, resume.params()).await;
+                if let Some(response) = resume.accept(reply)? {
+                    return Ok(response);
+                }
+            }
+        }
         let response = if let SessionStorageRequest::Commit { commit } = request.as_ref() {
             let request = request.as_ref();
             request.validate()?;
@@ -249,6 +258,14 @@ impl SessionStorage for ProcessSessionStorage {
         }
         let client = self.client_for(&request);
         let method = PROCESS_SESSION_STORAGE_EXECUTE_METHOD;
+        if let Some(mut resume) = paged_resume::Resume::prepare(client, &request)? {
+            loop {
+                let reply = client.invoke_blocking_value(method, resume.params());
+                if let Some(response) = resume.accept(reply)? {
+                    return Ok(response);
+                }
+            }
+        }
         let response = if let SessionStorageRequest::Commit { commit } = &request {
             let value = client
                 .invoke_blocking(method, &request)
