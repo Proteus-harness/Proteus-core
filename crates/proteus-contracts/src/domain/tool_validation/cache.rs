@@ -16,6 +16,17 @@ struct CompiledSchema {
 }
 
 impl ToolSchemaCache {
+    /// Retire only an unused validator. Compilation and validation in progress
+    /// keep their slots hot and never wait for a full validator to be dropped.
+    pub(crate) fn release_if_idle(&self) -> bool {
+        let Ok(mut current) = self.current.try_lock() else {
+            return false;
+        };
+        let retired = current.take_if(|cached| Arc::strong_count(&cached.validator) == 1);
+        drop(current);
+        retired.is_some()
+    }
+
     pub(crate) fn validator(&self, spec: &ToolSpec) -> Result<Arc<jsonschema::Validator>, String> {
         let mut current = self
             .current

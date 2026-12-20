@@ -172,6 +172,21 @@ impl ToolRegistry {
         Ok(())
     }
 
+    /// Discard compiled schemas owned solely by this idle registry. Live clones
+    /// share the catalog, while a model selection may share individual entries.
+    /// Registration and the next validation still check the current tool spec.
+    pub fn release_idle_validators(&self) -> usize {
+        if Arc::strong_count(&self.tools) != 1 {
+            return 0;
+        }
+        self.tools
+            .values()
+            .filter(|tool| {
+                Arc::strong_count(&tool.schema_cache) == 1 && tool.schema_cache.release_if_idle()
+            })
+            .count()
+    }
+
     /// Validate fresh arguments against the caller's current captured spec.
     /// Cached schema compilation is not visibility or execution authority.
     pub fn validate_call_args(&self, call: &ToolCall, spec: &ToolSpec) -> Option<String> {
