@@ -15,7 +15,10 @@ use std::{
 };
 
 const HOT_BYTES: usize = 2 * 1024 * 1024;
-const MIN_PAGE_BYTES: usize = 4096;
+// A long session can consist entirely of 1–4 KiB command results. Charge
+// those to the same hot tail as larger bodies. Tiny messages stay inline:
+// their record, bindings and memo would cost nearly as much as the payload.
+const MIN_PAGE_BYTES: usize = 1024;
 
 /// A session's append-only, anonymous scratch file. Clones share the file,
 /// and outstanding messages keep it open even after the session is dropped.

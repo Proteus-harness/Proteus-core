@@ -91,6 +91,26 @@ fn budget_is_lazy_and_deref_copies_can_be_released_without_rewriting() {
 }
 
 #[test]
+fn medium_messages_share_the_hot_budget_and_survive_repeated_cooling() {
+    let pages = HistoryPages::default();
+    let mut rows: Vec<_> = (0..1024).map(|_| text(3072)).collect();
+    let first = rows[0].clone();
+    let digest = assert_digest(&first);
+    let hot = HOT_BYTES / 3072;
+    let spilled = rows.len() - hot;
+    assert_eq!(pages.evict(&mut rows).unwrap(), spilled * 3072);
+    assert!(rows[..spilled].iter().all(|row| row.parts.is_cold()));
+    assert!(rows[spilled..].iter().all(|row| !row.parts.is_cold()));
+    assert_eq!(rows[0], first);
+    assert_eq!(assert_digest(&rows[0]), digest);
+    assert_eq!(pages.evict(&mut rows).unwrap(), 0);
+    rows.push(text(3072));
+    assert_eq!(pages.evict(&mut rows).unwrap(), 3072);
+    assert_eq!(file_len(&pages), ((spilled + 1) * 3072) as u64);
+    assert!(rows[spilled].parts.is_cold());
+}
+
+#[test]
 fn simple_tool_output_uses_one_body_buffer_and_appends_past_earlier_reads() {
     let pages = HistoryPages::default();
     let mut row = CanonicalMessage::new(
