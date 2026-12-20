@@ -110,7 +110,7 @@ impl ModelContextState {
         }
         let mut state = projection.context;
         // Incomplete exchanges from a dead process cannot complete in this one.
-        state.requests.clear();
+        state.requests = HashMap::new();
         state
     }
 }
