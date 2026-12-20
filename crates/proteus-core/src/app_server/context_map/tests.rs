@@ -191,6 +191,31 @@ fn telemetry_cache_reuses_ready_state_but_keeps_caller_history_and_activity_curr
 }
 
 #[test]
+fn telemetry_counts_large_tool_outputs_and_keeps_malformed_line_diagnostics() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("events.jsonl");
+    let session = new_session_id();
+    let result = ToolResult::ok("a".into(), "x".repeat(1024 * 1024));
+    write_events(
+        &path,
+        &[event(session, 1, Event::ToolFinished { result })],
+        false,
+    );
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(file, "{{").unwrap();
+    let result = ToolResult::error("b".into(), "failure");
+    serde_json::to_writer(file, &event(session, 2, Event::ToolFinished { result })).unwrap();
+
+    let telemetry = telemetry::read(&path, session).unwrap();
+    assert_eq!(telemetry.tools.finished, 2);
+    assert_eq!(telemetry.tools.failed, 1);
+    assert_eq!(
+        telemetry.diagnostics,
+        ["skipped 1 malformed event log lines"]
+    );
+}
+
+#[test]
 fn telemetry_cache_invalidates_append_replacement_truncation_and_missing_log() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("events.jsonl");

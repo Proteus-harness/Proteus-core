@@ -23,6 +23,8 @@ use crate::{
 
 mod cache;
 
+const LARGE_LINE_CAPACITY: usize = 1024 * 1024;
+
 /// Only log-derived state is reusable: callers supply current history and activity.
 #[derive(Clone, Default, Serialize)]
 pub(super) struct Telemetry {
@@ -89,7 +91,7 @@ fn parse(mut reader: impl BufRead, session: SessionId) -> Result<Telemetry> {
                 Err(_) => skipped += 1,
             }
         }
-        line.clear();
+        recycle_line(&mut line);
     }
     // Only the last matching usage event contributes categories to the response.
     telemetry.latest_usage = latest_usage.map(UsageSample::into_snapshot);
@@ -100,6 +102,16 @@ fn parse(mut reader: impl BufRead, session: SessionId) -> Result<Telemetry> {
             .push(format!("skipped {skipped} malformed event log lines"));
     }
     Ok(telemetry)
+}
+
+fn recycle_line(line: &mut String) {
+    // Reuse scratch across consecutive large tool outputs, but release an
+    // outlier once smaller events resume. This never limits a record's size.
+    if line.capacity() > LARGE_LINE_CAPACITY && line.len() < line.capacity() / 4 {
+        *line = String::new();
+    } else {
+        line.clear();
+    }
 }
 
 impl Telemetry {
@@ -202,4 +214,18 @@ fn source_label(source: TokenUsageSource) -> &'static str {
         TokenUsageSource::Mixed => "mixed",
         _ => "unknown",
     }
+}
+
+#[test]
+fn telemetry_releases_large_scratch_when_short_records_resume() {
+    let mut line = "x".repeat(LARGE_LINE_CAPACITY + 1);
+    let capacity = line.capacity();
+    recycle_line(&mut line);
+    assert!(line.is_empty());
+    assert_eq!(line.capacity(), capacity);
+
+    line.push_str("{}\n");
+    recycle_line(&mut line);
+    assert!(line.is_empty());
+    assert_eq!(line.capacity(), 0);
 }
