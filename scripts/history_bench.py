@@ -281,13 +281,25 @@ def compare(cases):
     if not {"90", "180"} <= cases.keys():
         return dict(status="not_run", reason="requires both 90 and 180 MiB")
     ratios = {}
-    for name in ("pss_swap_kib", "ipc_bytes"):
+    metrics = ["pss_kib", "pss_swap_kib", "ipc_bytes"]
+    if "core_tree_kib" in cases["90"]["summary"]:
+        metrics.append("core_tree_kib")
+    for name in metrics:
         low, high = (cases[size]["summary"][name]["median"] for size in ("90", "180"))
         require(low > 0 and high > 0, f"missing metric {name}")
         ratios[name] = high / low
     failures = [k for k, ratio in ratios.items() if ratio > 1.10]
-    return dict(status="fail" if failures else "pass", limit=1.10, median_180_over_90=ratios,
-                failures=failures, samples=len(cases["90"]["rows"]))
+    # A rare retransmit or an archive scan can be invisible in both medians.
+    # These are upper bounds for the fixed, tiny workload, not RPC limits.
+    outliers = {}
+    for size in ("90", "180"):
+        case = cases[size]
+        for key in ("ipc_bytes", "storage_other_rchar"):
+            steps = [row["step"] for row in case["rows"] if row[key] >= case["hidden_bytes"]]
+            if steps:
+                outliers[f"{size}:{key}"] = steps
+    return dict(status="fail" if failures or outliers else "pass", limit=1.10, median_180_over_90=ratios,
+                failures=failures, archive_sized_steps=outliers, samples=len(cases["90"]["rows"]))
 
 
 def measure(server, model, pool, descriptor, folder, ids, paths, steps):
