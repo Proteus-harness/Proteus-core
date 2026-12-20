@@ -106,6 +106,8 @@ class FakeModel(BaseHTTPRequestHandler):
         if item is None:
             return
         response = dict(id="fixture-response", status="completed", output=[item])
+        if usage := getattr(self.server, "fixture_usage", None):
+            response["usage"] = usage
         if json.loads(data).get("stream"):
             events = [dict(type="response.output_item.done", output_index=0, item=item),
                       dict(type="response.completed", response=response)]
