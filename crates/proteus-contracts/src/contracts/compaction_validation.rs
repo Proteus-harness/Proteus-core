@@ -80,11 +80,13 @@ pub(super) fn validate_material<'a>(
         // Match the previous first-message/last-part lookup behavior even for
         // malformed source material; output identities are still unique.
         // A retained part may have moved to a different message.
-        for part in &message.parts {
-            if !sparse || output_part_ids.contains(&part.part_id) {
-                original_parts.insert(&part.part_id, part);
+        let mut index = 0;
+        message.parts.for_each_binding(|part_id, _, _| {
+            if !sparse || output_part_ids.contains(&part_id) {
+                original_parts.insert(part_id, (&message.parts, index));
             }
-        }
+            index += 1;
+        });
         if sparse && !output_ids.contains(&message.id) {
             continue;
         }
@@ -92,10 +94,9 @@ pub(super) fn validate_material<'a>(
         if user_derivations
             && message.role == MessageRole::User
             && !message.parts.is_empty()
-            && message
-                .parts
-                .iter()
-                .all(|part| part.scope == PartScope::Conversation)
+            && message.parts.with_parts(|parts| {
+                parts.iter().all(|part| part.scope == PartScope::Conversation)
+            })
         {
             original_users.insert(message.id);
         }
@@ -124,9 +125,9 @@ pub(super) fn validate_material<'a>(
                 output_part_ids.insert(part.part_id),
                 "context preparation duplicated a canonical part identity"
             );
-            if let Some(source) = original_parts.get(&part.part_id) {
+            if let Some((source, index)) = original_parts.get(&part.part_id) {
                 ensure!(
-                    *source == part,
+                    source.with_parts(|parts| &parts[*index] == part),
                     "context preparation changed content under an existing part identity"
                 );
             }
