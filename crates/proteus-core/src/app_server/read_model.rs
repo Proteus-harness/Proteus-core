@@ -245,22 +245,6 @@ pub(super) fn rebuild_full_transcript(
         .map(|(_, transcript)| transcript)
 }
 
-pub(super) fn project_committed_transcript(
-    store: &SessionStore,
-    committed: Option<crate::core::CommittedDisplay>,
-) -> anyhow::Result<CompletedTranscript> {
-    if let Some(committed) = committed
-        && let Some(view) = store.publish_committed_view(
-            committed,
-            super::transcript::journal_transcript_append_committed,
-        )
-    {
-        crate::release_unused_allocator_pages();
-        return Ok(CompletedTranscript::from_projection(view, false));
-    }
-    project_completed_transcript(store)
-}
-
 pub(super) fn project_completed_transcript(
     store: &SessionStore,
 ) -> anyhow::Result<CompletedTranscript> {
@@ -284,79 +268,105 @@ pub(super) fn project_completed_transcript(
 type StartupDisplayResult = Result<Option<SourceFingerprint>, std::sync::Arc<str>>;
 pub(super) type DisplayRefresh = tokio::sync::watch::Receiver<Option<StartupDisplayResult>>;
 
-/// Coalesce turns sent during cold recovery. Only the latest idle window
-/// can replace its rows. The execution queue never joins this work.
-pub(super) fn refresh_after_turn(
+/// Only the latest idle window can replace its rows. The execution queue
+/// never joins this work, but shutdown owns it until the last read finishes.
+pub(super) async fn refresh_after_turn(
     server: &AppServerHandle,
     ticket: std::sync::Weak<CompletedTranscript>,
-    mut committed: Option<crate::core::FinishedDisplayCapture>,
+    mut committed: Option<crate::core::SealedDisplayCapture>,
+    superseded: crate::contracts::CancellationToken,
 ) {
-    let server = server.clone();
-    tokio::spawn(async move {
-        // Do not hydrate or retain another capture behind a cold read.
-        if server
-            .display_refresh
-            .as_ref()
-            .is_some_and(|r| r.borrow().is_none())
-        {
-            committed = None;
-        }
-        let receipt = server.wait_for_display_refresh().await.ok().flatten();
-        // Let an immediately following /send acquire its reservation. Never
-        // hold the display repair lock while waiting for a run to finish.
+    let Some(store) = server.runtime.session_store().cloned() else {
+        return;
+    };
+    let cold = server
+        .display_refresh
+        .as_ref()
+        .is_some_and(|r| r.borrow().is_none());
+    if cold {
+        committed = None;
+    }
+    let mut receipt = tokio::select! {
+        _ = server.profile_stop.cancelled() => return,
+        _ = superseded.cancelled() => return,
+        result = server.wait_for_display_refresh() => result.ok().flatten(),
+    };
+    if cold {
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        // Readers may still own an old window after the next turn superseded it.
-        let current = || {
-            server
-                .events
-                .completed_history_identity()
-                .is_some_and(|view| view.ptr_eq(&ticket))
-        };
-        while current()
-            && let Some(mut barrier) = server.active_display_barrier().await
-        {
+    }
+    while server
+        .events
+        .completed_history_identity()
+        .is_some_and(|view| view.ptr_eq(&ticket))
+    {
+        // A pre-start cancellation may leave the same preview current. Only
+        // retry that window; a newer settled turn owns a different ticket.
+        if let Some(mut barrier) = server.active_display_barrier().await {
             committed = None;
-            if barrier.wait_for(|done| *done).await.is_err() {
-                break;
+            tokio::select! {
+                _ = superseded.cancelled() => return,
+                result = barrier.wait_for(|done| *done) => if result.is_err() { return; },
             }
+            continue;
         }
-        if !current() {
-            return;
-        }
-        let Some(store) = server.runtime.session_store().cloned() else {
-            return;
-        };
-        let committed = match committed {
-            Some(capture) => server.runtime.hydrate_run_display(capture).await,
-            None => None,
-        };
         #[cfg(unix)]
-        let _repair = store.lock_display_repair().await;
-        if !current() {
-            return;
-        }
+        let repair = tokio::select! {
+            _ = server.profile_stop.cancelled() => return,
+            _ = superseded.cancelled() => return,
+            guard = store.lock_display_repair() => guard,
+        };
+        let events = server.events.clone();
+        let expected = ticket.clone();
+        let store = store.clone();
+        let committed = committed.take();
+        let receipt = receipt.take();
         let result = tokio::task::spawn_blocking(move || {
             #[cfg(unix)]
-            if committed.is_none()
-                && let Some(view) = receipt
-                    .as_ref()
-                    .and_then(|source| store.current_startup_receipt_view(source))
+            let _repair = repair;
+            if !events.is_idle_window(&expected) {
+                return Ok(None);
+            }
+            if let Some(capture) = committed
+                && let Some(view) = store.publish_sealed_view(
+                    capture,
+                    super::transcript::journal_transcript_append_committed,
+                )
             {
-                return Ok(CompletedTranscript::from_projection(view, false));
+                crate::release_unused_allocator_pages();
+                return Ok(Some(CompletedTranscript::from_projection(view, false)));
+            }
+            // A newer commit vetoes cache publication. Do not start a full
+            // replay of that new turn on behalf of the obsolete capture.
+            if !events.is_idle_window(&expected) {
+                return Ok(None);
+            }
+            #[cfg(unix)]
+            if let Some(view) = receipt
+                .as_ref()
+                .and_then(|source| store.current_startup_receipt_view(source))
+            {
+                return Ok(Some(CompletedTranscript::from_projection(view, false)));
             }
             #[cfg(not(unix))]
             let _ = receipt;
-            project_committed_transcript(&store, committed)
+            project_completed_transcript(&store).map(Some)
         })
         .await;
         match result {
-            Ok(Ok(history)) => {
-                let _ = server.events.refresh_idle_history(&ticket, history);
+            Ok(Ok(Some(history))) => {
+                if matches!(
+                    server.events.refresh_idle_history(&ticket, history),
+                    Ok(false)
+                ) {
+                    continue;
+                }
             }
+            Ok(Ok(None)) => continue,
             Ok(Err(error)) => eprintln!("warning: post-turn archive repair failed: {error:#}"),
             Err(error) => eprintln!("warning: post-turn archive task failed: {error}"),
         }
-    });
+        return;
+    }
 }
 
 pub(super) fn refresh_in_background(

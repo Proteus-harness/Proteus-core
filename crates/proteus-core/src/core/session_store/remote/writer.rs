@@ -245,26 +245,6 @@ impl RemoteWriter {
         Some((capture.start, lease, capture.records.finish()?))
     }
 
-    async fn read_committed_display(
-        &self,
-        start: StorageSnapshot,
-        lease: StorageWriterLease,
-        records: DisplayRecords,
-    ) -> Option<CommittedDisplay> {
-        let Response::Resumed { state } =
-            self.service.execute(Request::Resume { lease }).await.ok()?
-        else {
-            return None;
-        };
-        let end = self.display_source().await?;
-        Some(CommittedDisplay {
-            start,
-            end,
-            state,
-            records,
-        })
-    }
-
     async fn display_source(&self) -> Option<StorageSnapshot> {
         let Response::Snapshot { snapshot } = self
             .service
@@ -508,12 +488,6 @@ impl RemoteSessionStore {
         None
     }
 
-    pub(crate) async fn finish_display_capture(&self) -> Option<CommittedDisplay> {
-        let mut writer = self.handles.writer.lock().await;
-        let (start, lease, records) = writer.seal_display_records()?;
-        writer.read_committed_display(start, lease, records).await
-    }
-
     pub(crate) async fn defer_display_capture(&self) -> Option<SealedDisplayCapture> {
         let mut writer = self.handles.writer.lock().await;
         let (start, lease, records) = writer.seal_display_records()?;
@@ -526,7 +500,9 @@ impl RemoteSessionStore {
         })
     }
 
-    pub(crate) async fn hydrate_display_capture(
+    // Called on the display blocking pool. A fixed snapshot can be read even
+    // after hibernation, without resuming or monopolizing the execution writer.
+    pub(super) fn hydrate_display_capture(
         &self,
         sealed: SealedDisplayCapture,
     ) -> Option<CommittedDisplay> {
@@ -536,16 +512,41 @@ impl RemoteSessionStore {
             lease,
             records,
         } = sealed;
-        let writer = self.handles.writer.try_lock().ok()?;
-        if writer.lease.as_ref() != Some(&lease) || writer.revision != end.revision {
+        let expected = view::RemoteCacheSource { snapshot: end };
+        let unchanged = || {
+            self.handles.writer.try_lock().is_ok_and(|writer| {
+                writer.lease.as_ref() == Some(&lease)
+                    && writer.revision == expected.snapshot.revision
+                    && writer.display_capture.is_none()
+            })
+        };
+        if !unchanged() {
             return None;
         }
-        let ready = writer.read_committed_display(start, lease, records).await?;
-        // The handle is disposable. The sealed content identity is not.
-        let expected = view::RemoteCacheSource { snapshot: end };
-        (expected.matches_snapshot_source(&ready.end)
-            && ready.state.conversation.revision == ready.end.revision)
-            .then_some(ready)
+        let snapshot = self.snapshot().ok()?;
+        let end = snapshot.descriptor().clone();
+        if !expected.matches_snapshot_source(&end) {
+            return None;
+        }
+        let conversation = snapshot.conversation(StorageHistoryPoint::Current).ok()?;
+        if conversation.revision != end.revision || !unchanged() {
+            return None;
+        }
+        let Response::Usage { usage } = self
+            .request(Request::ReadUsage {
+                snapshot: end.clone(),
+            })
+            .ok()?
+        else {
+            return None;
+        };
+        unchanged().then_some(CommittedDisplay {
+            start,
+            end,
+            conversation,
+            usage,
+            records,
+        })
     }
 
     pub async fn append_journal_entry(

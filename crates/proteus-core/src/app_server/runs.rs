@@ -1,7 +1,5 @@
 //! Session-owned admission, cancellation and settlement shared by HTTP/stdio.
-use super::{
-    AppServerEvent, AppServerHandle, completed_transcript, completed_transcript_from_commit,
-};
+use super::{AppServerEvent, AppServerHandle, completed_transcript};
 use crate::{
     contracts::CancellationToken,
     core::{
@@ -25,9 +23,12 @@ mod tests;
 #[derive(Default)]
 pub(super) struct RunRegistry {
     active: Option<RunningRun>,
-    // A new run can be admitted while its predecessor refreshes the display.
-    // Its execution and any removal of session files still wait for that task.
-    cleanup: Option<watch::Receiver<bool>>,
+    // Shutdown/deletion must drain every outstanding display read. A new
+    // message only needs the runtime reservation, never a display barrier.
+    cleanup: Vec<watch::Receiver<bool>>,
+    // Drop obsolete spools queued behind a slow read; a blocking read that
+    // has already started stays owned by cleanup through its last write.
+    pending_display: Option<CancellationToken>,
     last: Option<AppRun>,
     closed: bool,
     operations: std::collections::HashMap<String, StandaloneOperation>,
@@ -68,7 +69,7 @@ impl RunRegistry {
     fn is_idle(&self) -> bool {
         !self.closed
             && self.active.is_none()
-            && self.cleanup.is_none()
+            && self.cleanup.is_empty()
             && self.operations.is_empty()
     }
 
@@ -321,7 +322,6 @@ impl AppServerHandle {
         };
         let options = reserved.options();
         let (settled_tx, settled) = watch::channel(false);
-        let previous_cleanup = runs.cleanup.clone();
         runs.active = Some(RunningRun {
             info: AppRun {
                 run_id: run_id.clone(),
@@ -337,9 +337,6 @@ impl AppServerHandle {
         let (tx, rx) = oneshot::channel();
         let server = self.clone();
         tokio::spawn(async move {
-            if let Some(mut previous_cleanup) = previous_cleanup {
-                let _ = previous_cleanup.wait_for(|done| *done).await;
-            }
             let capture_display = server.events.projects_transcript();
             // Keep the runtime reservation until its terminal state has been
             // published. The next user message can then be echoed immediately.
@@ -356,17 +353,39 @@ impl AppServerHandle {
                     },
                 )
                 .await;
-            let mut runs = server.runs.lock().await;
-            let canceled_was_published = runs
-                .active
-                .as_ref()
-                .is_some_and(|run| run.info.status == AppRunStatus::Canceled);
             // Nothing was captured or committed when recovery was canceled.
             // Rebuilding the transcript would wait on the very same reader.
             let capture_display = capture_display
                 && !completion
                     .as_ref()
                     .is_ok_and(|run| run.canceled_during_preparation);
+            // The finalization gate still owns this writer. Detach its small
+            // record spool before publishing completion and admitting another
+            // run, without holding the registry across storage operations.
+            let persisted = capture_display && server.runtime.session_store().is_some();
+            let display = if persisted {
+                let keep_warm = completion.as_ref().is_ok_and(|run| run.error().is_none())
+                    && server
+                        .runs
+                        .lock()
+                        .await
+                        .worker_idle_since
+                        .as_ref()
+                        .is_some_and(|sender| sender.receiver_count() != 0);
+                server.runtime.finish_run_display(keep_warm).await
+            } else {
+                None
+            };
+            let memory_history = if capture_display && !persisted {
+                Some(completed_transcript(server.runtime.clone()).await)
+            } else {
+                None
+            };
+            let mut runs = server.runs.lock().await;
+            let canceled_was_published = runs
+                .active
+                .as_ref()
+                .is_some_and(|run| run.info.status == AppRunStatus::Canceled);
             // The asynchronous HTTP send normally has no remaining reply
             // receiver. Its terminal event can own the output directly.
             let result = server.publish_turn_completion(completion, !tx.is_closed());
@@ -384,8 +403,23 @@ impl AppServerHandle {
                     (status, Some(format!("{error:#}")))
                 }
             };
+            // Retire live rows before the next TurnStarted. The ticket also
+            // fences a late projection when another run has already finished.
+            if let Some(history) = memory_history {
+                server.events.finish_run_progress(history);
+            }
+            let refresh = persisted
+                .then(|| server.events.settle_preview())
+                .flatten()
+                .map(|ticket| {
+                    let superseded = CancellationToken::new();
+                    if let Some(older) = runs.pending_display.replace(superseded.clone()) {
+                        older.cancel();
+                    }
+                    runs.cleanup.push(settled.clone());
+                    (ticket, superseded)
+                });
             runs.active = None;
-            runs.cleanup = capture_display.then_some(settled);
             runs.last = Some(AppRun {
                 run_id,
                 options,
@@ -399,68 +433,13 @@ impl AppServerHandle {
             }
             #[cfg(test)]
             let pause = runs.pause_display_cleanup.take();
-            // Only the HTTP registry owns an idle deadline. Reuse the
-            // admitted session between consecutive messages until that deadline.
-            let keep_warm = result.is_ok()
-                && runs
-                    .worker_idle_since
-                    .as_ref()
-                    .is_some_and(|sender| sender.receiver_count() != 0);
             drop(runs);
 
             let snapshot = if capture_display {
-                #[cfg(test)]
-                if let Some(pause) = pause {
-                    let _ = pause.await;
-                }
-                let startup_pending = server
-                    .display_refresh
-                    .as_ref()
-                    .is_some_and(|refresh| refresh.borrow().is_none());
-                let display = server
-                    .runtime
-                    .finish_run_display(keep_warm, startup_pending)
-                    .await;
-                // A cache miss while the initial projection is pending would
-                // queue another complete scan behind it and block the next turn.
-                let provisional = server.events.settle_preview();
-                let (history, deferred) = if provisional.is_some() {
-                    (None, display)
-                } else {
-                    let display = match display {
-                        Some(capture) => server.runtime.hydrate_run_display(capture).await,
-                        None => None,
-                    };
-                    (
-                        Some(
-                            completed_transcript_from_commit(server.runtime.clone(), display).await,
-                        ),
-                        None,
-                    )
-                };
-                let mut runs = server.runs.lock().await;
-                match history {
-                    Some(Err(error)) if canceled_was_published => {
-                        // A later refresh can replace the readable prefix and live rows.
-                        let _ = server.events.send(AppServerEvent::Error {
-                            message: format!(
-                                "Не удалось обновить историю после остановки. {error:#}"
-                            ),
-                        });
-                    }
-                    Some(history) => server.events.finish_run_progress(history),
-                    None => {}
-                }
-                if let Some(ticket) = provisional {
-                    super::read_model::refresh_after_turn(&server, ticket, deferred);
-                }
                 if canceled_was_published {
                     server.events.drain_child_bindings();
                 }
-                let snapshot = server.events.publish_snapshot();
-                runs.cleanup = None;
-                runs.publish_worker_idle();
-                snapshot
+                server.events.publish_snapshot()
             } else {
                 Ok(())
             };
@@ -472,9 +451,33 @@ impl AppServerHandle {
             } else {
                 snapshot.and(result)
             };
+            let mut reply = result.transpose().map(|value| (tx, value));
+            if let Some((ticket, superseded)) = refresh {
+                // A cold startup can still be waiting for its first display.
+                // Synchronous clients already have the local window in that case.
+                if server
+                    .display_refresh
+                    .as_ref()
+                    .is_some_and(|r| r.borrow().is_none())
+                    && let Some((tx, value)) = reply.take()
+                {
+                    let _ = tx.send(value);
+                }
+                #[cfg(test)]
+                if let Some(pause) = pause {
+                    let _ = pause.await;
+                }
+                super::read_model::refresh_after_turn(&server, ticket, display, superseded).await;
+                let mut runs = server.runs.lock().await;
+                runs.cleanup.retain(|task| !task.same_channel(&settled));
+                if runs.cleanup.is_empty() {
+                    runs.pending_display = None;
+                }
+                runs.publish_worker_idle();
+            }
             settled_tx.send_replace(true);
-            if let Some(reply) = result.transpose() {
-                let _ = tx.send(reply);
+            if let Some((tx, value)) = reply {
+                let _ = tx.send(value);
             }
         });
         Ok(SendDispatch::Started(rx))
@@ -484,10 +487,7 @@ impl AppServerHandle {
     /// waits for this task. Its new ticket supersedes the older projection.
     pub(super) async fn active_display_barrier(&self) -> Option<watch::Receiver<bool>> {
         let runs = self.runs.lock().await;
-        runs.active
-            .as_ref()
-            .map(|run| run.settled.clone())
-            .or_else(|| runs.cleanup.clone())
+        runs.active.as_ref().map(|run| run.settled.clone())
     }
 
     pub(super) async fn usage_publication_pending(&self) -> bool {
@@ -499,7 +499,7 @@ impl AppServerHandle {
             return true;
         }
         let runs = self.runs.lock().await;
-        runs.cleanup.is_some()
+        !runs.cleanup.is_empty()
             || runs
                 .active
                 .as_ref()
@@ -527,7 +527,7 @@ impl AppServerHandle {
             run.cancellation.cancel();
         } else if let Some(operation) = runs.operations.get(target_id) {
             operation.cancellation.cancel();
-        } else if runs.cleanup.is_some()
+        } else if !runs.cleanup.is_empty()
             && runs
                 .last
                 .as_ref()
@@ -552,7 +552,7 @@ impl AppServerHandle {
         let (settled_tx, settled) = watch::channel(false);
         let mut runs = self.runs.lock().await;
         anyhow::ensure!(
-            !runs.closed && runs.active.is_none() && runs.cleanup.is_none(),
+            !runs.closed && runs.active.is_none() && runs.cleanup.is_empty(),
             "commands require an idle session"
         );
         anyhow::ensure!(

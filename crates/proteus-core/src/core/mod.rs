@@ -94,11 +94,10 @@ pub(crate) use session_store::read_cache as session_read_cache;
 #[cfg(unix)]
 pub(crate) use session_store::subscribe_catalog_updates;
 pub(crate) use session_store::{
-    CommittedDisplay, CompactTextRow, DisplayRecords, DisplayRestore, DisplayRows,
-    FinishedDisplayCapture, PrefixIdentities, PreparedSession, RefreshedDisplay, SessionReadView,
-    SessionTranscriptAppend, StagedRenderRecord, StagedTextRow, TranscriptRowRef,
-    delete_stored_session, prepare_latest_workspace_session, session_storage_binding,
-    transcript_role,
+    CompactTextRow, DisplayRecords, DisplayRestore, DisplayRows, PrefixIdentities, PreparedSession,
+    RefreshedDisplay, SealedDisplayCapture, SessionReadView, SessionTranscriptAppend,
+    StagedRenderRecord, StagedTextRow, TranscriptRowRef, delete_stored_session,
+    prepare_latest_workspace_session, session_storage_binding, transcript_role,
 };
 pub use session_store::{
     SessionStore, StorageService, canonicalize_session_dir_path, configured_session_storage,

@@ -20,7 +20,7 @@ use super::{
 mod cache;
 mod committed;
 mod incremental;
-pub(crate) use committed::{CommittedDisplay, FinishedDisplayCapture, SealedDisplayCapture};
+pub(crate) use committed::{CommittedDisplay, SealedDisplayCapture};
 mod prefix;
 mod publishing;
 use proteus_session_semantics::session_preview::TextPreview;

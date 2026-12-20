@@ -977,13 +977,6 @@ impl AgentAppServer {
 async fn completed_transcript(
     runtime: Arc<AgentRuntime>,
 ) -> Result<read_model::CompletedTranscript> {
-    completed_transcript_from_commit(runtime, None).await
-}
-
-async fn completed_transcript_from_commit(
-    runtime: Arc<AgentRuntime>,
-    committed: Option<crate::core::CommittedDisplay>,
-) -> Result<read_model::CompletedTranscript> {
     if runtime.session_dir().is_none() {
         return Ok(transcript_messages_owned(runtime.history().await?).into());
     }
@@ -991,7 +984,7 @@ async fn completed_transcript_from_commit(
         let store = runtime
             .session_store()
             .ok_or_else(|| anyhow!("persisted session has no store"))?;
-        read_model::project_committed_transcript(store, committed)
+        read_model::project_completed_transcript(store)
     })
     .await
     .map_err(|error| anyhow!("transcript projection task failed: {error}"))?

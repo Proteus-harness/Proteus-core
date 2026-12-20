@@ -166,7 +166,7 @@ fn saved_plan_index_repairs_old_unconfirmed_rows_without_scanning_the_journal() 
 #[test]
 fn acknowledged_turn_updates_saved_pages_without_reading_the_journal() {
     use crate::core::{JournalEntry, session_store::remote::snapshot::DisplayRecordWriter};
-    use proteus_contracts::contracts::{StorageConversation, StorageResumeState};
+    use proteus_contracts::contracts::StorageConversation;
 
     let (backend, store) = Backend::store();
     backend.append(75);
@@ -188,19 +188,16 @@ fn acknowledged_turn_updates_saved_pages_without_reading_the_journal() {
     let reads = backend.0.lock().unwrap().record_reads;
     let view = store
         .publish_committed_view(
+            cache::header_for_append(&store).unwrap(),
             CommittedDisplay {
                 start,
                 end: end.clone(),
-                state: StorageResumeState {
-                    conversation: StorageConversation {
-                        messages,
-                        revision: end.revision,
-                        model_context: vec![],
-                    },
-                    usage: baseline.usage,
-                    last_history_turn: None,
-                    interrupted_turns: vec![],
+                conversation: StorageConversation {
+                    messages,
+                    revision: end.revision,
+                    model_context: vec![],
                 },
+                usage: baseline.usage,
                 records: records.finish().unwrap(),
             },
             crate::app_server::journal_transcript_append_committed,

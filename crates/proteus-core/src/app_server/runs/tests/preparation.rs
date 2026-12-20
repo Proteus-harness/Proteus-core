@@ -57,6 +57,7 @@ async fn start(
 enum PauseAt {
     Snapshot,
     CacheWrite,
+    Conversation,
 }
 
 async fn paused_startup(
@@ -65,6 +66,21 @@ async fn paused_startup(
     step: PauseAt,
     messages: &[CanonicalMessage],
 ) -> (AppServerHandle, std::sync::mpsc::Sender<()>) {
+    let (server, paused, resume) = pause_display(root, cwd, step, messages).await;
+    bounded(paused).await.unwrap();
+    (server, resume)
+}
+
+async fn pause_display(
+    root: &std::path::Path,
+    cwd: &std::path::Path,
+    step: PauseAt,
+    messages: &[CanonicalMessage],
+) -> (
+    AppServerHandle,
+    oneshot::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
     use crate::contracts::{
         SessionStorage, SessionStorageRequest as Request, SessionStorageResponse as Response,
     };
@@ -93,6 +109,7 @@ async fn paused_startup(
         fn execute_blocking(&self, request: Request) -> Result<Response> {
             let gate = match (&self.step, &request) {
                 (PauseAt::Snapshot, Request::OpenDisplaySnapshot { .. })
+                | (PauseAt::Conversation, Request::ReadConversation { .. })
                 | (PauseAt::CacheWrite, Request::WriteCache { .. }) => {
                     self.gate.lock().unwrap().take()
                 }
@@ -103,7 +120,7 @@ async fn paused_startup(
             };
             // Freeze the old snapshot before handing it back for projection.
             // For cache publication, pause before the guarded write instead.
-            if matches!(self.step, PauseAt::Snapshot) {
+            if matches!(self.step, PauseAt::Snapshot | PauseAt::Conversation) {
                 let response = self.inner.execute_blocking(request)?;
                 entered.send(()).unwrap();
                 resume.recv_timeout(Duration::from_secs(10))?;
@@ -142,8 +159,7 @@ async fn paused_startup(
     )
     .await
     .unwrap();
-    bounded(paused).await.unwrap();
-    (server, resume)
+    (server, paused, resume)
 }
 
 #[cfg(unix)]
@@ -284,10 +300,101 @@ async fn cold_turns_complete_while_the_initial_display_is_blocked() {
 }
 
 #[tokio::test]
-async fn next_input_is_acknowledged_while_the_previous_display_is_still_saving() {
+async fn blocked_warm_display_read_allows_execution_cancel_and_retains_the_queued_draft() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let messages: Vec<_> = (0..125)
+        .map(|n| CanonicalMessage::text(MessageRole::User, format!("archived {n}")))
+        .collect();
+    let (server, paused, resume) =
+        pause_display(root.path(), cwd.path(), PauseAt::Conversation, &messages).await;
+    let _idle = server.watch_worker_idle().await;
+    bounded(server.wait_for_display_refresh()).await.unwrap();
+    let first = start(&server, "previous", "first input").await;
+    bounded(paused).await.unwrap();
+    let mut events = server.subscribe();
+    let second = start(&server, "second", "wait until canceled").await;
+    bounded(async {
+        loop {
+            if matches!(events.recv().await.unwrap(), AppServerEvent::Runtime { envelope }
+                if matches!(envelope.event, Event::TurnStarted { .. }))
+            {
+                break;
+            }
+        }
+    })
+    .await;
+    let snapshot = server.events.session_snapshot().unwrap();
+    #[cfg(unix)]
+    {
+        assert_eq!(snapshot.history.unwrap().before, 75);
+        assert_eq!(snapshot.transcript.len(), 53);
+        assert_eq!(snapshot.transcript[49].text, "archived 124");
+    }
+    assert_eq!(
+        snapshot
+            .transcript
+            .iter()
+            .rev()
+            .take(3)
+            .map(|row| row.text.as_str())
+            .collect::<Vec<_>>(),
+        ["wait until canceled", "completed", "first input"]
+    );
+    let SendDispatch::Queued(draft) = bounded(server.dispatch_user_message(
+        Some("draft".into()),
+        "additional input".to_owned(),
+        Default::default(),
+        CancellationToken::new(),
+    ))
+    .await
+    .unwrap() else {
+        panic!("a running turn must accept steering");
+    };
+    bounded(server.cancel_run("second")).await.unwrap();
+    bounded(async {
+        loop {
+            if matches!(events.recv().await.unwrap(), AppServerEvent::ExecutionUpdated { execution }
+                if execution.active.is_none() && execution.last.as_ref().is_some_and(|run|
+                    run.run_id == "second" && run.status == AppRunStatus::Canceled))
+            {
+                break;
+            }
+        }
+    })
+    .await;
+    let pending = server.events.pending_snapshot().queued_user_messages;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].message_id, draft.message_id);
+    assert!(pending[0].retained);
+    resume.send(()).unwrap();
+    bounded(first).await.unwrap().unwrap();
+    assert!(bounded(second).await.unwrap().is_err());
+    let rows = bounded(server.transcript()).await.unwrap();
+    assert_eq!(
+        rows.iter().filter(|row| row.text == "first input").count(),
+        1
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.text == "wait until canceled")
+            .count(),
+        1
+    );
+    assert!(!rows.iter().any(|row| row.text == "additional input"));
+    assert_eq!(
+        server.events.pending_snapshot().queued_user_messages,
+        pending
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn next_turn_finishes_while_the_previous_display_is_still_saving() {
     let root = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
     let server = resumed_server(root.path(), cwd.path()).await;
+    let _idle = server.watch_worker_idle().await;
     let (resume, pause) = oneshot::channel();
     server.runs.lock().await.pause_display_cleanup = Some(pause);
     let mut events = server.subscribe();
@@ -307,20 +414,20 @@ async fn next_input_is_acknowledged_while_the_previous_display_is_still_saving()
     })
     .await;
 
-    let started = std::time::Instant::now();
+    let old_window = server.events.completed_history().unwrap();
     let next = start(&server, "next", "next input").await;
-    eprintln!(
-        "next admission during paused display: {:?}",
-        started.elapsed()
-    );
-    let snapshot = server.events.session_snapshot().unwrap();
-    assert_eq!(snapshot.transcript.last().unwrap().text, "next input");
-    assert_eq!(snapshot.execution.active.unwrap().run_id, "next");
-    assert!(server.events.has_unstarted_input());
-
+    let output = bounded(next).await.unwrap().unwrap();
+    assert_eq!(output.text, "completed");
+    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(event,
+        AppServerEvent::Runtime { envelope } if matches!(envelope.event, Event::TurnStarted { .. }))));
+    let latest = server.events.completed_history().unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&old_window, &latest));
     resume.send(()).unwrap();
     bounded(previous).await.unwrap().unwrap();
-    bounded(next).await.unwrap().unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &latest,
+        &server.events.completed_history().unwrap()
+    ));
     let snapshot = server.events.session_snapshot().unwrap();
     let inputs: Vec<_> = snapshot
         .transcript
@@ -329,6 +436,15 @@ async fn next_input_is_acknowledged_while_the_previous_display_is_still_saving()
         .map(|row| row.text.as_str())
         .collect();
     assert_eq!(inputs, ["saved history", "previous input", "next input"]);
+    assert_eq!(
+        snapshot
+            .transcript
+            .iter()
+            .filter(|row| row.text == "completed")
+            .count(),
+        2
+    );
+    assert_eq!(snapshot.execution.last.unwrap().run_id, "next");
     server.shutdown().await;
 }
 
@@ -390,11 +506,10 @@ async fn canceled_run_is_terminal_and_accepts_the_next_send_during_display_clean
     );
 
     let next_result = start(&server, "next", "after cancellation").await;
-    assert!(server.events.has_unstarted_input());
+    assert!(bounded(next_result).await.unwrap().is_ok());
     resume.send(()).unwrap();
 
     assert!(bounded(result).await.unwrap().is_err());
-    assert!(bounded(next_result).await.unwrap().is_ok());
     let snapshot = server.events.session_snapshot().unwrap();
     assert!(
         snapshot
@@ -672,7 +787,7 @@ async fn cancel_remains_responsive_during_blocked_cold_preparation() {
     );
     // The phone must see a terminal state even while recovery is still blocked.
     assert!(bounded(result).await.unwrap().is_err());
-    assert!(server.runs.lock().await.cleanup.is_none());
+    assert!(server.runs.lock().await.cleanup.is_empty());
     drop(gate);
     assert_eq!(std::fs::read(store.journal_path()).unwrap(), before);
     assert_eq!(

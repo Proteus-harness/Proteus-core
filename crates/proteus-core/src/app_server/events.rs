@@ -314,7 +314,7 @@ impl AppEventPublisher {
     ) -> Result<usize, broadcast::error::SendError<AppServerEvent>> {
         let mut view = self.lock_view();
         if let Some(history) = history {
-            view.history = Ok(Arc::new(history));
+            view.install_followup_prefix(history);
         }
         view.apply(&event);
         let mut pending = self

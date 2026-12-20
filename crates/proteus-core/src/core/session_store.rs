@@ -25,8 +25,8 @@ pub(crate) use remote::{
     },
     snapshot::{DisplayRecords, StagedRenderRecord, StagedTextRow},
     view::{
-        CommittedDisplay, CompactTextRow, DisplayRows, FinishedDisplayCapture, PrefixIdentities,
-        SessionReadView, SessionTranscriptAppend, TranscriptRowRef, transcript_role,
+        CompactTextRow, DisplayRows, PrefixIdentities, SealedDisplayCapture, SessionReadView,
+        SessionTranscriptAppend, TranscriptRowRef, transcript_role,
     },
 };
 pub use workspace_dir::{decode_workspace_path, encode_workspace_path};

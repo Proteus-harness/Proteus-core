@@ -23,7 +23,8 @@ enum Step {
     Found,
     Unknown,
     Release,
-    ResumeDisplay(StorageWriterLease),
+    ReadDisplay(StorageSnapshot),
+    ReadDisplayUsage(StorageSnapshot),
     OpenDisplay(StorageSnapshot),
     ReleaseDisplay(StorageSnapshot),
 }
@@ -123,23 +124,30 @@ impl SessionStorage for Fixture {
                 }
             }
             (Step::Release, Request::ReleaseWriter { .. }) => Ok(Response::Done),
-            (Step::ResumeDisplay(expected), Request::Resume { lease }) => {
-                assert_eq!(lease, expected);
-                Ok(Response::Resumed {
-                    state: StorageResumeState {
-                        conversation: proteus_contracts::contracts::StorageConversation {
-                            messages: vec![],
-                            revision: START,
-                            model_context: vec![],
-                        },
-                        usage: proteus_contracts::domain::SessionUsageSnapshot {
-                            session_id: lease.session.session_id,
-                            revision: 0,
-                            latest_turn_id: None,
-                            requests: vec![],
-                        },
-                        last_history_turn: None,
-                        interrupted_turns: vec![],
+            (
+                Step::ReadDisplay(expected),
+                Request::ReadConversation {
+                    snapshot,
+                    point: StorageHistoryPoint::Current,
+                },
+            ) => {
+                assert_eq!(snapshot, expected);
+                Ok(Response::Conversation {
+                    conversation: proteus_contracts::contracts::StorageConversation {
+                        messages: vec![],
+                        revision: START,
+                        model_context: vec![],
+                    },
+                })
+            }
+            (Step::ReadDisplayUsage(expected), Request::ReadUsage { snapshot }) => {
+                assert_eq!(snapshot, expected);
+                Ok(Response::Usage {
+                    usage: proteus_contracts::domain::SessionUsageSnapshot {
+                        session_id: snapshot.session.session_id,
+                        revision: 0,
+                        latest_turn_id: None,
+                        requests: vec![],
                     },
                 })
             }
@@ -388,7 +396,7 @@ async fn sealed_display_never_resumes_on_discard_busy_or_changed_writer_and_rech
             "discard" => drop(sealed),
             "busy" => {
                 let _busy = store.handles.writer.lock().await;
-                assert!(store.hydrate_display_capture(sealed).await.is_none());
+                assert!(store.hydrate_display_capture(sealed).is_none());
             }
             "lease" | "revision" => {
                 {
@@ -399,7 +407,7 @@ async fn sealed_display_never_resumes_on_discard_busy_or_changed_writer_and_rech
                         writer.revision.session_seq += 1;
                     }
                 }
-                assert!(store.hydrate_display_capture(sealed).await.is_none());
+                assert!(store.hydrate_display_capture(sealed).is_none());
             }
             "digest" | "same" => {
                 let mut tip = end.clone();
@@ -407,12 +415,16 @@ async fn sealed_display_never_resumes_on_discard_busy_or_changed_writer_and_rech
                 if scenario == "digest" {
                     tip.content_sha256 = format!("{:064x}", 3);
                 }
-                fixture.0.lock().unwrap().steps.extend([
-                    Step::ResumeDisplay(lease),
-                    Step::OpenDisplay(tip.clone()),
-                    Step::ReleaseDisplay(tip.clone()),
-                ]);
-                let ready = store.hydrate_display_capture(sealed).await;
+                let mut steps = vec![Step::OpenDisplay(tip.clone())];
+                if scenario == "same" {
+                    steps.extend([
+                        Step::ReadDisplay(tip.clone()),
+                        Step::ReadDisplayUsage(tip.clone()),
+                    ]);
+                }
+                steps.push(Step::ReleaseDisplay(tip.clone()));
+                fixture.0.lock().unwrap().steps.extend(steps);
+                let ready = store.hydrate_display_capture(sealed);
                 if scenario == "same" {
                     assert_eq!(ready.unwrap().end, tip);
                 } else {
@@ -553,7 +565,7 @@ async fn live_display_ownership_follows_the_writer_not_mutex_contention() {
         );
     }
     assert!(peer.has_live_display_writer());
-    assert!(store.finish_display_capture().await.is_none());
+    assert!(store.defer_display_capture().await.is_none());
     assert!(!peer.has_live_display_writer());
     {
         let mut writer = store.handles.writer.lock().await;

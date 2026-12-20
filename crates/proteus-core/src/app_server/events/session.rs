@@ -31,7 +31,7 @@ pub(super) struct SessionView {
     // Completed turns are projected from the validated journal at attachment
     // and each turn boundary. Reconnect snapshots must not reread it under this lock.
     pub(super) history: Result<Arc<CompletedTranscript>, Arc<String>>,
-    // While startup is still reading, short turns can settle into the preview.
+    // While storage is still projecting, short turns can settle into the preview.
     // Count only these local rows, never the unverified storage tail.
     settled_preview_rows: usize,
     preview_archive: Option<Arc<CompletedTranscript>>,
@@ -109,6 +109,20 @@ impl TranscriptSummaryParts {
 }
 
 impl SessionView {
+    pub(super) fn install_followup_prefix(&mut self, history: CompletedTranscript) {
+        self.history = Ok(Arc::new(history));
+        self.preview_archive = None;
+        self.settled_preview_rows = 0;
+    }
+
+    fn is_idle_window(&self, expected: &Weak<CompletedTranscript>) -> bool {
+        !self.run_is_active()
+            && self
+                .history
+                .as_ref()
+                .is_ok_and(|current| std::ptr::eq(Arc::as_ptr(current), expected.as_ptr()))
+    }
+
     pub(super) fn history_identity(&self) -> Option<Weak<CompletedTranscript>> {
         self.history.as_ref().ok().map(Arc::downgrade)
     }
@@ -152,12 +166,7 @@ impl SessionView {
             AppServerEvent::UserMessageSubmitted { text, images } => {
                 self.progress.submit_input(text.clone(), images.clone())
             }
-            AppServerEvent::TurnOutput { output }
-                if self
-                    .history
-                    .as_ref()
-                    .is_ok_and(|history| history.provisional) =>
-            {
+            AppServerEvent::TurnOutput { output } => {
                 self.progress.complete_preview(&output.text);
             }
             AppServerEvent::ExecutionUpdated { execution } => self.execution = execution.clone(),
@@ -199,6 +208,13 @@ impl AppEventPublisher {
         self.lock_view().history.as_ref().ok().cloned()
     }
 
+    pub(in crate::app_server) fn is_idle_window(
+        &self,
+        expected: &Weak<CompletedTranscript>,
+    ) -> bool {
+        self.lock_view().is_idle_window(expected)
+    }
+
     pub(in crate::app_server) fn refresh_idle_history(
         &self,
         expected: &Weak<CompletedTranscript>,
@@ -210,12 +226,7 @@ impl AppEventPublisher {
             return Ok(false);
         }
         let view = self.lock_view();
-        if view.run_is_active()
-            || !view
-                .history
-                .as_ref()
-                .is_ok_and(|current| std::ptr::eq(Arc::as_ptr(current), expected.as_ptr()))
-        {
+        if !view.is_idle_window(expected) {
             return Ok(false);
         }
         replace_history_and_unlock(view, Ok(history));
@@ -418,19 +429,29 @@ impl AppEventPublisher {
         let view = &mut *guard;
         view.progress.turn_identity()?;
         let previous = view.history.as_ref().ok()?;
-        if !previous.provisional {
-            return None;
+        // A confirmed page can still serve scrollback while we display the
+        // local suffix. Never attach its cursor to a clipped, gapped window.
+        if !previous.provisional && previous.cursor.is_some() {
+            view.preview_archive = Some(Arc::clone(previous));
         }
+        let prior_rows = view.settled_preview_rows;
         let rows = view.progress.take_completed_rows();
         view.settled_preview_rows = view.settled_preview_rows.saturating_add(rows.len());
-        const WINDOW: usize = 50;
+        const WINDOW: usize = super::super::ARCHIVED_TRANSCRIPT_TAIL;
         if view.settled_preview_rows > WINDOW {
             view.preview_archive = None;
         }
         // Take only rows that survive the same window trim. An evicted row
         // can contain a large response and never needs its text cloned.
         let live = rows.len().min(WINDOW);
-        let prior = previous.messages.len().min(WINDOW - live);
+        // A pinned archive already owns its page. Only the local suffix
+        // needs to survive in the new preview allocation.
+        let available = if view.preview_archive.is_some() {
+            prior_rows
+        } else {
+            previous.messages.len()
+        };
+        let prior = available.min(WINDOW - live);
         let mut messages = Vec::with_capacity(prior + live);
         messages.extend_from_slice(&previous.messages[previous.messages.len() - prior..]);
         let skip = rows.len() - live;

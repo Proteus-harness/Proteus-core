@@ -3,7 +3,7 @@ use super::*;
 use crate::core::history_message_sha256;
 use proteus_contracts::{
     app_protocol::AppTranscriptBase,
-    contracts::{StorageResumeState, StorageSnapshot, StorageWriterLease},
+    contracts::{StorageConversation, StorageSnapshot, StorageWriterLease},
 };
 
 use super::super::{
@@ -22,13 +22,9 @@ type RenderAppend = fn(
 pub(crate) struct CommittedDisplay {
     pub(in crate::core::session_store::remote) start: StorageSnapshot,
     pub(in crate::core::session_store::remote) end: StorageSnapshot,
-    pub(in crate::core::session_store::remote) state: StorageResumeState,
+    pub(in crate::core::session_store::remote) conversation: StorageConversation,
+    pub(in crate::core::session_store::remote) usage: SessionUsageSnapshot,
     pub(in crate::core::session_store::remote) records: DisplayRecords,
-}
-
-pub(crate) enum FinishedDisplayCapture {
-    Ready(CommittedDisplay),
-    Deferred(SealedDisplayCapture),
 }
 
 pub(crate) struct SealedDisplayCapture {
@@ -99,18 +95,32 @@ impl RemoteSessionStore {
         Some((source, view))
     }
 
-    pub(crate) fn publish_committed_view(
+    pub(crate) fn publish_sealed_view(
         &self,
+        sealed: SealedDisplayCapture,
+        render_append: RenderAppend,
+    ) -> Option<SessionReadView> {
+        let previous = cache::header_for_append(self)?;
+        if previous.prefix.is_none() || !previous.source.matches_snapshot_source(&sealed.start) {
+            return None;
+        }
+        let committed = self.hydrate_display_capture(sealed)?;
+        self.publish_committed_view(previous, committed, render_append)
+    }
+
+    pub(super) fn publish_committed_view(
+        &self,
+        previous: cache::Header<()>,
         committed: CommittedDisplay,
         render_append: RenderAppend,
     ) -> Option<SessionReadView> {
         let CommittedDisplay {
             start,
             end,
-            state,
+            conversation,
+            usage,
             records,
         } = committed;
-        let previous = cache::header_for_append(self)?;
         let baseline_source = RemoteCacheSource { snapshot: start };
         let source = RemoteCacheSource { snapshot: end };
         if previous.source != baseline_source {
@@ -119,8 +129,8 @@ impl RemoteSessionStore {
         self.extend_display(
             previous,
             &source,
-            state.conversation,
-            state.usage,
+            conversation,
+            usage,
             records,
             render_append,
             None,

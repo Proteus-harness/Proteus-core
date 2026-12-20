@@ -1,8 +1,4 @@
-use std::{
-    error::Error as StdError,
-    fmt,
-    sync::{Arc, atomic::Ordering},
-};
+use std::{error::Error as StdError, fmt, sync::Arc};
 
 use anyhow::Result;
 use tokio::time::{Duration, timeout};
@@ -11,7 +7,7 @@ use crate::{
     contracts::{
         CancellationToken, ExecutionAttribution, ExecutionScope, WorkflowHistoryInterruption,
     },
-    core::{CommittedDisplay, FinishedDisplayCapture, SessionConfigSnapshot},
+    core::{SealedDisplayCapture, SessionConfigSnapshot},
     domain::{AgentOutput, AgentTask, Event, EventContext},
     model_standard::CanonicalMessage,
 };
@@ -108,7 +104,7 @@ impl AgentRuntime {
             })
             .await?;
         if capture_display && !completion.canceled_during_preparation {
-            self.finish_run_display(false, false).await;
+            self.finish_run_display(false).await;
         }
         Ok(completion)
     }
@@ -226,49 +222,20 @@ impl AgentRuntime {
         }
     }
 
-    pub(crate) async fn finish_run_display(
-        &self,
-        keep_warm: bool,
-        startup_pending: bool,
-    ) -> Option<FinishedDisplayCapture> {
+    pub(crate) async fn finish_run_display(&self, keep_warm: bool) -> Option<SealedDisplayCapture> {
         let _run_guard = self.session.run_lock.lock().await;
-        let display = match &self.session.session_store {
-            Some(store) if keep_warm && startup_pending => store
-                .defer_display_capture()
-                .await
-                .map(FinishedDisplayCapture::Deferred),
-            Some(store) => store
-                .finish_display_capture()
-                .await
-                .map(FinishedDisplayCapture::Ready),
-            None => None,
-        };
+        // The next writer may start as soon as the acknowledged records and
+        // their exact end have been detached. No conversation read here.
+        let display = self
+            .session
+            .session_store
+            .as_ref()?
+            .defer_display_capture()
+            .await;
         if !keep_warm {
             self.session.release_history().await;
         }
         display
-    }
-
-    pub(crate) async fn hydrate_run_display(
-        &self,
-        capture: FinishedDisplayCapture,
-    ) -> Option<CommittedDisplay> {
-        match capture {
-            FinishedDisplayCapture::Ready(ready) => Some(ready),
-            FinishedDisplayCapture::Deferred(sealed) => {
-                // A hibernated writer can retain the same lease token. Only
-                // this still-resident idle runtime may hydrate its old capture.
-                let _run_guard = self.session.run_lock.try_lock().ok()?;
-                if !self.session.history_resident.load(Ordering::SeqCst) {
-                    return None;
-                }
-                self.session
-                    .session_store
-                    .as_ref()?
-                    .hydrate_display_capture(sealed)
-                    .await
-            }
-        }
     }
 
     async fn run_one_turn(
