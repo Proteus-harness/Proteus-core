@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use super::{JournalEntry, JournalRecord, ModelResponseOutcome, TurnSettlementStatus};
 use crate::domain::{
@@ -13,7 +13,14 @@ pub struct UsageProjection {
     latest_turn_id: Option<TurnId>,
     requests: Vec<ModelRequestUsage>,
     pending: HashMap<ExchangeId, usize>,
+    // Single-request turns do not need a second index. On a busy settlement
+    // index live rows only; keep `pending` even after settlement because a
+    // child can still finish and report real usage for its original exchange.
+    #[serde(skip)]
+    pending_by_turn: Option<BTreeSet<(Option<TurnId>, usize)>>,
 }
+
+const INDEX_PENDING_THRESHOLD: usize = 32;
 
 impl UsageProjection {
     pub fn apply(&mut self, record: &JournalRecord) {
@@ -67,6 +74,17 @@ impl UsageProjection {
                     .remove(&model.exchange_id)
                     .expect("validated model exchange");
                 let request = &mut self.requests[index];
+                if let Some(by_turn) = &mut self.pending_by_turn {
+                    by_turn.remove(&(request.turn_id, index));
+                    if by_turn.is_empty() {
+                        self.pending_by_turn = None;
+                    }
+                }
+                // A burst can finish before any settlement built the index.
+                // Reclaim excess buckets only after the last real reply.
+                if self.pending.is_empty() {
+                    self.pending.shrink_to(INDEX_PENDING_THRESHOLD);
+                }
                 request.finished_at_ms = Some(record.timestamp_ms);
                 match &model.outcome {
                     ModelResponseOutcome::Response { response } => {
@@ -78,16 +96,32 @@ impl UsageProjection {
                 }
             }
             JournalEntry::TurnSettled(settled) => {
-                for index in self.pending.values() {
-                    let request = &mut self.requests[*index];
-                    if request.turn_id != record.turn_id {
-                        continue;
+                if self.pending_by_turn.is_none() && self.pending.len() >= INDEX_PENDING_THRESHOLD
+                {
+                    self.pending_by_turn = Some(
+                        self.pending
+                            .values()
+                            .map(|&index| (self.requests[index].turn_id, index))
+                            .collect(),
+                    );
+                }
+                let status = match settled.status {
+                    TurnSettlementStatus::Canceled => ModelUsageStatus::Canceled,
+                    TurnSettlementStatus::Timeout => ModelUsageStatus::Timeout,
+                    _ => ModelUsageStatus::Unfinished,
+                };
+                if let Some(by_turn) = &self.pending_by_turn {
+                    let range = (record.turn_id, 0)..=(record.turn_id, usize::MAX);
+                    for &(_, index) in by_turn.range(range) {
+                        self.requests[index].status = status;
                     }
-                    request.status = match settled.status {
-                        TurnSettlementStatus::Canceled => ModelUsageStatus::Canceled,
-                        TurnSettlementStatus::Timeout => ModelUsageStatus::Timeout,
-                        _ => ModelUsageStatus::Unfinished,
-                    };
+                } else if !self.pending.is_empty() {
+                    for &index in self.pending.values() {
+                        let request = &mut self.requests[index];
+                        if request.turn_id == record.turn_id {
+                            request.status = status;
+                        }
+                    }
                 }
             }
             _ => return,
@@ -96,8 +130,14 @@ impl UsageProjection {
     }
 
     fn record_request(&mut self, request: ModelRequestUsage) {
-        self.pending
-            .insert(request.exchange_id, self.requests.len());
+        let index = self.requests.len();
+        let replaced = self.pending.insert(request.exchange_id, index);
+        if let Some(by_turn) = &mut self.pending_by_turn {
+            if let Some(replaced) = replaced {
+                by_turn.remove(&(self.requests[replaced].turn_id, replaced));
+            }
+            by_turn.insert((request.turn_id, index));
+        }
         self.requests.push(request);
     }
 
@@ -139,6 +179,175 @@ mod tests {
     use proteus_contracts::storage::journal::{
         JOURNAL_SCHEMA_VERSION, ModelRequestRecorded, ModelRequestSummaryRecorded,
     };
+
+    fn usage_record(turn: Option<u128>, seq: u64, entry: JournalEntry) -> JournalRecord {
+        JournalRecord {
+            schema_version: JOURNAL_SCHEMA_VERSION,
+            record_id: new_record_id(),
+            session_seq: seq,
+            timestamp_ms: 100 + seq as i64,
+            session_id: SessionId::from_u128(1),
+            execution_id: None,
+            thread_id: None,
+            turn_id: turn.map(TurnId::from_u128),
+            entry,
+        }
+    }
+
+    fn usage_request(turn: Option<u128>, exchange: u128) -> JournalRecord {
+        usage_record(
+            turn,
+            exchange as u64,
+            JournalEntry::ModelRequestRecorded(ModelRequestRecorded {
+                exchange_id: ExchangeId::from_u128(exchange),
+                origin: ModelCallOrigin::Direct,
+                owner: OperationOwner::Workflow,
+                request: CanonicalModelRequest::new(
+                    ModelRef::new("fixture", "usage-model"),
+                    vec![CanonicalMessage::text(MessageRole::User, "usage request")],
+                ),
+            }),
+        )
+    }
+
+    fn usage_settlement(turn: Option<u128>, seq: u64, status: TurnSettlementStatus) -> JournalRecord {
+        use proteus_contracts::storage::journal::TurnSettled;
+        usage_record(
+            turn,
+            seq,
+            JournalEntry::TurnSettled(TurnSettled {
+                status,
+                output: None,
+                error: None,
+            }),
+        )
+    }
+
+    #[test]
+    fn successful_reply_burst_trims_pending_table_without_early_settlement() {
+        use crate::model_standard::{CanonicalModelResponse, FinishReason, TokenUsage};
+        use proteus_contracts::storage::journal::ModelResponseRecorded;
+
+        const CALLS: u128 = 512;
+        let mut usage = UsageProjection::default();
+        for exchange in 1..=CALLS {
+            usage.apply(&usage_request(Some(1000 + exchange), exchange));
+        }
+        let burst_capacity = usage.pending.capacity();
+        assert!(burst_capacity >= CALLS as usize);
+        let completed = |exchange: u128| {
+            usage_record(
+                Some(1000 + exchange),
+                (CALLS + exchange) as u64,
+                JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
+                    exchange_id: ExchangeId::from_u128(exchange),
+                    outcome: ModelResponseOutcome::Response {
+                        response: CanonicalModelResponse::new(
+                            CanonicalMessage::text(MessageRole::Assistant, "answer"),
+                            vec![],
+                            FinishReason::Stop,
+                        )
+                        .with_usage(TokenUsage::new(128, 16)),
+                    },
+                }),
+            )
+        };
+        for exchange in 1..CALLS {
+            usage.apply(&completed(exchange));
+        }
+        assert_eq!(usage.pending.len(), 1);
+        assert!(usage.pending_by_turn.is_none());
+        usage.apply(&completed(CALLS));
+        assert!(usage.pending.is_empty());
+        let idle_capacity = usage.pending.capacity();
+        eprintln!("interim-exchange table capacity: {burst_capacity} → {idle_capacity}");
+        assert!(
+            idle_capacity <= 64,
+            "completed burst left a large pending table"
+        );
+        assert!(usage.requests.iter().all(|row| {
+            row.status == ModelUsageStatus::Completed
+                && row
+                    .usage
+                    .as_ref()
+                    .is_some_and(|usage| usage.input_tokens == 128)
+        }));
+        assert_eq!(usage.requests.len(), CALLS as usize);
+
+        let followup = CALLS + 1;
+        let mut request = usage_request(Some(1000 + followup), followup);
+        request.session_seq = 2 * CALLS as u64 + 1;
+        request.timestamp_ms = 100 + request.session_seq as i64;
+        usage.apply(&request);
+        let small_capacity = usage.pending.capacity();
+        let mut reply = completed(followup);
+        reply.session_seq = request.session_seq + 1;
+        reply.timestamp_ms = request.timestamp_ms + 1;
+        usage.apply(&reply);
+        assert_eq!(usage.pending.capacity(), small_capacity);
+        assert_eq!(
+            usage.requests.last().unwrap().status,
+            ModelUsageStatus::Completed
+        );
+    }
+
+    #[test]
+    fn settlement_preserves_unrelated_pending_and_late_responses_across_restore() {
+        use crate::model_standard::{CanonicalModelResponse, FinishReason};
+        use proteus_contracts::storage::journal::ModelResponseRecorded;
+
+        let mut live = UsageProjection::default();
+        for i in 1..=64 {
+            live.apply(&usage_request(Some(100 + i), i));
+        }
+        live.apply(&usage_request(None, 65));
+        live.apply(&usage_request(Some(3), 66));
+        live.apply(&usage_request(Some(3), 67));
+        let canceled = usage_settlement(Some(3), 68, TurnSettlementStatus::Canceled);
+        live.apply(&canceled);
+        let saved = serde_json::to_value(&live).unwrap();
+        let mut keys = saved
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        assert_eq!(keys, ["latest_turn_id", "pending", "requests", "revision"]);
+        let mut restored: UsageProjection = serde_json::from_value(saved).unwrap();
+        let response = usage_record(
+            Some(3),
+            69,
+            JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
+                exchange_id: ExchangeId::from_u128(66),
+                outcome: ModelResponseOutcome::Response {
+                    response: CanonicalModelResponse::new(
+                        CanonicalMessage::text(MessageRole::Assistant, "late response"),
+                        vec![],
+                        FinishReason::Stop,
+                    ),
+                },
+            }),
+        );
+        let timeout = usage_settlement(Some(164), 70, TurnSettlementStatus::Timeout);
+        for projection in [&mut live, &mut restored] {
+            projection.apply(&response);
+            projection.apply(&timeout);
+        }
+        let snapshot = live.into_snapshot(canceled.session_id);
+        assert_eq!(snapshot, restored.into_snapshot(canceled.session_id));
+        assert_eq!(snapshot.revision, 70);
+        assert!(snapshot.requests[..63]
+            .iter()
+            .all(|row| row.status == ModelUsageStatus::Unfinished));
+        assert_eq!(snapshot.requests[63].status, ModelUsageStatus::Timeout);
+        assert_eq!(snapshot.requests[64].status, ModelUsageStatus::Unfinished);
+        assert_eq!(snapshot.requests[65].status, ModelUsageStatus::Completed);
+        assert_eq!(snapshot.requests[65].finished_at_ms, Some(169));
+        assert_eq!(snapshot.requests[65].finish_reason, Some(FinishReason::Stop));
+        assert_eq!(snapshot.requests[66].status, ModelUsageStatus::Canceled);
+        assert_eq!(snapshot.requests[66].finished_at_ms, None);
+    }
 
     #[test]
     fn full_and_compact_requests_have_the_same_usage_lifecycle() {

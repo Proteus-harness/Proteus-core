@@ -1,6 +1,8 @@
 mod support;
 
 use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
     io::{BufRead, BufReader, Write},
     sync::{
         Arc,
@@ -19,6 +21,68 @@ use proteus_module_sdk::{
     session_storage::{SessionStorageExport, SessionStorageModule},
 };
 use serde_json::{Value, json};
+
+// Observe only the exact allocation owned by the constructor's input, not
+// allocations made by the harness or other tests running in this process.
+thread_local! {
+    static CONFIG_ALLOCATION: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+struct AllocationProbe;
+
+#[global_allocator]
+static ALLOCATOR: AllocationProbe = AllocationProbe;
+
+unsafe impl GlobalAlloc for AllocationProbe {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let _ = CONFIG_ALLOCATION.try_with(|tracked| {
+            if tracked.get() == Some(ptr as usize) {
+                tracked.set(None);
+            }
+        });
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[test]
+fn storage_export_releases_config_after_the_factory_consumes_it() {
+    let mut requested = binding();
+    let notes = "fixture retention notes\n".repeat(4096);
+    let allocation = notes.as_ptr() as usize;
+    requested.module_config = json!({});
+    requested.module_config["notes"] = Value::String(notes);
+    let cfg = requested.module_config["notes"].as_str().unwrap();
+    // A custom factory can derive a small setting and leave the input intact.
+    assert_eq!(cfg.as_ptr() as usize, allocation);
+    let initial_count = cfg.lines().count();
+    requested
+        .host_features
+        .push(SESSION_STORAGE_WORKSPACE_HEALTH_FEATURE.into());
+    CONFIG_ALLOCATION.with(|tracked| tracked.set(Some(allocation)));
+
+    let export =
+        SessionStorageExport::new(requested, Probe(Arc::new(AtomicUsize::new(initial_count))))
+            .unwrap();
+    let released = CONFIG_ALLOCATION.with(|tracked| tracked.replace(None).is_none());
+
+    let manifest = export.manifest();
+    assert_eq!(manifest.slot, "session_storage");
+    assert_eq!(manifest.module_id, "probe");
+    assert_eq!(manifest.contract_version, "v1");
+    assert_eq!(manifest.composition, ProcessModuleComposition::SelectOne);
+    assert_eq!(
+        manifest.module_features,
+        [SESSION_STORAGE_WORKSPACE_HEALTH_FEATURE]
+    );
+    assert!(
+        released,
+        "already-consumed configuration survived export construction"
+    );
+}
 
 struct Probe(Arc<AtomicUsize>);
 

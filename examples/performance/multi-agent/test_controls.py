@@ -1,11 +1,8 @@
 """Synthetic identity and evidence guards; never signal an existing process."""
 from contextlib import closing
-from hashlib import sha256
 import importlib.util
-import json
 from pathlib import Path
 import sqlite3
-from struct import pack
 import subprocess
 import sys
 import tempfile
@@ -32,9 +29,7 @@ def write_turn(journal, key, *answers):
         entries.append(dict(kind="turn_settled", payload=dict(
             status="success", output=dict(text=text, metadata=None), error=None)))
 
-    # sqlite_conversation/canonical.rs: empty base, no history mutation in this turn.
-    owner = (b"sqlite-conversation-canonical/v1" + UUID(journal.parents[1].name).bytes
-             + UUID(journal.parent.name).bytes + UUID(session).bytes + UUID(int=4).bytes)
+    records = []
     with closing(sqlite3.connect(journal)) as db, db:
         db.execute("""CREATE TABLE IF NOT EXISTS journal (
                 sequence INTEGER PRIMARY KEY CHECK(sequence>0), record_id TEXT UNIQUE NOT NULL, payload BLOB NOT NULL
@@ -45,11 +40,34 @@ def write_turn(journal, key, *answers):
             row = dict(schema_version=21, record_id=str(rid), session_seq=seq, timestamp_ms=seq,
                        session_id=session, execution_id=str(UUID(int=5)) if seq == 1 else None,
                        thread_id=thread, turn_id=turn, entry=entry)
-            body = json.dumps(row, separators=(",", ":")).encode()
-            previous_and_current = pack(">QQ", 0, 0)
-            bound = owner + rid.bytes + pack(">Q", 0) + sha256(b"").hexdigest().encode()
-            digest = sha256(bound + pack(">QQ", 0, seq) + previous_and_current + body).digest()
-            db.execute("INSERT INTO journal VALUES (?, ?, ?)", (seq, str(rid), previous_and_current + digest + body))
+            records.append(row)
+            db.execute("INSERT INTO journal VALUES (?, ?, ?)", (seq, str(rid), b"opaque physical record " + rid.bytes))
+    return records
+
+
+class FixtureStorage:
+    def __init__(self, journal):
+        self.journal = journal
+        self.records = []
+        self.open = False
+
+    def execute(self, method, **fields):
+        if method == "list_candidates":
+            return {"sessions": [{"record_location": str(self.journal), "session": {"key": "fixture"}}]}
+        if method == "open_snapshot":
+            assert not self.open
+            self.open = True
+            return {"snapshot": {"revision": {"session_seq": len(self.records)}}}
+        if method == "read_records":
+            assert self.open
+            # Return one row per page, including when the caller requests more.
+            start = fields["after_seq"]
+            end = start + 1
+            return {"page": {"snapshot": fields["snapshot"], "records": self.records[start:end],
+                             "next_after_seq": end if end < len(self.records) else None}}
+        assert method == "release_snapshot" and self.open
+        self.open = False
+        return {}
 
 
 class ControlsTests(unittest.TestCase):
@@ -62,7 +80,8 @@ class ControlsTests(unittest.TestCase):
             key = tuple(str(UUID(int=i)) for i in (3, 6, 7))
             expected = "SYNTHETIC_PAYLOAD_abc"
             answer = f"Fake final answer after tool result:\n{expected}"
-            write_turn(journal, key, answer)
+            storage = FixtureStorage(journal)
+            storage.records = write_turn(journal, key, answer)
             source = journal.read_bytes()
             events = [
                 ("ModelRequestPrepared", {}),
@@ -74,24 +93,24 @@ class ControlsTests(unittest.TestCase):
                 ("TurnFinished", {"output": {"text": answer}}),
             ]
             observations = {key: events}
-            self.assertEqual(verified_journals(work, observations, 1, 1, expected)[0]["recorded_round_trips"], 1)
+            self.assertEqual(verified_journals(work, observations, 1, 1, expected, storage)[0]["recorded_round_trips"], 1)
             self.assertEqual(journal.read_bytes(), source)
             with self.assertRaisesRegex(AssertionError, "unexpected model/tool/turn sequence"):
-                verified_journals(work, {("other", *key[1:]): events}, 1, 1, expected)
+                verified_journals(work, {("other", *key[1:]): events}, 1, 1, expected, storage)
             events[2][1]["result"]["output"] = "incorrect"
             with self.assertRaisesRegex(AssertionError, "incorrect tool payload"):
-                verified_journals(work, observations, 1, 1, expected)
+                verified_journals(work, observations, 1, 1, expected, storage)
             events[2][1]["result"]["output"] = expected
             events[-1][1]["output"]["text"] = "incorrect"
             with self.assertRaisesRegex(AssertionError, "incorrect final answer"):
-                verified_journals(work, observations, 1, 1, expected)
+                verified_journals(work, observations, 1, 1, expected, storage)
             events[-1][1]["output"]["text"] = answer
-            write_turn(journal, key, "incorrect")
+            storage.records = write_turn(journal, key, "incorrect")
             with self.assertRaisesRegex(AssertionError, "incorrect persisted answer"):
-                verified_journals(work, observations, 1, 1, expected)
-            write_turn(journal, key, answer, answer)
+                verified_journals(work, observations, 1, 1, expected, storage)
+            storage.records = write_turn(journal, key, answer, answer)
             with self.assertRaisesRegex(AssertionError, "settlement without one open turn"):
-                verified_journals(work, observations, 1, 1, expected)
+                verified_journals(work, observations, 1, 1, expected, storage)
 
     def test_reused_root_and_its_children_are_never_adopted(self):
         original = {100: {"start_ticks":10,"parent":1}}

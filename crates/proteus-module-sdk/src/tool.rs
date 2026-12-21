@@ -1,6 +1,6 @@
 //! Typed adapter for the existing tool/v1 contract; it defines no new slot.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use proteus_contracts::{
     contracts::{
         PROCESS_TOOL_CONTRACT_VERSION, PROCESS_TOOL_INVOKE_METHOD, PROCESS_TOOL_LIST_METHOD,
@@ -51,6 +51,8 @@ pub struct ToolExport<T> {
     terminal_offered: bool,
     tools: T,
     definitions: Vec<ProcessToolDefinition>,
+    // Positions sorted by exact name, without changing the public list order.
+    names: Vec<usize>,
 }
 
 impl<T: ToolModule> ToolExport<T> {
@@ -61,13 +63,14 @@ impl<T: ToolModule> ToolExport<T> {
             bail!("ToolExport requires tool/{PROCESS_TOOL_CONTRACT_VERSION}");
         }
         let definitions = tools.definitions();
-        let mut names = std::collections::BTreeSet::new();
-        for definition in &definitions {
+        let mut names = std::collections::BTreeMap::new();
+        for (index, definition) in definitions.iter().enumerate() {
             validate_tool_input_schema(&definition.spec).map_err(anyhow::Error::msg)?;
-            if !names.insert(&definition.spec.name) {
+            if names.insert(definition.spec.name.as_str(), index).is_some() {
                 bail!("tool definition name is repeated: {}", definition.spec.name);
             }
         }
+        let names = names.into_values().collect();
         // The caller already selected and configured the implementation. The
         // live export needs neither the raw configuration nor unrelated features.
         Ok(Self {
@@ -79,7 +82,16 @@ impl<T: ToolModule> ToolExport<T> {
                 .any(|feature| feature == TOOL_TERMINAL_FEATURE),
             tools,
             definitions,
+            names,
         })
+    }
+
+    fn definition(&self, name: &str) -> Option<&ProcessToolDefinition> {
+        let index = self
+            .names
+            .binary_search_by(|&index| self.definitions[index].spec.name.as_str().cmp(name))
+            .ok()?;
+        self.definitions.get(self.names[index])
     }
 }
 
@@ -127,24 +139,33 @@ impl<T: ToolModule> Export for ToolExport<T> {
                     input.call.args = serde_json::from_str(raw)?;
                 }
                 let definition = self
-                    .definitions
-                    .iter()
-                    .find(|definition| definition.spec.name == input.call.name)
+                    .definition(&input.call.name)
                     .ok_or_else(|| anyhow::anyhow!("unknown tool {}", input.call.name))?;
                 if let Some(error) = validate_tool_call_args(&input.call, &definition.spec) {
                     bail!("{error}");
                 }
                 let call_id = input.call.id.clone();
-                let result = self.tools.invoke(
+                let mut result = self.tools.invoke(
                     input,
                     &mut ToolHostBridge(host.clone(), self.terminal_offered),
                 )?;
                 if result.call_id != call_id {
                     bail!("tool result call_id does not match the invocation");
                 }
-                Ok(serde_json::to_value(ProcessToolInvokeResponse::new(
-                    result,
-                ))?)
+                // Keep the typed response schema, but do not serialize a
+                // second copy of the tool's already owned stdout text.
+                // As in ordinary JSON string serialization, do not keep
+                // spare caller capacity alive while the writer is blocked.
+                let output = std::mem::take(&mut result.output)
+                    .into_boxed_str()
+                    .into_string();
+                let mut response = serde_json::to_value(ProcessToolInvokeResponse::new(result))?;
+                let field = response
+                    .get_mut("result")
+                    .and_then(|result| result.get_mut("output"))
+                    .context("typed tool response omitted its output field")?;
+                *field = Value::String(output);
+                Ok(response)
             }
             _ => bail!("unsupported tool method {method:?}"),
         }
@@ -178,6 +199,127 @@ mod tests {
         ) -> Result<ToolResult> {
             unreachable!("manifest tests never invoke a tool")
         }
+    }
+
+    #[test]
+    fn tool_reply_moves_the_owned_output_without_changing_typed_wire_shape() -> Result<()> {
+        use proteus_contracts::{
+            contracts::ExecutionAttribution,
+            domain::{
+                SkillRuntimeSettings, ToolCall, ToolContent, ToolSafety, ToolSpec, new_execution_id,
+            },
+        };
+        use serde_json::json;
+        use std::{
+            io,
+            sync::{Mutex, atomic::AtomicBool},
+        };
+
+        struct ResultProbe(Mutex<Option<ToolResult>>);
+
+        impl ToolModule for ResultProbe {
+            fn definitions(&self) -> Vec<ProcessToolDefinition> {
+                vec![ProcessToolDefinition {
+                    spec: ToolSpec::new(
+                        "lookup",
+                        "Read a note",
+                        json!({"type": "object"}),
+                        ToolSafety::ReadOnly,
+                    ),
+                    model_visible: true,
+                    user_command: None,
+                }]
+            }
+
+            fn invoke(
+                &self,
+                _: ProcessToolInvokeInput,
+                _: &mut dyn ToolModuleHost,
+            ) -> Result<ToolResult> {
+                Ok(self.0.lock().unwrap().take().expect("one fixture result"))
+            }
+        }
+
+        let mut copied = [false; 2];
+        for (index, (ok, spare)) in [(true, false), (false, false), (true, true)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut output = "Привет 🦀\n\"\\".repeat(24 * 1024);
+            if spare {
+                output.reserve_exact(2 * 1024 * 1024);
+            }
+            let result = ToolResult::new(
+                "ordinary-call".into(),
+                ok,
+                output,
+                vec![ToolContent::Text {
+                    text: "note detail".into(),
+                }],
+                (!ok).then(|| "ordinary domain error".to_owned()),
+                json!({"timings": [1,2], "source": "workspace"}),
+            );
+            let address = result.output.as_ptr();
+            let count = result.output.len();
+            let legacy = serde_json::to_value(ProcessToolInvokeResponse::new(result.clone()))?;
+            let expected = serde_json::to_vec(&legacy)?;
+            let export = ToolExport::new(
+                ProcessComponentExportInitialize::new(
+                    "tool",
+                    "fixture",
+                    PROCESS_TOOL_CONTRACT_VERSION,
+                    ProcessModuleComposition::OrderedMany,
+                    json!({}),
+                    Vec::<String>::new(),
+                ),
+                ResultProbe(Mutex::new(Some(result))),
+            )?;
+            let host = HostBridge::new(
+                Arc::new(crate::transport::ModuleTransport::new(
+                    1,
+                    io::sink(),
+                    1024 * 1024,
+                    false,
+                )),
+                "h:1:1".into(),
+                Arc::new(AtomicBool::new(false)),
+                None,
+            );
+            let input = ProcessToolInvokeInput {
+                call: ToolCall::new("ordinary-call", "lookup", json!({})),
+                cwd: std::env::current_dir()?,
+                attribution: ExecutionAttribution::detached(new_execution_id()),
+                skills: SkillRuntimeSettings::default(),
+            };
+            let value = Export::invoke(
+                &export,
+                PROCESS_TOOL_INVOKE_METHOD,
+                serde_json::to_value(input)?,
+                &host,
+            )?;
+            assert!(
+                serde_json::to_vec(&value)? == expected,
+                "tool reply wire changed"
+            );
+            let Value::String(actual) = &value["result"]["output"] else {
+                panic!("expected a string output");
+            };
+            assert_eq!(actual.len(), count);
+            assert_eq!(
+                actual.capacity(),
+                count,
+                "spare output storage was retained"
+            );
+            if !spare {
+                copied[index] = actual.as_ptr() != address;
+                eprintln!(
+                    "tool ok={ok}: ordinary {count}-byte output copied={}",
+                    copied[index]
+                );
+            }
+        }
+        assert_eq!(copied, [false, false], "typed result copied its output");
+        Ok(())
     }
 
     #[test]

@@ -14,6 +14,7 @@ use proteus_module_protocol::{ProcessModuleRpcError, v1::history::chunks};
 use serde_json::{Value, json};
 
 const MAX_PENDING_CALLBACKS: usize = 256;
+const STAGED_FRAME_BYTES: usize = 4 * 1024;
 
 pub struct FrameReader {
     reader: Box<dyn BufRead>,
@@ -29,26 +30,57 @@ impl FrameReader {
     }
 
     pub fn read(&mut self) -> Result<Option<Value>> {
+        let limit = self.max_frame_bytes.saturating_add(1);
         let mut line = Vec::new();
         loop {
-            line.clear();
-            if (&mut self.reader)
-                .take(self.max_frame_bytes as u64 + 1)
-                .read_until(b'\n', &mut line)?
-                == 0
-            {
+            let buffered = match self.reader.fill_buf() {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            if buffered.is_empty() {
                 return Ok(None);
             }
-            if line.len() > self.max_frame_bytes {
-                bail!("worker input frame exceeded {} bytes", self.max_frame_bytes);
+            let prefix = &buffered[..buffered.len().min(limit)];
+            if let Some(end) = prefix.iter().position(|&byte| byte == b'\n') {
+                // Value owns its contents. Consume the same complete line
+                // after parsing without allocating a second raw byte buffer.
+                let frame = read_worker_line(&prefix[..=end], self.max_frame_bytes);
+                self.reader.consume(end + 1);
+                if let Some(frame) = frame? {
+                    return Ok(Some(frame));
+                }
+                continue;
             }
-            let line = std::str::from_utf8(&line).context("worker received non-UTF8 JSON")?;
-            if !line.trim().is_empty() {
-                return serde_json::from_str(&line)
-                    .context("worker received malformed newline JSON")
-                    .map(Some);
+
+            // Only split/unterminated frames need owned bytes. Consume at most
+            // the former read_until limit, even if the reader buffered more.
+            line.clear();
+            line.extend_from_slice(prefix);
+            let consumed = prefix.len();
+            self.reader.consume(consumed);
+            if consumed < limit {
+                (&mut self.reader)
+                    .take((limit - consumed) as u64)
+                    .read_until(b'\n', &mut line)?;
+            }
+            if let Some(frame) = read_worker_line(&line, self.max_frame_bytes)? {
+                return Ok(Some(frame));
             }
         }
+    }
+}
+
+fn read_worker_line(line: &[u8], limit: usize) -> Result<Option<Value>> {
+    if line.len() > limit {
+        bail!("worker input frame exceeded {limit} bytes");
+    }
+    let line = std::str::from_utf8(line).context("worker received non-UTF8 JSON")?;
+    if line.trim().is_empty() {
+        Ok(None)
+    } else {
+        serde_json::from_str(line)
+            .context("worker received malformed newline JSON")
+            .map(Some)
     }
 }
 
@@ -104,16 +136,23 @@ impl ModuleTransport {
         } else {
             chunks::Outgoing::Single(value)
         };
-        // split has preflighted every part, including the final envelope.
-        if let chunks::Outgoing::Single(value) = &outgoing {
-            let mut counter = FrameByteCounter {
-                remaining: self.max_frame_bytes.saturating_sub(1),
-            };
-            serde_json::to_writer(&mut counter, value)?;
-        }
         match outgoing {
             chunks::Outgoing::Single(frame) => {
-                serde_json::to_writer(&mut *writer, &frame)?;
+                // Honor the same complete-frame preflight. While counting,
+                // keep at most one small frame; large frames still stream
+                // directly after admission without allocating an encoded copy.
+                let mut staged = [0; STAGED_FRAME_BYTES];
+                let mut counter = FramePreflight {
+                    remaining: self.max_frame_bytes.saturating_sub(1),
+                    written: 0,
+                    staged: &mut staged,
+                };
+                serde_json::to_writer(&mut counter, &frame)?;
+                if let Some(payload) = counter.staged.get(..counter.written) {
+                    writer.write_all(payload)?;
+                } else {
+                    serde_json::to_writer(&mut *writer, &frame)?;
+                }
                 writer.write_all(b"\n")?;
             }
             chunks::Outgoing::Batch(batch) => batch.write_to(&mut *writer)?,
@@ -194,17 +233,24 @@ impl ModuleTransport {
     }
 }
 
-struct FrameByteCounter {
+struct FramePreflight<'a> {
     remaining: usize,
+    written: usize,
+    staged: &'a mut [u8],
 }
 
-impl Write for FrameByteCounter {
+impl Write for FramePreflight<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         if bytes.len() > self.remaining {
             return Err(std::io::Error::other(
                 "worker output frame exceeded its configured byte budget",
             ));
         }
+        let end = self.written + bytes.len();
+        if let Some(slot) = self.staged.get_mut(self.written..end) {
+            slot.copy_from_slice(bytes);
+        }
+        self.written = end;
         self.remaining -= bytes.len();
         Ok(bytes.len())
     }
@@ -244,7 +290,66 @@ pub fn rpc_error(id: &str, error: ProcessModuleRpcError) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        cell::Cell,
+        io::{BufReader, Cursor},
+        sync::Arc,
+    };
+
+    thread_local! {
+        static READ_ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    struct ReadAllocator;
+
+    #[global_allocator]
+    static READ_ALLOCATOR: ReadAllocator = ReadAllocator;
+
+    unsafe impl GlobalAlloc for ReadAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let _ = READ_ALLOCATIONS.try_with(|count| count.set(count.get().map(|n| n + 1)));
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[test]
+    fn buffered_blank_and_scalar_frames_need_no_raw_line_allocation() {
+        let mut reader = FrameReader::new(Cursor::new(b" \r\n0\n"), 16);
+        READ_ALLOCATIONS.with(|count| count.set(Some(0)));
+        let received = reader.read();
+        let allocations = READ_ALLOCATIONS.with(|count| count.replace(None).unwrap());
+        assert_eq!(received.unwrap(), Some(json!(0)));
+        assert_eq!(allocations, 0, "complete buffered scalar allocated raw bytes");
+    }
+
+    #[test]
+    fn buffered_and_split_lines_preserve_boundaries_and_eof_frames() {
+        for capacity in [1, 3, 32] {
+            let input = b" \r\n{\"a\":1}\r\nnull\n42";
+            let stream = BufReader::with_capacity(capacity, Cursor::new(input));
+            let mut reader = FrameReader::new(stream, 32);
+            assert_eq!(reader.read().unwrap(), Some(json!({"a":1})));
+            assert_eq!(reader.read().unwrap(), Some(Value::Null));
+            assert_eq!(reader.read().unwrap(), Some(json!(42)));
+            assert_eq!(reader.read().unwrap(), None);
+        }
+
+        for capacity in [1, 8] {
+            let input = b"123\n0\n";
+            let stream = BufReader::with_capacity(capacity, Cursor::new(input));
+            let mut reader = FrameReader::new(stream, 3);
+            assert_eq!(
+                reader.read().unwrap_err().to_string(),
+                "worker input frame exceeded 3 bytes"
+            );
+            assert_eq!(reader.read().unwrap(), Some(json!(0)));
+        }
+    }
 
     struct Capture(Arc<Mutex<Vec<u8>>>);
     impl Write for Capture {
@@ -303,5 +408,40 @@ mod tests {
         assert!(bytes.lock().unwrap().is_empty());
         transport.write(json!({"ok":true})).unwrap();
         assert_eq!(&*bytes.lock().unwrap(), b"{\"ok\":true}\n");
+    }
+
+    #[test]
+    fn single_frames_preserve_escaped_wire_and_exact_byte_admission() {
+        let empty_frame = json!({"jsonrpc":"2.0","id":"h:1:7","result":""});
+        let overhead = serde_json::to_vec(&empty_frame).unwrap().len();
+
+        for chunks in [false, true] {
+            for payload in [
+                "é界🦀\\\r\n\t\0".repeat(128),
+                "z".repeat(4095 - overhead),
+                "z".repeat(4096 - overhead),
+                "z".repeat(4097 - overhead),
+                "file line".repeat(4000),
+            ] {
+                let frame = json!({"jsonrpc":"2.0","id":"h:1:7","result":payload});
+                let rejected = json!({"jsonrpc":"2.0","id":"h:1:7","result":payload + "x"});
+                let mut expected = serde_json::to_vec(&frame).unwrap();
+                expected.push(b'\n');
+
+                let bytes = Arc::new(Mutex::new(Vec::new()));
+                let transport =
+                    ModuleTransport::new(1, Capture(bytes.clone()), expected.len(), chunks);
+                assert!(
+                    transport
+                        .write(rejected)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("worker output frame exceeded its configured byte budget")
+                );
+                assert!(bytes.lock().unwrap().is_empty());
+                transport.write(frame).unwrap();
+                assert_eq!(&*bytes.lock().unwrap(), &expected);
+            }
+        }
     }
 }

@@ -77,7 +77,8 @@ def invoke(context: InvocationContext, method: str, params: Any) -> dict[str, An
 
 
 def terminate(_signum: int, _frame: Any) -> None:
-    stop_all()
+    # Cancellation may already hold the backend lock on this thread.
+    # Unwind it first, then reap owned children in main's finally.
     raise SystemExit(143)
 
 

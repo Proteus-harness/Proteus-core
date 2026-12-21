@@ -10,6 +10,11 @@ import sys
 from sources import resolve
 
 
+def offline_source_options(env):
+    environment = os.environ if env is None else env
+    return {"offline": True} if environment.get("CARGO_NET_OFFLINE", "").lower() == "true" else {}
+
+
 def build(profile="dev", target_dir=None, env=None, *, host=False, modules=None):
     """Select one executable from Cargo for the CLI host or the aggregate fixture."""
     if host:
@@ -18,7 +23,7 @@ def build(profile="dev", target_dir=None, env=None, *, host=False, modules=None)
         # Keep install.sh's caller-local Cargo configuration and toolchain.
         cwd = Path.cwd()
     else:
-        source = cwd = modules or resolve("modules")
+        source = cwd = modules or resolve("modules", **offline_source_options(env))
         package = binary = "proteus-reference-module"
     flags = ["--manifest-path", str(source / "Cargo.toml"), "--profile", profile]
     if target_dir:
@@ -32,10 +37,14 @@ def build_binary(cwd, package, binary, flags, manifest, *, env=None):
     command = ["cargo", "build", "--locked", *flags, "-p", package, "--bin", binary,
                "--message-format=json-render-diagnostics"]
     outputs, finished, invalid = [], [], False
-    with subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE, encoding="utf-8") as child:
+    with subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE) as child:
         for line in child.stdout:
+            # Cargo's JSON mode does not cover output from every build participant.
+            if not line.lstrip(b" \t\r\n").startswith((b"{", b"[", b'"')):
+                sys.stderr.write(line.decode("utf-8", errors="replace"))
+                continue
             try:
-                message = json.loads(line)
+                message = json.loads(line.decode("utf-8"))
             except ValueError:
                 invalid = True
                 continue
@@ -90,7 +99,7 @@ def build_packages(profile="dev", target_dir=None, env=None, destination=None, r
     """Resolve caller-owned output paths before changing the child working directory."""
     if node_runtimes and destination is None:
         raise ValueError("--node-runtimes requires --bundle")
-    source = modules or resolve("modules")
+    source = modules or resolve("modules", **offline_source_options(env))
     bundle = Path(destination).resolve() if destination is not None else None
     command = [sys.executable, str(source / "package.py"), "--profile", profile]
     if package is not None:

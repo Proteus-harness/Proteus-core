@@ -84,19 +84,7 @@ pub(super) async fn register_pending_user_input(
         events.clone(),
         |request_id| AppServerEvent::UserInputResolved { request_id },
     );
-    if let Some(expiry) = expiry {
-        tokio::spawn(async move {
-            tokio::pin!(watch);
-            tokio::select! {
-                biased;
-                () = &mut watch => {}
-                // The winning resolver owns the response; finish delivering it.
-                () = expiry => watch.await,
-            }
-        });
-    } else {
-        tokio::spawn(watch);
-    }
+    responders::spawn_watch(watch, expiry);
 }
 
 /// Разрешает pending user input ответом клиента. Возвращает ошибку для

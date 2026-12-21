@@ -8,6 +8,7 @@ language, not part of the protocol.
 
 from __future__ import annotations
 
+import base64
 import json
 import signal
 import subprocess
@@ -20,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from component_runtime import (
     require_initialize, require_initialize_export, require_features,  # noqa: E402
     advertised_export, component_manifest,
+    InvocationCanceled,
     InvocationContext,
     ProtocolError,
     require_object,
@@ -42,6 +44,7 @@ QUERY_FIELDS = {
 
 active_rg: set[subprocess.Popen[str]] = set()
 active_rg_lock = threading.Lock()
+shutting_down = False
 
 
 def require_string_list(value: Any, label: str) -> list[str]:
@@ -129,30 +132,41 @@ def path_matches(path: str, starts_with: list[str], ends_with: list[str]) -> boo
     return starts and ends
 
 
-def rg_text(value: Any, label: str) -> str:
-    if not isinstance(value, dict) or not isinstance(value.get("text"), str):
-        raise RuntimeError(f"ripgrep returned non-text {label}")
-    return value["text"]
+def rg_text(value: Any, label: str) -> str | None:
+    if isinstance(value, dict):
+        if isinstance(value.get("text"), str):
+            return value["text"]
+        if set(value) == {"bytes"} and isinstance(value["bytes"], str):
+            try:
+                decoded = base64.b64decode(value["bytes"], validate=True)
+            except ValueError as error:
+                raise RuntimeError(f"ripgrep returned malformed byte {label}") from error
+            try:
+                return decoded.decode("utf-8")
+            except UnicodeDecodeError:
+                return None
+    raise RuntimeError(f"ripgrep returned non-text {label}")
 
 
 def stop_process(process: subprocess.Popen[str]) -> None:
-    if process.poll() is not None:
-        return
-    process.terminate()
-    try:
-        process.wait(timeout=0.5)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
     with active_rg_lock:
         active_rg.discard(process)
 
 
-def search(query: dict[str, Any], context: InvocationContext) -> list[dict[str, Any]]:
+def search_with_omissions(
+    query: dict[str, Any], context: InvocationContext,
+) -> tuple[list[dict[str, Any]], int]:
     text = query["text"]
     max_results = query["max_results"]
     if not text.strip() or max_results == 0:
-        return []
+        return [], 0
 
     command = [
         "rg",
@@ -166,22 +180,35 @@ def search(query: dict[str, Any], context: InvocationContext) -> list[dict[str, 
         *safe_search_roots(query["starts_with"], query["cwd"]),
     ]
     chunks: list[dict[str, Any]] = []
-    process = subprocess.Popen(
-        command,
-        cwd=query["cwd"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    unrepresentable = 0
+
+    def finish() -> tuple[list[dict[str, Any]], int]:
+        if unrepresentable:
+            detail = omission_summary(unrepresentable)
+            if not chunks:
+                raise RuntimeError(detail)
+            print(detail, file=sys.stderr)
+        return chunks, unrepresentable
+
+    # EOF can race an invocation already admitted by the wire runtime.
+    # A child is either registered before shutdown or never started.
     with active_rg_lock:
+        if shutting_down:
+            raise InvocationCanceled("search process is shutting down")
+        process = subprocess.Popen(
+            command,
+            cwd=query["cwd"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
         active_rg.add(process)
-    context.on_cancel(lambda: stop_process(process))
     assert process.stdout is not None
-    reached_limit = False
     try:
+        context.on_cancel(lambda: stop_process(process))
         for line in process.stdout:
             context.ensure_active()
             event = json.loads(line)
@@ -190,40 +217,51 @@ def search(query: dict[str, Any], context: InvocationContext) -> list[dict[str, 
             data = event.get("data")
             if not isinstance(data, dict):
                 raise RuntimeError("ripgrep match event has no data object")
-            path = rg_text(data.get("path"), "path").removeprefix("./")
+            path = rg_text(data.get("path"), "path")
+            if path is None:
+                unrepresentable += 1
+                continue
+            path = path.removeprefix("./")
             if not path_matches(path, query["starts_with"], query["ends_with"]):
                 continue
             line_number = data.get("line_number")
             if not isinstance(line_number, int):
                 raise RuntimeError("ripgrep match event has no integer line_number")
-            content = rg_text(data.get("lines"), "lines").rstrip("\r\n")
+            content = rg_text(data.get("lines"), "lines")
+            if content is None:
+                unrepresentable += 1
+                continue
             chunks.append(
                 {
                     "source": f"process:{MODULE_ID}",
                     "path": path,
-                    "content": content,
+                    "content": content.rstrip("\r\n"),
                     "render_mode": "source_annotated",
                     "score": None,
                     "metadata": {"line": line_number, "module_id": MODULE_ID},
                 }
             )
             if len(chunks) >= max_results:
-                reached_limit = True
-                break
-    except Exception:
-        stop_process(process)
-        raise
-
-    if reached_limit:
-        stop_process(process)
-    else:
+                return finish()
         status = process.wait()
-        with active_rg_lock:
-            active_rg.discard(process)
         context.ensure_active()
         if status not in (0, 1):
             raise RuntimeError(f"ripgrep exited with status {status}")
-    return chunks
+        return finish()
+    finally:
+        # The search owns its read end; cancellation only stops the child.
+        try:
+            stop_process(process)
+        finally:
+            process.stdout.close()
+
+
+def omission_summary(count: int) -> str:
+    return f"ripgrep omitted {count} matching row(s) with non-UTF-8 paths or text"
+
+
+def search(query: dict[str, Any], context: InvocationContext) -> list[dict[str, Any]]:
+    return search_with_omissions(query, context)[0]
 
 
 def initialize(params: Any) -> dict[str, Any]:
@@ -271,22 +309,31 @@ def invoke(context: InvocationContext, method: str, params: Any) -> dict[str, An
     query = validate_query({"text": args.get("query"), "cwd": request["cwd"],
                             "max_results": args.get("max_results", 20), "use_case": args.get("use_case"),
                             "starts_with": args.get("starts_with", []), "ends_with": args.get("ends_with", [])})
-    chunks = search(query, context)
-    return search_tool_result(call["id"], chunks)
+    chunks, omitted = search_with_omissions(query, context)
+    reply = search_tool_result(call["id"], chunks)
+    if omitted:
+        reply["result"]["metadata"]["omitted_non_utf8"] = omitted
+        reply["result"]["output"] += "\n" + omission_summary(omitted)
+    return reply
 
 
 def terminate_from_signal(_signum: int, _frame: Any) -> None:
-    with active_rg_lock:
-        processes = list(active_rg)
-    for process in processes:
-        stop_process(process)
-    raise SystemExit(143)
+    if not shutting_down:
+        raise SystemExit(143)
 
 
 def main() -> int:
+    global shutting_down
     signal.signal(signal.SIGTERM, terminate_from_signal)
     signal.signal(signal.SIGINT, terminate_from_signal)
-    run_component(initialize, invoke)
+    try:
+        run_component(initialize, invoke)
+    finally:
+        with active_rg_lock:
+            shutting_down = True
+            processes = list(active_rg)
+        for process in processes:
+            stop_process(process)
 
 
 if __name__ == "__main__":

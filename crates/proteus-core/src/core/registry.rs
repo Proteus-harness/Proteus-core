@@ -115,10 +115,11 @@ impl RuntimeRegistry {
         self.read_catalog(None, CatalogRead::Interactive)
     }
 
-    pub(crate) fn discover_active_model_catalog(
+    pub(crate) async fn discover_active_model_catalog(
         &self,
-    ) -> impl Future<Output = Result<Option<Arc<ModelCatalog>>>> {
-        self.read_catalog(None, CatalogRead::Discover)
+    ) -> Result<(Option<Arc<ModelCatalog>>, bool)> {
+        self.read_catalog_with_worker_activity(None, CatalogRead::Discover)
+            .await
     }
 
     pub(crate) fn refresh_inactive_model_catalog(
@@ -135,25 +136,38 @@ impl RuntimeRegistry {
         self.read_catalog(Some(provider), CatalogRead::Interactive)
     }
 
-    // An explicit provider is export-only. Never substitute the bound model
-    // for a missing export, even if the requested id matches the active one.
     async fn read_catalog(
         &self,
         explicit: Option<&str>,
         mode: CatalogRead,
     ) -> Result<Option<Arc<ModelCatalog>>> {
+        self.read_catalog_with_worker_activity(explicit, mode)
+            .await
+            .map(|(catalog, _)| catalog)
+    }
+
+    // An explicit provider is export-only. Never substitute the bound model
+    // for a missing export, even if the requested id matches the active one.
+    async fn read_catalog_with_worker_activity(
+        &self,
+        explicit: Option<&str>,
+        mode: CatalogRead,
+    ) -> Result<(Option<Arc<ModelCatalog>>, bool)> {
         let provider = explicit.or_else(|| self.model_config.as_ref().map(|m| m.provider.as_str()));
         if let Some(id) = provider
             && let Some(export) = self.model_exports.get(id)
         {
-            let catalog = export
+            let (catalog, worker_activity) = export
                 .read_model_catalog(&self.cwd, self.runtime_config.model_timeout_ms, mode)
                 .await?;
-            return Ok(catalog.map(|catalog| self.preset_efforts.shared(id, catalog)));
+            return Ok((
+                catalog.map(|catalog| self.preset_efforts.shared(id, catalog)),
+                worker_activity,
+            ));
         }
         match (explicit, &self.model_adapter) {
-            (None, Some(model)) => Ok(model.catalog().await?.map(Arc::new)),
-            _ => Ok(None),
+            (None, Some(model)) => Ok((model.catalog().await?.map(Arc::new), true)),
+            _ => Ok((None, false)),
         }
     }
 

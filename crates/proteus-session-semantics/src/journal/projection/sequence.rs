@@ -29,15 +29,26 @@ impl HistoryBatchValidator {
         {
             bail!("expected a journal of history appends and replacements");
         }
-        self.state
-            .apply_sequenced_for_read(self.session, record, &mut next, |_| {})?;
-        // The owned mutation path always builds or updates the complete active
-        // ID index. It and the lifetime part identities survive payload release.
+        self.state.fold_owned_read(
+            self.session,
+            record.into(),
+            &mut next,
+            HistoryPayload::AuditOnly,
+            |_| {},
+        )?;
+        // The owned mutation path builds or updates the complete ID index
+        // even when read-only auditing doesn't adopt the payload.
         debug_assert!(self.state.active_ids.is_some());
-        self.state.history = Arc::default();
+        debug_assert!(self.state.history.is_empty());
         self.next_seq = Some(next);
         Ok(self.state.history_revision())
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistoryPayload {
+    Retain,
+    AuditOnly,
 }
 
 #[cfg(test)]
@@ -89,6 +100,23 @@ impl JournalValidationState {
         expected_seq: &mut u64,
         observe: impl FnOnce(&JournalRecord),
     ) -> Result<()> {
+        self.fold_owned_read(
+            session_id,
+            record,
+            expected_seq,
+            HistoryPayload::Retain,
+            observe,
+        )
+    }
+
+    fn fold_owned_read(
+        &mut self,
+        session_id: SessionId,
+        record: JournalReadRecord,
+        expected_seq: &mut u64,
+        payload: HistoryPayload,
+        observe: impl FnOnce(&JournalRecord),
+    ) -> Result<()> {
         check_envelope(session_id, &record, *expected_seq)?;
         if let JournalEntry::HistoryMutated(mutation) = &record.entry
             && matches!(
@@ -110,7 +138,9 @@ impl JournalValidationState {
                 // The previous conversation is no longer a consumer input.
                 // Drop this recovery owner's reference before indexing or
                 // staging the replacement, as on the borrowed path.
-                self.history = Arc::default();
+                if payload == HistoryPayload::Retain {
+                    self.history = Arc::default();
+                }
                 self.check_replacement_ids(&mutation.messages)?;
             } else {
                 super::facts::validate_history_append(mutation)?;
@@ -119,15 +149,18 @@ impl JournalValidationState {
             }
             self.finish_history_mutation(&record, mutation);
             observe(&record);
-            let JournalEntry::HistoryMutated(mutation) = record.entry else {
-                unreachable!("validated history mutation");
-            };
-            if replace || self.history.is_empty() {
-                self.history = Arc::new(mutation.messages);
-            } else {
-                Arc::make_mut(&mut self.history).extend(mutation.messages);
+            if payload == HistoryPayload::Retain {
+                let JournalEntry::HistoryMutated(mutation) = record.entry else {
+                    unreachable!("validated history mutation");
+                };
+                if replace || self.history.is_empty() {
+                    self.history = Arc::new(mutation.messages);
+                } else {
+                    Arc::make_mut(&mut self.history).extend(mutation.messages);
+                }
             }
         } else {
+            debug_assert!(payload == HistoryPayload::Retain);
             self.apply_with_blocks(&record, Some(&record))?;
             let record = record.into_record();
             observe(&record);

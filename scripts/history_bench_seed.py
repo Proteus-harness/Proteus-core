@@ -2,9 +2,12 @@
 
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import select
 import subprocess
+import time
 import uuid
 
 
@@ -12,6 +15,8 @@ MIB = 1024**2
 ANCHOR = "History benchmark anchor."
 HIDDEN = "HIDDEN-BENCH-"
 EXPORT = {"slot": "session_storage", "module_id": "conversation"}
+RPC_TIMEOUT = 300
+MAX_REPLY = 10 * MIB
 
 
 def encoded(value):
@@ -42,7 +47,10 @@ class Storage:
 
     def __enter__(self):
         self.worker = subprocess.Popen([self.command], cwd=self.cwd, env=self.env,
-                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+        for stream in (self.worker.stdin, self.worker.stdout):
+            os.set_blocking(stream.fileno(), False)
+        self.read_ahead = bytearray()
         return self
 
     def __exit__(self, kind, *_):
@@ -59,6 +67,53 @@ class Storage:
         if not kind:
             require(code == 0, f"storage exited with code {code}")
 
+    @staticmethod
+    def wait(poller, deadline, method, stage):
+        left = deadline - time.monotonic()
+        if left <= 0 or not poller.poll(math.ceil(left * 1000)):
+            raise TimeoutError(f"storage {method} timed out {stage}")
+
+    def exchange(self, frame, method):
+        # One deadline covers backpressure on stdin as well as stdout stalled
+        # at any byte. A crash or half-reply cannot hang seeding/verification.
+        deadline = time.monotonic() + RPC_TIMEOUT
+        write_fd = self.worker.stdin.fileno()
+        poller = select.poll()
+        poller.register(write_fd, select.POLLOUT)
+        outbound = memoryview(frame + b"\n")
+        while outbound:
+            self.wait(poller, deadline, method, "writing request")
+            try:
+                outbound = outbound[os.write(write_fd, outbound):]
+            except BlockingIOError:
+                continue
+
+        read_fd = self.worker.stdout.fileno()
+        poller.unregister(write_fd)
+        poller.register(read_fd, select.POLLIN)
+        reply = self.read_ahead
+        self.read_ahead = bytearray()
+        scan = 0
+        while True:
+            newline = reply.find(b"\n", scan, MAX_REPLY)
+            if newline != -1:
+                if newline + 1 < len(reply):
+                    self.read_ahead = reply[newline + 1:]
+                    del reply[newline + 1:]
+                return reply
+            if len(reply) >= MAX_REPLY:
+                break
+            self.wait(poller, deadline, method, "reading reply")
+            try:
+                chunk = os.read(read_fd, min(64 * 1024, MAX_REPLY - len(reply)))
+            except BlockingIOError:
+                continue
+            if not chunk:
+                break
+            scan = len(reply)
+            reply.extend(chunk)
+        raise ValueError("missing or oversized storage reply")
+
     def rpc(self, method, params):
         key = f"h:1:{self.seq}"
         self.seq += 1
@@ -67,11 +122,7 @@ class Storage:
                           lineage=dict(root_invocation_id=key, parent_invocation_id=None, depth=0))
         frame = encoded(dict(jsonrpc="2.0", id=key, method=method, params=params))
         require(len(frame) < 8 * MIB, "oversized seed frame")
-        self.worker.stdin.write(frame + b"\n")
-        self.worker.stdin.flush()
-        line = self.worker.stdout.readline(10 * MIB)
-        require(line.endswith(b"\n"), "missing or oversized storage reply")
-        reply = json.loads(line)
+        reply = json.loads(self.exchange(frame, method))
         require(reply.get("id") == key and "result" in reply,
                 f"storage {method}: {str(reply.get('error'))[:500]}")
         return reply["result"]

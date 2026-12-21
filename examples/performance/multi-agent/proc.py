@@ -41,7 +41,7 @@ class Tree:
                 for line in (path / 'io').read_text().splitlines():
                     key, _, value = line.partition(':')
                     row[key] = int(value)
-                for line in (path / 'status').read_text().splitlines():
+                for line in (path / 'status').read_text(encoding='utf-8', errors='replace').splitlines():
                     key, _, value = line.partition(':')
                     if key in ('VmHWM', 'Threads'):
                         row[key] = int(value.split()[0])

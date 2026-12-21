@@ -34,17 +34,21 @@ class ConformanceSelection(unittest.TestCase):
             def run(*events, code=0):
                 child = MagicMock()
                 child.__enter__.return_value = SimpleNamespace(returncode=code, stdout=[
-                    event if isinstance(event, str) else json.dumps(event) for event in events])
+                    event if isinstance(event, bytes) else json.dumps(event).encode() for event in events])
                 with patch.object(build_module.subprocess, "Popen", return_value=child) as popen:
                     result = build_module.build_binary(cwd, "sdk", "checker", [], manifest)
                     popen.assert_called_once_with(
                         ["cargo", "build", "--locked", "-p", "sdk", "--bin", "checker",
                          "--message-format=json-render-diagnostics"],
-                        cwd=cwd, env=None, stdout=runner.subprocess.PIPE, encoding="utf-8")
+                        cwd=cwd, env=None, stdout=runner.subprocess.PIPE)
                     return result
 
             self.assertEqual(run(other, harness, artifact, finished), str(executable))
-            for events in ((artifact,), (artifact, finished, finished),
+            with patch.object(sys, "stderr") as diagnostics:
+                self.assertEqual(run(b"warning: \xff", artifact, finished), str(executable))
+                diagnostics.write.assert_called_once_with("warning: \ufffd")
+            for events in ((artifact, b'{"bad":"\xff"}', finished), (artifact, b'{', finished),
+                           (artifact,), (artifact, finished, finished),
                            (artifact, dict(finished, success=False)), (artifact, dict(finished, success=1)),
                            (artifact, artifact, finished), (finished, artifact), (other, finished),
                            (harness, finished), (artifact, dict(artifact, manifest_path=None), finished),
@@ -89,7 +93,9 @@ class ConformanceSelection(unittest.TestCase):
               patch.object(runner.subprocess, "call", return_value=0) as cargo):
             self.assertEqual(runner.main(arguments), 0)
         if single is not None or listing.called:
-            (standalone if single == "skill-pack" else resolve).assert_called_once_with("modules")
+            cargo_env = cargo.call_args.kwargs["env"]
+            expected = {"offline": True} if cargo_env.get("CARGO_NET_OFFLINE", "").lower() == "true" else {}
+            (standalone if single == "skill-pack" else resolve).assert_called_once_with("modules", **expected)
             self.assertEqual(standalone.call_count + resolve.call_count, 1)
             selection = ["--package", single] if single is not None else []
             listing.assert_called_once_with(

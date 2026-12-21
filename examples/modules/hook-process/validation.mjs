@@ -18,9 +18,11 @@ export function nonblank(value, label) {
 export function frozenCopy(value) {
   const copy = structuredClone(value);
   const freeze = (item) => {
-    if (item && typeof item === "object") {
-      Object.values(item).forEach(freeze);
+    if (item && typeof item === "object" && !Object.isFrozen(item)) {
+      // Clone preserves aliases. Mark this detached object before walking
+      // its values so another reference need not traverse it again.
       Object.freeze(item);
+      Object.values(item).forEach(freeze);
     }
   };
   freeze(copy);

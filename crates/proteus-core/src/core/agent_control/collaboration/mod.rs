@@ -268,13 +268,14 @@ impl Tool for WaitAgentTool {
                 format!("timeout_ms must be <= {MAX_WAIT_MS}"),
             ));
         }
-        let notify = self.0.control.session_notify(session_id)?;
-        let completed = self.0.control.drain_completions(session_id)?;
-        let completed = if !completed.is_empty() || timeout_ms == 0 {
-            completed
-        } else {
-            let control = self.0.control.clone();
-            tokio::time::timeout(Duration::from_millis(timeout_ms), async move {
+        let wait = async {
+            let control = &self.0.control;
+            let notify = control.session_notify(session_id)?;
+            let completed = control.drain_completions(session_id)?;
+            if !completed.is_empty() || timeout_ms == 0 {
+                return Ok(completed);
+            }
+            tokio::time::timeout(Duration::from_millis(timeout_ms), async {
                 loop {
                     let notified = notify.notified();
                     tokio::pin!(notified);
@@ -290,7 +291,14 @@ impl Tool for WaitAgentTool {
                 }
             })
             .await
-            .unwrap_or_else(|_| Ok(Vec::new()))?
+            .unwrap_or_else(|_| Ok(Vec::new()))
+        };
+        let completed = tokio::select! {
+            // Cancellation grace polls the invocation again. A canceled
+            // waiter must not consume a completion its caller will discard.
+            biased;
+            _ = ctx.cancellation.cancelled() => anyhow::bail!("wait_agent canceled"),
+            completed = wait => completed?,
         };
         let timed_out = completed.is_empty();
         Ok(json_result(

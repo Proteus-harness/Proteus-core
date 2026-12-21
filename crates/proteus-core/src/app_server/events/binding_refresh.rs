@@ -9,6 +9,10 @@ pub(super) struct State {
     pending: bool,
 }
 
+#[cfg(all(test, unix))]
+#[path = "binding_refresh_tests.rs"]
+mod storage_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,8 +103,29 @@ impl AppEventPublisher {
                     view.history_identity().zip(store)
                 };
                 if let Some((baseline, store)) = source {
+                    #[cfg(unix)]
+                    let repair = store.lock_display_repair().await;
+                    let expected = baseline.clone();
+                    let view = events.clone();
                     let result = tokio::task::spawn_blocking(move || {
+                        #[cfg(unix)]
+                        let _repair = repair;
+                        if !view.is_idle_window(&expected) {
+                            return Ok(None);
+                        }
+                        // Settlement or another reader may already have
+                        // projected this exact binding. A stale/corrupt cache
+                        // still needs the ordinary full source validation.
+                        #[cfg(unix)]
+                        if let Some((_, view)) = store.cached_startup_view() {
+                            return Ok(Some(
+                                crate::app_server::read_model::CompletedTranscript::from_projection(
+                                    view, false,
+                                ),
+                            ));
+                        }
                         crate::app_server::read_model::project_completed_transcript(&store)
+                            .map(Some)
                     })
                     .await;
                     let result = match result {
@@ -110,7 +135,7 @@ impl AppEventPublisher {
                         )),
                     };
                     match result {
-                        Ok(history) => {
+                        Ok(Some(history)) => {
                             // A newer settlement/clear wins over this refresh.
                             match events.refresh_idle_history(&baseline, history) {
                                 Ok(true) => {}
@@ -127,6 +152,9 @@ impl AppEventPublisher {
                                     });
                                 }
                             }
+                        }
+                        Ok(None) => {
+                            events.lock_binding_refresh().pending = true;
                         }
                         Err(error) => {
                             let message =

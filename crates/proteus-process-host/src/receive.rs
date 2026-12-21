@@ -8,6 +8,9 @@ use std::{
 use anyhow::{Result, bail};
 use serde_json::Value;
 
+#[cfg(test)]
+mod shared_credit_tests;
+
 /// Default maximum number of frames retained inside one process transport.
 pub const DEFAULT_MAX_BUFFERED_FRAMES: usize = 256;
 
@@ -110,6 +113,11 @@ impl BufferedFrame {
         &self.value
     }
 
+    /// Move a decoded field while retaining the frame's receive permit.
+    pub(crate) fn take_field(&mut self, name: &str) -> Option<Value> {
+        self.value.as_object_mut()?.remove(name)
+    }
+
     pub(crate) fn into_value(self) -> Value {
         self.value
     }
@@ -117,9 +125,15 @@ impl BufferedFrame {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ReceiveBudget {
-    pub(crate) backpressure: Option<crate::ProcessWake>,
+    // A permit needs a credit owner, not a private copy of this policy.
+    shared: Arc<ReceiveBudgetInner>,
+}
+
+#[derive(Debug)]
+struct ReceiveBudgetInner {
+    backpressure: Option<crate::ProcessWake>,
     limits: ReceiveLimits,
-    state: Arc<Mutex<ReceiveBudgetState>>,
+    state: Mutex<ReceiveBudgetState>,
 }
 
 #[derive(Debug, Default)]
@@ -128,35 +142,66 @@ struct ReceiveBudgetState {
     bytes: usize,
 }
 
+/// A normal backpressured reader can retry without ever formatting a diagnostic.
+#[derive(Debug)]
+pub(crate) enum ReceivePressure {
+    FrameCount { attempted: usize, max: usize },
+    AggregateBytes { attempted: usize, max: usize },
+}
+
+impl fmt::Display for ReceivePressure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (kind, attempted, max) = match self {
+            Self::FrameCount { attempted, max } => ("frame count", attempted, max),
+            Self::AggregateBytes { attempted, max } => ("aggregate byte", attempted, max),
+        };
+        write!(
+            formatter,
+            "receive buffer exceeded {kind} limit: attempted {attempted}, max {max}"
+        )
+    }
+}
+
 impl ReceiveBudget {
+    #[cfg(test)]
     pub(crate) fn new(limits: ReceiveLimits) -> Self {
+        Self::with_backpressure(limits, None)
+    }
+
+    pub(crate) fn with_backpressure(
+        limits: ReceiveLimits,
+        backpressure: Option<crate::ProcessWake>,
+    ) -> Self {
         Self {
-            backpressure: None,
-            limits,
-            state: Arc::new(Mutex::new(ReceiveBudgetState::default())),
+            shared: Arc::new(ReceiveBudgetInner {
+                backpressure,
+                limits,
+                state: Mutex::new(ReceiveBudgetState::default()),
+            }),
         }
     }
 
     pub(crate) fn can_wait(&self, bytes: usize) -> bool {
-        self.backpressure.is_some() && bytes <= self.limits.max_buffered_bytes
+        self.shared.backpressure.is_some() && bytes <= self.shared.limits.max_buffered_bytes
     }
 
-    pub(crate) fn reserve(&self, bytes: usize) -> Result<ReceivePermit, String> {
-        let mut state = self.state.lock().expect("receive budget mutex poisoned");
+    pub(crate) fn reserve(&self, bytes: usize) -> Result<ReceivePermit, ReceivePressure> {
+        let budget = &self.shared;
+        let mut state = budget.state.lock().expect("receive budget mutex poisoned");
         let next_frames = state.frames.saturating_add(1);
-        if next_frames > self.limits.max_buffered_frames {
-            return Err(format!(
-                "receive buffer exceeded frame count limit: attempted {next_frames}, max {}",
-                self.limits.max_buffered_frames
-            ));
+        if next_frames > budget.limits.max_buffered_frames {
+            return Err(ReceivePressure::FrameCount {
+                attempted: next_frames,
+                max: budget.limits.max_buffered_frames,
+            });
         }
 
         let next_bytes = state.bytes.saturating_add(bytes);
-        if next_bytes > self.limits.max_buffered_bytes {
-            return Err(format!(
-                "receive buffer exceeded aggregate byte limit: attempted {next_bytes}, max {}",
-                self.limits.max_buffered_bytes
-            ));
+        if next_bytes > budget.limits.max_buffered_bytes {
+            return Err(ReceivePressure::AggregateBytes {
+                attempted: next_bytes,
+                max: budget.limits.max_buffered_bytes,
+            });
         }
 
         state.frames = next_frames;
@@ -176,17 +221,14 @@ pub(crate) struct ReceivePermit {
 
 impl Drop for ReceivePermit {
     fn drop(&mut self) {
-        let mut state = self
-            .budget
-            .state
-            .lock()
-            .expect("receive budget mutex poisoned");
+        let budget = &self.budget.shared;
+        let mut state = budget.state.lock().expect("receive budget mutex poisoned");
         debug_assert!(state.frames > 0);
         debug_assert!(state.bytes >= self.bytes);
         state.frames = state.frames.saturating_sub(1);
         state.bytes = state.bytes.saturating_sub(self.bytes);
         drop(state);
-        if let Some(wake) = &self.budget.backpressure {
+        if let Some(wake) = &budget.backpressure {
             wake.notify();
         }
     }
@@ -219,5 +261,28 @@ impl ReaderStatus {
             .unwrap_or_else(|| ReceiveFrameError::ReaderStopped {
                 reason: "child stdout reader stopped".to_owned(),
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pressure_reports_exact_limits_and_count_precedence() {
+        let budget = ReceiveBudget::new(ReceiveLimits::new(1, 6));
+        let permit = budget.reserve(4).unwrap();
+        let count = budget.reserve(5).unwrap_err();
+        assert_eq!(
+            count.to_string(),
+            "receive buffer exceeded frame count limit: attempted 2, max 1"
+        );
+        drop(permit);
+        let bytes = budget.reserve(7).unwrap_err();
+        assert_eq!(
+            bytes.to_string(),
+            "receive buffer exceeded aggregate byte limit: attempted 7, max 6"
+        );
+        assert!(budget.reserve(6).is_ok());
     }
 }

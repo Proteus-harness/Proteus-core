@@ -419,7 +419,7 @@ impl RemoteSessionStore {
         cache::load_startup_receipt_view(self, expected)
     }
 
-    pub(super) fn cached_startup_view(&self) -> Option<(RemoteCacheSource, SessionReadView)> {
+    pub(crate) fn cached_startup_view(&self) -> Option<(RemoteCacheSource, SessionReadView)> {
         cache::load_startup_view(self)
     }
 

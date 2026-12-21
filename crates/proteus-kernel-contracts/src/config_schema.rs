@@ -3,6 +3,12 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[cfg(test)]
+mod object_default_tests;
+
+#[cfg(test)]
+mod enum_default_array_tests;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ModuleConfigSchema {
@@ -221,6 +227,24 @@ fn validate_fields(fields: &[ConfigField], depth: usize) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(PartialEq, Eq, Hash)]
+enum EnumChoiceKey<'a> {
+    String(&'a str),
+    Bool(bool),
+    Number(&'a serde_json::Number),
+}
+
+impl<'a> EnumChoiceKey<'a> {
+    fn from_value(value: &'a Value) -> Option<Self> {
+        match value {
+            Value::String(value) => Some(Self::String(value)),
+            Value::Bool(value) => Some(Self::Bool(*value)),
+            Value::Number(value) => Some(Self::Number(value)),
+            _ => None,
+        }
+    }
+}
+
 fn validate_type(schema: &ConfigValueSchema, depth: usize) -> Result<(), String> {
     if depth > 16 {
         return Err("config schema nesting exceeds 16".into());
@@ -234,17 +258,30 @@ fn validate_type(schema: &ConfigValueSchema, depth: usize) -> Result<(), String>
             if options.is_empty() {
                 return Err("config schema enum is empty".into());
             }
+            const INVALID_CHOICE: &str = "config schema enum has an invalid or duplicate option";
+            // A normal handful of choices already fits a cheap direct scan.
+            // Large catalogs index borrowed primitives, including Number's
+            // own equality (not numeric conversion or JSON text rendering).
+            let mut seen = (options.len() >= 32).then(std::collections::HashSet::new);
             for (index, option) in options.iter().enumerate() {
+                let Some(key) = EnumChoiceKey::from_value(&option.value) else {
+                    return Err(INVALID_CHOICE.into());
+                };
                 if option.title.trim().is_empty()
-                    || !matches!(
-                        option.value,
-                        Value::String(_) | Value::Bool(_) | Value::Number(_)
-                    )
-                    || options[..index]
-                        .iter()
-                        .any(|other| other.value == option.value)
+                    || match &mut seen {
+                        Some(seen) => {
+                            #[cfg(test)]
+                            tests::enum_probe();
+                            !seen.insert(key)
+                        }
+                        None => options[..index].iter().any(|other| {
+                            #[cfg(test)]
+                            tests::enum_probe();
+                            other.value == option.value
+                        }),
+                    }
                 {
-                    return Err("config schema enum has an invalid or duplicate option".into());
+                    return Err(INVALID_CHOICE.into());
                 }
             }
         }
@@ -255,6 +292,26 @@ fn validate_type(schema: &ConfigValueSchema, depth: usize) -> Result<(), String>
     Ok(())
 }
 
+fn validate_array_items(items: &ConfigValueSchema, array: &[Value]) -> bool {
+    if let ConfigValueSchema::Enum { options } = items
+        && options.len() >= 32
+        && array.len() >= 32
+        && let Some(allowed) = options
+            .iter()
+            .map(|option| {
+                #[cfg(test)]
+                enum_default_array_tests::visit_option();
+                EnumChoiceKey::from_value(&option.value)
+            })
+            .collect::<Option<std::collections::HashSet<_>>>()
+    {
+        return array
+            .iter()
+            .all(|item| EnumChoiceKey::from_value(item).is_some_and(|key| allowed.contains(&key)));
+    }
+    array.iter().all(|item| validate_value(items, item).is_ok())
+}
+
 fn validate_value(schema: &ConfigValueSchema, value: &Value) -> Result<(), String> {
     let valid = match schema {
         ConfigValueSchema::Boolean {} => value.is_boolean(),
@@ -263,15 +320,37 @@ fn validate_value(schema: &ConfigValueSchema, value: &Value) -> Result<(), Strin
         }),
         ConfigValueSchema::Number {} => value.is_number(),
         ConfigValueSchema::String { .. } => value.is_string(),
-        ConfigValueSchema::Enum { options } => options.iter().any(|option| option.value == *value),
+        ConfigValueSchema::Enum { options } => options.iter().any(|option| {
+            #[cfg(test)]
+            enum_default_array_tests::visit_option();
+            option.value == *value
+        }),
         ConfigValueSchema::Array { items } => value
             .as_array()
-            .is_some_and(|array| array.iter().all(|item| validate_value(items, item).is_ok())),
+            .is_some_and(|array| validate_array_items(items, array)),
         ConfigValueSchema::Object { fields } => value.as_object().is_some_and(|object| {
+            if fields.len() >= 32 && object.len() >= 32 {
+                let mut declared = std::collections::HashMap::with_capacity(fields.len());
+                for field in fields {
+                    #[cfg(test)]
+                    object_default_tests::visit_field();
+                    // Preserve the direct lookup's first matching declaration.
+                    declared.entry(field.key.as_str()).or_insert(&field.value);
+                }
+                return object.iter().all(|(key, item)| {
+                    declared
+                        .get(key.as_str())
+                        .is_some_and(|schema| validate_value(schema, item).is_ok())
+                });
+            }
             object.iter().all(|(key, item)| {
                 fields
                     .iter()
-                    .find(|field| field.key == *key)
+                    .find(|field| {
+                        #[cfg(test)]
+                        object_default_tests::visit_field();
+                        field.key == *key
+                    })
                     .is_some_and(|field| validate_value(&field.value, item).is_ok())
             })
         }),
@@ -287,6 +366,74 @@ fn validate_value(schema: &ConfigValueSchema, value: &Value) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static ENUM_PROBES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn enum_probe() {
+        ENUM_PROBES.with(|count| count.set(count.get() + 1));
+    }
+
+    fn choice(value: impl Into<Value>) -> ConfigChoice {
+        ConfigChoice {
+            value: value.into(),
+            title: "Profile".into(),
+        }
+    }
+
+    fn validate_choices(options: Vec<ConfigChoice>) -> Result<(), String> {
+        ModuleConfigSchema {
+            fields: vec![ConfigField::new(
+                "profile",
+                "Profile",
+                "",
+                ConfigValueSchema::Enum { options },
+            )],
+        }
+        .validate()
+    }
+
+    #[test]
+    fn large_presentation_catalog_avoids_pairwise_uniqueness_scan() {
+        let choices = (0..1024)
+            .map(|index| choice(format!("profile_{index:04}")))
+            .collect();
+        ENUM_PROBES.set(0);
+        validate_choices(choices).unwrap();
+        let probes = ENUM_PROBES.get();
+        eprintln!("uniqueness inputs examined for 1024 choices: {probes}");
+        assert_eq!(probes, 1024, "catalog still scans earlier choices");
+    }
+
+    #[test]
+    fn indexed_and_small_catalogs_use_the_same_primitive_equality() {
+        use serde_json::json;
+        for (first, second) in [
+            (json!(-0.0), json!(0.0)),
+            (json!(1), json!(1.0)),
+            (json!(true), json!("true")),
+            (json!("model"), json!("MODEL")),
+            (json!("model"), json!("model")),
+            (json!(u64::MAX), json!(u64::MAX)),
+        ] {
+            let expected = if first == second {
+                Err("config schema enum has an invalid or duplicate option".to_owned())
+            } else {
+                Ok(())
+            };
+            let mut large: Vec<_> = (0..64)
+                .map(|index| choice(format!("prefix_{index:02}")))
+                .collect();
+            large.extend([choice(first.clone()), choice(second.clone())]);
+            assert_eq!(
+                validate_choices(vec![choice(first), choice(second)]),
+                expected
+            );
+            assert_eq!(validate_choices(large), expected);
+        }
+    }
 
     fn boolean(key: &str) -> ConfigField {
         ConfigField::new(key, key, "", ConfigValueSchema::Boolean {})

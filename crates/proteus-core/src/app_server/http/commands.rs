@@ -72,9 +72,16 @@ pub(super) async fn execute_app_request(
     query: Option<&str>,
 ) -> StdioOutput {
     if matches!(request, StdioRequest::Shutdown { .. }) {
-        shutdown_all_servers(state).await;
-        let _ = state.shutdown.send(());
-        return command_response(request.id(), Ok(None));
+        let owner = state.clone();
+        // Once admitted, the service owns the shutdown, not its HTTP waiter.
+        let result = tokio::spawn(async move {
+            shutdown_all_servers(&owner).await;
+            let _ = owner.shutdown.send(());
+        })
+        .await
+        .map(|()| None)
+        .map_err(|error| anyhow!("HTTP shutdown task failed: {error}"));
+        return command_response(request.id(), result);
     }
     match super::sessions::server_for_query(state, query).await {
         Ok(server) => execute_session_request(state, &server, request).await,
@@ -256,8 +263,12 @@ pub(super) async fn execute_set_session_setting(
 }
 
 pub(super) async fn shutdown_all_servers(state: &HttpAppState) {
-    for server in state.all_servers().await {
+    // Each session closes its own admission and drains its own settlement.
+    // A slow session must not postpone cancellation in another session.
+    let servers = state.close_session_admission().await;
+    futures_util::future::join_all(servers.into_iter().map(|server| async move {
         server.shutdown().await;
         state.emit_session_activity_for_server(&server).await;
-    }
+    }))
+    .await;
 }

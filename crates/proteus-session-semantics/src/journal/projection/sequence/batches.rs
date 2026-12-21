@@ -121,3 +121,31 @@ fn a_checkpoint_never_runs_without_the_resident_history() {
             .is_err()
     );
 }
+
+#[test]
+fn appends_and_replacements_do_not_rebuild_the_empty_history_owner() {
+    let id = SessionId::from_u128(1);
+    let mut audit = HistoryBatchValidator::new(id);
+    let initial = Arc::downgrade(&audit.state.history);
+    let records = (1..=4096)
+        .map(|sequence| {
+            let mut row = batch(sequence, vec![text("ordinary imported chat message")]);
+            if sequence % 1024 == 0 {
+                let JournalEntry::HistoryMutated(mutation) = &mut row.entry else {
+                    unreachable!()
+                };
+                mutation.mutation = HistoryMutationKind::Replace;
+            }
+            row
+        })
+        .collect::<Vec<_>>();
+    for (index, record) in records.into_iter().enumerate() {
+        assert_eq!(audit.apply(record).unwrap(), index as u64 + 1);
+    }
+    assert!(audit.state.history().is_empty());
+    let same_empty_owner = initial
+        .upgrade()
+        .is_some_and(|original| Arc::ptr_eq(&original, &audit.state.history));
+    eprintln!("retained original empty history owner: {same_empty_owner}");
+    assert!(same_empty_owner);
+}

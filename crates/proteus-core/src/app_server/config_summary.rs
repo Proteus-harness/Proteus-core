@@ -103,29 +103,15 @@ fn registered_tool_summaries(tools: &ToolRegistry) -> Vec<ConfigTool> {
 
 impl super::AppServerHandle {
     pub async fn config_summary(&self) -> Value {
-        self.with_discovered_config_summary(CatalogScope::All, |summary| {
-            serde_json::to_value(summary).expect("config summary JSON")
-        })
-        .await
+        let (summary, _) = self.project_config_summary(CatalogScope::All).await;
+        serde_json::to_value(summary).expect("config summary JSON")
     }
 
     pub(super) async fn config_status_summary(
         &self,
         catalog: CatalogScope,
     ) -> ConfigSummary {
-        self.with_discovered_config_summary(catalog, std::convert::identity)
-            .await
-    }
-
-    async fn with_discovered_config_summary<T>(
-        &self,
-        catalog: CatalogScope,
-        prepare: impl FnOnce(ConfigSummary) -> T,
-    ) -> T {
-        let (summary, _) = self.project_config_summary(catalog).await;
-        let output = prepare(summary);
-        self.rearm_idle_worker_retirement().await;
-        output
+        self.project_config_summary(catalog).await.0
     }
 
     /// Selected configuration is local data; remote discovery must not delay it.
@@ -187,20 +173,31 @@ impl super::AppServerHandle {
             })
         };
         let last_catalog = |provider: &str| snapshot.registry.last_shared_model_catalog(provider);
-        let (active, inactive_options, catalog_pending) = match catalog {
+        let (active, inactive_options, catalog_pending, rearm_idle) = match catalog {
             CatalogScope::All => {
                 let (active, inactive) = tokio::join!(
                     snapshot.registry.discover_active_model_catalog(),
                     inactive_model_options(config, model_ref.as_ref(), &snapshot.registry),
                 );
-                (active_catalog(active), inactive, false)
+                (
+                    active_catalog(active.map(|(catalog, _)| catalog)),
+                    inactive,
+                    false,
+                    true,
+                )
             }
             scope => {
                 let groups = configured_inactive_model_groups(config, model_ref.as_ref());
                 let cached_inactive = || cached_inactive_model_options(groups, last_catalog);
                 if matches!(scope, CatalogScope::Active) {
                     let active = snapshot.registry.discover_active_model_catalog().await;
-                    (active_catalog(active), cached_inactive(), false)
+                    let rearm_idle = !matches!(&active, Ok((_, false)));
+                    (
+                        active_catalog(active.map(|(catalog, _)| catalog)),
+                        cached_inactive(),
+                        false,
+                        rearm_idle,
+                    )
                 } else {
                     let inactive = cached_inactive();
                     let display = model_ref.as_ref().and_then(|model| {
@@ -209,7 +206,7 @@ impl super::AppServerHandle {
                     // A cached negative uses the same configured rows as a miss,
                     // but only a miss is pending discovery.
                     let pending = model_ref.is_some() && display.is_none();
-                    (Ok(display.flatten()), inactive, pending)
+                    (Ok(display.flatten()), inactive, pending, false)
                 }
             }
         };
@@ -294,6 +291,11 @@ impl super::AppServerHandle {
         // The plain-text view describes the same active session snapshot as JSON.
         summary.display_text =
             render_config_summary(&summary, config.agent_control.surface.as_str());
+        // A warm active catalog did not use a worker. Resetting the idle
+        // interval on every cache hit can keep unrelated workers resident.
+        if rearm_idle {
+            self.rearm_idle_worker_retirement().await;
+        }
         (summary, catalog_pending)
     }
 }

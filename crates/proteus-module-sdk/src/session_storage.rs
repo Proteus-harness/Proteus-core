@@ -45,7 +45,8 @@ pub trait SessionStorageModule: Send + Sync {
 }
 
 pub struct SessionStorageExport<T> {
-    binding: ProcessComponentExportInitialize,
+    module_id: String,
+    host_features: Vec<String>,
     storage: T,
 }
 
@@ -59,7 +60,13 @@ impl<T: SessionStorageModule> SessionStorageExport<T> {
                 "SessionStorageExport requires session_storage/{PROCESS_SESSION_STORAGE_CONTRACT_VERSION} select_one"
             );
         }
-        Ok(Self { binding, storage })
+        // The factory has already selected and configured the implementation.
+        // Do not retain its raw configuration for the lifetime of the worker.
+        Ok(Self {
+            module_id: binding.module_id,
+            host_features: binding.host_features,
+            storage,
+        })
     }
 
     fn negotiated(&self, feature: &str) -> bool {
@@ -80,7 +87,6 @@ impl<T: SessionStorageModule> SessionStorageExport<T> {
         };
         supported
             && self
-                .binding
                 .host_features
                 .iter()
                 .any(|offered| offered == feature)
@@ -90,10 +96,10 @@ impl<T: SessionStorageModule> SessionStorageExport<T> {
 impl<T: SessionStorageModule> Export for SessionStorageExport<T> {
     fn manifest(&self) -> ProcessComponentExportManifest {
         ProcessComponentExportManifest {
-            slot: self.binding.slot.clone(),
-            module_id: self.binding.module_id.clone(),
-            contract_version: self.binding.contract_version.clone(),
-            composition: self.binding.composition,
+            slot: "session_storage".into(),
+            module_id: self.module_id.clone(),
+            contract_version: PROCESS_SESSION_STORAGE_CONTRACT_VERSION.into(),
+            composition: ProcessModuleComposition::SelectOne,
             module_features: [
                 SESSION_STORAGE_DISPLAY_PROJECTION_FEATURE,
                 SESSION_STORAGE_DISPLAY_TAIL_FEATURE,

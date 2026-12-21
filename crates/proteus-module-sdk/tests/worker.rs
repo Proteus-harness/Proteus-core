@@ -53,9 +53,15 @@ impl ToolModule for Probe {
         host: &mut dyn ToolModuleHost,
     ) -> Result<ToolResult> {
         let output = match input.call.args["mode"].as_str().unwrap() {
+            "panic" => panic!("fixture-only plugin panic detail"),
             "error" => bail!("synthetic module failure"),
             "domain_error" => return Ok(ToolResult::error(input.call.id, "ordinary tool failure")),
             "callback" => host.conversation_snapshot_json()?,
+            "deadline_probe" => match host.invocation().and_then(|invocation| invocation.deadline()) {
+                Some(deadline) if std::time::Instant::now() >= deadline => "elapsed".into(),
+                Some(_) => "active".into(),
+                None => "absent".into(),
+            },
             "nested" => host.execute_tool_json(serde_json::to_string(&ToolCall::new(
                 "child-tool-call",
                 "probe",
@@ -177,6 +183,33 @@ impl Drop for Worker {
             }
         }
     }
+}
+
+fn invocation_deadline_probe(worker: &mut Worker, id: &str, budget: Option<u64>) -> Value {
+    let input = ProcessToolInvokeInput {
+        call: ToolCall::new(format!("tool-{id}"), "probe", json!({"mode":"deadline_probe"})),
+        cwd: std::env::current_dir().unwrap(),
+        attribution: ExecutionAttribution::detached(new_execution_id()),
+        skills: SkillRuntimeSettings::default(),
+    };
+    let mut frame = json!({"jsonrpc":"2.0", "id":id, "method":"invoke", "params":{
+        "export":{"slot":"tool", "module_id":"probe"},
+        "lineage":ProcessInvocationLineage::root(id), "params":input,
+    }});
+    if let Some(ms) = budget {
+        frame["params"]["budget_ms"] = json!(ms);
+    }
+    worker.send(frame);
+    worker.read()["result"]["result"]["output"].clone()
+}
+
+#[test]
+fn sdk_worker_compares_optional_invocation_window_without_changing_format() {
+    let mut worker = Worker::new();
+    worker.initialize();
+    assert_eq!(invocation_deadline_probe(&mut worker, "h:7:1", None), "absent");
+    assert_eq!(invocation_deadline_probe(&mut worker, "h:7:2", Some(0)), "elapsed");
+    assert_eq!(invocation_deadline_probe(&mut worker, "h:7:3", Some(5_000)), "active");
 }
 
 #[test]
@@ -303,6 +336,83 @@ fn module_error_is_terminal_but_does_not_destroy_component() {
     assert_eq!(worker.read()["result"]["result"]["ok"], true);
 }
 
+// Configured export order is intentionally not name order.
+struct CatalogProbe;
+
+impl ToolModule for CatalogProbe {
+    fn definitions(&self) -> Vec<ProcessToolDefinition> {
+        [("write_note", "body"), ("ReadNote", "path"), ("read_note", "name")]
+            .into_iter()
+            .map(|(name, field)| ProcessToolDefinition {
+                spec: ToolSpec::new(
+                    name,
+                    "SDK catalog fixture",
+                    json!({
+                        "type": "object",
+                        "required": [field],
+                        "properties": { (field): {"type": "string"} },
+                        "additionalProperties": false,
+                    }),
+                    ToolSafety::ReadOnly,
+                ),
+                model_visible: true,
+                user_command: None,
+            })
+            .collect()
+    }
+
+    fn invoke(
+        &self,
+        input: ProcessToolInvokeInput,
+        _: &mut dyn ToolModuleHost,
+    ) -> Result<ToolResult> {
+        Ok(ToolResult::ok(input.call.id, input.call.name))
+    }
+}
+
+#[test]
+fn catalog_lookup_uses_exact_name_and_schema_without_changing_list_order() {
+    let mut worker = Worker::with_factory(|binding| Ok(Box::new(ToolExport::new(binding, CatalogProbe)?)));
+    worker.initialize();
+    worker.send(json!({"jsonrpc":"2.0", "id":"h:7:1", "method":"list", "params":{
+        "export":{"slot":"tool","module_id":"probe"},
+        "lineage":ProcessInvocationLineage::root("h:7:1"), "params":null,
+    }}));
+    let list = worker.read();
+    let names = list["result"]["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["spec"]["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["write_note", "ReadNote", "read_note"]);
+    for (sequence, name, field, success) in [
+        (2, "read_note", "name", true),
+        (3, "ReadNote", "path", true),
+        (4, "read_note", "path", false),
+        (5, "read", "name", false),
+    ] {
+        let id = format!("h:7:{sequence}");
+        let input = ProcessToolInvokeInput {
+            call: ToolCall::new(format!("tool-{id}"), name, json!({ (field): "note" })),
+            cwd: std::env::current_dir().unwrap(),
+            attribution: ExecutionAttribution::detached(new_execution_id()),
+            skills: SkillRuntimeSettings::default(),
+        };
+        worker.send(json!({"jsonrpc":"2.0", "id":id, "method":"invoke", "params":{
+            "export":{"slot":"tool","module_id":"probe"}, "lineage":ProcessInvocationLineage::root(&id),
+            "params":input,
+        }}));
+        let response = worker.read();
+        assert_eq!(response["id"], id);
+        if success {
+            assert_eq!(response["result"]["result"]["output"], name);
+        } else {
+            assert_eq!(response["error"]["code"], -32000);
+        }
+    }
+}
+
 #[test]
 fn callback_has_invocation_identity_and_nested_dispatch_is_reentrant() {
     let mut worker = Worker::new();
@@ -333,6 +443,71 @@ fn callback_has_invocation_identity_and_nested_dispatch_is_reentrant() {
     assert_eq!(
         parent["result"]["result"]["output"],
         "{\"output\":\"child result\"}"
+    );
+}
+
+#[cfg(panic = "unwind")]
+#[test]
+fn plugin_panic_produces_a_terminal_error_and_disables_the_worker() {
+    let mut worker = Worker::with_factory(|binding| Ok(Box::new(ToolExport::new(binding, Probe)?)));
+    let mut sibling = binding();
+    sibling.module_id = "sibling".into();
+    worker.send(json!({
+        "jsonrpc": "2.0", "id": "h:7:0", "method": "initialize",
+        "params": ProcessComponentInitialize::new("sdk-test", [binding(), sibling]),
+    }));
+    assert_eq!(
+        worker.read()["result"]["exports"].as_array().unwrap().len(),
+        2
+    );
+
+    worker.invoke("h:7:1", "callback");
+    let callback = worker.read();
+    assert_eq!(callback["params"]["invocation_id"], "h:7:1");
+
+    worker.invoke("h:7:2", "panic");
+    let failed = worker.read();
+    assert_eq!(failed["id"], "h:7:2");
+    assert_eq!(failed["error"]["code"], -32000);
+    let message = failed["error"]["message"].as_str().unwrap();
+    assert!(message.contains("module invocation panicked"));
+    assert!(!message.contains("fixture-only plugin panic detail"));
+
+    worker.send(json!({
+        "jsonrpc": "2.0", "id": callback["id"], "result": {"messages": []},
+    }));
+    let pending = worker.read();
+    assert_eq!(pending["id"], "h:7:1");
+    assert_eq!(pending["error"]["code"], -32000);
+    assert_eq!(
+        pending["error"]["message"],
+        "component unavailable after a panic"
+    );
+
+    // This mode would visibly call the host if the failed worker ran it.
+    worker.invoke("h:7:3", "callback");
+    let next = worker.read();
+    assert_eq!(next["id"], "h:7:3");
+    assert_eq!(next["error"]["code"], -32000);
+    assert!(
+        next["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unavailable after a panic")
+    );
+
+    worker.send(json!({
+        "jsonrpc": "2.0", "id": "h:7:4", "method": "list", "params": {
+            "export": {"slot": "tool", "module_id": "sibling"},
+            "lineage": ProcessInvocationLineage::root("h:7:4"), "params": null,
+        },
+    }));
+    let sibling = worker.read();
+    assert_eq!(sibling["id"], "h:7:4");
+    assert_eq!(sibling["error"]["code"], -32000);
+    assert_eq!(
+        sibling["error"]["message"],
+        "component unavailable after a panic"
     );
 }
 

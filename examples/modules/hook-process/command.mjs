@@ -3,6 +3,9 @@ import { spawn } from "node:child_process";
 /** Run an existing JSON-stdin script; callers explicitly map its payload/decision. */
 export async function runCommand(command, args, input, ctx) {
   ctx.signal.throwIfAborted();
+  // A local serialization error must not launch a command.
+  const payload = `${JSON.stringify(input)}\n`;
+  ctx.signal.throwIfAborted();
   return new Promise((resolve, reject) => {
     const grouped = process.platform !== "win32";
     const child = spawn(command, args, {
@@ -34,7 +37,13 @@ export async function runCommand(command, args, input, ctx) {
     child.stdout.on("data", receive(stdout));
     child.stderr.on("data", receive(stderr));
     child.on("error", (error) => { failure = error; });
-    child.stdin.on("error", (error) => { failure ??= error; stop(); });
+    child.stdin.on("error", (error) => {
+      // A hook can decide without consuming its JSON input. Let its exit
+      // status and output decide the outcome, not an unused stdin pipe.
+      if (error.code === "EPIPE") return;
+      failure ??= error;
+      stop();
+    });
     // Descendants may retain stdout after the script exits; they belong to this invocation.
     child.on("exit", stop);
     child.on("close", (code, signal) => {
@@ -44,6 +53,6 @@ export async function runCommand(command, args, input, ctx) {
       if (signal) return reject(new Error(`command hook terminated by ${signal}`));
       resolve({ code, stdout: Buffer.concat(stdout).toString("utf8"), stderr: Buffer.concat(stderr).toString("utf8") });
     });
-    child.stdin.end(`${JSON.stringify(input)}\n`);
+    child.stdin.end(payload);
   });
 }

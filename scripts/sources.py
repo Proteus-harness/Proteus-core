@@ -1,4 +1,5 @@
 """Resolve separate source repositories for builds and process fixtures."""
+import errno
 import json
 import os
 from pathlib import Path
@@ -18,9 +19,40 @@ def _has_commit(path, revision):
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
 
-def _update_checkout(path, spec):
+def _ready_checkout(path, revision):
+    # An already clean, detached checkout needs no index write. Another
+    # build may be holding the index lock even when the sources are ready.
+    status = subprocess.run(
+        ["git", "--no-optional-locks", "status", "--porcelain=v2", "--branch",
+         "--untracked-files=no"],
+        cwd=path, capture_output=True,
+    )
+    expected = f"# branch.oid {revision}\n# branch.head (detached)\n".encode("ascii")
+    return status.returncode == 0 and status.stdout == expected
+
+
+def _require_managed_root(path):
+    if path.is_dir():
+        root = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=path, capture_output=True)
+        if root.returncode == 0 and root.stdout:
+            actual = Path(os.fsdecode(root.stdout.removesuffix(b"\n"))).resolve()
+            if actual == path.resolve():
+                return
+    raise SystemExit(f"Managed fixture source is not a repository root: {path}")
+
+
+def _missing_offline_source(path, spec):
+    raise SystemExit(
+        f"Offline source {path} does not contain pinned commit {spec['rev']}; "
+        f"prepare it online or set {spec['env']} to a local checkout"
+    )
+
+
+def _update_checkout(path, spec, *, offline=False):
     revision = spec["rev"]
     if not _has_commit(path, revision):
+        if offline:
+            _missing_offline_source(path, spec)
         try:
             subprocess.run(["git", "fetch", "origin", revision], cwd=path, check=True)
         except subprocess.CalledProcessError:
@@ -53,14 +85,20 @@ def _first_checkout(destination, spec):
             staged = Path(temporary) / "checkout"
             subprocess.run(["git", "clone", "--no-checkout", spec["url"], str(staged)], check=True)
             _update_checkout(staged, spec)
-        staged.rename(destination)
+        try:
+            staged.rename(destination)
+        except OSError as error:
+            if error.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                raise
+            # Another first checkout may have published the same pinned tree.
+            check_pin(destination, spec["rev"])
 
 
-def resolve(name):
-    return select_source(name)[0]
+def resolve(name, *, offline=False):
+    return select_source(name, offline=offline)[0]
 
 
-def select_source(name):
+def select_source(name, *, offline=False):
     """Choose one path, retaining the required revision for managed checkouts."""
     spec = json.loads((ROOT / "repositories.json").read_text())[name]
     override = os.environ.get(spec["env"])
@@ -73,10 +111,14 @@ def select_source(name):
     if (local / spec["marker"]).is_file():
         return local, None
     path = ROOT / "target/sources" / name
-    path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
-        _update_checkout(path, spec)
+        _require_managed_root(path)
+        if not _ready_checkout(path, spec["rev"]):
+            _update_checkout(path, spec, offline=offline)
     else:
+        if offline:
+            _missing_offline_source(path, spec)
+        path.parent.mkdir(parents=True, exist_ok=True)
         _first_checkout(path, spec)
     return path, spec["rev"]
 
@@ -85,6 +127,7 @@ def check_pin(path, revision):
     """Never mix managed checkouts or reset another build's changes mid-run."""
     if revision is None:
         return  # Explicit and sibling worktrees are development inputs.
+    _require_managed_root(path)
     current = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=path, text=True).strip()
     if current != revision or subprocess.run(
             ["git", "diff", "--quiet", "--no-ext-diff", "HEAD", "--"], cwd=path).returncode:

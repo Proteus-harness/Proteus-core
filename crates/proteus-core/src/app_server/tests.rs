@@ -43,6 +43,7 @@ async fn register_test_approval(
         events,
         test_approval_request(approval_id),
         responder,
+        Duration::ZERO,
     )
     .await;
 }
@@ -252,6 +253,89 @@ async fn approval_forwarder_keeps_request_when_no_client_can_receive_event() {
 
     assert_eq!(pending_approvals.lock().await.len(), 1);
     assert!(response_rx.try_recv().is_err());
+}
+
+async fn timed_approval_drops_projection_on_settlement(approve: bool) {
+    let (input, requests) = mpsc::channel(1);
+    let (events, mut stream) = super::events::test_event_channel(8);
+    let AppEventPublisher::Session(publisher) = &events else {
+        panic!("expected a session publisher");
+    };
+    let owner = Arc::downgrade(publisher);
+    let pending = PendingApprovalResponders::default();
+    let queue = Arc::downgrade(&pending);
+    approvals::spawn_approval_forwarder(
+        requests,
+        events.clone(),
+        pending.clone(),
+        Duration::from_secs(600),
+    );
+
+    let (responder, reply) = oneshot::channel();
+    input.send(PendingApproval {
+        request: ApprovalRequest::new(
+            ToolCall::new(new_call_id(), "write_file", serde_json::json!({})),
+            PathBuf::from("."),
+            "test approval",
+            None,
+        ),
+        responder,
+    })
+    .await
+    .unwrap();
+    let AppServerEvent::ApprovalRequested { request } =
+        tokio::time::timeout(Duration::from_secs(1), stream.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    else {
+        panic!("expected an approval request");
+    };
+    let id = request.approval_id;
+    if approve {
+        approvals::resolve_pending_approval(&pending, &events, &id, ApprovalResponse::approve())
+            .await
+            .unwrap();
+        assert!(reply.await.unwrap().approved);
+    } else {
+        drop(reply);
+    }
+    let settled = tokio::time::timeout(Duration::from_secs(1), stream.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        settled,
+        AppServerEvent::ApprovalResolved {
+            approval_id,
+            approved,
+        } if approval_id == id && approved == approve
+    ));
+    assert!(pending.lock().await.is_empty());
+
+    // Close the normal forwarding source and relinquish the session. A timer
+    // for a request already settled must not keep any projection or queue alive.
+    drop(input);
+    drop(stream);
+    drop(events);
+    drop(pending);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while owner.strong_count() != 0 || queue.strong_count() != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("settled approval must not retain session state until its deadline");
+}
+
+#[tokio::test]
+async fn timed_approval_releases_session_after_response() {
+    timed_approval_drops_projection_on_settlement(true).await;
+}
+
+#[tokio::test]
+async fn timed_approval_releases_session_when_requester_leaves() {
+    timed_approval_drops_projection_on_settlement(false).await;
 }
 
 #[tokio::test]

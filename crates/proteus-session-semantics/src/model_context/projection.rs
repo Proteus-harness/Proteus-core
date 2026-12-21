@@ -1,19 +1,70 @@
 //! Incremental context facts from committed journal records; no message payloads retained.
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use super::ModelContextState;
 use crate::{
     contracts::ModelContextObservation,
-    domain::{ExecutionId, ThreadId, TurnId},
+    domain::{ExchangeId, ExecutionId, ThreadId, TurnId},
     journal::{HistoryMutationKind, JournalEntry, JournalRecord, ModelResponseOutcome},
 };
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct ModelContextProjection {
     pub(super) context: ModelContextState,
-    root_executions: HashMap<TurnId, (ThreadId, ExecutionId)>,
+    root_executions: HashMap<TurnId, RootExecution>,
     before_latest_turn: Option<(TurnId, Vec<ModelContextObservation>)>,
     omit_turn_snapshots: bool,
+}
+
+// Serialize the same (thread, execution) pair as earlier fold checkpoints.
+// Requests restored from a checkpoint have no tracked owner and retain their
+// conservative cleanup when the last known root settles.
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct RootExecution(ThreadId, ExecutionId, #[serde(skip)] PendingExchanges);
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum PendingExchanges {
+    #[default]
+    Empty,
+    One(ExchangeId),
+    // Keep usual sequential requests inline; allocate only when they overlap.
+    Many(Box<HashSet<ExchangeId>>),
+}
+
+impl PendingExchanges {
+    fn insert(&mut self, exchange: ExchangeId) {
+        match self {
+            Self::Empty => *self = Self::One(exchange),
+            Self::One(previous) if *previous != exchange => {
+                *self = Self::Many(Box::new(HashSet::from([*previous, exchange])));
+            }
+            Self::One(_) => {}
+            Self::Many(pending) => {
+                pending.insert(exchange);
+            }
+        }
+    }
+
+    fn remove(&mut self, exchange: ExchangeId) {
+        match self {
+            Self::One(id) if *id == exchange => *self = Self::Empty,
+            Self::Many(pending) => {
+                pending.remove(&exchange);
+                if pending.len() <= 1 {
+                    *self = pending.iter().next().copied().map_or(Self::Empty, Self::One);
+                }
+            }
+            Self::Empty | Self::One(_) => {}
+        }
+    }
+
+    fn retire(self, mut retire: impl FnMut(ExchangeId)) {
+        match self {
+            Self::Empty => {}
+            Self::One(exchange) => retire(exchange),
+            Self::Many(pending) => pending.into_iter().for_each(retire),
+        }
+    }
 }
 
 impl ModelContextProjection {
@@ -52,14 +103,16 @@ impl ModelContextProjection {
             .map(|(_, observations)| observations.clone())
     }
 
-    /// Model requests and their outcomes must belong to the same root turn lineage.
-    fn is_root_exchange(&self, record: &JournalRecord) -> bool {
-        let (Some(turn), Some(thread), Some(execution)) =
-            (record.turn_id, record.thread_id, record.execution_id)
-        else {
-            return false;
-        };
-        self.root_executions.get(&turn) == Some(&(thread, execution))
+    /// Model requests and outcomes must belong to the same root turn lineage.
+    fn pending_root(&mut self, record: &JournalRecord) -> Option<&mut PendingExchanges> {
+        let (turn, thread, execution) = (record.turn_id?, record.thread_id?, record.execution_id?);
+        let root = self.root_executions.get_mut(&turn)?;
+        (root.0 == thread && root.1 == execution).then_some(&mut root.2)
+    }
+
+    #[cfg(test)]
+    fn is_root_exchange(&mut self, record: &JournalRecord) -> bool {
+        self.pending_root(record).is_some()
     }
 
     /// Called only after journal validation and durable commit, or during replay.
@@ -69,12 +122,25 @@ impl ModelContextProjection {
                 if !self.omit_turn_snapshots
                     && let Some(turn) = record.turn_id
                 {
-                    self.before_latest_turn = Some((turn, self.context.snapshot()));
+                    let observations = &self.context.observations;
+                    if let Some((previous_turn, previous)) = self
+                        .before_latest_turn
+                        .as_mut()
+                        .filter(|(_, previous)| previous.capacity() == observations.len())
+                    {
+                        // A new turn supersedes the previous snapshot. Reuse
+                        // its storage only when this doesn't retain spare space.
+                        previous.clone_from(observations);
+                        *previous_turn = turn;
+                    } else {
+                        self.before_latest_turn = Some((turn, self.context.snapshot()));
+                    }
                 }
                 if let (Some(turn), Some(thread), Some(execution)) =
                     (record.turn_id, record.thread_id, record.execution_id)
                 {
-                    self.root_executions.insert(turn, (thread, execution));
+                    self.root_executions
+                        .insert(turn, RootExecution(thread, execution, PendingExchanges::Empty));
                 }
             }
             JournalEntry::TurnSettled(_) if record.execution_id.is_none() => {
@@ -84,14 +150,15 @@ impl ModelContextProjection {
                     && let Entry::Occupied(root) = self.root_executions.entry(turn)
                     && root.get().0 == thread
                 {
-                    root.remove();
-                    // Concurrent roots can still receive responses. Legacy
-                    // checkpoints may also retain older roots, so wait for
-                    // proof that no root can finish a pending exchange.
+                    root.remove().2.retire(|exchange| {
+                        self.context.requests.remove(&exchange);
+                    });
+                    // Unknown owners in old checkpoints must wait for all
+                    // known roots. Live tracked owners retire individually.
+                    const REUSE_LIMIT: usize = 64;
                     if self.root_executions.is_empty() {
                         // Reuse small tables between turns. A burst of
                         // cancellations must not pin their peak capacity.
-                        const REUSE_LIMIT: usize = 64;
                         if self.context.requests.capacity() > REUSE_LIMIT {
                             self.context.requests = HashMap::new();
                         } else {
@@ -100,6 +167,10 @@ impl ModelContextProjection {
                         if self.root_executions.capacity() > REUSE_LIMIT {
                             self.root_executions = HashMap::new();
                         }
+                    } else if self.context.requests.capacity() > REUSE_LIMIT
+                        && self.context.requests.len() <= self.context.requests.capacity() / 4
+                    {
+                        self.context.requests.shrink_to(REUSE_LIMIT / 2);
                     }
                 }
             }
@@ -116,26 +187,38 @@ impl ModelContextProjection {
                     }
                 } else if mutation.mutation == HistoryMutationKind::Replace {
                     self.context = ModelContextState::default();
+                    for root in self.root_executions.values_mut() {
+                        root.2 = PendingExchanges::Empty;
+                    }
                 }
             }
-            JournalEntry::ModelRequestRecorded(request) if self.is_root_exchange(record) => {
-                self.context
-                    .request(request.exchange_id, request.origin, &request.request);
+            JournalEntry::ModelRequestRecorded(request) => {
+                if let Some(pending) = self.pending_root(record) {
+                    pending.insert(request.exchange_id);
+                    self.context
+                        .request(request.exchange_id, request.origin, &request.request);
+                }
             }
-            JournalEntry::ModelRequestSummaryRecorded(request) if self.is_root_exchange(record) => {
-                self.context.request_limits(
-                    request.exchange_id,
-                    request.origin,
-                    request.limits.max_input_tokens,
-                );
+            JournalEntry::ModelRequestSummaryRecorded(request) => {
+                if let Some(pending) = self.pending_root(record) {
+                    pending.insert(request.exchange_id);
+                    self.context.request_limits(
+                        request.exchange_id,
+                        request.origin,
+                        request.limits.max_input_tokens,
+                    );
+                }
             }
-            JournalEntry::ModelResponseRecorded(response) if self.is_root_exchange(record) => {
-                match &response.outcome {
-                    ModelResponseOutcome::Response { response: model } => {
-                        self.context.response(response.exchange_id, model);
-                    }
-                    ModelResponseOutcome::Error { failure } => {
-                        self.context.failure(response.exchange_id, failure);
+            JournalEntry::ModelResponseRecorded(response) => {
+                if let Some(pending) = self.pending_root(record) {
+                    pending.remove(response.exchange_id);
+                    match &response.outcome {
+                        ModelResponseOutcome::Response { response: model } => {
+                            self.context.response(response.exchange_id, model);
+                        }
+                        ModelResponseOutcome::Error { failure } => {
+                            self.context.failure(response.exchange_id, failure);
+                        }
                     }
                 }
             }
@@ -266,6 +349,48 @@ mod tests {
     }
 
     #[test]
+    fn step_selection_matches_full_scan_with_duplicates_and_references() {
+        use crate::{
+            contracts::{HISTORY_REF_KEY, ModelStepUsage, ModelSteps},
+            model_standard::{CanonicalMessage, MessageRole},
+        };
+
+        let first = CanonicalMessage::text(MessageRole::Assistant, "first");
+        let second = CanonicalMessage::text(MessageRole::Assistant, "second");
+        let tool = CanonicalMessage::text(MessageRole::Tool, "result");
+        let mut reference = second.clone();
+        reference.metadata = serde_json::json!({ (HISTORY_REF_KEY): "ref" });
+        let mut reference_result = tool.clone();
+        reference_result.metadata = serde_json::json!({ (HISTORY_REF_KEY): "ref" });
+        let rows = [
+            reference, tool.clone(), first.clone(), tool.clone(), first.clone(), tool.clone(),
+            second.clone(), reference_result, second.clone(), tool.clone(), first.clone(), tool,
+        ];
+        let steps = ModelSteps::from([
+            (first.id, ModelStepUsage { input: 100, cached: None }),
+            (second.id, ModelStepUsage { input: 200, cached: Some(99) }),
+        ]);
+        let mut context = ModelContextState::default();
+        context.restore_steps(Some(steps.clone()));
+
+        for end in 0..=rows.len() {
+            let full: ModelSteps = rows[..end]
+                .windows(2)
+                .filter(|pair| {
+                    pair[0].role == MessageRole::Assistant
+                        && pair[1].role == MessageRole::Tool
+                        && pair.iter().all(|row| row.metadata.get(HISTORY_REF_KEY).is_none())
+                })
+                .filter_map(|pair| steps.get(&pair[0].id).map(|usage| (pair[0].id, *usage)))
+                .collect();
+            assert_eq!(context.steps_for(&rows[..end]), Some(full));
+        }
+        assert_eq!(context.steps_for(&rows), Some(steps));
+        context.restore_steps(None);
+        assert_eq!(context.steps_for(&rows), None);
+    }
+
+    #[test]
     fn only_the_matching_root_can_retire_a_turn() {
         let mut projection = ModelContextProjection::current_only();
         let root = opened(new_turn_id());
@@ -393,6 +518,121 @@ mod tests {
     }
 
     #[test]
+    fn canceled_roots_release_their_pending_requests_while_another_is_live() {
+        use crate::{
+            JournalValidationState,
+            contracts::{ModelCallOrigin, OperationOwner},
+            domain::{ModelRef, new_exchange_id},
+            journal::{ModelRequestRecorded, ModelRequestSummaryRecorded, ModelResponseRecorded},
+            model_standard::{CanonicalModelRequest, ModelFailure, ModelFailureKind},
+        };
+
+        let survivor = opened(new_turn_id());
+        let survivor_request = new_exchange_id();
+        let mut projection = ModelContextProjection::default();
+        let mut validation = JournalValidationState::default();
+        let mut sequence = 1;
+        let mut apply = |projection: &mut ModelContextProjection, mut row: JournalRecord| {
+            row.record_id = new_record_id();
+            row.session_id = survivor.session_id;
+            row.session_seq = sequence;
+            validation
+                .apply_sequenced(survivor.session_id, &row, &mut sequence)
+                .unwrap();
+            projection.apply(&row);
+        };
+        let request = |root: &JournalRecord, exchange_id, summarized| {
+            let mut request = CanonicalModelRequest::new(ModelRef::new("fixture", "model"), vec![]);
+            request.limits.max_input_tokens = Some(250);
+            let entry = if summarized {
+                let encoded_request_bytes = serde_json::to_vec(&request).unwrap().len();
+                JournalEntry::ModelRequestSummaryRecorded(ModelRequestSummaryRecorded {
+                    exchange_id,
+                    origin: ModelCallOrigin::Direct,
+                    owner: OperationOwner::Workflow,
+                    model: request.model,
+                    operation: request.operation,
+                    limits: request.limits,
+                    reasoning: request.reasoning,
+                    message_count: request.messages.len(),
+                    tool_count: request.tools.len(),
+                    encoded_request_bytes,
+                })
+            } else {
+                JournalEntry::ModelRequestRecorded(ModelRequestRecorded {
+                    exchange_id,
+                    origin: ModelCallOrigin::Direct,
+                    owner: OperationOwner::Workflow,
+                    request,
+                })
+            };
+            JournalRecord {
+                entry,
+                ..root.clone()
+            }
+        };
+        apply(&mut projection, survivor.clone());
+        apply(
+            &mut projection,
+            request(&survivor, survivor_request, true),
+        );
+
+        for _ in 0..12 {
+            let root = opened(new_turn_id());
+            apply(&mut projection, root.clone());
+            for index in 0..128 {
+                apply(
+                    &mut projection,
+                    request(&root, new_exchange_id(), index % 2 == 0),
+                );
+            }
+            let mut end = settled(&root);
+            let JournalEntry::TurnSettled(settlement) = &mut end.entry else {
+                unreachable!();
+            };
+            settlement.status = TurnSettlementStatus::Canceled;
+            apply(&mut projection, end);
+        }
+
+        let retained = projection.context.requests.len();
+        let capacity = projection.context.requests.capacity();
+        let wire = serde_json::to_value(&projection).unwrap();
+        assert_eq!(
+            wire["root_executions"][survivor.turn_id.unwrap().to_string()],
+            serde_json::json!([
+                survivor.thread_id.unwrap(),
+                survivor.execution_id.unwrap()
+            ])
+        );
+        // Restoring the original checkpoint shape retains a live exchange
+        // even though its in-memory retirement index is not persisted.
+        let mut restored: ModelContextProjection = serde_json::from_value(wire).unwrap();
+        let response = JournalRecord {
+            entry: JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
+                exchange_id: survivor_request,
+                outcome: ModelResponseOutcome::Error {
+                    failure: ModelFailure::new(ModelFailureKind::ContextWindowExceeded, "full"),
+                },
+            }),
+            ..survivor.clone()
+        };
+        apply(&mut projection, response.clone());
+        restored.apply(&response);
+        assert_eq!(
+            projection.snapshot(),
+            [ModelContextObservation::ContextWindowExceeded {
+                max_input_tokens: 250
+            }]
+        );
+        assert_eq!(projection.snapshot(), restored.snapshot());
+        apply(&mut projection, settled(&survivor));
+        assert!(projection.context.requests.is_empty());
+        eprintln!("after canceled roots: pending={retained} capacity={capacity}");
+        assert_eq!(retained, 1);
+        assert!(capacity <= 64);
+    }
+
+    #[test]
     fn completed_batches_release_large_pending_tables() {
         use crate::{contracts::ModelCallOrigin, domain::new_exchange_id};
 
@@ -442,6 +682,62 @@ mod tests {
                 serde_json::to_vec(&expected).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn turn_snapshot_reuses_only_a_matching_buffer_and_stays_detached() {
+        let mut projection = ModelContextProjection::default();
+        let usage = |last_tokens| ModelContextObservation::Usage {
+            total_tokens: u64::from(last_tokens),
+            last_tokens,
+        };
+        projection
+            .context
+            .reset_observations(vec![ModelContextObservation::HistoryCompacted, usage(10)]);
+        let first = opened(new_turn_id());
+        projection.apply(&first);
+        let first_snapshot = projection.before_turn(first.turn_id.unwrap()).unwrap();
+        let original = projection.before_latest_turn.as_ref().unwrap().1.as_ptr();
+        *projection.context.observations.last_mut().unwrap() = usage(20);
+        assert_eq!(
+            projection.before_turn(first.turn_id.unwrap()).unwrap(),
+            first_snapshot
+        );
+        projection.apply(&settled(&first));
+
+        let second = opened(new_turn_id());
+        projection.apply(&second);
+        let (_, saved) = projection.before_latest_turn.as_ref().unwrap();
+        assert_eq!(saved.as_ptr(), original);
+        assert_eq!(
+            saved.as_slice(),
+            &[ModelContextObservation::HistoryCompacted, usage(20)]
+        );
+        assert_eq!(projection.before_turn(first.turn_id.unwrap()), None);
+        projection.apply(&settled(&second));
+
+        projection.context.compacted();
+        let third = opened(new_turn_id());
+        projection.apply(&third);
+        let (_, grown) = projection.before_latest_turn.as_ref().unwrap();
+        assert_eq!(grown.as_slice(), projection.context.observations.as_slice());
+        assert_eq!(grown.capacity(), 3);
+        projection.apply(&settled(&third));
+
+        projection.context.reset_observations(vec![usage(5)]);
+        let fourth = opened(new_turn_id());
+        projection.apply(&fourth);
+        let (_, shrunk) = projection.before_latest_turn.as_ref().unwrap();
+        assert_eq!(shrunk.as_slice(), &[usage(5)]);
+        assert_eq!(shrunk.capacity(), 1);
+
+        let encoded = serde_json::to_vec(&projection).unwrap();
+        let reopened: ModelContextProjection = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(reopened.snapshot(), projection.snapshot());
+        assert_eq!(
+            reopened.before_turn(fourth.turn_id.unwrap()),
+            Some(vec![usage(5)])
+        );
     }
 
     #[test]

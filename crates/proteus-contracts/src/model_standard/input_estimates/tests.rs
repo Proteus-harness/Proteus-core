@@ -240,3 +240,112 @@ fn borrowed_input_estimate_preserves_empty_and_invalid_requests() {
         assert_eq!(borrow_error, expected.validate().unwrap_err());
     }
 }
+
+#[test]
+fn sparse_hint_retention_only_indexes_requested_checkpoints() {
+    let history = CanonicalMessage::new(
+        MessageRole::Assistant,
+        (0..24_000)
+            .map(|_| ContentPart::Opaque {
+                format: "fixture/checkpoint".into(),
+                data: Value::Null,
+            })
+            .collect(),
+    );
+    let first = history.parts[0].part_id;
+    let early = history.parts[1].part_id;
+    let last = history.parts.last().unwrap().part_id;
+    let missing = crate::domain::new_part_id();
+    let mut text = CanonicalMessage::text(MessageRole::User, "not a checkpoint");
+    // Also mention a valid checkpoint identity in a plaintext row.
+    text.parts[0].part_id = first;
+    let other_text = CanonicalMessage::text(MessageRole::User, "also not opaque");
+    let text_only = other_text.parts[0].part_id;
+    let messages = [text, other_text, history];
+    let hint = |part_id, tokens| ModelPartTokenEstimate { part_id, tokens };
+    let applicable = [hint(last, 31), hint(first, 0), hint(last, 97)];
+    let measurements = [
+        (
+            "partial",
+            vec![
+                applicable[0].clone(),
+                hint(missing, 1),
+                applicable[1].clone(),
+                hint(text_only, 10),
+                applicable[2].clone(),
+            ],
+            applicable.to_vec(),
+        ),
+        (
+            "all early",
+            vec![hint(early, 45), hint(first, 0)],
+            vec![hint(early, 45), hint(first, 0)],
+        ),
+    ]
+    .map(|(name, parts, expected)| {
+        let mut estimates = ModelInputEstimate { parts };
+        let ((), allocation) = crate::test_alloc::measure(|| estimates.retain_for(&messages));
+        assert_eq!(estimates.parts, expected);
+        eprintln!(
+            "{name}: {} requested bytes in {} calls",
+            allocation.bytes, allocation.calls
+        );
+        allocation.bytes
+    });
+    assert!(measurements.iter().all(|&bytes| bytes < 4096));
+}
+
+#[test]
+fn retention_matches_membership_for_short_and_long_histories() {
+    let opaque = [
+        request().parts.remove(0),
+        request().parts.remove(0),
+        request().parts.remove(0),
+    ];
+    let mut plain = CanonicalMessage::text(MessageRole::User, "not a checkpoint");
+    plain.parts[0].part_id = opaque[0].part_id;
+    let members = [
+        opaque[0].clone(),
+        opaque[1].clone(),
+        opaque[2].clone(),
+        plain.parts[0].clone(),
+    ];
+
+    for length in 0..=4 {
+        for mut combination in 0..members.len().pow(length) {
+            let mut history = CanonicalMessage::text(MessageRole::Assistant, "checkpoint");
+            history.parts = (0..length)
+                .map(|_| {
+                    let part = members[combination % members.len()].clone();
+                    combination /= members.len();
+                    part
+                })
+                .collect();
+            let mut estimates = ModelInputEstimate {
+                parts: vec![
+                    ModelPartTokenEstimate {
+                        part_id: opaque[1].part_id,
+                        tokens: 31,
+                    },
+                    ModelPartTokenEstimate {
+                        part_id: opaque[0].part_id,
+                        tokens: 0,
+                    },
+                ],
+            };
+            let expected: Vec<_> = estimates
+                .parts
+                .iter()
+                .filter(|hint| {
+                    history.parts.iter().any(|part| {
+                        part.part_id == hint.part_id
+                            && matches!(part.payload, ContentPart::Opaque { .. })
+                    })
+                })
+                .cloned()
+                .collect();
+            estimates.retain_for(&[history]);
+            assert_eq!(estimates.parts, expected);
+        }
+    }
+}

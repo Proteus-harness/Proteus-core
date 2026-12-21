@@ -100,6 +100,7 @@ pub(crate) async fn read(
     _: Option<Arc<Generation>>,
     _: Option<&Path>,
     _: ExecutionId,
+    _: impl Send + 'static,
 ) -> Result<Option<ExecutionResult>, OperationError> {
     Err(OperationError::Disabled)
 }
@@ -202,7 +203,7 @@ mod unix {
                 });
                 return Ok(completed(id, receipt));
             }
-            match store.read_result(Some(digest.clone())).await? {
+            match store.read_result(Some(digest.clone()), ()).await? {
                 ExecutionLogRead::InputConflict {} => Err(OperationError::Conflict),
                 ExecutionLogRead::Unconfirmed {} => {
                     Ok(ExecutionResult::Pending { execution_id: id })
@@ -223,6 +224,7 @@ mod unix {
         generation: Option<Arc<Generation>>,
         config_path: Option<&Path>,
         id: ExecutionId,
+        admission_guard: impl Send + 'static,
     ) -> Result<Option<ExecutionResult>, OperationError> {
         let generation = generation.ok_or(OperationError::Disabled)?;
         let settings = &generation.settings;
@@ -240,15 +242,17 @@ mod unix {
             .map_err(|_| anyhow::anyhow!("standalone submission lock poisoned"))?
             .gate(store.event_root.clone());
         let _submission = gate.lock_owned().await;
-        Ok(Some(match store.read_result(None).await? {
-            ExecutionLogRead::InputConflict {} => {
-                return Err(OperationError::Unavailable(anyhow::anyhow!(
-                    "unexpected input conflict"
-                )));
-            }
-            ExecutionLogRead::Unconfirmed {} => ExecutionResult::Pending { execution_id: id },
-            ExecutionLogRead::VerifiedAccepted { receipt } => completed(id, receipt),
-        }))
+        Ok(Some(
+            match store.read_result(None, admission_guard).await? {
+                ExecutionLogRead::InputConflict {} => {
+                    return Err(OperationError::Unavailable(anyhow::anyhow!(
+                        "unexpected input conflict"
+                    )));
+                }
+                ExecutionLogRead::Unconfirmed {} => ExecutionResult::Pending { execution_id: id },
+                ExecutionLogRead::VerifiedAccepted { receipt } => completed(id, receipt),
+            },
+        ))
     }
 
     fn completed(id: ExecutionId, receipt: RecordStoreReceipt) -> ExecutionResult {

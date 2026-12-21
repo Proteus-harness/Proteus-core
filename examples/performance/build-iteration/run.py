@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Measure cached Cargo builds and one repeatable source edit; never clean target."""
 import argparse
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import signal
+import stat
 import statistics
 import subprocess
+import tempfile
 import time
 import tomllib
 
@@ -64,6 +68,45 @@ def build(command, project, output, name):
     return result
 
 
+@contextmanager
+def staged_source(source, content):
+    """Prepare a complete replacement without touching the live source."""
+    with tempfile.TemporaryDirectory(prefix=".proteus-build-edit-", dir=source.parent) as directory:
+        staged = Path(directory) / source.name
+        with staged.open("wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fchmod(stream.fileno(), stat.S_IMODE(source.stat().st_mode))
+            os.fsync(stream.fileno())
+        yield staged
+
+
+def save_report(path, report):
+    """Publish a complete report without truncating the previous checkpoint."""
+    with tempfile.TemporaryDirectory(prefix=".proteus-build-report-", dir=path.parent) as directory:
+        staged = Path(directory) / path.name
+        with staged.open("w", encoding="utf-8") as stream:
+            stream.write(json.dumps(report, indent=2) + '\n')
+            stream.flush()
+            if path.exists():
+                os.fchmod(stream.fileno(), stat.S_IMODE(path.stat().st_mode))
+        os.replace(staged, path)
+
+
+@contextmanager
+def checkout_lock(project):
+    """Lock a stable directory inode, not the source that is replaced."""
+    fd = os.open(project, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError(f"another build benchmark is using {project}") from error
+        yield
+    finally:
+        os.close(fd)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--project', type=Path, required=True)
@@ -82,6 +125,11 @@ def main():
     relative = source.relative_to(project)
     if args.jobs < 1 or args.repeats < 1 or not args.old or args.old == args.new:
         parser.error('jobs/repeats must be positive; old must be nonempty and differ from new')
+    with checkout_lock(project):
+        run_benchmark(args, parser, project, output, source, relative)
+
+
+def run_benchmark(args, parser, project, output, source, relative):
     if output.exists():
         parser.error(f'output already exists: {output}')
     command_output(['git', 'ls-files', '--error-unmatch', '--', str(relative)], project)
@@ -116,7 +164,7 @@ def main():
     output.mkdir(parents=True)
     (output / 'source.original').write_bytes(original)
     def save():
-        (output / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
+        save_report(output / 'report.json', report)
     save()
     try:
         report['phases'].append(build(command, project, output, 'warmup'))
@@ -124,16 +172,22 @@ def main():
             if source.read_bytes() != original:
                 raise RuntimeError('source changed externally before repeat; refusing to overwrite')
             report['phases'].append(build(command, project, output, f'{repeat}-noop'))
-            if source.read_bytes() != original:
-                raise RuntimeError('source changed externally during noop; refusing to overwrite')
-            source.write_bytes(edited)
-            try:
-                report['phases'].append(build(command, project, output, f'{repeat}-edit'))
-            finally:
-                if source.read_bytes() != edited:
-                    raise RuntimeError('edited source changed externally; refusing to overwrite')
-                source.write_bytes(original)
-                report['source_restored_sha256'] = sha(source.read_bytes())
+            # Reserve the restoration bytes while the live source is still
+            # intact; a build can exhaust the filesystem before returning.
+            with staged_source(source, original) as restore, staged_source(source, edited) as candidate:
+                try:
+                    if source.read_bytes() != original:
+                        raise RuntimeError('source changed externally during noop; refusing to overwrite')
+                    os.replace(candidate, source)
+                    report['phases'].append(build(command, project, output, f'{repeat}-edit'))
+                finally:
+                    # A successfully consumed candidate means the edit was
+                    # published, even if a signal arrived just after rename.
+                    if not candidate.exists():
+                        if source.read_bytes() != edited:
+                            raise RuntimeError('edited source changed externally; refusing to overwrite')
+                        os.replace(restore, source)
+                        report['source_restored_sha256'] = sha(source.read_bytes())
             report['phases'].append(build(command, project, output, f'{repeat}-restore'))
             save()
         report['summary'] = {}

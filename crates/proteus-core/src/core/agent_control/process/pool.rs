@@ -187,8 +187,8 @@ impl ProcessPool {
         })
     }
 
-    /// Leases a same-parent/same-role/same-cwd idle process for a fresh task or spawns a
-    /// new one. Reserved and leased children are never considered.
+    /// Reuses the least recently used same-parent/same-role/same-cwd idle
+    /// process for a fresh task. Reserved and leased children are never considered.
     pub(super) fn lease_fresh(
         &mut self,
         binary: &Path,
@@ -199,25 +199,32 @@ impl ProcessPool {
         child_depth_budget: u64,
     ) -> Result<PooledChild> {
         let cwd_key = canonical_cwd(cwd);
+        let mut oldest: Option<(usize, u64)> = None;
         let mut index = 0;
         while index < self.idle.len() {
-            if !self.idle[index].child.child.is_alive() {
+            let entry = &mut self.idle[index];
+            if !entry.child.child.is_alive() {
                 let dead = self.idle.swap_remove(index).child;
                 self.purge_process(dead.id);
                 continue;
             }
-            if self.idle[index].child.parent_session_id == parent_session_id
-                && self.idle[index].child.role == role_name
-                && self.idle[index].child.cwd == cwd_key
+            if entry.child.parent_session_id == parent_session_id
+                && entry.child.role == role_name
+                && entry.child.cwd == cwd_key
+                && oldest.is_none_or(|(_, last_used)| entry.last_used < last_used)
             {
-                let child = self.idle.swap_remove(index).child;
-                // Fresh leasing forfeits the previous history before ClearHistory
-                // or a concurrent follow-up can observe its old resume binding.
-                self.purge_process(child.id);
-                self.leased.insert(child.id);
-                return Ok(child);
+                // Removing a later dead entry only swaps in the unvisited tail.
+                oldest = Some((index, entry.last_used));
             }
             index += 1;
+        }
+        if let Some((index, _)) = oldest {
+            let child = self.idle.swap_remove(index).child;
+            // Fresh leasing forfeits the previous history before NewSession
+            // or a concurrent follow-up can observe its old resume binding.
+            self.purge_process(child.id);
+            self.leased.insert(child.id);
+            return Ok(child);
         }
 
         let id = self.next_process_id;
@@ -295,7 +302,27 @@ impl ProcessPool {
         self.purge_process(child.id);
     }
 
-    fn push_idle(&mut self, child: PooledChild, evicted: &mut Vec<PooledChild>) {
+    fn push_idle(&mut self, mut child: PooledChild, evicted: &mut Vec<PooledChild>) {
+        // A peer may have exited while reserved, or after its turn completed
+        // but before taking the pool lock. Do not advertise it as resumable.
+        if self.max_idle_processes == 0 || !child.child.is_alive() {
+            self.purge_process(child.id);
+            evicted.push(child);
+            return;
+        }
+        if self.idle.len() >= self.max_idle_processes {
+            // Reclaim unusable peers before applying LRU to live history.
+            // Avoid probing every idle peer while there is spare capacity.
+            let first_removed = evicted.len();
+            evicted.extend(
+                self.idle
+                    .extract_if(.., |entry| !entry.child.child.is_alive())
+                    .map(|entry| entry.child),
+            );
+            for dead in &evicted[first_removed..] {
+                self.purge_process(dead.id);
+            }
+        }
         self.clock = self.clock.saturating_add(1);
         self.idle.push(IdleChild {
             child,
@@ -343,4 +370,122 @@ fn canonical_cwd(cwd: &Path) -> PathBuf {
 
 fn unknown_task_id() -> anyhow::Error {
     anyhow!("unknown task_id (expired or from another session)")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(id: u64, session_id: SessionId, cwd: &Path) -> PooledChild {
+        PooledChild {
+            id,
+            child: ChildProcess::test_fixture(),
+            cwd: cwd.to_path_buf(),
+            parent_session_id: session_id,
+            role: "helper".to_owned(),
+            used: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn full_idle_pool_reclaims_exited_peer_before_evicting_live_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().canonicalize().unwrap();
+        let session_id = crate::domain::new_session_id();
+        let mut pool = ProcessPool::new(2);
+        let retained = HistoryRetention::new();
+        let exited = HistoryRetention::new();
+        for (id, task, history) in [(1, "first", &retained), (2, "second", &exited)] {
+            let outcome = pool.release(
+                fixture(id, session_id, &cwd),
+                true,
+                session_id,
+                task.into(),
+                history.clone(),
+            );
+            assert!(outcome.retained);
+            assert!(outcome.evicted.is_empty());
+        }
+        pool.idle[1].child.child.kill().await;
+        let newest = HistoryRetention::new();
+        let outcome = pool.release(
+            fixture(3, session_id, &cwd),
+            true,
+            session_id,
+            "third".into(),
+            newest.clone(),
+        );
+
+        assert_eq!(
+            outcome
+                .evicted
+                .iter()
+                .map(|child| child.id)
+                .collect::<Vec<_>>(),
+            vec![2],
+            "the exited newer peer cannot displace the live LRU peer"
+        );
+        assert!(outcome.retained && newest.is_retained());
+        assert!(retained.is_retained());
+        assert!(!exited.is_retained());
+        let reservation = pool
+            .reserve_resume("first", session_id, "helper", &cwd)
+            .unwrap();
+        assert_eq!(reservation.process_id, 1);
+    }
+
+    #[tokio::test]
+    async fn rollback_does_not_retain_an_exited_reserved_peer() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().canonicalize().unwrap();
+        let session_id = crate::domain::new_session_id();
+        let mut pool = ProcessPool::new(1);
+        let stale = HistoryRetention::new();
+        assert!(
+            pool.release(
+                fixture(1, session_id, &cwd),
+                true,
+                session_id,
+                "stale".into(),
+                stale.clone()
+            )
+            .retained
+        );
+        let reservation = pool
+            .reserve_resume("stale", session_id, "helper", &cwd)
+            .unwrap();
+        pool.reserved.get_mut(&1).unwrap().child.child.kill().await;
+
+        let healthy = HistoryRetention::new();
+        assert!(
+            pool.release(
+                fixture(2, session_id, &cwd),
+                true,
+                session_id,
+                "healthy".into(),
+                healthy.clone()
+            )
+            .retained
+        );
+        let outcome = pool.cancel_reservation(&reservation).unwrap();
+
+        assert!(
+            !outcome.retained,
+            "rollback cannot advertise a child that exited while reserved"
+        );
+        assert_eq!(
+            outcome
+                .evicted
+                .iter()
+                .map(|child| child.id)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert!(!stale.is_retained());
+        assert!(healthy.is_retained());
+        assert!(
+            pool.reserve_resume("healthy", session_id, "helper", &cwd)
+                .is_ok()
+        );
+    }
 }

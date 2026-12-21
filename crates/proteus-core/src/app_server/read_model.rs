@@ -375,17 +375,21 @@ pub(super) fn refresh_in_background(
     restore: crate::core::DisplayRestore,
     ready: tokio::sync::watch::Sender<Option<StartupDisplayResult>>,
 ) {
-    let server = server.clone();
     let Some(baseline) = server.events.completed_history_identity() else {
         return;
     };
+    let owner = std::sync::Arc::downgrade(&server.inner);
+    let runtime = server.runtime.clone();
+    let stop = server.profile_stop.clone();
     tokio::spawn(async move {
         let result: anyhow::Result<Option<SourceFingerprint>> = async {
-            let Some(store) = server.runtime.session_store().cloned() else {
+            if stop.is_cancelled() || owner.strong_count() == 0 {
+                return Ok(None);
+            }
+            let Some(store) = runtime.session_store().cloned() else {
                 return Ok(None);
             };
-            let Some(display) = server
-                .runtime
+            let display = runtime
                 .refresh_cached_resume(restore, |store, base, page| {
                     store.resume_appended_view(
                         base,
@@ -393,10 +397,14 @@ pub(super) fn refresh_in_background(
                         super::transcript::journal_transcript_append_committed,
                     )
                 })
-                .await?
-            else {
+                .await;
+            drop(runtime);
+            let Some(display) = display? else {
                 return Ok(None);
             };
+            if stop.is_cancelled() || owner.strong_count() == 0 {
+                return Ok(None);
+            }
             let (transcript, source, receipt) = tokio::task::spawn_blocking(move || {
                 use crate::core::RefreshedDisplay;
                 let source = match &display {
@@ -433,6 +441,15 @@ pub(super) fn refresh_in_background(
                 ))
             })
             .await??;
+            let Some(server) = owner.upgrade() else {
+                return Ok(None);
+            };
+            // Only publication needs a live app owner. The run lock orders
+            // this short step against close_runs, never against disk I/O.
+            let _runs = server.runs.lock().await;
+            if stop.is_cancelled() {
+                return Ok(None);
+            }
             server
                 .events
                 .refresh_startup_history(&baseline, transcript, source.as_deref())?;
@@ -445,10 +462,15 @@ pub(super) fn refresh_in_background(
                 .map(Clone::clone)
                 .map_err(|error| format!("{error:#}").into()),
         ));
-        if let Err(error) = result {
-            let message = format!("Не удалось обновить сохранённую историю: {error:#}");
-            eprintln!("warning: {message}");
-            let _ = server.events.send(AppServerEvent::Error { message });
+        if let Err(error) = result
+            && let Some(server) = owner.upgrade()
+        {
+            let _runs = server.runs.lock().await;
+            if !stop.is_cancelled() {
+                let message = format!("Не удалось обновить сохранённую историю: {error:#}");
+                eprintln!("warning: {message}");
+                let _ = server.events.send(AppServerEvent::Error { message });
+            }
         }
     });
 }

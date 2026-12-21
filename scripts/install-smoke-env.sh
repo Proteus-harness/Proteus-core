@@ -9,7 +9,11 @@ cleanup() {
     *) echo "Unexpected canary directory: ${canary_root}" >&2 ;;
   esac
 }
-trap cleanup EXIT HUP INT TERM
+# A signal must stop the test, not just clean up and let it continue.
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Named-profile lookup must succeed beside the inherited override, otherwise
 # the old smoke exits at doctor before reaching the unsafe init operation.

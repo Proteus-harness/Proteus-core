@@ -208,8 +208,8 @@ async fn session_summaries_join_durable_activity_and_scope_drafts() {
     )
     .await
     .unwrap();
-    state.remember_server(draft.clone()).await;
-    state.remember_server(foreign.clone()).await;
+    state.remember_server(draft.clone()).await.unwrap();
+    state.remember_server(foreign.clone()).await.unwrap();
     assert!(!draft.session_dir_path().unwrap().exists());
     let _ = draft.events.send(AppServerEvent::UserMessageSubmitted {
         text: input,

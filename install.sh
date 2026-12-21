@@ -4,12 +4,23 @@ set -eu
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 bin_dir="${PROTEUS_BIN_DIR:-${HOME}/.local/bin}"
 bin_path="${bin_dir}/proteus"
+module_path="${bin_dir}/proteus-model-pack-module"
 proteus_home="${PROTEUS_HOME:-${HOME}/.proteus}"
 releases_dir="${proteus_home}/releases"
 current_release="${proteus_home}/current"
 config_home="${PROTEUS_CONFIG_HOME:-${HOME}/.config/Proteus-harness}"
 configs_dir="${config_home}/configs"
 build_target="${CARGO_TARGET_DIR:-${project_dir}/target}"
+
+require_launcher_slots() {
+  for target in "${bin_path}" "${module_path}"; do
+    if [ -d "${target}" ]; then
+      printf 'Cannot install launcher over directory: %s\n' "${target}" >&2
+      exit 1
+    fi
+  done
+}
+require_launcher_slots
 
 # The shipped model and behavior profiles include pinned Node workers.
 for runtime_command in node npm; do
@@ -21,7 +32,7 @@ done
 
 # Preflight and delivery visit the same inputs. Decide ownership again at
 # delivery time so a profile added during the build is not replaced.
-visit_stock_inputs() {
+visit_stock_profiles() {
   # Named profiles are user-owned once installed. Keep an explicit list:
   # not every TOML file in this checkout belongs to the CLI installation.
   for profile in config.toml codex.config.toml codex-task.config.toml \
@@ -31,7 +42,9 @@ visit_stock_inputs() {
       "$1" "${project_dir}/configs/${profile}" "${configs_dir}/${profile}"
     fi
   done
+}
 
+visit_managed_assets() {
   # Managed assets are refreshed unless source and destination are the same file.
   for asset in fixtures/restricted.toml \
       fragments/openai-chatgpt.toml fragments/opencode-go.toml \
@@ -47,10 +60,12 @@ visit_stock_inputs() {
       "$1" "${source_path}" "${dest_path}"
     fi
   done
+}
 
+visit_stock_skill() {
   # Optional presentation skill; preserve a user's own version with the same name.
   if [ ! -e "${proteus_home}/skills/interactive-response" ]; then
-    "$2" "${project_dir}/configs/skills/interactive-response" "${proteus_home}/skills/"
+    "$1" "${project_dir}/configs/skills/interactive-response" "${proteus_home}/skills/"
   fi
 }
 
@@ -68,35 +83,48 @@ require_stock_skill() {
   fi
 }
 
-visit_stock_inputs require_stock_file require_stock_skill
+visit_stock_profiles require_stock_file
+visit_managed_assets require_stock_file
+visit_stock_skill require_stock_skill
 
 # Use the binary Cargo actually emitted, including a configured build triple.
 host_binary=$(python3 "${project_dir}/scripts/build_module.py" \
   --host --profile release --target-dir "${build_target}")
 build_target=$(CDPATH= cd -- "${build_target}" && pwd)
 
-mkdir -p "${bin_dir}"
-bin_tmp="${bin_path}.tmp.$$"
-module_tmp="${bin_dir}/proteus-model-pack-module.tmp.$$"
+mkdir -p "${bin_dir}" "${releases_dir}"
 release_id=$(date -u +%Y%m%dT%H%M%SZ)-$$
-release_tmp="${releases_dir}/.${release_id}.tmp"
 release_dir="${releases_dir}/${release_id}"
-current_tmp="${proteus_home}/.current.$$"
+release_guard="${releases_dir}/.${release_id}.lock"
+# PID and wall-clock time are not unique across installers sharing a home.
+if ! mkdir "${release_guard}"; then
+  printf 'Cannot reserve runtime generation: %s\n' "${release_id}" >&2
+  exit 1
+fi
+if [ -e "${release_dir}" ] || [ -L "${release_dir}" ]; then
+  rmdir "${release_guard}"
+  printf 'Runtime generation already exists: %s\n' "${release_dir}" >&2
+  exit 1
+fi
+release_tmp="${release_guard}/.${release_id}.tmp"
+bin_tmp="${bin_path}.tmp.${release_id}"
+module_tmp="${module_path}.tmp.${release_id}"
+current_tmp="${proteus_home}/.current.${release_id}"
+release_installed=0
 release_published=0
 remove_staged_paths() {
   rm -f "${bin_tmp}" "${module_tmp}" "${current_tmp}"
-  rm -rf "${release_tmp}"
+  rm -rf "${release_guard}"
 }
-remove_staged_paths
 
 cleanup_install() {
   status=$?
   trap - EXIT HUP INT TERM
   set +e
-  remove_staged_paths
-  if [ "${release_published}" -eq 0 ]; then
+  if [ "${release_installed}" -eq 1 ] && [ "${release_published}" -eq 0 ]; then
     rm -rf "${release_dir}"
   fi
+  remove_staged_paths
   exit "${status}"
 }
 
@@ -124,7 +152,11 @@ if [ -L "${_proteus_release}" ] &&
     *[!0123456789TZ-]*) ;;
     ????????T??????Z-?*)
       if [ "${_proteus_dir%/*}" -ef "${proteus_home}/releases" ]; then
-        _proteus_release="${proteus_home}/releases/${_proteus_dir##*/}"
+        # Worker commands may run after Core changes to a workspace directory.
+        case "${proteus_home}" in
+          /*) _proteus_release="${proteus_home}/releases/${_proteus_dir##*/}" ;;
+          *) _proteus_release="${_proteus_dir}" ;;
+        esac
       fi ;;
   esac
 fi
@@ -142,14 +174,84 @@ CARGO_TARGET_DIR="${build_target}" python3 "${project_dir}/scripts/build_module.
   --profile release --bundle "${release_tmp}" --node-runtimes
 chmod 755 "${release_tmp}/proteus"
 
-mkdir -p "${releases_dir}"
-mv "${release_tmp}" "${release_dir}"
+copy_stock_profile() (
+  stage=$(mktemp -d "${2%/*}/.proteus-profile.XXXXXX")
+  trap 'rm -rf "${stage}"' 0
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  cp "$1" "${stage}/profile"
+  # Publish complete bytes only if the name is still free. When this file
+  # system cannot make a hard link, fail rather than falling back to overwrite.
+  python3 -I -S -c '
+import os, sys
+try:
+    os.link(sys.argv[1], sys.argv[2])
+except FileExistsError:
+    pass
+' "${stage}/profile" "$2"
+)
+# If publishing a new default profile fails, do not switch the runtime.
+mkdir -p "${configs_dir}"
+visit_stock_profiles copy_stock_profile
+
+copy_managed_file() (
+  # Preserve the existing behavior for a user-linked regular file.
+  if [ -L "$2" ] && [ -f "$2" ]; then
+    cp "$1" "$2"
+    exit
+  fi
+  if { [ -e "$2" ] || [ -L "$2" ]; } && [ ! -f "$2" ]; then
+    printf 'Cannot install managed config over non-file: %s\n' "$2" >&2
+    exit 1
+  fi
+  stage=$(mktemp -d "${2%/*}/.proteus-asset.XXXXXX")
+  trap 'rm -rf "${stage}"' 0
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  # Preserve the existing write permission check and file mode.
+  if [ -f "$2" ]; then
+    if [ ! -w "$2" ]; then
+      printf 'Cannot write managed config: %s\n' "$2" >&2
+      exit 1
+    fi
+    cp -p "$2" "${stage}/asset"
+  fi
+  cp "$1" "${stage}/asset"
+  python3 -I -S -c '
+import os, sys
+source, target = sys.argv[1:]
+if os.path.islink(target) or (os.path.lexists(target) and not os.path.isfile(target)):
+    raise SystemExit(f"Managed config destination changed during installation: {target}")
+os.replace(source, target)
+' "${stage}/asset" "$2"
+)
+# Check again before touching managed files after the potentially long build.
+require_launcher_slots
+# A failed required asset copy must not select the newly staged runtime.
+mkdir -p "${configs_dir}/fragments" "${configs_dir}/prompts" "${configs_dir}/fixtures"
+visit_managed_assets copy_managed_file
+
+require_launcher_slots
+
+# Both renames must record ownership before running an interrupt trap.
+# Rename the release to its exact destination and never nest it in another.
+trap '' HUP INT TERM
+python3 -I -S -c '
+import os, sys
+source, target = sys.argv[1:]
+try:
+    if os.path.lexists(target):
+        raise FileExistsError("runtime generation already exists")
+    os.rename(source, target)
+except OSError as error:
+    raise SystemExit(f"Cannot publish runtime generation {target}: {error}")
+' "${release_tmp}" "${release_dir}"
+release_installed=1
 ln -s "releases/${release_id}" "${current_tmp}"
 
 # Rename the link itself, even if another first install just published current.
-# Do not run a signal trap in the single command/builtin window between the
-# atomic rename and the state bit used by cleanup_install.
-trap '' HUP INT TERM
 python3 -I -S -c '
 import os, sys
 try:
@@ -162,15 +264,25 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-mv "${bin_tmp}" "${bin_path}"
-mv "${module_tmp}" "${bin_dir}/proteus-model-pack-module"
+# Unlike mv, replace addresses the destination itself, not a child of a directory.
+python3 -I -S -c '
+import os, sys
+for source, target in zip(sys.argv[1::2], sys.argv[2::2]):
+    try:
+        if os.path.isdir(target):
+            raise IsADirectoryError("launcher destination is a directory")
+        os.replace(source, target)
+    except OSError as error:
+        raise SystemExit(f"Cannot install launcher {target}: {error}")
+' "${bin_tmp}" "${bin_path}" "${module_tmp}" "${module_path}"
 rm -f "${bin_dir}/proteus-reference-worker" "${bin_dir}/proteus-reference-module"
 
 trap - EXIT HUP INT TERM
+rmdir "${release_guard}"
 
-mkdir -p "${configs_dir}/fragments" "${configs_dir}/prompts" "${configs_dir}/fixtures" "${proteus_home}/skills"
+mkdir -p "${proteus_home}/skills"
 copy_stock_skill() { cp -R "$@"; }
-visit_stock_inputs cp copy_stock_skill
+visit_stock_skill copy_stock_skill
 
 echo "Installed: ${bin_path}"
 echo "Snapshot:  ${release_dir}"

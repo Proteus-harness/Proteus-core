@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -95,15 +96,30 @@ def arguments(name, schema, params):
 
 
 def helper_call(helper, session, command, args, state_home):
-    env = None if state_home is None else {**os.environ, "XDG_STATE_HOME": str(state_home)}
-    process = subprocess.run(
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    if state_home is not None:
+        env["XDG_STATE_HOME"] = str(state_home)
+    process = subprocess.Popen(
         [sys.executable, "-B", str(helper), command, session, *args],
-        capture_output=True, text=True, timeout=12, check=False, env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", env=env,
     )
+    try:
+        stdout, stderr = process.communicate(timeout=12)
+    except BaseException:
+        # Settle only this synchronous helper, never a session/app it may own.
+        process.kill()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+    finally:
+        process.stdout.close()
+        process.stderr.close()
     if process.returncode:
-        detail = (process.stdout.strip() or process.stderr.strip())[:512]
+        detail = (stdout.strip() or stderr.strip())[:512]
         raise ValueError(f"background-gui {command} failed: {detail}")
-    return json.loads(process.stdout)
+    return json.loads(stdout)
 
 
 def text(value):
@@ -121,6 +137,8 @@ def call_tool(helper, fixed_session, state_home, name, schema, params):
     with tempfile.TemporaryDirectory(prefix="proteus-bgui-") as directory:
         path = Path(directory) / "capture.png"
         result = helper_call(helper, session, command, [*args, "--path", str(path)], state_home)
+        if not isinstance(result, dict):
+            raise ValueError("background-gui did not return screenshot metadata")
         with path.open("rb") as file:
             png = file.read(MAX_PNG_BYTES + 1)
         if len(png) > MAX_PNG_BYTES:
@@ -181,6 +199,9 @@ def main():
         if not re.fullmatch(SESSION_PATTERN, session):
             cli.error("Set PROTEUS_BACKGROUND_GUI_SESSION to the private ID returned by bgui.py start")
     tools = tools_for_state_home(args.state_home)
+    # MCP and the Python helper both speak UTF-8 independently of the session locale.
+    sys.stdin.reconfigure(encoding="utf-8", errors="strict")
+    sys.stdout.reconfigure(encoding="utf-8", errors="strict")
     for line in sys.stdin:
         try:
             response = dispatch(json.loads(line), args.helper, session, args.state_home, tools)
@@ -190,5 +211,20 @@ def main():
             print(json.dumps(response, ensure_ascii=False, separators=(",", ":")), flush=True)
 
 
+class _Terminated(BaseException):
+    pass
+
+
+def _terminate(_signum, _frame):
+    raise _Terminated
+
+
 if __name__ == "__main__":
-    main()
+    # Unwind the active helper wait so it can terminate and reap its child.
+    # Then preserve the process's ordinary SIGTERM exit status.
+    signal.signal(signal.SIGTERM, _terminate)
+    try:
+        main()
+    except _Terminated:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.raise_signal(signal.SIGTERM)

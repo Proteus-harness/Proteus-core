@@ -185,6 +185,7 @@ struct SessionState {
     run_lock: Arc<Mutex<()>>,
     session_started: Mutex<bool>,
     history: ResidentHistory,
+    cold_history_read: Arc<Mutex<()>>,
     pages: residency::SessionPages,
     history_resident: Arc<std::sync::atomic::AtomicBool>,
     writer_retirement_pending: std::sync::atomic::AtomicBool,
@@ -220,6 +221,7 @@ impl SessionState {
             history_resident: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             writer_retirement_pending: Default::default(),
             history: Arc::new(Mutex::new(Arc::new(history))),
+            cold_history_read: Default::default(),
             pages,
             history_revision: Default::default(),
             history_turn: Default::default(),
@@ -493,26 +495,19 @@ impl AgentRuntime {
     }
 
     pub async fn history(&self) -> Result<Vec<CanonicalMessage>> {
-        let history = self.session.history.lock().await;
-        if self
-            .session
-            .history_resident
-            .load(std::sync::atomic::Ordering::SeqCst)
+        let admission = match conversation::history_read(
+            &self.session.history,
+            &self.session.history_resident,
+            &self.session.cold_history_read,
+        )
+        .await
         {
-            return Ok(history.to_vec());
-        }
-        let store = self
-            .session
-            .session_store
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("nonresident history has no session store"))?;
-        // A history-only read need not wait for the writer's revision lock.
-        tokio::task::spawn_blocking(move || {
-            store
-                .conversation_snapshot()
-                .map(|snapshot| snapshot.messages)
-        })
-        .await?
+            conversation::HistoryRead::Resident(history) => return Ok(history.to_vec()),
+            conversation::HistoryRead::Cold(admission) => admission,
+        };
+        conversation::read_pinned_conversation(self.session.session_store.clone(), admission)
+            .await
+            .map(|snapshot| snapshot.messages)
     }
 
     pub fn session_storage(&self) -> Option<super::StorageService> {

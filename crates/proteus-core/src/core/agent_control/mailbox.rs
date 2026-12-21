@@ -13,7 +13,7 @@ use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, Notify};
 
 use crate::contracts::AgentControlMessage;
 
-const MAX_MAILBOX_MESSAGES: usize = 32;
+pub(super) const MAX_MAILBOX_MESSAGES: usize = 32;
 const MAX_MAILBOX_BYTES: usize = 64_000;
 
 #[derive(Default)]
@@ -54,9 +54,17 @@ impl ChildMailbox {
         Ok(queued)
     }
 
-    pub(super) fn drain(&self) -> Result<Vec<AgentControlMessage>> {
+    pub(super) fn drain_up_to(&self, limit: usize) -> Result<Vec<AgentControlMessage>> {
         let mut state = self.lock()?;
-        Ok(drain_locked(&mut state))
+        if limit >= state.messages.len() {
+            return Ok(drain_locked(&mut state));
+        }
+        let messages: Vec<_> = state.messages.drain(..limit).collect();
+        state.queued_bytes -= messages
+            .iter()
+            .map(|message| message.content.len())
+            .sum::<usize>();
+        Ok(messages)
     }
 
     pub(super) async fn notified(&self) {
@@ -159,6 +167,27 @@ mod tests {
         assert!(
             mailbox.enqueue(message("one-byte-over-cap")).is_err(),
             "aggregate byte cap must apply before the count cap"
+        );
+    }
+
+    #[test]
+    fn partial_delivery_releases_only_drained_bytes() {
+        let mailbox = ChildMailbox::default();
+        let contents = ["a", "b", "c", "d"].map(|letter| letter.repeat(MAX_AGENT_MESSAGE_BYTES));
+        for content in &contents {
+            mailbox.enqueue(message(content.clone())).unwrap();
+        }
+        let first = mailbox.drain_up_to(1).unwrap();
+        assert_eq!(first[0].content, contents[0]);
+        let replacement = "z".repeat(MAX_AGENT_MESSAGE_BYTES);
+        mailbox.enqueue(message(replacement.clone())).unwrap();
+        assert!(mailbox.enqueue(message("still full")).is_err());
+        let rest = mailbox.drain_or_close().unwrap();
+        assert_eq!(
+            rest.into_iter()
+                .map(|message| message.content)
+                .collect::<Vec<_>>(),
+            [&contents[1..], &[replacement]].concat(),
         );
     }
 

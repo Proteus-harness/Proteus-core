@@ -1,6 +1,61 @@
 use super::*;
 use serde_json::json;
 
+#[test]
+fn legacy_full_delta_shares_only_the_entire_unchanged_row_table() -> Result<()> {
+    let export = ProcessComponentExportRef::new("workflow", "fixture");
+    let original = json!({
+        "history": [
+            {"id": "1", "text": "Привет"},
+            {"id": "2", "text": "answer"},
+            {"id": "3", "text": "follow-up"},
+        ]
+    });
+    let mut seed = original.clone();
+    let sender = Base::send(None, "h:4:1", &export, "run", &mut seed).unwrap();
+    let receiver = Base::receive(None, "h:4:1", &export, "run", &mut seed)?.unwrap();
+    assert_eq!(seed, original);
+
+    let mut unchanged = original.clone();
+    let sent = Base::send(Some(&sender), "h:4:2", &export, "run", &mut unchanged).unwrap();
+    assert_eq!(
+        unchanged,
+        json!({"history": {"history_base": "h:4:1", "spans": [[0,0,3]], "added": []}})
+    );
+    let wire = serde_json::to_vec(&unchanged)?;
+    let mut unchanged = serde_json::from_slice(&wire)?;
+    let received =
+        Base::receive(Some(&receiver), "h:4:2", &export, "run", &mut unchanged)?.unwrap();
+    assert_eq!(unchanged, original);
+    assert!(sender.owns("h:4:1") && sent.owns("h:4:2"));
+    assert!(receiver.owns("h:4:1") && received.owns("h:4:2"));
+    assert!(Arc::ptr_eq(&sender.messages, &sent.messages));
+    assert!(Arc::ptr_eq(&receiver.messages, &received.messages));
+
+    // A strict prefix can be entirely matching without covering the old base.
+    // A changed row with the same public id is also a different cache table.
+    let mut shortened = original.clone();
+    shortened["history"].as_array_mut().unwrap().pop();
+    let mut changed = original.clone();
+    changed["history"][1]["text"] = json!("updated answer");
+    for (id, expected) in [("h:4:3", shortened), ("h:4:4", changed)] {
+        let mut params = expected.clone();
+        let next_sender = Base::send(Some(&sent), id, &export, "run", &mut params).unwrap();
+        let next_receiver =
+            Base::receive(Some(&received), id, &export, "run", &mut params)?.unwrap();
+        assert_eq!(params, expected);
+        assert!(!Arc::ptr_eq(&sent.messages, &next_sender.messages));
+        assert!(!Arc::ptr_eq(&received.messages, &next_receiver.messages));
+        assert!(Arc::ptr_eq(&sent.messages[0], &next_sender.messages[0]));
+        assert!(Arc::ptr_eq(
+            &received.messages[0],
+            &next_receiver.messages[0]
+        ));
+        assert_eq!(sent.messages[1]["text"], "answer");
+    }
+    Ok(())
+}
+
 #[cfg(feature = "host")]
 #[test]
 fn history_ref_handshake_requires_chunks_and_exact_echo_from_this_connection() -> Result<()> {

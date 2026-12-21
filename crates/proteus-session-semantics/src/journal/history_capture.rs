@@ -8,7 +8,7 @@ use anyhow::{Result, ensure};
 use crate::{
     contracts::WorkflowToolResultBinding,
     domain::{ToolCall, ToolResult},
-    model_standard::{CanonicalMessage, ContentPart},
+    model_standard::CanonicalMessage,
 };
 
 /// An explicitly declared ordered result suffix. Completion order may differ
@@ -106,23 +106,25 @@ impl HistoryCapture {
                     .is_some_and(|existing| *existing == binding),
                 "checkpoint discarded a committed tool result"
             );
-            let result = message
-                .parts
-                .iter()
-                .find_map(|part| match &part.payload {
-                    ContentPart::ToolResult { result } => Some(result),
-                    _ => None,
+            binding
+                .with_message_result(message, |result| -> Result<()> {
+                    // Preserve equality to the result previously cloned for
+                    // this check, including any non-reflexive result fields.
+                    ensure!(
+                        PartialEq::eq(result, result),
+                        "checkpoint result suffix was changed"
+                    );
+                    if result.call_id == binding.call_id {
+                        // The exact committed row already has the right
+                        // reserved identities and payload; share its page.
+                        next.record_message_at(&mut history, &result.call_id, |_| message.clone())?;
+                    } else {
+                        // Preserve ordinary lookup for a mismatched raw call ID.
+                        next.record(&mut history, result)?;
+                    }
+                    Ok(())
                 })
-                .ok_or_else(|| anyhow::anyhow!("checkpoint result suffix was changed"))?;
-            let prepared = binding.message(result.clone());
-            ensure!(&prepared == message, "checkpoint result suffix was changed");
-            if result.call_id == binding.call_id {
-                next.record_message_at(&mut history, &result.call_id, |_| prepared)?;
-            } else {
-                // Preserve the ordinary lookup for a mismatched raw call ID.
-                drop(prepared);
-                next.record(&mut history, result)?;
-            }
+                .ok_or_else(|| anyhow::anyhow!("checkpoint result suffix was changed"))??;
         }
         Ok((next, history))
     }

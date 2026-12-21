@@ -15,6 +15,24 @@ use serde_json::Value;
 
 use crate::{Framing, ProcessLifecycle, ProcessWake, compact_size::compact_json_len};
 
+#[cfg(test)]
+mod dispatch_layout_tests {
+    use super::FrameDispatch;
+
+    #[test]
+    fn cloned_dispatch_handle_keeps_only_one_shared_dispatch_record() {
+        // The handle owns one dispatch Arc and links to the writer status,
+        // lifecycle and wake signal. The per-frame state need not be a fifth.
+        let bytes = size_of::<FrameDispatch>();
+        eprintln!("frame dispatch handle: {bytes} bytes");
+        assert_eq!(
+            bytes,
+            4 * size_of::<usize>(),
+            "dispatch keeps a separate state pointer"
+        );
+    }
+}
+
 /// Default number of data frames that may wait for the dedicated stdin writer.
 pub const DEFAULT_MAX_QUEUED_WRITES: usize = 256;
 /// Default reserved capacity for protocol control frames.
@@ -102,12 +120,30 @@ impl Error for SendFrameError {}
 
 #[derive(Clone, Debug, Default)]
 struct WriterStatus {
-    failure: Arc<Mutex<Option<SendFrameError>>>,
+    inner: Arc<WriterStatusState>,
+}
+
+#[derive(Debug, Default)]
+struct WriterStatusState {
+    failure: Mutex<Option<SendFrameError>>,
+    finished: AtomicBool,
+}
+
+struct WriterThreadExit<'a> {
+    status: &'a WriterStatus,
+    wake: &'a ProcessWake,
+}
+
+impl Drop for WriterThreadExit<'_> {
+    fn drop(&mut self) {
+        self.status.inner.finished.store(true, Ordering::Release);
+        self.wake.notify();
+    }
 }
 
 impl WriterStatus {
     fn fail(&self, reason: impl Into<String>) -> SendFrameError {
-        let mut failure = self.failure.lock().expect("writer status mutex poisoned");
+        let mut failure = self.inner.failure.lock().expect("writer status mutex poisoned");
         if failure.is_none() {
             *failure = Some(SendFrameError::WriterStopped {
                 reason: reason.into(),
@@ -119,7 +155,7 @@ impl WriterStatus {
     }
 
     fn failure(&self) -> SendFrameError {
-        self.failure
+        self.inner.failure
             .lock()
             .expect("writer status mutex poisoned")
             .clone()
@@ -129,7 +165,7 @@ impl WriterStatus {
     }
 
     fn failure_if_any(&self) -> Option<SendFrameError> {
-        self.failure
+        self.inner.failure
             .lock()
             .expect("writer status mutex poisoned")
             .clone()
@@ -156,8 +192,10 @@ const DISPATCH_WRITING: u8 = 1;
 const DISPATCH_WRITTEN: u8 = 2;
 const DISPATCH_CANCELED: u8 = 3;
 const DISPATCH_FAILED: u8 = 4;
+const DISPATCH_DISCARDED: u8 = 5;
 
 struct DispatchCompletion {
+    state: AtomicU8,
     result: Mutex<Option<std::result::Result<(), SendFrameError>>>,
     // Admission may be canceled behind a blocked pipe. Release both the
     // payload (including any temporary file) and its byte permit immediately.
@@ -167,6 +205,7 @@ struct DispatchCompletion {
 impl fmt::Debug for DispatchCompletion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DispatchCompletion")
+            .field("state", &self.state)
             .field("result", &self.result)
             .finish_non_exhaustive()
     }
@@ -179,7 +218,6 @@ impl fmt::Debug for DispatchCompletion {
 /// without sending a control frame for work the child never observed.
 #[derive(Clone, Debug)]
 pub struct FrameDispatch {
-    state: Arc<AtomicU8>,
     completion: Arc<DispatchCompletion>,
     status: WriterStatus,
     lifecycle: ProcessLifecycle,
@@ -195,8 +233,8 @@ impl FrameDispatch {
         permit: WriterPermit,
     ) -> Self {
         Self {
-            state: Arc::new(AtomicU8::new(DISPATCH_QUEUED)),
             completion: Arc::new(DispatchCompletion {
+                state: AtomicU8::new(DISPATCH_QUEUED),
                 result: Mutex::new(None),
                 queued: Mutex::new(Some((frames, permit))),
             }),
@@ -208,11 +246,16 @@ impl FrameDispatch {
 
     /// Withdraws a frame that has not reached the writer yet.
     pub fn cancel_before_write(&self) -> bool {
+        self.finish_unclaimed(DISPATCH_CANCELED, || SendFrameError::CanceledBeforeWrite)
+    }
+
+    fn finish_unclaimed(&self, terminal: u8, error: impl FnOnce() -> SendFrameError) -> bool {
         if self
+            .completion
             .state
             .compare_exchange(
                 DISPATCH_QUEUED,
-                DISPATCH_CANCELED,
+                terminal,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
@@ -221,19 +264,19 @@ impl FrameDispatch {
             return false;
         }
         self.completion.queued.lock().unwrap().take();
-        self.complete(Err(SendFrameError::CanceledBeforeWrite));
+        self.complete(Err(error()));
         true
     }
 
     pub fn is_written(&self) -> bool {
-        self.state.load(Ordering::Acquire) == DISPATCH_WRITTEN
+        self.completion.state.load(Ordering::Acquire) == DISPATCH_WRITTEN
     }
 
     /// Returns true once the writer has claimed the frame. A later control
     /// frame cannot overtake it after this point.
     pub fn is_started(&self) -> bool {
         matches!(
-            self.state.load(Ordering::Acquire),
+            self.completion.state.load(Ordering::Acquire),
             DISPATCH_WRITING | DISPATCH_WRITTEN | DISPATCH_FAILED
         )
     }
@@ -260,20 +303,20 @@ impl FrameDispatch {
         let started = Instant::now();
         loop {
             let observed = self.wake.revision();
-            if let Some(result) = self
-                .completion
-                .result
-                .lock()
-                .expect("frame dispatch mutex poisoned")
-                .clone()
-            {
+            if let Some(result) = self.completed_result() {
                 return Some(result);
             }
             if let Some(reason) = self.lifecycle.stopped_reason() {
-                return Some(Err(self.status.fail(reason)));
-            }
-            if let Some(failure) = self.status.failure_if_any() {
-                return Some(Err(failure));
+                if !self.claimed_before_clean_exit() {
+                    return Some(
+                        self.completed_result()
+                            .unwrap_or_else(|| Err(self.status.fail(reason))),
+                    );
+                }
+            } else if let Some(failure) = self.status.failure_if_any()
+                && !self.claimed_before_clean_exit()
+            {
+                return Some(self.completed_result().unwrap_or(Err(failure)));
             }
             let remaining = match timeout {
                 Some(timeout) => Some(timeout.checked_sub(started.elapsed())?),
@@ -283,8 +326,27 @@ impl FrameDispatch {
         }
     }
 
+    fn completed_result(&self) -> Option<std::result::Result<(), SendFrameError>> {
+        self.completion
+            .result
+            .lock()
+            .expect("frame dispatch mutex poisoned")
+            .clone()
+    }
+
+    fn claimed_before_clean_exit(&self) -> bool {
+        // Unix cleanup closes the process group's pipe owners. A clean exit
+        // can still precede publication of the claimed write's real result;
+        // in that case only the writer knows whether that write succeeded.
+        cfg!(unix)
+            && self.is_started()
+            && !self.status.inner.finished.load(Ordering::Acquire)
+            && matches!(self.lifecycle.try_exit(), Ok(Some(exit)) if exit.success())
+    }
+
     fn begin_write(&self) -> bool {
-        self.state
+        self.completion
+            .state
             .compare_exchange(
                 DISPATCH_QUEUED,
                 DISPATCH_WRITING,
@@ -295,7 +357,7 @@ impl FrameDispatch {
     }
 
     fn finish(&self, result: std::result::Result<(), SendFrameError>) {
-        self.state.store(
+        self.completion.state.store(
             if result.is_ok() {
                 DISPATCH_WRITTEN
             } else {
@@ -627,6 +689,10 @@ where
         control_budget,
     };
     let thread = thread::spawn(move || {
+        let _on_exit = WriterThreadExit {
+            status: &status,
+            wake: &wake,
+        };
         loop {
             // Snapshot before every wait predicate, including shutdown. A stop
             // notification between checking the flag and reading the revision
@@ -649,7 +715,7 @@ where
             if !dispatch.begin_write() {
                 continue;
             }
-            let (frames, _permit) = dispatch
+            let (frames, permit) = dispatch
                 .completion
                 .queued
                 .lock()
@@ -657,11 +723,14 @@ where
                 .take()
                 .expect("claimed frame");
             if stopping.load(Ordering::Acquire) {
+                drop((frames, permit));
                 dispatch.finish(Err(status.fail("process transport stopped")));
                 break;
             }
             let result = match frames {
-                Frames::Single(value) => framing.write_frame(&mut stdin, &value),
+                Frames::Single(value) => {
+                    framing.write_frame_with_capacity_hint(&mut stdin, &value, permit.bytes)
+                }
                 Frames::Batch(values) => values
                     .into_iter()
                     .try_for_each(|value| framing.write_frame(&mut stdin, &value)),
@@ -669,6 +738,9 @@ where
                     write_json_lines(&mut stdin, file, bytes, limits.max_frame_bytes)
                 }
             };
+            // Once IO has finished, return the full lane credit before
+            // publishing completion; that caller can immediately enqueue again.
+            drop(permit);
             match result {
                 Ok(()) => dispatch.finish(Ok(())),
                 Err(error) => {
@@ -683,10 +755,8 @@ where
         let failure = status.fail("child stdin writer stopped");
         wake.notify();
         for dispatch in control_commands.try_iter().chain(data_commands.try_iter()) {
-            if dispatch.begin_write() {
-                dispatch.completion.queued.lock().unwrap().take();
-                dispatch.finish(Err(failure.clone()));
-            }
+            // Discarding queued work did not claim it for the child pipe.
+            dispatch.finish_unclaimed(DISPATCH_DISCARDED, || failure.clone());
         }
     });
     (writer, thread)

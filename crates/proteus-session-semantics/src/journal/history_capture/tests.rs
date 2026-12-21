@@ -1,5 +1,5 @@
 use super::*;
-use crate::model_standard::MessageRole;
+use crate::model_standard::{ContentPart, MessageRole};
 use serde_json::json;
 
 fn call_history(calls: &[ToolCall]) -> Vec<CanonicalMessage> {
@@ -317,4 +317,70 @@ fn late_results_leave_room_for_the_reply_without_doubling_history() {
     for (message, binding) in rebased[prefix.len()..].iter().zip(&bindings) {
         assert_eq!(message.id, binding.message_id);
     }
+}
+
+#[test]
+fn rebasing_large_results_does_not_copy_or_pin_the_previous_page() {
+    use crate::model_standard::{HistoryPages, PartScope};
+
+    let call = ToolCall::new("file", "read_file", json!({"path": "large.txt"}));
+    let mut proposed = call_history(std::slice::from_ref(&call));
+    let bindings = [WorkflowToolResultBinding::new(call)];
+    let mut capture = HistoryCapture::new(&proposed, &bindings).unwrap();
+    let mut current = proposed.clone();
+    let result = ToolResult::ok("file".into(), "file line\n".repeat(256 * 1024));
+    capture.record(&mut current, &result).unwrap();
+    let expected = bindings[0].message(result);
+    proposed.push(CanonicalMessage::text(
+        MessageRole::Assistant,
+        "later model item",
+    ));
+
+    let (_, resident) = capture.rebase(&current, &proposed, &bindings, false).unwrap();
+    assert_eq!(resident.last().unwrap(), &expected);
+    let shares_resident = std::ptr::eq(
+        current[1].parts.as_slice(),
+        resident.last().unwrap().parts.as_slice(),
+    );
+
+    HistoryPages::default().evict(&mut current).unwrap();
+    assert!(current[1].parts.is_cold());
+    let (_, cold) = capture.rebase(&current, &proposed, &bindings, false).unwrap();
+    let still_cold = current[1].parts.is_cold() && cold.last().unwrap().parts.is_cold();
+
+    let mut wrong_scope = current;
+    wrong_scope[1].parts[0].scope = PartScope::Trace;
+    assert_eq!(
+        capture
+            .rebase(&wrong_scope, &proposed, &bindings, false)
+            .unwrap_err()
+            .to_string(),
+        "checkpoint result suffix was changed"
+    );
+    drop(wrong_scope);
+    assert_eq!(cold.last().unwrap(), &expected);
+    eprintln!("shared_resident={shares_resident} stays_cold={still_cold}");
+    assert!(shares_resident);
+    assert!(still_cold);
+}
+
+#[test]
+fn rebase_keeps_the_existing_lookup_for_a_different_raw_result_id() {
+    let calls = ["a", "b"].map(|id| ToolCall::new(id, "probe", json!({})));
+    let mut proposed = call_history(&calls);
+    let bindings = calls.map(WorkflowToolResultBinding::new);
+    let mut capture = HistoryCapture::new(&proposed, &bindings).unwrap();
+    let mut current = proposed.clone();
+    capture
+        .record(&mut current, &ToolResult::ok("a".into(), "result"))
+        .unwrap();
+    let ContentPart::ToolResult { result } = &mut current[1].parts[0].payload else {
+        unreachable!()
+    };
+    result.call_id = "b".into();
+    let expected = bindings[1].message(result.clone());
+    proposed.push(CanonicalMessage::text(MessageRole::Assistant, "later"));
+
+    let (_, rebased) = capture.rebase(&current, &proposed, &bindings, false).unwrap();
+    assert_eq!(rebased.last().unwrap(), &expected);
 }

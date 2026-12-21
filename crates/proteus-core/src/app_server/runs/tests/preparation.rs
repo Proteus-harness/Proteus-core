@@ -58,6 +58,7 @@ enum PauseAt {
     Snapshot,
     CacheWrite,
     Conversation,
+    Clear,
 }
 
 async fn paused_startup(
@@ -103,6 +104,20 @@ async fn pause_display(
         }
 
         async fn execute(&self, request: Request) -> Result<Response> {
+            if let (PauseAt::Clear, Request::Commit { commit }) = (&self.step, &request)
+                && let crate::core::JournalEntry::HistoryMutated(mutation) = &commit.entry
+                && mutation.mutation == crate::core::HistoryMutationKind::Replace
+                && mutation.messages.is_empty()
+            {
+                let gate = self.gate.lock().unwrap().take();
+                if let Some((entered, resume)) = gate {
+                    let _ = entered.send(());
+                    tokio::task::spawn_blocking(move || {
+                        resume.recv_timeout(Duration::from_secs(10))
+                    })
+                    .await??;
+                }
+            }
             self.inner.execute(request).await
         }
 
@@ -160,6 +175,72 @@ async fn pause_display(
     .await
     .unwrap();
     (server, paused, resume)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn admitted_clear_publishes_empty_snapshot_after_requester_disconnects() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let messages = [CanonicalMessage::text(MessageRole::User, "saved history")];
+    let (server, paused, resume) =
+        pause_display(root.path(), cwd.path(), PauseAt::Clear, &messages).await;
+    bounded(server.wait_for_display_refresh()).await.unwrap();
+    let before = server.events.session_snapshot().unwrap();
+    assert_eq!(before.transcript.last().unwrap().text, "saved history");
+    let store = server.runtime.session_store().unwrap().clone();
+    let mut events = server.subscribe_session();
+    let request = tokio::spawn({
+        let server = server.clone();
+        async move {
+            server
+                .dispatch_command(crate::app_server::StdioRequest::ClearHistory {
+                    id: Some("clear-request".into()),
+                })
+                .await
+        }
+    });
+    bounded(paused).await.unwrap();
+    request.abort();
+    assert!(bounded(request).await.unwrap_err().is_cancelled());
+    let admission_still_owned = server.message_admission.try_lock().is_err();
+    assert_eq!(store.load_messages().unwrap(), messages);
+    resume.send(()).unwrap();
+
+    // The transport has no response waiter now. The session's ordinary
+    // subscriber must still receive the durable clear before later admission.
+    let empty = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let AppServerEvent::SessionSnapshot { snapshot } = events.recv().await.unwrap()
+                && snapshot.seq > before.seq
+                && snapshot.transcript.is_empty()
+            {
+                break snapshot;
+            }
+        }
+    })
+    .await;
+    assert!(
+        store.load_messages().unwrap().is_empty(),
+        "clear did commit"
+    );
+    let empty = empty.expect("an admitted clear must settle the live snapshot without its caller");
+    assert!(admission_still_owned);
+    assert_eq!(server.events.session_snapshot().unwrap().seq, empty.seq);
+
+    let output = bounded(start(&server, "next", "new turn").await).await;
+    output.unwrap().unwrap();
+    let next = server.events.session_snapshot().unwrap();
+    assert!(next.transcript.iter().any(|row| row.text == "new turn"));
+    assert!(
+        next.transcript
+            .iter()
+            .all(|row| row.text != "saved history")
+    );
+    let replacement = store.load_messages().unwrap();
+    assert_eq!(replacement.len(), 2);
+    assert_ne!(replacement[0], messages[0]);
+    server.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -843,4 +924,69 @@ async fn cancellation_releases_the_phone_while_storage_is_busy() {
     drop(writes);
     bounded(retry).await.unwrap().unwrap();
     server.shutdown().await;
+}
+
+#[cfg(unix)]
+async fn stopped_startup_display_case(step: PauseAt, keep_handle: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let messages: Vec<_> = (0..125)
+        .map(|n| CanonicalMessage::text(MessageRole::User, format!("archived {n}")))
+        .collect();
+    let (server, resume) = paused_startup(root.path(), cwd.path(), step, &messages).await;
+    let owner = std::sync::Arc::downgrade(&server.inner);
+    let mut events = server.subscribe();
+    let mut ready = server.display_refresh.clone().expect("preview refresh");
+    let journal = server
+        .runtime
+        .session_store()
+        .unwrap()
+        .journal_path()
+        .to_owned();
+    let original = std::fs::read(&journal).unwrap();
+
+    bounded(server.shutdown()).await;
+    bounded(async {
+        loop {
+            if matches!(events.recv().await.unwrap(), AppServerEvent::Shutdown) {
+                break;
+            }
+        }
+    })
+    .await;
+    let server = Some(server).filter(|_| keep_handle);
+    let released_while_reader_blocked = owner.upgrade().is_none();
+    resume.send(()).unwrap();
+    {
+        let _ = bounded(ready.wait_for(Option::is_some)).await.unwrap();
+    }
+    assert_eq!(std::fs::read(journal).unwrap(), original);
+    if !keep_handle {
+        assert!(
+            released_while_reader_blocked,
+            "a cold history read must not retain its closed app server"
+        );
+    } else {
+        let mut late_snapshot = false;
+        while let Ok(event) = events.try_recv() {
+            late_snapshot |= matches!(event, AppServerEvent::SessionSnapshot { .. });
+        }
+        assert!(
+            !late_snapshot,
+            "startup projection published after Shutdown"
+        );
+        assert!(server.unwrap().events.history_is_provisional());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stopped_startup_display_releases_app_owner_during_snapshot_read() {
+    stopped_startup_display_case(PauseAt::Snapshot, false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stopped_startup_display_never_publishes_after_shutdown() {
+    stopped_startup_display_case(PauseAt::CacheWrite, true).await;
 }

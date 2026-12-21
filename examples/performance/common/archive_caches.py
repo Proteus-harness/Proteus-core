@@ -104,6 +104,13 @@ def archive(root, output, remove=False):
         stream.flush()
         os.fsync(stream.fileno())
     if remove:
+        # File fsync does not make either new name durable. If the output
+        # directory cannot be synced, retain the original caches.
+        directory_fd = os.open(output.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
         for entry in files:
             path = root / entry["path"]
             if fingerprint(path) != identities[entry["path"]]:

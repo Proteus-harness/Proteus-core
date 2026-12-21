@@ -179,7 +179,7 @@ pub struct ModelResponseValidationContext<'a> {
 #[derive(Clone)]
 enum ValidationTools<'a> {
     Borrowed(&'a [ToolSpec]),
-    // Preserve declaration order (including first-match behavior) without retaining schemas.
+    // Exact names in lookup order, with the first declared surface for each name.
     Owned(Vec<(String, Option<ToolCallSurface>)>),
 }
 
@@ -193,10 +193,17 @@ impl<'a> ModelResponseValidationContext<'a> {
     pub fn into_owned(self) -> ModelResponseValidationContext<'static> {
         ModelResponseValidationContext {
             tools: ValidationTools::Owned(match self.tools {
-                ValidationTools::Borrowed(tools) => tools
-                    .iter()
-                    .map(|tool| (tool.name.clone(), tool.surface.call_surface()))
-                    .collect(),
+                ValidationTools::Borrowed(tools) => {
+                    let mut indexed: Vec<_> = tools
+                        .iter()
+                        .map(|tool| (tool.name.clone(), tool.surface.call_surface()))
+                        .collect();
+                    // Stable sort plus dedup keeps the first declaration,
+                    // even when it has no client-call surface.
+                    indexed.sort_by(|a, b| a.0.cmp(&b.0));
+                    indexed.dedup_by(|a, b| a.0 == b.0);
+                    indexed
+                }
                 ValidationTools::Owned(tools) => tools,
             }),
         }
@@ -216,10 +223,12 @@ impl<'a> ModelResponseValidationContext<'a> {
         match &self.tools {
             ValidationTools::Borrowed(tools) => validate_model_tool_call_surface(tools, call),
             ValidationTools::Owned(tools) => {
-                let Some((_, surface)) = tools.iter().find(|(name, _)| name == &call.name) else {
+                let Ok(index) =
+                    tools.binary_search_by(|(name, _)| name.as_str().cmp(&call.name))
+                else {
                     return Ok(());
                 };
-                validate_declared_surface(*surface, call)
+                validate_declared_surface(tools[index].1, call)
             }
         }
     }
@@ -371,6 +380,46 @@ mod tests {
             )
             .with_surface(ToolSurface::freeform_lark("start: \"*** Begin Patch\"")),
         ])
+    }
+
+    #[test]
+    fn owned_lookup_matches_borrowed_with_duplicate_and_case_distinct_names() {
+        let spec = |name| ToolSpec::new(name, "fixture", json!({}), ToolSafety::ReadOnly);
+        let freeform = spec("Note").with_surface(ToolSurface::freeform_lark("start: \"note\""));
+        let hosted = spec("search_summary").with_surface(ToolSurface::provider_hosted(
+            HostedToolConfig::WebSearch { config: WebSearchHostedToolConfig::default() },
+        ));
+        let request = CanonicalModelRequest::new(
+            ModelRef::new("fixture", "model"),
+            vec![CanonicalMessage::text(MessageRole::User, "notes")],
+        )
+        .with_tools(vec![
+            spec("zeta"),
+            freeform,
+            spec("Note"),
+            spec("note"),
+            hosted,
+            spec("search_summary"),
+            spec("alpha"),
+        ]);
+        let borrowed = ModelResponseValidationContext::from_request(&request);
+        let owned = borrowed.clone().into_owned();
+        for (name, surface, passes) in [
+            ("Note", ToolCallSurface::Freeform, true),
+            ("Note", ToolCallSurface::Function, false),
+            ("note", ToolCallSurface::Function, true),
+            ("search_summary", ToolCallSurface::Function, false),
+            ("not", ToolCallSurface::Function, true),
+            ("alpha", ToolCallSurface::Function, true),
+            ("zeta", ToolCallSurface::Function, true),
+            ("other", ToolCallSurface::Function, true),
+        ] {
+            let call = ToolCall::new(new_call_id(), name, json!({})).with_surface(surface);
+            let expected = borrowed.validate_tool_call(&call);
+            assert_eq!(expected.is_ok(), passes);
+            assert_eq!(owned.validate_tool_call(&call), expected);
+            assert_eq!(owned.clone().into_owned().validate_tool_call(&call), expected);
+        }
     }
 
     #[test]

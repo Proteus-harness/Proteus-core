@@ -3,6 +3,133 @@ use proteus_contracts::app_protocol::AppRunStatus;
 use std::{future::Future, task::Poll};
 
 #[tokio::test]
+async fn http_shutdown_cancels_all_live_chats_before_waiting_for_any() {
+    let (state, first, _config_dir) = test_state().await;
+    first.start_session().await.unwrap();
+    let opened = execute_new_session(&state, None, None, None).await;
+    let StdioOutput::Response {
+        ok: true,
+        output: Some(opened),
+        ..
+    } = opened
+    else {
+        panic!("new chat failed: {opened:?}");
+    };
+    let opened: proteus_contracts::app_protocol::http::SessionOpened =
+        serde_json::from_value(opened).unwrap();
+    let second = state
+        .server_for_session_dir(&opened.session_dir)
+        .await
+        .unwrap();
+    assert_ne!(first.session_id(), second.session_id());
+
+    let first_cancel = CancellationToken::new();
+    let second_cancel = CancellationToken::new();
+    let (first_done, first_settlement) = tokio::sync::watch::channel(false);
+    let (second_done, second_settlement) = tokio::sync::watch::channel(false);
+    first
+        .register_test_run_until("first", first_cancel.clone(), first_settlement)
+        .await;
+    second
+        .register_test_run_until("second", second_cancel.clone(), second_settlement)
+        .await;
+    let mut first_events = first.subscribe();
+    let mut stop = state.shutdown.subscribe();
+
+    let route_state = state.clone();
+    let shutdown = tokio::spawn(async move {
+        route_request(route_state, authed_json_request("/shutdown", json!({})))
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(first_cancel.cancelled(), second_cancel.cancelled());
+    })
+    .await
+    .expect("a held session settlement must not delay canceling the other chat");
+
+    for server in [&first, &second] {
+        let rejected = server
+            .dispatch_user_message(
+                None,
+                "must not start during shutdown".to_owned(),
+                Default::default(),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(rejected, Err(error) if error.to_string().contains("shutting down")));
+    }
+    assert!(!shutdown.is_finished());
+
+    first_done.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if matches!(first_events.recv().await.unwrap(), AppServerEvent::Shutdown) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the first chat can finish independently");
+    assert!(!shutdown.is_finished(), "the HTTP response must await both chats");
+    assert!(matches!(stop.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+
+    second_done.send_replace(true);
+    let response = tokio::time::timeout(Duration::from_secs(1), shutdown)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(matches!(
+        response_output(response).await,
+        StdioOutput::Response { ok: true, .. }
+    ));
+    stop.try_recv().expect("service shutdown is published after both chats");
+}
+
+#[tokio::test]
+async fn http_shutdown_rejects_new_chat_while_a_registered_chat_settles() {
+    let (state, server, _config_dir) = test_state().await;
+    server.start_session().await.unwrap();
+    let cancel = CancellationToken::new();
+    let (done, settlement) = tokio::sync::watch::channel(false);
+    server
+        .register_test_run_until("held", cancel.clone(), settlement)
+        .await;
+    let mut stop = state.shutdown.subscribe();
+    let route_state = state.clone();
+    let shutdown = tokio::spawn(async move {
+        route_request(route_state, authed_json_request("/shutdown", json!({})))
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(1), cancel.cancelled())
+        .await
+        .unwrap();
+    let response = route_request(state.clone(), authed_json_request("/new-session", json!({})))
+        .await
+        .unwrap();
+    let born = response_output(response).await;
+    let refused = matches!(&born, StdioOutput::Response {ok: false, error: Some(error), ..}
+                           if error.contains("shutting down"));
+    let registered = state.all_servers().await.len();
+    assert!(!shutdown.is_finished());
+    shutdown.abort();
+    assert!(matches!(shutdown.await, Err(error) if error.is_cancelled()));
+    assert!(matches!(stop.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+    done.send_replace(true);
+    let completed = matches!(
+        tokio::time::timeout(Duration::from_secs(1), stop.recv()).await,
+        Ok(Ok(()))
+    );
+    assert_eq!(
+        (refused, registered, completed),
+        (true, 1, true),
+        "no new chat may register after shutdown starts, and the admitted shutdown must outlive its HTTP waiter: {born:?}"
+    );
+}
+
+#[tokio::test]
 async fn deleting_session_survives_waiter_cancel_without_blocking_other_sessions() {
     let (state, server, _config_dir) = test_state().await;
     server.start_session().await.expect("start A");

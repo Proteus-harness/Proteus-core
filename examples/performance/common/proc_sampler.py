@@ -10,8 +10,32 @@ import json
 import math
 import os
 from pathlib import Path
+import signal
 import time
 from typing import Callable
+
+
+def abort_unobserved_group(process):
+    """Popen created a fresh session; keep its child PID reserved until killed.
+
+    Do not poll/wait between group signals: an unreaped child reserves its PID,
+    so that process-group ID cannot be recycled while initialization fails.
+    Normal initialized cleanup uses the sampler's PID/starttime identities.
+    """
+    try:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        time.sleep(0.1)
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait(timeout=3)
+    finally:
+        if process.stdout:
+            process.stdout.close()
 
 
 MEMORY_KEYS = ("Rss", "Pss", "SwapPss", "Private_Clean", "Private_Dirty")
@@ -28,7 +52,9 @@ PHASE_INTERVAL_POLICY = "whole-observed-interval/v1"
 
 
 def read_stat(path: Path) -> dict:
-    raw = (path / "stat").read_text()
+    # Linux comm may contain legacy filesystem bytes. The numeric
+    # generation and counters are ASCII and still parsed strictly.
+    raw = (path / "stat").read_text(encoding="utf-8", errors="replace")
     end = raw.rindex(")")
     values = raw[end + 2:].split()
     parent = int(values[1])  # A truncated row must fail before parsing the command name.
@@ -123,7 +149,7 @@ class Tree:
                 row[field] = None
             for filename in ("smaps_rollup", "io", "status"):
                 try:
-                    for line in (path / filename).read_text().splitlines():
+                    for line in (path / filename).read_text(encoding="utf-8", errors="replace").splitlines():
                         key, sep, value = line.partition(":")
                         if sep and (key in ROLLUP_KEYS or key in IO_KEYS or key in ("VmHWM", "Threads")):
                             row[key] = int(value.split()[0])
@@ -324,7 +350,14 @@ class Recorder:
                 {key: value for key, value in row.items() if key != "argv"}
                 for row in event["processes"]
             ])
-        self.file.write(json.dumps(persisted, ensure_ascii=False) + "\n")
+        payload = json.dumps(persisted, ensure_ascii=False)
+        # Preserve exact executable paths in live rows used by classifiers,
+        # but do not let filesystem surrogate escapes break UTF-8 recording.
+        try:
+            payload.encode("utf-8")
+        except UnicodeEncodeError:
+            payload = payload.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+        self.file.write(payload + "\n")
         self.file.flush()
         return event
 

@@ -8,6 +8,7 @@ callback responses are routed to per-call queues.
 
 from __future__ import annotations
 
+import io
 import json
 import queue
 import sys
@@ -134,7 +135,7 @@ def parse_wire_id(value: Any, direction: str, generation: int, allow_zero: bool)
 
 
 def compact_json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
 def result_response(request_id: str, result: Any) -> dict[str, Any]:
@@ -242,15 +243,21 @@ class ComponentRuntime:
             self.send(error_response(request_id, -32602, str(error)))
             return 2
 
+        # Initialization can carry sizeable configuration already consumed above.
+        del first, request, manifest
         for line in sys.stdin:
-            if not line.strip():
-                continue
-            self._route(json.loads(line))
+            if not line.isspace():
+                self._route(json.loads(line))
+            # Do not hold the raw frame while waiting for the next request.
+            del line
         return 0
 
     def send(self, value: Any) -> None:
+        self._send_line(compact_json(value))
+
+    def _send_line(self, line: str) -> None:
         with self._writer_lock:
-            print(compact_json(value), flush=True)
+            print(line, flush=True)
 
     def host_call(self, invocation_id: str, method: str, params: Any) -> Any:
         with self._callback_lock:
@@ -261,14 +268,19 @@ class ComponentRuntime:
             callback_id = f"m:{self._generation}:{sequence}"
             result_queue: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
             self._callbacks[callback_id] = result_queue
-        self.send(
-            {
-                "jsonrpc": "2.0",
-                "id": callback_id,
-                "method": method,
-                "params": {"invocation_id": invocation_id, "params": params},
-            }
-        )
+        try:
+            self.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": callback_id,
+                    "method": method,
+                    "params": {"invocation_id": invocation_id, "params": params},
+                }
+            )
+        except Exception:
+            with self._callback_lock:
+                self._callbacks.pop(callback_id, None)
+            raise
         succeeded, value = result_queue.get()
         if succeeded:
             return value
@@ -365,20 +377,49 @@ class ComponentRuntime:
 
     def _execute(self, context: InvocationContext, method: str, params: Any) -> None:
         try:
-            result = self._invoke(context, method, params)
-            context.ensure_active()
-            response = result_response(context.invocation_id, result)
-        except InvocationCanceled as error:
-            response = error_response(context.invocation_id, CANCELLED_CODE, str(error))
-        except (ProtocolError, HostError) as error:
-            code = CANCELLED_CODE if context.is_cancelled() else -32602
-            response = error_response(context.invocation_id, code, str(error))
-        except Exception as error:
-            code = CANCELLED_CODE if context.is_cancelled() else -32603
-            response = error_response(context.invocation_id, code, str(error))
-        self.send(response)
-        with self._active_lock:
-            self._active.pop(context.invocation_id, None)
+            try:
+                result = self._invoke(context, method, params)
+                context.ensure_active()
+                response = result_response(context.invocation_id, result)
+            except InvocationCanceled as error:
+                response = error_response(context.invocation_id, CANCELLED_CODE, str(error))
+            except (ProtocolError, HostError) as error:
+                code = CANCELLED_CODE if context.is_cancelled() else -32602
+                response = error_response(context.invocation_id, code, str(error))
+            except SystemExit as error:
+                # An embedded CLI (for example argparse) can exit just this
+                # handler thread. The host still needs its terminal reply.
+                code = CANCELLED_CODE if context.is_cancelled() else -32603
+                message = "invocation handler exited"
+                if type(error.code) is int and 0 <= error.code <= 255:
+                    message += f": {error.code}"
+                response = error_response(context.invocation_id, code, message)
+            except Exception as error:
+                code = CANCELLED_CODE if context.is_cancelled() else -32603
+                response = error_response(context.invocation_id, code, str(error))
+            try:
+                line = compact_json(response)
+            except (TypeError, ValueError, RecursionError):
+                code = CANCELLED_CODE if context.is_cancelled() else -32603
+                line = compact_json(error_response(
+                    context.invocation_id, code, 'invocation returned a non-JSON result'
+                ))
+            try:
+                self._send_line(line)
+            except UnicodeEncodeError as error:
+                # A real text pipe encodes this input before writing it.
+                # Do not retry a transport/flush failure or a custom stream.
+                if type(sys.stdout) is not io.TextIOWrapper or error.object is not line:
+                    raise
+                code = (
+                    CANCELLED_CODE if context.is_cancelled() else response.get("error", {}).get("code", -32603)
+                )
+                self._send_line(compact_json(error_response(
+                    context.invocation_id, code, "invocation response is not UTF-8 encodable"
+                )))
+        finally:
+            with self._active_lock:
+                self._active.pop(context.invocation_id, None)
 
     def _cancel(self, notification: dict[str, Any]) -> None:
         if notification["method"] != CANCEL_METHOD:
@@ -447,4 +488,9 @@ class ComponentRuntime:
 
 
 def run_component(initialize: Initialize, invoke: Invoke) -> NoReturn:
+    # Component JSON lines use UTF-8 regardless of the process locale.
+    # Leave injected text streams, stderr and newline handling alone.
+    for stream in (sys.stdin, sys.stdout):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8", errors="strict")
     raise SystemExit(ComponentRuntime(initialize, invoke).run())

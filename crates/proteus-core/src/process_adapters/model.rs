@@ -13,8 +13,8 @@ use futures_util::Stream;
 use proteus_module_protocol::{
     ProcessModuleRpcError,
     v1::{
-        AsyncHostRequestDispatcher, CancelCause, ComponentBrokerErrorKind, ComponentHostRequest,
-        HostRequestFuture, InvocationCancelHandle, NoAsyncHostRequests,
+        AsyncHostRequestDispatcher, ComponentBrokerErrorKind, ComponentHostRequest,
+        HostRequestFuture, NoAsyncHostRequests,
     },
 };
 use serde::de::DeserializeOwned;
@@ -34,6 +34,9 @@ use crate::{
 };
 
 mod catalog_cache;
+#[cfg(all(test, unix))]
+#[path = "model/metadata_cancellation_tests.rs"]
+mod metadata_cancellation_tests;
 
 /// Metadata can be fetched independently of generation. Keep its deadline in
 /// the broker so timeout also cancels the invocation in the worker.
@@ -107,7 +110,9 @@ impl ProcessModel {
         }
         // Never hold the cache lock across a broker call: another export of the
         // same component can be the active parent of this callback-free probe.
-        let request = crate::contracts::ProcessModelDescribeRequest { model: model.clone() };
+        let request = crate::contracts::ProcessModelDescribeRequest {
+            model: model.clone(),
+        };
         let descriptor: ProcessModelDescriptor = self
             .client
             .with_timeout_cap(MODEL_METADATA_BUDGET)
@@ -158,9 +163,9 @@ impl ProcessExportClient {
             }
             Err(error) => return Err(broker_error(error)),
         };
-        let mut guard = CancelOnDrop(Some(handle.cancel_handle()));
+        // Closing the terminal receiver wakes the broker's cancellation
+        // path. A separate cancel ACK would block a dropped async caller.
         let terminal = handle.result().await.map_err(broker_error)?;
-        guard.disarm();
         let result: Option<R> = self.decode(method, terminal)?;
         if let Some(value) = &result
             && let Err(error) = validate(value)
@@ -181,23 +186,6 @@ impl ProcessExportClient {
                 ModelCatalog::validate,
             )
             .await
-    }
-}
-
-// Explicit metadata cancellation on drop. Stream cancellation is owned by the broker result receiver.
-struct CancelOnDrop(Option<InvocationCancelHandle>);
-
-impl CancelOnDrop {
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        if let Some(cancel) = self.0.take() {
-            let _ = cancel.cancel(CancelCause::User);
-        }
     }
 }
 

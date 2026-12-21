@@ -15,6 +15,9 @@ mod admission;
 mod binding;
 #[path = "process_agent_pool/collaboration.rs"]
 mod collaboration;
+#[cfg(unix)]
+#[path = "process_agent_pool/fresh_reuse.rs"]
+mod fresh_reuse;
 #[path = "process_agent_pool/model_selection.rs"]
 mod model_selection;
 #[path = "process_agent_pool/rotation.rs"]

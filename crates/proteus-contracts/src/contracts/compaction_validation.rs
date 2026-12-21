@@ -39,6 +39,12 @@ pub(super) fn validate_material<'a>(
         "unchanged compaction must preserve messages and cannot declare replacements"
     );
     let original_count = original.size_hint().0;
+    // Equality already proved unchanged material matches in order. The
+    // common case needs only global uniqueness, not per-identity payload
+    // locations. A collision falls through to the same detailed validator.
+    if !output.changed && has_unique_material(original.clone(), original_count) {
+        return Ok(());
+    }
     // A short summary may refer to only a handful of source identities.
     // Reuse the duplicate-check sets as interest filters, including both
     // ends of every mapping (even if a target is absent from the output).
@@ -72,11 +78,7 @@ pub(super) fn validate_material<'a>(
     });
     let mut original_users = HashSet::new();
     let user_derivations = !output.user_message_replacements.is_empty();
-    let mut original_part_count = 0;
     for message in original {
-        if !output.changed {
-            original_part_count += message.parts.len();
-        }
         // Match the previous first-message/last-part lookup behavior even for
         // malformed source material; output identities are still unique.
         // A retained part may have moved to a different message.
@@ -100,15 +102,6 @@ pub(super) fn validate_material<'a>(
         {
             original_users.insert(message.id);
         }
-    }
-    // For unchanged, equal material, source index cardinalities prove both
-    // output identities are unique. Collisions keep the detailed checks below,
-    // including their first-message/last-part error precedence.
-    if !output.changed
-        && original_messages.len() == output.messages.len()
-        && original_parts.len() == original_part_count
-    {
-        return Ok(());
     }
     output_ids.clear();
     output_part_ids.clear();
@@ -170,6 +163,24 @@ pub(super) fn validate_material<'a>(
     Ok(())
 }
 
+fn has_unique_material<'a>(
+    mut original: impl Iterator<Item = &'a CanonicalMessage>,
+    capacity: usize,
+) -> bool {
+    let mut messages = HashSet::with_capacity(capacity);
+    let mut parts = HashSet::with_capacity(capacity);
+    original.all(|message| {
+        if !messages.insert(message.id) {
+            return false;
+        }
+        let mut unique = true;
+        message.parts.for_each_binding(|part_id, _, _| {
+            unique = unique && parts.insert(part_id);
+        });
+        unique
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,6 +188,42 @@ mod tests {
         domain::{CompactionUserMessageReplacement, new_message_id},
         model_standard::{CanonicalPart, ContentPart},
     };
+
+    #[test]
+    fn unchanged_chat_checks_identity_without_source_payload_maps() {
+        const ROWS: usize = 24_000;
+        let mut messages: Vec<_> = (0..ROWS)
+            .map(|index| {
+                CanonicalMessage::text(
+                    if index % 2 == 0 {
+                        MessageRole::User
+                    } else {
+                        MessageRole::Assistant
+                    },
+                    format!("chat row {index}"),
+                )
+            })
+            .collect();
+        // Message and part uniqueness are independent, even with mixed row widths.
+        messages[1].parts.push(CanonicalPart::new(
+            PartProvenance::Model,
+            PartScope::Conversation,
+            ContentPart::Text {
+                text: "additional part".into(),
+            },
+        ));
+        let input = ContextPreparationInput::new(messages, None);
+        let output = ContextPreparationOutput::unchanged(input.messages.clone());
+        let (result, allocation) = crate::test_alloc::measure(|| {
+            validate_context_preparation_output(&input, &output)
+        });
+        result.unwrap();
+        eprintln!(
+            "identity sets: {} requested bytes in {} calls",
+            allocation.bytes, allocation.calls
+        );
+        assert!(allocation.bytes < ROWS * 60);
+    }
 
     #[test]
     fn unchanged_material_still_rejects_duplicate_message_and_part_identities() {

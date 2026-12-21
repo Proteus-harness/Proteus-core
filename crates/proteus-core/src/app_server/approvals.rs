@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::{contracts::ApprovalResponse, core::PendingApproval};
 
 use super::approval_preview::approval_preview_for;
-use proteus_contracts::app_protocol::{AppApprovalId, AppApprovalRequest, AppServerEvent};
+use proteus_contracts::app_protocol::{AppApprovalRequest, AppServerEvent};
 
 pub(super) type PendingApprovalResponders = responders::Queue<ApprovalResponse>;
 
@@ -33,10 +33,9 @@ pub(super) fn spawn_approval_forwarder(
         let mut next_seq: u64 = 0;
         while let Some(PendingApproval { request, responder }) = approval_rx.recv().await {
             next_seq += 1;
-            let approval_id = Uuid::new_v4().to_string();
             let preview = approval_preview_for(&request.call, &request.cwd);
             let app_request = AppApprovalRequest::new(
-                approval_id.clone(),
+                Uuid::new_v4().to_string(),
                 request.call,
                 request.cwd,
                 request.reason,
@@ -46,16 +45,14 @@ pub(super) fn spawn_approval_forwarder(
             .with_origin(request.origin)
             .with_seq(next_seq);
 
-            register_pending_approval(&pending_approvals, &events, app_request, responder).await;
-
-            if !approval_timeout.is_zero() {
-                spawn_approval_timeout(
-                    approval_id,
-                    pending_approvals.clone(),
-                    events.clone(),
-                    approval_timeout,
-                );
-            }
+            register_pending_approval(
+                &pending_approvals,
+                &events,
+                app_request,
+                responder,
+                approval_timeout,
+            )
+            .await;
         }
     });
 }
@@ -67,6 +64,7 @@ pub(super) async fn register_pending_approval(
     events: &AppEventPublisher,
     app_request: AppApprovalRequest,
     responder: oneshot::Sender<ApprovalResponse>,
+    timeout: Duration,
 ) {
     let approval_id = app_request.approval_id.clone();
     let Some(resolved) = responders::publish(pending_approvals, events, &approval_id, || {
@@ -78,7 +76,23 @@ pub(super) async fn register_pending_approval(
     else {
         return;
     };
-    tokio::spawn(responders::watch(
+    let expiry = (!timeout.is_zero()).then(|| {
+        let id = approval_id.clone();
+        let pending = pending_approvals.clone();
+        let events = events.clone();
+        async move {
+            tokio::time::sleep(timeout).await;
+            let timeout_ms = timeout.as_millis() as u64;
+            let _ = resolve_pending_approval(
+                &pending,
+                &events,
+                &id,
+                ApprovalResponse::deny(format!("approval request timed out after {timeout_ms}ms")),
+            )
+            .await;
+        }
+    });
+    let watch = responders::watch(
         approval_id,
         responder,
         resolved,
@@ -88,7 +102,8 @@ pub(super) async fn register_pending_approval(
             approval_id,
             approved: false,
         },
-    ));
+    );
+    responders::spawn_watch(watch, expiry);
 }
 
 /// Разрешает pending approval ответом клиента. Возвращает ошибку для
@@ -129,23 +144,4 @@ pub(super) async fn deny_pending_approvals(
         });
         let _ = resolve.send(ApprovalResponse::deny(note.clone()));
     }
-}
-
-fn spawn_approval_timeout(
-    approval_id: AppApprovalId,
-    pending_approvals: PendingApprovalResponders,
-    events: AppEventPublisher,
-    approval_timeout: Duration,
-) {
-    tokio::spawn(async move {
-        tokio::time::sleep(approval_timeout).await;
-        let timeout_ms = approval_timeout.as_millis() as u64;
-        let _ = resolve_pending_approval(
-            &pending_approvals,
-            &events,
-            &approval_id,
-            ApprovalResponse::deny(format!("approval request timed out after {timeout_ms}ms")),
-        )
-        .await;
-    });
 }

@@ -19,7 +19,8 @@ pub(super) async fn sse_response(
     server: crate::app_server::AppServerHandle,
 ) -> HttpResponse {
     let mut events = server.subscribe_session();
-    let mut activity_events = state.subscribe_activity();
+    let activity_source = state.activity_source();
+    let mut activity_events = activity_source.subscribe();
     #[cfg(unix)]
     let mut catalog_updates = crate::core::subscribe_catalog_updates();
     #[cfg(not(unix))]
@@ -31,13 +32,14 @@ pub(super) async fn sse_response(
         if !server.fresh_http_session && let Err(error) = server.start_session().await {
             let bytes = encode_sse_output(&command_response(None, Err(error)));
             // A client parked at this terminal response needs only the frame.
-            drop((server, state, events, activity_events, catalog_updates));
+            drop((server, state, events, activity_events, activity_source, catalog_updates));
             yield Ok(Frame::data(bytes));
             return;
         }
         state.emit_session_activity_for_server(&server).await;
-        // The subscription keeps its publisher, not the session runtime.
-        drop(server);
+        // Keep the subscription and its activity channel, not the session
+        // runtime or the registry of every open chat.
+        drop((server, state));
 
         // /sessions can finish refreshing before this connection exists.
         // Reconcile that list once, including after reconnect. Later changes
@@ -70,12 +72,12 @@ pub(super) async fn sse_response(
                             let bytes = encode_sse_event(&event);
                             drop(event);
                             if should_stop {
-                                // A paused final frame owns bytes only, not the retired
-                                // session projection or the process-wide session registry.
+                                // A paused final frame no longer needs either
+                                // subscription or its publisher.
                                 drop(events);
                                 drop(activity_events);
                                 drop(catalog_updates);
-                                drop(state);
+                                drop(activity_source);
                                 yield Ok(Frame::data(bytes));
                                 return;
                             }

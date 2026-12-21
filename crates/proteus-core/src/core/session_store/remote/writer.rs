@@ -847,20 +847,38 @@ impl RemoteSessionStore {
         .await
     }
 
-    pub(crate) async fn hibernate_writer(&self) {
-        let _ = self
-            .transaction(|writer| {
-                Box::pin(async move {
-                    if let Some(lease) = writer.lease.clone() {
-                        writer
-                            .service
-                            .execute(Request::HibernateWriter { lease })
-                            .await?;
+    pub(crate) async fn hibernate_writer(&self) -> Result<()> {
+        self.transaction(|writer| {
+            Box::pin(async move {
+                let Some(lease) = writer.lease.clone() else {
+                    return Ok(());
+                };
+                match writer
+                    .service
+                    .execute(Request::HibernateWriter { lease })
+                    .await
+                {
+                    Ok(Response::Done) => Ok(()),
+                    Ok(_) => bail!("storage returned an unexpected hibernation response"),
+                    // The request is specific to an existing writer lease.
+                    // Nothing at this lease can be released after a definite
+                    // missing-session or invalid-lease refusal.
+                    Err(error)
+                        if matches!(
+                            error.downcast_ref::<SessionStorageFailure>(),
+                            Some(
+                                SessionStorageFailure::MissingSession
+                                    | SessionStorageFailure::InvalidWriterLease
+                            )
+                        ) =>
+                    {
+                        Ok(())
                     }
-                    Ok(())
-                })
+                    Err(error) => Err(error),
+                }
             })
-            .await;
+        })
+        .await
     }
     pub(crate) async fn put_blob(&self, bytes: Vec<u8>) -> Result<(String, PathBuf)> {
         use base64::Engine as _;

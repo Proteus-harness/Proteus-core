@@ -86,6 +86,120 @@ async fn display_resume_and_settled_turns_do_not_retain_decoded_history() {
     }
 }
 
+type HibernateAck = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+struct PausedHibernateAck {
+    inner: crate::core::StorageService,
+    pause: std::sync::Mutex<Option<HibernateAck>>,
+}
+
+#[async_trait]
+impl crate::contracts::SessionStorage for PausedHibernateAck {
+    async fn execute(
+        &self,
+        request: crate::contracts::SessionStorageRequest,
+    ) -> Result<crate::contracts::SessionStorageResponse> {
+        let hibernate = matches!(
+            request,
+            crate::contracts::SessionStorageRequest::HibernateWriter { .. }
+        );
+        let response = self.inner.execute(request).await?;
+        if hibernate {
+            let pause = self.pause.lock().unwrap().take();
+            if let Some((entered, resume)) = pause {
+                entered.send(()).unwrap();
+                resume.await?;
+            }
+        }
+        Ok(response)
+    }
+
+    fn execute_blocking(
+        &self,
+        request: crate::contracts::SessionStorageRequest,
+    ) -> Result<crate::contracts::SessionStorageResponse> {
+        self.inner.execute_blocking(request)
+    }
+}
+
+#[tokio::test]
+async fn cold_reads_do_not_wait_for_idle_writer_hibernation_ack() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (entered, wait) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    let storage = Arc::new(PausedHibernateAck {
+        inner: crate::test_support::storage(std::path::Path::new(".")),
+        pause: std::sync::Mutex::new(Some((entered, resume))),
+    });
+    let store =
+        SessionStore::new(storage, root.path(), workspace.path(), new_session_id()).unwrap();
+    let thread = new_thread_id();
+    store
+        .append_history(
+            thread,
+            None,
+            &[CanonicalMessage::text(MessageRole::User, "previous input")],
+        )
+        .await
+        .unwrap();
+    let expected = store.conversation_snapshot().unwrap();
+    let journal = std::fs::read(store.journal_path()).unwrap();
+    let runtime = Arc::new(
+        AgentRuntime::builder(AppConfig::default(), workspace.path().to_owned())
+            .with_config_path(Some(&root.path().join("config.toml")))
+            .with_module_catalog(test_catalog())
+            .resume_from_session_view(store.clone(), expected.revision, 1, thread)
+            .build()
+            .unwrap(),
+    );
+    runtime.validate_cached_resume().await.unwrap();
+    assert!(runtime.session.history_resident.load(Ordering::SeqCst));
+    let cleanup = tokio::spawn({
+        let runtime = runtime.clone();
+        async move { runtime.release_idle_component_workers().await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("writer hibernates before its acknowledgement is paused")
+        .unwrap();
+    assert!(!runtime.session.history_resident.load(Ordering::SeqCst));
+    let reads = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::try_join!(runtime.history(), runtime.conversation_snapshot())
+    })
+    .await;
+    let cleanup_still_pending = !cleanup.is_finished();
+    let write_admission_still_held = runtime.session.run_lock.try_lock().is_err();
+    release.send(()).unwrap();
+    cleanup.await.unwrap().unwrap();
+
+    let (history, snapshot) = reads
+        .expect("read-only history must not wait for a writer hibernation acknowledgement")
+        .unwrap();
+    assert!(cleanup_still_pending && write_admission_still_held);
+    assert_eq!(history, expected.messages);
+    assert_eq!(snapshot, expected);
+    assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
+
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    replace_workflow_for_test(&runtime, Arc::new(CaptureHistory(seen.clone()))).await;
+    runtime.run("continue".into()).await.unwrap();
+    assert_eq!(
+        seen.lock().unwrap()[0]
+            .iter()
+            .map(message_text_for_test)
+            .collect::<Vec<_>>(),
+        ["previous input", "continue"]
+    );
+    assert_eq!(
+        runtime.history().await.unwrap(),
+        store.load_messages().unwrap()
+    );
+}
+
 async fn cold_store(root: &std::path::Path, workspace: &std::path::Path) -> SessionStore {
     let fixture = tempfile::tempdir().unwrap();
     let source = SessionStore::new(
@@ -221,6 +335,122 @@ impl crate::contracts::SessionStorage for PausedHistoryRead {
     }
 }
 
+async fn cold_read_and_next_turn(include_model_context: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut store = cold_store(root.path(), workspace.path()).await;
+    let original = store.conversation_snapshot().unwrap();
+    let storage = Arc::new(PausedHistoryRead {
+        inner: store.service.clone(),
+        pause: Default::default(),
+    });
+    store.service = storage.clone();
+    let runtime = Arc::new(
+        AgentRuntime::builder(AppConfig::default(), workspace.path().into())
+            .with_config_path(Some(&root.path().join("config.toml")))
+            .with_module_catalog(test_catalog())
+            .resume_from_session_view(
+                store.clone(),
+                original.revision,
+                original.messages.len(),
+                new_thread_id(),
+            )
+            .build()
+            .unwrap(),
+    );
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    replace_workflow_for_test(&runtime, Arc::new(CaptureHistory(seen.clone()))).await;
+    assert!(!runtime.session.history_resident.load(Ordering::SeqCst));
+
+    let (entered, wait) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    *storage.pause.lock().unwrap() = Some((entered, resume));
+    let reader = tokio::spawn({
+        let runtime = runtime.clone();
+        async move {
+            if include_model_context {
+                runtime.conversation_snapshot().await
+            } else {
+                Ok(ConversationSnapshot {
+                    messages: runtime.history().await?,
+                    revision: 0,
+                    model_context: vec![],
+                })
+            }
+        }
+    });
+    // The reader already opened its immutable store snapshot. Pause at
+    // ReadConversation itself, before any rows or context have been read.
+    tokio::time::timeout(Duration::from_secs(3), wait)
+        .await
+        .expect("cold reader must reach storage")
+        .unwrap();
+
+    // A second lookup of either kind still waits behind the admitted
+    // cold decode. Cancel only that waiter before exercising the turn.
+    let other_completed = if include_model_context {
+        tokio::time::timeout(Duration::from_millis(100), runtime.history())
+            .await
+            .is_ok()
+    } else {
+        tokio::time::timeout(Duration::from_millis(100), runtime.conversation_snapshot())
+            .await
+            .is_ok()
+    };
+    assert!(
+        !other_completed,
+        "only one full cold decode should be admitted"
+    );
+
+    let mut next = tokio::spawn({
+        let runtime = runtime.clone();
+        async move { runtime.run("next message".into()).await }
+    });
+    let early = tokio::time::timeout(Duration::from_secs(1), &mut next).await;
+    release.send(()).unwrap();
+    let snapshot = reader.await.unwrap().unwrap();
+    assert_eq!(snapshot.messages, original.messages);
+    if include_model_context {
+        assert_eq!(snapshot, original);
+    }
+    let was_early = early.is_ok();
+    let result = match early {
+        Ok(join) => join,
+        Err(_) => tokio::time::timeout(Duration::from_secs(3), next)
+            .await
+            .expect("turn must finish once the reader is released"),
+    };
+    result.unwrap().unwrap();
+    let calls = seen.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(message_text_for_test(&calls[0][0]), "canonical source");
+    assert_eq!(
+        message_text_for_test(calls[0].last().unwrap()),
+        "next message"
+    );
+    let after = store.conversation_snapshot().unwrap();
+    assert!(after.revision > original.revision);
+    assert_eq!(
+        after
+            .messages
+            .iter()
+            .map(message_text_for_test)
+            .collect::<Vec<_>>(),
+        ["canonical source", "next message", "finished"]
+    );
+    assert!(was_early, "a pinned cold read must not block the next turn");
+}
+
+#[tokio::test]
+async fn cold_reader_does_not_block_the_next_turn_from_history() {
+    cold_read_and_next_turn(false).await;
+}
+
+#[tokio::test]
+async fn cold_reader_does_not_block_the_next_turn_from_conversation() {
+    cold_read_and_next_turn(true).await;
+}
+
 #[tokio::test]
 async fn cold_history_count_is_available_while_snapshot_is_pending() {
     use futures_util::FutureExt as _;
@@ -283,4 +513,106 @@ async fn cold_history_count_is_available_while_snapshot_is_pending() {
         assert!(!runtime.session.history_resident.load(Ordering::SeqCst));
         assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
     }
+}
+
+struct FailsOneHibernate {
+    inner: crate::core::StorageService,
+    attempts: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl crate::contracts::SessionStorage for FailsOneHibernate {
+    async fn execute(
+        &self,
+        request: crate::contracts::SessionStorageRequest,
+    ) -> Result<crate::contracts::SessionStorageResponse> {
+        if matches!(
+            request,
+            crate::contracts::SessionStorageRequest::HibernateWriter { .. }
+        ) && self.attempts.fetch_add(1, Ordering::SeqCst) == 0
+        {
+            anyhow::bail!("temporary storage cleanup refusal");
+        }
+        self.inner.execute(request).await
+    }
+
+    fn execute_blocking(
+        &self,
+        request: crate::contracts::SessionStorageRequest,
+    ) -> Result<crate::contracts::SessionStorageResponse> {
+        self.inner.execute_blocking(request)
+    }
+}
+
+#[tokio::test]
+async fn failed_writer_hibernation_is_retried_only_on_the_next_idle_cleanup() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let storage = Arc::new(FailsOneHibernate {
+        inner: crate::test_support::storage(std::path::Path::new(".")),
+        attempts: Default::default(),
+    });
+    let store = SessionStore::new(
+        storage.clone(),
+        root.path(),
+        workspace.path(),
+        new_session_id(),
+    )
+    .unwrap();
+    let thread = new_thread_id();
+    store
+        .append_history(
+            thread,
+            None,
+            &[CanonicalMessage::text(MessageRole::User, "seed")],
+        )
+        .await
+        .unwrap();
+    let runtime = AgentRuntime::builder(AppConfig::default(), workspace.path().to_owned())
+        .with_config_path(Some(&root.path().join("config.toml")))
+        .with_module_catalog(test_catalog())
+        .resume_from_session_view(store.clone(), 1, 1, thread)
+        .build()
+        .unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    replace_workflow_for_test(&runtime, Arc::new(CaptureHistory(seen.clone()))).await;
+
+    runtime.run("first".into()).await.unwrap();
+    let journal = std::fs::read(store.journal_path()).unwrap();
+    assert!(!runtime.session.history_resident.load(Ordering::SeqCst));
+    assert_eq!(
+        storage.attempts.load(Ordering::SeqCst),
+        1,
+        "no immediate retry"
+    );
+    {
+        let _active = runtime.session.run_lock.lock().await;
+        runtime.release_idle_component_workers().await.unwrap();
+        assert_eq!(storage.attempts.load(Ordering::SeqCst), 1);
+    }
+    runtime.release_idle_component_workers().await.unwrap();
+    assert_eq!(
+        storage.attempts.load(Ordering::SeqCst),
+        2,
+        "the already cold runtime must not forget the failed writer cleanup"
+    );
+    runtime.release_idle_component_workers().await.unwrap();
+    assert_eq!(
+        storage.attempts.load(Ordering::SeqCst),
+        2,
+        "the acknowledgement clears pending cleanup"
+    );
+    assert_eq!(std::fs::read(store.journal_path()).unwrap(), journal);
+
+    runtime.run("continue".into()).await.unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(
+        seen[1]
+            .iter()
+            .map(message_text_for_test)
+            .collect::<Vec<_>>(),
+        vec!["seed", "first", "finished", "continue"]
+    );
+    assert_eq!(runtime.session.session_id, store.session_id());
 }

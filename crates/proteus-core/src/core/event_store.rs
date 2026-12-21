@@ -92,13 +92,23 @@ fn lock_for_path(path: &Path) -> Arc<Mutex<()>> {
 }
 
 fn canonicalize_lock_path(path: &Path) -> PathBuf {
-    if let Ok(canonical) = std::fs::canonicalize(path) {
-        return canonical;
-    }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-        && let Ok(canonical_parent) = std::fs::canonicalize(parent)
-    {
-        return canonical_parent.join(name);
+    // The first append may create several missing directories. Resolve
+    // the longest existing prefix so ordinary aliases already share a
+    // gate, without altering the path used for file operations.
+    for ancestor in path.ancestors() {
+        let existing = if ancestor.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            ancestor
+        };
+        if let Ok(mut canonical) = std::fs::canonicalize(existing)
+            && let Ok(suffix) = path.strip_prefix(ancestor)
+        {
+            if !suffix.as_os_str().is_empty() {
+                canonical.push(suffix);
+            }
+            return canonical;
+        }
     }
     path.to_path_buf()
 }

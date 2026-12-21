@@ -153,6 +153,40 @@ fn round_trip(frame: Value) -> Result<()> {
 }
 
 #[test]
+fn paging_weight_precheck_keeps_the_exact_threshold() {
+    fn reference_weight(value: &Value) -> usize {
+        32 + match value {
+            Value::String(text) => text.len(),
+            Value::Array(items) => items.iter().map(reference_weight).sum(),
+            Value::Object(fields) => fields
+                .iter()
+                .map(|(name, value)| 96 + name.len() + reference_weight(value))
+                .sum(),
+            _ => 0,
+        }
+    }
+
+    let samples = [
+        Value::Null,
+        json!(42),
+        json!([]),
+        json!({}),
+        json!(""),
+        json!("я🦀\n\"\\"),
+        json!([false, 7.5, null, {}, [], "", {"текст": "слово"}]),
+        json!({"quote": [{"пусто": ""}, []], "part": {"content": "🦀".repeat(300)}}),
+        rows(),
+    ];
+    for value in samples {
+        let expected = reference_weight(&value);
+        assert_eq!(weight(&value), expected);
+        for cap in 0..=expected + 2 {
+            assert_eq!(weight_below(&value, cap), expected < cap, "cap={cap}");
+        }
+    }
+}
+
+#[test]
 fn multiple_arrays_delta_seeds_and_large_utf8_rows_preserve_exact_order() -> Result<()> {
     let rows = rows();
     let big = json!([{"id":1,"text":"\u{0001}🦀\"\\".repeat(1234)},null,{},"𐀀".repeat(513)]);

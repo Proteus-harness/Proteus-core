@@ -60,21 +60,27 @@ impl ModelContextState {
         if self.steps.is_empty() {
             return Some(ModelSteps::new());
         }
-        Some(
-            rows.windows(2)
-                .filter_map(|pair| {
-                    let (assistant, tool) = (&pair[0], &pair[1]);
-                    if assistant.role != MessageRole::Assistant
-                        || tool.role != MessageRole::Tool
-                        || assistant.metadata.get(HISTORY_REF_KEY).is_some()
-                        || tool.metadata.get(HISTORY_REF_KEY).is_some()
-                    {
-                        return None;
-                    }
-                    Some((assistant.id, *self.steps.get(&assistant.id)?))
-                })
-                .collect(),
-        )
+        let candidates = rows.windows(2).filter_map(|pair| {
+            let (assistant, tool) = (&pair[0], &pair[1]);
+            if assistant.role != MessageRole::Assistant
+                || tool.role != MessageRole::Tool
+                || assistant.metadata.get(HISTORY_REF_KEY).is_some()
+                || tool.metadata.get(HISTORY_REF_KEY).is_some()
+            {
+                return None;
+            }
+            Some((assistant.id, *self.steps.get(&assistant.id)?))
+        });
+        let mut selected = ModelSteps::new();
+        for (id, usage) in candidates {
+            selected.insert(id, usage);
+            // Further matches can only repeat a stored ID with the same usage.
+            // Count distinct matches because a caller may repeat input rows.
+            if selected.len() == self.steps.len() {
+                break;
+            }
+        }
+        Some(selected)
     }
 
     pub fn snapshot(&self) -> Vec<ModelContextObservation> {

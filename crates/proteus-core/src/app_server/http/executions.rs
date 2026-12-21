@@ -35,6 +35,7 @@ pub(super) async fn get(state: &HttpAppState, id: &str) -> HttpResponse {
         state.operations.snapshot(),
         launch.config_path.as_deref(),
         ExecutionId::from_uuid(id),
+        (),
     )
     .await
     {

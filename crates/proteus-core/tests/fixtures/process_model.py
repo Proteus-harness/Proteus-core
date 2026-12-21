@@ -25,6 +25,17 @@ def initialize(params):
         if "pid_marker" in export["module_config"]:
             with Path(export["module_config"]["pid_marker"]).open("a") as file:
                 file.write(str(os.getpid()) + "\n")
+        if gate := export["module_config"].get("test_restart_gate"):
+            first = Path(gate["first"])
+            if first.exists():
+                Path(gate["ready"]).touch()
+                deadline = time.monotonic() + 8
+                while not Path(gate["release"]).exists():
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("test restart gate was not released")
+                    time.sleep(0.005)
+            else:
+                first.touch()
         exports.append({key: export[key] for key in ("slot", "module_id", "contract_version", "composition")})
         exports[-1]["module_features"] = [feature for feature in export["host_features"]
                                         if feature in export["module_config"].get("features", ["model.catalog.v1", "model.quota.v1"])]

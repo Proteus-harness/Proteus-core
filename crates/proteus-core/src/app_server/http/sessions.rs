@@ -55,7 +55,7 @@ pub(super) async fn session_summaries(
     .await??;
     // Merge against one roster, without holding the directory mutex while
     // reading activity or history from a session.
-    let live = state.session_servers.lock().await.clone();
+    let live = state.session_servers.lock().await.by_dir.clone();
     let mut matched_live = HashSet::new();
     let mut summaries = stored_summaries;
 
@@ -140,7 +140,7 @@ async fn resolve_read(
     state.resolve_session_read(path).await
 }
 
-fn read_store(
+pub(super) fn read_store(
     storage: crate::core::StorageService,
     dir: PathBuf,
     opened: Option<SessionStore>,
@@ -681,7 +681,7 @@ pub(super) async fn tool_state_json(
     query: Option<&str>,
 ) -> Result<proteus_contracts::app_protocol::AppLatestToolState> {
     // An absent tool index is not evidence of a live session.
-    let (dir, _) = resolve_read(state, query).await?;
+    let (dir, opened) = resolve_read(state, query).await?;
     let [name] = query_params(query, ["name"])?;
     let name = name.ok_or_else(|| anyhow!("name query parameter is required"))?;
     anyhow::ensure!(
@@ -690,7 +690,7 @@ pub(super) async fn tool_state_json(
     );
     let storage = state.storage_service()?;
     tokio::task::spawn_blocking(move || {
-        let store = SessionStore::open(storage, dir)?;
+        let store = read_store(storage, dir, opened)?;
         #[cfg(unix)]
         {
             crate::app_server::read_model::latest_tool_state(&store, &name)

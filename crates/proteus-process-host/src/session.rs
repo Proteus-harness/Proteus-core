@@ -8,6 +8,24 @@ use crate::{
     ProcessTransportLimits, ReceiveFrameError, ReceiveLimits, receive::BufferedFrame,
 };
 
+fn drain_buffered_notifications(notifications: &mut Vec<BufferedFrame>) -> Vec<Value> {
+    const REUSABLE_SLOTS: usize = 32;
+
+    let drained = notifications
+        .drain(..)
+        .map(BufferedFrame::into_value)
+        .collect();
+    // A transient burst should not set this long-lived worker's idle footprint.
+    // Keep the usual small queue warm without retaining a bulk allocation.
+    if notifications.capacity() > REUSABLE_SLOTS {
+        *notifications = Vec::new();
+    }
+    drained
+}
+
+#[cfg(test)]
+mod notification_storage_tests;
+
 /// Sequential JSON-RPC-style facade over a protocol-neutral duplex transport.
 ///
 /// LSP keeps its existing
@@ -18,6 +36,17 @@ pub struct ProcessSession<F: Framing> {
     transport: ProcessTransport<F>,
     next_request_id: i64,
     notifications: Vec<BufferedFrame>,
+}
+
+fn outbound_message(id: Option<i64>, method: &str, params: Value) -> Value {
+    // Build only the RPC metadata through serde; the caller already owns a
+    // JSON tree. Move it into the same envelope instead of serializing a copy.
+    let mut message = match id {
+        Some(id) => json!({"jsonrpc": "2.0", "id": id, "method": method}),
+        None => json!({"jsonrpc": "2.0", "method": method}),
+    };
+    message["params"] = params;
+    message
 }
 
 impl<F: Framing> ProcessSession<F> {
@@ -85,12 +114,7 @@ impl<F: Framing> ProcessSession<F> {
 
     pub fn request(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
         let request_id = self.next_request_id();
-        let request = json!({
-            "jsonrpc": "2.0",
-            "id": request_id,
-            "method": method,
-            "params": params,
-        });
+        let request = outbound_message(Some(request_id), method, params);
         let started = Instant::now();
         let dispatch = self.frame_writer().queue_frame(request)?;
         match dispatch.wait_timeout(timeout.saturating_sub(started.elapsed())) {
@@ -107,19 +131,11 @@ impl<F: Framing> ProcessSession<F> {
     }
 
     pub fn notify(&mut self, method: &str, params: Value) -> Result<()> {
-        let notification = json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        });
-        self.send_frame(notification)
+        self.send_frame(outbound_message(None, method, params))
     }
 
     pub fn drain_notifications(&mut self) -> Vec<Value> {
-        self.notifications
-            .drain(..)
-            .map(BufferedFrame::into_value)
-            .collect()
+        drain_buffered_notifications(&mut self.notifications)
     }
 
     pub fn wait_notification(&mut self, method: &str, timeout: Duration) -> Result<Value> {
@@ -150,7 +166,7 @@ impl<F: Framing> ProcessSession<F> {
         timeout: Duration,
     ) -> Result<Value> {
         loop {
-            let message = self.recv_frame_before(started, timeout, "response")?;
+            let mut message = self.recv_frame_before(started, timeout, "response")?;
             if is_notification(message.value()) {
                 self.notifications.push(message);
                 continue;
@@ -166,9 +182,7 @@ impl<F: Framing> ProcessSession<F> {
                 bail!("JSON-RPC error response: {error}");
             }
             return message
-                .value()
-                .get("result")
-                .cloned()
+                .take_field("result")
                 .ok_or_else(|| anyhow!("JSON-RPC response missing result"));
         }
     }
@@ -231,9 +245,14 @@ impl<F: Framing> ProcessSession<F> {
 }
 
 fn is_notification(message: &Value) -> bool {
-    message.get("id").is_none() && notification_method(message).is_some()
+    notification_method(message).is_some()
 }
 
 fn notification_method(message: &Value) -> Option<&str> {
+    // A peer request can share the method name of a notification. Both the
+    // current wait and deferred queue use the same notification classifier.
+    if message.get("id").is_some() {
+        return None;
+    }
     message.get("method").and_then(Value::as_str)
 }

@@ -91,3 +91,63 @@ async fn event_sinks_share_only_the_live_gate_for_the_same_physical_path() {
     drop(second);
     assert!(lifetime.upgrade().is_none());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn aliases_share_one_append_owner_even_before_nested_log_directory_exists() {
+    let workspace = tempfile::tempdir().unwrap();
+    let real = workspace.path().join("project");
+    std::fs::create_dir(&real).unwrap();
+    let alias = workspace.path().join("project-link");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+    let first = JsonlEventStore::new(real.join("output/trace/events.jsonl"), true, None);
+    let second = JsonlEventStore::new(alias.join("output/trace/events.jsonl"), true, None);
+    let different = JsonlEventStore::new(alias.join("output/trace/other.jsonl"), true, None);
+    assert!(!real.join("output").exists());
+    assert!(!Arc::ptr_eq(&first.lock, &different.lock));
+    let guard = first.lock.lock().await;
+    assert_eq!(
+        (
+            Arc::ptr_eq(&first.lock, &second.lock),
+            second.lock.try_lock().is_err()
+        ),
+        (true, true),
+        "two spellings of a new nested log must serialize before directory creation"
+    );
+
+    let context = EventContext::new(new_session_id(), new_thread_id(), None);
+    let left = EventEnvelope::new(
+        context.clone(),
+        1,
+        Event::AssistantReasoningDelta {
+            text: "first".into(),
+        },
+    );
+    let right = EventEnvelope::new(
+        context,
+        2,
+        Event::AssistantReasoningDelta {
+            text: "second".into(),
+        },
+    );
+    let mut a = Box::pin(first.append(left.clone()));
+    let mut b = Box::pin(second.append(right.clone()));
+    assert!(futures_util::poll!(&mut a).is_pending());
+    assert!(futures_util::poll!(&mut b).is_pending());
+    assert!(!real.join("output").exists());
+    drop(guard);
+    let (a, b) = tokio::join!(a, b);
+    a.unwrap();
+    b.unwrap();
+
+    let reopened = JsonlEventStore::new(real.join("output/trace/events.jsonl"), true, None);
+    assert!(Arc::ptr_eq(&first.lock, &reopened.lock));
+    let written = std::fs::read_to_string(alias.join("output/trace/events.jsonl")).unwrap();
+    let rows = written
+        .lines()
+        .map(serde_json::from_str::<EventEnvelope>)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(rows, [left, right]);
+}

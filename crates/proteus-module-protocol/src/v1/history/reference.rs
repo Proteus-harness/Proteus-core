@@ -303,20 +303,41 @@ impl HistoryRef {
     }
 
     fn matching(&self, rows: &mut [Row]) -> Vec<[usize; 3]> {
-        // A chain per digest preserves duplicate rows and works without IDs.
-        let mut index = HashMap::with_capacity(self.rows.len());
-        let mut next = vec![None; self.rows.len()];
-        for (i, row) in self.rows.iter().enumerate().rev() {
-            next[i] = index.insert(row.digest, i);
+        // The first eligible match at each equal leading position is that
+        // exact source row, even when its key is repeated later.
+        let mut prefix = 0;
+        for (old, row) in self.rows.iter().zip(rows.iter_mut()) {
+            if old.digest != row.digest {
+                break;
+            }
+            row.body = old.body.clone();
+            prefix += 1;
         }
         let mut spans: Vec<[usize; 3]> = vec![];
-        let mut cursor = 0;
-        for (at, row) in rows.iter_mut().enumerate() {
+        if prefix != 0 {
+            spans.push([0, 0, prefix]);
+        }
+        let source = &self.rows[prefix..];
+        let target = &mut rows[prefix..];
+        if source.is_empty() || target.is_empty() {
+            return spans;
+        }
+
+        // Chain only the remaining source positions. Absolute positions keep
+        // the original cursor and wire span rules for duplicate rows.
+        let mut index = HashMap::with_capacity(source.len());
+        let mut next = vec![None; source.len()];
+        for (i, row) in source.iter().enumerate().rev() {
+            next[i] = index.insert(row.digest, prefix + i);
+        }
+        let mut cursor = prefix;
+        for (offset, row) in target.iter_mut().enumerate() {
+            let at = prefix + offset;
             let Some(start) = index.get_mut(&row.digest) else {
                 continue;
             };
             while *start < cursor {
-                let Some(i) = next[*start] else { break };
+                let Some(i) = next[*start - prefix] else { break };
                 *start = i;
             }
             if *start < cursor {
@@ -450,5 +471,77 @@ impl HistoryRef {
             revision,
             rows: rows.into(),
         })
+    }
+}
+
+#[cfg(test)]
+mod matching_tests {
+    use super::*;
+
+    fn opaque_row(id: usize, body: Body) -> Row {
+        let mut digest = [0; 32];
+        digest[..std::mem::size_of::<usize>()].copy_from_slice(&id.to_le_bytes());
+        Row { digest, weight: 1, body }
+    }
+
+    fn reference(rows: Vec<Row>) -> HistoryRef {
+        HistoryRef { scope: Scope([0; 16]), revision: String::new(), rows: rows.into() }
+    }
+
+    fn tiny_histories() -> Vec<Vec<usize>> {
+        (0..=4_u32)
+            .flat_map(|len| {
+                (0..3_usize.pow(len)).map(move |mut code| {
+                    (0..len).map(|_| {
+                        let id = code % 3;
+                        code /= 3;
+                        id
+                    }).collect()
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn matching_reuses_the_same_first_eligible_occurrences_after_an_equal_prefix() {
+        let histories = tiny_histories();
+        for prior in &histories {
+            let bodies = prior.iter().map(|id| Arc::new(json!(id)))
+                .collect::<Vec<_>>();
+            let base = reference(prior.iter().zip(&bodies).map(|(&id, body)| {
+                opaque_row(id, Body::Inline(Arc::clone(body)))
+            }).collect());
+            for incoming in &histories {
+                // Direct greedy interpretation independent of prefix or index.
+                let mut reused = Vec::new();
+                let mut cursor = 0;
+                for (target, id) in incoming.iter().enumerate() {
+                    if let Some(offset) = prior[cursor..].iter().position(|old| old == id) {
+                        cursor += offset + 1;
+                        reused.push((target, cursor - 1));
+                    }
+                }
+                let mut rows = incoming.iter().map(|&id| opaque_row(id, Body::IndexOnly))
+                    .collect::<Vec<_>>();
+                let spans = base.matching(&mut rows);
+                let expanded = spans.iter().flat_map(|&[target, source, count]| {
+                    (0..count).map(move |offset| (target + offset, source + offset))
+                }).collect::<Vec<_>>();
+                assert_eq!(expanded, reused, "prior={prior:?}, incoming={incoming:?}");
+                for (target, row) in rows.iter().enumerate() {
+                    match (reused.iter().find(|(at, _)| *at == target), &row.body) {
+                        (Some(&(_, source)), Body::Inline(body)) => {
+                            assert!(Arc::ptr_eq(body, &bodies[source]));
+                        }
+                        (None, Body::IndexOnly) => {}
+                        _ => panic!("unexpected retained body at {target}"),
+                    }
+                }
+                assert!(!spans.windows(2).any(|pair| {
+                    let [[at, from, n], [next_at, next_from, _]] = pair else { unreachable!() };
+                    at + n == *next_at && from + n == *next_from
+                }), "adjacent reusable rows must share one span");
+            }
+        }
     }
 }

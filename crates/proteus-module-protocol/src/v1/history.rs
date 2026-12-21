@@ -70,15 +70,39 @@ fn path(slot: &str, method: &str, params: &Value) -> Option<&'static str> {
 }
 
 // Limit retained strings and JSON nodes, including object allocation overhead.
-// Walk the tree without serializing the history merely to measure its size.
+// Both exact accounting and the paging precheck use the same weights.
+fn visit_weight(v: &Value, charge: &mut impl FnMut(usize) -> bool) -> bool {
+    if !charge(32) {
+        return false;
+    }
+    match v {
+        Value::String(s) => charge(s.len()),
+        Value::Array(a) => a.iter().all(|v| visit_weight(v, charge)),
+        Value::Object(o) => o
+            .iter()
+            .all(|(k, v)| charge(96 + k.len()) && visit_weight(v, charge)),
+        _ => true,
+    }
+}
+
 fn weight(v: &Value) -> usize {
-    32usize
-        + match v {
-            Value::String(s) => s.len(),
-            Value::Array(a) => a.iter().map(weight).sum(),
-            Value::Object(o) => o.iter().map(|(k, v)| 96 + k.len() + weight(v)).sum(),
-            _ => 0,
+    let mut total = 0;
+    visit_weight(v, &mut |size| {
+        total += size;
+        true
+    });
+    total
+}
+
+fn weight_below(v: &Value, cap: usize) -> bool {
+    let mut remaining = cap;
+    visit_weight(v, &mut |size| {
+        if size >= remaining {
+            return false;
         }
+        remaining -= size;
+        true
+    })
 }
 
 fn take_added(value: &mut Value, spans: &[[usize; 3]]) -> Value {
@@ -109,23 +133,33 @@ impl Base {
         previous: Option<&Self>,
         spans: &[[usize; 3]],
     ) -> Self {
-        // Reuse the immutable rows, including when an older callback is
-        // in flight. Only new or changed rows need to be copied into the cache.
-        let mut rows = Vec::with_capacity(items.len());
-        let mut cursor = 0;
-        if let Some(base) = previous {
-            for &[at, start, n] in spans {
-                rows.extend(items[cursor..at].iter().cloned().map(Arc::new));
-                rows.extend_from_slice(&base.messages[start..start + n]);
-                cursor = at + n;
+        let messages = if let (Some(base), [[0, 0, count]]) = (previous, spans)
+            && *count == items.len()
+            && *count == base.messages.len()
+        {
+            // The established match or decoded delta covers the entire base.
+            // The new invocation id is independent of the immutable rows.
+            Arc::clone(&base.messages)
+        } else {
+            // Reuse immutable rows across overlapping callbacks. Only new or
+            // changed rows need to be copied into a new cache table.
+            let mut rows = Vec::with_capacity(items.len());
+            let mut cursor = 0;
+            if let Some(base) = previous {
+                for &[at, start, n] in spans {
+                    rows.extend(items[cursor..at].iter().cloned().map(Arc::new));
+                    rows.extend_from_slice(&base.messages[start..start + n]);
+                    cursor = at + n;
+                }
             }
-        }
-        rows.extend(items[cursor..].iter().cloned().map(Arc::new));
+            rows.extend(items[cursor..].iter().cloned().map(Arc::new));
+            rows.into()
+        };
         Self {
             id: id.to_owned(),
             export: export.clone(),
             reference: None,
-            messages: rows.into(),
+            messages,
         }
     }
 

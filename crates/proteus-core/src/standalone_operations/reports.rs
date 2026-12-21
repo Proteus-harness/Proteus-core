@@ -31,7 +31,7 @@ static ACTIVE: Semaphore = Semaphore::const_new(4);
 pub(crate) struct ReportStream {
     fifo: Fifo<Row, Result<(), Failure>>,
     cursor: Uuid,
-    _permit: SemaphorePermit<'static>,
+    _permit: Arc<SemaphorePermit<'static>>,
     generation: Arc<Generation>,
     root: PathBuf,
     report_id: Uuid,
@@ -86,9 +86,11 @@ impl ReportStream {
     ) -> Result<Self, OperationError> {
         let generation = generation.ok_or(OperationError::Disabled)?;
         validate(&input)?;
-        let permit = ACTIVE
-            .try_acquire()
-            .context("execution report limit reached")?;
+        let permit = Arc::new(
+            ACTIVE
+                .try_acquire()
+                .context("execution report limit reached")?,
+        );
         let root = resolve_root(&generation.settings, config_path)?;
         let ids = input.execution_ids;
         let (output, replay) = match artifact::read(&root, input.report_id)? {
@@ -107,9 +109,17 @@ impl ReportStream {
             .start(QUEUE_ROWS, QUEUE_BYTES, |sender| {
                 let generation = generation.clone();
                 let config_path = config_path.map(Path::to_owned);
+                let permit = permit.clone();
                 tokio::spawn(async move {
-                    let result =
-                        produce(&sender, generation, config_path.as_deref(), ids, replay).await;
+                    let result = produce(
+                        &sender,
+                        generation,
+                        config_path.as_deref(),
+                        ids,
+                        replay,
+                        permit,
+                    )
+                    .await;
                     let _ = sender.send(Frame::End(result), 1).await;
                 })
             })
@@ -188,12 +198,13 @@ async fn produce(
     config_path: Option<&Path>,
     ids: Vec<ExecutionId>,
     mut replay: Option<std::vec::IntoIter<Row>>,
+    permit: Arc<SemaphorePermit<'static>>,
 ) -> Result<(), Failure> {
     for id in ids {
         let row = if let Some(replay) = &mut replay {
             replay.next().ok_or(Failure::Unavailable)?
         } else {
-            match super::read(Some(generation.clone()), config_path, id).await {
+            match super::read(Some(generation.clone()), config_path, id, permit.clone()).await {
                 Ok(Some(ExecutionResult::Completed {
                     execution_id,
                     result,

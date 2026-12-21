@@ -173,6 +173,35 @@ class Server:
         return dict(stats, ms=elapsed, wire_bytes=dict(delta), ipc_bytes=sum(delta.values()))
 
 
+CORE_READY_TIMEOUT = 300
+CORE_READY_LIMIT = 64 * 1024
+
+
+def read_core_ready(stream):
+    # Readiness is a single newline-terminated stdout frame. Polling only the
+    # first byte and then using readline() leaves partial frames unbounded.
+    fd = stream.fileno()
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
+    deadline = time.monotonic() + CORE_READY_TIMEOUT
+    frame = bytearray()
+    while len(frame) < CORE_READY_LIMIT:
+        left = deadline - time.monotonic()
+        if left <= 0 or not poller.poll(math.ceil(left * 1000)):
+            raise TimeoutError("Core readiness timeout")
+        chunk = os.read(fd, min(4096, CORE_READY_LIMIT - len(frame)))
+        if not chunk:
+            if frame:
+                raise ValueError("Core exited before completing readiness")
+            raise ValueError("Core exited before readiness")
+        newline = chunk.find(b"\n")
+        if newline >= 0:
+            frame.extend(chunk[:newline + 1])
+            return frame
+        frame.extend(chunk)
+    raise ValueError("Core readiness frame is too large")
+
+
 @contextmanager
 def core(paths, root, env, workspace, session, wire, port):
     token = uid()
@@ -185,9 +214,7 @@ def core(paths, root, env, workspace, session, wire, port):
         env = dict(env, PROTEUS_HISTORY_TRACE="1")
     proc = subprocess.Popen(args, cwd=workspace, stdout=subprocess.PIPE, env=env, start_new_session=True)
     try:
-        require(select.select([proc.stdout], [], [], 300)[0], "Core readiness timeout")
-        line = proc.stdout.readline()
-        require(line, "Core exited before readiness")
+        line = read_core_ready(proc.stdout)
         opened = dict(startup_resume_ms=(time.monotonic() - start) * 1000, wire_bytes=dict(wire.snapshot()),
                       **probe.sample(proc.pid))
         server = Server(proc.pid, json.loads(line)["origin"], token, wire, opened)

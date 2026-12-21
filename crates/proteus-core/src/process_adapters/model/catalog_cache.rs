@@ -116,26 +116,28 @@ impl ProcessExportConfig {
         });
     }
 
+    /// The second result says whether this read may have touched the worker.
     pub(crate) async fn read_model_catalog(
         &self,
         workspace: &Path,
         timeout_ms: u64,
         mode: CatalogRead,
-    ) -> Result<SharedCatalog> {
+    ) -> Result<(SharedCatalog, bool)> {
         let (budget, refresh) = match mode {
             CatalogRead::Interactive => (MODEL_METADATA_BUDGET, false),
             CatalogRead::Discover => (MODEL_DISCOVERY_BUDGET, false),
             CatalogRead::Refresh => (MODEL_METADATA_BUDGET, true),
         };
         let Ok(key) = self.execution_key(workspace) else {
-            return Ok(self
+            let catalog = self
                 .fetch_model_catalog(workspace, timeout_ms, budget)
                 .await?
-                .map(Arc::new));
+                .map(Arc::new);
+            return Ok((catalog, true));
         };
         let entry = connection_entry(key);
         if !refresh && let Some(catalog) = entry.fresh() {
-            return Ok(catalog);
+            return Ok((catalog, false));
         }
         // A short selection lookup must also stay bounded when a background
         // request already owns this connection's discovery lock.
@@ -146,7 +148,7 @@ impl ProcessExportConfig {
                 anyhow::anyhow!("process module {:?}: catalog timed out", self.module_id())
             })?;
         if !refresh && let Some(catalog) = entry.fresh() {
-            return Ok(catalog);
+            return Ok((catalog, false));
         }
 
         // The cache and disk write share the exact fetched value. Only the
@@ -161,7 +163,7 @@ impl ProcessExportConfig {
             let _ = tokio::task::spawn_blocking(move || write_snapshot(&path, snapshot.as_deref()))
                 .await;
         }
-        Ok(catalog)
+        Ok((catalog, true))
     }
 
     async fn fetch_model_catalog(

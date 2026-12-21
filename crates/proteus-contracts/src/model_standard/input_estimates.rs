@@ -1,5 +1,5 @@
 //! Advisory provider-owned sizing for opaque input. It grants no capabilities.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -128,9 +128,45 @@ impl ModelInputEstimate {
                 }
             }
             _ => {
-                let allowed: HashSet<_> = opaque_ids.collect();
-                self.parts
-                    .retain(|estimate| allowed.contains(&estimate.part_id));
+                // For a small retained context, use its opaque IDs directly.
+                // Otherwise switch after at most one entry per hint: never
+                // materialize the full history when only a few hints exist.
+                let limit = self.parts.len();
+                let mut allowed = HashSet::new();
+                let Some(next) = opaque_ids.find(|&id| {
+                    if allowed.len() < limit {
+                        allowed.insert(id);
+                        false
+                    } else {
+                        !allowed.contains(&id)
+                    }
+                }) else {
+                    self.parts.retain(|hint| allowed.contains(&hint.part_id));
+                    return;
+                };
+                let mut requested = self
+                    .parts
+                    .iter()
+                    .map(|hint| (hint.part_id, allowed.contains(&hint.part_id)))
+                    .collect::<HashMap<_, _>>();
+                drop(allowed);
+
+                let mut pending = requested.values().filter(|&&found| !found).count();
+                if pending == 0 {
+                    return;
+                }
+                for id in std::iter::once(next).chain(opaque_ids) {
+                    if let Some(found) = requested.get_mut(&id)
+                        && !*found
+                    {
+                        *found = true;
+                        pending -= 1;
+                        if pending == 0 {
+                            return;
+                        }
+                    }
+                }
+                self.parts.retain(|hint| requested[&hint.part_id]);
             }
         }
     }

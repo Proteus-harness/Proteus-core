@@ -106,6 +106,7 @@ pub(super) async fn execute_new_session(
     workspace: Option<PathBuf>,
 ) -> StdioOutput {
     let result = async {
+        state.ensure_session_admission().await?;
         let workspace = workspace
             .map(|path| {
                 let path = std::fs::canonicalize(&path)
@@ -146,7 +147,7 @@ pub(super) async fn execute_new_session(
             permission_mode,
         )
         .await?;
-        state.remember_server(next.clone()).await;
+        state.remember_server(next.clone()).await?;
         session_opened(&next).await
     }
     .await;
@@ -213,6 +214,7 @@ async fn resume_session(
     session_dir: PathBuf,
     preview: Option<ResumePreview>,
 ) -> Result<Value> {
+    state.ensure_session_admission().await?;
     let requested_key = canonicalize_session_dir_path(session_dir)?;
     let requested_gate = state.lock_session_lifecycle(&requested_key).await;
     let (session_dir, opened) = state.resolve_session_read(requested_key.clone()).await?;
@@ -255,7 +257,7 @@ async fn resume_session(
     if let Err(error) = next.release_idle_component_workers().await {
         eprintln!("warning: could not park workers after HTTP resume: {error:#}");
     }
-    state.remember_server(next.clone()).await;
+    state.remember_server(next.clone()).await?;
     session_opened(&next).await
 }
 
@@ -275,12 +277,6 @@ pub(super) async fn config_summary_with_activity(
     catalog: crate::app_server::config_summary::CatalogScope,
 ) -> ConfigSummary {
     let (mut summary, _) = server.project_config_summary(catalog).await;
-    if !matches!(
-        catalog,
-        crate::app_server::config_summary::CatalogScope::Local
-    ) {
-        server.rearm_idle_worker_retirement().await;
-    }
     summary.activity = Some(server.current_session_activity().await);
     summary
 }

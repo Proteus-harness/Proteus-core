@@ -139,17 +139,36 @@ enum LifecycleCommand {
 #[derive(Debug)]
 struct LifecycleInner {
     pid: u32,
-    commands: mpsc::Sender<LifecycleCommand>,
+    commands: mpsc::SyncSender<LifecycleCommand>,
     exit: Arc<ExitSignal>,
     commands_wake: Arc<MonitorWake>,
 }
 
-impl Drop for LifecycleInner {
-    fn drop(&mut self) {
-        let _ = self.commands.send(LifecycleCommand::Terminate);
+impl LifecycleInner {
+    fn command_channel() -> (
+        mpsc::SyncSender<LifecycleCommand>,
+        mpsc::Receiver<LifecycleCommand>,
+    ) {
+        mpsc::sync_channel(1)
+    }
+
+    fn request_termination(&self) {
+        // The monitor exits after the first command; a full slot already
+        // represents that same intent. Wake even if full: the first caller
+        // might not yet have sent its wake.
+        let _ = self.commands.try_send(LifecycleCommand::Terminate);
         self.commands_wake.notify();
     }
 }
+
+impl Drop for LifecycleInner {
+    fn drop(&mut self) {
+        self.request_termination();
+    }
+}
+
+#[cfg(test)]
+mod shutdown_intent_tests;
 
 /// Cloneable lifecycle handle for one concrete child-process generation.
 ///
@@ -174,7 +193,7 @@ impl fmt::Debug for ProcessLifecycle {
 impl ProcessLifecycle {
     pub(crate) fn spawn(child: Child, wake: ProcessWake) -> (Self, JoinHandle<()>) {
         let pid = child.id();
-        let (command_tx, command_rx) = mpsc::channel();
+        let (command_tx, command_rx) = LifecycleInner::command_channel();
         let exit = Arc::new(ExitSignal {
             wake,
             ..ExitSignal::default()
@@ -223,8 +242,7 @@ impl ProcessLifecycle {
         if let Some(exit) = self.try_exit()? {
             return Ok(exit);
         }
-        let _ = self.inner.commands.send(LifecycleCommand::Terminate);
-        self.inner.commands_wake.notify();
+        self.inner.request_termination();
         self.inner.exit.wait().into_result()
     }
 
@@ -234,12 +252,24 @@ impl ProcessLifecycle {
     }
 
     pub(crate) fn stopped_reason(&self) -> Option<String> {
-        self.inner.exit.current().map(|terminal| match terminal {
+        self.report_stopped(false)
+    }
+
+    pub(crate) fn stopped_reason_before_stdout_drained(&self) -> Option<String> {
+        self.report_stopped(true)
+    }
+
+    fn report_stopped(&self, stdout_draining: bool) -> Option<String> {
+        match self.inner.exit.current()? {
+            // On Unix the monitor cleans up the process group before reporting
+            // exit, so stdout can finish draining. The last response might
+            // still be in a pipe or in the transport's reader thread.
+            LifecycleTerminal::Exited(exit) if cfg!(unix) && stdout_draining && exit.success() => None,
             LifecycleTerminal::Exited(exit) => {
-                format!("child process {} exited {exit}", self.pid())
+                Some(format!("child process {} exited {exit}", self.pid()))
             }
-            LifecycleTerminal::Failed(reason) => reason,
-        })
+            LifecycleTerminal::Failed(reason) => Some(reason),
+        }
     }
 }
 

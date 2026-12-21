@@ -7,6 +7,9 @@ use std::{
 use proteus_kernel_contracts::ids::CallId;
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+mod trailing_string_tests;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -110,47 +113,51 @@ impl ToolResult {
         }
         use fmt::Write as _;
         let mut items = self.display_items();
-        // Keep exact sizing for short structured results.
-        let mut prefix = items.by_ref().map(|item| match item {
-            ToolDisplayItem::Text(text) => Cow::Borrowed(text),
-            item => Cow::Owned(item.to_string()),
-        });
-        let head = match (prefix.next(), prefix.next(), prefix.next()) {
+        // Keep exact sizing for short structured results without a sizing pass.
+        let head = match (items.next(), items.next(), items.next()) {
             (None, _, _) => return self.empty_status().to_owned(),
-            (Some(only), None, _) => return only.into_owned().into_boxed_str().into_string(),
-            (Some(first), Some(second), None) => return [first, second].join("\n"),
+            (Some(only), None, _) => {
+                return only.render().into_owned().into_boxed_str().into_string();
+            }
+            (Some(first), Some(second), None) => return [first.render(), second.render()].join("\n"),
             (Some(first), Some(second), Some(third)) => [first, second, third],
         };
         let known = self
             .display_items()
-            .map(|item| {
-                1 + match item {
-                    ToolDisplayItem::Text(text) => text.len(),
-                    ToolDisplayItem::Json(serde_json::Value::String(text)) => text.len() + 2,
-                    ToolDisplayItem::Media(kind, mime) => {
-                        "[ tool content: ]".len() + kind.len() + mime.len()
-                    }
-                    ToolDisplayItem::Json(_) => 0,
-                }
-            })
+            .map(|item| 1 + item.minimum_display_bytes().unwrap_or_default())
             .sum::<usize>()
             - 1;
-        let mut text =
-            String::with_capacity(known.max(head.iter().map(|s| s.len()).sum::<usize>() + 2));
-        for part in head {
-            if !text.is_empty() {
-                text.push('\n');
+        let mut text;
+        if head.iter().all(|item| item.minimum_display_bytes().is_some()) {
+            // With a useful lower bound, format straight into the result. In
+            // particular, long JSON strings don't need independent head buffers.
+            text = String::with_capacity(known);
+            for (index, item) in head.iter().enumerate() {
+                if index != 0 {
+                    text.push('\n');
+                }
+                write!(text, "{item}").expect("write to String");
             }
-            text.push_str(&part);
+        } else {
+            // Keep exact head sizing for arbitrary JSON with unknown length.
+            let head = head.map(ToolDisplayItem::render);
+            text = String::with_capacity(known.max(head.iter().map(|s| s.len()).sum::<usize>() + 2));
+            for part in head {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&part);
+            }
         }
-        // Append each JSON value as one piece, reusing the same buffer.
-        // Streaming unknown-size JSON directly can repeatedly grow the result.
+        // String tails already contributed their body length to the reserve.
+        // Keep the separate buffer for arbitrary JSON with no size estimate:
+        // emitting it whole avoids repeatedly growing the result.
         let mut scratch = String::new();
         for item in items {
             text.push('\n');
             match item {
                 ToolDisplayItem::Text(part) => text.push_str(part),
-                item @ ToolDisplayItem::Json(_) => {
+                item @ ToolDisplayItem::Json(value) if !value.is_string() => {
                     scratch.clear();
                     write!(scratch, "{item}").expect("write to String");
                     text.push_str(&scratch);
@@ -216,6 +223,24 @@ enum ToolDisplayItem<'a> {
     Media(&'static str, &'a str),
 }
 
+impl<'a> ToolDisplayItem<'a> {
+    fn render(self) -> Cow<'a, str> {
+        match self {
+            Self::Text(text) => Cow::Borrowed(text),
+            item => Cow::Owned(item.to_string()),
+        }
+    }
+
+    fn minimum_display_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Text(text) => Some(text.len()),
+            Self::Json(serde_json::Value::String(text)) => Some(text.len() + 2),
+            Self::Media(kind, mime) => Some("[ tool content: ]".len() + kind.len() + mime.len()),
+            Self::Json(_) => None,
+        }
+    }
+}
+
 impl fmt::Display for ToolDisplayItem<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -234,4 +259,33 @@ pub enum ToolContent {
     Json { value: serde_json::Value },
     Image { mime_type: String, data: String },
     Binary { mime_type: String, data: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn full_output_preserves_mixed_structured_text_and_streamed_bytes() {
+        let result = ToolResult::ok("calls".into(), "").with_content(vec![
+            ToolContent::Text { text: "".into() },
+            ToolContent::Json { value: json!("a\n🦀\"b") },
+            ToolContent::Text { text: "plain\ttext".into() },
+            ToolContent::Image {
+                mime_type: "image/png".into(),
+                data: "not display text".into(),
+            },
+            ToolContent::Json { value: json!({"result": ["я", true, null]}) },
+            ToolContent::Json { value: json!("ended") },
+        ]);
+        let expected = concat!(
+            "\"a\\n🦀\\\"b\"\nplain\ttext\n[image tool content: image/png]\n",
+            "{\"result\":[\"я\",true,null]}\n\"ended\""
+        );
+        assert_eq!(result.text_or_status(), expected);
+        let mut streamed = Vec::new();
+        result.write_text_or_status(&mut streamed).unwrap();
+        assert_eq!(streamed, expected.as_bytes());
+    }
 }

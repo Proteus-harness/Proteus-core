@@ -8,11 +8,12 @@ import tempfile
 import threading
 from typing import Any
 
-from component_runtime import InvocationContext, ProtocolError
+from component_runtime import InvocationCanceled, InvocationContext, ProtocolError
 from search_contract import normalize_prefix
 
 _active: set[subprocess.Popen[str]] = set()
 _lock = threading.Lock()
+_shutting_down = False
 TIMEOUT_SECONDS = 60
 
 
@@ -25,7 +26,9 @@ def stop(process: subprocess.Popen[str]) -> None:
 
 
 def stop_all() -> None:
+    global _shutting_down
     with _lock:
+        _shutting_down = True
         processes = list(_active)
     for process in processes:
         stop(process)
@@ -92,25 +95,31 @@ def search(args: dict[str, Any], cwd: str, config: dict[str, str],
     chunks: list[dict[str, Any]] = []
     prepared_prefixes: list[str] = []
     timed_out = threading.Event()
-    with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as stderr:
-        try:
-            process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.DEVNULL,
-                                       stdout=subprocess.PIPE, stderr=stderr,
-                                       text=True, encoding="utf-8", errors="replace")
-        except FileNotFoundError as error:
-            raise RuntimeError(f"cannot start tgrep: {error}; install tgrep or set binary") from error
+    # A native diagnostic can include a filesystem name in its original bytes.
+    with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as stderr:
+        # EOF can race an invocation already admitted by the SDK. Publish
+        # ownership before shutdown can snapshot the children to reap.
         with _lock:
+            if _shutting_down:
+                raise InvocationCanceled("tgrep search process is shutting down")
+            try:
+                process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.DEVNULL,
+                                           stdout=subprocess.PIPE, stderr=stderr,
+                                           text=True, encoding="utf-8", errors="replace")
+            except FileNotFoundError as error:
+                raise RuntimeError(f"cannot start tgrep: {error}; install tgrep or set binary") from error
             _active.add(process)
-        context.on_cancel(lambda: stop(process))
-
-        def timeout() -> None:
-            timed_out.set()
-            stop(process)
-
-        timer = threading.Timer(TIMEOUT_SECONDS, timeout)
-        timer.start()
-        limit_reached = False
+        timer = None
         try:
+            context.on_cancel(lambda: stop(process))
+
+            def timeout() -> None:
+                timed_out.set()
+                stop(process)
+
+            timer = threading.Timer(TIMEOUT_SECONDS, timeout)
+            timer.start()
+            limit_reached = False
             assert process.stdout is not None
             for line in process.stdout:
                 context.ensure_active()
@@ -147,6 +156,9 @@ def search(args: dict[str, Any], cwd: str, config: dict[str, str],
                 raise RuntimeError("tgrep query timed out")
             return chunks, limit_reached
         finally:
-            timer.cancel()
-            stop(process)
-            process.stdout.close()
+            if timer is not None:
+                timer.cancel()
+            try:
+                stop(process)
+            finally:
+                process.stdout.close()

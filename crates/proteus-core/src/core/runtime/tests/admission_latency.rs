@@ -38,7 +38,7 @@ async fn synthetic_pre_echo_boundaries() {
         }
         drop(suffix);
         let journal_bytes = std::fs::metadata(store.journal_path()).unwrap().len();
-        store.hibernate_writer().await;
+        store.hibernate_writer().await.unwrap();
         let runtime = AgentRuntime::builder(AppConfig::default(), workspace.path().to_owned())
             .with_config_path(Some(&root.path().join("config.toml")))
             .with_module_catalog(test_catalog())

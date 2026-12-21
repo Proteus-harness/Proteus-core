@@ -373,19 +373,25 @@ pub(super) async fn drive_turn(
             continuation = true;
             reply = SendReply::Waiting;
         } else {
-            let messages = mailbox.drain()?;
-            if !messages.is_empty() {
-                tracker.message_delivery.queue(child, messages).await?;
+            // Keep later envelopes in FIFO while the peer still owes
+            // steering receipts. Primary Send is tracked separately.
+            let slots = tracker.message_delivery.available_steering_slots();
+            if slots != 0 {
+                let messages = mailbox.drain_up_to(slots)?;
+                if !messages.is_empty() {
+                    tracker.message_delivery.queue(child, messages).await?;
+                }
             }
         }
         drop(delivery_guard);
 
+        let can_send = tracker.message_delivery.available_steering_slots() != 0;
         let output = tokio::select! {
             output = child.next_output() => output,
             _ = forwarder.ctx.scope.cancellation.cancelled() => {
                 return Ok(TurnEnd::Interrupted(AgentLifecycleStatus::Cancelled));
             }
-            _ = mailbox.notified() => continue,
+            _ = mailbox.notified(), if can_send => continue,
         };
         let Some(output) = output? else {
             bail!("subagent child process exited unexpectedly");
@@ -574,6 +580,10 @@ async fn cancel_child_turn(
         }
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "steering_backpressure_tests.rs"]
+mod steering_backpressure_tests;
 
 #[cfg(test)]
 mod summary_tests {

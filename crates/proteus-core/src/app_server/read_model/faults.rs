@@ -16,6 +16,7 @@ use std::sync::{
 #[derive(Clone, Default)]
 pub(crate) struct CacheFaults {
     mode: Arc<AtomicU8>,
+    locator_opens: Arc<AtomicUsize>,
     journal_reads: Arc<AtomicUsize>,
     content_reads: Arc<AtomicUsize>,
     corrupt_at: Arc<AtomicUsize>,
@@ -33,6 +34,9 @@ impl CacheFaults {
             },
             Ordering::SeqCst,
         );
+    }
+    pub(crate) fn locator_opens(&self) -> usize {
+        self.locator_opens.load(Ordering::SeqCst)
     }
     pub(crate) fn journal_reads(&self) -> usize {
         self.journal_reads.load(Ordering::SeqCst)
@@ -62,6 +66,9 @@ struct FaultStorage {
 }
 impl FaultStorage {
     fn intercept(&self, request: &Request) -> Option<Response> {
+        if matches!(request, Request::Open { .. }) {
+            self.faults.locator_opens.fetch_add(1, Ordering::SeqCst);
+        }
         if matches!(
             request,
             Request::OpenSnapshot { .. }

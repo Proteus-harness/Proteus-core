@@ -58,16 +58,25 @@ impl super::SessionState {
         #[cfg(feature = "memory-diagnostics")]
         crate::memory_diagnostics::point("release.after_model_context_drop", &[]);
         self.history_resident.store(false, Ordering::SeqCst);
-        if defer_writer {
-            self.writer_retirement_pending.store(true, Ordering::SeqCst);
-        } else {
-            store.hibernate_writer().await;
-            self.writer_retirement_pending
-                .store(false, Ordering::SeqCst);
+        // The cold snapshot reader does not use the writer lease. Release
+        // the local history lock before waiting for storage housekeeping.
+        drop(history);
+        // Core's decoded history and the storage writer's cached state are
+        // released independently. If the storage request fails or this
+        // waiter is canceled, another admitted idle pass may finish it.
+        self.writer_retirement_pending.store(true, Ordering::SeqCst);
+        if !defer_writer {
+            if store.hibernate_writer().await.is_ok() {
+                self.writer_retirement_pending
+                    .store(false, Ordering::SeqCst);
+            } else {
+                eprintln!(
+                    "warning: storage writer hibernation remains pending for the next idle cleanup"
+                );
+            }
         }
         #[cfg(feature = "memory-diagnostics")]
         crate::memory_diagnostics::point("release.after_writer_hibernate", &[]);
-        drop(history);
         #[cfg(feature = "memory-diagnostics")]
         crate::memory_diagnostics::point("release.before_trim", &[]);
         crate::release_unused_allocator_pages();

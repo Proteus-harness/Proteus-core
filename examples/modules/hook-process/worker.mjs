@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { createInterface } from "node:readline";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Console } from "node:console";
@@ -8,8 +7,24 @@ import { hostId, nonblank, object } from "./validation.mjs";
 
 // A transplanted console.log must not corrupt the component's JSON-lines stdout.
 globalThis.console = new Console({ stdout: process.stderr, stderr: process.stderr });
-const send = (frame) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`);
-const error = (id, code, message, data) => send({ id, error: { code, message, ...(data === undefined ? {} : { data }) } });
+const encode = (frame) => `${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`;
+const send = (frame) => {
+  if (!outputClosed) return process.stdout.write(encode(frame));
+};
+function terminal(id, body, fallback) {
+  if (outputClosed) return;
+  let encoded;
+  try {
+    encoded = encode({ id, ...body });
+  } catch {
+    // Serialization fails before anything goes to the reply pipe.
+    encoded = encode({ id, error: fallback });
+  }
+  return process.stdout.write(encoded);
+}
+const error = (id, code, message, data) => terminal(
+  id, { error: { code, message, ...(data === undefined ? {} : { data }) } }, { code, message },
+);
 const active = new Map();
 const exports = new Map();
 const pending = new Map();
@@ -17,6 +32,21 @@ const canceledCallbacks = new Set();
 let callbackSequence = 0;
 let generation;
 let ready = false;
+let outputClosed = false;
+
+function stopActive(reason) {
+  for (const { controller } of active.values()) controller.abort(reason);
+}
+
+// Accepted hooks must get a stop signal even if the reply pipe is lost
+// while stdin is still open.
+process.stdout.on("error", (failure) => {
+  if (outputClosed) return;
+  outputClosed = true;
+  process.exitCode ||= 1;
+  stopActive(new Error("component stdout failed", { cause: failure }));
+  process.stdin.destroy();
+});
 
 async function initialize(request) {
   object(request.params, ["protocol_version", "component_id", "exports"], ["_meta"], "initialize");
@@ -67,7 +97,13 @@ function callback(invocationId, signal, method, params) {
     const canceled = () => { pending.delete(id); canceledCallbacks.add(id); reject(signal.reason); };
     signal.addEventListener("abort", canceled, { once: true });
     pending.set(id, { resolve, reject, cleanup: () => signal.removeEventListener("abort", canceled) });
-    send({ id, method, params: { invocation_id: invocationId, params } });
+    try {
+      send({ id, method, params: { invocation_id: invocationId, params } });
+    } catch (failure) {
+      pending.delete(id);
+      signal.removeEventListener("abort", canceled);
+      reject(failure);
+    }
   });
 }
 function settleCallback(frame) {
@@ -109,37 +145,67 @@ function invoke(request) {
   active.set(request.id, { controller, lineage });
   // Keep reading stdin while each invocation awaits its own handlers.
   Promise.resolve().then(() => hooks.invoke(params.params, controller.signal, (method, params) => callback(request.id, controller.signal, method, params))).then(
-    (result) => send({ id: request.id, result }),
-    (failure) => error(request.id, controller.signal.aborted ? -32800 : -32000, String(failure.message ?? failure), failure.data),
+    (result) => terminal(request.id, { result }, { code: -32000, message: "hook result is not JSON-serializable" }),
+    (failure) => error(request.id, controller.signal.aborted ? -32800 : -32000, String(failure?.message ?? failure), failure?.data),
   ).finally(() => active.delete(request.id));
 }
 
-const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
-for await (const line of lines) {
-  let request;
-  try {
-    request = JSON.parse(line);
-    if (request.jsonrpc !== "2.0") throw new Error("jsonrpc must be 2.0");
-    if (ready && ("result" in request || "error" in request)) {
-      settleCallback(request);
-      continue;
+// Component frames end only at LF. U+2028 and U+2029 can occur inside
+// a valid JSON string and must not be treated as transport delimiters.
+async function* frameLines(input) {
+  const pieces = [];
+  for await (const chunk of input.setEncoding("utf8")) {
+    let start = 0;
+    for (let end = chunk.indexOf("\n"); end !== -1; end = chunk.indexOf("\n", start)) {
+      const suffix = chunk.slice(start, end);
+      let line = suffix;
+      if (pieces.length) {
+        pieces.push(suffix);
+        line = pieces.join("");
+        pieces.length = 0;
+      }
+      yield line.endsWith("\r") ? line.slice(0, -1) : line;
+      start = end + 1;
     }
-    if (ready && request.method === "$/cancelRequest") {
-      cancel(request);
-      continue;
-    }
-    object(request, ["jsonrpc", "id", "method", "params"], [], "request");
-    if (!ready) {
-      if (request.method !== "initialize") throw new Error("first request must be initialize");
-      await initialize(request);
-    } else invoke(request);
-  } catch (failure) {
-    if (typeof request?.id === "string") error(request.id, -32602, String(failure.message ?? failure));
-    else console.error(failure);
-    if (!ready || typeof request?.id !== "string") {
-      process.exitCode = 1;
-      break;
-    }
+    if (start < chunk.length) pieces.push(chunk.slice(start));
+  }
+  if (pieces.length) {
+    const line = pieces.join("");
+    yield line.endsWith("\r") ? line.slice(0, -1) : line;
   }
 }
-for (const { controller } of active.values()) controller.abort(new Error("component stdin closed"));
+
+try {
+  for await (const line of frameLines(process.stdin)) {
+    if (outputClosed) break;
+    let request;
+    try {
+      request = JSON.parse(line);
+      if (request.jsonrpc !== "2.0") throw new Error("jsonrpc must be 2.0");
+      if (ready && ("result" in request || "error" in request)) {
+        settleCallback(request);
+        continue;
+      }
+      if (ready && request.method === "$/cancelRequest") {
+        cancel(request);
+        continue;
+      }
+      object(request, ["jsonrpc", "id", "method", "params"], [], "request");
+      if (!ready) {
+        if (request.method !== "initialize") throw new Error("first request must be initialize");
+        await initialize(request);
+      } else invoke(request);
+    } catch (failure) {
+      if (typeof request?.id === "string") error(request.id, -32602, String(failure.message ?? failure));
+      else console.error(failure);
+      if (!ready || typeof request?.id !== "string") {
+        process.exitCode = 1;
+        break;
+      }
+    }
+  }
+} catch (failure) {
+  if (!outputClosed) throw failure;
+} finally {
+  stopActive(new Error("component stdin closed"));
+}

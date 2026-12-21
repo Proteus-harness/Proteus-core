@@ -433,9 +433,10 @@ impl LoopState {
             ));
             return;
         }
-        let bytes = serialized_payload_len(&params.payload).unwrap_or(usize::MAX);
         let _delivery = pending
             .notifications
-            .try_send(method, params.payload, bytes);
+            .try_send(method, params.payload, |payload| {
+                serialized_payload_len(payload).unwrap_or(usize::MAX)
+            });
     }
 }

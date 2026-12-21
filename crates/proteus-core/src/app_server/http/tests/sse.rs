@@ -29,7 +29,7 @@ fn sse_output_wraps_protocol_output_as_json_data() {
 #[tokio::test]
 async fn activity_subscribers_share_the_same_event_bytes() {
     let (state, server, _root) = test_state().await;
-    let mut receivers: Vec<_> = (0..8).map(|_| state.subscribe_activity()).collect();
+    let mut receivers: Vec<_> = (0..8).map(|_| state.activity_source().subscribe()).collect();
     state.emit_session_activity_for_server(&server).await;
     let encodes = std::cell::Cell::new(0);
     let encode = |event: &AppServerEvent| {
@@ -65,7 +65,7 @@ async fn activity_subscribers_share_the_same_event_bytes() {
 async fn activity_uses_the_registered_directory_for_equivalent_ordinary_paths() {
     let (state, server, root) = test_state().await;
     let session_dir = server.session_dir_path().unwrap();
-    let mut receiver = state.subscribe_activity();
+    let mut receiver = state.activity_source().subscribe();
     let expected = encode_sse_output(&StdioOutput::Event {
         event: Box::new(AppServerEvent::SessionActivityUpdated {
             session_dir: session_dir.clone(),
@@ -138,6 +138,22 @@ async fn parked_sse_body_does_not_retain_shutdown_session() {
     }
 
     let (state, server, _root) = test_state().await;
+    let opened = execute_new_session(&state, None, None, None).await;
+    let StdioOutput::Response {
+        ok: true,
+        output: Some(opened),
+        ..
+    } = opened
+    else {
+        panic!("second chat failed to open: {opened:?}");
+    };
+    let opened: proteus_contracts::app_protocol::http::SessionOpened =
+        serde_json::from_value(opened).unwrap();
+    let other = state
+        .server_for_session_dir(&opened.session_dir)
+        .await
+        .unwrap();
+    let other_owner = Arc::downgrade(&other.inner);
     let owner = Arc::downgrade(&server.inner);
     let session_dir = server.session_dir_path().unwrap();
     let request = authed_get_request(&session_uri("/events", &server));
@@ -160,33 +176,39 @@ async fn parked_sse_body_does_not_retain_shutdown_session() {
     .await
     .expect("initial SSE handshake completes");
 
-    // The stream is parked at a yield: a slow reader hasn't drained shutdown.
+    // The reader is parked after bootstrap. Both chats close but it has not yet
+    // requested even the terminal frame of its own chat.
     server.shutdown().await;
+    other.shutdown().await;
     drop(server);
+    drop(other);
     drop(state.remove_session_server(&session_dir).await.unwrap());
-    let retained = owner.upgrade().is_some();
     let registry = Arc::downgrade(&state.session_servers);
     drop(state);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while registry.strong_count() != 0
+            || owner.strong_count() != 0
+            || other_owner.strong_count() != 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the parked SSE body must release the registry and the other chat before reading Shutdown");
 
-    let saw_shutdown = tokio::time::timeout(Duration::from_secs(5), async {
-        let mut saw_shutdown = false;
+    let shutdown_frames = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut shutdown_frames = 0;
         while let Some(frame) = body.frame().await {
             let data = frame.unwrap().into_data().unwrap();
             if event(&data).is_some_and(|event| matches!(*event, AppServerEvent::Shutdown)) {
-                saw_shutdown = true;
-                // Do not poll the body for EOF to make it release the registry.
-                // Let any activity watcher already holding a lookup finish.
-                while registry.strong_count() != 0 {
-                    tokio::task::yield_now().await;
-                }
+                shutdown_frames += 1;
             }
         }
-        saw_shutdown
+        shutdown_frames
     })
     .await
     .expect("SSE reaches EOF after shutdown");
-    assert!(saw_shutdown, "retired stream must still deliver Shutdown");
-    assert!(!retained, "parked SSE retained the retired session");
+    assert_eq!(shutdown_frames, 1, "retired stream must deliver one Shutdown");
 }
 
 #[cfg(unix)]

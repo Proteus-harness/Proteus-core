@@ -10,13 +10,17 @@ import sqlite3
 from contextlib import closing
 import statistics
 import subprocess
+import sys
 import threading
 import time
 
 from proc import Tree, matching_pids, table
+from proc_sampler import abort_unobserved_group
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+from history_bench_seed import Storage
 
 
 def digest(path):
@@ -72,31 +76,55 @@ path = ".proteus/events.jsonl"
 '''
 
 
-def verified_journals(work, observations, peers, rounds, expected_payload):
-    journals = sorted((work/'config/sessions').rglob('conversation.sqlite'))
+def physical_journal_hash(journal):
+    digest = hashlib.sha256()
+    with closing(sqlite3.connect(journal.as_uri() + '?mode=ro', uri=True)) as db:
+        for (blob,) in db.execute('SELECT payload FROM journal ORDER BY sequence'):
+            digest.update(blob)
+    return digest.hexdigest()
+
+
+def snapshot_records(storage, session):
+    snapshot = storage.execute("open_snapshot", session=session)["snapshot"]
+    try:
+        cursor, end = 0, snapshot["revision"]["session_seq"]
+        while cursor < end:
+            page = storage.execute("read_records", snapshot=snapshot, after_seq=cursor, limit=32)["page"]
+            assert page["snapshot"] == snapshot and page["records"], 'incomplete pinned journal page'
+            for record in page["records"]:
+                cursor += 1
+                assert record["session_seq"] == cursor <= end, 'journal sequence gap or overrun'
+                yield record
+            assert page["next_after_seq"] == (cursor if cursor < end else None), 'unexpected journal continuation'
+    finally:
+        storage.execute("release_snapshot", snapshot=snapshot)
+
+
+def verified_journals(work, observations, peers, rounds, expected_payload, storage):
+    journals = {p.resolve(): physical_journal_hash(p) for p in (work/'config/sessions').rglob('conversation.sqlite')}
     assert len(journals) == peers, f'{len(journals)} journals, expected {peers}'
+    candidates = storage.execute("list_candidates", config_root=str(work/'config'),
+                                 workspace_path=str(work/'workspace'))["sessions"]
+    by_path = {Path(item["record_location"]).resolve(): item["session"] for item in candidates}
+    assert len(candidates) == peers and by_path.keys() == journals.keys(), 'storage journal inventory differs'
     result, seen_sessions, verified_turns = [], set(), set()
     expected_answer = f'Fake final answer after tool result:\n{expected_payload}'
-    for journal in journals:
-        original = hashlib.sha256()
+    for journal, before in sorted(journals.items()):
         opened, settled, owners = set(), set(), set()
-        with closing(sqlite3.connect(journal.as_uri() + '?mode=ro', uri=True)) as db:
-            for (blob,) in db.execute('SELECT payload FROM journal ORDER BY sequence'):
-                original.update(blob)
-                record = json.loads(blob[48:])
-                record.update(record.pop('entry'))
-                owner = (record['session_id'], record['thread_id'])
-                owners.add(owner)
-                key = (*owner, record['turn_id'])
-                if record['kind'] == 'turn_opened':
-                    assert key[-1] and key not in opened, 'duplicate or missing opened turn'
-                    opened.add(key)
-                elif record['kind'] == 'turn_settled':
-                    assert key in opened and key not in settled, 'settlement without one open turn'
-                    value = record['payload']
-                    assert value['status'] == 'success' and value['error'] is None
-                    assert value['output']['text'] == expected_answer, 'incorrect persisted answer'
-                    settled.add(key)
+        for record in snapshot_records(storage, by_path[journal]):
+            owner = (record['session_id'], record['thread_id'])
+            owners.add(owner)
+            key = (*owner, record['turn_id'])
+            entry = record['entry']
+            if entry['kind'] == 'turn_opened':
+                assert key[-1] and key not in opened, 'duplicate or missing opened turn'
+                opened.add(key)
+            elif entry['kind'] == 'turn_settled':
+                assert key in opened and key not in settled, 'settlement without one open turn'
+                value = entry['payload']
+                assert value['status'] == 'success' and value['error'] is None
+                assert value['output']['text'] == expected_answer, 'incorrect persisted answer'
+                settled.add(key)
         assert len(owners) == 1, 'journal must belong to exactly one peer session and thread'
         session, _ = owners.pop()
         assert session not in seen_sessions, 'duplicate peer session'
@@ -115,12 +143,7 @@ def verified_journals(work, observations, peers, rounds, expected_payload):
             assert tool['output'] == expected_payload, 'incorrect tool payload'
             assert events[-1][1]['output']['text'] == expected_answer, 'incorrect final answer'
         verified_turns.update(settled)
-        before = original.hexdigest()
-        with closing(sqlite3.connect(journal.as_uri() + '?mode=ro', uri=True)) as db:
-            reread = hashlib.sha256()
-            for (blob,) in db.execute('SELECT payload FROM journal ORDER BY sequence'):
-                reread.update(blob)
-            assert before == reread.hexdigest(), 'verification changed journal records'
+        assert before == physical_journal_hash(journal), 'verification changed journal records'
         result.append(dict(bytes=journal.stat().st_size, sha256=before,
                            settled_turns=len(settled), recorded_round_trips=len(settled)))
     assert verified_turns == observations.keys(), 'runtime turns differ from journal settlements'
@@ -200,24 +223,40 @@ def measure(args, peers, repeat):
                XDG_CONFIG_HOME=str(work/'xdg'), PROTEUS_TEST_REFERENCE_MODULE=str(args.module),
                NO_PROXY='localhost,127.0.0.1,::1', no_proxy='localhost,127.0.0.1,::1')
     events = []
+    reader_errors = []
     with (work/'driver.stderr.log').open('w') as error:
         process = subprocess.Popen([str(args.driver),str(path)],cwd=workspace,env=env,
-                                   stdout=subprocess.PIPE,stderr=error,text=True,start_new_session=True)
-        tree = Tree(process.pid)
-
+                                   stdout=subprocess.PIPE,stderr=error,text=True,encoding="utf-8",start_new_session=True)
         def read_events():
-            with (work/'events.jsonl').open('w') as output:
-                for line in process.stdout:
-                    output.write(line)
-                    output.flush()
-                    events.append(json.loads(line))
+            try:
+                with (work/'events.jsonl').open('w', encoding='utf-8') as output:
+                    for line in process.stdout:
+                        output.write(line)
+                        output.flush()
+                        event = json.loads(line)
+                        if not isinstance(event, dict) or not isinstance(event.get('phase'), str):
+                            raise ValueError('driver event must contain a string phase')
+                        events.append(event)
+            except (OSError, ValueError) as error:
+                reader_errors.append(error)
 
-        reader = threading.Thread(target=read_events,daemon=True)
-        reader.start()
+        try:
+            tree = Tree(process.pid)
+            reader = threading.Thread(target=read_events,daemon=True)
+            reader.start()
+        except BaseException as error:
+            # No poll/wait yet: the freshly started session still owns its leader PID.
+            try:
+                abort_unobserved_group(process)
+            except Exception as cleanup_error:
+                error.add_note(f"driver startup cleanup failed: {cleanup_error!r}")
+            raise
         start = time.monotonic()
         samples = []
         try:
             while process.poll() is None:
+                if reader_errors:
+                    raise RuntimeError("benchmark driver event reader failed") from reader_errors[0]
                 samples.append(dict(elapsed_s=time.monotonic()-start,
                                     phase=events[-1]['phase'] if events else 'launch',**tree.sample()))
                 if samples[-1]['pss_swap_kib'] > args.max_pss_mib*1024:
@@ -226,6 +265,10 @@ def measure(args, peers, repeat):
                     raise TimeoutError('benchmark driver deadline exceeded')
                 time.sleep(args.interval)
             reader.join(timeout=5)
+            if reader.is_alive():
+                raise TimeoutError("benchmark driver event reader did not reach EOF")
+            if reader_errors:
+                raise RuntimeError("benchmark driver event reader failed") from reader_errors[0]
             assert process.returncode == 0, (work/'driver.stderr.log').read_text()[-3000:]
             current = table()
             assert not matching_pids(current, tree.owned), 'owned descendants survived driver teardown'
@@ -236,7 +279,10 @@ def measure(args, peers, repeat):
     last = tree.sample()
     assert not last['processes'], 'owned descendants survived driver teardown'
     observations, overlap = runtime_observations(work,peers)
-    verification = verified_journals(work,observations,peers,args.rounds,payload)
+    # Verify outside sampling, through the same storage protocol as a client.
+    with Storage(args.storage, env, workspace) as storage:
+        storage.initialize()
+        verification = verified_journals(work, observations, peers, args.rounds, payload, storage)
     assert overlap['model_calls']==peers*args.rounds*2, overlap
     resident = [s['pss_swap_kib'] for s in samples if s['phase']=='resident_idle']
     teardown = [s['pss_swap_kib'] for s in samples if s['phase']=='teardown']
@@ -267,6 +313,8 @@ def main():
     parser.add_argument('--timeout',type=int,default=180)
     parser.add_argument('--max-pss-mib',type=int,default=4096)
     args = parser.parse_args()
+    if not __debug__:
+        parser.error("multi-agent benchmark requires Python assertions; disable -O and PYTHONOPTIMIZE")
     if args.storage is None:
         args.storage = args.module.parent/'proteus-session-storage-module'
     for key in ('driver','binary','module','storage'):

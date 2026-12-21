@@ -173,6 +173,29 @@ def save_usage(state, database=None, *, after_logout=True):
         connection.execute('PRAGMA wal_checkpoint(TRUNCATE)')
 
 
+def read_server_ready(stdout, timeout):
+    deadline = time.monotonic() + timeout
+    line = bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(stdout, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not selector.select(remaining) or time.monotonic() >= deadline:
+                raise RuntimeError('OpenCode private server did not become ready')
+            # Consume only what peek has already buffered. A partial line
+            # returns to the deadline; leave following lines in stdout.
+            chunk = stdout.buffer.peek(1)
+            if not chunk:
+                raise RuntimeError('OpenCode private server closed before readiness')
+            end = chunk.find(b'\n') + 1
+            take = end or len(chunk)
+            if len(line) + take > 64 * 1024:
+                raise RuntimeError('OpenCode private server readiness line exceeded 64 KiB')
+            line.extend(stdout.buffer.read(take))
+            if end:
+                return line.decode(stdout.encoding, stdout.errors)
+
+
 def start_server(binary, environment, log, timeout):
     process = subprocess.Popen(
         [str(binary), 'serve', '--stdio', '--hostname', '127.0.0.1', '--port', '0'],
@@ -180,12 +203,7 @@ def start_server(binary, environment, log, timeout):
         text=True, bufsize=1,
     )
     try:
-        with selectors.DefaultSelector() as selector:
-            selector.register(process.stdout, selectors.EVENT_READ)
-            if not selector.select(timeout):
-                raise RuntimeError('OpenCode private server did not become ready')
-        line = process.stdout.readline()
-        ready = json.loads(line)
+        ready = json.loads(read_server_ready(process.stdout, timeout))
         url = ready['url']
         if not isinstance(url, str) or not url.startswith('http://127.0.0.1:'):
             raise RuntimeError('OpenCode returned an unexpected private server address')
@@ -208,6 +226,17 @@ def wait_model(binary, environment, url, model, timeout):
             return
         time.sleep(0.25)
     raise RuntimeError(f'OpenCode private server has no available model {wanted}')
+
+
+def stop_private_server(process):
+    try:
+        process.stdin.close()
+    finally:
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
 
 
 def run(binary, model, prompt, state, startup_timeout=60, auth_export=None, session=None,
@@ -249,21 +278,35 @@ def run(binary, model, prompt, state, startup_timeout=60, auth_export=None, sess
                 env=environment, stdin=subprocess.DEVNULL,
             ).returncode
         finally:
-            for entry in entries:
-                for credential in entry.get('connections', []):
-                    if credential.get('type') == 'credential':
-                        removed = subprocess.run(
-                            [str(binary), 'auth', 'logout', '--server', url, entry['id'], credential['id']],
-                            env=environment, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
-                        )
-                        if removed.returncode:
-                            print('OpenCode private credential cleanup failed', file=sys.stderr)
-            process.stdin.close()
+            run_failed = sys.exc_info()[0] is not None
+            logout_error = None
+            logout_finished = False
             try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+                for entry in entries:
+                    for credential in entry.get('connections', []):
+                        if credential.get('type') == 'credential':
+                            try:
+                                removed = subprocess.run(
+                                    [str(binary), 'auth', 'logout', '--server', url, entry['id'], credential['id']],
+                                    env=environment, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+                                )
+                            except (OSError, subprocess.TimeoutExpired) as error:
+                                if logout_error is None:
+                                    logout_error = error
+                                print('OpenCode private credential cleanup failed', file=sys.stderr)
+                            else:
+                                if removed.returncode:
+                                    print('OpenCode private credential cleanup failed', file=sys.stderr)
+                if logout_error is not None and not run_failed:
+                    raise RuntimeError('OpenCode private credential cleanup did not finish') from logout_error
+                logout_finished = True
+            finally:
+                try:
+                    stop_private_server(process)
+                except (OSError, subprocess.SubprocessError) as error:
+                    if logout_finished:
+                        raise
+                    print(f'OpenCode private server cleanup also failed: {error}', file=sys.stderr)
             save_usage(state)
 
 

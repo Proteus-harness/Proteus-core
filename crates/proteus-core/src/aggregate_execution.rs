@@ -313,17 +313,21 @@ impl EventStore {
     pub(crate) async fn read_result(
         self,
         expected_input_sha256: Option<String>,
+        admission_guard: impl Send + 'static,
     ) -> Result<ExecutionLogRead> {
         // Starting a cold reader can wait for a process handshake. It must not
         // stall delivery or cancellation of rows already in the report FIFO.
+        // Carry the caller's admission through the uncancellable start and
+        // any late client result that must be dropped after disconnection.
         let operation_id = self.admission.operation_id;
-        let store = tokio::task::spawn_blocking(move || {
+        let connected = tokio::task::spawn_blocking(move || {
             check_directory(&self.event_root)?;
-            self.connect(OpenEvent::Existing)
+            Ok::<_, anyhow::Error>((self.connect(OpenEvent::Existing)?, admission_guard))
         })
         .await
         .context("open execution reader")??;
-        store
+        connected
+            .0
             .read_execution(ExecutionLogReadRequest {
                 operation_id,
                 expected_input_sha256,

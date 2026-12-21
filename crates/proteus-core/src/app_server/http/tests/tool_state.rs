@@ -115,3 +115,109 @@ async fn latest_tool_state_http_validates_query_and_distinguishes_not_ready_from
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn cold_history_inspection_reuses_its_opened_session() {
+    use crate::{
+        contracts::ExecutionAttribution,
+        core::{JournalEntry, TurnOpened},
+        domain::{AgentTask, new_execution_id, new_thread_id, new_turn_id},
+    };
+
+    let (mut state, server, root) = test_state().await;
+    let store = server.runtime.session_store().unwrap();
+    let turn = new_turn_id();
+    let thread = new_thread_id();
+    store
+        .append_execution_journal_entry(
+            ExecutionAttribution::for_turn(new_execution_id(), store.session_id(), thread, turn),
+            JournalEntry::TurnOpened(TurnOpened {
+                task: AgentTask::new("inspect saved chat", root.path().to_path_buf()),
+                intent: None,
+                base_history_revision: 0,
+                module_epoch: 0,
+                config_snapshot: json!({"profile_name":"test"}),
+            }),
+        )
+        .await
+        .unwrap();
+    store
+        .append_history(
+            thread,
+            Some(turn),
+            &[CanonicalMessage::new(
+                MessageRole::Assistant,
+                vec![ContentPart::ToolCall {
+                    call: ToolCall::new("view-call", "fixture", json!({"steps":[]})),
+                }],
+            )],
+        )
+        .await
+        .unwrap();
+    let dir = store.session_dir().to_owned();
+    let journal = store.journal_path();
+    let before = std::fs::read(&journal).unwrap();
+    store
+        .project_read_model(crate::app_server::journal_transcript_from_source)
+        .unwrap();
+    let faults = crate::app_server::read_model::faults::CacheFaults::default();
+    state.storage = Some(faults.wrap(state.storage_service().unwrap()));
+    let get = async |uri: String| {
+        let response = route_request(state.clone(), authed_get_request(&uri))
+            .await
+            .unwrap();
+        (response.status(), response_bytes(response).await)
+    };
+    let urls = |path: &std::path::Path| {
+        [
+            format!("/analysis?session_dir={}&turn_id={turn}", path.display()),
+            format!(
+                "/history/tool-state?session_dir={}&name=fixture",
+                path.display()
+            ),
+        ]
+    };
+    let [analysis, tool_state] = urls(&dir);
+    let live = [get(analysis).await, get(tool_state).await];
+    assert_eq!([live[0].0, live[1].0], [StatusCode::OK; 2]);
+    assert!(String::from_utf8_lossy(&live[0].1).contains("inspect saved chat"));
+    let tool: Value = serde_json::from_slice(&live[1].1).unwrap();
+    assert_eq!(tool["tool"]["call_id"], "view-call");
+    drop(state.remove_session_server(&dir).await.unwrap());
+
+    let mut cold_opens = Vec::new();
+    for path in [&dir, &journal] {
+        for (uri, expected) in urls(path).into_iter().zip(&live) {
+            let opens = faults.locator_opens();
+            assert_eq!(&get(uri).await, expected);
+            cold_opens.push(faults.locator_opens() - opens);
+        }
+    }
+    assert!(state.server_for_session_dir(&dir).await.is_none());
+    assert_eq!(std::fs::read(&journal).unwrap(), before);
+    let missing = root.path().join("missing-session");
+    for uri in urls(&missing) {
+        let (status, _) = get(uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    assert!(!missing.exists());
+
+    // Exercise normal owned deletion, then verify that no read can resurrect it.
+    let (shutdown, _) = broadcast::channel(1);
+    let deletion = HttpAppState::new(server, shutdown, test_security()).await;
+    let response = route_request(
+        deletion,
+        authed_json_request("/delete-session", json!({"session_dir":dir})),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        response_output(response).await,
+        StdioOutput::Response { ok: true, .. }
+    ));
+    for uri in urls(&dir) {
+        assert_eq!(get(uri).await.0, StatusCode::BAD_REQUEST);
+    }
+    assert!(!dir.exists());
+    assert_eq!(cold_opens, [1, 1, 1, 1], "one locator Open per cold read");
+}

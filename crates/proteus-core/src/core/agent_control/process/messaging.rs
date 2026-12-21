@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
-use super::child::ChildProcess;
+use super::{super::mailbox::MAX_MAILBOX_MESSAGES, child::ChildProcess};
 use crate::{
     contracts::AgentControlMessage,
     domain::{AgentOutput, new_call_id},
@@ -24,6 +24,10 @@ pub(super) struct PeerMessageDelivery {
 impl PeerMessageDelivery {
     pub(super) fn is_settled(&self) -> bool {
         self.pending_receipts.is_empty()
+    }
+
+    pub(super) fn available_steering_slots(&self) -> usize {
+        MAX_MAILBOX_MESSAGES.saturating_sub(self.pending_receipts.len())
     }
 
     pub(super) async fn queue(

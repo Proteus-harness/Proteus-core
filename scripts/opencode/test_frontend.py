@@ -285,6 +285,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--client", type=Path, required=True)
     args = parser.parse_args()
+    if not __debug__:
+        parser.error("Run this smoke test without -O or PYTHONOPTIMIZE")
     if not shutil.which("tmux"):
         raise SystemExit("Install tmux to run the PTY smoke")
     with tempfile.TemporaryDirectory(prefix="proteus-frontend-") as tmp:

@@ -4,6 +4,7 @@ use crate::{
     contracts::{OperationOwner, ToolHost},
     core::{cancellation::cancel_and_settle, model_call_scope::OperationFrame},
     model_standard::{CanonicalModelRequest, CanonicalModelResponse},
+    process_adapters::{ProcessInvocationError, ProcessInvocationFailure},
 };
 use async_trait::async_trait;
 use futures_util::future::Either;
@@ -93,8 +94,7 @@ impl BoundTools {
         let result = match outcome {
             InvocationOutcome::Completed(result) => match result {
                 Ok(result) => result,
-                Err(error) => ToolResult::error(call.id.clone(), error.to_string())
-                    .with_metadata(json!({ "tool": call.name })),
+                Err(error) => failed_tool_result(call, error),
             },
             InvocationOutcome::TimedOut => {
                 cancel_and_settle(&tool_cancellation, &mut invocation).await;
@@ -125,6 +125,30 @@ impl BoundTools {
         );
         self.finish(&cwd, call, result).await
     }
+}
+
+fn failed_tool_result(call: &ToolCall, error: anyhow::Error) -> ToolResult {
+    let mut metadata = json!({ "tool": call.name });
+    if let Some(error) = error.downcast_ref::<ProcessInvocationError>() {
+        use ProcessInvocationFailure as Failure;
+        // This field is diagnostic only. Keep the legacy text and never
+        // copy arbitrary module error.data into model, journal or UI results.
+        metadata["process_failure"] = match error.failure() {
+            Failure::Module(rpc) => json!({ "kind": "module_error", "rpc_code": rpc.code }),
+            Failure::Canceled => json!({ "kind": "canceled" }),
+            Failure::TimedOut => json!({ "kind": "timed_out" }),
+            Failure::FrameTooLarge {
+                bytes,
+                max_frame_bytes,
+            } => json!({
+                "kind": "frame_too_large",
+                "bytes": bytes,
+                "max_frame_bytes": max_frame_bytes,
+            }),
+            Failure::ComponentLost(_) => json!({ "kind": "component_lost" }),
+        };
+    }
+    ToolResult::error(call.id.clone(), error.to_string()).with_metadata(metadata)
 }
 
 /// The active tool supplies lineage and cancellation rather than trusting a module.

@@ -14,7 +14,11 @@ cleanup() {
     *) echo "Refusing to remove unexpected smoke directory: ${smoke_root}" >&2 ;;
   esac
 }
-trap cleanup EXIT HUP INT TERM
+# A signal must stop the test, not just clean up and let it continue.
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 mkdir -p "${output_dir}"
 mkdir -p "${bin_dir}"

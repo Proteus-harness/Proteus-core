@@ -11,6 +11,51 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 pub trait Framing: Clone + Send + 'static {
     fn write_frame<W: Write>(&self, writer: &mut W, message: &Value) -> Result<()>;
     fn read_frame<R: BufRead>(&self, reader: &mut R) -> Result<Value>;
+
+    /// Optional allocation hint from the queue's existing compact JSON budget.
+    /// It must not define the wire length or change how the value is framed.
+    #[doc(hidden)]
+    fn write_frame_with_capacity_hint<W: Write>(
+        &self,
+        writer: &mut W,
+        message: &Value,
+        _bytes: usize,
+    ) -> Result<()> {
+        self.write_frame(writer, message)
+    }
+}
+
+fn compact_text_with_capacity(message: &Value, bytes: usize) -> String {
+    use std::fmt::Write as _;
+
+    let mut text = String::with_capacity(bytes);
+    write!(&mut text, "{message}").expect("write JSON to String");
+    text
+}
+
+#[cfg(test)]
+mod write_capacity_tests {
+    use super::*;
+
+    #[test]
+    fn capacity_hint_never_defines_framed_bytes_or_content_length() {
+        fn compare<F: Framing>(framing: F) {
+            let value = serde_json::json!({"text": "Привет🦀\n\t\0\"", "values": [false, -0.0, null, 1.25]});
+            let size = crate::compact_size::compact_json_len(&value).unwrap();
+            let mut expected = Vec::new();
+            framing.write_frame(&mut expected, &value).unwrap();
+            for bytes in [0, 1, size, size + 8] {
+                let mut output = Vec::new();
+                framing
+                    .write_frame_with_capacity_hint(&mut output, &value, bytes)
+                    .unwrap();
+                assert_eq!(output, expected);
+                assert_eq!(framing.read_frame(&mut output.as_slice()).unwrap(), value);
+            }
+        }
+        compare(NewlineJsonFraming::default());
+        compare(ContentLengthFraming::default());
+    }
 }
 
 /// One compact JSON value per `\n`-terminated line.
@@ -36,6 +81,34 @@ impl Default for NewlineJsonFraming {
 }
 
 impl Framing for NewlineJsonFraming {
+    fn write_frame_with_capacity_hint<W: Write>(
+        &self,
+        writer: &mut W,
+        message: &Value,
+        bytes: usize,
+    ) -> Result<()> {
+        const STREAM_THRESHOLD: usize = 64 * 1024;
+        if bytes >= STREAM_THRESHOLD {
+            // The existing hint only selects the write strategy. It does
+            // not define admission or alter JSON/newline bytes.
+            let mut buffered = std::io::BufWriter::with_capacity(16 * 1024, writer);
+            let result = (|| {
+                serde_json::to_writer(&mut buffered, message).map_err(std::io::Error::from)?;
+                buffered.write_all(b"\n")?;
+                buffered.flush()?;
+                Ok(())
+            })();
+            // On an error do not retry delivery from BufWriter::drop.
+            let _ = buffered.into_parts();
+            return result;
+        }
+        let body = compact_text_with_capacity(message, bytes.min(self.max_frame_bytes));
+        writer.write_all(body.as_bytes())?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+        Ok(())
+    }
+
     fn write_frame<W: Write>(&self, writer: &mut W, message: &Value) -> Result<()> {
         writer.write_all(message.to_string().as_bytes())?;
         writer.write_all(b"\n")?;
@@ -131,6 +204,19 @@ impl Default for ContentLengthFraming {
 }
 
 impl Framing for ContentLengthFraming {
+    fn write_frame_with_capacity_hint<W: Write>(
+        &self,
+        writer: &mut W,
+        message: &Value,
+        bytes: usize,
+    ) -> Result<()> {
+        let body = compact_text_with_capacity(message, bytes.min(self.max_frame_bytes));
+        write!(writer, "Content-Length: {}\r\n\r\n", body.len())?;
+        writer.write_all(body.as_bytes())?;
+        writer.flush()?;
+        Ok(())
+    }
+
     fn write_frame<W: Write>(&self, writer: &mut W, message: &Value) -> Result<()> {
         let body = message.to_string();
         write!(writer, "Content-Length: {}\r\n\r\n", body.len())?;
@@ -140,19 +226,51 @@ impl Framing for ContentLengthFraming {
     }
 
     fn read_frame<R: BufRead>(&self, reader: &mut R) -> Result<Value> {
-        let content_length = read_content_length(reader, self.max_frame_bytes)?;
-        let mut body = vec![0; content_length];
-        reader.read_exact(&mut body)?;
-        serde_json::from_slice(&body).map_err(Into::into)
+        read_content_length_frame(reader, self.max_frame_bytes)
     }
 }
 
-fn read_content_length<R: BufRead>(reader: &mut R, max_frame_bytes: usize) -> Result<usize> {
+fn validate_content_length(length: Option<usize>, max_frame_bytes: usize) -> Result<usize> {
+    let Some(length) = length else {
+        bail!("content-length frame missing Content-Length header");
+    };
+    if length > max_frame_bytes {
+        bail!("content-length frame exceeded {max_frame_bytes} bytes");
+    }
+    Ok(length)
+}
+
+fn read_content_length_body<R: BufRead>(reader: &mut R, length: usize) -> Result<Value> {
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body)?;
+    serde_json::from_slice(&body).map_err(Into::into)
+}
+
+fn trim_header_line(line: &[u8]) -> &[u8] {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+fn read_header_field(line: &[u8], content_length: &mut Option<usize>) -> Result<()> {
+    let line = std::str::from_utf8(line)?;
+    if let Some((name, value)) = line.split_once(':')
+        && name.trim().eq_ignore_ascii_case("Content-Length")
+    {
+        let length = value
+            .trim()
+            .parse::<usize>()
+            .map_err(|error| anyhow!("invalid Content-Length header: {error}"))?;
+        *content_length = Some(length);
+    }
+    Ok(())
+}
+
+fn read_content_length_frame<R: BufRead>(reader: &mut R, max_frame_bytes: usize) -> Result<Value> {
     let mut content_length = None;
     let mut header_bytes = 0usize;
     let mut line = Vec::new();
 
-    loop {
+    'headers: loop {
         line.clear();
         loop {
             let buffer = reader.fill_buf()?;
@@ -169,41 +287,71 @@ fn read_content_length<R: BufRead>(reader: &mut R, max_frame_bytes: usize) -> Re
             if bytes_to_take > MAX_HEADER_BYTES - header_bytes {
                 bail!("content-length headers exceeded 65536 bytes");
             }
-            line.extend_from_slice(&buffer[..bytes_to_take]);
+            let part = &buffer[..bytes_to_take];
+            if part.ends_with(b"\n") {
+                // Complete lines need no temporary Vec. Spill only when a
+                // previous fill delivered the beginning of this header.
+                let header = if line.is_empty() {
+                    part
+                } else {
+                    line.extend_from_slice(part);
+                    &line
+                };
+                let header = trim_header_line(header);
+                if header.is_empty() {
+                    // The blank delimiter and body can share one read buffer.
+                    let length = validate_content_length(content_length, max_frame_bytes);
+                    if let Ok(length) = length
+                        && length <= buffer.len() - bytes_to_take
+                    {
+                        let end = bytes_to_take + length;
+                        let value = serde_json::from_slice(&buffer[bytes_to_take..end]);
+                        reader.consume(end);
+                        return value.map_err(Into::into);
+                    }
+                    reader.consume(bytes_to_take);
+                    return read_content_length_body(reader, length?);
+                }
+                let field = read_header_field(header, &mut content_length);
+                reader.consume(bytes_to_take);
+                header_bytes += bytes_to_take;
+                field?;
+                continue 'headers;
+            }
+            line.extend_from_slice(part);
             reader.consume(bytes_to_take);
             header_bytes += bytes_to_take;
-            if line.last() == Some(&b'\n') {
-                break;
-            }
         }
 
-        if line.ends_with(b"\n") {
-            line.pop();
+        let header = trim_header_line(&line);
+        if header.is_empty() {
+            // An EOF-terminated blank CR is accepted as before.
+            let length = validate_content_length(content_length, max_frame_bytes)?;
+            return read_content_length_body(reader, length);
         }
-        if line.ends_with(b"\r") {
-            line.pop();
-        }
+        read_header_field(header, &mut content_length)?;
+    }
+}
 
-        if line.is_empty() {
-            let Some(length) = content_length else {
-                bail!("content-length frame missing Content-Length header");
-            };
-            if length > max_frame_bytes {
-                bail!("content-length frame exceeded {max_frame_bytes} bytes");
-            }
-            return Ok(length);
-        }
+#[cfg(test)]
+mod content_length_header_borrow_tests {
+    use super::*;
+    use std::io::{BufReader, Cursor};
 
-        let line = std::str::from_utf8(&line)?;
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        if name.trim().eq_ignore_ascii_case("Content-Length") {
-            let length = value
-                .trim()
-                .parse::<usize>()
-                .map_err(|error| anyhow!("invalid Content-Length header: {error}"))?;
-            content_length = Some(length);
+    #[test]
+    fn buffered_and_fragmented_header_lines_keep_the_same_next_frame() {
+        use serde_json::json;
+        let payload = json!({"text": "строка 🦀\n with escaped content"});
+        let body = payload.to_string();
+        let input = format!(
+            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n  content-length  : {}\r\nX-Trace: example\n\r\n{body}Content-Length: 2\n\n17", body.len(),
+        );
+        let framing = ContentLengthFraming::default();
+        for capacity in 1..=128 {
+            let mut reader = BufReader::with_capacity(capacity, Cursor::new(input.as_bytes()));
+            assert_eq!(framing.read_frame(&mut reader).unwrap(), payload);
+            assert_eq!(framing.read_frame(&mut reader).unwrap(), json!(17));
+            assert!(reader.fill_buf().unwrap().is_empty());
         }
     }
 }
@@ -313,3 +461,123 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod content_length_body_tests {
+    use super::*;
+    use std::io::{self, BufReader, Cursor, Read};
+
+    struct Measured<R> {
+        input: R,
+        body_copied: usize,
+        fill_calls: usize,
+    }
+
+    impl<R: Read> Read for Measured<R> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let n = self.input.read(out)?;
+            self.body_copied += n;
+            Ok(n)
+        }
+    }
+
+    impl<R: BufRead> BufRead for Measured<R> {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            self.fill_calls += 1;
+            self.input.fill_buf()
+        }
+
+        fn consume(&mut self, amount: usize) {
+            self.input.consume(amount);
+        }
+    }
+
+    fn packet(body: &[u8]) -> Vec<u8> {
+        let mut wire = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+        wire.extend_from_slice(body);
+        wire
+    }
+
+    #[test]
+    fn complete_lsp_body_is_decoded_without_reading_it_into_a_second_buffer() {
+        let frame = serde_json::json!({
+            "jsonrpc": "2.0", "id": 91,
+            "result": {"contents": {"kind": "markdown", "value": "Описание 🦀\n".repeat(256)}}
+        });
+        let body = serde_json::to_vec(&frame).unwrap();
+        let mut wire = packet(&body);
+        wire.extend(packet(b"42"));
+        let framing = ContentLengthFraming::new(body.len());
+        let mut copied = Vec::new();
+
+        for capacity in [7, 8192] {
+            let mut input = Measured {
+                input: BufReader::with_capacity(capacity, Cursor::new(wire.as_slice())),
+                body_copied: 0,
+                fill_calls: 0,
+            };
+            assert_eq!(framing.read_frame(&mut input).unwrap(), frame);
+            if capacity == 8192 {
+                assert_eq!(input.fill_calls, 2, "one fill per header line");
+            }
+            copied.push(input.body_copied);
+            assert_eq!(
+                framing.read_frame(&mut input).unwrap(),
+                serde_json::json!(42)
+            );
+        }
+        eprintln!("fragmented/buffered copied body bytes: {copied:?}");
+        assert_eq!(copied, [body.len(), 0]);
+    }
+
+    #[test]
+    fn malformed_and_empty_bodies_preserve_the_next_frame_and_error() {
+        for body in [b"".as_slice(), b"[true", b"\"unfinished"] {
+            let mut wire = packet(body);
+            wire.extend(packet(b"42"));
+            let first_end = wire.len() - packet(b"42").len();
+            let framing = ContentLengthFraming::default();
+            for capacity in [1, 8, 8192] {
+                let mut input = BufReader::with_capacity(capacity, Cursor::new(wire.as_slice()));
+                let old_error = serde_json::from_slice::<Value>(body)
+                    .unwrap_err()
+                    .to_string();
+                assert_eq!(
+                    framing.read_frame(&mut input).unwrap_err().to_string(),
+                    old_error
+                );
+                assert_eq!(
+                    input.get_ref().position() as usize - input.buffer().len(),
+                    first_end
+                );
+                assert_eq!(
+                    framing.read_frame(&mut input).unwrap(),
+                    serde_json::json!(42)
+                );
+            }
+        }
+
+        let mut wire = packet(b"{}");
+        let mut oversized = Cursor::new(wire.as_slice());
+        assert_eq!(
+            ContentLengthFraming::new(1)
+                .read_frame(&mut oversized)
+                .unwrap_err()
+                .to_string(),
+            "content-length frame exceeded 1 bytes"
+        );
+        assert_eq!(oversized.position() as usize, wire.len() - 2);
+
+        wire.pop();
+        let error = ContentLengthFraming::default()
+            .read_frame(&mut Cursor::new(wire))
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+}
+
+#[cfg(test)]
+mod large_outbound_tests;

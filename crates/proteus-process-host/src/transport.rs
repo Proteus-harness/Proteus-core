@@ -153,13 +153,8 @@ impl ProcessFrameReader {
         let started = std::time::Instant::now();
         loop {
             let observed = self.wake.revision();
-            match self.frames.try_recv() {
-                Ok(frame) => return Ok(frame),
-                Err(TryRecvError::Disconnected) => return Err(self.receive_failure()),
-                Err(TryRecvError::Empty) => {}
-            }
-            if let Some(error) = self.stopped_error() {
-                return Err(error);
+            if let Some(frame) = self.try_recv_buffered_frame()? {
+                return Ok(frame);
             }
             let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
                 return Err(ReceiveFrameError::Timeout { timeout });
@@ -171,8 +166,8 @@ impl ProcessFrameReader {
         }
     }
 
-    /// Returns one queued frame immediately, or `None` while the generation
-    /// and stdout reader remain live.
+    /// Returns one queued frame immediately, or `None` while stdout can still
+    /// deliver a frame, including after a clean process exit on Unix.
     pub fn try_recv_frame(&mut self) -> std::result::Result<Option<Value>, ReceiveFrameError> {
         self.try_recv_buffered_frame()
             .map(|frame| frame.map(BufferedFrame::into_value))
@@ -183,12 +178,13 @@ impl ProcessFrameReader {
     ) -> std::result::Result<Option<BufferedFrame>, ReceiveFrameError> {
         match self.frames.try_recv() {
             Ok(frame) => Ok(Some(frame)),
-            Err(TryRecvError::Empty) => match self.status.failure_if_any() {
-                Some(error) => Err(error),
-                None => match self.lifecycle.stopped_reason() {
-                    Some(reason) => Err(ReceiveFrameError::ReaderStopped { reason }),
-                    None => Ok(None),
-                },
+            Err(TryRecvError::Empty) => match self.stopped_error() {
+                None => Ok(None),
+                Some(error) => {
+                    // The reader can publish its last frame, then EOF, between
+                    // our first poll and the terminal status check.
+                    self.frames.try_recv().map(Some).map_err(|_| error)
+                }
             },
             Err(TryRecvError::Disconnected) => Err(self.receive_failure()),
         }
@@ -197,7 +193,7 @@ impl ProcessFrameReader {
     fn stopped_error(&self) -> Option<ReceiveFrameError> {
         self.status.failure_if_any().or_else(|| {
             self.lifecycle
-                .stopped_reason()
+                .stopped_reason_before_stdout_drained()
                 .map(|reason| ReceiveFrameError::ReaderStopped { reason })
         })
     }
@@ -288,10 +284,10 @@ impl<F: Framing> ProcessTransport<F> {
         // Each queued frame holds a receive-budget permit, so the channel can grow
         // on demand while retaining the configured frame and byte bounds.
         let (frame_tx, frame_rx) = mpsc::channel();
-        let mut receive_budget = ReceiveBudget::new(limits.receive);
-        if limits.receive_backpressure {
-            receive_budget.backpressure = Some(wake.clone());
-        }
+        let receive_budget = ReceiveBudget::with_backpressure(
+            limits.receive,
+            limits.receive_backpressure.then(|| wake.clone()),
+        );
         let reader_status = ReaderStatus::default();
         let reader_thread = spawn_reader(
             stdout,
@@ -476,7 +472,7 @@ where
                     Ok(permit) => break permit,
                     Err(_) if budget.can_wait(serialized_bytes) => wake.wait(observed, None),
                     Err(error) => {
-                        status.fail(error);
+                        status.fail(error.to_string());
                         break 'frames;
                     }
                 }
@@ -487,6 +483,9 @@ where
             }
             wake.notify();
         }
+        // A transport stop can exit the loop without a framing diagnostic.
+        // Publish queue disconnection before waking waiters in either case.
+        drop(frames);
         wake.notify();
     })
 }

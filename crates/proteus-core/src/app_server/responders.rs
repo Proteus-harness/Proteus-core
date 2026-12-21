@@ -48,3 +48,24 @@ pub(super) async fn watch<R>(
         }
     }
 }
+
+/// Keep an optional timeout owned by the same task as the responder. A settled
+/// or abandoned request immediately releases the timer and everything it owns.
+pub(super) fn spawn_watch(
+    watch: impl Future<Output = ()> + Send + 'static,
+    expiry: Option<impl Future<Output = ()> + Send + 'static>,
+) {
+    if let Some(expiry) = expiry {
+        tokio::spawn(async move {
+            tokio::pin!(watch);
+            tokio::select! {
+                biased;
+                () = &mut watch => {}
+                // The winning resolver owns the response; finish delivering it.
+                () = expiry => watch.await,
+            }
+        });
+    } else {
+        tokio::spawn(watch);
+    }
+}

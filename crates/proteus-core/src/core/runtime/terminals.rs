@@ -9,9 +9,17 @@ use std::{collections::VecDeque, sync::Arc};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+#[derive(Clone)]
+struct TerminalEntry {
+    id: Uuid,
+    // Keep a known expired ID until usual eviction, without retaining its
+    // worker client or changing the response to subsequent UI polls.
+    controller: Option<Arc<dyn ToolTerminalController>>,
+}
+
 #[derive(Default)]
 pub(super) struct TerminalRegistry {
-    entries: Mutex<VecDeque<(Uuid, Arc<dyn ToolTerminalController>)>>,
+    entries: Mutex<VecDeque<TerminalEntry>>,
     admission: Mutex<()>,
 }
 impl TerminalRegistry {
@@ -26,10 +34,26 @@ impl TerminalRegistry {
             .lock()
             .await
             .iter()
-            .find(|(key, _)| *key == id)
-            .map(|(_, controller)| controller.clone())
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.controller.clone())
             .ok_or_else(|| anyhow::anyhow!("terminal is unavailable in this session"))?;
-        controller.control(action).await
+        let Some(controller) = controller else {
+            return Ok(ToolTerminalResponse::Unavailable);
+        };
+        let response = controller.control(action).await;
+        // Only explicit expiry is permanent. Finished output can still be
+        // read, and an ambiguous transport error must not expire a handle.
+        if matches!(&response, Ok(ToolTerminalResponse::Unavailable))
+            && let Some(entry) = self
+                .entries
+                .lock()
+                .await
+                .iter_mut()
+                .find(|entry| entry.id == id)
+        {
+            entry.controller = None;
+        }
+        response
     }
 }
 
@@ -41,7 +65,7 @@ impl ToolTerminalHost for TerminalRegistry {
                 .lock()
                 .await
                 .iter()
-                .map(|(id, _)| *id)
+                .map(|entry| entry.id)
                 .collect(),
         )
     }
@@ -76,23 +100,31 @@ impl ToolTerminalHost for TerminalRegistry {
         };
         // Never evict a live process just because newer commands completed.
         // Probes run outside the registry lock and never consume module output.
-        for (id, candidate) in candidates {
-            let response = candidate
-                .control(ToolTerminalAction::Read {
-                    cursor: None,
-                    max_bytes: 1,
-                    wait_ms: 0,
-                })
-                .await;
-            let removable = match response {
-                Ok(ToolTerminalResponse::Read(snapshot)) => snapshot.finished,
-                Ok(ToolTerminalResponse::Unavailable) => true,
-                Err(error) => error.downcast_ref::<proteus_module_protocol::v1::ComponentBrokerError>()
-                    .is_some_and(|error| error.kind == proteus_module_protocol::v1::ComponentBrokerErrorKind::RuntimeUnavailable),
-                _ => false,
+        for entry in candidates {
+            let removable = match entry.controller.as_ref() {
+                None => true,
+                Some(candidate) => {
+                    let response = candidate
+                        .control(ToolTerminalAction::Read {
+                            cursor: None,
+                            max_bytes: 1,
+                            wait_ms: 0,
+                        })
+                        .await;
+                    match response {
+                        Ok(ToolTerminalResponse::Read(snapshot)) => snapshot.finished,
+                        Ok(ToolTerminalResponse::Unavailable) => true,
+                        Err(error) => error.downcast_ref::<proteus_module_protocol::v1::ComponentBrokerError>()
+                            .is_some_and(|error| error.kind == proteus_module_protocol::v1::ComponentBrokerErrorKind::RuntimeUnavailable),
+                        _ => false,
+                    }
+                }
             };
             if removable {
-                self.entries.lock().await.retain(|(key, _)| *key != id);
+                self.entries
+                    .lock()
+                    .await
+                    .retain(|candidate| candidate.id != entry.id);
                 break;
             }
         }
@@ -101,7 +133,10 @@ impl ToolTerminalHost for TerminalRegistry {
             entries.len() < 32,
             "too many live terminals in this session"
         );
-        entries.push_back((terminal.id, controller));
+        entries.push_back(TerminalEntry {
+            id: terminal.id,
+            controller: Some(controller),
+        });
         Ok(terminal)
     }
 }
@@ -254,6 +289,99 @@ mod eviction_tests {
             }
         }
     }
+    #[tokio::test]
+    async fn terminal_poll_releases_expired_controller_but_preserves_terminal_reply() -> Result<()>
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FinishedThenExpired(Arc<AtomicUsize>);
+        #[async_trait]
+        impl ToolTerminalController for FinishedThenExpired {
+            async fn control(&self, action: ToolTerminalAction) -> Result<ToolTerminalResponse> {
+                assert!(matches!(action, ToolTerminalAction::Read { .. }));
+                match self.0.fetch_add(1, Ordering::SeqCst) {
+                    0 => Ok(ToolTerminalResponse::Read(
+                        crate::contracts::ToolTerminalSnapshot {
+                            start_cursor: 0,
+                            next_cursor: 1,
+                            end_cursor: 1,
+                            data_base64: "YQ==".into(),
+                            gap: false,
+                            finished: true,
+                            exit_code: Some(0),
+                            tty: true,
+                            columns: 80,
+                            rows: 24,
+                        },
+                    )),
+                    1 => Err(anyhow::anyhow!("temporary terminal transport error")),
+                    _ => Ok(ToolTerminalResponse::Unavailable),
+                }
+            }
+        }
+
+        let registry = TerminalRegistry::default();
+        let descriptor = || ToolTerminalDescriptor {
+            handle: "private".into(),
+            title: "test".into(),
+            tty: true,
+            columns: 80,
+            rows: 24,
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let controller = Arc::new(FinishedThenExpired(calls.clone()));
+        let owner = Arc::downgrade(&controller);
+        let terminal = registry.publish(descriptor(), controller).await?;
+        let poll = || {
+            registry.control(
+                terminal.id,
+                ToolTerminalAction::Read {
+                    cursor: None,
+                    max_bytes: 8,
+                    wait_ms: 0,
+                },
+            )
+        };
+        let ToolTerminalResponse::Read(output) = poll().await? else {
+            panic!("finished output must still be readable");
+        };
+        assert!(output.finished && output.data_base64 == "YQ==");
+        assert!(owner.upgrade().is_some(), "finished does not mean expired");
+        assert!(poll().await.is_err());
+        assert!(owner.upgrade().is_some(), "transport error is not expiry");
+        assert_eq!(poll().await?, ToolTerminalResponse::Unavailable);
+        let reclaimed_before_pressure = owner.upgrade().is_none();
+        assert_eq!(poll().await?, ToolTerminalResponse::Unavailable);
+        assert_eq!(
+            registry.registered_terminal_ids().await.unwrap(),
+            [terminal.id]
+        );
+        assert_eq!(
+            (reclaimed_before_pressure, calls.load(Ordering::SeqCst)),
+            (true, 3),
+            "the typed expiry must release the controller before terminal slots fill"
+        );
+
+        let neighbor = registry
+            .publish(descriptor(), Arc::new(Record(false)))
+            .await?;
+        for _ in 0..30 {
+            registry
+                .publish(descriptor(), Arc::new(Record(false)))
+                .await?;
+        }
+        let replacement = registry
+            .publish(descriptor(), Arc::new(Record(false)))
+            .await?;
+        let ids = registry.registered_terminal_ids().await.unwrap();
+        assert_eq!(ids.len(), 32);
+        assert!(ids.contains(&neighbor.id) && ids.contains(&replacement.id));
+        assert!(!ids.contains(&terminal.id));
+        assert!(poll().await.is_err(), "older expired ID was recycled");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn expired_module_handle_frees_capacity_without_revoking_live_record() -> Result<()> {
         let registry = TerminalRegistry::default();

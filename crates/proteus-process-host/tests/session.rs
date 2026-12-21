@@ -41,12 +41,20 @@ fn run_tests() -> Result<()> {
             host_notification_timeout_resets_generation_but_raw_timeout_does_not,
         ),
         (
+            "sequential_outbound_params_reach_both_writers_without_copy",
+            sequential_outbound_params_reach_both_writers_without_copy,
+        ),
+        (
             "request_response_newline_framing",
             request_response_newline_framing,
         ),
         (
             "request_response_content_length_framing",
             request_response_content_length_framing,
+        ),
+        (
+            "owned_results_are_moved_from_the_decoded_frame",
+            owned_results_are_moved_from_the_decoded_frame,
         ),
         ("raw_frame_round_trip", raw_frame_round_trip),
         (
@@ -56,6 +64,10 @@ fn run_tests() -> Result<()> {
         (
             "raw_timeout_does_not_terminate_child",
             raw_timeout_does_not_terminate_child,
+        ),
+        (
+            "wait_notification_skips_same_method_worker_requests",
+            wait_notification_skips_same_method_worker_requests,
         ),
         (
             "duplex_transport_serializes_concurrent_frames",
@@ -70,8 +82,16 @@ fn run_tests() -> Result<()> {
             queued_data_can_be_canceled_before_write,
         ),
         (
+            "shutdown_does_not_mark_unclaimed_writes_started",
+            shutdown_does_not_mark_unclaimed_writes_started,
+        ),
+        (
             "writer_frame_and_byte_limits_are_enforced",
             writer_frame_and_byte_limits_are_enforced,
+        ),
+        (
+            "completed_frames_release_credit_before_following_admission",
+            completed_frames_release_credit_before_following_admission,
         ),
         (
             "writer_exact_lengths_cover_escaping_and_error_precedence",
@@ -80,6 +100,10 @@ fn run_tests() -> Result<()> {
         (
             "slow_transport_consumer_remains_receive_bounded",
             slow_transport_consumer_remains_receive_bounded,
+        ),
+        (
+            "receive_backpressure_delivers_the_entire_burst_in_order",
+            receive_backpressure_delivers_the_entire_burst_in_order,
         ),
         (
             "idle_transport_termination_joins_with_writer_clone_alive",
@@ -109,12 +133,29 @@ fn run_tests() -> Result<()> {
             host_terminate_interrupts_blocked_request,
         ),
         (
+            "raw_receive_drains_exited_newline_generation",
+            raw_receive_drains_exited_newline_generation,
+        ),
+        (
+            "raw_receive_drains_exited_content_length_generation",
+            raw_receive_drains_exited_content_length_generation,
+        ),
+        (
             "notifications_buffered_during_request_and_drained",
             notifications_buffered_during_request_and_drained,
         ),
         (
             "wait_notification_receives_requested_method",
             wait_notification_receives_requested_method,
+        ),
+        #[cfg(unix)]
+        (
+            "clean_exit_leaves_the_last_stdout_frame_readable",
+            clean_exit_leaves_the_last_stdout_frame_readable,
+        ),
+        (
+            "abnormal_exit_still_stops_a_pending_read",
+            abnormal_exit_still_stops_a_pending_read,
         ),
         (
             "timeout_kills_child_and_returns_error",
@@ -123,6 +164,10 @@ fn run_tests() -> Result<()> {
         (
             "lazy_restart_after_child_exit",
             lazy_restart_after_child_exit,
+        ),
+        (
+            "host_restarts_the_exact_failed_rpc_session",
+            host_restarts_the_exact_failed_rpc_session,
         ),
         (
             "explicit_terminate_and_reset_restart_child",
@@ -152,6 +197,21 @@ fn run_tests() -> Result<()> {
             "process_spec_allowlists_parent_environment",
             process_spec_allowlists_parent_environment,
         ),
+        #[cfg(unix)]
+        (
+            "clean_child_exit_keeps_claimed_write_completion",
+            clean_child_exit_keeps_claimed_write_completion,
+        ),
+        #[cfg(unix)]
+        (
+            "abnormal_child_exit_still_interrupts_claimed_write_wait",
+            abnormal_child_exit_still_interrupts_claimed_write_wait,
+        ),
+        #[cfg(unix)]
+        (
+            "abandoned_writer_completion_does_not_wait_for_dead_writer",
+            abandoned_writer_completion_does_not_wait_for_dead_writer,
+        ),
         (
             "process_spec_rejects_invalid_environment",
             process_spec_rejects_invalid_environment,
@@ -177,6 +237,79 @@ fn run_tests() -> Result<()> {
     Ok(())
 }
 
+fn sequential_outbound_params_reach_both_writers_without_copy() -> Result<()> {
+    #[derive(Clone)]
+    struct Observed<F> {
+        framing: F,
+        written: std::sync::mpsc::Sender<(usize, Vec<u8>)>,
+    }
+    impl<F: Framing> Framing for Observed<F> {
+        fn write_frame<W: Write>(&self, writer: &mut W, message: &Value) -> Result<()> {
+            let text = message
+                .pointer("/params/parts/0/text")
+                .unwrap()
+                .as_str()
+                .unwrap();
+            self.written
+                .send((text.as_ptr() as usize, serde_json::to_vec(message)?))?;
+            self.framing.write_frame(writer, message)
+        }
+
+        fn read_frame<R: io::BufRead>(&self, reader: &mut R) -> Result<Value> {
+            self.framing.read_frame(reader)
+        }
+    }
+
+    fn check<F: Framing>(mode: &str, framing: F) -> Result<[bool; 2]> {
+        let (written, observed) = std::sync::mpsc::channel();
+        let mut session = ProcessSession::spawn(&mock_spec(mode)?, Observed { framing, written })?;
+        let timeout = Duration::from_secs(2);
+        let mut retained = [false; 2];
+        for (index, method) in ["echo", "send_notifications"].into_iter().enumerate() {
+            let params = json!({
+                "parts": [{"text":"Привет 🦀\n\"\\".repeat(8_192)}],
+                "options":{"stream": false},
+            });
+            let text = params.pointer("/parts/0/text").unwrap().as_str().unwrap();
+            let address = text.as_ptr() as usize;
+            let expected = if index == 0 {
+                json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})
+            } else {
+                json!({"jsonrpc":"2.0","method":method,"params":params})
+            };
+            if index == 0 {
+                let echoed = session.request(method, params, timeout)?;
+                assert_eq!(echoed, expected["params"]);
+            } else {
+                session.notify(method, params)?;
+                let received = session.wait_notification("mock/target", timeout)?;
+                assert_eq!(received["params"]["order"], 2);
+            }
+            let (encoded_address, encoded) = observed.recv_timeout(timeout)?;
+            assert_eq!(encoded, serde_json::to_vec(&expected)?);
+            retained[index] = encoded_address == address;
+        }
+        Ok(retained)
+    }
+
+    let newline = check("newline", NewlineJsonFraming::default())?;
+    let content_length = check("content-length", ContentLengthFraming::default())?;
+    eprintln!(
+        "input params allocation reused (request/notification): newline={newline:?} content-length={content_length:?}"
+    );
+    assert_eq!(
+        newline,
+        [true, true],
+        "sequential writer recopied the payload"
+    );
+    assert_eq!(
+        content_length,
+        [true, true],
+        "sequential writer recopied the payload"
+    );
+    Ok(())
+}
+
 fn request_response_newline_framing() -> Result<()> {
     let spec = mock_spec("newline")?;
     let mut session = ProcessSession::spawn(&spec, NewlineJsonFraming::default())?;
@@ -194,6 +327,81 @@ fn request_response_content_length_framing() -> Result<()> {
     let response = session.request("echo", json!({ "answer": 42 }), SHORT_TIMEOUT)?;
 
     assert_eq!(response, json!({ "answer": 42 }));
+    Ok(())
+}
+
+fn owned_results_are_moved_from_the_decoded_frame() -> Result<()> {
+    #[derive(Clone)]
+    struct ObserveResult<F> {
+        framing: F,
+        decoded: Arc<AtomicUsize>,
+    }
+
+    impl<F: Framing> Framing for ObserveResult<F> {
+        fn write_frame<W: Write>(&self, writer: &mut W, message: &Value) -> Result<()> {
+            self.framing.write_frame(writer, message)
+        }
+
+        fn read_frame<R: io::BufRead>(&self, reader: &mut R) -> Result<Value> {
+            let frame = self.framing.read_frame(reader)?;
+            if let Some(text) = frame.pointer("/result/hover/0/text").and_then(Value::as_str) {
+                self.decoded.store(text.as_ptr() as usize, Ordering::Release);
+            }
+            Ok(frame)
+        }
+    }
+
+    fn exercise<F: Framing>(mode: &str, framing: F) -> Result<bool> {
+        let decoded = Arc::new(AtomicUsize::new(0));
+        let mut session = ProcessSession::spawn(
+            &mock_spec(mode)?,
+            ObserveResult {
+                framing,
+                decoded: decoded.clone(),
+            },
+        )?;
+        let timeout = Duration::from_secs(5);
+        let body = "Rust hover: определение 🦀
+".repeat(12_288);
+        let expected = json!({"hover": [{"text": body}]});
+        let result = session.request("notify_then_echo", expected.clone(), timeout)?;
+        assert_eq!(result, expected);
+        let text = result
+            .pointer("/hover/0/text")
+            .and_then(Value::as_str)
+            .unwrap();
+        let original_allocation = decoded.load(Ordering::Acquire);
+        assert_ne!(original_allocation, 0);
+        let reused = text.as_ptr() as usize == original_allocation;
+        let notifications = session.drain_notifications();
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(notifications[0]["method"], "mock/during_request");
+        assert_eq!(session.request("echo", Value::Null, timeout)?, Value::Null);
+        let error = session
+            .request("not_a_fixture_method", Value::Null, timeout)
+            .unwrap_err();
+        assert!(error.to_string().starts_with("JSON-RPC error response:"));
+        assert!(
+            error
+                .to_string()
+                .contains("unknown method: not_a_fixture_method")
+        );
+        assert_eq!(session.request("echo", json!(42), timeout)?, json!(42));
+        println!(
+            "{mode}: {}-byte result string kept its allocation: {reused}",
+            text.len()
+        );
+        Ok(reused)
+    }
+
+    let reused = [
+        exercise("newline", NewlineJsonFraming::default())?,
+        exercise("content-length", ContentLengthFraming::default())?,
+    ];
+    anyhow::ensure!(
+        reused == [true, true],
+        "decoded result storage was duplicated: {reused:?}"
+    );
     Ok(())
 }
 
@@ -296,6 +504,35 @@ fn duplex_transport_serializes_concurrent_frames() -> Result<()> {
         observed.insert(writer);
     }
     assert_eq!(observed.len(), WRITERS);
+    Ok(())
+}
+
+fn shutdown_does_not_mark_unclaimed_writes_started() -> Result<()> {
+    use proteus_process_host::ProcessFrameLane;
+
+    let spec = mock_spec("newline")?;
+    let mut transport = ProcessTransport::spawn(&spec, NewlineJsonFraming::default())?;
+    let writer = transport.frame_writer();
+    writer.send_frame(request("pause", "pause_then_echo", json!({"delay_ms": 3000})))?;
+    let active = writer.queue_frame(request(
+        "in-progress", "echo", json!({"payload": "x".repeat(2 * 1024 * 1024)}),
+    ))?;
+    wait_for_dispatch_start(&active)?;
+    let data = writer.queue_frame(request("queued-data", "echo", json!({})))?;
+    let control = writer.queue_control_frame(request("queued-control", "echo", json!({})))?;
+    assert!(!data.is_started() && !control.is_started(), "fixture did not block the writer");
+    assert!(writer.byte_usage(ProcessFrameLane::Control).0 > 0);
+
+    transport.terminate()?;
+    assert!(active.is_started());
+    assert_eq!(writer.byte_usage(ProcessFrameLane::Data).0, 0);
+    assert_eq!(writer.byte_usage(ProcessFrameLane::Control).0, 0);
+    for dispatch in [data, control] {
+        assert!(!dispatch.is_started(), "writer shutdown must not mark a discarded queued frame started");
+        assert!(!dispatch.is_written());
+        assert!(!dispatch.cancel_before_write());
+        assert!(matches!(dispatch.wait(), Err(SendFrameError::WriterStopped { .. })));
+    }
     Ok(())
 }
 
@@ -483,6 +720,37 @@ fn writer_exact_lengths_cover_escaping_and_error_precedence() -> Result<()> {
     Ok(())
 }
 
+fn completed_frames_release_credit_before_following_admission() -> Result<()> {
+    use proteus_process_host::ProcessFrameLane;
+
+    let frame = request("credit-0", "echo", json!({"text": "пример🦀\n".repeat(128)}));
+    let bytes = serde_json::to_vec(&frame)?.len();
+    let limits = ProcessTransportLimits::new(ReceiveLimits::default(), 4)
+        .with_write_byte_limits(bytes, bytes, bytes);
+    let spec = mock_spec("newline")?;
+    let mut transport =
+        ProcessTransport::spawn_with_limits(&spec, NewlineJsonFraming::default(), limits)?;
+    let writer = transport.frame_writer();
+    for lane in [ProcessFrameLane::Data, ProcessFrameLane::Control] {
+        for index in 0..4 {
+            let mut request = frame.clone();
+            request["id"] = json!(format!("credit-{index}"));
+            let dispatch = match lane {
+                ProcessFrameLane::Data => writer.queue_frame(request)?,
+                ProcessFrameLane::Control => writer.queue_control_frame(request)?,
+            };
+            dispatch.wait()?;
+            assert_eq!(writer.byte_usage(lane).0, 0);
+        }
+        for index in 0..4 {
+            let response = transport.recv_frame(SHORT_TIMEOUT)?;
+            assert_eq!(response["id"], format!("credit-{index}"));
+            assert_eq!(response["result"], frame["params"]);
+        }
+    }
+    Ok(())
+}
+
 fn request(id: &str, method: &str, params: Value) -> Value {
     let mut frame = json!({"jsonrpc":"2.0", "id":id, "method":method, "params":null});
     frame["params"] = params;
@@ -527,6 +795,37 @@ fn slow_transport_consumer_remains_receive_bounded() -> Result<()> {
             .contains("receive buffer exceeded frame count limit: attempted 3, max 2"),
         "unexpected slow-consumer error: {error}"
     );
+    Ok(())
+}
+
+fn receive_backpressure_delivers_the_entire_burst_in_order() -> Result<()> {
+    let spec = mock_spec("newline")?;
+    let sample = json!({
+        "jsonrpc": "2.0",
+        "method": "mock/burst",
+        "params": {"order": 1}
+    });
+    let frame_bytes = serde_json::to_vec(&sample)?.len();
+    // Each mode holds one notification at a time, hitting either count or bytes.
+    for receive in [ReceiveLimits::new(1, 1024), ReceiveLimits::new(8, frame_bytes)] {
+        let limits = ProcessTransportLimits::new(receive, 8).with_receive_backpressure();
+        let mut transport =
+            ProcessTransport::spawn_with_limits(&spec, NewlineJsonFraming::default(), limits)?;
+        transport.send_frame(request(
+            "burst",
+            "three_notifications_then_echo",
+            json!({"answer":42}),
+        ))?;
+        thread::sleep(Duration::from_millis(30));
+        for order in 1..=3 {
+            let frame = transport.recv_frame(SHORT_TIMEOUT)?;
+            assert_eq!(frame["method"], "mock/burst");
+            assert_eq!(frame["params"]["order"], order);
+        }
+        let response = transport.recv_frame(SHORT_TIMEOUT)?;
+        assert_eq!(response["id"], "burst");
+        assert_eq!(response["result"], json!({"answer":42}));
+    }
     Ok(())
 }
 
@@ -705,6 +1004,99 @@ fn host_terminate_interrupts_blocked_request() -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
+struct ObserveQueuedReplies<F> {
+    framing: F,
+    reads: Arc<AtomicUsize>,
+    decoded_third: std::sync::mpsc::Sender<()>,
+}
+
+impl<F: Framing> Framing for ObserveQueuedReplies<F> {
+    fn write_frame<W: Write>(&self, writer: &mut W, message: &Value) -> Result<()> {
+        self.framing.write_frame(writer, message)
+    }
+
+    fn read_frame<R: io::BufRead>(&self, reader: &mut R) -> Result<Value> {
+        let value = self.framing.read_frame(reader)?;
+        if self.reads.fetch_add(1, Ordering::Relaxed) == 2 {
+            // The stdout worker publishes each decoded frame before reading
+            // another. At this point the first two responses are queued.
+            self.decoded_third.send(())?;
+        }
+        Ok(value)
+    }
+}
+
+fn drain_exited_generation<F: Framing>(mode: &str, framing: F) -> Result<()> {
+    let (decoded_tx, decoded_rx) = std::sync::mpsc::channel();
+    let initializations = Arc::new(AtomicUsize::new(0));
+    let observed_starts = Arc::clone(&initializations);
+    let host = ProcessHost::with_initializer(
+        mock_spec(mode)?,
+        ObserveQueuedReplies {
+            framing,
+            reads: Arc::new(AtomicUsize::new(0)),
+            decoded_third: decoded_tx,
+        },
+        move |_| {
+            observed_starts.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        },
+    );
+    let lifecycle = host.ensure_session()?.lifecycle();
+    for order in 1..=3 {
+        host.send_frame(request(&format!("reply-{order}"), "echo", json!(order)))?;
+    }
+    decoded_rx.recv_timeout(Duration::from_secs(1))?;
+    host.ensure_session()?.frame_writer().queue_frame(json!({
+        "jsonrpc": "2.0", "method": "exit", "params": {}
+    }))?;
+    let ended = lifecycle
+        .wait_for_exit(Duration::from_secs(1))?
+        .ok_or_else(|| anyhow!("producer did not exit"))?;
+    assert!(ended.success());
+
+    let blocking_first = mode == "content-length";
+    let first = if blocking_first {
+        host.recv_frame(Duration::from_millis(50)).ok()
+    } else {
+        host.try_recv_frame()?
+    };
+    anyhow::ensure!(
+        first.as_ref().is_some_and(|frame| frame["id"] == "reply-1"),
+        "raw receive replaced the exited generation before reading its queued response"
+    );
+    assert_eq!(first.unwrap()["result"], 1);
+    let second = if blocking_first {
+        host.try_recv_frame()?.expect("second queued response")
+    } else {
+        host.recv_frame(SHORT_TIMEOUT)?
+    };
+    assert_eq!(second["id"], "reply-2");
+    assert_eq!(second["result"], 2);
+    let stop = match host.recv_frame(SHORT_TIMEOUT) {
+        Ok(last) => {
+            assert_eq!(last["id"], "reply-3");
+            host.recv_frame(SHORT_TIMEOUT).unwrap_err()
+        }
+        Err(stop) => stop,
+    };
+    assert!(matches!(stop.downcast_ref(), Some(ReceiveFrameError::ReaderStopped { .. })));
+    assert_eq!(initializations.load(Ordering::Relaxed), 1);
+    assert_eq!(host.request("echo", json!(42), SHORT_TIMEOUT)?, json!(42));
+    assert_eq!(initializations.load(Ordering::Relaxed), 2);
+    assert!(!host.ensure_session()?.lifecycle().same_generation(&lifecycle));
+    Ok(())
+}
+
+fn raw_receive_drains_exited_newline_generation() -> Result<()> {
+    drain_exited_generation("newline", NewlineJsonFraming::default())
+}
+
+fn raw_receive_drains_exited_content_length_generation() -> Result<()> {
+    drain_exited_generation("content-length", ContentLengthFraming::default())
+}
+
 fn notifications_buffered_during_request_and_drained() -> Result<()> {
     let spec = mock_spec("newline")?;
     let mut session = ProcessSession::spawn(&spec, NewlineJsonFraming::default())?;
@@ -730,6 +1122,85 @@ fn wait_notification_receives_requested_method() -> Result<()> {
     assert_eq!(buffered.len(), 1);
     assert_eq!(buffered[0]["method"], "mock/other");
     Ok(())
+}
+
+#[derive(Clone)]
+struct GatedStdoutFrame {
+    decoded: std::sync::mpsc::Sender<()>,
+    publish: Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+}
+
+impl Framing for GatedStdoutFrame {
+    fn write_frame<W: Write>(&self, writer: &mut W, value: &Value) -> Result<()> {
+        NewlineJsonFraming::default().write_frame(writer, value)
+    }
+
+    fn read_frame<R: io::BufRead>(&self, reader: &mut R) -> Result<Value> {
+        let value = NewlineJsonFraming::default().read_frame(reader)?;
+        let publish = self.publish.lock().unwrap().take();
+        if let Some(publish) = publish {
+            self.decoded.send(())?;
+            publish.recv_timeout(Duration::from_secs(2))?;
+        }
+        Ok(value)
+    }
+}
+
+fn one_shot_final_frame(expect_success: bool) -> Result<()> {
+    let spec = mock_spec("newline")?;
+    let (decoded_tx, decoded_rx) = std::sync::mpsc::channel();
+    let (publish_tx, publish_rx) = std::sync::mpsc::channel();
+    let mut transport = ProcessTransport::spawn(
+        &spec,
+        GatedStdoutFrame {
+            decoded: decoded_tx,
+            publish: Arc::new(std::sync::Mutex::new(Some(publish_rx))),
+        },
+    )?;
+    let output = json!({"success": expect_success, "body": "final response"});
+    transport.send_frame(request("final", "echo_then_exit", output.clone()))?;
+    decoded_rx.recv_timeout(Duration::from_secs(1))?;
+    let exit = transport
+        .lifecycle()
+        .wait_for_exit(Duration::from_secs(1))?
+        .ok_or_else(|| anyhow!("one-shot child did not exit"))?;
+    // The child really exited and the complete frame has been decoded, but the
+    // stdout thread has not handed it to the bounded queue yet.
+    let try_early = transport.try_recv_frame();
+    let read_early = transport.recv_frame(Duration::ZERO);
+    publish_tx.send(())?;
+    assert_eq!(exit.success(), expect_success);
+    if expect_success {
+        assert_eq!(try_early, Ok(None));
+        assert_eq!(
+            read_early,
+            Err(ReceiveFrameError::Timeout { timeout: Duration::ZERO })
+        );
+        let frame = transport.recv_frame(SHORT_TIMEOUT)?;
+        assert_eq!(frame["id"], "final");
+        assert_eq!(frame["result"], output);
+        assert!(matches!(
+            transport.recv_frame(SHORT_TIMEOUT),
+            Err(ReceiveFrameError::ReaderStopped { .. })
+        ));
+    } else {
+        let reason = format!("child process {} exited with code 2", transport.pid());
+        assert_eq!(
+            try_early,
+            Err(ReceiveFrameError::ReaderStopped { reason: reason.clone() })
+        );
+        assert_eq!(read_early, Err(ReceiveFrameError::ReaderStopped { reason }));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn clean_exit_leaves_the_last_stdout_frame_readable() -> Result<()> {
+    one_shot_final_frame(true)
+}
+
+fn abnormal_exit_still_stops_a_pending_read() -> Result<()> {
+    one_shot_final_frame(false)
 }
 
 fn timeout_kills_child_and_returns_error() -> Result<()> {
@@ -761,6 +1232,26 @@ fn lazy_restart_after_child_exit() -> Result<()> {
 
     let response = host.request("echo", json!({ "after": "restart" }), SHORT_TIMEOUT)?;
     assert_eq!(response, json!({ "after": "restart" }));
+    Ok(())
+}
+
+fn host_restarts_the_exact_failed_rpc_session() -> Result<()> {
+    let host = ProcessHost::new(
+        mock_spec("content-length")?,
+        ContentLengthFraming::default(),
+    );
+    let old = host.ensure_session()?.lifecycle();
+    let error = host
+        .request("application_error", Value::Null, SHORT_TIMEOUT)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("fixture workspace temporarily unavailable")
+    );
+    let fresh = host.ensure_session()?.lifecycle();
+    assert!(!fresh.same_generation(&old));
+    assert_eq!(host.request("echo", json!(42), SHORT_TIMEOUT)?, json!(42));
     Ok(())
 }
 
@@ -859,6 +1350,19 @@ fn receive_aggregate_bytes_bound_notification_backlog() -> Result<()> {
         "unexpected aggregate-limit error: {error}"
     );
     assert_eq!(session.drain_notifications().len(), 1);
+    Ok(())
+}
+
+fn wait_notification_skips_same_method_worker_requests() -> Result<()> {
+    let mut session = ProcessSession::spawn(&mock_spec("newline")?, NewlineJsonFraming::default())?;
+    session.notify("send_notifications", json!({"include_worker_request": true}))?;
+    let notification = session.wait_notification("mock/target", SHORT_TIMEOUT)?;
+    assert!(notification.get("id").is_none(), "received a request, not a notification");
+    assert_eq!(notification["params"]["order"], 2);
+    let queued = session.drain_notifications();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0]["method"], "mock/other");
+    assert_eq!(session.request("echo", json!(42), SHORT_TIMEOUT)?, json!(42));
     Ok(())
 }
 
@@ -1041,6 +1545,12 @@ fn handle_request<F: Framing, W: Write>(
     let method = message.get("method").and_then(Value::as_str).unwrap_or("");
     match method {
         "echo" => write_response(framing, writer, id, message["params"].clone()),
+        "application_error" => write_error(
+            framing,
+            writer,
+            id,
+            "fixture workspace temporarily unavailable".into(),
+        ),
         "pid" => write_response(framing, writer, id, json!(std::process::id())),
         "notify_then_echo" => {
             framing.write_frame(
@@ -1052,6 +1562,10 @@ fn handle_request<F: Framing, W: Write>(
                 }),
             )?;
             write_response(framing, writer, id, message["params"].clone())
+        }
+        "echo_then_exit" => {
+            write_response(framing, writer, id, message["params"].clone())?;
+            std::process::exit(if message["params"]["success"] == true { 0 } else { 2 });
         }
         "three_notifications_then_echo" => {
             for order in 1..=3 {
@@ -1125,6 +1639,12 @@ fn handle_notification<F: Framing, W: Write>(
         std::process::exit(0);
     }
     if message.get("method").and_then(Value::as_str) == Some("send_notifications") {
+        if message["params"]["include_worker_request"] == true {
+            framing.write_frame(writer, &json!({
+                "jsonrpc": "2.0", "id": "worker:1", "method": "mock/target",
+                "params": {"description": "ordinary worker request"}
+            }))?;
+        }
         framing.write_frame(
             writer,
             &json!({
@@ -1215,6 +1735,96 @@ fn idle_transport_termination_joins_with_writer_clone_alive() -> Result<()> {
     // The watchdog bounds this test's wait, not reclamation of a failed writer
     // or its joining thread. Run this target under an outer process timeout.
     Ok(())
+}
+
+#[cfg(unix)]
+#[derive(Clone)]
+struct GatedWriteCompletion {
+    flushed: std::sync::mpsc::Sender<()>,
+    finish: Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+    panic_after_flush: bool,
+}
+
+#[cfg(unix)]
+impl Framing for GatedWriteCompletion {
+    fn write_frame<W: Write>(&self, writer: &mut W, message: &Value) -> Result<()> {
+        NewlineJsonFraming::default().write_frame(writer, message)?;
+        let finish = self.finish.lock().unwrap().take();
+        if let Some(finish) = finish {
+            self.flushed.send(())?;
+            finish.recv_timeout(Duration::from_secs(2))?;
+        }
+        assert!(!self.panic_after_flush, "ordinary test writer unwinding");
+        Ok(())
+    }
+
+    fn read_frame<R: io::BufRead>(&self, reader: &mut R) -> Result<Value> {
+        NewlineJsonFraming::default().read_frame(reader)
+    }
+}
+
+#[cfg(unix)]
+fn outbound_one_shot(exit: &str, panic_after_flush: bool) -> Result<()> {
+    let spec = ProcessSpec::new("python3").args([
+        "-c",
+        "import json, sys\nframe=json.loads(sys.stdin.buffer.readline())\nsys.exit(int(sys.argv[1]) if frame.get('text') == 'normal write' else 3)",
+        exit,
+    ]);
+    let (flush_tx, flush_rx) = std::sync::mpsc::channel();
+    let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+    let mut transport = ProcessTransport::spawn(
+        &spec,
+        GatedWriteCompletion {
+            flushed: flush_tx,
+            finish: Arc::new(std::sync::Mutex::new(Some(finish_rx))),
+            panic_after_flush,
+        },
+    )?;
+    let writer = transport.frame_writer();
+    let dispatched = writer.queue_frame(json!({"text": "normal write"}))?;
+    flush_rx.recv_timeout(Duration::from_secs(1))?;
+    let child_exit = transport
+        .lifecycle()
+        .wait_for_exit(Duration::from_secs(1))?
+        .ok_or_else(|| anyhow!("one-shot child did not exit"))?;
+    // A later write cannot start after exit. It must not replace the already
+    // flushed dispatch's own outcome.
+    let late_queue = writer.queue_frame(json!({"text": "another write"}));
+    let early_wait = dispatched.wait_timeout(Duration::ZERO);
+    finish_tx.send(())?;
+    assert_eq!(child_exit.code(), Some(exit.parse()?));
+    assert!(matches!(late_queue, Err(SendFrameError::WriterStopped { .. })));
+    if panic_after_flush {
+        assert!(matches!(
+            dispatched.wait_timeout(SHORT_TIMEOUT),
+            Some(Err(SendFrameError::WriterStopped { .. }))
+        ));
+        assert!(transport.terminate().unwrap_err().to_string().contains("writer thread panicked"));
+        return Ok(());
+    }
+    if child_exit.success() {
+        assert_eq!(early_wait, None, "clean exit must not override a claimed write");
+        assert_eq!(dispatched.wait_timeout(SHORT_TIMEOUT), Some(Ok(())));
+    } else {
+        assert!(matches!(early_wait, Some(Err(SendFrameError::WriterStopped { .. }))));
+    }
+    transport.terminate()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn clean_child_exit_keeps_claimed_write_completion() -> Result<()> {
+    outbound_one_shot("0", false)
+}
+
+#[cfg(unix)]
+fn abnormal_child_exit_still_interrupts_claimed_write_wait() -> Result<()> {
+    outbound_one_shot("2", false)
+}
+
+#[cfg(unix)]
+fn abandoned_writer_completion_does_not_wait_for_dead_writer() -> Result<()> {
+    outbound_one_shot("0", true)
 }
 
 fn request_deadline_covers_blocked_stdin() -> Result<()> {

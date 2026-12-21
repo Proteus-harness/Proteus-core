@@ -120,9 +120,15 @@ impl NotificationSink {
         &self,
         method: String,
         params: Value,
-        bytes: usize,
+        payload_bytes: impl FnOnce(&Value) -> usize,
     ) -> NotificationDelivery {
-        let Some(permit) = self.budget.reserve(bytes) else {
+        // A closed subscription cannot receive this notification, even if
+        // its former receiver still owns some previously delivered permits.
+        if self.sender.is_closed() {
+            self.dropped.fetch_add(1, Ordering::AcqRel);
+            return NotificationDelivery::Dropped;
+        }
+        let Some(permit) = self.budget.reserve(payload_bytes(&params)) else {
             self.dropped.fetch_add(1, Ordering::AcqRel);
             return NotificationDelivery::Dropped;
         };

@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fmt,
     sync::{
         Arc, Mutex, Weak,
@@ -20,7 +21,25 @@ struct CancellationState {
     /// Дочерние токены (`child_token`): cancel родителя каскадится вниз,
     /// cancel ребёнка родителя не трогает. Weak — жизнью ребёнка владеет
     /// его собственный держатель, родитель только доставляет cancel.
-    children: Mutex<Vec<Weak<CancellationState>>>,
+    children: Mutex<HashMap<usize, Weak<CancellationState>>>,
+    parent: Weak<CancellationState>,
+}
+
+impl Drop for CancellationState {
+    fn drop(&mut self) {
+        if let Some(parent) = self.parent.upgrade() {
+            let key = self as *const Self as usize;
+            let mut children = parent
+                .children
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if children.remove(&key).is_some() && children.is_empty() && children.capacity() > 32 {
+                // Keep small registries reusable, but release large idle
+                // storage without allocating another table during Drop.
+                *children = HashMap::new();
+            }
+        }
+    }
 }
 
 impl fmt::Debug for CancellationToken {
@@ -52,15 +71,19 @@ impl CancellationToken {
     /// `cancel()` не влияет на родителя. Основа per-child cancellation
     /// (например, отмена одного субагента без отмены родительского turn-а).
     pub fn child_token(&self) -> Self {
-        let child = Arc::new(CancellationState::default());
+        let mut child = CancellationState::default();
+        child.parent = Arc::downgrade(&self.inner);
+        let child = Arc::new(child);
         {
             let mut children = self
                 .inner
                 .children
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            children.retain(|entry| entry.strong_count() > 0);
-            children.push(Arc::downgrade(&child));
+            if !self.is_cancelled() {
+                // The Arc's data address is stable until this child drops.
+                children.insert(Arc::as_ptr(&child) as usize, Arc::downgrade(&child));
+            }
         }
         // Закрывает гонку: cancel родителя мог пройти до регистрации ребёнка
         // и не увидеть его в списке.
@@ -95,7 +118,8 @@ fn cancel_state(state: &Arc<CancellationState>) {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         std::mem::take(&mut *children)
     };
-    for child in children {
+    // Upgrade outside the mutex: dropping the last child owner unlinks it.
+    for child in children.into_values() {
         if let Some(child) = child.upgrade() {
             cancel_state(&child);
         }
@@ -198,6 +222,48 @@ mod tests {
     }
 
     #[test]
+    fn parent_keeps_only_children_with_a_live_owner() {
+        let parent = CancellationToken::new();
+        let first = parent.child_token();
+        let last_owner = first.clone();
+        let sibling = parent.child_token();
+
+        drop(first);
+        assert_eq!(parent.inner.children.lock().unwrap().len(), 2);
+        drop(last_owner);
+        // The parent is still active and no more children have been created.
+        assert_eq!(parent.inner.children.lock().unwrap().len(), 1);
+        parent.cancel();
+        assert!(sibling.is_cancelled());
+        assert!(parent.inner.children.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cancellation_overlapping_child_lifecycle_keeps_the_registry_clean() {
+        let parent = CancellationToken::new();
+        let retired = parent.child_token();
+        let retained = parent.child_token();
+        let start = Arc::new(std::sync::Barrier::new(2));
+
+        let new = std::thread::scope(|scope| {
+            let other = parent.clone();
+            let child_start = Arc::clone(&start);
+            let worker = scope.spawn(move || {
+                child_start.wait();
+                let new = other.child_token();
+                drop(retired);
+                new
+            });
+            start.wait();
+            parent.cancel();
+            worker.join().unwrap()
+        });
+        assert!(new.is_cancelled());
+        assert!(retained.is_cancelled());
+        assert!(parent.inner.children.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn child_token_of_cancelled_parent_is_already_cancelled() {
         let parent = CancellationToken::new();
         parent.cancel();
@@ -205,5 +271,9 @@ mod tests {
         let child = parent.child_token();
 
         assert!(child.is_cancelled());
+        assert!(parent.inner.children.lock().unwrap().is_empty());
     }
 }
+
+#[cfg(test)]
+mod registry_retention_tests;

@@ -137,7 +137,9 @@ fn preview_tool_result(result: &ToolResult) -> Option<String> {
         return session_preview_text(text);
     }
     let mut preview = PreviewPrefix::new();
-    if result.write_text_or_status(&mut preview).is_err() {
+    // A confirmed ellipsis intentionally stops the formatter. Only a write
+    // error before that point needs the full-text fallback.
+    if result.write_text_or_status(&mut preview).is_err() && !preview.truncated {
         // The display writer sends UTF-8 fragments. Preserve the regular
         // formatter if a future producer sends a byte-fragmented string.
         return session_preview_text(&result.text_or_status());
@@ -186,8 +188,7 @@ impl PreviewPrefix {
 impl io::Write for PreviewPrefix {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if self.truncated {
-            // Keep driving the formatter, so a later failure still propagates.
-            return Ok(bytes.len());
+            return Err(io::ErrorKind::WriteZero.into());
         }
         let text = std::str::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData)?;
         let text = if self.chars == 0 {
@@ -209,6 +210,7 @@ impl io::Write for PreviewPrefix {
         self.len += end;
         if !chars.as_str().trim_start().is_empty() {
             self.truncated = true;
+            return Err(io::ErrorKind::WriteZero.into());
         }
         Ok(bytes.len())
     }
@@ -414,6 +416,52 @@ mod tests {
             ]);
             assert_eq!(preview_tool_result(&result), Some(expected));
         }
+    }
+
+    #[test]
+    fn structured_preview_stops_formatting_after_a_visible_suffix() {
+        let head = "é界🦀Ж".repeat(40);
+        let result = ToolResult::ok("structured".into(), "").with_content(vec![
+            ToolContent::Text {
+                text: format!(" {head}visible tail"),
+            },
+            ToolContent::Json {
+                value: serde_json::json!({
+                    "items": (0..128).map(|index| format!("note {index}")).collect::<Vec<_>>()
+                }),
+            },
+            ToolContent::Text {
+                text: "final item".into(),
+            },
+        ]);
+
+        struct CountWrites {
+            preview: PreviewPrefix,
+            writes: usize,
+        }
+        impl io::Write for CountWrites {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                self.preview.write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut writer = CountWrites {
+            preview: PreviewPrefix::new(),
+            writes: 0,
+        };
+        let status = result.write_text_or_status(&mut writer);
+        let expected = session_preview_text(&result.text_or_status());
+        assert_eq!(expected, Some(format!("{head}...")));
+        assert_eq!(writer.preview.finish(), expected);
+        assert_eq!(preview_tool_result(&result), expected);
+        assert!(writer.preview.truncated);
+        println!("structured preview formatter writes: {}", writer.writes);
+        assert_eq!(writer.writes, 1, "suffix was formatted after the excerpt was known");
+        assert_eq!(status.unwrap_err().kind(), io::ErrorKind::WriteZero);
     }
 
     #[test]

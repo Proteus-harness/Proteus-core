@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-from build_module import build, build_binary, build_packages
+from build_module import build, build_binary, build_packages, offline_source_options
 from sources import ROOT, check_pin, select_source
 
 
@@ -142,6 +142,9 @@ def main(args):
     if not full and not packages:
         raise SystemExit("Select -p PACKAGE, or full for the harness workspace gate")
     env = test_env()
+    if any(flag in cargo_args for flag in ("--offline", "--frozen")):
+        # Fixture builders invoke Cargo before the requested test command.
+        env["CARGO_NET_OFFLINE"] = "true"
     start = time.monotonic()
     overrides = has_fixture_overrides(env)
     core = (full or "--workspace" in scope or "--all" in scope
@@ -184,7 +187,7 @@ def main(args):
         source = None
         need_storage = not env.get("PROTEUS_TEST_SESSION_STORAGE_MODULE")
         if needs_inventory or (need_storage and "PROTEUS_TEST_MODULE_BINARIES" not in env):
-            source, pin = select_source("modules")
+            source, pin = select_source("modules", **offline_source_options(env))
             workers = build_packages(env=env, modules=source,
                                      package=None if needs_inventory else "session-storage")
             check_pin(source, pin)

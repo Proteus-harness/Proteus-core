@@ -364,13 +364,13 @@ def run_workflow(
     while True:
         runtime_status(peer)
         final_round = tool_rounds >= config["max_tool_rounds"]
-        request = model_request(
-            invocation,
-            messages,
-            [] if final_round else tools,
-            config,
+        # Keep the request local to streaming; it borrows the previous history.
+        response = complete_model(
+            peer, model_request(invocation, messages, [] if final_round else tools, config),
         )
-        response = complete_model(peer, request)
+        # Reject an unexecutable tool call before adding it to durable history.
+        if final_round and response["tool_calls"]:
+            raise ProtocolError("model returned tool calls after tools were disabled")
         assistant_messages = response["messages"]
         messages.extend(assistant_messages)
         progress["new_messages"].extend(assistant_messages)
@@ -407,8 +407,6 @@ def run_workflow(
                 }
             }
 
-        if final_round:
-            raise ProtocolError("model returned tool calls after tools were disabled")
         results = execute_tools(peer, task, response["tool_calls"])
         for result in results:
             binding = bindings[result["call_id"]]

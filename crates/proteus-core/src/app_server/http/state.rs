@@ -35,11 +35,19 @@ pub(super) struct HttpAppState {
     // Only operations on the same session must wait for terminal settlement.
     // Owners/waiters keep gates alive; the registry keeps only weak references.
     session_lifecycle: Arc<StdMutex<PathGates>>,
-    pub(super) session_servers: Arc<Mutex<HashMap<Arc<Path>, AppServerHandle>>>,
+    pub(super) session_servers: Arc<Mutex<SessionServers>>,
     activity_events: broadcast::Sender<Arc<PublishedActivity>>,
     watched_sessions: Arc<StdMutex<HashSet<Arc<Path>>>>,
     pub(super) shutdown: broadcast::Sender<()>,
     pub(super) security: HttpSecurity,
+}
+
+/// Closing and registration share a lock; no new handle can appear after the
+/// shutdown owner takes its snapshot.
+#[derive(Default)]
+pub(super) struct SessionServers {
+    pub(super) by_dir: HashMap<Arc<Path>, AppServerHandle>,
+    closing: bool,
 }
 
 impl HttpAppState {
@@ -122,7 +130,10 @@ impl HttpAppState {
             operations_only: server.is_none(),
             managed_tui: false,
             session_lifecycle: Arc::default(),
-            session_servers: Arc::new(Mutex::new(session_servers)),
+            session_servers: Arc::new(Mutex::new(SessionServers {
+                by_dir: session_servers,
+                closing: false,
+            })),
             activity_events,
             watched_sessions: Arc::new(StdMutex::new(HashSet::new())),
             shutdown,
@@ -134,8 +145,8 @@ impl HttpAppState {
         Ok(state)
     }
 
-    pub(super) fn subscribe_activity(&self) -> broadcast::Receiver<Arc<PublishedActivity>> {
-        self.activity_events.subscribe()
+    pub(super) fn activity_source(&self) -> broadcast::Sender<Arc<PublishedActivity>> {
+        self.activity_events.clone()
     }
 
     /// `session_dir` is the canonical identity, including unmaterialized paths.
@@ -150,16 +161,34 @@ impl HttpAppState {
         gate.lock_owned().await
     }
 
-    pub(super) async fn remember_server(&self, server: AppServerHandle) {
+    pub(super) async fn ensure_session_admission(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.session_servers.lock().await.closing,
+            "HTTP service is shutting down"
+        );
+        Ok(())
+    }
+
+    pub(super) async fn remember_server(
+        &self,
+        server: AppServerHandle,
+    ) -> anyhow::Result<()> {
         if let Some(session_dir) = server.session_dir_path() {
             let key = Arc::<Path>::from(session_key(session_dir));
-            self.session_servers
-                .lock()
-                .await
-                .insert(key.clone(), server.clone());
+            let mut sessions = self.session_servers.lock().await;
+            if sessions.closing {
+                drop(sessions);
+                // A preparation that started earlier can lose the registration
+                // race. Close that private handle; it never entered the service.
+                server.shutdown().await;
+                anyhow::bail!("HTTP service is shutting down");
+            }
+            sessions.by_dir.insert(key.clone(), server.clone());
             self.watch_server(&server, key.clone());
+            drop(sessions);
             self.emit_session_activity_for_dir(&key).await;
         }
+        Ok(())
     }
 
     /// Resolve caller spelling through live descriptors first. This also works
@@ -177,11 +206,11 @@ impl HttpAppState {
         let key = session_key(path.clone());
         {
             let servers = self.session_servers.lock().await;
-            if servers.contains_key(key.as_path()) {
+            if servers.by_dir.contains_key(key.as_path()) {
                 return Ok((key, None));
             }
             // The journal locator is a compatibility alias, not a registry key.
-            for (dir, server) in servers.iter() {
+            for (dir, server) in &servers.by_dir {
                 if server
                     .runtime
                     .session_store()
@@ -214,7 +243,7 @@ impl HttpAppState {
             .lock()
             .expect("session watcher lock")
             .remove(key.as_path());
-        self.session_servers.lock().await.remove(key.as_path())
+        self.session_servers.lock().await.by_dir.remove(key.as_path())
     }
 
     pub(super) async fn server_for_session_dir(
@@ -225,13 +254,21 @@ impl HttpAppState {
     }
 
     async fn server_for_key(&self, key: &Path) -> Option<AppServerHandle> {
-        self.session_servers.lock().await.get(key).cloned()
+        self.session_servers.lock().await.by_dir.get(key).cloned()
     }
 
+    pub(super) async fn close_session_admission(&self) -> Vec<AppServerHandle> {
+        let mut sessions = self.session_servers.lock().await;
+        sessions.closing = true;
+        sessions.by_dir.values().cloned().collect()
+    }
+
+    #[cfg(test)]
     pub(super) async fn all_servers(&self) -> Vec<AppServerHandle> {
         self.session_servers
             .lock()
             .await
+            .by_dir
             .values()
             .cloned()
             .collect()
@@ -274,6 +311,7 @@ impl HttpAppState {
                 let registry = registry.upgrade()?;
                 let servers = registry.lock().await;
                 servers
+                    .by_dir
                     .get(session_dir.as_ref())
                     .filter(|server| Arc::as_ptr(&server.inner) == watched.as_ptr())
                     .cloned()

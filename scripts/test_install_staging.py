@@ -116,6 +116,20 @@ worker.write_text('// staged native worker fixture\\n')
         self.assertEqual(trace[0]['prefix'], trace[1]['prefix'])
         self.assertFalse(Path(trace[0]['prefix']).exists())
 
+    def test_relative_runtime_home_keeps_bundled_worker_after_cwd_change(self):
+        executable(self.target / 'release/proteus',
+                   '#!/bin/sh\nset -eu\ncd "$1"\ncommand -v proteus-model-pack-module\nexec proteus-model-pack-module\n')
+        installed = self.install()
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        workspace = self.root / 'different workspace'
+        workspace.mkdir()
+        env = {**self.env, 'PROTEUS_HOME': 'runtime', 'PATH': os.defpath}
+        run = subprocess.run([str(self.root / 'bin/proteus'), str(workspace)],
+                             cwd=self.root, env=env, text=True, capture_output=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(Path(run.stdout.strip()),
+                         (self.runtime / 'current/bin/proteus-model-pack-module').resolve())
+
     def test_reuses_the_callers_relative_cargo_target_from_modules(self):
         self.env['CARGO_TARGET_DIR'] = 'linked target'
         self.env['CHECK_MODULE_TARGET'] = '1'
@@ -182,6 +196,39 @@ worker.write_text('// staged native worker fixture\\n')
         for path in (profile, skill):
             self.assertEqual(path.read_text(), 'user owned')
 
+    def test_named_profile_created_during_install_is_not_overwritten(self):
+        profile = self.root / 'config/configs/pi.config.toml'
+        self.env['RACED_PROFILE'] = str(profile)
+        self.env['REAL_CP'] = shutil.which('cp')
+        executable(self.commands / 'cp', '''#!/bin/sh
+set -eu
+case "$1" in
+    */configs/pi.config.toml) printf '%s\\n' 'user-created profile' > "$RACED_PROFILE" ;;
+esac
+exec "$REAL_CP" "$@"
+''')
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(profile.read_text(), 'user-created profile\n')
+        self.assertEqual(list(profile.parent.glob('.proteus-profile.*')), [])
+
+    def test_interrupted_profile_copy_leaves_no_partial_final_file(self):
+        profile = self.root / 'config/configs/pi.config.toml'
+        self.env['REAL_CP'] = shutil.which('cp')
+        executable(self.commands / 'cp', '''#!/bin/sh
+set -eu
+case "$1" in
+    */configs/pi.config.toml) printf '%s\\n' 'partial bytes' > "$2"; exit 42 ;;
+esac
+exec "$REAL_CP" "$@"
+''')
+        result = self.install()
+        self.assertEqual(result.returncode, 42, result.stderr)
+        self.assertFalse(profile.exists())
+        self.assertEqual((self.runtime / "current").resolve().name, "previous")
+        self.assertEqual([path.name for path in (self.runtime / "releases").iterdir()], ["previous"])
+        self.assertEqual(list(profile.parent.glob('.proteus-profile.*')), [])
+
     def test_default_config_home_preserves_existing_named_profiles(self):
         self.env.pop('PROTEUS_CONFIG_HOME')
         home = self.root / 'home'
@@ -199,6 +246,26 @@ worker.write_text('// staged native worker fixture\\n')
         for name in ('code-mode', 'extended-subscription', 'context-search-chatgpt', 'restricted'):
             self.assertFalse((configs / (name + '.config.toml')).exists(), name)
         self.assertFalse((home / '.config/Proteus-agent').exists())
+
+    def test_launcher_directory_conflict_does_not_activate_release(self):
+        for launcher in ('proteus', 'proteus-model-pack-module'):
+            for linked in (False, True):
+                with self.subTest(launcher=launcher, linked=linked):
+                    bin_dir = self.root / f'bin-{launcher}-{linked}'
+                    bin_dir.mkdir()
+                    self.env['PROTEUS_BIN_DIR'] = str(bin_dir)
+                    slot = bin_dir / launcher
+                    directory = self.root / f'existing-dir-{launcher}' if linked else slot
+                    directory.mkdir()
+                    if linked:
+                        slot.symlink_to(directory, target_is_directory=True)
+                    result = self.install()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('Cannot install launcher over directory', result.stderr)
+                    self.assertFalse(self.trace.exists())
+                    self.assertEqual((self.runtime / 'current').resolve().name, 'previous')
+                    self.assertEqual(list(directory.iterdir()), [])
+                    self.assertEqual(slot.is_symlink(), linked)
 
     def test_missing_node_prerequisite_fails_before_build_or_staging(self):
         for missing in ('node', 'npm'):

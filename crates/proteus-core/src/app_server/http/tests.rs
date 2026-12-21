@@ -78,6 +78,7 @@ async fn register_pending_approval(
             None,
         ),
         responder,
+        Duration::ZERO,
     )
     .await;
 }

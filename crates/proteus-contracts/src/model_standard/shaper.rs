@@ -35,7 +35,8 @@ impl RequestShaper {
             );
         }
         if !capabilities.supports_tools {
-            request.tools.clear();
+            // The shaped request never uses the discarded catalog's storage.
+            request.tools = Vec::new();
             request.tool_choice = ToolChoice::None;
         } else {
             if !capabilities.supports_freeform_tools {
@@ -131,6 +132,59 @@ mod tests {
         },
         model_standard::{CanonicalMessage, MessageRole},
     };
+
+    #[test]
+    fn model_without_tools_releases_the_whole_discarded_catalog() {
+        let tools = (0..512)
+            .map(|index| {
+                ToolSpec::new(
+                    format!("lookup_{index}"),
+                    "Look up public workspace notes",
+                    json!({"type": "object", "properties": {"name": {"type": "string"}}}),
+                    ToolSafety::ReadOnly,
+                )
+            })
+            .collect::<Vec<_>>();
+        let capacity = tools.capacity();
+        assert!(capacity >= 512);
+        let address = tools.as_ptr();
+        let mut request = CanonicalModelRequest::new(
+            ModelRef::new("local", "text"),
+            vec![CanonicalMessage::text(
+                MessageRole::User,
+                "explain these notes",
+            )],
+        )
+        .with_tools(tools);
+        request.tool_choice = ToolChoice::Required;
+        let expected_with_tools = serde_json::to_vec(&request).unwrap();
+        let mut expected_without = request.clone();
+        expected_without.tools.clear();
+        expected_without.tool_choice = ToolChoice::None;
+        let expected_without = serde_json::to_vec(&expected_without).unwrap();
+
+        let supported = RequestShaper
+            .shape(request, &ModelCapabilities::empty().with_tools(true))
+            .unwrap();
+        assert_eq!(supported.tools.as_ptr(), address);
+        assert_eq!(serde_json::to_vec(&supported).unwrap(), expected_with_tools);
+        let shaped = RequestShaper
+            .shape(supported, &ModelCapabilities::empty())
+            .unwrap();
+        assert_eq!(serde_json::to_vec(&shaped).unwrap(), expected_without);
+        let slot = std::mem::size_of::<ToolSpec>();
+        eprintln!(
+            "discarded tool catalog: slots {capacity}→{}, backing bytes {}→{}",
+            shaped.tools.capacity(),
+            capacity * slot,
+            shaped.tools.capacity() * slot,
+        );
+        assert_eq!(
+            shaped.tools.capacity(),
+            0,
+            "unused tool catalog was retained"
+        );
+    }
 
     #[test]
     fn native_compaction_requires_an_explicit_model_capability() {

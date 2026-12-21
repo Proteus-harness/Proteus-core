@@ -47,7 +47,7 @@ export function createHooks(settings = {}) {
   if (!settings || typeof settings !== "object" || Array.isArray(settings)) {
     throw new Error("hook settings must be an object");
   }
-  const registrations = [];
+  const registrations = new Map();
   let sealed = false;
   const api = Object.freeze({
     config: frozenCopy(settings),
@@ -61,7 +61,10 @@ export function createHooks(settings = {}) {
            options.tools.length === 0 || options.tools.some((name) => typeof name !== "string" || !name.trim()))) {
         throw new Error("tools must be a nonempty list of exact tool names on a tool event");
       }
-      registrations.push({ event, handler, tools: options.tools && new Set(options.tools) });
+      const entry = { handler, tools: options.tools && new Set(options.tools) };
+      const handlers = registrations.get(event);
+      if (handlers) handlers.push(entry);
+      else registrations.set(event, [entry]);
     },
   });
   return {
@@ -71,32 +74,42 @@ export function createHooks(settings = {}) {
       object(input, ["event", "attribution", "cwd", "conversation"], [], "HookInput");
       if (!events.has(input.event?.event)) throw new Error("unsupported canonical hook event");
       nonblank(input.cwd, "cwd");
-      let event = structuredClone(input.event);
+      const handlers = registrations.get(input.event.event);
+      if (!handlers) return { result: { action: "continue" } };
+      // The worker owns this decoded wire event. Each handler still sees
+      // its own frozen copy; changes replace just the affected branch.
+      let event = input.event;
       let final = { action: "continue" };
-      const ctx = Object.freeze({
-        cwd: input.cwd, attribution: frozenCopy(input.attribution),
-        config: api.config, signal,
-        completeModel: (request) => callback("host.model.complete", { request }),
-        estimateModelInput: (request) => callback("host.model.estimate_input", request),
-        executeTool: (call) => callback("host.tools.execute", { call }),
-        conversation: frozenCopy(input.conversation),
-      });
-      for (const registration of registrations) {
-        if (registration.event !== event.event ||
-            (registration.tools && !registration.tools.has(event.call.name))) continue;
+      let ctx;
+      for (const registration of handlers) {
+        if (registration.tools && !registration.tools.has(event.call.name)) continue;
         signal.throwIfAborted();
+        // Filtered-out tool calls do not need a copy of the conversation.
+        ctx ??= Object.freeze({
+          cwd: input.cwd, attribution: frozenCopy(input.attribution),
+          config: api.config, signal,
+          completeModel: (request) => callback("host.model.complete", { request }),
+          estimateModelInput: (request) => callback("host.model.estimate_input", request),
+          executeTool: (call) => callback("host.tools.execute", { call }),
+          conversation: frozenCopy(input.conversation),
+        });
         const result = await registration.handler(frozenCopy(event), ctx);
         signal.throwIfAborted();
         const response = responseFor(event, result);
         if (response.action === "continue") continue;
         final = response;
         if (["block_tool", "continue_turn"].includes(response.action)) break;
-        if (["context_preparation", "tool_selection"].includes(response.action)) event.output = response.output;
-        if (response.action === "tool_arguments") { event.call.args = response.args; event.call.raw_arguments = null; }
-        if (response.action === "tool_output") event.result.output = response.output;
+        if (["context_preparation", "tool_selection"].includes(response.action)) {
+          event = { ...event, output: response.output };
+        }
+        if (response.action === "tool_arguments") {
+          event = { ...event, call: { ...event.call, args: response.args, raw_arguments: null } };
+        }
+        if (response.action === "tool_output") {
+          event = { ...event, result: { ...event.result, output: response.output } };
+        }
         if (response.action === "model_context") {
-          event.request.messages = response.messages;
-          event.request.instructions = response.instructions;
+          event = { ...event, request: { ...event.request, messages: response.messages, instructions: response.instructions } };
         }
       }
       // The host validates canonical model identities/capabilities after this export.

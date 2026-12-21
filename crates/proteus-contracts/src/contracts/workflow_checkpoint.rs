@@ -48,6 +48,16 @@ impl WorkflowToolResultBinding {
 
     /// Checks the exact shape produced by `message` without copying the tool output.
     pub fn matches_message(&self, message: &CanonicalMessage, expected: &ToolResult) -> bool {
+        self.with_message_result(message, |result| result == expected)
+            .unwrap_or(false)
+    }
+
+    /// Inspect the exact result row without pinning a decoded history page.
+    pub fn with_message_result<T>(
+        &self,
+        message: &CanonicalMessage,
+        inspect: impl FnOnce(&ToolResult) -> T,
+    ) -> Option<T> {
         let CanonicalMessage {
             id,
             role,
@@ -57,27 +67,32 @@ impl WorkflowToolResultBinding {
             tool_call_id,
             metadata,
         } = message;
-        let [
-            CanonicalPart {
-                part_id,
-                provenance,
-                scope,
-                payload,
-            },
-        ] = parts.as_slice()
-        else {
-            return false;
-        };
-        *id == self.message_id
-            && *role == MessageRole::Tool
-            && phase.is_none()
-            && name.is_none()
-            && tool_call_id.as_ref() == Some(&self.call_id)
-            && metadata.is_null()
-            && *part_id == self.part_id
-            && *provenance == PartProvenance::Tool
-            && *scope == PartScope::Conversation
-            && matches!(payload, ContentPart::ToolResult { result } if result == expected)
+        if *id != self.message_id
+            || *role != MessageRole::Tool
+            || phase.is_some()
+            || name.is_some()
+            || tool_call_id.as_ref() != Some(&self.call_id)
+            || !metadata.is_null()
+        {
+            return None;
+        }
+        parts.with_parts(|parts| {
+            let [
+                CanonicalPart {
+                    part_id,
+                    provenance,
+                    scope,
+                    payload: ContentPart::ToolResult { result },
+                },
+            ] = parts
+            else {
+                return None;
+            };
+            (*part_id == self.part_id
+                && *provenance == PartProvenance::Tool
+                && *scope == PartScope::Conversation)
+                .then(|| inspect(result))
+        })
     }
 }
 

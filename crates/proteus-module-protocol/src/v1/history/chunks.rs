@@ -10,7 +10,7 @@ use std::{
 };
 
 use super::super::{MAX_COMPONENT_FRAME_BYTES, json_size::serialized_payload_len, parse_wire_id};
-use super::{spool, weight};
+use super::{spool, weight, weight_below};
 
 pub const FEATURE: &str = "proteus/history_chunks_v1";
 const METHOD: &str = "$/proteus/historyChunk";
@@ -175,10 +175,11 @@ fn write_part(out: &mut impl Write, frame: &Value) -> Result<(), SplitError> {
 pub fn split(mut frame: Value, limit: usize) -> Result<Outgoing, SplitError> {
     let fields = paths(&frame);
     let target = TARGET.min(limit);
-    // At most six bytes per byte of string (a JSON control escape). Don't
-    // serialize ordinary traffic a second time just to decide whether to page.
+    // At most six bytes per byte of string (a JSON control escape). Stop
+    // estimating once we cannot prove the single-frame fast path. Exact byte
+    // and weight accounting below still walk the entire parts they charge.
     if fields.is_empty()
-        || weight(&frame) < target / 6
+        || weight_below(&frame, target / 6)
         || !fields
             .iter()
             .any(|path| field(&mut frame, path).is_some_and(|v| v.is_array()))

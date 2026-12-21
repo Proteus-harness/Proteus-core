@@ -213,8 +213,30 @@ impl AppServerHandle {
     }
 
     pub async fn clear_history(&self) -> Result<()> {
-        let _admission = self.message_admission.lock().await;
-        let runs = self.runs.lock().await;
+        let server = self.clone();
+        let (mut reply, result) = oneshot::channel();
+        // The admitted clear must finish its live projection even if the
+        // caller disappears after the durable mutation has started.
+        tokio::spawn(async move {
+            let admission = async {
+                let admission = server.message_admission.lock().await;
+                let runs = server.runs.lock().await;
+                (admission, runs)
+            };
+            let (_admission, runs) = tokio::select! {
+                biased;
+                _ = reply.closed() => return,
+                admission = admission => admission,
+            };
+            let outcome = server.clear_idle_history(&runs).await;
+            let _ = reply.send(outcome);
+        });
+        result
+            .await
+            .map_err(|_| anyhow!("clear history task dropped before settlement"))?
+    }
+
+    async fn clear_idle_history(&self, runs: &RunRegistry) -> Result<()> {
         if runs.closed {
             return Err(anyhow!("session is shutting down"));
         }

@@ -63,7 +63,7 @@ fn byte_budget_is_held_after_receive_until_notification_drop() {
     let payload = json!({"seq": 0, "value": "中😀\"\\\n"});
     let bytes = serialized_payload_len(&payload).unwrap();
     let (sink, mut receiver) = NotificationSink::channel(ReceiveLimits::new(8, bytes));
-    let send = || sink.try_send("module.progress".to_owned(), payload.clone(), bytes);
+    let send = || sink.try_send("module.progress".to_owned(), payload.clone(), |_| bytes);
     assert!(matches!(send(), NotificationDelivery::Delivered));
     let held = receiver.try_recv().unwrap();
     assert_eq!(held.params, payload);
@@ -100,4 +100,47 @@ fn byte_counter_accepts_full_slices_and_preserves_capacity_overflow() {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| counter.write(b"x")));
     assert!(result.is_err());
     assert_eq!(counter.0, usize::MAX);
+}
+
+#[test]
+fn a_closed_progress_subscription_skips_payload_sizing() {
+    use std::cell::Cell;
+    let (sink, receiver) = NotificationSink::channel(ReceiveLimits::new(8, 1024 * 1024));
+    let payload = json!({"value": "ready \"\n🦀".repeat(16_384)});
+    let size = serialized_payload_len(&payload).unwrap();
+    let visits = Cell::new(0);
+    let bytes_counted = Cell::new(0);
+    let send = || {
+        sink.try_send("module.progress".to_owned(), payload.clone(), |value| {
+            visits.set(visits.get() + 1);
+            let count = serialized_payload_len(value).unwrap();
+            bytes_counted.set(bytes_counted.get() + count);
+            count
+        })
+    };
+
+    // Ordinary open subscriptions still count the exact JSON size.
+    let mut receiver = receiver;
+    assert!(matches!(send(), NotificationDelivery::Delivered));
+    assert_eq!(receiver.try_recv().unwrap().params, payload);
+    assert_eq!(visits.replace(0), 1);
+    assert_eq!(bytes_counted.replace(0), size);
+    drop(receiver);
+
+    // A view can leave its progress subscription while the task still runs.
+    for _ in 0..16 {
+        assert!(matches!(send(), NotificationDelivery::Dropped));
+    }
+    assert_eq!(sink.dropped.load(Ordering::Acquire), 16);
+    eprintln!(
+        "closed subscription: {} size traversals, {} bytes counted",
+        visits.get(),
+        bytes_counted.get()
+    );
+    assert_eq!(
+        visits.get(),
+        0,
+        "closed subscription still sized unused progress payloads"
+    );
+    assert_eq!(bytes_counted.get(), 0);
 }

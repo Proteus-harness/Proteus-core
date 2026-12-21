@@ -83,8 +83,18 @@ impl<F: Framing> ProcessHost<F> {
     }
 
     pub fn ensure_session(&self) -> Result<ProcessSessionGuard<'_, F>> {
+        self.acquire_session(true)
+    }
+
+    fn session_for_raw_receive(&self) -> Result<ProcessSessionGuard<'_, F>> {
+        self.acquire_session(false)
+    }
+
+    fn acquire_session(&self, replace_stopped: bool) -> Result<ProcessSessionGuard<'_, F>> {
         let mut guard = self.session.lock().expect("process host mutex poisoned");
-        self.discard_stopped_session(&mut guard);
+        if replace_stopped {
+            self.discard_stopped_session(&mut guard);
+        }
         if guard.is_none() {
             let mut session = ProcessSession::spawn_with_receive_limits(
                 &self.spec,
@@ -130,18 +140,21 @@ impl<F: Framing> ProcessHost<F> {
         self.ensure_session()?.send_frame(message)
     }
 
-    /// Receives a raw frame. Timeout does not terminate or reset the session;
-    /// callers can downcast the returned `anyhow::Error` to
-    /// [`crate::ReceiveFrameError`] when they need typed timeout handling.
+    /// Receives from the current generation, even after exit while frames may
+    /// remain. Starts lazily only if no session exists. Timeout and reader stop
+    /// do not replace the current generation; send or ensure explicitly to restart.
+    /// Callers can downcast failures to [`crate::ReceiveFrameError`].
     pub fn recv_frame(&self, timeout: Duration) -> Result<Value> {
-        self.ensure_session()?
+        self.session_for_raw_receive()?
             .recv_frame(timeout)
             .map_err(Into::into)
     }
 
-    /// Non-blocking raw receive with no protocol classification.
+    /// Non-blocking raw receive with the same generation rules as [`Self::recv_frame`].
     pub fn try_recv_frame(&self) -> Result<Option<Value>> {
-        self.ensure_session()?.try_recv_frame().map_err(Into::into)
+        self.session_for_raw_receive()?
+            .try_recv_frame()
+            .map_err(Into::into)
     }
 
     pub fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
@@ -156,18 +169,23 @@ impl<F: Framing> ProcessHost<F> {
         self.with_reset_on_error(|session| session.wait_notification(method, timeout))
     }
 
-    // Bind cleanup to the failed generation, after releasing the session lock.
     // Raw frame operations intentionally retain their separate no-reset policy.
     fn with_reset_on_error<T>(
         &self,
         operation: impl FnOnce(&mut ProcessSession<F>) -> Result<T>,
     ) -> Result<T> {
         let mut session = self.ensure_session()?;
-        let lifecycle = session.lifecycle();
         let result = operation(&mut session);
-        drop(session);
         if result.is_err() {
-            self.reset_generation(&lifecycle);
+            // Do not publish an idle slot with the failed session inside it.
+            // Stop this child before admitting a replacement, but leave the
+            // subsequent transport-worker joins outside the session lock.
+            let failed = session.guard.take().expect("failed process host session");
+            let lifecycle = failed.lifecycle();
+            let _ = lifecycle.terminate();
+            drop(session);
+            self.clear_active_lifecycle(&lifecycle);
+            drop(failed);
         }
         result
     }
@@ -202,11 +220,6 @@ impl<F: Framing> ProcessHost<F> {
             let _ = lifecycle.terminate();
         }
         self.discard_generation(lifecycle.as_ref());
-    }
-
-    fn reset_generation(&self, lifecycle: &ProcessLifecycle) {
-        let _ = lifecycle.terminate();
-        self.discard_generation(Some(lifecycle));
     }
 
     fn discard_stopped_session(&self, guard: &mut Option<ProcessSession<F>>) {

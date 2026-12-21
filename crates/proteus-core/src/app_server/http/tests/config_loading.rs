@@ -33,6 +33,58 @@ fn catalog_fixture(marker: &std::path::Path, release: &std::path::Path) -> Value
 }
 
 #[tokio::test]
+async fn warm_active_config_does_not_keep_retirable_workers_alive() {
+    let directory = tempfile::tempdir().unwrap();
+    let marker = directory.path().join("catalog-started");
+    let release = directory.path().join("catalog-release");
+    std::fs::write(&release, "ready").unwrap();
+    let mut fixture = catalog_fixture(&marker, &release);
+    fixture["components"]["independent"]["release_when_idle"] = json!(true);
+    let mut config: AppConfig = serde_json::from_value(fixture).unwrap();
+    crate::test_support::storage_config(&mut config);
+    let server = AgentAppServer::launch(
+        config,
+        directory.path().to_owned(),
+        Some(&directory.path().join("config.toml")),
+    )
+    .await
+    .unwrap();
+    let (shutdown, _) = broadcast::channel(1);
+    let state = HttpAppState::new(server.clone(), shutdown, test_security()).await;
+    let uri = session_uri("/config?catalog=active", &server);
+    let mut idle = server.watch_worker_idle().await;
+    idle.borrow_and_update();
+
+    let cold = read_local_config(&state, &uri).await;
+    assert!(marker.exists(), "the first active lookup really invoked the worker");
+    assert!(idle.has_changed().unwrap(), "real discovery must rearm retirement");
+    let deadline = idle.borrow_and_update().unwrap();
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::remove_file(&release).unwrap();
+
+    for _ in 0..4 {
+        let warm = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_local_config(&state, &uri),
+        )
+        .await
+        .expect("a cached catalog must not wait for the process");
+        assert_eq!(warm, cold, "HTTP config output does not change on cache hit");
+    }
+    assert!(!marker.exists(), "no second catalog invocation started");
+    assert_eq!(
+        server.release_idle_component_workers_since(Some(deadline)).await.unwrap(),
+        (1, None),
+        "cached requests must leave the real discovery deadline eligible for reclamation"
+    );
+    assert!(!idle.has_changed().unwrap(), "cache hits must not move the idle deadline");
+    let warm_after_retirement = read_local_config(&state, &uri).await;
+    assert_eq!(warm_after_retirement, cold);
+    assert!(!marker.exists(), "the cached result does not restart a reaped worker");
+    shutdown_test_servers(&state).await;
+}
+
+#[tokio::test]
 async fn resetting_effort_does_not_start_catalog_discovery() {
     let workspace = tempfile::tempdir().unwrap();
     let marker = workspace.path().join("catalog-started");

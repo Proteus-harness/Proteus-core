@@ -9,6 +9,7 @@ use proteus_contracts::{
 use super::{
     HttpAppState,
     query::{addressed_param, required_session_query},
+    sessions::read_store,
 };
 use crate::core::{
     JournalEntry, JournalRecord, ModelResponseOutcome, SessionStore, ToolCallRecordPhase,
@@ -17,8 +18,11 @@ use crate::core::{
 
 pub(super) async fn read(state: &HttpAppState, query: Option<&str>) -> Result<AppSessionAnalysis> {
     let (session_dir, requested) = parse(query)?;
-    let session_dir = state.resolve_session_dir(session_dir).await?;
-    if let Some(server) = state.server_for_session_dir(&session_dir).await {
+    let (session_dir, opened) = state.resolve_session_read(session_dir).await?;
+    // A successful cold Open already selected the generation for this read.
+    if opened.is_none()
+        && let Some(server) = state.server_for_session_dir(&session_dir).await
+    {
         let store = server
             .runtime
             .session_store()
@@ -29,7 +33,7 @@ pub(super) async fn read(state: &HttpAppState, query: Option<&str>) -> Result<Ap
         return project_from_store(move || Ok(store), requested).await;
     }
     let storage = state.storage_service()?;
-    project_from_store(move || SessionStore::open(storage, session_dir), requested).await
+    project_from_store(move || read_store(storage, session_dir, opened), requested).await
 }
 
 fn parse(query: Option<&str>) -> Result<(PathBuf, Option<TurnId>)> {

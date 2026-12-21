@@ -55,3 +55,38 @@ async fn competing_waiter_keeps_waiting_after_another_consumer_takes_the_update(
         .unwrap();
     assert_eq!(output(&empty)["timed_out"], true);
 }
+
+#[tokio::test]
+async fn canceled_wait_does_not_consume_the_child_completion_during_settlement() {
+    let control = CollaborationControl::default();
+    let host = Arc::new(TestHost::new(new_session_id()));
+    let wait = WaitAgentTool(ToolBinding::new(30_000, control.clone()));
+    let mut canceled = context(host.clone());
+    let cancellation = CancellationToken::new();
+    canceled.cancellation = cancellation.clone();
+    let call_wait = call("wait_agent", json!({"timeout_ms":30_000}));
+    let mut abandoned = Box::pin(wait.invoke(&call_wait, canceled.clone()));
+    assert!(futures_util::poll!(abandoned.as_mut()).is_pending());
+
+    // BoundTools signals the token and then polls the tool again to settle.
+    // The independently running child can finish between those two actions.
+    cancellation.cancel();
+    queue_completion(&control, host.clone(), "finished");
+    assert!(matches!(
+        futures_util::poll!(abandoned.as_mut()),
+        std::task::Poll::Ready(Err(error)) if error.to_string().contains("wait_agent canceled")
+    ), "a canceled waiter must not take a newly available child completion");
+
+    let poll = call("wait_agent", json!({"timeout_ms":0}));
+    assert!(wait.invoke(&poll, canceled).await.is_err());
+    let next = wait
+        .invoke(&poll, context(host.clone()))
+        .await
+        .expect("new waiter");
+    let value = output(&next);
+    assert_eq!(value["timed_out"], false);
+    assert_eq!(value["agents"].as_array().unwrap().len(), 1);
+    assert_eq!(value["agents"][0]["path"], "/root/finished");
+    let empty = wait.invoke(&poll, context(host)).await.unwrap();
+    assert_eq!(output(&empty)["timed_out"], true);
+}

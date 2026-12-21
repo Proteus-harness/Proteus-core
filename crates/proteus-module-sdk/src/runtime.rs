@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     marker::PhantomData,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -97,6 +98,7 @@ struct ModuleRuntime {
     transport: Arc<ModuleTransport>,
     generation: u64,
     active: Mutex<HashMap<String, ActiveInvocation>>,
+    plugin_panicked: AtomicBool,
 }
 
 /// Serve newline-delimited JSON-RPC on stdin/stdout. Logs belong on stderr.
@@ -415,6 +417,7 @@ fn serve_worker(
         transport,
         generation: initialize_wire_id.generation,
         active: Mutex::new(HashMap::new()),
+        plugin_panicked: AtomicBool::new(false),
     });
 
     // EOF and every `?` failure must release cooperative work and callbacks,
@@ -465,6 +468,9 @@ impl ModuleRuntime {
         params: Value,
         previous: &mut Option<history::Base>,
     ) -> Result<()> {
+        // The host supplied remaining time. Preparing this invocation's
+        // envelope/history consumes that time as much as running the export.
+        let received_at = Instant::now();
         if method == PROCESS_COMPONENT_INITIALIZE_METHOD {
             bail!("invalid component invocation method {method:?}");
         }
@@ -524,7 +530,7 @@ impl ModuleRuntime {
         let thread_id = invocation_id.replace(':', "-");
         let invocation_id_for_thread = invocation_id.clone();
         let deadline =
-            budget_ms.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
+            budget_ms.and_then(|ms| received_at.checked_add(Duration::from_millis(ms)));
         match thread::Builder::new()
             .name(format!("component-invocation-{thread_id}"))
             .spawn(move || {
@@ -573,7 +579,7 @@ impl ModuleRuntime {
         if export.slot == "workflow" {
             bridge.history = history.take().map(|base| Arc::new(Mutex::new(base)));
         }
-        let read = if export.slot == "session_storage" {
+        let mut read = if export.slot == "session_storage" {
             history::Read::negotiate_scoped(
                 self.history_scope,
                 self.stored.lock().unwrap().as_ref(),
@@ -585,8 +591,27 @@ impl ModuleRuntime {
         } else {
             None
         };
-        let result = self.component.dispatch(export, &method, params, &bridge);
+        let result = if self.plugin_panicked.load(Ordering::Acquire) {
+            Err(anyhow!("component unavailable after a panic"))
+        } else {
+            // An export may share mutable state with other exports. Catch the
+            // unwind only to settle the request; never resume plugin dispatch
+            // in this worker after observing it.
+            match catch_unwind(AssertUnwindSafe(|| {
+                self.component.dispatch(export, &method, params, &bridge)
+            })) {
+                Err(_payload) => {
+                    self.plugin_panicked.store(true, Ordering::Release);
+                    Err(anyhow!("module invocation panicked"))
+                }
+                Ok(_) if self.plugin_panicked.load(Ordering::Acquire) => {
+                    Err(anyhow!("component unavailable after a panic"))
+                }
+                Ok(result) => result,
+            }
+        };
         let response = if cancellation.load(Ordering::SeqCst) {
+            drop(result);
             rpc_error(
                 &invocation_id,
                 ProcessModuleRpcError::new(PROCESS_MODULE_CANCELLED_CODE, "canceled"),
@@ -598,7 +623,7 @@ impl ModuleRuntime {
                         base.hook_reply(&mut result, true)
                             .expect("encoding existing JSON");
                     }
-                    if let Some(read) = read
+                    if let Some(read) = read.take()
                         && let Some(stored) = read.send(&invocation_id, &mut result)
                     {
                         *self.stored.lock().unwrap() = Some(stored);
@@ -608,6 +633,10 @@ impl ModuleRuntime {
                 Err(error) => rpc_error(&invocation_id, terminal_error(&error)),
             }
         };
+        // Dispatch and reply encoding are done. Don't pin this invocation's
+        // input or old reply base behind stdout backpressure; any connection
+        // base or newly published reply retains its own independent owner.
+        drop((bridge, history, read));
         if !self.transport.is_closed()
             && let Err(error) = self.transport.write(response)
             && !self.transport.is_closed()
@@ -1002,5 +1031,146 @@ mod fixed_record_store_tests {
                 .is_err()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod terminal_history_tests {
+    use super::*;
+    use proteus_contracts::{
+        contracts::PROCESS_WORKFLOW_CONTRACT_VERSION,
+        model_standard::{CanonicalMessage, MessageRole},
+    };
+    use serde_json::json;
+    use std::{
+        io::{self, Write},
+        sync::Weak,
+    };
+
+    #[derive(Default)]
+    struct Witness {
+        history: Option<Weak<Mutex<history::Base>>>,
+        retained_at_write: Vec<bool>,
+        bytes: Vec<u8>,
+    }
+
+    struct ObserveWrite(Arc<Mutex<Witness>>);
+
+    impl Write for ObserveWrite {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let mut witness = self.0.lock().unwrap();
+            let retained = witness.history.as_ref().unwrap().strong_count() != 0;
+            witness.retained_at_write.push(retained);
+            witness.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Workflow(Arc<Mutex<Witness>>, bool);
+
+    impl Export for Workflow {
+        fn manifest(&self) -> ProcessComponentExportManifest {
+            unreachable!("this test calls the admitted runtime directly")
+        }
+
+        fn invoke(&self, method: &str, params: Value, host: &HostBridge) -> Result<Value> {
+            assert_eq!(method, "run");
+            assert_eq!(
+                params
+                    .pointer("/history/0/parts/0/payload/Text/text")
+                    .and_then(Value::as_str)
+                    .map(str::len),
+                Some(600 * 1024)
+            );
+            self.0.lock().unwrap().history = Some(Arc::downgrade(host.history.as_ref().unwrap()));
+            if self.1 {
+                bail!("ordinary workflow error");
+            }
+            Ok(json!({"answer":"completed"}))
+        }
+    }
+
+    #[test]
+    fn releases_run_scoped_history_before_publishing_its_terminal_frame() {
+        let id = "h:1:1";
+        let mut observed = Vec::new();
+        for (failed, canceled) in [(false, false), (true, false), (false, true)] {
+            let target = ProcessComponentExportRef::new("workflow", "probe");
+            let scope = history::Scope::new().unwrap();
+            let mut params = json!({
+                "history": [CanonicalMessage::text(MessageRole::User, "x".repeat(600 * 1024))]
+            });
+            let sender =
+                history::Base::send_scoped(Some(scope), None, id, &target, "run", &mut params)
+                    .expect("reference history fixture");
+            let base =
+                history::Base::receive_scoped(Some(scope), None, id, &target, "run", &mut params)
+                    .unwrap()
+                    .expect("received reference history");
+            // Reference-mode workflow history is owned by this run only.
+            assert!(base.connection_base().is_none());
+            drop(sender);
+            let witness = Arc::new(Mutex::new(Witness::default()));
+            let authority =
+                process_contract_authority("workflow", PROCESS_WORKFLOW_CONTRACT_VERSION).unwrap();
+            let cancellation = Arc::new(AtomicBool::new(canceled));
+            let runtime = Arc::new(ModuleRuntime {
+                history_scope: Some(scope),
+                stored: Mutex::new(None),
+                component: ModuleExports {
+                    component_id: "probe".into(),
+                    exports: BTreeMap::from([(
+                        (target.slot.clone(), target.module_id.clone()),
+                        BoundExport {
+                            implementation: Box::new(Workflow(witness.clone(), failed)),
+                            authority,
+                        },
+                    )]),
+                },
+                transport: Arc::new(ModuleTransport::new(
+                    1,
+                    ObserveWrite(witness.clone()),
+                    4096,
+                    false,
+                )),
+                generation: 1,
+                plugin_panicked: AtomicBool::new(false),
+                active: Mutex::new(HashMap::from([(
+                    id.into(),
+                    ActiveInvocation {
+                        cancellation: cancellation.clone(),
+                        lineage: ProcessInvocationLineage::root(id),
+                    },
+                )])),
+            });
+            runtime.clone().execute_invocation(
+                id.into(),
+                Some(base),
+                "run".into(),
+                target,
+                params,
+                cancellation,
+                None,
+            );
+            assert!(runtime.active.lock().unwrap().is_empty());
+            let witness = witness.lock().unwrap();
+            assert!(!witness.retained_at_write.is_empty());
+            let frame: Value = serde_json::from_slice(&witness.bytes).unwrap();
+            assert_eq!(frame["id"], id);
+            if canceled {
+                assert_eq!(frame["error"]["code"], PROCESS_MODULE_CANCELLED_CODE);
+            } else if failed {
+                assert_eq!(frame["error"]["message"], "ordinary workflow error");
+            } else {
+                assert_eq!(frame["result"]["answer"], "completed");
+            }
+            observed.push(witness.retained_at_write.iter().any(|retained| *retained));
+        }
+        eprintln!("retained_at_terminal_write(success/error/cancel)={observed:?}");
+        assert_eq!(observed, [false, false, false]);
     }
 }

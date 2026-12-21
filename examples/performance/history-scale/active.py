@@ -3,7 +3,6 @@ import json
 import os
 from pathlib import Path
 import queue
-import signal
 import subprocess
 import threading
 import time
@@ -11,6 +10,7 @@ import time
 from fixtures import HERE, write_json
 from launcher import MANIFEST_ENV
 from measurement import Metrics, Tree, classifier, cleanup, save_partial
+from proc_sampler import abort_unobserved_group
 
 
 def stderr_tail(path, limit):
@@ -20,29 +20,6 @@ def stderr_tail(path, limit):
         while chunk := stream.read(32 * 1024):
             tail = (tail + chunk)[-limit:]
     return tail
-
-
-def abort_unobserved_group(process):
-    """Popen created a fresh session; keep its child PID reserved until killed.
-
-    Do not poll/wait between group signals: an unreaped child reserves its PID,
-    so that process-group ID cannot be recycled while initialization fails.
-    Normal initialized cleanup uses the sampler's PID/starttime identities.
-    """
-    try:
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        time.sleep(0.1)
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait(timeout=3)
-    finally:
-        if process.stdout:
-            process.stdout.close()
 
 
 def overlap(manifest, expected_peers, rounds):
@@ -108,9 +85,9 @@ def run(args, case, manifest):
                 messages.put(dict(phase="reader_error", error=repr(exception)))
 
         reader = threading.Thread(target=read, daemon=True)
-        reader.start()
-        metrics.mark("launch")
         try:
+            reader.start()
+            metrics.mark("launch")
             while process.poll() is None:
                 while True:
                     try:
@@ -127,8 +104,13 @@ def run(args, case, manifest):
                 metrics.sample()
                 time.sleep(args.interval)
             reader.join(timeout=5)
+            if reader.is_alive():
+                raise TimeoutError("benchmark driver event reader did not reach EOF")
             while not messages.empty():
-                events.append(messages.get_nowait())
+                event = messages.get_nowait()
+                if event["phase"] == "reader_error":
+                    raise RuntimeError(event["error"])
+                events.append(event)
             if process.returncode:
                 raise RuntimeError(stderr_tail(case / "driver.stderr.log", 6000))
             if not any(event["phase"] == "done" for event in events):
@@ -138,14 +120,15 @@ def run(args, case, manifest):
                 raise ValueError("expected exactly one process launch per seeded role; resumed rounds must reuse it")
             model_overlap = overlap(manifest, args.peers, args.rounds)
             metrics.mark("done")
-        except Exception as exception:
+        except BaseException as exception:
             failure = repr(exception)
             raise
         finally:
             try:
                 cleanup([process], tree)
             finally:
-                reader.join(timeout=5)
+                if reader.ident is not None:
+                    reader.join(timeout=5)
                 process.stdout.close()
                 metrics.close()
                 result = save_partial(case, metrics, failure)
