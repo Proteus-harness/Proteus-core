@@ -82,7 +82,10 @@ impl Budget {
         }
         self.add(msg.name.as_ref().map_or(0, String::len));
         self.add(msg.tool_call_id.as_ref().map_or(0, String::len));
-        self.json(&msg.metadata, 0);
+        // A shared digest: walking its JSON form would allocate one per row.
+        if msg.metadata.history_ref_digest().is_none() {
+            self.json(&msg.metadata, 0);
+        }
         for part in &msg.parts {
             if !self.enter(size_of_val(part)) {
                 break;

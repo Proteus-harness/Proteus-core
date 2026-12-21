@@ -34,7 +34,7 @@ struct Entry {
 }
 
 fn is_ref(message: &CanonicalMessage) -> bool {
-    message.metadata.get(HISTORY_REF_KEY).is_some()
+    message.metadata.is_history_ref()
 }
 
 impl IndexedHistory {
@@ -76,7 +76,8 @@ impl IndexedHistory {
                 let mut reference = row.clone();
                 reference.parts = Default::default();
                 reference.metadata = serde_json::json!({ (HISTORY_REF_KEY):
-                    HistoryRowIdentity::from_message(row)?.sha256 });
+                    HistoryRowIdentity::from_message(row)?.sha256 })
+                .into();
                 entries.push(Entry {
                     index,
                     reference,

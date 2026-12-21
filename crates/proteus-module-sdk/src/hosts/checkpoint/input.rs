@@ -157,7 +157,7 @@ mod tests {
     #[test]
     fn checkpoint_input_skips_only_exact_suffixes_even_for_reused_message_ids() {
         let mut opening = CanonicalMessage::text(MessageRole::User, "initial");
-        opening.metadata = json!({"score":-0.0});
+        opening.metadata = json!({"score":-0.0}).into();
         let initial = std::slice::from_ref(&opening);
         let extra = CanonicalMessage::text(MessageRole::Developer, "context");
         let result = CanonicalMessage::text(MessageRole::Tool, "x".repeat(128 * 1024));

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use crate::{
     contracts::{
-        HISTORY_REF_KEY, MAX_MODEL_STEPS, ModelCallOrigin, ModelContextObservation, ModelStepUsage,
+        MAX_MODEL_STEPS, ModelCallOrigin, ModelContextObservation, ModelStepUsage,
         ModelSteps,
     },
     domain::{ExchangeId, TurnId},
@@ -64,8 +64,8 @@ impl ModelContextState {
             let (assistant, tool) = (&pair[0], &pair[1]);
             if assistant.role != MessageRole::Assistant
                 || tool.role != MessageRole::Tool
-                || assistant.metadata.get(HISTORY_REF_KEY).is_some()
-                || tool.metadata.get(HISTORY_REF_KEY).is_some()
+                || assistant.metadata.is_history_ref()
+                || tool.metadata.is_history_ref()
             {
                 return None;
             }

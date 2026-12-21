@@ -315,7 +315,7 @@ fn streamed_item_before_an_early_result_replays_like_a_full_checkpoint() {
     bad.mutation = HistoryMutationKind::CheckpointSuffix { prefix_len };
     rejected(bad);
     let mut changed_result = fixture.state.history[prefix_len].clone();
-    changed_result.metadata = json!({"changed":true});
+    changed_result.metadata = json!({"changed":true}).into();
     let mut bad = delta.clone();
     bad.tool_results.remove(1);
     bad.messages.push(changed_result);

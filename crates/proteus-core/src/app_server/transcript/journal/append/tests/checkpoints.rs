@@ -210,7 +210,7 @@ fn a_checkpoint_must_retain_the_exact_canonical_prefix_including_metadata() {
     let JournalEntry::HistoryMutated(checkpoint) = &mut changed[3].entry else {
         unreachable!()
     };
-    checkpoint.messages[0].metadata = json!({"changed": true});
+    checkpoint.messages[0].metadata = json!({"changed": true}).into();
     assert!(inspect(&changed, &baseline).unwrap().is_none());
 }
 

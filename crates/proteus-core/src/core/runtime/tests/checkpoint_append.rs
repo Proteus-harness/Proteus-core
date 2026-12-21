@@ -35,7 +35,7 @@ impl Workflow for AppendProbe {
         assert!(confirmed);
         assert_eq!(ack.messages[history.len()..], rows);
         let mut wrong = rows.clone();
-        wrong[0].metadata = serde_json::json!({"new": true});
+        wrong[0].metadata = serde_json::json!({"new": true}).into();
         let fake = WorkflowCheckpointPrefix::of(&wrong)?;
         let suffix = CanonicalMessage::text(MessageRole::Assistant, "finished");
         let delta = checkpoint(vec![suffix.clone()]);

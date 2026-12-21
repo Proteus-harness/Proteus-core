@@ -10,11 +10,9 @@ impl BoundModel {
         request: CanonicalModelRequest,
     ) -> Result<CanonicalModelRequest> {
         let has_refs = |req: &CanonicalModelRequest| {
-            req.messages.iter().any(|row| {
-                row.metadata
-                    .get(crate::contracts::HISTORY_REF_KEY)
-                    .is_some()
-            })
+            req.messages
+                .iter()
+                .any(|row| row.metadata.is_history_ref())
         };
         anyhow::ensure!(
             !has_refs(&request)

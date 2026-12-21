@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 mod message_hash;
 pub use message_hash::history_message_sha256;
+mod metadata;
+pub use metadata::MessageMetadata;
 mod pages;
 pub use pages::HistoryPages;
 mod shared;
@@ -44,7 +46,7 @@ pub struct CanonicalMessage {
     pub parts: MessageParts,
     pub name: Option<String>,
     pub tool_call_id: Option<CallId>,
-    pub metadata: serde_json::Value,
+    pub metadata: MessageMetadata,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -205,7 +207,7 @@ impl CanonicalMessage {
             parts: parts.into(),
             name: None,
             tool_call_id: None,
-            metadata: serde_json::Value::Null,
+            metadata: MessageMetadata::default(),
         }
     }
 
@@ -229,8 +231,8 @@ impl CanonicalMessage {
         self
     }
 
-    pub fn with_metadata(mut self, metadata: serde_json::Value) -> Self {
-        self.metadata = metadata;
+    pub fn with_metadata(mut self, metadata: impl Into<MessageMetadata>) -> Self {
+        self.metadata = metadata.into();
         self
     }
 }

@@ -250,7 +250,7 @@ mod tests {
         edit(|m| m.phase = Some(MessagePhase::FinalAnswer));
         edit(|m| m.name = Some("probe".into()));
         edit(|m| m.tool_call_id = None);
-        edit(|m| m.metadata = json!({}));
+        edit(|m| m.metadata = json!({}).into());
         edit(|m| m.parts.clear());
         edit(|m| {
             let extra = m.parts[0].clone();

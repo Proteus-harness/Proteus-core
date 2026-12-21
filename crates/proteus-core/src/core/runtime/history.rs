@@ -125,10 +125,7 @@ fn prepare_update<'a>(
         !new_messages
             .iter()
             .chain(history_replacement.iter().flat_map(|rows| rows.iter()))
-            .any(|row| row
-                .metadata
-                .get(crate::contracts::HISTORY_REF_KEY)
-                .is_some()),
+            .any(|row| row.metadata.is_history_ref()),
         "an invocation history reference is not persistent content"
     );
     for (index, message) in new_messages.iter().enumerate() {
@@ -430,7 +427,7 @@ mod tests {
     #[test]
     fn refreshing_a_checkpoint_keeps_live_values_and_adopts_missing_progress() {
         let mut live = CanonicalMessage::text(MessageRole::Assistant, "known");
-        live.metadata = serde_json::json!({"secret": "live-only"});
+        live.metadata = serde_json::json!({"secret": "live-only"}).into();
         let mut history = Vec::with_capacity(2);
         history.push(live.clone());
         let live_secret = history[0].metadata["secret"].as_str().unwrap().as_ptr();
@@ -452,12 +449,12 @@ mod tests {
 
         // Same ordered IDs and count do not prove equal content.
         let mut durable = crate::core::session_journal::redacted_history(&history).unwrap();
-        durable[0].metadata = serde_json::json!({"checkpoint": "changed"});
+        durable[0].metadata = serde_json::json!({"checkpoint": "changed"}).into();
         refresh_committed_history(&mut history, durable.clone()).unwrap();
         assert_eq!(history, durable);
 
         let mut replacement = history[0].clone();
-        replacement.metadata = serde_json::json!({"checkpoint": "shorter"});
+        replacement.metadata = serde_json::json!({"checkpoint": "shorter"}).into();
         refresh_committed_history(&mut history, vec![replacement.clone()]).unwrap();
         assert_eq!(history, vec![replacement]);
     }
@@ -467,7 +464,7 @@ mod tests {
         let mut history: Vec<_> = (0..17)
             .map(|_| CanonicalMessage::text(MessageRole::Assistant, "live"))
             .collect();
-        history[0].metadata = serde_json::json!({"secret": "live-only"});
+        history[0].metadata = serde_json::json!({"secret": "live-only"}).into();
         let mut durable = crate::core::session_journal::redacted_history(&history).unwrap();
         durable[16].name = Some("changed checkpoint".into());
         durable.push(CanonicalMessage::text(MessageRole::Assistant, "new"));

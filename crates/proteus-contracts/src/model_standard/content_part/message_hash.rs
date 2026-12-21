@@ -331,7 +331,7 @@ mod tests {
                 let mut message = CanonicalMessage::text(MessageRole::User, unit.repeat(size));
                 for add_metadata in [false, true] {
                     if add_metadata {
-                        message.metadata = serde_json::json!({"z": ["\u{0}", 3], "a": -0.0});
+                        message.metadata = serde_json::json!({"z": ["\u{0}", 3], "a": -0.0}).into();
                     }
                     let serialized = serde_json::to_vec(&message).unwrap();
                     assert_eq!(

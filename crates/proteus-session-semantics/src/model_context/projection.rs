@@ -339,7 +339,7 @@ mod tests {
         assert_eq!(projection.steps_for(&history).unwrap(), steps);
         assert!(projection.steps_for(&history[..1]).unwrap().is_empty());
         let mut reduced = history.clone();
-        reduced[0].metadata = serde_json::json!({(HISTORY_REF_KEY): "ref"});
+        reduced[0].metadata = serde_json::json!({(HISTORY_REF_KEY): "ref"}).into();
         assert!(!replay.steps_for(&reduced).unwrap().contains_key(&id));
         assert!(replay.steps_for(&history).unwrap().contains_key(&id));
         replay.context.compacted_to(&history[..2]);
@@ -359,9 +359,9 @@ mod tests {
         let second = CanonicalMessage::text(MessageRole::Assistant, "second");
         let tool = CanonicalMessage::text(MessageRole::Tool, "result");
         let mut reference = second.clone();
-        reference.metadata = serde_json::json!({ (HISTORY_REF_KEY): "ref" });
+        reference.metadata = serde_json::json!({ (HISTORY_REF_KEY): "ref" }).into();
         let mut reference_result = tool.clone();
-        reference_result.metadata = serde_json::json!({ (HISTORY_REF_KEY): "ref" });
+        reference_result.metadata = serde_json::json!({ (HISTORY_REF_KEY): "ref" }).into();
         let rows = [
             reference, tool.clone(), first.clone(), tool.clone(), first.clone(), tool.clone(),
             second.clone(), reference_result, second.clone(), tool.clone(), first.clone(), tool,

@@ -142,7 +142,7 @@ mod tests {
         let mut request = input();
         let (_, prefix) = prepare(&request, None).unwrap().unwrap();
         let mut changed = request.clone();
-        changed.history.new_messages[0].metadata = json!({"updated":true});
+        changed.history.new_messages[0].metadata = json!({"updated":true}).into();
         let (mut full, _) = prepare(&changed, Some(prefix)).unwrap().unwrap();
         assert!(full["checkpoint_append"]["base"].is_null());
         full.as_object_mut().unwrap().remove("checkpoint_append");

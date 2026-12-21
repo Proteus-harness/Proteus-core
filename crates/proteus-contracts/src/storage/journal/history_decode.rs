@@ -66,7 +66,7 @@ mod tests {
         assert_eq!(cache.decode(&bytes).unwrap(), mutation);
         assert_eq!(cache.messages.len(), 1);
 
-        mutation.messages[1].metadata = serde_json::json!({"changed": true});
+        mutation.messages[1].metadata = serde_json::json!({"changed": true}).into();
         let bytes = serde_json::to_vec(&mutation).unwrap();
         assert_eq!(cache.decode(&bytes).unwrap(), mutation);
         assert_eq!(cache.messages.len(), 2);
