@@ -18,7 +18,7 @@ impl AsyncHostRequestDispatcher for RetainsBroker {
     }
 }
 
-fn binding() -> ProcessComponentBinding {
+pub(super) fn binding() -> ProcessComponentBinding {
     ProcessComponentBinding::new(
         "drop-owner",
         [ProcessExportBinding::new(
@@ -107,7 +107,7 @@ fn final_owner_on_broker_thread(full: bool, reset: bool) {
         assert_eq!(receiver.try_recv().unwrap(), expected);
         assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected));
         // The same real loop must exit without attempting another initialization.
-        state.run(root_rx, control_rx, &thread_stopped);
+        assert!(state.run(&root_rx, &control_rx, &thread_stopped).is_none());
         assert!(state.pending.is_empty());
         assert_eq!(state.last_failure, Some(ComponentFailure::Shutdown));
         done_tx.send(()).unwrap();
@@ -119,7 +119,7 @@ fn final_owner_on_broker_thread(full: bool, reset: bool) {
             binding,
             options,
             stopped,
-            thread: Mutex::new(Some(thread)),
+            thread: Slot::active(thread),
         }),
     };
     let weak = broker.downgrade();
@@ -169,7 +169,7 @@ fn final_owner_on_caller_thread_preserves_fifo_and_joins_loop() {
         assert!(!thread_stopped.load(Ordering::Acquire));
         assert!(state.control_tx.try_send(inspect).is_ok());
         assert!(state.control_tx.try_send(shutdown).is_ok());
-        state.run(root_rx, control_rx, &thread_stopped);
+        assert!(state.run(&root_rx, &control_rx, &thread_stopped).is_none());
         done_tx.send(()).unwrap();
     });
     let broker = ComponentBroker {
@@ -179,7 +179,7 @@ fn final_owner_on_caller_thread_preserves_fifo_and_joins_loop() {
             binding,
             options,
             stopped,
-            thread: Mutex::new(Some(thread)),
+            thread: Slot::active(thread),
         }),
     };
     let (ack, inspected) = mpsc::channel();

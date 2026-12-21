@@ -29,7 +29,9 @@ pub(super) struct RunRegistry {
     // Drop obsolete spools queued behind a slow read; a blocking read that
     // has already started stays owned by cleanup through its last write.
     pending_display: Option<CancellationToken>,
-    last: Option<AppRun>,
+    // Quota and catalogue reads can restart a worker, but cannot extend
+    // the model's live continuation past the last turn or command.
+    last: Option<(AppRun, Instant)>,
     closed: bool,
     operations: std::collections::HashMap<String, StandaloneOperation>,
     worker_idle_since: Option<watch::Sender<Option<Instant>>>,
@@ -126,9 +128,13 @@ impl RunRegistry {
         }
         AppExecutionState {
             active: self.active.as_ref().map(|run| run.info.clone()),
-            last: self.last.clone(),
+            last: self.last.as_ref().map(|(info, _)| info.clone()),
         }
     }
+    fn record_last(&mut self, info: AppRun) {
+        self.last = Some((info, Instant::now()));
+    }
+
     fn publish(&self, server: &AppServerHandle) {
         self.publish_worker_idle();
         // Process peers never consume this display-only event.
@@ -156,7 +162,7 @@ impl AppServerHandle {
     }
 
     pub(super) async fn release_idle_component_workers(&self) -> Result<usize> {
-        self.release_idle_component_workers_since(None).await
+        Ok(self.release_idle_component_workers_since(None).await?.0)
     }
 
     pub(super) async fn watch_worker_idle(&self) -> watch::Receiver<Option<Instant>> {
@@ -181,7 +187,7 @@ impl AppServerHandle {
     pub(super) async fn release_idle_component_workers_since(
         &self,
         expected_idle_since: Option<Instant>,
-    ) -> Result<usize> {
+    ) -> Result<(usize, Option<Instant>)> {
         let _admission = self.message_admission.lock().await;
         let runs = self.runs.lock().await;
         if !runs.is_idle()
@@ -192,9 +198,18 @@ impl AppServerHandle {
                     != Some(expected)
             })
         {
-            return Ok(0);
+            return Ok((0, None));
         }
-        self.runtime.release_idle_component_workers().await
+        let last_run = runs.last.as_ref().map(|(_, time)| *time);
+        // A draft or a transcript opened only for reading has no live
+        // continuation. It can retire at the ordinary first deadline.
+        let http_idle = expected_idle_since
+            .map(|_| last_run.map_or(std::time::Duration::MAX, |time| time.elapsed()));
+        let (released, next) = self.runtime.release_idle_workers_after(http_idle).await?;
+        Ok((
+            released,
+            last_run.zip(next).map(|(time, delay)| time + delay),
+        ))
     }
 
     pub async fn clear_history(&self) -> Result<()> {
@@ -423,7 +438,7 @@ impl AppServerHandle {
                     (ticket, superseded)
                 });
             runs.active = None;
-            runs.last = Some(AppRun {
+            runs.record_last(AppRun {
                 run_id,
                 options,
                 status,
@@ -531,10 +546,9 @@ impl AppServerHandle {
         } else if let Some(operation) = runs.operations.get(target_id) {
             operation.cancellation.cancel();
         } else if !runs.cleanup.is_empty()
-            && runs
-                .last
-                .as_ref()
-                .is_some_and(|run| run.run_id == target_id && run.status == AppRunStatus::Canceled)
+            && runs.last.as_ref().is_some_and(|(run, _)| {
+                run.run_id == target_id && run.status == AppRunStatus::Canceled
+            })
         {
             return Ok(());
         } else {
@@ -588,7 +602,7 @@ impl AppServerHandle {
                 .await;
             let mut runs = server.runs.lock().await;
             runs.active = None;
-            runs.last = Some(AppRun {
+            runs.record_last(AppRun {
                 run_id: id,
                 options: Default::default(),
                 status: if cancellation.is_cancelled() {

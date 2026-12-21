@@ -304,10 +304,7 @@ async fn route_reload_and_cold_resume_agree_on_global_model_and_reasoning() {
 
         // An unrelated refresh must not discard the user's selection.
         config.runtime.context_timeout_ms += 1;
-        let assembly =
-            super::super::prepare_assembly(config.clone().into(), cwd.path(), Some(&path))
-                .await
-                .unwrap();
+        let assembly = server.prepare_assembly(config.clone().into()).await.unwrap();
         server
             .publish_profile(assembly, None, || async { Ok(()) })
             .await
@@ -333,10 +330,7 @@ async fn route_reload_and_cold_resume_agree_on_global_model_and_reasoning() {
             _ => unreachable!(),
         }
         let configured = config.selected_model_config().unwrap().unwrap();
-        let assembly =
-            super::super::prepare_assembly(config.clone().into(), cwd.path(), Some(&path))
-                .await
-                .unwrap();
+        let assembly = server.prepare_assembly(config.clone().into()).await.unwrap();
         server
             .publish_profile(assembly, None, || async { Ok(()) })
             .await
@@ -389,9 +383,7 @@ async fn profile_without_a_persistent_path_keeps_its_live_selection_on_route_rel
         .unwrap()
         .get_mut("fake")
         .unwrap()["stream_delay_ms"] = 2.into();
-    let assembly = super::super::prepare_assembly(config.into(), cwd.path(), None)
-        .await
-        .unwrap();
+    let assembly = server.prepare_assembly(config.into()).await.unwrap();
     server
         .publish_profile(assembly, None, || async { Ok(()) })
         .await
@@ -608,6 +600,22 @@ fn component_icon_does_not_invalidate_saved_model_selection_binding() {
     let mut source = serde_json::to_value(&*component).unwrap();
     source["icon"] = serde_json::json!("assets/model.svg");
     *component = serde_json::from_value(source).unwrap();
+    assert_eq!(binding(&config, &path).unwrap(), before);
+}
+
+#[test]
+fn http_model_idle_keeps_the_existing_session_model_binding() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("config.toml");
+    let mut config = crate::test_model::config();
+    let before = binding(&config, &path).unwrap();
+    assert!(before.is_some());
+    let component = config.components.get_mut("test-model").unwrap();
+    let mut descriptor = serde_json::to_value(&*component).unwrap();
+    assert!(descriptor.get("http_model_idle_ms").is_none());
+    descriptor["http_model_idle_ms"] = 300_000.into();
+    *component = serde_json::from_value(descriptor.clone()).unwrap();
+    assert_eq!(serde_json::to_value(component).unwrap(), descriptor);
     assert_eq!(binding(&config, &path).unwrap(), before);
 }
 

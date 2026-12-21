@@ -1,11 +1,12 @@
 use std::{
     collections::VecDeque,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock, Weak,
         mpsc::{SendError, TryRecvError, TrySendError},
     },
 };
 
+use super::broker::Slot;
 use proteus_process_host::ProcessWake;
 
 // Keep the common small allocation across bursts. Return the allocation of a
@@ -17,6 +18,7 @@ struct Channel<T> {
     available: Condvar,
     state: Mutex<State<T>>,
     wake: ProcessWake,
+    resume: OnceLock<Weak<Mutex<Slot>>>,
 }
 
 struct State<T> {
@@ -82,6 +84,10 @@ impl<T> CommandSender<T> {
         // Capacity waiters have their own signal.
         if needs_wake {
             self.0.wake.notify();
+            drop(state);
+            if let Some(slot) = self.0.resume.get() {
+                Slot::resume(slot);
+            }
         }
     }
 
@@ -93,6 +99,10 @@ impl<T> CommandSender<T> {
 pub(super) struct CommandReceiver<T>(Arc<Channel<T>>);
 
 impl<T> CommandReceiver<T> {
+    pub(super) fn on_resume(&self, slot: &Weak<Mutex<Slot>>) {
+        self.0.resume.get_or_init(|| slot.clone());
+    }
+
     pub(super) fn try_recv(&self) -> Result<T, TryRecvError> {
         let mut state = self.0.state.lock().expect("command queue lock");
         let value = match state.queue.pop_front() {
@@ -160,6 +170,7 @@ pub(super) fn channel<T>(
             receiver_open: true,
         }),
         wake: wake.clone(),
+        resume: OnceLock::new(),
     });
     (CommandSender(Arc::clone(&shared)), CommandReceiver(shared))
 }

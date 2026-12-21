@@ -83,9 +83,17 @@ impl super::AgentRuntime {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn release_idle_component_workers(&self) -> anyhow::Result<usize> {
+        Ok(self.release_idle_workers_after(None).await?.0)
+    }
+
+    pub(crate) async fn release_idle_workers_after(
+        &self,
+        http_idle: Option<std::time::Duration>,
+    ) -> anyhow::Result<(usize, Option<std::time::Duration>)> {
         let Ok(_run) = self.session.run_lock.try_lock() else {
-            return Ok(0);
+            return Ok((0, None));
         };
         // Retain one generation without holding the settings lock across
         // storage or broker I/O. History reclamation already trims the heap.
@@ -102,6 +110,6 @@ impl super::AgentRuntime {
         } else if released != 0 {
             crate::release_unused_allocator_pages();
         }
-        runtime.registry.release_idle_component_workers().await
+        runtime.registry.release_idle_workers_after(http_idle).await
     }
 }

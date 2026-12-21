@@ -61,6 +61,10 @@ pub struct ProcessComponentConfig {
     transport: Option<ComponentTransportConfig>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     release_when_idle: bool,
+    /// HTTP-only retention after a run. A session opened for reading
+    /// has no live model continuation and uses the ordinary idle window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http_model_idle_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     release_after_discovery: bool,
     #[serde(default)]
@@ -123,6 +127,7 @@ impl ProcessComponentConfig {
             handshake_timeout_ms: None,
             transport: None,
             release_when_idle: false,
+            http_model_idle_ms: None,
             release_after_discovery: false,
             description: None,
             icon,
@@ -183,8 +188,8 @@ impl ProcessComponentConfig {
         self.icon.as_deref()
     }
 
-    /// Same serialization as the launch descriptor before presentation metadata;
-    /// icons never invalidate saved/scoped model selections.
+    /// Icons and HTTP retention do not change the model route. They participate
+    /// in profile reloads but must not invalidate existing model preferences.
     pub(crate) fn execution_identity(&self) -> impl Serialize + '_ {
         #[derive(Serialize)]
         struct Identity<'a> {
@@ -256,6 +261,17 @@ impl ProcessComponentConfig {
         }
         if self.release_when_idle && self.exports.contains_key("session_storage") {
             bail!("{path}.release_when_idle cannot be used with session_storage exports");
+        }
+        if let Some(delay) = self.http_model_idle_ms {
+            if self.exports.len() != 1 || !self.exports.contains_key("model") {
+                bail!("{path}.http_model_idle_ms requires a model-only component");
+            }
+            if self.release_when_idle {
+                bail!("{path}.http_model_idle_ms cannot be combined with release_when_idle");
+            }
+            if delay == 0 {
+                bail!("{path}.http_model_idle_ms must be greater than zero");
+            }
         }
         for (slot, modules) in &self.exports {
             if slot.trim().is_empty() {
@@ -537,7 +553,13 @@ impl ProcessComponentLauncher {
     }
 
     pub(crate) fn releases_when_idle(&self) -> bool {
-        self.config.release_when_idle
+        self.config.release_when_idle || self.config.http_model_idle_ms.is_some()
+    }
+
+    pub(crate) fn http_model_idle_timeout(&self) -> Option<Duration> {
+        self.config
+            .http_model_idle_ms
+            .map(|ms| Duration::from_millis(u64::from(ms)))
     }
 
     pub(crate) async fn release_idle_broker(&self, workspace: &Path) -> Result<bool> {
@@ -958,6 +980,38 @@ mod tests {
                 .to_string()
                 .contains("cannot be used with session_storage")
         );
+    }
+
+    #[test]
+    fn http_model_idle_is_explicit_and_excludes_mixed_components() {
+        let valid = serde_json::json!({
+            "command":"fixture", "exports":{"model":{"local":{}}},
+            "http_model_idle_ms":300_000
+        });
+        let check = |config| {
+            serde_json::from_value::<ProcessComponentConfig>(config)
+                .unwrap()
+                .validate_for("fixture", "components.fixture")
+        };
+        check(valid.clone()).unwrap();
+        for invalid in [
+            serde_json::json!({"http_model_idle_ms":0}),
+            serde_json::json!({"release_when_idle":true}),
+            serde_json::json!({"exports":{"tool":{"test":{}}}}),
+            serde_json::json!({"exports":{"model":{"local":{}},"session_storage":{"test":{}}}}),
+        ] {
+            let mut config = valid.clone();
+            config
+                .as_object_mut()
+                .unwrap()
+                .extend(invalid.as_object().unwrap().clone());
+            assert!(
+                check(config)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("http_model_idle_ms")
+            );
+        }
     }
 
     #[test]

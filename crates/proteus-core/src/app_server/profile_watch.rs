@@ -1,5 +1,5 @@
 //! Cheap metadata polling with bounded-age semantic revalidation.
-use super::{AppServerHandle, prepare_assembly};
+use super::AppServerHandle;
 use crate::{
     core::{AppConfig, ConfigInputs, agent_plugins},
     digest_hex::json_digest,
@@ -252,7 +252,7 @@ async fn refresh(handle: &AppServerHandle, path: &Path, expected: &Fingerprint) 
     if &Fingerprint::new(&config, &handle.cwd)? != expected {
         return Ok(false);
     };
-    let assembly = prepare_assembly(config.into(), &handle.cwd, Some(path)).await?;
+    let assembly = handle.prepare_assembly(config.into()).await?;
     let current = AppConfig::load(Some(path)).await?;
     if &Fingerprint::new(&current, &handle.cwd)? != expected {
         return Ok(false);

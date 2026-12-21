@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use super::{AppServerHandle, prepare_assembly};
+use super::AppServerHandle;
 use crate::{
     contracts::PROCESS_MODEL_DESCRIBE_METHOD,
     core::{AppConfig, PreparedAssembly, ProviderProfileConfig, RuntimeRegistry},
@@ -218,7 +218,7 @@ async fn prepare_with_admission(
     profile.reasoning = selected.reasoning.clone();
     profile.stream = selected.stream;
     target.agent_control.model_defaults = Some(profile.to_model_config()?);
-    let assembly = prepare_assembly(effective, &server.cwd, server.config_path.as_deref()).await?;
+    let assembly = server.prepare_assembly(effective).await?;
     let selected = validate(
         assembly.registry(),
         baseline,

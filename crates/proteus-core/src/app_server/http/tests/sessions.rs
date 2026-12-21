@@ -927,3 +927,39 @@ async fn cold_http_resume_parks_opted_in_workers_but_live_resume_keeps_them_warm
     );
     shutdown_test_servers(&state).await;
 }
+
+#[tokio::test]
+async fn reloading_an_idle_http_profile_reuses_storage_and_rearms_retirement() {
+    let (_state, server, _root) = test_state().await;
+    let mut idle = server.watch_worker_idle().await;
+    let mut replacement = server.authored_profile().await.as_ref().clone();
+    replacement.runtime.context_timeout_ms += 1;
+    let assembly = server
+        .prepare_assembly(replacement.clone().into())
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        server.storage.as_ref().expect("bound service"),
+        assembly
+            .registry()
+            .session_storage
+            .as_ref()
+            .expect("staged service")
+    ));
+    // A publication must restart retirement even when no user turn follows.
+    idle.borrow_and_update();
+    server
+        .publish_profile(assembly, None, || async { Ok(()) })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), idle.changed())
+        .await
+        .expect("reload rearmed the idle watcher")
+        .unwrap();
+    assert!(idle.borrow_and_update().is_some());
+
+    replacement.modules.session_storage = None;
+    let rejected = server.prepare_assembly(replacement.into()).await;
+    assert!(matches!(rejected, Err(e) if e.to_string().contains("changing session storage")));
+    server.shutdown().await;
+}

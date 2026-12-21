@@ -239,8 +239,7 @@ async fn pending_addons_catalog_does_not_retain_unrelated_profile_generation() {
     }))
     .unwrap();
     let reload = tokio::time::timeout(wait, async {
-        let assembly =
-            crate::app_server::prepare_assembly(replacement.into(), workspace.path(), None).await?;
+        let assembly = server.prepare_assembly(replacement.into()).await?;
         server
             .publish_profile(assembly, None, || async { Ok(()) })
             .await

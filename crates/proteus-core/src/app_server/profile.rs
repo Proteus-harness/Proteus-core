@@ -1,5 +1,5 @@
 //! Profile publication shared by UI saves, explicit reload and file refresh.
-use super::{AppServerEvent, AppServerHandle, prepare_assembly};
+use super::{AppServerEvent, AppServerHandle};
 use crate::{
     core::{PreparedAssembly, RuntimeReloadReport},
     domain::{ModelRef, PermissionMode},
@@ -37,12 +37,7 @@ impl AppServerHandle {
         let behavior_active = behavior != Default::default();
         let effective = super::session_behavior::overlay(&config, &behavior);
         let assembly = if !std::sync::Arc::ptr_eq(&effective, &config) {
-            Box::pin(prepare_assembly(
-                effective,
-                &self.cwd,
-                self.config_path.as_deref(),
-            ))
-            .await?
+            Box::pin(self.prepare_assembly(effective)).await?
         } else {
             assembly
         };
@@ -143,7 +138,7 @@ impl AppServerHandle {
         let config =
             super::reload_tools_config(self.config_path.as_deref(), self.authored_profile().await)
                 .await?;
-        let assembly = prepare_assembly(config, &self.cwd, self.config_path.as_deref()).await?;
+        let assembly = self.prepare_assembly(config).await?;
         self.publish_profile(assembly, None, || async { Ok(()) })
             .await
     }

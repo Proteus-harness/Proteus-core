@@ -226,7 +226,17 @@ impl RuntimeRegistry {
         self.read_catalog(None, CatalogRead::Interactive).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn release_idle_component_workers(&self) -> Result<usize> {
+        Ok(self.release_idle_workers_after(None).await?.0)
+    }
+
+    /// Return the next model timeout relative to the last settled run. Process
+    /// peers never pass an HTTP interval and keep their model for task resume.
+    pub(crate) async fn release_idle_workers_after(
+        &self,
+        http_idle: Option<std::time::Duration>,
+    ) -> Result<(usize, Option<std::time::Duration>)> {
         use futures_util::stream::{FuturesUnordered, StreamExt};
 
         let Some(first) = self
@@ -234,11 +244,21 @@ impl RuntimeRegistry {
             .iter()
             .position(|component| component.releases_when_idle())
         else {
-            return Ok(0);
+            return Ok((0, None));
         };
         let workspace = self.cwd.canonicalize()?;
         let mut workers = FuturesUnordered::new();
+        let mut next = None;
         for component in &self.components[first..] {
+            if let Some(timeout) = component.http_model_idle_timeout() {
+                let Some(elapsed) = http_idle else {
+                    continue;
+                };
+                if elapsed < timeout {
+                    next = Some(timeout.min(next.unwrap_or(timeout)));
+                    continue;
+                }
+            }
             if component.releases_when_idle() {
                 workers.push(component.release_idle_broker(&workspace));
             }
@@ -254,7 +274,7 @@ impl RuntimeRegistry {
                 }
             }
         }
-        first_error.map_or(Ok(released), Err)
+        first_error.map_or(Ok((released, next)), Err)
     }
 
     pub(crate) fn model_session_options(

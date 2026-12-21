@@ -30,9 +30,7 @@ async fn baseline_profile_is_shared_with_the_runtime_across_publication() {
             ..Default::default()
         },
     );
-    let assembly = super::super::prepare_assembly(next.into(), workspace.path(), None)
-        .await
-        .unwrap();
+    let assembly = server.prepare_assembly(next.into()).await.unwrap();
     server
         .publish_profile(assembly, None, || async { Ok(()) })
         .await
