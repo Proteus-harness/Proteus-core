@@ -16,7 +16,11 @@ use proteus_contracts::app_protocol::http::{
 use serde::de::DeserializeOwned;
 #[cfg(test)]
 use serde_json::json;
-use tokio::{net::TcpListener, sync::broadcast};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::{broadcast, watch},
+    task::JoinSet,
+};
 
 use crate::core::AppConfig;
 
@@ -72,6 +76,7 @@ type HttpResponse = Response<HttpBody>;
 
 // 5 MiB of image bytes expand to ~6.7 MiB in Base64, plus text and metadata.
 const MAX_JSON_BODY_BYTES: usize = 8 * 1024 * 1024;
+const CONNECTION_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub async fn run_http_app_server(
     config: AppConfig,
@@ -172,25 +177,60 @@ async fn run_http_with_protocol(
     } else {
         println!("HTTP session token auth: disabled for local dogfood");
     }
+    serve_connections(listener, state, &mut shutdown_rx).await
+}
+
+/// Accept connections until shutdown, then let the open ones finish. The reply
+/// to /shutdown itself is still unwritten when the signal arrives, and
+/// returning drops the runtime together with every connection task.
+async fn serve_connections(
+    listener: TcpListener,
+    state: HttpAppState,
+    shutdown: &mut broadcast::Receiver<()>,
+) -> Result<()> {
+    let (closing, _) = watch::channel(false);
+    let mut connections = JoinSet::new();
     loop {
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
-                let state = state.clone();
-                tokio::spawn(async move {
-                    let io = TokioIo::new(stream);
-                    let service = service_fn(move |request| route_request(state.clone(), request));
-                    if let Err(error) = http1::Builder::new().serve_connection(io, service).await
-                        && should_log_http_connection_error(&error)
-                    {
-                        eprintln!("app-server HTTP connection error: {error}");
-                    }
-                });
+                connections.spawn(serve_connection(stream, state.clone(), closing.subscribe()));
             }
-            _ = shutdown_rx.recv() => break,
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            _ = shutdown.recv() => break,
         }
     }
+    drop(listener);
+    closing.send_replace(true);
+    // A client that stopped reading must not keep the process alive.
+    let _ = tokio::time::timeout(CONNECTION_DRAIN_TIMEOUT, async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
     Ok(())
+}
+
+async fn serve_connection(
+    stream: TcpStream,
+    state: HttpAppState,
+    mut closing: watch::Receiver<bool>,
+) {
+    let service = service_fn(move |request| route_request(state.clone(), request));
+    let mut connection =
+        std::pin::pin!(http1::Builder::new().serve_connection(TokioIo::new(stream), service));
+    let result = tokio::select! {
+        result = connection.as_mut() => result,
+        // The returned guard is not Send, so do not keep it across the drain.
+        _ = async { drop(closing.wait_for(|closing| *closing).await) } => {
+            connection.as_mut().graceful_shutdown();
+            connection.await
+        }
+    };
+    if let Err(error) = result
+        && should_log_http_connection_error(&error)
+    {
+        eprintln!("app-server HTTP connection error: {error}");
+    }
 }
 
 fn should_log_http_connection_error(error: &hyper::Error) -> bool {
