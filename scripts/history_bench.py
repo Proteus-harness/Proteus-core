@@ -212,7 +212,7 @@ def await_request(model, pending):
     raise TimeoutError("model request did not arrive within 300 s")
 
 
-def visible(data, index, recovered, session_id):
+def visible(data, index, recovered, session_id, output):
     require(HIDDEN.encode() not in data and ANCHOR.encode() in data and PROMPT.encode() in data,
             "hidden text escaped, or visible anchor/prompt missing")
     request = json.loads(data)
@@ -236,7 +236,7 @@ def visible(data, index, recovered, session_id):
     for offset, (call, result) in enumerate(zip(pairs[::2], pairs[1::2])):
         expected = next_call(index - count + offset)
         require(call == expected and result == dict(type="function_call_output", call_id=expected["call_id"],
-                                                   output=RESULT), "visible call/result mismatch")
+                                                   output=output), "visible call/result mismatch")
         call["call_id"] = result["call_id"] = f"pair_{offset}"
     return dict(provider_bytes=len(data), provider_items=len(items), provider_sha256=provider_hash,
                 visible_sha256=digest(encoded(request)))
@@ -304,7 +304,7 @@ def compare(cases):
                 failures=failures, archive_sized_steps=outliers, samples=len(cases["90"]["rows"]))
 
 
-def measure(server, model, pool, descriptor, folder, ids, paths, steps):
+def measure(server, model, pool, descriptor, folder, ids, paths, steps, output):
     session = descriptor["local_path"]
     expected = sorted(p.resolve().name for name, p in paths.items() if name != "desktop")
     previous = server.wire.snapshot()
@@ -315,7 +315,7 @@ def measure(server, model, pool, descriptor, folder, ids, paths, steps):
         arrived, data = await_request(model, pending)
         snapshot = server.sample()
         current = server.wire.snapshot()
-        check = visible(data, index, False, descriptor["session"]["session_id"])
+        check = visible(data, index, False, descriptor["session"]["session_id"], output)
         project(folder, ids, index)
         delta = current - previous
         if index <= WARMUP:
@@ -354,7 +354,7 @@ def recover(server, model, pool, descriptor, args):
     pending = pool.submit(server.post, "/send", id="after", session_dir=descriptor["local_path"], text=PROMPT)
     arrived, data = await_request(model, pending)
     stats = server.phase(start, previous)
-    check = visible(data, args.steps + WARMUP, True, descriptor["session"]["session_id"])
+    check = visible(data, args.steps + WARMUP, True, descriptor["session"]["session_id"], args.output)
     info = dict(reopen=server.opened, recovered_request=dict(stats, **check, step_ms=(arrived - start) * 1000))
     previous = server.wire.snapshot()
     start = time.monotonic()
@@ -373,7 +373,7 @@ def recover(server, model, pool, descriptor, args):
 def run_case(root, paths, args, size):
     workspace = root / "work"
     workspace.mkdir()
-    (workspace / "fixture.txt").write_text(RESULT)
+    (workspace / "fixture.txt").write_text(args.output, encoding="ascii")
     env = environment(root, paths["core"].parent)
     start = time.monotonic()
     storage = paths["storage"]
@@ -387,7 +387,7 @@ def run_case(root, paths, args, size):
         thread.start()
         try:
             with backend(paths, root, env, workspace, session, model) as server:
-                info.update(measure(server, model, pool, descriptor, folder, ids, paths, args.steps))
+                info.update(measure(server, model, pool, descriptor, folder, ids, paths, args.steps, args.output))
             with backend(paths, root, env, workspace, session, model) as server:
                 info.update(recover(server, model, pool, descriptor, args))
         finally:
@@ -395,7 +395,7 @@ def run_case(root, paths, args, size):
             model.shutdown()
             thread.join()
     expected = [next_call(i)["call_id"] for i in range(args.steps + WARMUP)]
-    info["journal"] = verify_journal(storage, env, workspace, descriptor, records, expected, RESULT)
+    info["journal"] = verify_journal(storage, env, workspace, descriptor, records, expected, args.output)
     return dict(info, total_s=time.monotonic() - start)
 
 
@@ -413,6 +413,7 @@ def main():
     parser.add_argument("--bin-dir", type=Path, default=default, help="Forge bin directory or portable bundle root")
     parser.add_argument("--sizes", nargs="+", type=float, choices=SIZES, help="MiB; 90 and 180 enable the gate")
     parser.add_argument("--steps", type=int, help="warm steps per size (default 100)")
+    parser.add_argument("--result-bytes", type=int, help="bytes in each new read_file result (1–32768)")
     parser.add_argument("--mixed", action="store_true", help="4096 short messages + 64 large tool results")
     parser.add_argument("--smoke", action="store_true", help="default to 0.5 MiB, 3 steps and no idle")
     parser.add_argument("--desktop", action="store_true", help="attach native Desktop in private Weston/Xwayland")
@@ -422,6 +423,11 @@ def main():
     parser.add_argument("--work-dir", type=Path, help="parent of temporary profiles; prefer disk over tmpfs")
     parser.add_argument("--out", type=Path, help="JSON report (default stdout)")
     args = parser.parse_args()
+    args.output = RESULT
+    if args.result_bytes is not None:
+        if not 1 <= args.result_bytes <= 32768:
+            parser.error("--result-bytes must be in 1..32768")
+        args.output = (RESULT + ":").ljust(args.result_bytes, "x")[:args.result_bytes]
     if args.desktop_fixed_tail and not args.desktop:
         parser.error("--desktop-fixed-tail requires --desktop")
     args.display_tail = 0
@@ -438,6 +444,7 @@ def main():
     report = dict(forge=os.environ["PROTEUS_FORGE_VERSION"], bin_dir=str(folder), sha256={},
                   kernel=platform.release(), machine=platform.machine(), python=platform.python_version(),
                   sizes_mib=args.sizes, steps=args.steps, warmup=WARMUP, mixed=args.mixed,
+                  result_bytes=len(args.output),
                   window_tokens=WINDOW, idle=not args.no_idle, tokio_workers=2, parallel_turns=1,
                   scope="Core and component processes, no UI", ui_budget_300_mib="not_measured",
                    history_trace=os.getenv("PROTEUS_HISTORY_TRACE") == "1", status="incomplete", cases={})

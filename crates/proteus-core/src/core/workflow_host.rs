@@ -40,26 +40,50 @@ impl WorkflowHostRuntime {
         &self,
         checkpoint: crate::contracts::WorkflowHistoryCheckpoint,
     ) -> Result<crate::contracts::WorkflowCheckpointAck> {
+        self.record_checkpoint(checkpoint, None)
+            .await
+            .map(|(ack, _)| ack)
+    }
+
+    pub(crate) async fn checkpoint_rows(
+        &self,
+        prefix: crate::contracts::WorkflowCheckpointPrefix,
+    ) -> Result<Vec<crate::model_standard::CanonicalMessage>> {
         self.ensure_active()?;
-        let preparation = checkpoint.preparation_target.is_some();
-        let result = self
-            .ctx
+        self.ctx
             .agent()?
             .history_recorder
-            .checkpoint(checkpoint)
-            .await;
+            .checkpoint_rows(prefix)
+            .await
+    }
+
+    pub(crate) async fn record_checkpoint(
+        &self,
+        checkpoint: crate::contracts::WorkflowHistoryCheckpoint,
+        append: Option<crate::contracts::WorkflowCheckpointAppend>,
+    ) -> Result<(crate::contracts::WorkflowCheckpointAck, bool)> {
+        self.ensure_active()?;
+        let preparation = checkpoint.preparation_target.is_some();
+        let recorder = &self.ctx.agent()?.history_recorder;
+        let result = match append {
+            Some(append) => recorder.checkpoint_append(append.base, checkpoint).await,
+            None => recorder
+                .checkpoint(checkpoint)
+                .await
+                .map(|ack| (ack, false)),
+        };
         if preparation {
             self.rejected_preparation
                 .store(result.is_err(), std::sync::atomic::Ordering::SeqCst);
         }
-        let mut ack = result?;
+        let (mut ack, reusable) = result?;
         if ack.history.history_replacement.is_none() && self.ctx.agent()?.continuation.is_none() {
             self.ctx
                 .execution()
                 .hooks
                 .project_history_ack(&mut ack.messages)?;
         }
-        Ok(ack)
+        Ok((ack, reusable))
     }
     pub(crate) fn has_rejected_preparation(&self) -> bool {
         self.rejected_preparation

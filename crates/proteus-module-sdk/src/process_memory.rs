@@ -4,9 +4,24 @@
 /// Bound arena retention for multi-process workloads.
 pub fn initialize() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    glibc::INITIALIZED.store(true, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     if !overridden(&["arena_max"]) {
         set(M_ARENA_MAX, 2);
     }
+}
+
+/// A large history just gave way to a much smaller provider request or
+/// reference frame. Reclaim staging space before waiting on network IO, not
+/// while handling individual model events. An embedded SDK must not change
+/// the host application's allocator policy.
+pub fn after_history_projection(removed_rows: usize) {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if removed_rows >= 128 && glibc::INITIALIZED.load(std::sync::atomic::Ordering::Relaxed) {
+        glibc::release_if_due();
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let _ = removed_rows;
 }
 
 /// History readers also cycle through multi-MiB staging buffers. glibc can
@@ -27,6 +42,33 @@ use glibc::*;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod glibc {
     use std::{env, ffi::c_int};
+
+    pub(super) static INITIALIZED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    pub(super) fn release_if_due() {
+        use std::{
+            sync::Mutex,
+            time::{Duration, Instant},
+        };
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let Ok(mut last) = LAST.try_lock() else {
+            return;
+        };
+        if last.is_some_and(|then| then.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        *last = Some(Instant::now());
+        drop(last);
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> c_int;
+        }
+        // SAFETY: glibc synchronizes allocator access internally. This hint
+        // only returns free pages and takes no application pointers.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
 
     // glibc malloc.h, not portable to other C runtimes.
     pub(super) const M_ARENA_MAX: c_int = -8;

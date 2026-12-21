@@ -1,3 +1,6 @@
+mod checkpoint;
+pub use checkpoint::WorkflowCheckpointStream;
+
 use std::{
     sync::{
         Arc,
@@ -103,7 +106,27 @@ impl HostBridge {
                 .call_host(&self.invocation_id, method, params)
                 .map(|value| (value, false));
         };
+        let sampling = matches!(
+            method,
+            proteus_contracts::contracts::WORKFLOW_HOST_START_MODEL_STREAM_METHOD
+                | WORKFLOW_HOST_COMPLETE_MODEL_METHOD
+        );
+        let rows = if sampling {
+            params
+                .pointer("/request/messages")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len)
+        } else {
+            0
+        };
         let next = base.begin(method, &mut params, true)?;
+        if rows > 0
+            && let Some(added) = params
+                .pointer("/request/messages/added")
+                .and_then(Value::as_array)
+        {
+            crate::process_memory::after_history_projection(rows.saturating_sub(added.len()));
+        }
         let mut result = self
             .transport
             .call_host(&self.invocation_id, method, params)?;
@@ -256,7 +279,8 @@ impl ContextBuilderModuleHost for ContextHostBridge {
 
 impl ContextHostBridge {
     fn context_provider_response(&self, input: Value) -> Result<String, ProcessModuleError> {
-        self.0.call_json(CONTEXT_HOST_PROVIDER_METHOD, input, callback_error)
+        self.0
+            .call_json(CONTEXT_HOST_PROVIDER_METHOD, input, callback_error)
     }
 }
 

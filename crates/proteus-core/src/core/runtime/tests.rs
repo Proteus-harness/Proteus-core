@@ -17,6 +17,7 @@ use crate::{
 };
 
 mod admission_latency;
+mod checkpoint_append;
 mod clear_history;
 mod config_snapshot;
 mod execution;

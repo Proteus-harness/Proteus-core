@@ -107,12 +107,81 @@ pub struct WorkflowCheckpointAck {
     pub revision: Option<u64>,
 }
 
+/// Optional wire envelope on host.history.checkpoint. The proposed identity
+/// covers the cumulative update, not just the suffix crossing the pipe.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowCheckpointAppend {
+    pub base: Option<WorkflowCheckpointPrefix>,
+    pub proposed: WorkflowCheckpointPrefix,
+}
+
+/// Reuse the acknowledged suffix at the end of one preparation or sampling
+/// input. The optional opening is the private view sent to this workflow,
+/// never the recorder's unfiltered opening conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowCheckpointInput {
+    pub base: WorkflowCheckpointPrefix,
+    pub opening: bool,
+}
+
+/// A receipt for an exact, ordered prefix of this invocation's new_messages.
+/// Neither the opening conversation nor pending tool results belong to it.
+/// No decoded message bodies are kept by either end of the transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowCheckpointPrefix {
+    pub rows: usize,
+    digest: [u8; 32],
+}
+
+impl WorkflowCheckpointPrefix {
+    pub fn of(rows: &[CanonicalMessage]) -> Result<Self> {
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        for row in rows {
+            digest.update(&crate::model_standard::history_message_sha256(row)?);
+        }
+        Ok(Self {
+            rows: rows.len(),
+            digest: digest.finish().as_ref().try_into().expect("SHA256 length"),
+        })
+    }
+
+    pub fn matches(&self, rows: &[CanonicalMessage]) -> bool {
+        self.rows != 0
+            && rows
+                .get(..self.rows)
+                .is_some_and(|prefix| Self::of(prefix).is_ok_and(|actual| actual == *self))
+    }
+}
+
 #[async_trait]
 pub trait WorkflowHistoryRecorder: Send + Sync {
     async fn checkpoint(
         &self,
         checkpoint: WorkflowHistoryCheckpoint,
     ) -> Result<WorkflowCheckpointAck>;
+
+    /// Read only this turn's previously acknowledged additions. Callers must
+    /// first check the invocation-scoped receipt; no range is chosen by ID.
+    async fn checkpoint_rows(
+        &self,
+        _prefix: WorkflowCheckpointPrefix,
+    ) -> Result<Vec<CanonicalMessage>> {
+        anyhow::bail!("checkpoint prefix is unsupported")
+    }
+
+    /// Optional optimization for an already acknowledged cumulative update.
+    /// A recorder must explicitly opt in before a caller can omit rows.
+    async fn checkpoint_append(
+        &self,
+        prefix: Option<WorkflowCheckpointPrefix>,
+        checkpoint: WorkflowHistoryCheckpoint,
+    ) -> Result<(WorkflowCheckpointAck, bool)> {
+        anyhow::ensure!(prefix.is_none(), "checkpoint prefix is unsupported");
+        Ok((self.checkpoint(checkpoint).await?, false))
+    }
 }
 
 /// For callers which do not provide conversation persistence (e.g. a replay
@@ -168,7 +237,10 @@ mod tests {
         edit(|m| m.tool_call_id = None);
         edit(|m| m.metadata = json!({}));
         edit(|m| m.parts.clear());
-        edit(|m| { let extra = m.parts[0].clone(); m.parts.push(extra); });
+        edit(|m| {
+            let extra = m.parts[0].clone();
+            m.parts.push(extra);
+        });
         edit(|m| m.parts[0].part_id = new_part_id());
         edit(|m| m.parts[0].provenance = PartProvenance::Runtime);
         edit(|m| m.parts[0].scope = PartScope::Trace);

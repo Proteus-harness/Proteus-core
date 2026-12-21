@@ -354,6 +354,43 @@ impl WorkflowHistoryRecorder for TurnHistoryRecorder {
         })
         .await
     }
+
+    async fn checkpoint_rows(
+        &self,
+        prefix: crate::contracts::WorkflowCheckpointPrefix,
+    ) -> Result<Vec<CanonicalMessage>> {
+        // A parallel tool may already have extended the live result suffix.
+        // Borrow the recorded pages; never fault in a body just for its digest.
+        let history = self.history.lock().await;
+        let rows = history
+            .get(self.initial_history.len()..)
+            .unwrap_or_default();
+        ensure!(
+            prefix.matches(rows),
+            "checkpoint prefix no longer matches committed history"
+        );
+        Ok(rows[..prefix.rows].to_vec())
+    }
+
+    async fn checkpoint_append(
+        &self,
+        prefix: Option<crate::contracts::WorkflowCheckpointPrefix>,
+        mut checkpoint: WorkflowHistoryCheckpoint,
+    ) -> Result<(WorkflowCheckpointAck, bool)> {
+        ensure!(
+            checkpoint.history.history_replacement.is_none(),
+            "checkpoint append cannot replace history"
+        );
+        if let Some(prefix) = prefix {
+            let mut rows = self.checkpoint_rows(prefix).await?;
+            rows.reserve_exact(checkpoint.history.new_messages.len());
+            rows.append(&mut checkpoint.history.new_messages);
+            checkpoint.history.new_messages = rows;
+        }
+        // CAS, steering, result bindings and journal durability are all still
+        // checked by the normal recorder, including after a racing commit.
+        Ok((self.checkpoint(checkpoint).await?, true))
+    }
 }
 
 #[async_trait]

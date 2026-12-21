@@ -72,6 +72,40 @@ impl CanonicalModelRequest {
         }
     }
 
+    /// Copy the controls without staging a second copy of the omitted history.
+    pub fn with_message_slice(&self, rows: &[CanonicalMessage]) -> Self {
+        let Self {
+            operation,
+            model,
+            instructions,
+            messages: _,
+            tools,
+            tool_choice,
+            response_format,
+            sampling,
+            reasoning,
+            limits,
+            cache,
+            client_metadata,
+            metadata,
+        } = self;
+        Self {
+            operation: *operation,
+            model: model.clone(),
+            instructions: instructions.clone(),
+            messages: rows.to_vec(),
+            tools: tools.clone(),
+            tool_choice: tool_choice.clone(),
+            response_format: response_format.clone(),
+            sampling: sampling.clone(),
+            reasoning: reasoning.clone(),
+            limits: limits.clone(),
+            cache: cache.clone(),
+            client_metadata: client_metadata.clone(),
+            metadata: metadata.clone(),
+        }
+    }
+
     pub fn with_operation(mut self, operation: ModelOperation) -> Self {
         self.operation = operation;
         self

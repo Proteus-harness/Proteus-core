@@ -2,7 +2,11 @@ use std::{path::Path, sync::Arc};
 
 use anyhow::Result;
 use async_trait::async_trait;
-use proteus_contracts::standard_process_authority::WORKFLOW_CHECKPOINT_TAIL;
+use proteus_contracts::standard_process_authority::{
+    WORKFLOW_CHECKPOINT_APPEND, WORKFLOW_CHECKPOINT_TAIL,
+};
+
+mod append;
 use proteus_module_protocol::{
     ProcessModuleRpcError,
     v1::{AsyncHostRequestDispatcher, ComponentHostRequest, HostRequestFuture},
@@ -119,12 +123,15 @@ impl Workflow for ProcessWorkflowAdapter {
                 PROCESS_WORKFLOW_METHOD,
                 input,
                 |input| {
+                    let continuation = input.runtime.continuation.is_some();
+                    let append = !continuation
+                        && !input.history.is_empty()
+                        && self.client.supports_feature(WORKFLOW_CHECKPOINT_APPEND);
                     Arc::new(ProcessWorkflowDispatcher {
-                        prefix: checkpoint_prefix(
-                            input.history,
-                            input.runtime.continuation.is_some(),
-                            || self.client.supports_feature(WORKFLOW_CHECKPOINT_TAIL),
-                        ),
+                        prefix: checkpoint_prefix(input.history, continuation, append, || {
+                            self.client.supports_feature(WORKFLOW_CHECKPOINT_TAIL)
+                        }),
+                        append: append.then(Default::default),
                         runtime: runtime.clone(),
                     })
                 },
@@ -156,6 +163,7 @@ impl Workflow for ProcessWorkflowAdapter {
 }
 
 struct ProcessWorkflowDispatcher {
+    append: Option<Arc<append::Receipts>>,
     prefix: Option<Arc<Vec<CanonicalMessage>>>,
     runtime: Arc<WorkflowHostRuntime>,
 }
@@ -165,9 +173,11 @@ struct ProcessWorkflowDispatcher {
 fn checkpoint_prefix(
     history: Vec<CanonicalMessage>,
     continuation: bool,
+    append: bool,
     supports_tail: impl FnOnce() -> bool,
 ) -> Option<Arc<Vec<CanonicalMessage>>> {
-    (history.len() >= 32 && !continuation && supports_tail()).then(|| Arc::new(history))
+    ((history.len() >= 32 || (append && !history.is_empty())) && !continuation && supports_tail())
+        .then(|| Arc::new(history))
 }
 
 fn encode_model_response(
@@ -225,6 +235,14 @@ fn encode_with_model_metadata<T: serde::Serialize>(
 
 impl AsyncHostRequestDispatcher for ProcessWorkflowDispatcher {
     fn dispatch(&self, request: ComponentHostRequest) -> HostRequestFuture {
+        if request.params.get("checkpoint_input").is_some() {
+            return self.checkpoint_input(request);
+        }
+        if request.method == WORKFLOW_HOST_CHECKPOINT_HISTORY_METHOD
+            && request.params.get("checkpoint_append").is_some()
+        {
+            return self.append_checkpoint(request);
+        }
         let method = request.method;
         // Decode before retaining the runtime. Keep each host call in its own future.
         macro_rules! call {
@@ -351,12 +369,12 @@ fn checkpoint_prefix_reuses_only_the_negotiated_initial_history() {
     let history = vec![row.clone(); 32];
     let original = history.as_ptr();
     let encoded = serde_json::to_value(&history).unwrap();
-    let prefix = checkpoint_prefix(history, false, || true).unwrap();
+    let prefix = checkpoint_prefix(history, false, false, || true).unwrap();
     assert_eq!(prefix.as_ptr(), original);
     assert_eq!(serde_json::to_value(&*prefix).unwrap(), encoded);
-    assert!(checkpoint_prefix(vec![row.clone(); 31], false, || unreachable!()).is_none());
-    assert!(checkpoint_prefix(vec![row.clone(); 32], true, || unreachable!()).is_none());
-    assert!(checkpoint_prefix(vec![row; 32], false, || false).is_none());
+    assert!(checkpoint_prefix(vec![row.clone(); 31], false, false, || unreachable!()).is_none());
+    assert!(checkpoint_prefix(vec![row.clone(); 32], true, false, || unreachable!()).is_none());
+    assert!(checkpoint_prefix(vec![row; 32], false, false, || false).is_none());
 }
 
 #[cfg(test)]

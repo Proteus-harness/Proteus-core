@@ -266,7 +266,12 @@ impl BoundModel {
         request: CanonicalModelRequest,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<RecordedModelStream> {
+        let input_rows = request.messages.len();
         let request = self.apply_before_model(request).await?;
+        // The hook input (including its serialized history) has been dropped.
+        proteus_module_sdk::process_memory::after_history_projection(
+            input_rows.saturating_sub(request.messages.len()),
+        );
         let exchange_id = new_exchange_id();
 
         self.binding
@@ -299,10 +304,11 @@ impl BoundModel {
         let stream = match initial_stream {
             Ok(stream) => stream,
             Err(error) => {
-                let failure = progress.attach_to_failure(
-                    crate::model_standard::ModelFailure::from_error(&error),
-                );
-                return Err(record_failure(&recorder, exchange_id, failure).await?.into());
+                let failure = progress
+                    .attach_to_failure(crate::model_standard::ModelFailure::from_error(&error));
+                return Err(record_failure(&recorder, exchange_id, failure)
+                    .await?
+                    .into());
             }
         };
 
