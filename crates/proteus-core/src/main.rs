@@ -20,6 +20,24 @@ use proteus_core::core::{
 };
 use tokio::time::sleep;
 
+// Every request builds and drops large JSON trees next to small rows that live
+// for the whole chat. glibc cannot return a page while one such row remains on
+// it; jemalloc keeps sizes on separate pages, and its background thread
+// releases the free ones. One arena suits these mostly sequential processes.
+#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
+mod allocator {
+    #[global_allocator]
+    static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+    // jemalloc reads this C string pointer before main.
+    #[allow(non_upper_case_globals)]
+    #[unsafe(export_name = "_rjem_malloc_conf")]
+    pub static malloc_conf: Option<&'static std::ffi::c_char> = Some(unsafe {
+        &*c"narenas:1,lg_tcache_max:8,dirty_decay_ms:200,muzzy_decay_ms:0,background_thread:true"
+            .as_ptr()
+    });
+}
+
 mod cli_app;
 mod cli_commands;
 mod cli_doctor;
@@ -118,6 +136,7 @@ fn validate_parent_session(cli: &Cli, command: &CliCommand) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(not(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64")))]
     proteus_module_sdk::process_memory::initialize_history();
     #[cfg(unix)]
     if let Some(result) = proteus_core::aggregate_execution::internal_worker() {
