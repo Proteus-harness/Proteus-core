@@ -1001,18 +1001,34 @@ async fn reload_tools_config(
     Ok(config)
 }
 
-async fn prepare_assembly(
-    config: Arc<AppConfig>,
-    cwd: &Path,
-    config_path: Option<&Path>,
-) -> Result<PreparedAssembly> {
-    let cwd = cwd.to_path_buf();
-    let config_path = config_path.map(Path::to_path_buf);
-    tokio::task::spawn_blocking(move || {
-        PreparedAssembly::from_catalog_with_storage(config, cwd, config_path.as_deref(), None, None)
-    })
-    .await
-    .map_err(|error| anyhow!("assembly builder blocking task failed: {error}"))?
+impl AppServerHandle {
+    /// Reconfiguration must keep the session's bound storage service. Building
+    /// a fresh one and overwriting it at publication strands the new process
+    /// in the component launcher's broker cache for the whole generation.
+    async fn prepare_assembly(&self, config: Arc<AppConfig>) -> Result<PreparedAssembly> {
+        let previous = self.authored_profile().await;
+        let storage = self.storage.clone();
+        let cwd = self.cwd.clone();
+        let config_path = self.config_path.clone();
+        tokio::task::spawn_blocking(move || {
+            // Check before reusing the service. Publication rechecks the
+            // binding under the runtime reload lock.
+            anyhow::ensure!(
+                crate::core::session_storage_binding(&previous)?
+                    == crate::core::session_storage_binding(&config)?,
+                "changing session storage requires opening a new runtime"
+            );
+            PreparedAssembly::from_catalog_with_storage(
+                config,
+                cwd,
+                config_path.as_deref(),
+                None,
+                storage,
+            )
+        })
+        .await
+        .map_err(|error| anyhow!("assembly builder blocking task failed: {error}"))?
+    }
 }
 
 #[cfg(test)]

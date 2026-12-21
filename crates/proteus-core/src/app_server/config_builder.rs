@@ -35,7 +35,7 @@ use crate::{
 
 use crate::core::missing_catalog_module;
 
-use super::{AppServerHandle, prepare_assembly};
+use super::AppServerHandle;
 
 pub use proteus_contracts::app_protocol::config_builder::{
     ConfigBuilderModelPreset, ConfigBuilderModelRole, ConfigBuilderModule,
@@ -292,8 +292,7 @@ impl AppServerHandle {
                 .and_then(|edits| edits.presets.as_ref()),
             model_delta.as_deref(),
         )?;
-        let assembly =
-            prepare_assembly(next_config.clone(), &self.cwd, self.config_path.as_deref()).await?;
+        let assembly = self.prepare_assembly(next_config.clone()).await?;
         self.publish_profile(assembly, permission_mode, || write)
             .await?;
 

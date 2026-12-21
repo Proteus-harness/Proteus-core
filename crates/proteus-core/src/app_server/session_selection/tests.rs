@@ -304,10 +304,7 @@ async fn route_reload_and_cold_resume_agree_on_global_model_and_reasoning() {
 
         // An unrelated refresh must not discard the user's selection.
         config.runtime.context_timeout_ms += 1;
-        let assembly =
-            super::super::prepare_assembly(config.clone().into(), cwd.path(), Some(&path))
-                .await
-                .unwrap();
+        let assembly = server.prepare_assembly(config.clone().into()).await.unwrap();
         server
             .publish_profile(assembly, None, || async { Ok(()) })
             .await
@@ -333,10 +330,7 @@ async fn route_reload_and_cold_resume_agree_on_global_model_and_reasoning() {
             _ => unreachable!(),
         }
         let configured = config.selected_model_config().unwrap().unwrap();
-        let assembly =
-            super::super::prepare_assembly(config.clone().into(), cwd.path(), Some(&path))
-                .await
-                .unwrap();
+        let assembly = server.prepare_assembly(config.clone().into()).await.unwrap();
         server
             .publish_profile(assembly, None, || async { Ok(()) })
             .await
@@ -389,9 +383,7 @@ async fn profile_without_a_persistent_path_keeps_its_live_selection_on_route_rel
         .unwrap()
         .get_mut("fake")
         .unwrap()["stream_delay_ms"] = 2.into();
-    let assembly = super::super::prepare_assembly(config.into(), cwd.path(), None)
-        .await
-        .unwrap();
+    let assembly = server.prepare_assembly(config.into()).await.unwrap();
     server
         .publish_profile(assembly, None, || async { Ok(()) })
         .await

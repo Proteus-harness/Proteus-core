@@ -1071,13 +1071,7 @@ async fn profile_refresh_keeps_scoped_binding_until_its_source_route_is_changed(
         .await
         .unwrap();
     baseline.runtime.context_timeout_ms += 1;
-    let assembly = prepare_assembly(
-        baseline.clone().into(),
-        cwd.path(),
-        Some(&root.path().join("agent.json")),
-    )
-    .await
-    .unwrap();
+    let assembly = server.prepare_assembly(baseline.clone().into()).await.unwrap();
     server
         .publish_profile(assembly, None, || async { Ok(()) })
         .await
@@ -1099,13 +1093,7 @@ async fn profile_refresh_keeps_scoped_binding_until_its_source_route_is_changed(
         "second"
     );
     baseline.providers.get_mut("main").unwrap().model = "first-other".into();
-    let assembly = prepare_assembly(
-        baseline.clone().into(),
-        cwd.path(),
-        Some(&root.path().join("agent.json")),
-    )
-    .await
-    .unwrap();
+    let assembly = server.prepare_assembly(baseline.clone().into()).await.unwrap();
     server
         .publish_profile(assembly, None, || async { Ok(()) })
         .await

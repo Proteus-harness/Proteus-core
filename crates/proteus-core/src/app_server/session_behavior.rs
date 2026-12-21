@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
 
-use super::{AppServerHandle, prepare_assembly};
+use super::AppServerHandle;
 use crate::{
     core::{AppConfig, InstructionSourceConfig, PreparedAssembly},
     domain::PermissionMode,
@@ -112,7 +112,7 @@ pub(super) async fn prepare(
         super::session_model::Stored::Current(model) => {
             super::session_model::prepare_saved(server, config, effective, &model).await
         }
-        _ => prepare_assembly(effective, &server.cwd, server.config_path.as_deref()).await,
+        _ => server.prepare_assembly(effective).await,
     }
 }
 

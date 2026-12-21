@@ -312,19 +312,28 @@ impl HttpAppState {
                         }
                     }
                     received = events.recv() => {
-                        let (update, stop) = match received {
+                        let (update, stop, reloaded) = match received {
                             Ok(event) => (
                                 app_event_affects_session_activity(&event.event),
                                 matches!(&*event.event, AppServerEvent::Shutdown),
+                                matches!(&*event.event, AppServerEvent::ModulesReloaded { .. }),
                             ),
-                            Err(broadcast::error::RecvError::Lagged(_)) => (true, false),
+                            Err(broadcast::error::RecvError::Lagged(_)) => (true, false, true),
                             Err(broadcast::error::RecvError::Closed) => break,
                         };
-                        if update {
+                        if update || reloaded {
                             let Some(server) = registered_server().await else {
                                 break;
                             };
-                            publish_activity(&activity, &server, session_dir.to_path_buf()).await;
+                            if reloaded {
+                                // A replacement starts fresh workers even if an old
+                                // idle deadline already elapsed. Observe publication
+                                // outside the profile and settings locks.
+                                server.rearm_idle_worker_retirement().await;
+                            }
+                            if update {
+                                publish_activity(&activity, &server, session_dir.to_path_buf()).await;
+                            }
                         }
                         if stop {
                             break;
