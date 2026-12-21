@@ -283,11 +283,12 @@ impl HttpAppState {
             };
             let mut idle = server.watch_worker_idle().await;
             drop(server);
-            let mut reclaim_since = *idle.borrow_and_update();
+            let first_deadline = |since: tokio::time::Instant| (since, since + WORKER_IDLE_TIMEOUT);
+            let mut reclaim = idle.borrow_and_update().map(first_deadline);
             loop {
                 let wait_until_idle = async move {
-                    match reclaim_since {
-                        Some(since) => tokio::time::sleep_until(since + WORKER_IDLE_TIMEOUT).await,
+                    match reclaim {
+                        Some((_, deadline)) => tokio::time::sleep_until(deadline).await,
                         None => std::future::pending().await,
                     }
                 };
@@ -298,15 +299,16 @@ impl HttpAppState {
                         if changed.is_err() {
                             break;
                         }
-                        reclaim_since = *idle.borrow_and_update();
+                        reclaim = idle.borrow_and_update().map(first_deadline);
                     }
                     _ = wait_until_idle => {
-                        let since = reclaim_since.take();
+                        let (since, _) = reclaim.take().expect("idle deadline");
                         let Some(server) = registered_server().await else {
                             break;
                         };
-                        if let Err(error) = server.release_idle_component_workers_since(since).await {
-                            eprintln!("warning: could not release idle component workers: {error:#}");
+                        match server.release_idle_component_workers_since(Some(since)).await {
+                            Ok((_, next)) => reclaim = next.map(|deadline| (since, deadline)),
+                            Err(error) => eprintln!("warning: could not release idle component workers: {error:#}"),
                         }
                     }
                     received = events.recv() => {

@@ -189,12 +189,14 @@ env_allowlist = ["HOME", "PROTEUS_HOME"]
 
 [components.opencode-model]
 command = "proteus-model-pack-module"
+http_model_idle_ms = 300000
 env_allowlist = ["HOME", "XDG_DATA_HOME", "PATH", "OPENCODE_API_KEY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"]
 
 [components.opencode-model.exports.model.opencode]
 
 [components.reference-model]
 command = "proteus-model-pack-module"
+http_model_idle_ms = 300000
 env_allowlist = ["HOME", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"]
 
 [components.reference-model.exports.model.openai_codex]

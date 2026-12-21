@@ -612,6 +612,22 @@ fn component_icon_does_not_invalidate_saved_model_selection_binding() {
 }
 
 #[test]
+fn http_model_idle_keeps_the_existing_session_model_binding() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("config.toml");
+    let mut config = crate::test_model::config();
+    let before = binding(&config, &path).unwrap();
+    assert!(before.is_some());
+    let component = config.components.get_mut("test-model").unwrap();
+    let mut descriptor = serde_json::to_value(&*component).unwrap();
+    assert!(descriptor.get("http_model_idle_ms").is_none());
+    descriptor["http_model_idle_ms"] = 300_000.into();
+    *component = serde_json::from_value(descriptor.clone()).unwrap();
+    assert_eq!(serde_json::to_value(component).unwrap(), descriptor);
+    assert_eq!(binding(&config, &path).unwrap(), before);
+}
+
+#[test]
 fn profile_budget_keeps_the_longest_fitting_suffix_at_the_exact_byte_limit() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join(FILE);

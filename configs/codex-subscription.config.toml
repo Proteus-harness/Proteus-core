@@ -52,6 +52,7 @@ ask_before = ["lsp_diagnostics", "shell", "exec_command", "request_permissions",
 
 [components.reference-model]
 command = "proteus-model-pack-module"
+http_model_idle_ms = 300000
 env_allowlist = ["HOME", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"]
 
 [components.reference-model.exports.model.openai_codex]
