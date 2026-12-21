@@ -546,10 +546,9 @@ impl AppServerHandle {
         } else if let Some(operation) = runs.operations.get(target_id) {
             operation.cancellation.cancel();
         } else if !runs.cleanup.is_empty()
-            && runs
-                .last
-                .as_ref()
-                .is_some_and(|run| run.run_id == target_id && run.status == AppRunStatus::Canceled)
+            && runs.last.as_ref().is_some_and(|(run, _)| {
+                run.run_id == target_id && run.status == AppRunStatus::Canceled
+            })
         {
             return Ok(());
         } else {
