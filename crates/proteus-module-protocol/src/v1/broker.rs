@@ -4,7 +4,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, TrySendError},
     },
-    thread::{self, JoinHandle},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -27,6 +27,9 @@ use super::{
     pending::{LoopState, TerminalSender},
     signal::{self, CommandSender},
 };
+
+mod driver;
+pub(super) use driver::Slot;
 
 const COMMAND_ACK_SLACK: Duration = Duration::from_secs(2);
 
@@ -132,17 +135,17 @@ struct BrokerInner {
     binding: ProcessComponentBinding,
     options: ComponentBrokerOptions,
     stopped: Arc<AtomicBool>,
-    thread: Mutex<Option<JoinHandle<()>>>,
+    thread: Arc<Mutex<Slot>>,
 }
 
 impl Drop for BrokerInner {
     fn drop(&mut self) {
-        if let Some(thread) = self
+        let handle = self
             .thread
             .lock()
             .expect("component broker thread mutex poisoned")
-            .take()
-        {
+            .shutdown();
+        if let Some(thread) = handle {
             if thread.thread().id() == thread::current().id() {
                 // A pending host dispatcher can be the final owner after its
                 // runtime is retired. Never block on our own queue or join self.
@@ -198,13 +201,12 @@ impl ComponentBroker {
         let thread_binding = binding.clone();
         let stopped = Arc::new(AtomicBool::new(false));
         let thread_stopped = Arc::clone(&stopped);
-        let thread = thread::Builder::new()
-            .name(format!("component-v1-{}", binding.component_id()))
-            .spawn(move || {
-                let mut state =
-                    LoopState::new(spec, thread_binding, options, thread_control_tx, wake);
-                state.run(root_rx, control_rx, &thread_stopped);
-            })?;
+        let thread = Slot::start(driver::Driver {
+            state: LoopState::new(spec, thread_binding, options, thread_control_tx, wake),
+            root: root_rx,
+            control: control_rx,
+            stopped: thread_stopped,
+        })?;
         let broker = Self {
             inner: Arc::new(BrokerInner {
                 root_tx,
@@ -212,7 +214,7 @@ impl ComponentBroker {
                 binding,
                 options,
                 stopped,
-                thread: Mutex::new(Some(thread)),
+                thread,
             }),
         };
         broker.ensure_initialized()?;
@@ -530,7 +532,10 @@ impl ComponentBroker {
         bootstrap: bool,
     ) -> Result<InvocationTerminal, ComponentBrokerError> {
         validate_call(method, timeout)?;
-        let deadline = call_deadline(timeout, "component-v1 blocking invocation deadline overflowed")?;
+        let deadline = call_deadline(
+            timeout,
+            "component-v1 blocking invocation deadline overflowed",
+        )?;
         let nested = parent.is_some();
         let (terminal_tx, terminal_rx) = mpsc::channel();
         let (notifications, _notification_rx) =
@@ -640,10 +645,13 @@ impl ComponentBroker {
     }
 }
 
-fn call_deadline(timeout: Duration, overflow: &'static str) -> Result<Instant, ComponentBrokerError> {
-    Instant::now().checked_add(timeout).ok_or_else(|| {
-        ComponentBrokerError::new(ComponentBrokerErrorKind::InvalidInput, overflow)
-    })
+fn call_deadline(
+    timeout: Duration,
+    overflow: &'static str,
+) -> Result<Instant, ComponentBrokerError> {
+    Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| ComponentBrokerError::new(ComponentBrokerErrorKind::InvalidInput, overflow))
 }
 
 fn validate_call(method: &str, timeout: Duration) -> Result<(), ComponentBrokerError> {
@@ -665,3 +673,6 @@ fn validate_call(method: &str, timeout: Duration) -> Result<(), ComponentBrokerE
 #[cfg(test)]
 #[path = "broker/drop_tests.rs"]
 mod drop_tests;
+
+#[cfg(test)]
+mod driver_tests;

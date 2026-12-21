@@ -30,10 +30,10 @@ const MAX_FRAMES_PER_TICK: usize = 32;
 impl LoopState {
     pub(super) fn run(
         &mut self,
-        root_rx: CommandReceiver<RootCommand>,
-        control_rx: CommandReceiver<ControlCommand>,
+        root_rx: &CommandReceiver<RootCommand>,
+        control_rx: &CommandReceiver<ControlCommand>,
         stopped: &AtomicBool,
-    ) {
+    ) -> Option<u64> {
         'broker: loop {
             let observed = self.wake.revision();
             if stopped.load(Ordering::Acquire) {
@@ -96,6 +96,13 @@ impl LoopState {
             }
 
             if !active_tick {
+                if self.worker.is_none()
+                    && self.retired_manifest.is_some()
+                    && self.pending.is_empty()
+                    && self.callbacks.is_empty()
+                {
+                    return Some(observed);
+                }
                 let deadline = self
                     .pending
                     .values()
@@ -112,6 +119,7 @@ impl LoopState {
             }
         }
         self.reset_generation(ComponentFailure::Shutdown);
+        None
     }
 
     fn handle_control(&mut self, command: ControlCommand) -> bool {
