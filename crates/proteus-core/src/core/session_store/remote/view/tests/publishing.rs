@@ -92,8 +92,8 @@ async fn immediate_scroll_and_pinned_history_survive_publication_or_concurrent_a
             (!advance).then_some(4097)
         );
         assert_eq!(
-            reader.with_cached_usage(false, |usage| usage.is_some()),
-            !advance
+            reader.with_cached_usage(false, |usage, revision| usage.and(revision)),
+            (!advance).then(|| cursor.revision.clone())
         );
         let tool = reader.saved_tool_state("plan");
         assert_eq!(

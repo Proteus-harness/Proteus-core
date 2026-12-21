@@ -1083,3 +1083,131 @@ async fn full_page_and_conversation_share_one_cold_repair() {
     assert_eq!(std::fs::read(seed.journal_path()).unwrap(), before);
     shutdown_test_servers(&state).await;
 }
+
+#[tokio::test]
+async fn usage_summary_tracks_finished_rows_and_scopes_conditional_reads() {
+    use crate::{
+        contracts::{ExecutionAttribution, ModelCallOrigin, OperationOwner},
+        core::JournalEntry,
+        domain::{ModelRef, new_exchange_id, new_execution_id},
+        model_standard::{CanonicalModelRequest, CanonicalModelResponse, FinishReason, TokenUsage},
+    };
+    use proteus_contracts::storage::journal::{
+        ModelRequestRecorded, ModelResponseOutcome, ModelResponseRecorded,
+    };
+    let (state, server, _root) = test_state().await;
+    let uri = session_uri(
+        "/usage/summary?window=2&split=100&models=first%2Csecond",
+        &server,
+    );
+    let fetch = async |url: &str| {
+        let response = route_request(state.clone(), authed_get_request(url))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_slice::<Value>(&response_bytes(response).await).unwrap()
+    };
+    let empty = fetch(&uri).await;
+    assert_eq!(empty["requests"], 0);
+    assert!(empty["input"].is_null());
+    let store = server.runtime.session_store().unwrap();
+    let mut previous = empty;
+    for (model, input, cached, written) in [
+        ("first", 100, Some(40), 10),
+        ("first", 200, Some(160), 0),
+        ("second", 10, Some(11), 0),
+        ("first", 0, None, 0),
+        ("unknown", 5, None, 0),
+        ("second", 10, Some(5), 6),
+    ] {
+        let attribution = ExecutionAttribution::detached(new_execution_id());
+        let exchange_id = new_exchange_id();
+        let request = CanonicalModelRequest::new(ModelRef::new("fixture", model), vec![]);
+        store
+            .append_execution_journal_entry(
+                attribution,
+                JournalEntry::ModelRequestRecorded(ModelRequestRecorded {
+                    owner: OperationOwner::Workflow,
+                    exchange_id,
+                    origin: ModelCallOrigin::Direct,
+                    request,
+                }),
+            )
+            .await
+            .unwrap();
+        let pending = fetch(&format!(
+            "{uri}&if_current={}",
+            previous["revision"].as_str().unwrap()
+        ))
+        .await;
+        assert!(pending["last"].is_null());
+        let conditional = format!("{uri}&if_current={}", pending["revision"].as_str().unwrap());
+        assert_eq!(fetch(&conditional).await, json!({"unchanged":true}));
+        let response = CanonicalModelResponse::from_messages(vec![], vec![], FinishReason::Stop)
+            .with_usage(
+                TokenUsage::new(input, 3)
+                    .with_cached_input_tokens(cached)
+                    .with_cache_creation_input_tokens(Some(written)),
+            );
+        store
+            .append_execution_journal_entry(
+                attribution,
+                JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
+                    exchange_id,
+                    outcome: ModelResponseOutcome::Response { response },
+                }),
+            )
+            .await
+            .unwrap();
+        previous = fetch(&conditional).await;
+        assert_eq!(previous["requests"], pending["requests"]);
+        assert_ne!(previous["revision"], pending["revision"]);
+    }
+    let conditional = format!(
+        "{uri}&if_current={}",
+        previous["revision"].as_str().unwrap()
+    );
+    assert_eq!(fetch(&conditional).await, json!({"unchanged":true}));
+    for changed in [
+        conditional.replace("window=2", "window=1"),
+        conditional.replace("split=100", "split=99"),
+        conditional.replace("first%2Csecond", "second"),
+    ] {
+        assert_eq!(fetch(&changed).await["requests"], 6);
+    }
+    assert_eq!(previous["input"], 325);
+    assert_eq!(previous["output"], 18);
+    assert_eq!(previous["cache_input"], 310);
+    assert_eq!(previous["cache_hits"], 205);
+    assert_eq!(previous["cache_unmeasured"], 2);
+    assert_eq!(previous["mean"]["n"], 3);
+    assert_eq!(previous["last"], 0.5);
+    assert_eq!(previous["recent"], json!({"n":1,"sum":0.5}));
+    assert_eq!(
+        previous["groups"],
+        json!([
+            {"model":"first", "long":false, "requests":2, "fresh":50,"cached":40,"written":10,"output":6},
+            {"model":"first", "long":true, "requests":1, "fresh":40,"cached":160,"written":0,"output":3},
+        ])
+    );
+    assert!(previous.to_string().len() < 1024);
+    let endpoint = session_uri("/usage/summary", &server);
+    for suffix in [
+        "source=cache",
+        "window=0",
+        "window=1001",
+        "window=1&window=2",
+        "split=-1",
+        "models=a,a",
+        "models=,a",
+    ] {
+        let response = route_request(
+            state.clone(),
+            authed_get_request(&format!("{endpoint}&{suffix}")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    server.shutdown().await;
+}

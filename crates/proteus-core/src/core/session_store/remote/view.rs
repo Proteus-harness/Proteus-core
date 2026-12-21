@@ -431,19 +431,47 @@ impl RemoteSessionStore {
         self,
         project: impl FnOnce(Cow<'_, SessionUsageSnapshot>) -> T + Send + 'static,
     ) -> Result<T> {
+        tokio::task::spawn_blocking(move || self.with_current_usage(|usage, _| project(usage)))
+            .await?
+    }
+
+    /// Check the journal source before loading a potentially large usage report.
+    /// A response may finish an existing exchange without changing the row count.
+    pub(crate) async fn project_usage_if_changed<T: Send + 'static>(
+        self,
+        previous: Option<String>,
+        project: impl FnOnce(&SessionUsageSnapshot, Option<String>) -> T + Send + 'static,
+    ) -> Result<Option<T>> {
         tokio::task::spawn_blocking(move || {
-            if self.has_live_display_writer() {
-                return Ok(project(Cow::Owned(self.read_current_usage_blocking()?)));
+            if let Some(revision) = previous
+                && PublishingTranscript::revision_is_current(&self, &revision) == Some(true)
+            {
+                return Ok(None);
             }
-            self.with_cached_usage(false, |cached| {
-                let usage = match cached {
-                    Some(usage) => usage,
-                    None => Cow::Owned(self.read_current_usage_blocking()?),
-                };
-                Ok(project(usage))
-            })
+            // Never stamp the result with a second, possibly newer journal tip.
+            self.with_current_usage(|usage, revision| Some(project(&usage, revision)))
         })
         .await?
+    }
+
+    fn with_current_usage<T>(
+        &self,
+        project: impl FnOnce(Cow<'_, SessionUsageSnapshot>, Option<String>) -> T,
+    ) -> Result<T> {
+        let current = |cached: Option<Cow<'_, SessionUsageSnapshot>>, revision: Option<String>| {
+            match cached {
+                Some(usage) => Ok(project(usage, revision)),
+                None => {
+                    let (usage, source) = self.read_current_usage_blocking()?;
+                    Ok(project(Cow::Owned(usage), source.revision()))
+                }
+            }
+        };
+        if self.has_live_display_writer() {
+            current(None, None)
+        } else {
+            self.with_cached_usage(false, current)
+        }
     }
 
     /// An open session can reuse its published report while a turn appends to
@@ -454,32 +482,35 @@ impl RemoteSessionStore {
         project: impl FnOnce(Option<Cow<'_, SessionUsageSnapshot>>) -> T + Send + 'static,
     ) -> Result<T> {
         let store = self.clone();
-        Ok(
-            tokio::task::spawn_blocking(move || store.with_cached_usage(last_published, project))
-                .await?,
-        )
+        Ok(tokio::task::spawn_blocking(move || {
+            store.with_cached_usage(last_published, |usage, _| project(usage))
+        })
+        .await?)
     }
 
     fn with_cached_usage<T>(
         &self,
         last_published: bool,
-        project: impl FnOnce(Option<Cow<'_, SessionUsageSnapshot>>) -> T,
+        project: impl FnOnce(Option<Cow<'_, SessionUsageSnapshot>>, Option<String>) -> T,
     ) -> T {
-        // Keep only the report, not the display rows or publication permit, through projection.
-        let publishing = if last_published {
-            if let Some(usage) = cache::header(self).map(|header| header.usage) {
-                return project(Some(Cow::Owned(usage)));
+        // Do not retain display rows or a publication permit through projection.
+        if last_published {
+            let saved = cache::header(self).map(|h| h.usage);
+            if let Some(usage) = saved {
+                return project(Some(Cow::Owned(usage)), None);
             }
-            self.publishing_transcript(None)
-                .map(|pending| pending.usage.clone())
-        } else {
-            self.current_publishing_metadata(|pending| pending.usage.clone())
-        };
-        project(match publishing.as_deref() {
-            Some(usage) => Some(Cow::Borrowed(usage)),
-            None if last_published => None,
-            None => cache::fresh_header(self).map(|header| Cow::Owned(header.usage)),
-        })
+            let pending = self.publishing_transcript(None).map(|p| p.usage.clone());
+            return project(pending.as_deref().map(Cow::Borrowed), None);
+        }
+        if let Some((usage, revision)) =
+            self.current_publishing_metadata(|p| (p.usage.clone(), p.revision.clone()))
+        {
+            return project(Some(Cow::Borrowed(&usage)), Some(revision));
+        }
+        match cache::fresh_header(self) {
+            Some(header) => project(Some(Cow::Owned(header.usage)), header.source.revision()),
+            None => project(None, None),
+        }
     }
 
     pub(crate) fn fresh_context_summary(&self) -> Option<AppContextHistorySummary> {

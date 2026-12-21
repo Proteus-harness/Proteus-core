@@ -287,6 +287,7 @@ async fn session_routes_reject_missing_unknown_and_ambiguous_addresses() {
         "/history",
         "/conversation",
         "/usage",
+        "/usage/summary",
         "/context",
         "/sessions/current",
         "/config/builder",

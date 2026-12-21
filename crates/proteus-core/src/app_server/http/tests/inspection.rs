@@ -40,10 +40,10 @@ async fn quota_endpoint_requires_auth_and_distinguishes_unsupported() {
 
 #[test]
 fn pending_journal_reads_keep_storage_without_a_live_session_owner() {
-    let routes = ["/analysis", "/usage", "/usage/latest"];
+    let routes = ["/analysis", "/usage", "/usage/latest", "/usage/summary"];
     let retained = routes.map(pending_journal_read_retains_owner);
     assert_eq!(
-        retained, [false; 3],
+        retained, [false; 4],
         "retained session owners for {routes:?}"
     );
 }

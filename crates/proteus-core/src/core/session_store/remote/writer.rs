@@ -450,7 +450,7 @@ impl RemoteSessionStore {
 
     pub(super) fn read_current_usage_blocking(
         &self,
-    ) -> Result<crate::domain::SessionUsageSnapshot> {
+    ) -> Result<(crate::domain::SessionUsageSnapshot, view::RemoteCacheSource)> {
         // Keep the current snapshot at the writer's revision through the
         // read. An append between the two requests would force a historical
         // journal replay for a statistic that only asks for the current tip.
@@ -461,7 +461,10 @@ impl RemoteSessionStore {
         });
         drop(writer);
         match response? {
-            Response::Usage { usage } => Ok(usage),
+            Response::Usage { usage } => Ok((
+                usage,
+                view::RemoteCacheSource::from_cursor(snapshot.cursor()),
+            )),
             _ => bail!("storage returned an unexpected usage response"),
         }
     }

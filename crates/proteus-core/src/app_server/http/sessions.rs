@@ -405,6 +405,46 @@ async fn project_usage_json<T: Send + 'static>(
     cache_only: bool,
     project: impl FnOnce(Option<Cow<'_, crate::domain::SessionUsageSnapshot>>) -> T + Send + 'static,
 ) -> Result<T> {
+    let (store, live, resolved) = usage_store(state, query, cache_only).await?;
+    match store {
+        Some(store) if cache_only => store.project_cached_usage(live, project).await,
+        Some(store) => {
+            let result = store.project_usage(move |usage| project(Some(usage))).await;
+            checked_projection(state, resolved, result).await
+        }
+        None => Ok(project(None)),
+    }
+}
+
+mod usage_summary;
+
+pub(super) async fn summary_response(
+    state: &HttpAppState,
+    query: Option<&str>,
+) -> Result<HttpResponse> {
+    let (options, previous) = usage_summary::Options::parse(query)?;
+    let (store, _, resolved) = usage_store(state, query, false).await?;
+    let Some(store) = store else {
+        return Ok(json_response(StatusCode::OK, &serde_json::Value::Null));
+    };
+    let result = store
+        .project_usage_if_changed(previous, move |usage, revision| {
+            json_response(
+                StatusCode::OK,
+                &options.summarize(&usage.requests, revision),
+            )
+        })
+        .await;
+    Ok(checked_projection(state, resolved, result)
+        .await?
+        .unwrap_or_else(|| json_response(StatusCode::OK, &serde_json::json!({"unchanged":true}))))
+}
+
+async fn usage_store(
+    state: &HttpAppState,
+    query: Option<&str>,
+    cache_only: bool,
+) -> Result<(Option<SessionStore>, bool, Option<PathBuf>)> {
     let (session_dir, opened) = resolve_read(state, query).await?;
     // A cache-only miss can be a successful null even for a lost locator.
     // Keep its independent Open instead of treating it as a verified read.
@@ -414,7 +454,7 @@ async fn project_usage_json<T: Send + 'static>(
     let (store, live) = match state.server_for_session_dir(&session_dir).await {
         Some(server) => {
             if cache_only && server.usage_publication_pending().await {
-                return Ok(project(None));
+                return Ok((None, true, None));
             }
             if !cache_only
                 && !server
@@ -442,14 +482,7 @@ async fn project_usage_json<T: Send + 'static>(
             (Some(opened), false)
         }
     };
-    match store {
-        Some(store) if cache_only => store.project_cached_usage(live, project).await,
-        Some(store) => {
-            let result = store.project_usage(move |usage| project(Some(usage))).await;
-            checked_projection(state, resolved, result).await
-        }
-        None => Ok(project(None)),
-    }
+    Ok((store, live, resolved))
 }
 
 pub(super) async fn latest_usage_response(

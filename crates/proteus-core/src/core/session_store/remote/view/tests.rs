@@ -1048,3 +1048,31 @@ fn compare_navigation_index_recovery() {
         }
     }
 }
+
+#[tokio::test]
+async fn conditional_usage_skips_ledger_and_display_cache_on_an_unchanged_source() {
+    let (backend, store) = Backend::store();
+    backend.append(5);
+    store.project_read_model(full).unwrap();
+    let stamp = store
+        .clone()
+        .project_usage_if_changed(None, |_, tag| tag.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let reads = {
+        let mut state = backend.0.lock().unwrap();
+        state.cache_reads.clear();
+        state.record_reads
+    };
+    // This fixture does not implement ReadUsage. Nor may an unchanged
+    // poll load the full ledger embedded in a display header.
+    let result = store
+        .project_usage_if_changed(Some(stamp), |_, _| ())
+        .await
+        .unwrap();
+    assert!(result.is_none());
+    let state = backend.0.lock().unwrap();
+    assert_eq!(state.record_reads, reads);
+    assert!(state.cache_reads.is_empty());
+}

@@ -99,6 +99,7 @@ async fn read(
         "/conversation" => json_response(StatusCode::OK, &conversation_json(state, query).await?),
         "/context" => context_response(state, query).await?,
         "/usage" => usage_response(state, query).await?,
+        "/usage/summary" => super::sessions::summary_response(state, query).await?,
         "/usage/latest" => latest_usage_response(state, query).await?,
         "/analysis" => json_response(StatusCode::OK, &super::analysis::read(state, query).await?),
         path if path.starts_with("/workspace/") => {
