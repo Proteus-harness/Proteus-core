@@ -135,6 +135,56 @@ impl Fixture {
 }
 
 #[test]
+fn completed_arguments_are_released_across_old_and_new_checkpoints() {
+    let mut fixture = Fixture::new();
+    let args = json!({"code": "x".repeat(64 * 1024)});
+    let call = ToolCall::new("nested", "probe", args.clone()).with_raw_arguments(args.to_string());
+    let request = JournalEntry::ToolCallRecorded(ToolCallRecorded {
+        call: call.clone(),
+        phase: ToolCallRecordPhase::Requested {
+            owner: OperationOwner::Tool {
+                call_id: "first".into(),
+            },
+        },
+    });
+    let resolve = |call| {
+        JournalEntry::ToolCallRecorded(ToolCallRecorded {
+            call,
+            phase: ToolCallRecordPhase::Resolved {
+                resolution: ToolCallResolution::Allowed,
+            },
+        })
+    };
+    fixture.apply(request.clone());
+    let pending = serde_json::to_vec(&fixture.state).unwrap();
+    fixture.state = serde_json::from_slice(&pending).unwrap();
+    let mut changed = call.clone();
+    changed.raw_arguments = None;
+    let invalid = fixture.record(resolve(changed));
+    assert!(fixture.state.clone().apply(&invalid).is_err());
+    fixture.apply(resolve(call.clone()));
+    let before = fixture.state.clone();
+    fixture.apply(JournalEntry::ToolResultRecorded(ToolResultRecorded {
+        result: ToolResult::ok(call.id.clone(), "done"),
+    }));
+    assert_eq!(before.tool_calls["nested"].call.as_ref(), Some(&call));
+    let current = serde_json::to_value(&fixture.state).unwrap();
+    let mut legacy = current.clone();
+    legacy["tool_calls"]["nested"]["call"] = json!(call);
+    let compact = serde_json::to_vec(&current).unwrap().len();
+    assert!(serde_json::to_vec(&legacy).unwrap().len() > compact + 128 * 1024);
+    for snapshot in [legacy, current] {
+        let state: JournalValidationState = serde_json::from_value(snapshot).unwrap();
+        let saved = state.tool_calls["nested"].call.as_ref().unwrap();
+        assert!(saved.args.is_null() && saved.raw_arguments.is_none());
+        assert_eq!(state.history(), before.history());
+        for duplicate in [request.clone(), resolve(call.clone())] {
+            assert!(state.clone().apply(&fixture.record(duplicate)).is_err());
+        }
+    }
+}
+
+#[test]
 fn checkpoint_suffix_preserves_captured_history_and_rebases_pending_results() {
     let mut fixture = Fixture::new();
     let prefix_len = fixture.state.history.len();
@@ -400,6 +450,9 @@ fn root_settlement_releases_its_effect_without_discarding_a_child_effect() {
     assert!(fixture.state.history().is_empty());
     assert_eq!(before_settlement.pending_tool_effects.len(), 2);
     assert_eq!(fixture.state.pending_tool_effects.len(), 1);
+    let calls = &fixture.state.tool_calls;
+    assert!(calls["first"].call.as_ref().unwrap().args.is_null());
+    assert_eq!(calls["second"].call.as_ref().unwrap().args, json!({}));
     assert_eq!(
         JournalProjection::from_validated(vec![], fixture.state.clone()).unresolved_tool_calls,
         ["second"],

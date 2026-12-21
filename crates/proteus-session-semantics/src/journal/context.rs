@@ -1,4 +1,4 @@
-use im::{HashMap, HashSet};
+use im::{OrdMap, OrdSet};
 
 use anyhow::{Result, bail};
 use uuid::Uuid;
@@ -9,8 +9,8 @@ use super::projection::ExecutionFactOwner;
 /// caller-selected operation owner or conversation requirement.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct ContextLifecycle {
-    requests: HashMap<Uuid, ExecutionFactOwner>,
-    responses: HashSet<Uuid>,
+    requests: OrdMap<Uuid, ExecutionFactOwner>,
+    responses: OrdSet<Uuid>,
 }
 
 impl ContextLifecycle {

@@ -1,4 +1,4 @@
-use super::super::types::ToolResultRecorded;
+use super::super::types::{ToolCallRecorded, ToolResultRecorded};
 use super::*;
 use proteus_contracts::domain::*;
 
@@ -6,10 +6,12 @@ use proteus_contracts::domain::*;
 fn completed_tool_releases_effect_but_keeps_lifecycle_guards() {
     let execution_id = new_execution_id();
     let result = ToolResult::ok("call".into(), "large effect ".repeat(8192));
+    let call = ToolCall::new("call", "exec_command", serde_json::json!({"cmd": "true"}));
     let mut state = JournalValidationState::default();
     state.tool_calls.insert(
         result.call_id.clone(),
         Arc::new(ToolLifecycle {
+            call: Some(call.clone()),
             owner: Some(ExecutionFactOwner {
                 execution_id,
                 thread_id: None,
@@ -44,7 +46,7 @@ fn completed_tool_releases_effect_but_keeps_lifecycle_guards() {
     assert!(state.clone().apply(&conflicting).is_err());
     state.apply(&record).unwrap();
     let lifecycle = state.tool_calls.get(&result.call_id).unwrap();
-    assert!(lifecycle.completed);
+    assert!(lifecycle.completed && lifecycle.call.as_ref().unwrap().args.is_null());
     assert!(state.pending_tool_effects.is_empty());
     record.record_id = new_record_id();
     assert!(
@@ -54,6 +56,23 @@ fn completed_tool_releases_effect_but_keeps_lifecycle_guards() {
             .unwrap_err()
             .to_string()
             .contains("duplicate tool result")
+    );
+    // Dropping the arguments must not make this ID look unused.
+    let mut reused = record.clone();
+    reused.record_id = new_record_id();
+    reused.entry = JournalEntry::ToolCallRecorded(ToolCallRecorded {
+        call,
+        phase: ToolCallRecordPhase::Requested {
+            owner: crate::contracts::OperationOwner::Workflow,
+        },
+    });
+    assert!(
+        state
+            .clone()
+            .apply(&reused)
+            .unwrap_err()
+            .to_string()
+            .contains("requested more than once")
     );
     record.record_id = new_record_id();
     record.entry = JournalEntry::ToolEffectRecorded(ToolResultRecorded { result });
@@ -76,7 +95,7 @@ fn known_parts_read_and_write_the_existing_digest_and_exact_values() {
         patch: Patch::new("delta"),
     };
     let rows = [text, exact];
-    let mut index = SharedMap::default();
+    let mut index = IndexMap::default();
     JournalValidationState::validate_part_id_stability(&mut index, &rows).unwrap();
     let encoded = serde_json::to_value(&index).unwrap();
     let old: SharedMap<PartId, part_identity::PartIdentity> =

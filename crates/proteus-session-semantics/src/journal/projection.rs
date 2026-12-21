@@ -12,7 +12,9 @@ mod shared_blocks;
 mod subagent;
 mod suspended;
 
-use im::{HashMap as SharedMap, HashSet as SharedSet};
+// Random IDs leave a hash trie nearly one entry per 32-slot node. Whole-journal
+// indexes only grow, so keep them in dense ordered nodes; clones stay shared.
+use im::{HashMap as SharedMap, HashSet as SharedSet, OrdMap as IndexMap, OrdSet as IndexSet};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -43,19 +45,20 @@ pub struct JournalValidationState {
     history_revision: u64,
     history_turn: Option<TurnId>,
     interrupted_turns: Arc<Vec<proteus_contracts::contracts::WorkflowHistoryInterruption>>,
-    record_ids: SharedSet<RecordId>,
+    record_ids: IndexSet<RecordId>,
     // Keep the persistent map's sparse nodes small. Identity values never mutate.
-    known_parts: SharedMap<PartId, Arc<part_identity::PartIdentity>>,
+    known_parts: IndexMap<PartId, Arc<part_identity::PartIdentity>>,
     #[serde(skip)]
     shared_blocks: shared_blocks::SharedBlockChecks,
-    opened_turns: SharedMap<TurnId, TurnLifecycle>,
+    opened_turns: IndexMap<TurnId, TurnLifecycle>,
     execution_turns: SharedMap<ExecutionId, TurnId>,
     detached_executions: SharedSet<ExecutionId>,
-    settled_turns: SharedSet<TurnId>,
-    model_requests: SharedMap<ExchangeId, ExecutionFactOwner>,
-    model_responses: SharedSet<ExchangeId>,
+    settled_turns: IndexSet<TurnId>,
+    model_requests: IndexMap<ExchangeId, ExecutionFactOwner>,
+    model_responses: IndexSet<ExchangeId>,
     context: super::context::ContextLifecycle,
-    tool_calls: SharedMap<CallId, Arc<ToolLifecycle>>,
+    #[serde(deserialize_with = "restore_tool_calls")]
+    tool_calls: IndexMap<CallId, Arc<ToolLifecycle>>,
     // Only results still needed for validation or capture belong to this map.
     // Settlement can release an owner's effects without scanning past calls.
     #[serde(with = "suspended")]
@@ -91,6 +94,36 @@ struct ToolLifecycle {
     subagent_binding: Option<Arc<proteus_contracts::domain::SubagentSessionBinding>>,
     binding_recorded: bool,
     completed: bool,
+}
+
+impl ToolLifecycle {
+    fn complete(&mut self) {
+        self.completed = true;
+        // Keep Some for duplicate requests, including in older checkpoint
+        // readers. Late subagent bindings need the owner and admission flags,
+        // not another copy of both the parsed and original arguments.
+        if let Some(call) = &mut self.call {
+            call.args = serde_json::Value::Null;
+            call.raw_arguments = None;
+        }
+    }
+}
+
+// Older snapshots contain full calls. Leave unfinished requests intact so
+// that hooks, approval and resolution still compare their exact arguments.
+fn restore_tool_calls<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<IndexMap<CallId, Arc<ToolLifecycle>>, D::Error> {
+    let calls = IndexMap::<CallId, ToolLifecycle>::deserialize(input)?;
+    Ok(calls
+        .into_iter()
+        .map(|(id, mut lifecycle)| {
+            if lifecycle.completed {
+                lifecycle.complete();
+            }
+            (id, Arc::new(lifecycle))
+        })
+        .collect())
 }
 
 impl JournalValidationState {
@@ -162,7 +195,7 @@ impl JournalValidationState {
     }
 
     fn validate_part_id_stability(
-        known_parts: &mut SharedMap<PartId, Arc<part_identity::PartIdentity>>,
+        known_parts: &mut IndexMap<PartId, Arc<part_identity::PartIdentity>>,
         messages: &[CanonicalMessage],
     ) -> Result<()> {
         for message in messages {

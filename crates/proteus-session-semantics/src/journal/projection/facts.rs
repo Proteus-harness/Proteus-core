@@ -253,6 +253,12 @@ impl JournalValidationState {
                         lifecycle.call = Some(tool.call.clone());
                     }
                     ToolCallRecordPhase::ApprovalRequested { .. } => {
+                        if lifecycle.resolved {
+                            bail!(
+                                "tool call {} requested approval after resolution",
+                                tool.call.id
+                            );
+                        }
                         let Some(requested) = lifecycle.call.as_ref() else {
                             bail!(
                                 "tool call {} requested approval before it was recorded",
@@ -271,15 +277,12 @@ impl JournalValidationState {
                                 tool.call.id
                             );
                         }
-                        if lifecycle.resolved {
-                            bail!(
-                                "tool call {} requested approval after resolution",
-                                tool.call.id
-                            );
-                        }
                         lifecycle.approval_requested = true;
                     }
                     ToolCallRecordPhase::Resolved { resolution } => {
+                        if lifecycle.resolved {
+                            bail!("tool call {} was resolved more than once", tool.call.id);
+                        }
                         let Some(requested) = lifecycle.call.as_ref() else {
                             bail!(
                                 "tool call {} resolved before it was requested",
@@ -294,9 +297,6 @@ impl JournalValidationState {
                         }
                         if lifecycle.owner != Some(owner) {
                             bail!("tool call {} changed lifecycle owner", tool.call.id);
-                        }
-                        if lifecycle.resolved {
-                            bail!("tool call {} was resolved more than once", tool.call.id);
                         }
                         if resolution.requested_approval() != lifecycle.approval_requested {
                             bail!(
@@ -362,7 +362,7 @@ impl JournalValidationState {
                     bail!("tool result changed its actual status/error/content");
                 }
                 subagent::observe_result_binding(lifecycle, &tool.result)?;
-                lifecycle.completed = true;
+                lifecycle.complete();
                 if let Some(effects) = effects {
                     effects.remove(&tool.result.call_id);
                     if effects.is_empty() {
@@ -391,7 +391,7 @@ impl JournalValidationState {
                             .tool_calls
                             .get_mut(call_id)
                             .expect("recorded tool effect");
-                        Arc::make_mut(call).completed = true;
+                        Arc::make_mut(call).complete();
                         if capture_results {
                             self.capture_tool_result(result)?;
                         }
