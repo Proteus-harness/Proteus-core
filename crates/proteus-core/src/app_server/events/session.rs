@@ -79,7 +79,7 @@ pub(in crate::app_server) struct TranscriptSummaryParts {
 fn resident_rows(history: &CompletedTranscript, progress: &TurnProgress) -> Range<usize> {
     let end = history.messages.len() + progress.snapshot_len();
     let skip = if cfg!(unix) && history.archived_revision().is_some() {
-        super::super::ARCHIVED_TRANSCRIPT_TAIL
+        history.archived_rows
     } else {
         0
     };
@@ -437,7 +437,7 @@ impl AppEventPublisher {
         let prior_rows = view.settled_preview_rows;
         let rows = view.progress.take_completed_rows();
         view.settled_preview_rows = view.settled_preview_rows.saturating_add(rows.len());
-        const WINDOW: usize = super::super::ARCHIVED_TRANSCRIPT_TAIL;
+        const WINDOW: usize = proteus_contracts::app_protocol::HISTORY_PAGE_ROWS;
         if view.settled_preview_rows > WINDOW {
             view.preview_archive = None;
         }

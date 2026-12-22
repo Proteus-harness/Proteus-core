@@ -22,15 +22,16 @@ pub(in super::super) struct Staged {
 }
 
 impl Staged {
-    pub(super) fn large(rows: &DisplayRows) -> Option<Self> {
+    pub(super) fn exceeds_budget(rows: &DisplayRows) -> bool {
         const HOT: usize = 8 * 1024 * 1024;
         let small = match rows {
             DisplayRows::Full(rows) => crate::json_size::encoded_len(rows, HOT),
             DisplayRows::Text(rows) => crate::json_size::encoded_len(rows, HOT),
         };
-        if small.is_some() {
-            return None;
-        }
+        small.is_none()
+    }
+
+    pub(super) fn write(rows: &DisplayRows) -> Option<Self> {
         #[cfg(target_os = "linux")]
         let file = if std::env::var_os("TMPDIR").is_none() {
             tempfile::tempfile_in("/var/tmp").or_else(|_| tempfile::tempfile())

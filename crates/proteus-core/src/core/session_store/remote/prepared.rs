@@ -247,42 +247,51 @@ fn tail_has_advanced(records: &[JournalRecord], cached_seq: u64) -> bool {
         .is_some_and(|record| record.session_seq > cached_seq)
 }
 
-// Bulk imports are often split into many similar appends. If even the
-// smallest observed batch suggests a conversation beyond the response limit,
-// go straight to the canonical pages. This only selects a read strategy:
-// even an incomplete or outdated tail gets a full, independently pinned replay.
+// Bulk imports often finish with a short batch. Charge the last batch at
+// its actual size (up to one share), not as a sample of the whole import.
+// This only selects a read strategy: even an incomplete or outdated tail
+// gets a full, independently pinned replay.
 fn prefer_record_pages(records: &[JournalRecord]) -> bool {
-    let Some(last) = records.last() else {
+    fn text_bytes(record: &JournalRecord) -> Option<usize> {
+        let JournalEntry::HistoryMutated(change) = &record.entry else {
+            return None;
+        };
+        if change.mutation != HistoryMutationKind::Append
+            || change.new_revision != record.session_seq
+        {
+            return None;
+        }
+        change.messages.iter().try_fold(0usize, |bytes, message| {
+            let [part] = message.parts.as_slice() else {
+                return None;
+            };
+            let ContentPart::Text { text } = &part.payload else {
+                return None;
+            };
+            Some(bytes.saturating_add(text.len()))
+        })
+    }
+
+    let Some((last, earlier)) = records.split_last() else {
         return false;
     };
-    let Ok(count) = usize::try_from(last.session_seq) else {
+    let (Ok(count), Some(bytes)) = (usize::try_from(last.session_seq), text_bytes(last)) else {
         return false;
     };
     if count == 0 {
         return false;
     }
-    let threshold = SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES.div_ceil(count);
-    records.iter().all(|record| {
-        let JournalEntry::HistoryMutated(change) = &record.entry else {
-            return false;
-        };
-        if change.mutation != HistoryMutationKind::Append
-            || change.new_revision != record.session_seq
-        {
+    let limit = SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES;
+    let mut threshold = limit.div_ceil(count);
+    if bytes < threshold {
+        if earlier.is_empty() || count == 1 {
             return false;
         }
-        let mut remaining = threshold;
-        for message in &change.messages {
-            let [part] = message.parts.as_slice() else {
-                return false;
-            };
-            let ContentPart::Text { text } = &part.payload else {
-                return false;
-            };
-            remaining = remaining.saturating_sub(text.len());
-        }
-        remaining == 0
-    })
+        threshold = (limit - bytes).div_ceil(count - 1);
+    }
+    earlier
+        .iter()
+        .all(|record| text_bytes(record).is_some_and(|size| size >= threshold))
 }
 
 fn preview_history_hint(records: &[JournalRecord]) -> (usize, u64) {
@@ -373,6 +382,7 @@ mod tests {
                     revision: seq,
                     transcript: vec![],
                     cursor: None,
+                    archived_rows: 0,
                 },
             ))
         };
@@ -399,6 +409,27 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn a_short_final_append_does_not_hide_an_oversized_import() {
+        let n = 8192;
+        let min = (SESSION_STORAGE_MAX_DISPLAY_STATE_BYTES - 24).div_ceil(n as usize - 1);
+        assert!(prefer_record_pages(&[batch(n - 1, min), batch(n, 24)]));
+        assert!(!prefer_record_pages(&[batch(n - 1, min - 1), batch(n, 24)]));
+        assert!(!prefer_record_pages(&[batch(n, 24)]));
+        assert!(!prefer_record_pages(&[batch(1, 24)]));
+        assert!(!prefer_record_pages(&[
+            batch(n - 2, min),
+            batch(n - 1, 24),
+            batch(n, 24),
+        ]));
+        let mut last = batch(n, 24);
+        let JournalEntry::HistoryMutated(change) = &mut last.entry else {
+            unreachable!()
+        };
+        change.mutation = HistoryMutationKind::Replace;
+        assert!(!prefer_record_pages(&[batch(n - 1, min), last]));
     }
 
     #[test]

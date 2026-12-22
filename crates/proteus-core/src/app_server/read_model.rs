@@ -20,6 +20,7 @@ pub(super) struct CompletedTranscript {
     pub messages: Vec<AppTranscriptMessage>,
     pub cursor: Option<AppTranscriptCursor>,
     pub provisional: bool,
+    pub(super) archived_rows: usize,
     // The catalogue preview belongs to this same source-checked display view.
     // Keep it only when the resident rows omit its archived prefix.
     pub(super) paged_catalog_preview: Option<Box<str>>,
@@ -37,6 +38,7 @@ impl CompletedTranscript {
         Self {
             messages: view.transcript,
             cursor: view.cursor,
+            archived_rows: view.archived_rows,
             provisional,
             paged_catalog_preview,
         }
@@ -56,6 +58,7 @@ impl From<Vec<AppTranscriptMessage>> for CompletedTranscript {
             messages,
             cursor: None,
             provisional: false,
+            archived_rows: 0,
             paged_catalog_preview: None,
         }
     }
@@ -90,6 +93,7 @@ mod catalog_preview_tests {
                     ),
                     revision: 1,
                     transcript: Vec::new(),
+                    archived_rows: 0,
                     cursor,
                 },
                 provisional,
@@ -378,6 +382,12 @@ pub(super) fn refresh_in_background(
     let Some(baseline) = server.events.completed_history_identity() else {
         return;
     };
+    let window = crate::core::session_read_cache::TranscriptWindow::startup(
+        baseline
+            .upgrade()
+            .filter(|h| h.provisional)
+            .map_or(0, |h| h.messages.len()),
+    );
     let owner = std::sync::Arc::downgrade(&server.inner);
     let runtime = server.runtime.clone();
     let stop = server.profile_stop.clone();
@@ -426,6 +436,7 @@ pub(super) fn refresh_in_background(
                             read,
                             cfg!(unix),
                             true,
+                            window,
                             super::journal_transcript_for_startup,
                         );
                         if large {

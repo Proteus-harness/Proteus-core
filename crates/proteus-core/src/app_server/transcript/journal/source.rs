@@ -480,28 +480,40 @@ fn collect_text_appends(
 
 /// Display only. The bounded storage tail does not establish a history cursor.
 pub(crate) fn journal_transcript_preview(records: Vec<JournalRecord>) -> Vec<AppTranscriptMessage> {
-    const LIMIT: usize = 50;
+    use crate::core::session_read_cache::TranscriptWindow;
+    use proteus_contracts::app_protocol::{HISTORY_PAGE_ROWS, MAX_HISTORY_PAGE_ROWS};
+
+    // Reuse an extra page already returned by ReadDisplayTail. No new read,
+    // and no guessed cursor: verification still replaces this entire window.
+    let bounded = |rows: Vec<AppTranscriptMessage>| {
+        let window = TranscriptWindow::startup(MAX_HISTORY_PAGE_ROWS);
+        let mut range = window.range(rows.len()).expect("suffix is always in range");
+        window.bound_live_tail(&rows, &mut range);
+        if range.start == 0 && rows.capacity() <= MAX_HISTORY_PAGE_ROWS {
+            return rows;
+        }
+        let mut tail = Vec::with_capacity(range.len());
+        tail.extend(rows.into_iter().skip(range.start));
+        tail
+    };
     // A pure text append can only add rows. No later tool, reasoning,
     // citation or reset can change an earlier row. Check the whole shape
     // before consuming anything: mixed tails still need the full replay.
     // For small batches the extra queue can cost more than the rows it saves.
     if records.iter().any(|record| {
-        matches!(&record.entry, JournalEntry::HistoryMutated(m) if m.messages.len() >= 2 * LIMIT)
+        matches!(&record.entry, JournalEntry::HistoryMutated(m) if m.messages.len() >= 2 * HISTORY_PAGE_ROWS)
     }) && records.iter().all(|record| text_append_len(record).is_some()) {
         let mut appends = TextAppends::new(records.len() > 1);
         let mut tail = std::collections::VecDeque::new();
         for record in records {
             appends.append(record, |row| {
-                if tail.len() == LIMIT {
+                if tail.len() == MAX_HISTORY_PAGE_ROWS {
                     tail.pop_front();
                 }
                 tail.push_back(row);
             });
         }
-        return tail
-            .into_iter()
-            .map(CompactTextRow::into_full)
-            .collect();
+        return bounded(tail.into_iter().map(CompactTextRow::into_full).collect());
     }
     // ReadDisplayTail already checked record kinds and sequence. Unlike a
     // streamed journal, this bounded tail is resident: borrow it for dates
@@ -511,11 +523,7 @@ pub(crate) fn journal_transcript_preview(records: Vec<JournalRecord>) -> Vec<App
     for mut record in records.into_iter().skip(start) {
         replay.render_final_record(&mut record, None);
     }
-    let rows = replay.finish();
-    let mut tail = Vec::with_capacity(rows.len().min(LIMIT));
-    let skip = rows.len().saturating_sub(LIMIT);
-    tail.extend(rows.into_iter().skip(skip));
-    tail
+    bounded(replay.finish())
 }
 
 #[cfg(test)]
@@ -570,17 +578,32 @@ mod tests {
     }
 
     #[test]
-    fn preview_moves_owned_text_but_retains_only_the_last_fifty_rows() {
-        let mut messages: Vec<_> = (0..50)
+    fn preview_moves_owned_text_but_retains_only_a_bounded_window() {
+        let mut messages: Vec<_> = (0..100)
             .map(|n| CanonicalMessage::text(MessageRole::User, n.to_string()))
             .collect();
         let payload = "x".repeat(4_096);
         let original = payload.as_ptr();
         messages.push(CanonicalMessage::text(MessageRole::Assistant, payload));
         let rows = journal_transcript_preview(vec![history(HistoryMutationKind::Append, messages)]);
-        assert_eq!(rows.len(), 50);
+        assert_eq!(rows.len(), 100);
         assert_eq!(rows[0].text, "1");
-        assert_eq!(rows[49].text.as_ptr(), original);
+        assert_eq!(rows[99].text.as_ptr(), original);
+    }
+
+    #[test]
+    fn preview_caps_bytes_including_escaped_text_and_never_skips_a_row() {
+        let messages = [
+            "old".to_owned(),
+            "\\".repeat(2 * 1024 * 1024),
+            "latest".to_owned(),
+        ]
+        .into_iter()
+        .map(|text| CanonicalMessage::text(MessageRole::User, text))
+        .collect();
+        let rows = journal_transcript_preview(vec![history(HistoryMutationKind::Append, messages)]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "latest");
     }
 
     #[test]
@@ -600,11 +623,11 @@ mod tests {
         second.session_seq = 2;
         second.timestamp_ms = 1;
         let rows = journal_transcript_preview(vec![first, second]);
-        assert_eq!(rows.len(), 50);
-        assert_eq!(rows[0].text, "61");
-        assert_eq!(rows[48].text, "109");
-        assert_eq!(rows[49].text, "last");
-        assert_eq!(rows[49].timestamp_ms, Some(42));
+        assert_eq!(rows.len(), 100);
+        assert_eq!(rows[0].text, "11");
+        assert_eq!(rows[98].text, "109");
+        assert_eq!(rows[99].text, "last");
+        assert_eq!(rows[99].timestamp_ms, Some(42));
     }
 
     #[test]

@@ -940,6 +940,7 @@ pub(super) fn save_owned_view(
         revision: conversation.revision,
         transcript,
         cursor: None,
+        archived_rows: 0,
     };
     (view, saved)
 }

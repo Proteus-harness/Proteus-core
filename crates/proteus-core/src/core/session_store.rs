@@ -42,6 +42,16 @@ pub(crate) mod read_cache {
     }
 
     impl TranscriptWindow {
+        /// The preview is never a source of verified rows. Keep its width so
+        /// the reader does not lose the upper half when verification finishes.
+        pub(crate) fn startup(preview_rows: usize) -> Self {
+            Self {
+                before: None,
+                rows: preview_rows.clamp(HISTORY_PAGE_ROWS, MAX_HISTORY_PAGE_ROWS),
+                bounded: true,
+            }
+        }
+
         pub(crate) fn bounded(mut self) -> Self {
             self.bounded = true;
             self

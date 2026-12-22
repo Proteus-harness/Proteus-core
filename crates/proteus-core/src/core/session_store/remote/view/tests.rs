@@ -421,6 +421,9 @@ fn cache_pages_have_a_byte_budget_and_tool_index_repairs_without_journal_scan() 
     );
     let tail = store.saved_transcript_page(None, None).unwrap();
     assert_eq!((tail.start, tail.messages.len(), tail.total), (3, 1, 4));
+    let view = store.cached_startup_view().unwrap().1;
+    assert_eq!(view.archived_rows, tail.messages.len());
+    assert_eq!(view.cursor.unwrap().before + view.archived_rows, tail.total);
     let archive = store
         .saved_transcript_page(Some(tail.start), Some(&tail.revision))
         .unwrap();
@@ -907,7 +910,7 @@ fn startup_receipt_reuses_only_persisted_named_tail_at_that_exact_source() {
 
     let read = RemoteValidatedRead::open_for_display(store.clone()).unwrap();
     let (startup, receipt) = store
-        .project_startup_view_with_receipt(read, true, true, |snapshot, usage, _| {
+        .project_startup_view_with_receipt(read, true, true, None.into(), |snapshot, usage, _| {
             full(snapshot, usage).map(DisplayRows::Full)
         })
         .unwrap();
@@ -1000,7 +1003,7 @@ fn startup_receipt_is_absent_if_publishing_head_failed() {
     backend.0.lock().unwrap().fail_head = true;
     let read = RemoteValidatedRead::open_for_display(store.clone()).unwrap();
     let (_, receipt) = store
-        .project_startup_view_with_receipt(read, true, true, |snapshot, usage, _| {
+        .project_startup_view_with_receipt(read, true, true, None.into(), |snapshot, usage, _| {
             full(snapshot, usage).map(DisplayRows::Full)
         })
         .unwrap();

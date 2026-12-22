@@ -15,19 +15,38 @@ use tokio::{
 // Readers of other sessions keep the ordinary synchronous publication path.
 static SLOT: Semaphore = Semaphore::const_new(1);
 
+pub(super) struct Reservation {
+    permit: SemaphorePermit<'static>,
+    revision: String,
+    staged: Option<Staged>,
+}
+
 pub(super) fn admit(
     rows: &DisplayRows,
     source: &RemoteCacheSource,
-) -> Option<(Handle, SemaphorePermit<'static>, String)> {
-    if rows.len() < 4_096 {
+) -> Option<(Handle, Reservation)> {
+    let runtime = Handle::try_current().ok()?;
+    // A few hundred command results can cost more to publish than thousands
+    // of short messages. Defer these only when disk staging actually succeeded.
+    let many = rows.len() >= 4_096;
+    let large = Staged::exceeds_budget(rows);
+    if !many && !large {
         return None;
     }
-    let (permit, revision) = reserve(source)?;
-    Some((Handle::try_current().ok()?, permit, revision))
+    let reservation = reserve(rows, source, large)?;
+    (many || reservation.staged.is_some()).then_some((runtime, reservation))
 }
 
-pub(super) fn reserve(source: &RemoteCacheSource) -> Option<(SemaphorePermit<'static>, String)> {
-    Some((SLOT.try_acquire().ok()?, source.revision()?))
+pub(super) fn pin(rows: &DisplayRows, source: &RemoteCacheSource) -> Option<Reservation> {
+    reserve(rows, source, Staged::exceeds_budget(rows))
+}
+
+fn reserve(rows: &DisplayRows, source: &RemoteCacheSource, large: bool) -> Option<Reservation> {
+    Some(Reservation {
+        permit: SLOT.try_acquire().ok()?,
+        revision: source.revision()?,
+        staged: if large { Staged::write(rows) } else { None },
+    })
 }
 
 pub(in super::super) struct PublishingTranscript {
@@ -54,15 +73,14 @@ impl PendingRows {
 
 impl PublishingTranscript {
     pub(super) fn new(
-        revision: String,
+        reservation: Reservation,
         rows: DisplayRows,
         context_summary: AppContextHistorySummary,
         usage: SessionUsageSnapshot,
-        permit: SemaphorePermit<'static>,
     ) -> Self {
         // A send may displace HEAD while the background upload is still in
         // flight. The original cursor then lives until the reader closes.
-        let rows = if let Some(stage) = Staged::large(&rows) {
+        let rows = if let Some(stage) = reservation.staged {
             drop(rows);
             crate::release_unused_allocator_pages();
             PendingRows::Staged(stage)
@@ -70,11 +88,11 @@ impl PublishingTranscript {
             PendingRows::Memory(rows)
         };
         Self {
-            revision,
+            revision: reservation.revision,
             rows,
             context_summary,
             usage: Arc::new(usage),
-            _permit: permit,
+            _permit: reservation.permit,
         }
     }
 

@@ -116,9 +116,6 @@ fn command_response(id: Option<String>, result: Result<Option<serde_json::Value>
     }
 }
 
-// Completed transcript pages retain this many rows of the named archive.
-const ARCHIVED_TRANSCRIPT_TAIL: usize = 50;
-
 impl AppServerHandle {
     pub(crate) fn storage_service(&self) -> Result<StorageService> {
         self.storage
@@ -409,7 +406,8 @@ impl AppServerHandle {
         if let Some((store, revision)) = self.archived_source(&parts.history)? {
             // A named archive covers the completed page. Keep only the live
             // tail so a concurrent refresh can release the old page during I/O.
-            let tail = parts.into_rows_after(ARCHIVED_TRANSCRIPT_TAIL);
+            let overlap = parts.history.archived_rows;
+            let tail = parts.into_rows_after(overlap);
             return tokio::task::spawn_blocking(move || stored(&store, Some(&revision), tail))
                 .await?;
         }

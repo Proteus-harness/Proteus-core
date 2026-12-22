@@ -253,7 +253,10 @@ async fn cold_scroll_recovers_during_a_live_turn_without_replaying_its_input() {
             .map(|n| CanonicalMessage::text(MessageRole::User, format!("archived {n}")))
             .collect();
         let (server, resume) = paused_startup(root.path(), cwd.path(), step, &messages).await;
-        assert!(server.events.session_snapshot().unwrap().history.is_none());
+        let preview = server.events.session_snapshot().unwrap();
+        assert!(preview.history.is_none());
+        assert_eq!(preview.transcript.len(), 100);
+        assert_eq!(preview.transcript[0].text, "archived 25");
         if earlier_turn {
             bounded(start(&server, "previous", "short turn").await)
                 .await
@@ -279,7 +282,8 @@ async fn cold_scroll_recovers_during_a_live_turn_without_replaying_its_input() {
             .history
             .expect("live snapshot must expose older pages");
         assert_eq!(snapshot.execution.active.unwrap().run_id, "live");
-        assert_eq!(cursor.before, 75);
+        assert_eq!(cursor.before, 25);
+        assert_eq!(snapshot.transcript[0].text, preview.transcript[0].text);
         let store = server.runtime.session_store().unwrap().clone();
         let mut rows = tokio::task::spawn_blocking(move || {
             let page = super::super::super::read_model::transcript_page(
@@ -300,6 +304,19 @@ async fn cold_scroll_recovers_during_a_live_turn_without_replaying_its_input() {
             expected.extend(["short turn".to_owned(), "completed".to_owned()]);
         }
         expected.push("wait until canceled".to_owned());
+        if !earlier_turn {
+            // Exactly the resident archive page is already in the named revision.
+            // Preserve the live input, without counting or copying the page twice.
+            assert_eq!(
+                bounded(server.transcript_summary()).await.unwrap().0,
+                expected.len()
+            );
+            let full = bounded(server.transcript()).await.unwrap();
+            assert_eq!(
+                full.iter().map(|row| &row.text).collect::<Vec<_>>(),
+                expected.iter().collect::<Vec<_>>()
+            );
+        }
         assert_eq!(
             rows.iter().map(|row| &row.text).collect::<Vec<_>>(),
             expected.iter().collect::<Vec<_>>()
@@ -408,9 +425,9 @@ async fn blocked_warm_display_read_allows_execution_cancel_and_retains_the_queue
     let snapshot = server.events.session_snapshot().unwrap();
     #[cfg(unix)]
     {
-        assert_eq!(snapshot.history.unwrap().before, 75);
-        assert_eq!(snapshot.transcript.len(), 53);
-        assert_eq!(snapshot.transcript[49].text, "archived 124");
+        assert_eq!(snapshot.history.unwrap().before, 25);
+        assert_eq!(snapshot.transcript.len(), 103);
+        assert_eq!(snapshot.transcript[99].text, "archived 124");
     }
     assert_eq!(
         snapshot

@@ -57,6 +57,9 @@ pub(crate) struct SessionReadView {
     pub revision: u64,
     pub transcript: Transcript,
     pub cursor: Option<AppTranscriptCursor>,
+    /// Number of leading rows also present in the named revision. A suffix
+    /// appended after a failed cache write is not part of that revision.
+    pub archived_rows: usize,
 }
 
 impl SessionReadView {
@@ -64,6 +67,11 @@ impl SessionReadView {
         Self {
             summary,
             revision,
+            archived_rows: if page.start > 0 {
+                page.messages.len()
+            } else {
+                0
+            },
             transcript: page.messages,
             cursor: Some(AppTranscriptCursor {
                 revision: page.revision,
@@ -141,6 +149,7 @@ impl RemoteSessionStore {
             revision,
             transcript,
             cursor: None,
+            archived_rows: 0,
         })
     }
 
@@ -166,7 +175,7 @@ impl RemoteSessionStore {
             &mut dyn FnMut(usize, &mut CompactTextRow),
         ) -> Result<DisplayRows>,
     ) -> Result<SessionReadView> {
-        self.project_startup_view_with_receipt(read, paged, defer_publication, render)
+        self.project_startup_view_with_receipt(read, paged, defer_publication, None.into(), render)
             .map(|(view, _)| view)
     }
 
@@ -175,6 +184,7 @@ impl RemoteSessionStore {
         read: RemoteValidatedRead,
         paged: bool,
         defer_publication: bool,
+        window: crate::core::session_read_cache::TranscriptWindow,
         render: impl FnOnce(
             &mut RemoteJournalSnapshot,
             &[ModelRequestUsage],
@@ -235,16 +245,15 @@ impl RemoteSessionStore {
         };
         if paged
             && defer_publication
-            && let Some((runtime, permit, revision_key)) = publishing::admit(&transcript, &source)
+            && let Some((runtime, reservation)) = publishing::admit(&transcript, &source)
         {
             let pending = std::sync::Arc::new(PublishingTranscript::new(
-                revision_key,
+                reservation,
                 transcript,
                 projection.context_summary.clone(),
                 usage,
-                permit,
             ));
-            let page = pending.page(None.into()).map_err(anyhow::Error::msg)?;
+            let page = pending.page(window).map_err(anyhow::Error::msg)?;
             *self.handles.publishing.lock().unwrap() = Some(pending.clone());
             let store = self.clone();
             runtime.spawn_blocking(move || {
@@ -286,16 +295,15 @@ impl RemoteSessionStore {
             && defer_publication
             && self.has_live_display_writer()
             && transcript.len() > proteus_contracts::app_protocol::HISTORY_PAGE_ROWS
-            && let Some((permit, key)) = publishing::reserve(&source)
+            && let Some(reservation) = publishing::pin(&transcript, &source)
         {
             let pending = std::sync::Arc::new(PublishingTranscript::new(
-                key,
+                reservation,
                 transcript,
                 context_summary,
                 usage,
-                permit,
             ));
-            let page = pending.page(None.into()).map_err(anyhow::Error::msg)?;
+            let page = pending.page(window).map_err(anyhow::Error::msg)?;
             *self.handles.publishing.lock().unwrap() = Some(pending);
             return Ok((SessionReadView::from_page(summary, revision, page), None));
         }
@@ -308,9 +316,11 @@ impl RemoteSessionStore {
         let page = if paged {
             // Keep the complete rendered transcript until the named page is
             // actually available, even when publishing the cache failed.
-            source
-                .revision()
-                .and_then(|revision| self.saved_transcript_page(None, Some(&revision)))
+            source.revision().and_then(|revision| {
+                self.read_saved_transcript_page(window, Some(&revision))
+                    .ok()
+                    .flatten()
+            })
         } else {
             None
         };
@@ -325,6 +335,7 @@ impl RemoteSessionStore {
                     revision,
                     transcript: transcript.into_full(),
                     cursor: None,
+                    archived_rows: 0,
                 },
                 None,
             ),
@@ -526,6 +537,7 @@ impl RemoteSessionStore {
         source.display_is_current(self).then_some(summary)
     }
 
+    #[cfg(test)]
     pub(crate) fn saved_transcript_page(
         &self,
         before: Option<usize>,

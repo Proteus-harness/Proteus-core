@@ -37,10 +37,19 @@ impl SessionStorage for PausedCache {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn immediate_scroll_and_pinned_history_survive_publication_or_concurrent_append() {
     use crate::core::PreparedSession;
-    for (advance, heavy) in [(false, false), (true, false), (false, true), (true, true)] {
+    // The short, byte-heavy transcript must be pageable before the cache
+    // writer unblocks too, including after a concurrent journal advance.
+    for (advance, heavy, count) in [
+        (false, false, 4097),
+        (true, false, 4097),
+        (false, true, 4097),
+        (true, true, 4097),
+        (false, true, 101),
+        (true, true, 101),
+    ] {
         let (backend, original) = Backend::store();
-        backend.append(2048);
-        backend.append(2049);
+        backend.append(count / 2);
+        backend.append(count - count / 2);
         if heavy {
             let mut state = backend.0.lock().unwrap();
             for record in &mut state.records {
@@ -67,7 +76,7 @@ async fn immediate_scroll_and_pinned_history_survive_publication_or_concurrent_a
         let (live, view, _) = prepared.into_display_view(full).unwrap();
         let cursor = view.cursor.unwrap();
         assert_eq!(view.transcript.len(), if heavy { 1 } else { 50 });
-        assert_eq!(cursor.before, if heavy { 4096 } else { 4047 });
+        assert_eq!(cursor.before, count - view.transcript.len());
         writing.recv_timeout(Duration::from_secs(15)).unwrap();
 
         let reader = RemoteSessionStore::open(service, path).unwrap();
@@ -82,14 +91,14 @@ async fn immediate_scroll_and_pinned_history_survive_publication_or_concurrent_a
             heavy
         );
         let pending_turns = reader.saved_transcript_turns(&cursor.revision).unwrap();
-        assert_eq!(pending_turns.user_rows.len(), 4097);
+        assert_eq!(pending_turns.user_rows.len(), count);
         if advance {
             backend.append(1);
         }
         assert_eq!(reader.saved_transcript_page(None, None).is_some(), !advance);
         assert_eq!(
             reader.fresh_context_summary().map(|s| s.messages),
-            (!advance).then_some(4097)
+            (!advance).then_some(count)
         );
         assert_eq!(
             reader.with_cached_usage(false, |usage, revision| usage.and(revision)),
