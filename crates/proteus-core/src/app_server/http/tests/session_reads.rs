@@ -286,10 +286,7 @@ async fn assert_streamed_resume_history(cache: ResumeCache) {
         1,
         "cold canonical resume must reuse the gated Open"
     );
-    let live = state
-        .server_for_session_dir(&dir)
-        .await
-        .unwrap();
+    let live = state.server_for_session_dir(&dir).await.unwrap();
     assert_eq!(live.session_id(), session_id);
     let rows = live.transcript().await.unwrap();
     assert_eq!(rows.len(), total);
@@ -448,9 +445,10 @@ async fn paged_snapshot_full_history_and_revision_checked_pages_agree() {
                     "{damage}: active history summary"
                 );
             } else {
-                let recovered = super::super::sessions::history_page_json(&state, Some(&query), false)
-                    .await
-                    .unwrap();
+                let recovered =
+                    super::super::sessions::history_page_json(&state, Some(&query), false)
+                        .await
+                        .unwrap();
                 assert_eq!(recovered.revision, cursor.revision, "{damage}");
                 assert_eq!((recovered.start, recovered.total), (21, 121), "{damage}");
                 assert_eq!(
@@ -845,6 +843,18 @@ async fn route_context_can_read_requested_cold_session_without_changing_live_reg
     .expect("compact context response");
     assert_eq!(usage.status(), StatusCode::OK);
     let usage: Value = serde_json::from_slice(&response_bytes(usage).await).unwrap();
+    assert!(usage.get("projection_revision").is_none());
+    let projection = route_request(
+        state.clone(),
+        authed_get_request(&format!(
+            "/context?session_dir={}&view=projection",
+            saved_store.session_dir().display()
+        )),
+    )
+    .await
+    .unwrap();
+    assert_eq!(projection.status(), StatusCode::OK);
+    assert_eq!(response_bytes(projection).await.as_ref(), b"null");
     assert_eq!(usage["latest_usage"]["estimated_input_tokens"], 42);
     assert_eq!(usage["latest_usage"]["max_input_tokens"], 1000);
     #[cfg(unix)]
@@ -968,9 +978,7 @@ async fn full_page_and_conversation_share_one_cold_repair() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use crate::{
-        contracts::{
-            SessionStorage, SessionStorageRequest as Req, SessionStorageResponse as Res,
-        },
+        contracts::{SessionStorage, SessionStorageRequest as Req, SessionStorageResponse as Res},
         core::{SessionStore, StorageService, session_read_cache::SourceFingerprint},
         domain::{new_session_id, new_thread_id},
         model_standard::{CanonicalMessage, MessageRole},
@@ -997,7 +1005,8 @@ async fn full_page_and_conversation_share_one_cold_repair() {
         }
 
         fn execute_blocking(&self, request: Req) -> anyhow::Result<Res> {
-            let head = matches!(&request, Req::ReadCache { key, .. } if key == "display-view-v2-head");
+            let head =
+                matches!(&request, Req::ReadCache { key, .. } if key == "display-view-v2-head");
             if matches!(&request, Req::OpenDisplaySnapshot { .. }) {
                 self.builds.fetch_add(1, Ordering::SeqCst);
             }
@@ -1012,15 +1021,22 @@ async fn full_page_and_conversation_share_one_cold_repair() {
     let (mut state, _server, root) = test_state().await;
     let storage = state.storage_service().unwrap();
     assert!(storage.supports_display_projection());
-    let seed = SessionStore::new(storage.clone(), root.path(), root.path(), new_session_id()).unwrap();
+    let seed =
+        SessionStore::new(storage.clone(), root.path(), root.path(), new_session_id()).unwrap();
     seed.append_history(
         new_thread_id(),
         None,
-        &[CanonicalMessage::text(MessageRole::User, "shared cold repair")],
+        &[CanonicalMessage::text(
+            MessageRole::User,
+            "shared cold repair",
+        )],
     )
     .await
     .unwrap();
-    let revision = SourceFingerprint::try_read(&seed).unwrap().revision().unwrap();
+    let revision = SourceFingerprint::try_read(&seed)
+        .unwrap()
+        .revision()
+        .unwrap();
     let before = std::fs::read(seed.journal_path()).unwrap();
     let (misses, mut seen) = tokio::sync::mpsc::unbounded_channel();
     let builds = Arc::new(AtomicUsize::new(0));
@@ -1033,12 +1049,15 @@ async fn full_page_and_conversation_share_one_cold_repair() {
     let same_generation = SessionStore::open(tracked, seed.session_dir().to_owned()).unwrap();
     let first = same_generation.lock_display_repair().await;
     let paths = ["/history", "/history", "/history/page", "/conversation"];
-    let calls: Vec<_> = paths.iter().map(|path| {
-        let state = state.clone();
-        let uri = format!("{path}?session_dir={}", seed.session_dir().display());
-        let req = authed_get_request(&uri);
-        tokio::spawn(async move { route_request(state, req).await.unwrap() })
-    }).collect();
+    let calls: Vec<_> = paths
+        .iter()
+        .map(|path| {
+            let state = state.clone();
+            let uri = format!("{path}?session_dir={}", seed.session_dir().display());
+            let req = authed_get_request(&uri);
+            tokio::spawn(async move { route_request(state, req).await.unwrap() })
+        })
+        .collect();
     tokio::time::timeout(Duration::from_secs(5), async {
         for _ in 0..calls.len() {
             seen.recv().await.unwrap();
@@ -1074,7 +1093,11 @@ async fn full_page_and_conversation_share_one_cold_repair() {
             "/conversation" => {
                 let raw: Value = serde_json::from_slice(&bytes).unwrap();
                 assert!(raw.is_object());
-                assert!(std::str::from_utf8(&bytes).unwrap().contains("shared cold repair"));
+                assert!(
+                    std::str::from_utf8(&bytes)
+                        .unwrap()
+                        .contains("shared cold repair")
+                );
             }
             _ => unreachable!(),
         }

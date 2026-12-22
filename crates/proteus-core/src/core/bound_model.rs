@@ -46,6 +46,7 @@ pub struct ModelExecutionBinding {
     conversation: Option<Arc<dyn crate::contracts::ConversationReader>>,
     recorder: Arc<dyn ExecutionRecorder>,
     turn: Option<ModelTurnAttribution>,
+    pub(super) visibility: Option<super::projection::Visibility>,
     tool_recorder: Arc<dyn crate::contracts::ToolExecutionRecorder>,
     terminal_registry: Option<Arc<dyn crate::contracts::ToolTerminalHost>>,
 }
@@ -70,6 +71,7 @@ impl ModelExecutionBinding {
             conversation: None,
             recorder,
             turn: None,
+            visibility: None,
             tool_recorder: Arc::new(crate::contracts::NoopToolExecutionRecorder),
             terminal_registry: None,
         }
@@ -266,6 +268,20 @@ impl BoundModel {
         request: CanonicalModelRequest,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<RecordedModelStream> {
+        let visible = self.binding.visibility.as_ref().filter(|_| {
+            current_model_call_origin() == crate::contracts::ModelCallOrigin::Direct
+                && request.operation == ModelOperation::Complete
+        });
+        let before = visible.and_then(|_| {
+            if self
+                .hooks
+                .is_active_for(crate::contracts::HookEventKind::BeforeModel)
+            {
+                super::projection::Candidates::capture(&request.messages)
+            } else {
+                None
+            }
+        });
         let input_rows = request.messages.len();
         let request = self.apply_before_model(request).await?;
         // The hook input (including its serialized history) has been dropped.
@@ -299,7 +315,12 @@ impl BoundModel {
             },
             // Keep invoking the adapter inside the polled branch, not while
             // constructing select futures before checking cancellation.
-            result = async { self.adapter.stream(request).await } => result,
+            result = async {
+                if let Some(view) = visible {
+                    view.publish(before, &request.messages);
+                }
+                self.adapter.stream(request).await
+            } => result,
         };
         let stream = match initial_stream {
             Ok(stream) => stream,

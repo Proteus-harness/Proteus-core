@@ -22,6 +22,7 @@ mod model_context;
 mod model_service;
 mod module_catalog;
 mod permission_mode;
+pub(crate) mod projection;
 mod prompt_replay;
 mod provider_hosted_tools;
 mod registry;

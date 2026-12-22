@@ -200,6 +200,7 @@ struct SessionState {
     // The writer's immutable display boundary before the first admitted turn.
     initial_display: std::sync::OnceLock<Option<String>>,
     steering: Arc<SessionSteering>,
+    visibility: super::projection::Visibility,
 }
 
 impl SessionState {
@@ -231,6 +232,7 @@ impl SessionState {
             deferred_resume_validation: Mutex::new(false),
             initial_display: Default::default(),
             steering: Arc::new(SessionSteering::default()),
+            visibility: Default::default(),
         }
     }
 }
@@ -466,6 +468,7 @@ impl AgentRuntime {
                     }
                 }
                 session.steering.abort().await;
+                session.visibility.publish(None, &[]);
                 *session.history.lock().await = Arc::default();
                 session.pages.rotate();
                 *session.history_turn.lock().await = None;
@@ -476,6 +479,10 @@ impl AgentRuntime {
             session.release_history().await;
             result
         }).await.map_err(|error| anyhow::anyhow!("clear history task failed: {error}"))?
+    }
+
+    pub(crate) fn excluded_context(&self) -> Arc<super::projection::Excluded> {
+        self.session.visibility.snapshot()
     }
 
     pub async fn history_len(&self) -> usize {

@@ -775,10 +775,21 @@ provider-side reuse или creation prompt-prefix/cache entries, а не лок�
 для cold session она восстанавливается из durable event log, а если usage events
 нет - деградирует до оценки по history/event log без provider-only полей.
 
-`GET /context?session_dir=<path>&view=usage` возвращает только объект с полем
+`GET /context?session_dir=<path>&view=usage` возвращает объект с полем
 `latest_usage` для индикатора окна контекста. Он использует ту же телеметрию,
 что и полная карта, без чтения и суммирования истории разговора. Поле равно
 `null`, если замеров ещё нет или сессия показывает предварительную историю.
+
+У открытой сессии `view=usage` также возвращает `projection_revision` (UUID).
+`GET /context?session_dir=<path>&view=projection&since=<uuid>` возвращает
+`{revision, messages, tools}` или `null` при совпадении необязательного `since`
+с текущей ревизией либо отсутствии открытой сессии. Это только подсказка для
+интерфейса: идентификаторы ответов и однозначных вызовов, которые были
+до `BeforeModel`, но не попали в последний прямой запрос `Complete`, переданный
+адаптеру. Успех запроса у провайдера и попадание в его кэш не подразумеваются.
+Вспомогательные вызовы и сжатие не заменяют снимок. Исходная ревизия нулевая;
+снимок не пишется в журнал и не участвует в подготовке следующего запроса.
+Свыше 32 768 строк или 512 КиБ идентификаторов вызовов списки остаются пустыми.
 
 `HistoryCompactionStarted`, `HistoryCompactionCompleted` и
 `HistoryCompactionFailed` испускаются вокруг host capability

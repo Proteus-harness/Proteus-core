@@ -58,7 +58,7 @@ impl AgentRuntime {
             }
             _ => None,
         };
-        let model_binding = ModelExecutionBinding::for_turn(
+        let mut model_binding = ModelExecutionBinding::for_turn(
             admission.scope().clone(),
             self.services.events.clone(),
             self.session.session_id,
@@ -70,6 +70,7 @@ impl AgentRuntime {
         .with_conversation(conversation.clone())
         .with_tool_recorder(tool_recorder.clone())
         .with_tool_terminal_registry(self.services.terminals.clone());
+        model_binding.visibility = Some(self.session.visibility.clone());
         let attribution = model_binding.attribution();
         let bound_context = registry.bind_context(&model_binding);
         let execution = registry.execution_context_for_model(

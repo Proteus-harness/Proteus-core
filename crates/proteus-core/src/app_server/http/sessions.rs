@@ -245,11 +245,23 @@ pub(super) async fn context_response(
     query: Option<&str>,
 ) -> Result<HttpResponse> {
     let usage_only = super::query::has_query_flag(query, "view=usage");
+    let projection_only = super::query::has_query_flag(query, "view=projection");
     let (session_dir, opened) = resolve_read(state, query).await?;
     if let Some(server) = state.server_for_session_dir(&session_dir).await {
+        if projection_only {
+            let known = super::query::addressed_param(query, "since", |id| {
+                Ok(uuid::Uuid::parse_str(&id)?)
+            })?;
+            let snapshot = server.runtime.excluded_context();
+            return Ok(json_response(
+                StatusCode::OK,
+                &(known != Some(snapshot.revision)).then_some(&*snapshot),
+            ));
+        }
         if usage_only {
             return Ok(context_usage_response(
                 server.context_usage_snapshot().await?,
+                Some(server.runtime.excluded_context().revision),
             ));
         }
         let activity = server.current_session_activity().await;
@@ -259,6 +271,10 @@ pub(super) async fn context_response(
         ));
     }
 
+    if projection_only {
+        // Absence is not a request to reconstruct the model input from a log.
+        return Ok(json_response(StatusCode::OK, &serde_json::Value::Null));
+    }
     let event_log_config_path = state.launch.config.event_log.path.clone();
     let config_path = state.launch.config_path.clone();
     let storage = state.storage_service()?;
@@ -276,7 +292,7 @@ pub(super) async fn context_response(
         })
         .await
         .map_err(|error| anyhow!("cold context usage task failed: {error}"))??;
-        return Ok(context_usage_response(usage));
+        return Ok(context_usage_response(usage, None));
     }
     let resolved = opened.as_ref().map(|_| session_dir.clone());
     let snapshot = tokio::task::spawn_blocking(move || {
@@ -294,12 +310,23 @@ pub(super) async fn context_response(
     Ok(json_response(StatusCode::OK, &snapshot))
 }
 
-fn context_usage_response(latest_usage: Option<AppContextUsageSnapshot>) -> HttpResponse {
+fn context_usage_response(
+    latest_usage: Option<AppContextUsageSnapshot>,
+    projection_revision: Option<uuid::Uuid>,
+) -> HttpResponse {
     #[derive(serde::Serialize)]
     struct Usage {
         latest_usage: Option<AppContextUsageSnapshot>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        projection_revision: Option<uuid::Uuid>,
     }
-    json_response(StatusCode::OK, &Usage { latest_usage })
+    json_response(
+        StatusCode::OK,
+        &Usage {
+            latest_usage,
+            projection_revision,
+        },
+    )
 }
 
 /// Probe without a lock. Only misses queue for repair, and each caller must
