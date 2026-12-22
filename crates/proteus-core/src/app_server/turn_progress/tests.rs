@@ -104,6 +104,21 @@ fn compaction_progress_only_shows_changes_in_the_active_root_turn() {
     assert_eq!(rows[0].role, "system");
     assert_eq!(rows[0].text, "Контекст сжат");
     assert_eq!(rows[0].timestamp_ms, Some(6));
+    let mut explicit = crate::domain::HistoryCompactionReport::unchanged(4, None);
+    explicit.changed = true;
+    explicit.metadata = serde_json::json!({"checkpoint":"opaque"});
+    explicit.summary = Some("Сводка\n  • готово".into());
+    progress.apply(&envelope(
+        root,
+        Some(turn),
+        7,
+        Event::HistoryCompactionCompleted { report: explicit },
+    ));
+    let rows = progress.snapshot();
+    assert_eq!(
+        rows[1].text,
+        "Контекст автоматически сжат\nСводка\n  • готово"
+    );
 
     progress.apply(&start(next_turn, 7));
     progress.apply(&envelope(root, Some(turn), 8, report(true)));

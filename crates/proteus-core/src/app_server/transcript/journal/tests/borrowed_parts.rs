@@ -249,6 +249,7 @@ fn owned_compaction_keeps_the_visible_text_buffer_but_not_the_summary_row() {
     summary.parts[0].provenance = PartProvenance::Compactor;
     let mut report = crate::domain::HistoryCompactionReport::unchanged(2, Some("manual".into()));
     report.changed = true;
+    report.summary = Some("public report".into());
     let mut item = record(
         new_session_id(),
         None,
@@ -272,5 +273,5 @@ fn owned_compaction_keeps_the_visible_text_buffer_but_not_the_summary_row() {
     assert_eq!(rows[0].text.len(), 4_096);
     assert_eq!(rows[0].timestamp_ms, Some(1));
     assert_eq!(rows[1].role, "system");
-    assert_eq!(rows[1].text, "Контекст сжат");
+    assert_eq!(rows[1].text, "Контекст сжат\npublic report");
 }

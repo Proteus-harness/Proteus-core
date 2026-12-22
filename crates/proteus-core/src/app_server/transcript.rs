@@ -20,6 +20,21 @@ pub use proteus_contracts::app_protocol::{
     AppTranscriptMessage, AppTranscriptSubagent, AppTranscriptTool,
 };
 
+/// Keep the system caption on the first line for existing plain-text clients.
+/// Only explicit report text is displayable. A provider may have returned an
+/// opaque compaction item instead: never infer a summary from history/metadata.
+pub(super) fn compaction_row(
+    report: &crate::domain::HistoryCompactionReport,
+    timestamp_ms: i64,
+) -> Option<AppTranscriptMessage> {
+    let mut row = AppTranscriptMessage::compaction_notice(report, Some(timestamp_ms))?;
+    if let Some(summary) = report.summary.as_deref().filter(|s| !s.trim().is_empty()) {
+        row.text.push('\n');
+        row.text.push_str(summary);
+    }
+    Some(row)
+}
+
 pub(super) fn preview_rows(rows: &[AppTranscriptMessage]) -> impl Iterator<Item = (bool, &str)> {
     rows.iter()
         .map(|row| TranscriptRowRef::Full(row).preview_input())

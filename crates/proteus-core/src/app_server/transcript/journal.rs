@@ -659,9 +659,7 @@ impl TranscriptProjectionState {
         report: Option<&crate::domain::HistoryCompactionReport>,
         timestamp_ms: i64,
     ) {
-        if let Some(row) = report
-            .and_then(|report| AppTranscriptMessage::compaction_notice(report, Some(timestamp_ms)))
-        {
+        if let Some(row) = report.and_then(|report| super::compaction_row(report, timestamp_ms)) {
             self.transcript.push(row);
         }
     }

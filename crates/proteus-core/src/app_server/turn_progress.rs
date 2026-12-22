@@ -109,11 +109,10 @@ impl TurnProgress {
                     thread_id == envelope.thread_id && Some(turn_id) == envelope.turn_id
                 }) =>
             {
-                self.messages
-                    .extend(AppTranscriptMessage::compaction_notice(
-                        report,
-                        Some(envelope.timestamp_ms),
-                    ));
+                self.messages.extend(super::transcript::compaction_row(
+                    report,
+                    envelope.timestamp_ms,
+                ));
             }
             Event::SteeringDelivered {
                 message_id,
