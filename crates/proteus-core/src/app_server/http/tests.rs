@@ -269,7 +269,6 @@ async fn wait_for_transcript_text(
     server.transcript().await.expect("transcript")
 }
 
-mod shutdown;
 mod addons;
 mod addressing;
 mod commands;
@@ -283,6 +282,7 @@ mod pending;
 mod security;
 mod session_reads;
 mod sessions;
+mod shutdown;
 mod slash;
 mod sse;
 mod tool_state;

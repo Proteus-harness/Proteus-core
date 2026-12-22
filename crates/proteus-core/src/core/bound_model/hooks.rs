@@ -10,9 +10,7 @@ impl BoundModel {
         request: CanonicalModelRequest,
     ) -> Result<CanonicalModelRequest> {
         let has_refs = |req: &CanonicalModelRequest| {
-            req.messages
-                .iter()
-                .any(|row| row.metadata.is_history_ref())
+            req.messages.iter().any(|row| row.metadata.is_history_ref())
         };
         anyhow::ensure!(
             !has_refs(&request)

@@ -6,8 +6,7 @@ use std::collections::HashMap;
 
 use crate::{
     contracts::{
-        MAX_MODEL_STEPS, ModelCallOrigin, ModelContextObservation, ModelStepUsage,
-        ModelSteps,
+        MAX_MODEL_STEPS, ModelCallOrigin, ModelContextObservation, ModelStepUsage, ModelSteps,
     },
     domain::{ExchangeId, TurnId},
     journal::{JournalEntry, JournalRecord},
