@@ -279,3 +279,57 @@ async fn default_uses_bash_and_request_only_working_memory_with_read_only_recall
         "exec_command" | "shell" | "write_file" | "apply_patch"
     )));
 }
+
+#[tokio::test]
+async fn default_editor_has_the_root_working_tools_but_not_its_delegation() {
+    use proteus_contracts::contracts::ToolRegistry;
+    let root = AppConfig::load(Some(&workspace_root().join("configs/config.toml")))
+        .await
+        .unwrap();
+    let mut tools = ToolRegistry::new();
+    AgentControlRuntime::from_config(&root.agent_control)
+        .unwrap()
+        .register_tools(&mut tools, 1000)
+        .unwrap();
+    let types =
+        &tools.get("spawn_agent").unwrap().spec().input_schema["properties"]["agent_type"]["enum"];
+    assert_eq!(types, &serde_json::json!(["explore", "editor"]));
+    let role = root
+        .agent_control
+        .roles
+        .iter()
+        .find(|r| r.name == "editor")
+        .unwrap();
+    assert!(role.model.is_none() && !role.parallel_safe && role.isolation.is_none());
+    assert_eq!(role.max_processes, Some(1));
+    let child = AppConfig::load(Some(Path::new(&role.config)))
+        .await
+        .unwrap();
+    ModuleCatalog::from_config(&child).unwrap();
+    let child_value = serde_json::to_value(&child).unwrap();
+    let root_value = serde_json::to_value(&root).unwrap();
+    for key in [
+        "providers",
+        "active_provider",
+        "tools",
+        "permissions",
+        "modules",
+    ] {
+        assert_eq!(child_value[key], root_value[key], "{key}");
+    }
+    for (slot, id) in [
+        ("tool", "shell_tools"),
+        ("hook", "working_context"),
+        ("workflow", "coding.codex_loop"),
+        ("policy", "codex_policy"),
+        ("context", "codex_context"),
+    ] {
+        assert_eq!(
+            child.process_export_config(slot, id).unwrap(),
+            root.process_export_config(slot, id).unwrap()
+        );
+    }
+    assert!(child.agent_control.roles.is_empty());
+    assert_eq!(child_value["agent_control"]["surface"], "none");
+    assert_eq!(child.instructions[0].text, root.instructions[0].text);
+}
