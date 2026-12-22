@@ -23,6 +23,33 @@ fn batch(frame: Value) -> Vec<Value> {
 }
 
 #[test]
+fn already_paged_rpc_stays_inline_only_when_bounded_and_within_peer_limit() {
+    let text = "я\n".repeat(TARGET / 2);
+    let rows = json!([{"text":text}]);
+    for frame in [
+        json!({"id":"h:1:1","method":"hook.invoke","params":{"params":{"prime_history":{"messages":rows}}}}),
+        json!({"id":"h:1:2","result":{"resume_page":{},"state":{"conversation":{"messages":rows}}}}),
+        json!({"id":"h:1:3","result":{"resume_page":{},"conversation":{"messages":rows}}}),
+    ] {
+        let size = bytes(&frame);
+        assert!(size > TARGET);
+        assert!(
+            matches!(split(frame.clone(), size + 1).unwrap(), Outgoing::Single(v) if v == frame)
+        );
+        assert!(matches!(split(frame, size).unwrap(), Outgoing::Batch(_)));
+    }
+    let ordinary = json!({"id":"h:1:4","result":{"conversation":{"messages":rows}}});
+    let oversized = json!({"id":"h:1:5","result":{"resume_page":{},"conversation":{"messages":["x".repeat(INLINE_PAGE)]}}});
+    let dense = json!({"id":"h:1:6","result":{"resume_page":{},"conversation":{"messages":vec![0; INLINE_PAGE / 16]}}});
+    for frame in [ordinary, oversized, dense] {
+        assert!(matches!(
+            split(frame, INLINE_PAGE * 2).unwrap(),
+            Outgoing::Batch(_)
+        ));
+    }
+}
+
+#[test]
 fn canceled_reply_discards_spool_and_drains_without_publishing_a_partial_array() -> Result<()> {
     let original = json!({"jsonrpc":"2.0","id":"h:1:6","result":{"messages":rows()}});
     let parts = batch(original.clone());

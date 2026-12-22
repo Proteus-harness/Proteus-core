@@ -170,6 +170,28 @@ fn write_part(out: &mut impl Write, frame: &Value) -> Result<(), SplitError> {
     Ok(())
 }
 
+// These RPCs already send a bounded page at a time. Re-chunking it quotes
+// each large row, stages the fragments on disk at both ends, then parses
+// the same JSON a second time. Keep a normal page in the ordinary queue;
+// exceptional single rows, dense objects and smaller peers still use the
+// original multipart limits. The allowance includes the page's RPC envelope.
+const INLINE_PAGE: usize = 4 * 1024 * 1024 + 64 * 1024;
+
+fn inline_page(frame: &Value, size: usize, limit: usize) -> bool {
+    size < limit
+        && size <= INLINE_PAGE
+        && match frame.get("method").and_then(Value::as_str) {
+            Some("hook.invoke") => frame
+                .pointer("/params/params/prime_history/messages")
+                .is_some_and(Value::is_array),
+            None => frame
+                .pointer("/result/resume_page")
+                .is_some_and(Value::is_object),
+            _ => false,
+        }
+        && weight_below(frame, 2 * INLINE_PAGE)
+}
+
 /// Move complete rows into pages. Leave small exchanges byte-for-byte intact.
 /// Neither a budget violation nor an I/O failure publishes a partial batch.
 pub fn split(mut frame: Value, limit: usize) -> Result<Outgoing, SplitError> {
@@ -183,8 +205,11 @@ pub fn split(mut frame: Value, limit: usize) -> Result<Outgoing, SplitError> {
         || !fields
             .iter()
             .any(|path| field(&mut frame, path).is_some_and(|v| v.is_array()))
-        || bytes(&frame) < target
     {
+        return Ok(Outgoing::Single(frame));
+    }
+    let size = bytes(&frame);
+    if size < target || inline_page(&frame, size, limit) {
         return Ok(Outgoing::Single(frame));
     }
     let Some(id) = frame.get("id").and_then(Value::as_str).map(str::to_owned) else {
