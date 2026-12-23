@@ -85,11 +85,7 @@ impl<T: SessionStorageModule> SessionStorageExport<T> {
             }
             _ => false,
         };
-        supported
-            && self
-                .host_features
-                .iter()
-                .any(|offered| offered == feature)
+        supported && self.host_features.iter().any(|offered| offered == feature)
     }
 }
 

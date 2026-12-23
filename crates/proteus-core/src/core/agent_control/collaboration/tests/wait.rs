@@ -72,10 +72,13 @@ async fn canceled_wait_does_not_consume_the_child_completion_during_settlement()
     // The independently running child can finish between those two actions.
     cancellation.cancel();
     queue_completion(&control, host.clone(), "finished");
-    assert!(matches!(
-        futures_util::poll!(abandoned.as_mut()),
-        std::task::Poll::Ready(Err(error)) if error.to_string().contains("wait_agent canceled")
-    ), "a canceled waiter must not take a newly available child completion");
+    assert!(
+        matches!(
+            futures_util::poll!(abandoned.as_mut()),
+            std::task::Poll::Ready(Err(error)) if error.to_string().contains("wait_agent canceled")
+        ),
+        "a canceled waiter must not take a newly available child completion"
+    );
 
     let poll = call("wait_agent", json!({"timeout_ms":0}));
     assert!(wait.invoke(&poll, canceled).await.is_err());

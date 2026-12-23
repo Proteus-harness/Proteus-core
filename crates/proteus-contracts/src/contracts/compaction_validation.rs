@@ -97,7 +97,9 @@ pub(super) fn validate_material<'a>(
             && message.role == MessageRole::User
             && !message.parts.is_empty()
             && message.parts.with_parts(|parts| {
-                parts.iter().all(|part| part.scope == PartScope::Conversation)
+                parts
+                    .iter()
+                    .all(|part| part.scope == PartScope::Conversation)
             })
         {
             original_users.insert(message.id);
@@ -214,9 +216,8 @@ mod tests {
         ));
         let input = ContextPreparationInput::new(messages, None);
         let output = ContextPreparationOutput::unchanged(input.messages.clone());
-        let (result, allocation) = crate::test_alloc::measure(|| {
-            validate_context_preparation_output(&input, &output)
-        });
+        let (result, allocation) =
+            crate::test_alloc::measure(|| validate_context_preparation_output(&input, &output));
         result.unwrap();
         eprintln!(
             "identity sets: {} requested bytes in {} calls",

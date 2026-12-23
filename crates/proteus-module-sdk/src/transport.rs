@@ -324,7 +324,10 @@ mod tests {
         let received = reader.read();
         let allocations = READ_ALLOCATIONS.with(|count| count.replace(None).unwrap());
         assert_eq!(received.unwrap(), Some(json!(0)));
-        assert_eq!(allocations, 0, "complete buffered scalar allocated raw bytes");
+        assert_eq!(
+            allocations, 0,
+            "complete buffered scalar allocated raw bytes"
+        );
     }
 
     #[test]

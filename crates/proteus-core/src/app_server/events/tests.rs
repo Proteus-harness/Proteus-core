@@ -117,11 +117,7 @@ async fn process_peer_interactions_wait_for_the_writer_and_cannot_cross_rotation
     assert!(!events.projects_transcript());
     let sink = RuntimeEventSink::default();
     assert!(sink.0.set(events.clone()).is_ok());
-    let context = EventContext::new(
-        session_id,
-        new_thread_id(),
-        Some(new_turn_id()),
-    );
+    let context = EventContext::new(session_id, new_thread_id(), Some(new_turn_id()));
     sink.append(EventEnvelope::new(
         context.clone(),
         1,

@@ -196,7 +196,9 @@ impl RuntimeRegistry {
     }
 
     fn last_raw_model_catalog(&self, provider: &str) -> Option<Arc<ModelCatalog>> {
-        self.model_exports.get(provider)?.last_model_catalog(&self.cwd)
+        self.model_exports
+            .get(provider)?
+            .last_model_catalog(&self.cwd)
     }
 
     /// Evaluate the same view the picker displays, but hold its raw cache identity.
@@ -211,7 +213,11 @@ impl RuntimeRegistry {
         Some((admit(&projected)?, raw))
     }
 
-    pub(crate) fn choice_catalog_is_current(&self, provider: &str, expected: &Arc<ModelCatalog>) -> bool {
+    pub(crate) fn choice_catalog_is_current(
+        &self,
+        provider: &str,
+        expected: &Arc<ModelCatalog>,
+    ) -> bool {
         self.last_raw_model_catalog(provider)
             .is_some_and(|current| Arc::ptr_eq(&current, expected))
     }

@@ -71,8 +71,14 @@ async fn http_shutdown_cancels_all_live_chats_before_waiting_for_any() {
     })
     .await
     .expect("the first chat can finish independently");
-    assert!(!shutdown.is_finished(), "the HTTP response must await both chats");
-    assert!(matches!(stop.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+    assert!(
+        !shutdown.is_finished(),
+        "the HTTP response must await both chats"
+    );
+    assert!(matches!(
+        stop.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    ));
 
     second_done.send_replace(true);
     let response = tokio::time::timeout(Duration::from_secs(1), shutdown)
@@ -84,7 +90,8 @@ async fn http_shutdown_cancels_all_live_chats_before_waiting_for_any() {
         response_output(response).await,
         StdioOutput::Response { ok: true, .. }
     ));
-    stop.try_recv().expect("service shutdown is published after both chats");
+    stop.try_recv()
+        .expect("service shutdown is published after both chats");
 }
 
 #[tokio::test]
@@ -106,9 +113,12 @@ async fn http_shutdown_rejects_new_chat_while_a_registered_chat_settles() {
     tokio::time::timeout(Duration::from_secs(1), cancel.cancelled())
         .await
         .unwrap();
-    let response = route_request(state.clone(), authed_json_request("/new-session", json!({})))
-        .await
-        .unwrap();
+    let response = route_request(
+        state.clone(),
+        authed_json_request("/new-session", json!({})),
+    )
+    .await
+    .unwrap();
     let born = response_output(response).await;
     let refused = matches!(&born, StdioOutput::Response {ok: false, error: Some(error), ..}
                            if error.contains("shutting down"));
@@ -116,7 +126,10 @@ async fn http_shutdown_rejects_new_chat_while_a_registered_chat_settles() {
     assert!(!shutdown.is_finished());
     shutdown.abort();
     assert!(matches!(shutdown.await, Err(error) if error.is_cancelled()));
-    assert!(matches!(stop.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+    assert!(matches!(
+        stop.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    ));
     done.send_replace(true);
     let completed = matches!(
         tokio::time::timeout(Duration::from_secs(1), stop.recv()).await,

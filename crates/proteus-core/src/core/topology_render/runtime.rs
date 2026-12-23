@@ -3,8 +3,8 @@ use std::fmt::{self, Display, Write as _};
 use crate::core::{ToolTopology, TopologySnapshot};
 
 use super::helpers::{
-    finish_plain_text, mermaid_label, ordered_hooks, plain_text, profile_node_label, selected_module,
-    write_config_and_hooks, write_profile, write_warnings,
+    finish_plain_text, mermaid_label, ordered_hooks, plain_text, profile_node_label,
+    selected_module, write_config_and_hooks, write_profile, write_warnings,
 };
 
 pub fn render_topology_runtime_path(snapshot: &TopologySnapshot) -> String {
@@ -210,7 +210,11 @@ mod tests {
     fn runtime_mermaid_escapes_each_hook_and_slot_without_changing_separators() {
         let snapshot = TopologySnapshot {
             profile: r#"qa"\тест"#.to_owned(),
-            hooks: vec![r#"first\x"#.to_owned(), "".to_owned(), r#"second"中"#.to_owned()],
+            hooks: vec![
+                r#"first\x"#.to_owned(),
+                "".to_owned(),
+                r#"second"中"#.to_owned(),
+            ],
             slots: vec![SlotTopology {
                 id: "model".to_owned(),
                 active_module: Some(r#"codex\a"b"#.to_owned()),

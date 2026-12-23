@@ -419,14 +419,20 @@ impl super::AppServerHandle {
                     .unwrap_or_default();
                 strict_effort(&update.value, choices)
             };
-            let known = registry.admit_cached_model_choice(&model.provider, |catalog| offered(catalog).ok());
+            let known = registry
+                .admit_cached_model_choice(&model.provider, |catalog| offered(catalog).ok());
             let (effort, catalog) = match known {
                 Some((effort, catalog)) => (effort, Some(catalog)),
                 None => {
                     let effort = match registry.interactive_model_catalog().await {
                         Ok(Some(catalog)) => offered(&catalog)?,
                         Ok(None) => {
-                            let local = selection_summary(config, &state.model_ref, &state.reasoning, Ok(None));
+                            let local = selection_summary(
+                                config,
+                                &state.model_ref,
+                                &state.reasoning,
+                                Ok(None),
+                            );
                             strict_effort(&update.value, &local.efforts)?
                         }
                         Err(_) => return Err(InvalidSessionSetting::unavailable(&update.id).into()),
@@ -435,12 +441,18 @@ impl super::AppServerHandle {
                 }
             };
             return self
-                .update_selection(SelectionUpdate::AdmittedReasoningEffort { state, effort, catalog })
+                .update_selection(SelectionUpdate::AdmittedReasoningEffort {
+                    state,
+                    effort,
+                    catalog,
+                })
                 .await;
         }
         let from_catalog = |catalog: &crate::contracts::ModelCatalog,
                             scope: fn(String) -> ModelNameScope| {
-            let names = catalog.models.iter()
+            let names = catalog
+                .models
+                .iter()
                 .filter(|row| model_visible(&row.id, row.hidden, Some(&model.model)))
                 .map(|row| row.id.as_str());
             model_preference(&update.value, model, scope, names)
@@ -451,7 +463,10 @@ impl super::AppServerHandle {
                 &update.value,
                 model,
                 ModelNameScope::Picker,
-                config.providers.values().filter(|profile| profile.provider == model.provider)
+                config
+                    .providers
+                    .values()
+                    .filter(|profile| profile.provider == model.provider)
                     .map(|profile| profile.model.as_str()),
             ),
         };
@@ -461,8 +476,14 @@ impl super::AppServerHandle {
             match registry.interactive_model_catalog().await {
                 Ok(Some(catalog)) => from_catalog(&catalog, ModelNameScope::Discovered)?,
                 Ok(None) => {
-                    let local = selection_summary(config, &state.model_ref, &state.reasoning, Ok(None));
-                    model_preference(&update.value, model, ModelNameScope::Discovered, local.models.iter().map(|row| row.name.as_str()))?
+                    let local =
+                        selection_summary(config, &state.model_ref, &state.reasoning, Ok(None));
+                    model_preference(
+                        &update.value,
+                        model,
+                        ModelNameScope::Discovered,
+                        local.models.iter().map(|row| row.name.as_str()),
+                    )?
                 }
                 Err(_) => return Err(InvalidSessionSetting::unavailable(&update.id).into()),
             }
@@ -480,19 +501,31 @@ fn model_preference<'a>(
     visible: impl Iterator<Item = &'a str>,
 ) -> Result<SelectionUpdate, InvalidSessionSetting> {
     let mut visible = visible.peekable();
-    visible.peek().ok_or_else(|| InvalidSessionSetting::unavailable("model"))?;
-    let value = value.as_str().ok_or_else(InvalidSessionSetting::wrong_type)?;
+    visible
+        .peek()
+        .ok_or_else(|| InvalidSessionSetting::unavailable("model"))?;
+    let value = value
+        .as_str()
+        .ok_or_else(InvalidSessionSetting::wrong_type)?;
     if !visible.any(|name| name == value) {
         return Err(InvalidSessionSetting::absent("model"));
     }
-    Ok(SelectionUpdate::Model { model: value.to_owned(), scope: scope(active.provider.clone()) })
+    Ok(SelectionUpdate::Model {
+        model: value.to_owned(),
+        scope: scope(active.provider.clone()),
+    })
 }
 
-fn strict_effort(value: &serde_json::Value, choices: &[String]) -> Result<String, InvalidSessionSetting> {
+fn strict_effort(
+    value: &serde_json::Value,
+    choices: &[String],
+) -> Result<String, InvalidSessionSetting> {
     if choices.is_empty() {
         return Err(InvalidSessionSetting::unavailable("reasoning_effort"));
     }
-    value.as_str().ok_or_else(InvalidSessionSetting::wrong_type)?
+    value
+        .as_str()
+        .ok_or_else(InvalidSessionSetting::wrong_type)?
         .strip_prefix("effort:")
         .filter(|effort| choices.iter().any(|choice| choice == effort))
         .map(str::to_owned)

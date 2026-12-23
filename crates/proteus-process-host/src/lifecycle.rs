@@ -264,7 +264,9 @@ impl ProcessLifecycle {
             // On Unix the monitor cleans up the process group before reporting
             // exit, so stdout can finish draining. The last response might
             // still be in a pipe or in the transport's reader thread.
-            LifecycleTerminal::Exited(exit) if cfg!(unix) && stdout_draining && exit.success() => None,
+            LifecycleTerminal::Exited(exit) if cfg!(unix) && stdout_draining && exit.success() => {
+                None
+            }
             LifecycleTerminal::Exited(exit) => {
                 Some(format!("child process {} exited {exit}", self.pid()))
             }

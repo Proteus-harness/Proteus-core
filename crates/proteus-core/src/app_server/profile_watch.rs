@@ -53,7 +53,11 @@ impl LastProfileScan {
         )
     }
 
-    async fn load(&mut self, path: &Path, started: Instant) -> (Result<AppConfig>, &mut ConfigInputs) {
+    async fn load(
+        &mut self,
+        path: &Path,
+        started: Instant,
+    ) -> (Result<AppConfig>, &mut ConfigInputs) {
         let mut inputs = ConfigInputs::watching();
         let config = AppConfig::load_observed(Some(path), &mut inputs).await;
         // A slow scan does not earn another full interval after finishing.

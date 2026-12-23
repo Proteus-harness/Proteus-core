@@ -9,7 +9,8 @@ use hyper::{Request, body::Incoming, client::conn::http1};
 use hyper_util::rt::TokioIo;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use proteus_contracts::app_protocol::{
-    AppBootstrap, AppServerEvent, AppTranscriptPage, MAX_HISTORY_PAGE_ROWS, StdioOutput, StdioRequest,
+    AppBootstrap, AppServerEvent, AppTranscriptPage, MAX_HISTORY_PAGE_ROWS, StdioOutput,
+    StdioRequest,
     config::ConfigSummary,
     http::{NewSessionRequest, ResumeSessionRequest, SessionOpened, SetSessionSettingRequest},
     settings::SessionSettingUpdate,

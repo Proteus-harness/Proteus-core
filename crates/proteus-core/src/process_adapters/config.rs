@@ -678,10 +678,7 @@ impl ProcessExportConfig {
             &binding.contract_version,
             &binding.module_config,
         ))?;
-        Ok(digest
-            .as_ref()
-            .try_into()
-            .expect("SHA-256 digest length"))
+        Ok(digest.as_ref().try_into().expect("SHA-256 digest length"))
     }
 
     pub(crate) fn releases_when_idle(&self) -> bool {
@@ -756,8 +753,14 @@ mod tests {
         assert_eq!(
             component_config_schemas(manifest),
             vec![
-                (("tool".into(), "later".into()), ModuleConfigSchema::default()),
-                (("hook".into(), "earlier".into()), ModuleConfigSchema::default()),
+                (
+                    ("tool".into(), "later".into()),
+                    ModuleConfigSchema::default()
+                ),
+                (
+                    ("hook".into(), "earlier".into()),
+                    ModuleConfigSchema::default()
+                ),
             ],
         );
     }

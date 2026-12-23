@@ -223,8 +223,7 @@ impl<'a> ModelResponseValidationContext<'a> {
         match &self.tools {
             ValidationTools::Borrowed(tools) => validate_model_tool_call_surface(tools, call),
             ValidationTools::Owned(tools) => {
-                let Ok(index) =
-                    tools.binary_search_by(|(name, _)| name.as_str().cmp(&call.name))
+                let Ok(index) = tools.binary_search_by(|(name, _)| name.as_str().cmp(&call.name))
                 else {
                     return Ok(());
                 };
@@ -387,7 +386,9 @@ mod tests {
         let spec = |name| ToolSpec::new(name, "fixture", json!({}), ToolSafety::ReadOnly);
         let freeform = spec("Note").with_surface(ToolSurface::freeform_lark("start: \"note\""));
         let hosted = spec("search_summary").with_surface(ToolSurface::provider_hosted(
-            HostedToolConfig::WebSearch { config: WebSearchHostedToolConfig::default() },
+            HostedToolConfig::WebSearch {
+                config: WebSearchHostedToolConfig::default(),
+            },
         ));
         let request = CanonicalModelRequest::new(
             ModelRef::new("fixture", "model"),
@@ -418,7 +419,10 @@ mod tests {
             let expected = borrowed.validate_tool_call(&call);
             assert_eq!(expected.is_ok(), passes);
             assert_eq!(owned.validate_tool_call(&call), expected);
-            assert_eq!(owned.clone().into_owned().validate_tool_call(&call), expected);
+            assert_eq!(
+                owned.clone().into_owned().validate_tool_call(&call),
+                expected
+            );
         }
     }
 

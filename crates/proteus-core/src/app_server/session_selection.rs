@@ -416,14 +416,20 @@ impl super::AppServerHandle {
                         })
                         .await
                 }
-                SelectionUpdate::AdmittedReasoningEffort { state, effort, catalog } => {
+                SelectionUpdate::AdmittedReasoningEffort {
+                    state,
+                    effort,
+                    catalog,
+                } => {
                     server
                         .runtime
                         .set_admitted_reasoning_effort_with_commit(
                             effort,
                             &state,
                             catalog.as_ref(),
-                            |config, model, reasoning| server.persist_selection(config, model, reasoning, true),
+                            |config, model, reasoning| {
+                                server.persist_selection(config, model, reasoning, true)
+                            },
                         )
                         .await
                 }

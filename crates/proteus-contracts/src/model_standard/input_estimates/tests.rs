@@ -49,7 +49,9 @@ fn estimates_accept_zero_partial_results_and_reject_unknown_or_duplicate_identit
     let mut request = request;
     request.parts.push(request.parts[0].clone());
     assert!(request.validate().is_err());
-    request.parts = CanonicalMessage::text(MessageRole::User, "text").parts.into();
+    request.parts = CanonicalMessage::text(MessageRole::User, "text")
+        .parts
+        .into();
     assert!(request.validate().is_err());
 }
 

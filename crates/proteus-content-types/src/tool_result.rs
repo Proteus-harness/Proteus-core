@@ -119,7 +119,9 @@ impl ToolResult {
             (Some(only), None, _) => {
                 return only.render().into_owned().into_boxed_str().into_string();
             }
-            (Some(first), Some(second), None) => return [first.render(), second.render()].join("\n"),
+            (Some(first), Some(second), None) => {
+                return [first.render(), second.render()].join("\n");
+            }
             (Some(first), Some(second), Some(third)) => [first, second, third],
         };
         let known = self
@@ -128,7 +130,10 @@ impl ToolResult {
             .sum::<usize>()
             - 1;
         let mut text;
-        if head.iter().all(|item| item.minimum_display_bytes().is_some()) {
+        if head
+            .iter()
+            .all(|item| item.minimum_display_bytes().is_some())
+        {
             // With a useful lower bound, format straight into the result. In
             // particular, long JSON strings don't need independent head buffers.
             text = String::with_capacity(known);
@@ -141,7 +146,8 @@ impl ToolResult {
         } else {
             // Keep exact head sizing for arbitrary JSON with unknown length.
             let head = head.map(ToolDisplayItem::render);
-            text = String::with_capacity(known.max(head.iter().map(|s| s.len()).sum::<usize>() + 2));
+            text =
+                String::with_capacity(known.max(head.iter().map(|s| s.len()).sum::<usize>() + 2));
             for part in head {
                 if !text.is_empty() {
                     text.push('\n');
@@ -270,14 +276,22 @@ mod tests {
     fn full_output_preserves_mixed_structured_text_and_streamed_bytes() {
         let result = ToolResult::ok("calls".into(), "").with_content(vec![
             ToolContent::Text { text: "".into() },
-            ToolContent::Json { value: json!("a\n🦀\"b") },
-            ToolContent::Text { text: "plain\ttext".into() },
+            ToolContent::Json {
+                value: json!("a\n🦀\"b"),
+            },
+            ToolContent::Text {
+                text: "plain\ttext".into(),
+            },
             ToolContent::Image {
                 mime_type: "image/png".into(),
                 data: "not display text".into(),
             },
-            ToolContent::Json { value: json!({"result": ["я", true, null]}) },
-            ToolContent::Json { value: json!("ended") },
+            ToolContent::Json {
+                value: json!({"result": ["я", true, null]}),
+            },
+            ToolContent::Json {
+                value: json!("ended"),
+            },
         ]);
         let expected = concat!(
             "\"a\\n🦀\\\"b\"\nplain\ttext\n[image tool content: image/png]\n",

@@ -116,7 +116,9 @@ fn with_agent(host: WorkflowHostRuntime) -> WorkflowHostRuntime {
         None,
         Default::default(),
         1000,
-        Arc::new(EventEmitter::new(crate::core::InMemoryEventStore::new().into())),
+        Arc::new(EventEmitter::new(
+            crate::core::InMemoryEventStore::new().into(),
+        )),
         Arc::new(crate::stubs::EmptyContextBuilder),
         Arc::new(crate::core::HeadlessUserInputTransport),
         crate::test_model::no_context_preparation(),

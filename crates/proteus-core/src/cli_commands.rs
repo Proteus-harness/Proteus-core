@@ -15,8 +15,7 @@ pub(crate) struct PromptReplayCommand {
     pub json: bool,
 }
 
-const PROMPT_REPLAY_USAGE: &str =
-    "usage: proteus replay prompt <session-dir-or-journal-path> [--exchange-id <id>] [--allow-hosted-tools] [--json]";
+const PROMPT_REPLAY_USAGE: &str = "usage: proteus replay prompt <session-dir-or-journal-path> [--exchange-id <id>] [--allow-hosted-tools] [--json]";
 
 fn parse_prompt_replay_args(args: &[String]) -> Result<PromptReplayCommand> {
     let mut source = None;

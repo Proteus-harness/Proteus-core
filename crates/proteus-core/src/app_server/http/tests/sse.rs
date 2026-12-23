@@ -29,7 +29,9 @@ fn sse_output_wraps_protocol_output_as_json_data() {
 #[tokio::test]
 async fn activity_subscribers_share_the_same_event_bytes() {
     let (state, server, _root) = test_state().await;
-    let mut receivers: Vec<_> = (0..8).map(|_| state.activity_source().subscribe()).collect();
+    let mut receivers: Vec<_> = (0..8)
+        .map(|_| state.activity_source().subscribe())
+        .collect();
     state.emit_session_activity_for_server(&server).await;
     let encodes = std::cell::Cell::new(0);
     let encode = |event: &AppServerEvent| {
@@ -194,7 +196,9 @@ async fn parked_sse_body_does_not_retain_shutdown_session() {
         }
     })
     .await
-    .expect("the parked SSE body must release the registry and the other chat before reading Shutdown");
+    .expect(
+        "the parked SSE body must release the registry and the other chat before reading Shutdown",
+    );
 
     let shutdown_frames = tokio::time::timeout(Duration::from_secs(5), async {
         let mut shutdown_frames = 0;
@@ -208,7 +212,10 @@ async fn parked_sse_body_does_not_retain_shutdown_session() {
     })
     .await
     .expect("SSE reaches EOF after shutdown");
-    assert_eq!(shutdown_frames, 1, "retired stream must deliver one Shutdown");
+    assert_eq!(
+        shutdown_frames, 1,
+        "retired stream must deliver one Shutdown"
+    );
 }
 
 #[cfg(unix)]

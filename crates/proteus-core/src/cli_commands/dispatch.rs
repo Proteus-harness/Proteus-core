@@ -29,7 +29,9 @@ pub(crate) fn parse_cli_command(task: &[String]) -> Result<CliCommand<'_>> {
         Some("init") => CliCommand::Init(match &task[1..] {
             [] => InitProfile::Coding,
             [profile] => InitProfile::from_str(profile, false).map_err(|_| {
-                anyhow::anyhow!("unknown init profile '{profile}', expected coding, codex, full, or safe")
+                anyhow::anyhow!(
+                    "unknown init profile '{profile}', expected coding, codex, full, or safe"
+                )
             })?,
             _ => bail!("usage: proteus init [coding|codex|full|safe]"),
         }),

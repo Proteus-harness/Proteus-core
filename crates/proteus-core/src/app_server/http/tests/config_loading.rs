@@ -56,31 +56,46 @@ async fn warm_active_config_does_not_keep_retirable_workers_alive() {
     idle.borrow_and_update();
 
     let cold = read_local_config(&state, &uri).await;
-    assert!(marker.exists(), "the first active lookup really invoked the worker");
-    assert!(idle.has_changed().unwrap(), "real discovery must rearm retirement");
+    assert!(
+        marker.exists(),
+        "the first active lookup really invoked the worker"
+    );
+    assert!(
+        idle.has_changed().unwrap(),
+        "real discovery must rearm retirement"
+    );
     let deadline = idle.borrow_and_update().unwrap();
     std::fs::remove_file(&marker).unwrap();
     std::fs::remove_file(&release).unwrap();
 
     for _ in 0..4 {
-        let warm = tokio::time::timeout(
-            Duration::from_secs(2),
-            read_local_config(&state, &uri),
-        )
-        .await
-        .expect("a cached catalog must not wait for the process");
-        assert_eq!(warm, cold, "HTTP config output does not change on cache hit");
+        let warm = tokio::time::timeout(Duration::from_secs(2), read_local_config(&state, &uri))
+            .await
+            .expect("a cached catalog must not wait for the process");
+        assert_eq!(
+            warm, cold,
+            "HTTP config output does not change on cache hit"
+        );
     }
     assert!(!marker.exists(), "no second catalog invocation started");
     assert_eq!(
-        server.release_idle_component_workers_since(Some(deadline)).await.unwrap(),
+        server
+            .release_idle_component_workers_since(Some(deadline))
+            .await
+            .unwrap(),
         (1, None),
         "cached requests must leave the real discovery deadline eligible for reclamation"
     );
-    assert!(!idle.has_changed().unwrap(), "cache hits must not move the idle deadline");
+    assert!(
+        !idle.has_changed().unwrap(),
+        "cache hits must not move the idle deadline"
+    );
     let warm_after_retirement = read_local_config(&state, &uri).await;
     assert_eq!(warm_after_retirement, cold);
-    assert!(!marker.exists(), "the cached result does not restart a reaped worker");
+    assert!(
+        !marker.exists(),
+        "the cached result does not restart a reaped worker"
+    );
     shutdown_test_servers(&state).await;
 }
 

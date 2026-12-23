@@ -38,7 +38,12 @@ pub(crate) fn json_digest(value: &impl serde::Serialize) -> anyhow::Result<[u8; 
     };
     serde_json::to_writer(&mut writer, value)?;
     writer.flush()?;
-    Ok(writer.context.finish().as_ref().try_into().expect("SHA-256 length"))
+    Ok(writer
+        .context
+        .finish()
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 length"))
 }
 
 pub(crate) fn json_sha256_hex(value: &impl serde::Serialize) -> anyhow::Result<String> {

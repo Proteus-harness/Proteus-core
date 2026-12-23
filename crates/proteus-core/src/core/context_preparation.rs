@@ -31,7 +31,10 @@ impl RuntimeContextPreparation {
 }
 #[async_trait]
 impl ContextPreparation for RuntimeContextPreparation {
-    async fn prepare(&self, mut input: ContextPreparationInput) -> Result<ContextPreparationResult> {
+    async fn prepare(
+        &self,
+        mut input: ContextPreparationInput,
+    ) -> Result<ContextPreparationResult> {
         ensure!(
             !self.execution.is_cancelled(),
             "context preparation canceled"

@@ -96,8 +96,12 @@ fn parse_files(
                 .max()
                 .unwrap_or(0);
             let fence = "\x60".repeat(3.max(longest + 1));
-            write!(extra, "\n\nФайл {}\n{fence}\n{source}\n{fence}", json!(name))
-                .expect("writing to String cannot fail");
+            write!(
+                extra,
+                "\n\nФайл {}\n{fence}\n{source}\n{fence}",
+                json!(name)
+            )
+            .expect("writing to String cannot fail");
             ensure!(
                 text.len() + extra.len() <= MAX_TEXT,
                 "Сообщение с файлами превышает 256 КиБ"

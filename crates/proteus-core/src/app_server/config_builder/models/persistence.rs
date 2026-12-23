@@ -96,7 +96,13 @@ fn changed_preset_fields<'a>(
 fn changed_presets<'a>(
     presets: &'a BTreeMap<String, ProviderProfileConfig>,
     before: Option<&'a AppConfig>,
-) -> impl Iterator<Item = (&'a String, &'a ProviderProfileConfig, Option<&'a ProviderProfileConfig>)> {
+) -> impl Iterator<
+    Item = (
+        &'a String,
+        &'a ProviderProfileConfig,
+        Option<&'a ProviderProfileConfig>,
+    ),
+> {
     presets.iter().filter_map(move |(name, preset)| {
         let old = before.and_then(|config| config.providers.get(name));
         (old != Some(preset)).then_some((name, preset, old))
@@ -162,7 +168,10 @@ pub(in crate::app_server::config_builder) fn toml_presets(
         let flat = REASONING_KEYS.iter().any(|key| table.contains_key(key));
         for (key, item) in changed_reasoning_fields::<toml_edit::Item>(old, preset) {
             if write_reasoning_at_root(flat, table.contains_key(key), || {
-                table.get("reasoning").and_then(|item| item.get(key)).is_some()
+                table
+                    .get("reasoning")
+                    .and_then(|item| item.get(key))
+                    .is_some()
             }) {
                 assign_optional(table, key, item);
             } else {

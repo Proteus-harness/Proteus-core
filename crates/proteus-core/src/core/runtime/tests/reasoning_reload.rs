@@ -158,9 +158,12 @@ async fn admitted_effort_commits_once_only_for_its_captured_state() {
     assert!(current.reasoning.effort.is_none());
 
     let rejected = runtime
-        .set_admitted_reasoning_effort_with_commit("medium".into(), &current, None, |_, _, _| async {
-            anyhow::bail!("persistence refused")
-        })
+        .set_admitted_reasoning_effort_with_commit(
+            "medium".into(),
+            &current,
+            None,
+            |_, _, _| async { anyhow::bail!("persistence refused") },
+        )
         .await
         .expect_err("a failed persistence must not change the runtime");
     assert!(rejected.to_string().contains("persistence refused"));

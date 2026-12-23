@@ -107,10 +107,7 @@ impl super::AppServerHandle {
         serde_json::to_value(summary).expect("config summary JSON")
     }
 
-    pub(super) async fn config_status_summary(
-        &self,
-        catalog: CatalogScope,
-    ) -> ConfigSummary {
+    pub(super) async fn config_status_summary(&self, catalog: CatalogScope) -> ConfigSummary {
         self.project_config_summary(catalog).await.0
     }
 

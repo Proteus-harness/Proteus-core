@@ -304,7 +304,10 @@ async fn route_reload_and_cold_resume_agree_on_global_model_and_reasoning() {
 
         // An unrelated refresh must not discard the user's selection.
         config.runtime.context_timeout_ms += 1;
-        let assembly = server.prepare_assembly(config.clone().into()).await.unwrap();
+        let assembly = server
+            .prepare_assembly(config.clone().into())
+            .await
+            .unwrap();
         server
             .publish_profile(assembly, None, || async { Ok(()) })
             .await
@@ -330,7 +333,10 @@ async fn route_reload_and_cold_resume_agree_on_global_model_and_reasoning() {
             _ => unreachable!(),
         }
         let configured = config.selected_model_config().unwrap().unwrap();
-        let assembly = server.prepare_assembly(config.clone().into()).await.unwrap();
+        let assembly = server
+            .prepare_assembly(config.clone().into())
+            .await
+            .unwrap();
         server
             .publish_profile(assembly, None, || async { Ok(()) })
             .await

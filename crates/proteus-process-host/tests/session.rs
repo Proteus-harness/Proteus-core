@@ -344,8 +344,12 @@ fn owned_results_are_moved_from_the_decoded_frame() -> Result<()> {
 
         fn read_frame<R: io::BufRead>(&self, reader: &mut R) -> Result<Value> {
             let frame = self.framing.read_frame(reader)?;
-            if let Some(text) = frame.pointer("/result/hover/0/text").and_then(Value::as_str) {
-                self.decoded.store(text.as_ptr() as usize, Ordering::Release);
+            if let Some(text) = frame
+                .pointer("/result/hover/0/text")
+                .and_then(Value::as_str)
+            {
+                self.decoded
+                    .store(text.as_ptr() as usize, Ordering::Release);
             }
             Ok(frame)
         }
@@ -362,7 +366,8 @@ fn owned_results_are_moved_from_the_decoded_frame() -> Result<()> {
         )?;
         let timeout = Duration::from_secs(5);
         let body = "Rust hover: определение 🦀
-".repeat(12_288);
+"
+        .repeat(12_288);
         let expected = json!({"hover": [{"text": body}]});
         let result = session.request("notify_then_echo", expected.clone(), timeout)?;
         assert_eq!(result, expected);
@@ -513,14 +518,23 @@ fn shutdown_does_not_mark_unclaimed_writes_started() -> Result<()> {
     let spec = mock_spec("newline")?;
     let mut transport = ProcessTransport::spawn(&spec, NewlineJsonFraming::default())?;
     let writer = transport.frame_writer();
-    writer.send_frame(request("pause", "pause_then_echo", json!({"delay_ms": 3000})))?;
+    writer.send_frame(request(
+        "pause",
+        "pause_then_echo",
+        json!({"delay_ms": 3000}),
+    ))?;
     let active = writer.queue_frame(request(
-        "in-progress", "echo", json!({"payload": "x".repeat(2 * 1024 * 1024)}),
+        "in-progress",
+        "echo",
+        json!({"payload": "x".repeat(2 * 1024 * 1024)}),
     ))?;
     wait_for_dispatch_start(&active)?;
     let data = writer.queue_frame(request("queued-data", "echo", json!({})))?;
     let control = writer.queue_control_frame(request("queued-control", "echo", json!({})))?;
-    assert!(!data.is_started() && !control.is_started(), "fixture did not block the writer");
+    assert!(
+        !data.is_started() && !control.is_started(),
+        "fixture did not block the writer"
+    );
     assert!(writer.byte_usage(ProcessFrameLane::Control).0 > 0);
 
     transport.terminate()?;
@@ -528,10 +542,16 @@ fn shutdown_does_not_mark_unclaimed_writes_started() -> Result<()> {
     assert_eq!(writer.byte_usage(ProcessFrameLane::Data).0, 0);
     assert_eq!(writer.byte_usage(ProcessFrameLane::Control).0, 0);
     for dispatch in [data, control] {
-        assert!(!dispatch.is_started(), "writer shutdown must not mark a discarded queued frame started");
+        assert!(
+            !dispatch.is_started(),
+            "writer shutdown must not mark a discarded queued frame started"
+        );
         assert!(!dispatch.is_written());
         assert!(!dispatch.cancel_before_write());
-        assert!(matches!(dispatch.wait(), Err(SendFrameError::WriterStopped { .. })));
+        assert!(matches!(
+            dispatch.wait(),
+            Err(SendFrameError::WriterStopped { .. })
+        ));
     }
     Ok(())
 }
@@ -723,7 +743,11 @@ fn writer_exact_lengths_cover_escaping_and_error_precedence() -> Result<()> {
 fn completed_frames_release_credit_before_following_admission() -> Result<()> {
     use proteus_process_host::ProcessFrameLane;
 
-    let frame = request("credit-0", "echo", json!({"text": "пример🦀\n".repeat(128)}));
+    let frame = request(
+        "credit-0",
+        "echo",
+        json!({"text": "пример🦀\n".repeat(128)}),
+    );
     let bytes = serde_json::to_vec(&frame)?.len();
     let limits = ProcessTransportLimits::new(ReceiveLimits::default(), 4)
         .with_write_byte_limits(bytes, bytes, bytes);
@@ -807,7 +831,10 @@ fn receive_backpressure_delivers_the_entire_burst_in_order() -> Result<()> {
     });
     let frame_bytes = serde_json::to_vec(&sample)?.len();
     // Each mode holds one notification at a time, hitting either count or bytes.
-    for receive in [ReceiveLimits::new(1, 1024), ReceiveLimits::new(8, frame_bytes)] {
+    for receive in [
+        ReceiveLimits::new(1, 1024),
+        ReceiveLimits::new(8, frame_bytes),
+    ] {
         let limits = ProcessTransportLimits::new(receive, 8).with_receive_backpressure();
         let mut transport =
             ProcessTransport::spawn_with_limits(&spec, NewlineJsonFraming::default(), limits)?;
@@ -1081,11 +1108,19 @@ fn drain_exited_generation<F: Framing>(mode: &str, framing: F) -> Result<()> {
         }
         Err(stop) => stop,
     };
-    assert!(matches!(stop.downcast_ref(), Some(ReceiveFrameError::ReaderStopped { .. })));
+    assert!(matches!(
+        stop.downcast_ref(),
+        Some(ReceiveFrameError::ReaderStopped { .. })
+    ));
     assert_eq!(initializations.load(Ordering::Relaxed), 1);
     assert_eq!(host.request("echo", json!(42), SHORT_TIMEOUT)?, json!(42));
     assert_eq!(initializations.load(Ordering::Relaxed), 2);
-    assert!(!host.ensure_session()?.lifecycle().same_generation(&lifecycle));
+    assert!(
+        !host
+            .ensure_session()?
+            .lifecycle()
+            .same_generation(&lifecycle)
+    );
     Ok(())
 }
 
@@ -1174,7 +1209,9 @@ fn one_shot_final_frame(expect_success: bool) -> Result<()> {
         assert_eq!(try_early, Ok(None));
         assert_eq!(
             read_early,
-            Err(ReceiveFrameError::Timeout { timeout: Duration::ZERO })
+            Err(ReceiveFrameError::Timeout {
+                timeout: Duration::ZERO
+            })
         );
         let frame = transport.recv_frame(SHORT_TIMEOUT)?;
         assert_eq!(frame["id"], "final");
@@ -1187,7 +1224,9 @@ fn one_shot_final_frame(expect_success: bool) -> Result<()> {
         let reason = format!("child process {} exited with code 2", transport.pid());
         assert_eq!(
             try_early,
-            Err(ReceiveFrameError::ReaderStopped { reason: reason.clone() })
+            Err(ReceiveFrameError::ReaderStopped {
+                reason: reason.clone()
+            })
         );
         assert_eq!(read_early, Err(ReceiveFrameError::ReaderStopped { reason }));
     }
@@ -1355,14 +1394,23 @@ fn receive_aggregate_bytes_bound_notification_backlog() -> Result<()> {
 
 fn wait_notification_skips_same_method_worker_requests() -> Result<()> {
     let mut session = ProcessSession::spawn(&mock_spec("newline")?, NewlineJsonFraming::default())?;
-    session.notify("send_notifications", json!({"include_worker_request": true}))?;
+    session.notify(
+        "send_notifications",
+        json!({"include_worker_request": true}),
+    )?;
     let notification = session.wait_notification("mock/target", SHORT_TIMEOUT)?;
-    assert!(notification.get("id").is_none(), "received a request, not a notification");
+    assert!(
+        notification.get("id").is_none(),
+        "received a request, not a notification"
+    );
     assert_eq!(notification["params"]["order"], 2);
     let queued = session.drain_notifications();
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0]["method"], "mock/other");
-    assert_eq!(session.request("echo", json!(42), SHORT_TIMEOUT)?, json!(42));
+    assert_eq!(
+        session.request("echo", json!(42), SHORT_TIMEOUT)?,
+        json!(42)
+    );
     Ok(())
 }
 
@@ -1565,7 +1613,11 @@ fn handle_request<F: Framing, W: Write>(
         }
         "echo_then_exit" => {
             write_response(framing, writer, id, message["params"].clone())?;
-            std::process::exit(if message["params"]["success"] == true { 0 } else { 2 });
+            std::process::exit(if message["params"]["success"] == true {
+                0
+            } else {
+                2
+            });
         }
         "three_notifications_then_echo" => {
             for order in 1..=3 {
@@ -1640,10 +1692,13 @@ fn handle_notification<F: Framing, W: Write>(
     }
     if message.get("method").and_then(Value::as_str) == Some("send_notifications") {
         if message["params"]["include_worker_request"] == true {
-            framing.write_frame(writer, &json!({
-                "jsonrpc": "2.0", "id": "worker:1", "method": "mock/target",
-                "params": {"description": "ordinary worker request"}
-            }))?;
+            framing.write_frame(
+                writer,
+                &json!({
+                    "jsonrpc": "2.0", "id": "worker:1", "method": "mock/target",
+                    "params": {"description": "ordinary worker request"}
+                }),
+            )?;
         }
         framing.write_frame(
             writer,
@@ -1793,20 +1848,35 @@ fn outbound_one_shot(exit: &str, panic_after_flush: bool) -> Result<()> {
     let early_wait = dispatched.wait_timeout(Duration::ZERO);
     finish_tx.send(())?;
     assert_eq!(child_exit.code(), Some(exit.parse()?));
-    assert!(matches!(late_queue, Err(SendFrameError::WriterStopped { .. })));
+    assert!(matches!(
+        late_queue,
+        Err(SendFrameError::WriterStopped { .. })
+    ));
     if panic_after_flush {
         assert!(matches!(
             dispatched.wait_timeout(SHORT_TIMEOUT),
             Some(Err(SendFrameError::WriterStopped { .. }))
         ));
-        assert!(transport.terminate().unwrap_err().to_string().contains("writer thread panicked"));
+        assert!(
+            transport
+                .terminate()
+                .unwrap_err()
+                .to_string()
+                .contains("writer thread panicked")
+        );
         return Ok(());
     }
     if child_exit.success() {
-        assert_eq!(early_wait, None, "clean exit must not override a claimed write");
+        assert_eq!(
+            early_wait, None,
+            "clean exit must not override a claimed write"
+        );
         assert_eq!(dispatched.wait_timeout(SHORT_TIMEOUT), Some(Ok(())));
     } else {
-        assert!(matches!(early_wait, Some(Err(SendFrameError::WriterStopped { .. }))));
+        assert!(matches!(
+            early_wait,
+            Some(Err(SendFrameError::WriterStopped { .. }))
+        ));
     }
     transport.terminate()?;
     Ok(())

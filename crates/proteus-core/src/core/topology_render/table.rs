@@ -14,8 +14,12 @@ pub fn render_topology_table(snapshot: &TopologySnapshot) -> String {
         writeln!(out, "model: {}/{}", model.provider, model.name)
             .expect("writing to a String cannot fail");
     }
-    write!(out, "\nHooks (ordered): {}", ordered_hooks(snapshot, |hook| hook))
-        .expect("writing to a String cannot fail");
+    write!(
+        out,
+        "\nHooks (ordered): {}",
+        ordered_hooks(snapshot, |hook| hook)
+    )
+    .expect("writing to a String cannot fail");
     out.push_str("\nActive slots:\n");
     {
         let slots = ordered_slots(snapshot);

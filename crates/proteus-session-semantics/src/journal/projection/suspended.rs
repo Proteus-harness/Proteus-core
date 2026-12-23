@@ -1,7 +1,10 @@
 //! The storage worker may suspend a verified fold for its own process lifetime.
 //! Composite execution owners are values in JSON, so encode this map as pairs.
 use super::{CallId, ExecutionFactOwner, SharedMap, ToolResult};
-use serde::{Deserializer, Serializer, de::{SeqAccess, Visitor}};
+use serde::{
+    Deserializer, Serializer,
+    de::{SeqAccess, Visitor},
+};
 use std::fmt;
 use std::sync::Arc;
 
@@ -46,23 +49,34 @@ mod tests {
         };
         let result = ToolResult::ok("call".into(), "ready");
         let populated: SharedMap<CallId, Arc<ToolResult>> =
-            [(result.call_id.clone(), Arc::new(result))].into_iter().collect();
+            [(result.call_id.clone(), Arc::new(result))]
+                .into_iter()
+                .collect();
         for wire in [
-            serde_json::to_string(&[(owner.clone(), SharedMap::new()), (owner.clone(), populated.clone())]).unwrap(),
-            serde_json::to_string(&[(owner.clone(), populated), (owner, SharedMap::new())]).unwrap(),
+            serde_json::to_string(&[
+                (owner.clone(), SharedMap::new()),
+                (owner.clone(), populated.clone()),
+            ])
+            .unwrap(),
+            serde_json::to_string(&[(owner.clone(), populated), (owner, SharedMap::new())])
+                .unwrap(),
             "[]".to_owned(),
             "[null]".to_owned(),
             "{}".to_owned(),
         ] {
-            let expected = serde_json::from_str::<Vec<(ExecutionFactOwner, SharedMap<CallId, Arc<ToolResult>>)>>(&wire)
-                .map(|pairs| pairs.into_iter().collect::<Pending>());
+            let expected = serde_json::from_str::<
+                Vec<(ExecutionFactOwner, SharedMap<CallId, Arc<ToolResult>>)>,
+            >(&wire)
+            .map(|pairs| pairs.into_iter().collect::<Pending>());
             let actual = deserialize(&mut serde_json::Deserializer::from_str(&wire));
             match (expected, actual) {
                 (Ok(old), Ok(new)) => {
                     assert_eq!(old.len(), new.len());
                     for (owner, results) in old.iter() {
-                        assert_eq!(serde_json::to_value(results).unwrap(),
-                                   serde_json::to_value(&new[owner]).unwrap());
+                        assert_eq!(
+                            serde_json::to_value(results).unwrap(),
+                            serde_json::to_value(&new[owner]).unwrap()
+                        );
                     }
                 }
                 (Err(old), Err(new)) => assert_eq!(old.to_string(), new.to_string()),

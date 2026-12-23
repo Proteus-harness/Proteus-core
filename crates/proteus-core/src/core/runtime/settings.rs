@@ -1,5 +1,5 @@
-use super::*;
 use super::execution::ExecutionAdmissionSnapshot;
+use super::*;
 
 enum EffortSource<'a> {
     Direct,
@@ -10,7 +10,10 @@ enum EffortSource<'a> {
     },
 }
 
-fn same_effort_source(current: &ExecutionAdmissionSnapshot, expected: &RuntimeExecutionState) -> bool {
+fn same_effort_source(
+    current: &ExecutionAdmissionSnapshot,
+    expected: &RuntimeExecutionState,
+) -> bool {
     // Conservatively refuse a replaced runtime, including a tools/profile reload.
     Arc::ptr_eq(&current.runtime, &expected.runtime)
         && current.model_ref == expected.model_ref
@@ -307,7 +310,8 @@ impl AgentRuntime {
         F: FnOnce(Arc<AppConfig>, ModelRef, ReasoningConfig) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
-        self.apply_reasoning_effort(effort, EffortSource::Direct, commit).await
+        self.apply_reasoning_effort(effort, EffortSource::Direct, commit)
+            .await
     }
 
     /// Commit an explicit session choice only in the state its catalog admitted.
@@ -324,7 +328,10 @@ impl AgentRuntime {
     {
         self.apply_reasoning_effort(
             Some(effort),
-            EffortSource::Admitted { state: admitted, catalog },
+            EffortSource::Admitted {
+                state: admitted,
+                catalog,
+            },
             commit,
         )
         .await
@@ -336,9 +343,11 @@ impl AgentRuntime {
         model: &ModelRef,
         effort: String,
     ) -> Result<()> {
-        self.apply_reasoning_effort(Some(effort), EffortSource::ConditionalDefault(model), |_, _, _| async {
-            Ok(())
-        })
+        self.apply_reasoning_effort(
+            Some(effort),
+            EffortSource::ConditionalDefault(model),
+            |_, _, _| async { Ok(()) },
+        )
         .await
     }
 
@@ -359,7 +368,10 @@ impl AgentRuntime {
         {
             return Ok(());
         }
-        if let EffortSource::Admitted { state: expected, .. } = source {
+        if let EffortSource::Admitted {
+            state: expected, ..
+        } = source
+        {
             anyhow::ensure!(
                 same_effort_source(&admission, expected),
                 "model or reasoning settings changed during selection; retry selection"
@@ -386,8 +398,16 @@ impl AgentRuntime {
                 }
                 Some(catalog)
             }
-            (Some(active), Some(_), EffortSource::Admitted { catalog: Some(expected), .. })
-                if snapshot.registry.choice_catalog_is_current(&active.provider, expected) =>
+            (
+                Some(active),
+                Some(_),
+                EffortSource::Admitted {
+                    catalog: Some(expected),
+                    ..
+                },
+            ) if snapshot
+                .registry
+                .choice_catalog_is_current(&active.provider, expected) =>
             {
                 // Same runtime overlay and the same raw cache record admitted the exact choice.
                 None

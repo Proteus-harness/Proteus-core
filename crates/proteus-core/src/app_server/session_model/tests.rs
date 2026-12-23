@@ -596,8 +596,15 @@ async fn refreshed_catalog_revalidates_admitted_effort_on_the_same_runtime() {
     registry.model_catalog().await.unwrap().unwrap();
     let (_, witness) = registry
         .admit_cached_model_choice("first", |catalog| {
-            let model = catalog.models.iter().find(|row| row.id == "first-default")?;
-            model.reasoning_efforts.iter().any(|effort| effort == "high").then_some(())
+            let model = catalog
+                .models
+                .iter()
+                .find(|row| row.id == "first-default")?;
+            model
+                .reasoning_efforts
+                .iter()
+                .any(|effort| effort == "high")
+                .then_some(())
         })
         .expect("positive cache witness");
     assert!(registry.choice_catalog_is_current("first", &witness));
@@ -622,7 +629,11 @@ async fn refreshed_catalog_revalidates_admitted_effort_on_the_same_runtime() {
         .set_admitted_reasoning_effort_with_commit("high".into(), &admitted, Some(&witness), commit)
         .await
         .expect_err("the newer catalog no longer admits high");
-    assert!(rejected.to_string().contains("unsupported reasoning effort"));
+    assert!(
+        rejected
+            .to_string()
+            .contains("unsupported reasoning effort")
+    );
     assert_eq!(commits.load(Ordering::SeqCst), 0);
     assert_eq!(server.runtime.reasoning().await, admitted.reasoning);
 
@@ -641,7 +652,10 @@ async fn refreshed_catalog_revalidates_admitted_effort_on_the_same_runtime() {
         .await
         .expect("changed catalog now admits high");
     assert_eq!(commits.load(Ordering::SeqCst), 1);
-    assert_eq!(server.runtime.reasoning().await.effort.as_deref(), Some("high"));
+    assert_eq!(
+        server.runtime.reasoning().await.effort.as_deref(),
+        Some("high")
+    );
     server.shutdown().await;
 }
 
@@ -1071,7 +1085,10 @@ async fn profile_refresh_keeps_scoped_binding_until_its_source_route_is_changed(
         .await
         .unwrap();
     baseline.runtime.context_timeout_ms += 1;
-    let assembly = server.prepare_assembly(baseline.clone().into()).await.unwrap();
+    let assembly = server
+        .prepare_assembly(baseline.clone().into())
+        .await
+        .unwrap();
     server
         .publish_profile(assembly, None, || async { Ok(()) })
         .await
@@ -1093,7 +1110,10 @@ async fn profile_refresh_keeps_scoped_binding_until_its_source_route_is_changed(
         "second"
     );
     baseline.providers.get_mut("main").unwrap().model = "first-other".into();
-    let assembly = server.prepare_assembly(baseline.clone().into()).await.unwrap();
+    let assembly = server
+        .prepare_assembly(baseline.clone().into())
+        .await
+        .unwrap();
     server
         .publish_profile(assembly, None, || async { Ok(()) })
         .await

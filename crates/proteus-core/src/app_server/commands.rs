@@ -227,7 +227,8 @@ impl AppServerHandle {
                 let commands = advertised_commands(catalog, has_remember_tool);
                 return Ok(CommandOutput::Display {
                     text: render_command_help(&commands),
-                }.into());
+                }
+                .into());
             }
         }
         // Only /help needs descriptions; unrelated actions may await a service.
@@ -258,12 +259,17 @@ impl AppServerHandle {
                 );
                 return Ok(CommandOutput::Display {
                     text: result.output,
-                }.into());
+                }
+                .into());
             }
             CommandKind::Service => {}
         }
         let text = match name {
-            "status" => return self.config_command_reply(typed_config, CatalogScope::All).await,
+            "status" => {
+                return self
+                    .config_command_reply(typed_config, CatalogScope::All)
+                    .await;
+            }
             "history" => format!("messages: {}", self.history_summary().await.messages),
             "clear" => {
                 self.clear_history().await?;
@@ -287,7 +293,9 @@ impl AppServerHandle {
                         return self.config_command_reply(true, CatalogScope::Active).await;
                     }
                 }
-                return self.config_command_reply(typed_config, CatalogScope::All).await;
+                return self
+                    .config_command_reply(typed_config, CatalogScope::All)
+                    .await;
             }
             "mode" => {
                 if !args.is_empty() {
@@ -300,7 +308,9 @@ impl AppServerHandle {
                     };
                     self.set_permission_mode(mode).await?;
                 }
-                return self.config_command_reply(typed_config, CatalogScope::All).await;
+                return self
+                    .config_command_reply(typed_config, CatalogScope::All)
+                    .await;
             }
             REMEMBER_COMMAND => {
                 ensure!(!args.is_empty(), "usage: /remember [fact|preference] TEXT");

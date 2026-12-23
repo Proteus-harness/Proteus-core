@@ -129,7 +129,10 @@ async fn concurrent_saves_publish_the_same_profile_as_disk() {
     let snapshot = server.config_builder_snapshot().await;
     assert_eq!(snapshot.permission_modes, ["plan", "normal", "full_access"]);
     let model = &snapshot.model_modules[0];
-    let schema = model.config_schema.as_ref().expect("real process model schema");
+    let schema = model
+        .config_schema
+        .as_ref()
+        .expect("real process model schema");
     let export = snapshot
         .plugins
         .iter()

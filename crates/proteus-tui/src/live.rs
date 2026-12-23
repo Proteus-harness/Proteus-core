@@ -121,7 +121,8 @@ impl Live {
                     "session.tool.input.ended",
                     json!({"assistantMessageID":step,"id":id,"text":input.to_string()}),
                 );
-                let mut body = json!({"assistantMessageID":step,"id":id,"input":null,"executed":true});
+                let mut body =
+                    json!({"assistantMessageID":step,"id":id,"input":null,"executed":true});
                 body["input"] = input;
                 out.emit("session.tool.called", body);
                 if let Some(parent) = parent_call_id {

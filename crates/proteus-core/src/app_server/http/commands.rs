@@ -17,9 +17,9 @@ pub(super) async fn app_request_response(
     request: StdioRequest,
     query: Option<&str>,
 ) -> super::HttpResponse {
-    use hyper::StatusCode;
     use super::responses::json_response;
     use crate::app_server::commands::CommandReply;
+    use hyper::StatusCode;
 
     // A generic authenticated /request caller keeps exactly the old response.
     // Only the managed child and an explicit client opt-in may use this form.
@@ -50,20 +50,29 @@ pub(super) async fn app_request_response(
                     output: ConfigOutput,
                     error: Option<String>,
                 }
-                return json_response(StatusCode::OK, &ConfigResponse {
-                    kind: "response",
-                    id,
-                    ok: true,
-                    output: ConfigOutput { kind: "config", config },
-                    error: None,
-                });
+                return json_response(
+                    StatusCode::OK,
+                    &ConfigResponse {
+                        kind: "response",
+                        id,
+                        ok: true,
+                        output: ConfigOutput {
+                            kind: "config",
+                            config,
+                        },
+                        error: None,
+                    },
+                );
             }
             Ok(CommandReply::Legacy(output)) => to_payload(output),
             Err(error) => Err(error),
         };
         return json_response(StatusCode::OK, &command_response(id, result));
     }
-    json_response(StatusCode::OK, &execute_app_request(state, request, query).await)
+    json_response(
+        StatusCode::OK,
+        &execute_app_request(state, request, query).await,
+    )
 }
 
 pub(super) async fn execute_app_request(

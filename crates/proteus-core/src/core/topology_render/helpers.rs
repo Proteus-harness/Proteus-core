@@ -127,8 +127,12 @@ pub(super) fn write_config_and_hooks(out: &mut String, snapshot: &TopologySnapsh
             .expect("writing to String cannot fail");
     }
 
-    writeln!(out, "hooks (ordered): {}", ordered_hooks(snapshot, plain_text))
-        .expect("writing to String cannot fail");
+    writeln!(
+        out,
+        "hooks (ordered): {}",
+        ordered_hooks(snapshot, plain_text)
+    )
+    .expect("writing to String cannot fail");
 }
 
 pub(super) fn write_warnings(out: &mut String, snapshot: &TopologySnapshot) {

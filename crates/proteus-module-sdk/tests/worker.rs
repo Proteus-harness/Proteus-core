@@ -57,7 +57,10 @@ impl ToolModule for Probe {
             "error" => bail!("synthetic module failure"),
             "domain_error" => return Ok(ToolResult::error(input.call.id, "ordinary tool failure")),
             "callback" => host.conversation_snapshot_json()?,
-            "deadline_probe" => match host.invocation().and_then(|invocation| invocation.deadline()) {
+            "deadline_probe" => match host
+                .invocation()
+                .and_then(|invocation| invocation.deadline())
+            {
                 Some(deadline) if std::time::Instant::now() >= deadline => "elapsed".into(),
                 Some(_) => "active".into(),
                 None => "absent".into(),
@@ -187,7 +190,11 @@ impl Drop for Worker {
 
 fn invocation_deadline_probe(worker: &mut Worker, id: &str, budget: Option<u64>) -> Value {
     let input = ProcessToolInvokeInput {
-        call: ToolCall::new(format!("tool-{id}"), "probe", json!({"mode":"deadline_probe"})),
+        call: ToolCall::new(
+            format!("tool-{id}"),
+            "probe",
+            json!({"mode":"deadline_probe"}),
+        ),
         cwd: std::env::current_dir().unwrap(),
         attribution: ExecutionAttribution::detached(new_execution_id()),
         skills: SkillRuntimeSettings::default(),
@@ -207,9 +214,18 @@ fn invocation_deadline_probe(worker: &mut Worker, id: &str, budget: Option<u64>)
 fn sdk_worker_compares_optional_invocation_window_without_changing_format() {
     let mut worker = Worker::new();
     worker.initialize();
-    assert_eq!(invocation_deadline_probe(&mut worker, "h:7:1", None), "absent");
-    assert_eq!(invocation_deadline_probe(&mut worker, "h:7:2", Some(0)), "elapsed");
-    assert_eq!(invocation_deadline_probe(&mut worker, "h:7:3", Some(5_000)), "active");
+    assert_eq!(
+        invocation_deadline_probe(&mut worker, "h:7:1", None),
+        "absent"
+    );
+    assert_eq!(
+        invocation_deadline_probe(&mut worker, "h:7:2", Some(0)),
+        "elapsed"
+    );
+    assert_eq!(
+        invocation_deadline_probe(&mut worker, "h:7:3", Some(5_000)),
+        "active"
+    );
 }
 
 #[test]
@@ -341,24 +357,28 @@ struct CatalogProbe;
 
 impl ToolModule for CatalogProbe {
     fn definitions(&self) -> Vec<ProcessToolDefinition> {
-        [("write_note", "body"), ("ReadNote", "path"), ("read_note", "name")]
-            .into_iter()
-            .map(|(name, field)| ProcessToolDefinition {
-                spec: ToolSpec::new(
-                    name,
-                    "SDK catalog fixture",
-                    json!({
-                        "type": "object",
-                        "required": [field],
-                        "properties": { (field): {"type": "string"} },
-                        "additionalProperties": false,
-                    }),
-                    ToolSafety::ReadOnly,
-                ),
-                model_visible: true,
-                user_command: None,
-            })
-            .collect()
+        [
+            ("write_note", "body"),
+            ("ReadNote", "path"),
+            ("read_note", "name"),
+        ]
+        .into_iter()
+        .map(|(name, field)| ProcessToolDefinition {
+            spec: ToolSpec::new(
+                name,
+                "SDK catalog fixture",
+                json!({
+                    "type": "object",
+                    "required": [field],
+                    "properties": { (field): {"type": "string"} },
+                    "additionalProperties": false,
+                }),
+                ToolSafety::ReadOnly,
+            ),
+            model_visible: true,
+            user_command: None,
+        })
+        .collect()
     }
 
     fn invoke(
@@ -372,12 +392,15 @@ impl ToolModule for CatalogProbe {
 
 #[test]
 fn catalog_lookup_uses_exact_name_and_schema_without_changing_list_order() {
-    let mut worker = Worker::with_factory(|binding| Ok(Box::new(ToolExport::new(binding, CatalogProbe)?)));
+    let mut worker =
+        Worker::with_factory(|binding| Ok(Box::new(ToolExport::new(binding, CatalogProbe)?)));
     worker.initialize();
-    worker.send(json!({"jsonrpc":"2.0", "id":"h:7:1", "method":"list", "params":{
-        "export":{"slot":"tool","module_id":"probe"},
-        "lineage":ProcessInvocationLineage::root("h:7:1"), "params":null,
-    }}));
+    worker.send(
+        json!({"jsonrpc":"2.0", "id":"h:7:1", "method":"list", "params":{
+            "export":{"slot":"tool","module_id":"probe"},
+            "lineage":ProcessInvocationLineage::root("h:7:1"), "params":null,
+        }}),
+    );
     let list = worker.read();
     let names = list["result"]["result"]
         .as_array()

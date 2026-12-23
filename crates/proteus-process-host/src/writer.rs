@@ -143,7 +143,11 @@ impl Drop for WriterThreadExit<'_> {
 
 impl WriterStatus {
     fn fail(&self, reason: impl Into<String>) -> SendFrameError {
-        let mut failure = self.inner.failure.lock().expect("writer status mutex poisoned");
+        let mut failure = self
+            .inner
+            .failure
+            .lock()
+            .expect("writer status mutex poisoned");
         if failure.is_none() {
             *failure = Some(SendFrameError::WriterStopped {
                 reason: reason.into(),
@@ -155,7 +159,8 @@ impl WriterStatus {
     }
 
     fn failure(&self) -> SendFrameError {
-        self.inner.failure
+        self.inner
+            .failure
             .lock()
             .expect("writer status mutex poisoned")
             .clone()
@@ -165,7 +170,8 @@ impl WriterStatus {
     }
 
     fn failure_if_any(&self) -> Option<SendFrameError> {
-        self.inner.failure
+        self.inner
+            .failure
             .lock()
             .expect("writer status mutex poisoned")
             .clone()

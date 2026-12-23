@@ -530,7 +530,10 @@ async fn deleted_selection_metadata_rolls_back_on_source_failure_and_blocks_save
     let epoch = server.runtime.module_epoch().await;
     let mut config = server.authored_profile().await.as_ref().clone();
     config.modes.remove("quiet");
-    let assembly = server.prepare_assembly(config.clone().into()).await.unwrap();
+    let assembly = server
+        .prepare_assembly(config.clone().into())
+        .await
+        .unwrap();
     let error = server
         .publish_profile(assembly, None, || async {
             anyhow::bail!("synthetic source failure")

@@ -344,7 +344,8 @@ mod content_length_header_borrow_tests {
         let payload = json!({"text": "строка 🦀\n with escaped content"});
         let body = payload.to_string();
         let input = format!(
-            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n  content-length  : {}\r\nX-Trace: example\n\r\n{body}Content-Length: 2\n\n17", body.len(),
+            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n  content-length  : {}\r\nX-Trace: example\n\r\n{body}Content-Length: 2\n\n17",
+            body.len(),
         );
         let framing = ContentLengthFraming::default();
         for capacity in 1..=128 {

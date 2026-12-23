@@ -43,7 +43,10 @@ fn read_fold_observes_the_intact_append_then_transfers_original_history() {
         rows.push(m.clone());
         let exact_outer = rows.as_ptr();
         let moved_parts = rows[0].parts.as_ptr();
-        assert_eq!(moved_parts, original_parts, "an immutable append shares its message pages");
+        assert_eq!(
+            moved_parts, original_parts,
+            "an immutable append shares its message pages"
+        );
         let record = append(session, i, rows);
         fold.apply_sequenced_for_read(session, record, &mut sequence, |record| {
             let JournalEntry::HistoryMutated(appended) = &record.entry else {

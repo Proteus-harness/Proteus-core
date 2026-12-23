@@ -529,8 +529,7 @@ impl ModuleRuntime {
         let invocation_id = request_id;
         let thread_id = invocation_id.replace(':', "-");
         let invocation_id_for_thread = invocation_id.clone();
-        let deadline =
-            budget_ms.and_then(|ms| received_at.checked_add(Duration::from_millis(ms)));
+        let deadline = budget_ms.and_then(|ms| received_at.checked_add(Duration::from_millis(ms)));
         match thread::Builder::new()
             .name(format!("component-invocation-{thread_id}"))
             .spawn(move || {

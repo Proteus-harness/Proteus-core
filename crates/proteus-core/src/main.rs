@@ -48,9 +48,9 @@ mod diagnostic_table;
 mod tool_diagnostics;
 
 use cli_app::CliAppClient;
-use cli_commands::{CliCommand, InspectPlanFormat, InspectTopologyFormat, parse_cli_command};
 #[cfg(test)]
 use cli_commands::parse_app_server_http_command;
+use cli_commands::{CliCommand, InspectPlanFormat, InspectTopologyFormat, parse_cli_command};
 use cli_doctor::run_doctor;
 use cli_init::run_init;
 use cli_prompt_replay::run_prompt_replay;

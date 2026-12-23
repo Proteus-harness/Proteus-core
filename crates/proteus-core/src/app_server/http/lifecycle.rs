@@ -12,7 +12,9 @@ use serde_json::{Value, json};
 use super::responses::{ndjson_line, ndjson_response};
 use super::state::HttpAppState;
 use crate::{
-    app_server::{AgentAppServer, AppServerHandle, ResumePreview, ResumeSource, StdioOutput, command_response},
+    app_server::{
+        AgentAppServer, AppServerHandle, ResumePreview, ResumeSource, StdioOutput, command_response,
+    },
     core::{canonicalize_session_dir_path, config_store_root, delete_stored_session},
 };
 

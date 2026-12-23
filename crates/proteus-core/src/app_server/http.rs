@@ -86,7 +86,16 @@ pub async fn run_http_app_server(
     fresh_session: bool,
     http_config: HttpServerConfig,
 ) -> Result<()> {
-    run_http_with_protocol(config, cwd, config_path, resume_session_dir, fresh_session, http_config, false).await
+    run_http_with_protocol(
+        config,
+        cwd,
+        config_path,
+        resume_session_dir,
+        fresh_session,
+        http_config,
+        false,
+    )
+    .await
 }
 
 // Only the CLI's managed child launches this private extension of /request.
@@ -99,7 +108,16 @@ pub async fn run_managed_tui_http_app_server(
     fresh_session: bool,
     http_config: HttpServerConfig,
 ) -> Result<()> {
-    run_http_with_protocol(config, cwd, config_path, resume_session_dir, fresh_session, http_config, true).await
+    run_http_with_protocol(
+        config,
+        cwd,
+        config_path,
+        resume_session_dir,
+        fresh_session,
+        http_config,
+        true,
+    )
+    .await
 }
 
 async fn run_http_with_protocol(
