@@ -297,7 +297,12 @@ pub(super) async fn refresh_after_turn(
         result = server.wait_for_display_refresh() => result.ok().flatten(),
     };
     if cold {
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        tokio::select! {
+            biased;
+            _ = server.profile_stop.cancelled() => return,
+            _ = superseded.cancelled() => return,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(80)) => {},
+        }
     }
     while server
         .events
@@ -306,9 +311,17 @@ pub(super) async fn refresh_after_turn(
     {
         // A pre-start cancellation may leave the same preview current. Only
         // retry that window; a newer settled turn owns a different ticket.
-        if let Some(mut barrier) = server.active_display_barrier().await {
+        let barrier = tokio::select! {
+            biased;
+            _ = server.profile_stop.cancelled() => return,
+            _ = superseded.cancelled() => return,
+            barrier = server.active_display_barrier() => barrier,
+        };
+        if let Some(mut barrier) = barrier {
             committed = None;
             tokio::select! {
+                biased;
+                _ = server.profile_stop.cancelled() => return,
                 _ = superseded.cancelled() => return,
                 result = barrier.wait_for(|done| *done) => if result.is_err() { return; },
             }
@@ -325,10 +338,12 @@ pub(super) async fn refresh_after_turn(
         let store = store.clone();
         let committed = committed.take();
         let receipt = receipt.take();
+        let stop = server.profile_stop.clone();
+        let obsolete = superseded.clone();
         let result = tokio::task::spawn_blocking(move || {
             #[cfg(unix)]
             let _repair = repair;
-            if !events.is_idle_window(&expected) {
+            if stop.is_cancelled() || obsolete.is_cancelled() || !events.is_idle_window(&expected) {
                 return Ok(None);
             }
             if let Some(capture) = committed
@@ -342,7 +357,7 @@ pub(super) async fn refresh_after_turn(
             }
             // A newer commit vetoes cache publication. Do not start a full
             // replay of that new turn on behalf of the obsolete capture.
-            if !events.is_idle_window(&expected) {
+            if stop.is_cancelled() || obsolete.is_cancelled() || !events.is_idle_window(&expected) {
                 return Ok(None);
             }
             #[cfg(unix)]
@@ -357,6 +372,11 @@ pub(super) async fn refresh_after_turn(
             project_completed_transcript(&store).map(Some)
         })
         .await;
+        // An admitted storage operation still drains; its result no longer
+        // belongs to this view once the profile or cleanup has been canceled.
+        if server.profile_stop.is_cancelled() || superseded.is_cancelled() {
+            return;
+        }
         match result {
             Ok(Ok(Some(history))) => {
                 if matches!(

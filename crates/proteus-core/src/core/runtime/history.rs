@@ -373,26 +373,62 @@ pub(super) fn refresh_committed_history(
             originals.insert(row.id, index);
         }
     }
-    // Each batch gets (offset within the live batch, destination in durable).
-    let mut targets = vec![Vec::new(); count.div_ceil(BATCH)];
-    for (index, row) in durable.iter().enumerate() {
-        if let Some(&source) = originals.get(&row.id)
-            && source < count
-        {
-            targets[source / BATCH].push((source % BATCH, index));
+    // Assign one contiguous range per live batch, reserving only for
+    // matching identities. Checkpoints can replace nearly all rows.
+    let mut offsets = vec![0; count.div_ceil(BATCH) + 1];
+    let source_for =
+        |row: &CanonicalMessage| originals.get(&row.id).copied().filter(|&i| i < count);
+    let mut sparse = [(0, 0); BATCH];
+    let mut matched = 0;
+    let positions = || {
+        durable
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| Some((source_for(row)?, index)))
+    };
+    for position @ (source, _) in positions() {
+        offsets[source / BATCH] += 1;
+        if let Some(slot) = sparse.get_mut(matched) {
+            *slot = position;
         }
+        matched += 1;
     }
+    for i in 1..offsets.len() {
+        offsets[i] += offsets[i - 1];
+    }
+    let mut targets = vec![(0usize, 0usize); matched];
+    // Fill backward from each batch end to preserve durable order within
+    // the batch. The decremented offsets then point to its start.
+    let save = |(source, index): (usize, usize)| {
+        let offset = &mut offsets[source / BATCH];
+        *offset -= 1;
+        targets[*offset] = (source % BATCH, index);
+    };
+    if let Some(sparse) = sparse.get(..matched) {
+        // Compaction often carries only a few old rows into the new history.
+        sparse.iter().copied().rev().for_each(save);
+    } else {
+        positions().rev().for_each(save);
+    }
+    *offsets.last_mut().expect("end offset") = matched;
     drop(originals);
 
     // Validate every row in order before moving any live data. Only matching
     // destinations may inherit the original instead of the stored value.
-    for (live, slots) in history.chunks(BATCH).zip(&mut targets) {
+    for (live, range) in history.chunks(BATCH).zip(offsets.windows(2)) {
         let redacted = crate::core::session_journal::redacted_history(live)?;
-        slots.retain(|&(source, index)| durable[index] == redacted[source]);
+        for (source, index) in &mut targets[range[0]..range[1]] {
+            if durable[*index] != redacted[*source] {
+                *source = BATCH;
+            }
+        }
     }
-    for (live, slots) in history.chunks_mut(BATCH).zip(targets) {
+    for (live, range) in history.chunks_mut(BATCH).zip(offsets.windows(2)) {
         let mut moved: [Option<usize>; BATCH] = [None; BATCH];
-        for (source, index) in slots {
+        for &(source, index) in &targets[range[0]..range[1]] {
+            if source == BATCH {
+                continue;
+            }
             if let Some(first) = moved[source] {
                 durable[index] = durable[first].clone();
             } else {
@@ -519,6 +555,57 @@ mod tests {
         assert_eq!(history[1], first);
         assert_eq!(history[2], history[0]);
         assert_eq!(history[0].name.as_deref(), Some("last"));
+    }
+
+    #[test]
+    fn refresh_reordered_checkpoint_reuses_only_matching_live_rows() {
+        let mut history: Vec<_> = (0..513)
+            .map(|i| {
+                CanonicalMessage::text(MessageRole::Assistant, i.to_string())
+                    .with_metadata(serde_json::json!({"secret": i}))
+            })
+            .collect();
+        let redacted = crate::core::session_journal::redacted_history(&history).unwrap();
+        // Nonmonotonic destinations, crossing every batch, with two matching
+        // duplicates and one checkpoint edit to the same original identity.
+        let mut durable: Vec<_> = (0..513)
+            .map(|i| redacted[(i * 127) % 513].clone())
+            .collect();
+        let alternate = durable[0].clone();
+        durable[0].name = Some("checkpoint edit".into());
+        durable.push(alternate.clone());
+        durable.push(alternate);
+        let original = history[0].clone();
+
+        refresh_committed_history(&mut history, durable).unwrap();
+
+        assert_eq!(history[0].name.as_deref(), Some("checkpoint edit"));
+        for (i, row) in history.iter().enumerate().take(513).skip(1) {
+            assert_eq!(row.metadata["secret"], (i * 127) % 513);
+        }
+        assert_eq!(history[513..], [original.clone(), original]);
+    }
+
+    #[test]
+    fn refresh_long_replacement_keeps_one_late_matching_live_row() {
+        let mut history: Vec<_> = (0..65)
+            .map(|i| CanonicalMessage::text(MessageRole::Assistant, i.to_string()))
+            .collect();
+        history[1].metadata = serde_json::json!({"secret": "keep live"}).into();
+        let mut durable: Vec<_> = (0..1_024)
+            .map(|_| CanonicalMessage::text(MessageRole::System, "replacement"))
+            .collect();
+        durable[1_000] = crate::core::session_journal::redacted_history(&history[1..2])
+            .unwrap()
+            .pop()
+            .unwrap();
+        let original = history[1].clone();
+
+        refresh_committed_history(&mut history, durable).unwrap();
+
+        assert_eq!(history.len(), 1_024);
+        assert_eq!(history[1_000], original);
+        assert_eq!(history[1_001].role, MessageRole::System);
     }
 
     #[cfg(unix)]

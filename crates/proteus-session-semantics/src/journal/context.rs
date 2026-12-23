@@ -3,7 +3,7 @@ use im::{OrdMap, OrdSet};
 use anyhow::{Result, bail};
 use uuid::Uuid;
 
-use super::projection::ExecutionFactOwner;
+use super::{ordered_pending::ordered_pending_ids, projection::ExecutionFactOwner};
 
 /// Context builds share the execution recorder's attribution and have no
 /// caller-selected operation owner or conversation requirement.
@@ -39,13 +39,6 @@ impl ContextLifecycle {
     }
 
     pub(super) fn interrupted(&self) -> Vec<Uuid> {
-        let mut pending = self
-            .requests
-            .keys()
-            .filter(|invocation_id| !self.responses.contains(invocation_id))
-            .copied()
-            .collect::<Vec<_>>();
-        pending.sort_unstable();
-        pending
+        ordered_pending_ids(self.requests.keys(), &self.responses)
     }
 }

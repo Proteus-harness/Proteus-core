@@ -15,29 +15,22 @@ pub struct MessageParts(Arc<Page>);
 
 // A detached page never inherits a digest. The memo is deliberately absent
 // from serde, equality and debug, and cannot be populated by a caller.
-struct Page {
-    body: Body,
-    digest: OnceLock<Box<Memo>>,
-}
-
-// Keep the common case the size of the original Vec. Only Deref needs a
-// stable address for a loaded page, tied to the lifetime of this Arc<Page>.
-enum Body {
-    Resident(Vec<CanonicalPart>),
-    Stored(Box<Stored>),
+enum Page {
+    Resident(Vec<CanonicalPart>, OnceLock<Box<Memo>>),
+    Stored(Stored),
 }
 
 struct Stored {
     record: Arc<Record>,
-    loaded: OnceLock<Vec<CanonicalPart>>,
+    // The usual memo lives in the immutable record. Only a re-cooled copy
+    // with a changed envelope needs a different memo for the same body.
+    override_memo: Option<Box<Memo>>,
+    loaded: OnceLock<Box<Vec<CanonicalPart>>>,
 }
 
 impl Default for Page {
     fn default() -> Self {
-        Self {
-            body: Body::Resident(Vec::new()),
-            digest: OnceLock::new(),
-        }
+        Self::Resident(Vec::new(), OnceLock::new())
     }
 }
 
@@ -52,45 +45,55 @@ impl std::fmt::Debug for MessageParts {
 
 impl Clone for Page {
     fn clone(&self) -> Self {
-        Self {
-            body: Body::Resident(match &self.body {
-                Body::Resident(parts) => parts.clone(),
-                Body::Stored(stored) => stored
-                    .loaded
-                    .get()
-                    .cloned()
-                    .unwrap_or_else(|| stored.record.load()),
-            }),
-            digest: Default::default(),
-        }
+        let parts = match self {
+            Self::Resident(parts, _) => parts.clone(),
+            Self::Stored(stored) => stored
+                .loaded
+                .get()
+                .map(|v| v.as_ref().clone())
+                .unwrap_or_else(|| stored.record.load()),
+        };
+        Self::Resident(parts, OnceLock::new())
     }
 }
 
 impl MessageParts {
-    pub(super) fn memo(&self) -> &OnceLock<Box<Memo>> {
-        &self.0.digest
+    pub(super) fn memo(&self) -> Option<&Memo> {
+        match self.0.as_ref() {
+            Page::Resident(_, memo) => memo.get().map(Box::as_ref),
+            Page::Stored(stored) => Some(
+                stored
+                    .override_memo
+                    .as_deref()
+                    .unwrap_or(&stored.record.memo),
+            ),
+        }
     }
 
-    pub(super) fn stored(record: Arc<Record>, digest: Box<Memo>) -> Self {
-        Self(Arc::new(Page {
-            body: Body::Stored(Box::new(Stored {
-                record,
-                loaded: OnceLock::new(),
-            })),
-            digest: OnceLock::from(digest),
-        }))
+    pub(super) fn remember_memo(&self, memo: Memo) {
+        if let Page::Resident(_, cell) = self.0.as_ref() {
+            let _ = cell.set(Box::new(memo));
+        }
+    }
+
+    pub(super) fn stored(record: Arc<Record>, override_memo: Option<Box<Memo>>) -> Self {
+        Self(Arc::new(Page::Stored(Stored {
+            record,
+            override_memo,
+            loaded: OnceLock::new(),
+        })))
     }
 
     pub(super) fn record(&self) -> Option<&Arc<Record>> {
-        match &self.0.body {
-            Body::Resident(_) => None,
-            Body::Stored(stored) => Some(&stored.record),
+        match self.0.as_ref() {
+            Page::Resident(_, _) => None,
+            Page::Stored(stored) => Some(&stored.record),
         }
     }
 
     /// True when no decoded copy is retained. Never reads the backing file.
     pub fn is_cold(&self) -> bool {
-        matches!(&self.0.body, Body::Stored(stored) if stored.loaded.get().is_none())
+        matches!(self.0.as_ref(), Page::Stored(stored) if stored.loaded.get().is_none())
     }
 
     /// Byte length of a stored singleton text or a plain successful tool
@@ -101,9 +104,9 @@ impl MessageParts {
     }
 
     pub fn len(&self) -> usize {
-        match &self.0.body {
-            Body::Resident(parts) => parts.len(),
-            Body::Stored(stored) => stored.record.bindings.len(),
+        match self.0.as_ref() {
+            Page::Resident(parts, _) => parts.len(),
+            Page::Stored(stored) => stored.record.bindings().len(),
         }
     }
 
@@ -117,8 +120,8 @@ impl MessageParts {
         &'a self,
         mut visit: impl FnMut(PartId, Option<&'a str>, Option<&'a str>),
     ) {
-        match &self.0.body {
-            Body::Resident(parts) => {
+        match self.0.as_ref() {
+            Page::Resident(parts, _) => {
                 for part in parts {
                     match &part.payload {
                         ContentPart::ToolCall { call } => visit(part.part_id, Some(&call.id), None),
@@ -129,8 +132,8 @@ impl MessageParts {
                     }
                 }
             }
-            Body::Stored(stored) => {
-                for binding in &stored.record.bindings {
+            Page::Stored(stored) => {
+                for binding in stored.record.bindings() {
                     visit(
                         binding.id,
                         binding.call.as_deref(),
@@ -142,9 +145,9 @@ impl MessageParts {
     }
 
     fn view(&self) -> io::Result<Cow<'_, [CanonicalPart]>> {
-        Ok(match &self.0.body {
-            Body::Resident(parts) => Cow::Borrowed(parts),
-            Body::Stored(stored) => match stored.loaded.get() {
+        Ok(match self.0.as_ref() {
+            Page::Resident(parts, _) => Cow::Borrowed(parts),
+            Page::Stored(stored) => match stored.loaded.get() {
                 Some(parts) => Cow::Borrowed(parts),
                 None => Cow::Owned(stored.record.read()?),
             },
@@ -160,19 +163,17 @@ impl MessageParts {
 
 impl From<Vec<CanonicalPart>> for MessageParts {
     fn from(parts: Vec<CanonicalPart>) -> Self {
-        Self(Arc::new(Page {
-            body: Body::Resident(parts),
-            digest: Default::default(),
-        }))
+        Self(Arc::new(Page::Resident(parts, OnceLock::new())))
     }
 }
 impl From<MessageParts> for Vec<CanonicalPart> {
     fn from(parts: MessageParts) -> Self {
-        match Arc::unwrap_or_clone(parts.0).body {
-            Body::Resident(parts) => parts,
-            Body::Stored(stored) => stored
+        match Arc::unwrap_or_clone(parts.0) {
+            Page::Resident(parts, _) => parts,
+            Page::Stored(stored) => stored
                 .loaded
                 .into_inner()
+                .map(|v| *v)
                 .unwrap_or_else(|| stored.record.load()),
         }
     }
@@ -185,23 +186,27 @@ impl FromIterator<CanonicalPart> for MessageParts {
 impl Deref for MessageParts {
     type Target = Vec<CanonicalPart>;
     fn deref(&self) -> &Self::Target {
-        match &self.0.body {
-            Body::Resident(parts) => parts,
-            Body::Stored(stored) => stored.loaded.get_or_init(|| stored.record.load()),
+        match self.0.as_ref() {
+            Page::Resident(parts, _) => parts,
+            Page::Stored(stored) => stored.loaded.get_or_init(|| Box::new(stored.record.load())),
         }
     }
 }
 impl DerefMut for MessageParts {
     fn deref_mut(&mut self) -> &mut Self::Target {
         let page = Arc::make_mut(&mut self.0);
-        page.digest.take();
-        if let Body::Stored(stored) = &mut page.body {
-            page.body =
-                Body::Resident(stored.loaded.take().unwrap_or_else(|| stored.record.load()));
+        if let Page::Stored(stored) = page {
+            let parts = stored
+                .loaded
+                .take()
+                .map(|v| *v)
+                .unwrap_or_else(|| stored.record.load());
+            *page = Page::Resident(parts, OnceLock::new());
         }
-        let Body::Resident(parts) = &mut page.body else {
+        let Page::Resident(parts, digest) = page else {
             unreachable!()
         };
+        digest.take();
         parts
     }
 }
@@ -248,6 +253,34 @@ impl<'de> Deserialize<'de> for MessageParts {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Vec::deserialize(deserializer).map(Self::from)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_cold_body_fits_the_resident_page_and_thaws_only_on_deref() {
+    use super::{CanonicalMessage, HistoryPages, MessageRole};
+    assert_eq!(
+        std::mem::size_of::<Page>(),
+        std::mem::size_of::<(Vec<CanonicalPart>, OnceLock<Box<Memo>>)>()
+    );
+    let pages = HistoryPages::default();
+    let mut rows = [CanonicalMessage::text(
+        MessageRole::User,
+        "x".repeat(2 * 1024 * 1024 + 1),
+    )];
+    pages.evict(&mut rows).unwrap();
+    let parts = &rows[0].parts;
+    let mut edit = parts.clone();
+    assert!(parts.is_cold());
+    parts.with_parts(|v| assert_eq!(v.len(), 1));
+    edit.clear();
+    assert!(parts.is_cold());
+    assert_eq!(parts.as_slice().len(), 1);
+    assert!(!parts.is_cold());
+    let mut edit = parts.clone();
+    edit.clear();
+    let decoded: Vec<CanonicalPart> = rows.into_iter().next().unwrap().parts.into();
+    assert_eq!(decoded.len(), 1);
 }
 
 #[cfg(test)]

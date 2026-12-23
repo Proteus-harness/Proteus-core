@@ -84,7 +84,7 @@ impl TurnTracker {
         match event {
             Event::ModelRequestPrepared { .. } => {
                 self.iterations = self.iterations.saturating_add(1);
-                self.stream_buffer.clear();
+                self.discard_stream_buffer();
                 self.reset_stream();
             }
             Event::AssistantTextDelta { text, .. } => {
@@ -94,11 +94,22 @@ impl TurnTracker {
                 if self.stream_has_text {
                     self.last_text = Some(std::mem::take(&mut self.stream_buffer));
                 } else {
-                    self.stream_buffer.clear();
+                    self.discard_stream_buffer();
                 }
                 self.reset_stream();
             }
             _ => {}
+        }
+    }
+
+    fn discard_stream_buffer(&mut self) {
+        // An unlimited summary may briefly collect a large discarded stream.
+        // Keep ordinary scratch, but do not pin the burst through later calls.
+        const MAX_RETAINED_SCRATCH_BYTES: usize = 64 * 1024;
+        if self.stream_buffer.capacity() > MAX_RETAINED_SCRATCH_BYTES {
+            self.stream_buffer = String::new();
+        } else {
+            self.stream_buffer.clear();
         }
     }
 
@@ -636,6 +647,40 @@ mod summary_tests {
         });
         tracker.observe(&text_event("  "));
         assert_eq!(tracker.take_partial_text(), "　");
+    }
+
+    #[test]
+    fn oversized_discarded_stream_does_not_remain_during_the_next_model_call() {
+        const LARGE: usize = 4 * 1024 * 1024;
+        for (discarded, next) in [
+            (
+                " ".repeat(LARGE),
+                Event::ModelResponseReceived {
+                    finish_reason: FinishReason::Stop,
+                },
+            ),
+            (
+                "x".repeat(LARGE),
+                Event::ModelRequestPrepared {
+                    model: ModelRef::new("fake", "next"),
+                },
+            ),
+        ] {
+            let mut tracker = TurnTracker::new(None);
+            tracker.observe(&text_event("previous answer"));
+            tracker.observe(&Event::ModelResponseReceived {
+                finish_reason: FinishReason::Stop,
+            });
+            tracker.observe(&text_event(&discarded));
+            let before = tracker.stream_buffer.capacity();
+            assert!(before >= LARGE);
+            tracker.observe(&next);
+            let after = tracker.stream_buffer.capacity();
+            tracker.observe(&text_event(" "));
+            assert_eq!(tracker.take_partial_text(), "previous answer");
+            println!("discarded child stream scratch: {before} -> {after}");
+            assert!(after <= 64 * 1024, "discarded stream pinned its allocation");
+        }
     }
 
     #[test]

@@ -1,7 +1,9 @@
 //! Root-owned read capability. No session lookup or cross-thread access.
 use crate::contracts::{ConversationReader, ConversationSnapshot};
+use crate::model_standard::CanonicalMessage;
 use anyhow::Result;
 use async_trait::async_trait;
+use proteus_contracts::app_protocol::AppContextHistorySummary;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -13,6 +15,45 @@ impl super::AgentRuntime {
     /// This does not start/resume a turn or mutate durable history.
     pub async fn conversation_snapshot(&self) -> Result<ConversationSnapshot> {
         self.session.conversation_reader().read().await
+    }
+
+    /// A context map needs counts, not its own copy of the conversation.
+    pub(crate) async fn context_history_summary(&self) -> Result<AppContextHistorySummary> {
+        self.project_history(crate::core::summarize_context_history)
+            .await
+    }
+
+    /// Project the admitted history without copying unneeded canonical fields.
+    pub(crate) async fn project_history<T: Send + 'static>(
+        &self,
+        project: impl FnOnce(&[CanonicalMessage]) -> T + Send + 'static,
+    ) -> Result<T> {
+        match history_read(
+            &self.session.history,
+            &self.session.history_resident,
+            &self.session.cold_history_read,
+        )
+        .await
+        {
+            HistoryRead::Resident(history) => {
+                if history.is_empty() {
+                    return Ok(project(&[]));
+                }
+                // Arc snapshot preserves the chosen revision, without holding
+                // the live history mutex during projection or cloning bodies.
+                let snapshot = Arc::clone(&history);
+                drop(history);
+                Ok(tokio::task::spawn_blocking(move || project(&snapshot)).await?)
+            }
+            HistoryRead::Cold(admission) => {
+                project_pinned_conversation(
+                    self.session.session_store.clone(),
+                    admission,
+                    move |snapshot| project(&snapshot.messages),
+                )
+                .await
+            }
+        }
     }
 }
 
@@ -40,7 +81,7 @@ pub(super) struct TurnConversation {
 }
 
 pub(super) enum HistoryRead<'a> {
-    Resident(MutexGuard<'a, Arc<Vec<crate::model_standard::CanonicalMessage>>>),
+    Resident(MutexGuard<'a, Arc<Vec<CanonicalMessage>>>),
     Cold(OwnedMutexGuard<()>),
 }
 
@@ -69,11 +110,19 @@ pub(super) async fn read_pinned_conversation(
     store: Option<crate::core::SessionStore>,
     admission: OwnedMutexGuard<()>,
 ) -> Result<ConversationSnapshot> {
+    project_pinned_conversation(store, admission, std::convert::identity).await
+}
+
+async fn project_pinned_conversation<T: Send + 'static>(
+    store: Option<crate::core::SessionStore>,
+    admission: OwnedMutexGuard<()>,
+    project: impl FnOnce(ConversationSnapshot) -> T + Send + 'static,
+) -> Result<T> {
     let store = store.ok_or_else(|| anyhow::anyhow!("nonresident history has no session store"))?;
     tokio::task::spawn_blocking(move || {
         // A disconnected reader cannot prematurely release the decode slot.
         let _admission = admission;
-        store.conversation_snapshot()
+        store.conversation_snapshot().map(project)
     })
     .await?
 }
@@ -109,5 +158,39 @@ impl ConversationReader for TurnConversation {
                 .unwrap_or_else(|| self.revision.load(std::sync::atomic::Ordering::SeqCst)),
             model_context: context.snapshot(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        core::{AgentRuntime, AppConfig},
+        model_standard::{CanonicalMessage, MessageRole},
+    };
+
+    #[tokio::test]
+    async fn resident_context_summary_preserves_history_and_matches_structural_read() {
+        let workspace = tempfile::tempdir().unwrap();
+        let runtime = AgentRuntime::builder(AppConfig::default(), workspace.path().into())
+            .with_module_catalog(crate::test_support::module_catalog())
+            .build()
+            .unwrap();
+        let mut user = CanonicalMessage::text(MessageRole::User, "prompt");
+        user.metadata =
+            serde_json::json!({"nested": ["unicode 🦀", "a".repeat(512 * 1024)]}).into();
+        let rows = Arc::new(vec![
+            user,
+            CanonicalMessage::text(MessageRole::Assistant, "answer"),
+        ]);
+        *runtime.session.history.lock().await = Arc::clone(&rows);
+
+        let summary = runtime.context_history_summary().await.unwrap();
+        let baseline = crate::core::summarize_context_history(&runtime.history().await.unwrap());
+        assert_eq!(summary, baseline);
+        assert_eq!(summary.messages, 2);
+        assert_eq!(summary.user_messages, 1);
+        assert_eq!(summary.assistant_messages, 1);
+        assert!(Arc::ptr_eq(&*runtime.session.history.lock().await, &rows));
     }
 }

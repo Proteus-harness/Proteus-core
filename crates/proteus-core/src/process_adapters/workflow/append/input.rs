@@ -45,6 +45,7 @@ impl ProcessWorkflowDispatcher {
     ) -> HostRequestFuture {
         let negotiated = self.append.clone().zip(self.prefix.clone());
         let host = self.runtime.clone();
+        let inputs = self.inputs();
         Box::pin(async move {
             let invalid = |msg: &str| ProcessModuleRpcError::new(-32602, msg.to_owned());
             let (receipts, initial) =
@@ -79,11 +80,21 @@ impl ProcessWorkflowDispatcher {
             let failure = "model failure serialization";
             if method == WORKFLOW_HOST_PREPARE_CONTEXT_METHOD {
                 let mut input: WorkflowPrepareContextRequest = decode(params, method)?;
-                expand(&mut input.input.messages, opening, rows);
+                // A verified opening may contain thousands of immutable
+                // references. Fingerprint the compact form for this local
+                // acknowledgement, not every stub twice on every step.
+                let short = (view.opening && inputs.supports_runs())
+                    .then(|| crate::process_adapters::history_runs::packed(opening))
+                    .flatten();
+                expand(
+                    &mut input.input.messages,
+                    short.as_deref().unwrap_or(opening),
+                    rows,
+                );
                 let expected = WorkflowCheckpointPrefix::of(&input.input.messages)
                     .map_err(|e| invalid(&e.to_string()))?;
                 return encode_operation_with(
-                    host.prepare_context(input.input).await,
+                    inputs.prepare(&host, input.input).await,
                     method,
                     failure,
                     |result, method| compact_preparation(result, expected, method),
@@ -93,14 +104,14 @@ impl ProcessWorkflowDispatcher {
             expand(&mut input.request.messages, opening, rows);
             if method == WORKFLOW_HOST_START_MODEL_STREAM_METHOD {
                 encode_operation_with(
-                    host.start_model_stream(input.request).await,
+                    inputs.start(&host, input.request).await,
                     method,
                     failure,
                     encode,
                 )
             } else {
                 encode_operation_with(
-                    host.complete_model(input.request).await,
+                    inputs.complete(&host, input.request).await,
                     method,
                     failure,
                     encode_model_response,

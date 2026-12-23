@@ -336,7 +336,9 @@ fn rebasing_large_results_does_not_copy_or_pin_the_previous_page() {
         "later model item",
     ));
 
-    let (_, resident) = capture.rebase(&current, &proposed, &bindings, false).unwrap();
+    let (_, resident) = capture
+        .rebase(&current, &proposed, &bindings, false)
+        .unwrap();
     assert_eq!(resident.last().unwrap(), &expected);
     let shares_resident = std::ptr::eq(
         current[1].parts.as_slice(),
@@ -345,7 +347,9 @@ fn rebasing_large_results_does_not_copy_or_pin_the_previous_page() {
 
     HistoryPages::default().evict(&mut current).unwrap();
     assert!(current[1].parts.is_cold());
-    let (_, cold) = capture.rebase(&current, &proposed, &bindings, false).unwrap();
+    let (_, cold) = capture
+        .rebase(&current, &proposed, &bindings, false)
+        .unwrap();
     let still_cold = current[1].parts.is_cold() && cold.last().unwrap().parts.is_cold();
 
     let mut wrong_scope = current;
@@ -381,6 +385,77 @@ fn rebase_keeps_the_existing_lookup_for_a_different_raw_result_id() {
     let expected = bindings[1].message(result.clone());
     proposed.push(CanonicalMessage::text(MessageRole::Assistant, "later"));
 
-    let (_, rebased) = capture.rebase(&current, &proposed, &bindings, false).unwrap();
+    let (_, rebased) = capture
+        .rebase(&current, &proposed, &bindings, false)
+        .unwrap();
     assert_eq!(rebased.last().unwrap(), &expected);
+}
+
+#[test]
+fn owned_extension_retains_its_buffer_and_rejects_a_changed_prefix() {
+    let current = vec![CanonicalMessage::text(MessageRole::User, "original")];
+    let capture = HistoryCapture::new(&current, &[]).unwrap();
+    let mut proposed = current.clone();
+    proposed.push(CanonicalMessage::text(MessageRole::Assistant, "new"));
+    let buffer = proposed.as_ptr();
+    let (_, mut rebased) = capture
+        .rebase_proposal(&current, std::borrow::Cow::Owned(proposed), &[], false)
+        .unwrap();
+    assert_eq!(buffer, rebased.as_ptr());
+    rebased[0] = CanonicalMessage::text(MessageRole::User, "replacement");
+    assert!(
+        capture
+            .rebase_proposal(&current, std::borrow::Cow::Owned(rebased), &[], false)
+            .is_err()
+    );
+}
+
+#[test]
+fn wide_history_capture_rebuilds_order_index_after_wire_roundtrip() {
+    const COUNT: usize = 256;
+    let calls: Vec<_> = (0..COUNT)
+        .map(|i| ToolCall::new(format!("call-{i}"), "read", json!({"row": i})))
+        .collect();
+    let bindings: Vec<_> = calls
+        .iter()
+        .cloned()
+        .map(WorkflowToolResultBinding::new)
+        .collect();
+    let mut history = call_history(&calls);
+    let mut capture = HistoryCapture::new(&history, &bindings).unwrap();
+    for i in (0..COUNT).step_by(2).rev() {
+        capture.validate_call(&calls[i]).unwrap();
+        capture
+            .record(&mut history, &ToolResult::ok(calls[i].id.clone(), "result"))
+            .unwrap();
+    }
+    let wire = serde_json::to_value(&capture).unwrap();
+    assert!(wire.get("lookup").is_none());
+    assert_eq!(wire.as_object().unwrap().len(), 2);
+    let mut capture: HistoryCapture = serde_json::from_value(wire).unwrap();
+    for i in (1..COUNT).step_by(2).rev() {
+        assert!(capture.contains_call(&calls[i].id));
+        assert_eq!(
+            capture
+                .record_at(&mut history, &ToolResult::ok(calls[i].id.clone(), "result"))
+                .unwrap(),
+            Some(1 + (i + 1) / 2)
+        );
+    }
+    assert_eq!(
+        history[1..].iter().map(|row| row.id).collect::<Vec<_>>(),
+        bindings
+            .iter()
+            .map(|binding| binding.message_id)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        capture
+            .record(
+                &mut history,
+                &ToolResult::ok(calls[0].id.clone(), "duplicate")
+            )
+            .is_err()
+    );
+    assert_eq!(history.len(), COUNT + 1);
 }

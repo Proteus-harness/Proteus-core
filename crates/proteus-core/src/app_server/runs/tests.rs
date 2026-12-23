@@ -377,3 +377,45 @@ async fn http_model_idle_keeps_warm_runs_but_retires_read_only_sessions_and_rest
     assert_eq!(starts(), 3);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn profile_stop_releases_post_turn_display_wait_before_newer_run_settles() {
+    let root = tempfile::tempdir().unwrap();
+    // A fresh runtime without a config path is memory-only and skips display repair.
+    let server = crate::app_server::AgentAppServer::launch(
+        finalization_config(),
+        root.path().into(),
+        Some(&root.path().join("config.toml")),
+    )
+    .await
+    .unwrap();
+    assert!(server.runtime.session_store().is_some());
+    assert!(server.display_refresh.is_none());
+    let ticket = server.events.completed_history_identity().unwrap();
+    let (settled_tx, settled) = watch::channel(false);
+    server
+        .register_test_run_until("newer", CancellationToken::new(), settled)
+        .await;
+    let mut cleanup = std::pin::pin!(crate::app_server::read_model::refresh_after_turn(
+        &server,
+        ticket,
+        None,
+        CancellationToken::new(),
+    ));
+    // Enter the watch first; canceling earlier would exercise startup's
+    // already-cancelable wait instead of the newer-run barrier.
+    std::future::poll_fn(|context| {
+        assert!(cleanup.as_mut().poll(context).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    server.profile_stop.cancel();
+    std::future::poll_fn(|context| {
+        assert!(cleanup.as_mut().poll(context).is_ready());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    assert!(!*settled_tx.borrow());
+    settled_tx.send_replace(true);
+    server.shutdown().await;
+}

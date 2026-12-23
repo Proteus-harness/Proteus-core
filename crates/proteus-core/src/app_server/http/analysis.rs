@@ -48,47 +48,48 @@ async fn project_from_store(
 ) -> Result<AppSessionAnalysis> {
     tokio::task::spawn_blocking(move || {
         let store = open_store()?;
-        let records = store.load_validated_records()?;
-        project(store.session_id(), records, requested)
+        project(store.session_id(), requested, |consume| {
+            store.visit_validated_records(consume)
+        })
     })
     .await?
 }
 
 fn project(
     session_id: proteus_contracts::domain::SessionId,
-    mut records: Vec<JournalRecord>,
     requested: Option<TurnId>,
+    scan: impl FnOnce(&mut dyn FnMut(JournalRecord)) -> Result<()>,
 ) -> Result<AppSessionAnalysis> {
-    let revision = records.last().map_or(0, |record| record.session_seq);
-    let selected_id = requested.or_else(|| {
-        records.iter().rev().find_map(|record| {
-            if matches!(record.entry, JournalEntry::TurnOpened(_)) {
-                record.turn_id
-            } else {
-                None
-            }
-        })
-    });
+    let mut selected_id = requested;
+    let mut revision = 0;
+    let mut selected_records = Vec::new();
     let mut turns: Vec<AppAnalysisTurn> = Vec::new();
     // Journal validation guarantees one opening and at most one settlement per turn.
     // Only unsettled turns need an index; a requested turn may already have settled.
     let mut unsettled_indices = HashMap::new();
     let mut missing_requested = requested;
-    // Build the catalogue while dropping payloads unrelated to the selected turn.
-    records.retain_mut(|record| {
+    // The scan validates physical EOF before any result is published.
+    // Keep only detail records for the requested or latest opened turn.
+    scan(&mut |mut record| {
+        revision = record.session_seq;
         let Some(turn_id) = record.turn_id else {
-            return false;
+            return;
         };
+        if requested.is_none() && matches!(record.entry, JournalEntry::TurnOpened(_)) {
+            selected_id = Some(turn_id);
+            // A previous provisional latest turn can be arbitrarily large.
+            selected_records = Vec::new();
+        }
         let selected = Some(turn_id) == selected_id;
         match &mut record.entry {
             // Already validated; analysis never renders these context payloads
             // or history mutations without a visible compaction report.
             JournalEntry::ContextRequestRecorded(_) | JournalEntry::ContextResponseRecorded(_) => {
-                return false;
+                return;
             }
             JournalEntry::HistoryMutated(history) => {
                 if !selected || history.compaction.is_none() {
-                    return false;
+                    return;
                 }
                 // The detail step consumes only the report and revision. Release
                 // the validated checkpoint's model history and bindings now.
@@ -122,14 +123,16 @@ fn project(
             }
             _ => {}
         }
-        selected
-    });
+        if selected {
+            selected_records.push(record);
+        }
+    })?;
     if missing_requested.is_some() {
         return Err(anyhow!("requested turn does not belong to this session"));
     }
     drop(unsettled_indices);
     let selected = selected_id
-        .map(|id| turn_details(records, id))
+        .map(|id| turn_details(selected_records, id))
         .transpose()?;
     Ok(AppSessionAnalysis {
         session_id,

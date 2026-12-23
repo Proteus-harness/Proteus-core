@@ -11,7 +11,21 @@ pub(super) struct SessionPages(
 
 impl SessionPages {
     pub(super) fn rotate(&self) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+        drop(self.take_generation());
+    }
+
+    pub(super) fn take_generation(&self) -> crate::model_standard::HistoryPages {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub(super) fn replace_generation(
+        &self,
+        pages: crate::model_standard::HistoryPages,
+    ) -> crate::model_standard::HistoryPages {
+        std::mem::replace(
+            &mut *self.0.lock().unwrap_or_else(|e| e.into_inner()),
+            pages,
+        )
     }
 
     pub(super) fn cool(&self, rows: &mut [crate::model_standard::CanonicalMessage]) {
@@ -42,6 +56,9 @@ impl super::SessionState {
         // rechecks residency after acquiring the run lock.
         let _gate = self.deferred_resume_validation.lock().await;
         let mut history = self.history.lock().await;
+        // Cancellation while waiting for context must leave the still-resident
+        // conversation intact. Acquire both locks before evicting either.
+        let mut context = self.model_context.lock().await;
         if self.history_resident.load(Ordering::SeqCst) {
             self.history_count.store(history.len(), Ordering::SeqCst);
         }
@@ -50,21 +67,26 @@ impl super::SessionState {
             "release.before_history_drop",
             &[("history", history.len())],
         );
-        *history = Default::default();
-        self.pages.rotate();
-        #[cfg(feature = "memory-diagnostics")]
-        crate::memory_diagnostics::point("release.after_history_drop", &[]);
-        *self.model_context.lock().await = Default::default();
-        #[cfg(feature = "memory-diagnostics")]
-        crate::memory_diagnostics::point("release.after_model_context_drop", &[]);
+        let retired_history = std::mem::take(&mut *history);
+        let retired_pages = self.pages.take_generation();
+        let retired_context = std::mem::take(&mut *context);
         self.history_resident.store(false, Ordering::SeqCst);
-        // The cold snapshot reader does not use the writer lease. Release
-        // the local history lock before waiting for storage housekeeping.
-        drop(history);
         // Core's decoded history and the storage writer's cached state are
         // released independently. If the storage request fails or this
         // waiter is canceled, another admitted idle pass may finish it.
         self.writer_retirement_pending.store(true, Ordering::SeqCst);
+        drop(context);
+        drop(history);
+        // Cold readers already see a coherent empty resident slot. Free the
+        // old generation without holding either reader lock; the admission
+        // gate still orders writer hibernation against resume.
+        drop(retired_history);
+        drop(retired_pages);
+        #[cfg(feature = "memory-diagnostics")]
+        crate::memory_diagnostics::point("release.after_history_drop", &[]);
+        drop(retired_context);
+        #[cfg(feature = "memory-diagnostics")]
+        crate::memory_diagnostics::point("release.after_model_context_drop", &[]);
         if !defer_writer {
             if store.hibernate_writer().await.is_ok() {
                 self.writer_retirement_pending

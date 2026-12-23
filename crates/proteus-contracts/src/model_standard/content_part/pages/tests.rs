@@ -91,6 +91,37 @@ fn budget_is_lazy_and_deref_copies_can_be_released_without_rewriting() {
 }
 
 #[test]
+fn recooling_a_modified_envelope_does_not_replace_the_shared_record_memo() {
+    let pages = HistoryPages::default();
+    let original = spill(&pages, text(4096));
+    let bytes = file_len(&pages);
+    let before = assert_digest(&original);
+    let mut row = original.clone();
+    row.metadata = json!({"edited":1}).into();
+    assert_eq!(row.parts.as_slice().len(), 1);
+    let changed = assert_digest(&row);
+    assert_ne!(before, changed);
+    pages.evict(std::slice::from_mut(&mut row)).unwrap();
+    assert!(row.parts.is_cold());
+    assert_eq!(file_len(&pages), bytes);
+    assert!(Arc::ptr_eq(
+        original.parts.record().unwrap(),
+        row.parts.record().unwrap()
+    ));
+    // Both hashes are now independent of the backing file.
+    pages
+        .file
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    assert_eq!(history_message_sha256(&row).unwrap(), changed);
+    assert_eq!(history_message_sha256(&original).unwrap(), before);
+}
+
+#[test]
 fn medium_messages_share_the_hot_budget_and_survive_repeated_cooling() {
     let pages = HistoryPages::default();
     let mut rows: Vec<_> = (0..1024).map(|_| text(3072)).collect();
@@ -277,6 +308,9 @@ fn corruption_is_detected_but_memo_equality_and_bindings_never_read_the_file() {
     assert_eq!(row, row.clone());
     assert_eq!(plain, plain.clone());
     assert_eq!(history_message_sha256(&row).unwrap(), expected);
+    let detached = row.clone().with_metadata(json!({"n":-0.0}));
+    assert_eq!(history_message_sha256(&detached).unwrap(), expected);
+    assert!(history_message_sha256(&row.clone().with_name("other")).is_err());
     assert_eq!(history_message_sha256(&plain).unwrap(), plain_digest);
     assert_eq!(bindings(&row), [(id, None, Some("call"))]);
     assert_eq!(pages.evict(std::slice::from_mut(&mut row)).unwrap(), 0);
@@ -299,4 +333,76 @@ fn failed_append_leaves_hot_data_usable() {
     *pages.file.lock().unwrap() = None;
     assert_eq!(pages.evict(&mut rows).unwrap(), HOT_BYTES + 1);
     assert_eq!(assert_digest(&rows[0]), before);
+}
+
+#[test]
+fn complex_page_facts_survive_without_loading_the_body_but_never_replace_integrity_checks() {
+    let pages = HistoryPages::default();
+    let metadata = json!({"elapsed":11,"nested":["\nπ",true]});
+    let content = ToolContent::Json {
+        value: json!(["quoted \"", {"nested":42}]),
+    };
+    let expected = 8192
+        + serde_json::to_vec(&metadata).unwrap().len()
+        + serde_json::to_vec(&content).unwrap().len()
+        + 4; // null envelope metadata
+    let row = CanonicalMessage::new(
+        MessageRole::Tool,
+        vec![ContentPart::ToolResult {
+            result: ToolResult::ok("call".into(), "x".repeat(8192))
+                .with_metadata(metadata)
+                .with_content(vec![content]),
+        }],
+    );
+    assert_eq!(row.history_context_size(), (expected, 1));
+    let row = spill(&pages, row);
+    assert!(row.parts.stored_plain_body_bytes().is_none());
+    pages
+        .file
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    assert!(row.can_share_for_redaction());
+    assert_eq!(row.history_context_size(), (expected, 1));
+    let changed = row.clone().with_metadata(json!({"API-Key":"synthetic"}));
+    assert!(!changed.can_share_for_redaction());
+    assert_eq!(
+        changed.history_context_size(),
+        (
+            expected - 4 + serde_json::to_vec(&changed.metadata).unwrap().len(),
+            1
+        )
+    );
+    assert!(row.parts.is_cold());
+    assert!(serde_json::to_vec(&row).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn checkpoint_rows_derive_facts_from_the_verified_body_and_detach_on_edit() {
+    let pages = HistoryPages::default();
+    let row = CanonicalMessage::new(
+        MessageRole::Assistant,
+        vec![ContentPart::ToolCall {
+            call: ToolCall::new("call", "shell", json!({"query":"x".repeat(2048)})),
+        }],
+    );
+    let bytes = serde_json::to_vec(&row).unwrap();
+    let (mut restored, _) = pages.read_prefix_row(&bytes).unwrap();
+    assert!(restored.parts.is_cold());
+    assert!(restored.can_share_for_redaction());
+    assert_eq!(restored.history_context_size(), row.history_context_size());
+    let saved = restored.clone();
+    let ContentPart::ToolCall { call } = &mut restored.parts[0].payload else {
+        panic!()
+    };
+    call.args["nested"] = json!([{"AcCeSs-ToKeN":"synthetic"}]);
+    assert!(!restored.can_share_for_redaction());
+    assert_ne!(restored.history_context_size(), row.history_context_size());
+    assert!(saved.can_share_for_redaction());
+    assert!(saved.parts.is_cold());
+    assert_eq!(serde_json::to_vec(&saved).unwrap(), bytes);
 }

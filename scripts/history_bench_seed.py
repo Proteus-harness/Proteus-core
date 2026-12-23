@@ -164,22 +164,29 @@ def block_id(*fields):
     return digest(key.digest() + bytes(8))[:24]
 
 
-def blocks(size, mixed, display_tail=0):
+def blocks(size, mixed, display_tail=0, tool_groups=None):
     yield None, [message("User", {"Text": {"text": ANCHOR}})]
     small = 4096 if mixed else 0
-    for index in range(small + 64):
-        length = 64 if index < small else (size - (small + display_tail) * 64) // 64
+    large = tool_groups or 64
+    base, extra = divmod(size - (small + display_tail) * 64, large)
+    for index in range(small + large):
+        length = 64 if index < small else base + int(index - small < extra)
         prefix = f"{HIDDEN}{index:05d}:"
         text = prefix + "x" * (length - len(prefix))
-        if not mixed or index < small:
+        if (not mixed and not tool_groups) or index < small:
             yield block_id("[assistant]", text), [message("Assistant", {"Text": {"text": text}})]
         else:
-            key = f"historical-{index}"
+            key = f"archive-{index}" if tool_groups else f"historical-{index}"
             path = "archive.txt"
             call = dict(id=key, name="read_file", args={"path": path},
                         surface="function", raw_arguments=None)
             result = dict(call_id=key, ok=True, output=text, content=[], error=None, metadata=None)
-            yield block_id("[1 file]", path, "[1 file result]", text), [
+            # In density mode each archived exchange has the same three
+            # roles. Only the number of groups and the output length vary.
+            prelude = []
+            if tool_groups:
+                prelude.append(message("Assistant", {"Reasoning": {"text": "synthetic", "signature": None}}))
+            yield block_id("[1 file]", path, "[1 file result]", text), prelude + [
                 message("Assistant", {"ToolCall": {"call": call}}),
                 message("Tool", {"ToolResult": {"result": result}}, key),
             ]
@@ -190,10 +197,10 @@ def blocks(size, mixed, display_tail=0):
         yield block_id("[assistant]", text), [message("Assistant", {"Text": {"text": text}})]
 
 
-def batches(size, mixed, ids, display_tail):
+def batches(size, mixed, ids, display_tail, tool_groups=None):
     batch = []
     length = 0
-    for key, group in blocks(size, mixed, display_tail):
+    for key, group in blocks(size, mixed, display_tail, tool_groups):
         if key:
             ids.append(key)
         n = len(encoded(group))
@@ -206,7 +213,7 @@ def batches(size, mixed, ids, display_tail):
         yield batch
 
 
-def seed(binary, env, workspace, size, mixed, display_tail=0):
+def seed(binary, env, workspace, size, mixed, display_tail=0, tool_groups=None):
     ids, records = [], []
     count, json_bytes, base_weight = 0, 1, 32
     session_id, thread = uid(), uid()
@@ -217,7 +224,7 @@ def seed(binary, env, workspace, size, mixed, display_tail=0):
                                      parent_session_id=None)["descriptor"]
         writer = storage.execute("acquire_writer", session=descriptor["session"])
         revision = writer["revision"]
-        for rows in batches(size, mixed, ids, display_tail):
+        for rows in batches(size, mixed, ids, display_tail, tool_groups):
             rev = revision["history_revision"]
             payload = dict(previous_revision=rev, new_revision=rev + 1, mutation="append",
                            messages=rows, compaction=None, tool_results=[])

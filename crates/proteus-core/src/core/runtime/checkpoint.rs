@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
@@ -60,6 +63,67 @@ impl CheckpointState {
     }
 }
 
+/// Raw effects wait for a transformed final, or are replayed in their
+/// original arrival order if the turn ends without one.
+#[derive(Default)]
+pub(super) struct PendingEffects {
+    small: Vec<ToolResult>,
+    next: usize,
+    latest: HashMap<String, usize>,
+    ordered: BTreeMap<usize, (ToolResult, Option<usize>)>,
+}
+
+impl PendingEffects {
+    fn is_empty(&self) -> bool {
+        self.small.is_empty() && self.ordered.is_empty()
+    }
+
+    fn push(&mut self, result: &ToolResult) {
+        // Avoid an index for the usual one or two simultaneous hooks.
+        const SMALL: usize = 32;
+        if self.ordered.is_empty() && self.small.len() < SMALL {
+            self.small.push(result.clone());
+            return;
+        }
+        for effect in std::mem::take(&mut self.small) {
+            self.push_indexed(effect);
+        }
+        self.push_indexed(result.clone());
+    }
+
+    fn push_indexed(&mut self, result: ToolResult) {
+        let index = self.next;
+        self.next = self.next.checked_add(1).expect("tool effect sequence");
+        let previous = self.latest.insert(result.call_id.clone(), index);
+        self.ordered.insert(index, (result, previous));
+    }
+
+    fn finish(&mut self, call_id: &str) {
+        if self.ordered.is_empty() {
+            self.small.retain(|effect| effect.call_id != call_id);
+            return;
+        }
+        let mut next = self.latest.remove(call_id);
+        while let Some(index) = next {
+            let (_, previous) = self
+                .ordered
+                .remove(&index)
+                .expect("linked pending tool effect");
+            next = previous;
+        }
+    }
+
+    fn drain(&mut self) -> impl Iterator<Item = ToolResult> + use<> {
+        self.latest.clear();
+        self.next = 0;
+        std::mem::take(&mut self.small).into_iter().chain(
+            std::mem::take(&mut self.ordered)
+                .into_values()
+                .map(|(effect, _)| effect),
+        )
+    }
+}
+
 /// Per-invocation binding. The same object records tool facts and explicit
 /// workflow checkpoints; neither module identity nor component location matters.
 pub(super) struct TurnHistoryRecorder {
@@ -79,7 +143,7 @@ pub(super) struct TurnHistoryRecorder {
     /// the same identity guard independently of compacted history checkpoints.
     pub(super) admitted_calls: Option<Mutex<std::collections::HashSet<String>>>,
     pub(super) recorded_changed_compactions: std::sync::atomic::AtomicUsize,
-    pub(super) pending_effects: Mutex<Vec<ToolResult>>,
+    pub(super) pending_effects: Mutex<PendingEffects>,
 }
 
 impl TurnHistoryRecorder {
@@ -119,7 +183,7 @@ impl TurnHistoryRecorder {
         }
         let mut history = self.history.lock().await;
         let mut inserted = false;
-        for result in effects.drain(..) {
+        for result in effects.drain() {
             inserted |= state.record_result(&mut history, &result)?;
         }
         if in_memory_history_changed(&history, inserted) {
@@ -412,7 +476,7 @@ impl ToolExecutionRecorder for TurnHistoryRecorder {
     ) -> Result<()> {
         self.tools.tool_effect_recorded(attribution, result).await?;
         if self.store.is_none() && attribution == self.attribution {
-            self.pending_effects.lock().await.push(result.clone());
+            self.pending_effects.lock().await.push(result);
         }
         Ok(())
     }
@@ -476,8 +540,49 @@ impl ToolExecutionRecorder for TurnHistoryRecorder {
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             // No cancellation point between accepting final and retiring raw.
-            effects.retain(|effect| effect.call_id != result.call_id);
+            effects.finish(&result.call_id);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pending_effect_tests {
+    use super::*;
+
+    #[test]
+    fn final_tool_result_retires_all_matching_raw_effects_without_reordering_other_calls() {
+        let mut effects = PendingEffects::default();
+        for (id, output) in [
+            ("first", "a"),
+            ("second", "b"),
+            ("first", "c"),
+            ("settled", "raw"),
+            ("second", "d"),
+            ("settled", "again"),
+        ] {
+            effects.push(&ToolResult::ok(id.into(), output));
+        }
+        effects.finish("missing");
+        effects.finish("settled");
+        effects.finish("settled");
+        let raw: Vec<_> = effects
+            .drain()
+            .map(|result| (result.call_id, result.output))
+            .collect();
+        assert_eq!(
+            raw.iter()
+                .map(|(id, output)| (id.as_str(), output.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("first", "a"),
+                ("second", "b"),
+                ("first", "c"),
+                ("second", "d")
+            ]
+        );
+        assert!(effects.is_empty());
+        effects.push(&ToolResult::ok("old id".into(), "new checkpoint"));
+        assert_eq!(effects.drain().next().unwrap().output, "new checkpoint");
     }
 }

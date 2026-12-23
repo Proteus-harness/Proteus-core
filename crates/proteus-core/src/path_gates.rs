@@ -1,28 +1,23 @@
 //! Reuse a live gate for a caller-normalized path without owning the gate.
+use crate::weak_registry::WeakRegistry;
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Weak},
+    sync::Arc,
 };
-
 use tokio::sync::Mutex;
 
 #[derive(Default)]
 pub(crate) struct PathGates {
-    gates: HashMap<PathBuf, Weak<Mutex<()>>>,
+    gates: WeakRegistry<PathBuf, Mutex<()>>,
 }
 
 impl PathGates {
     pub(crate) fn gate(&mut self, key: impl AsRef<Path> + Into<PathBuf>) -> Arc<Mutex<()>> {
-        if let Some(gate) = self.gates.get(key.as_ref()).and_then(Weak::upgrade) {
+        if let Some(gate) = self.gates.get(key.as_ref()) {
             return gate;
         }
-        // Sweep only when inserting: a hit needs just one lookup. Holding the
-        // registry's caller-owned lock prevents concurrent replacement.
-        self.gates.retain(|_, gate| gate.strong_count() != 0);
-        let gate = Arc::new(Mutex::new(()));
-        self.gates.insert(key.into(), Arc::downgrade(&gate));
-        gate
+        self.gates
+            .insert_new(key.into(), || Arc::new(Mutex::new(())))
     }
 }
 

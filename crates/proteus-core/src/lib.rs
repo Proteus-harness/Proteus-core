@@ -21,6 +21,7 @@ mod standalone_operations;
 pub(crate) mod stubs;
 mod tool_diagnostics;
 pub(crate) mod tools;
+mod weak_registry;
 
 pub(crate) fn release_unused_allocator_pages() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]

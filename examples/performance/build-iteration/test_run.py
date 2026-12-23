@@ -77,6 +77,20 @@ else:
         self.assertNotEqual(self.run_benchmark().returncode, 0)
         self.assertEqual(path.read_bytes(), saved)
 
+    def test_cargo_utf8_events_are_read_independent_of_process_locale(self):
+        # Only the build output is UTF-8; the benchmark interpreter is ASCII.
+        tool = self.tools / 'cargo'
+        script = tool.read_text()
+        script = script.replace("    print(", "    sys.stdout.reconfigure(encoding='utf-8')\n    print(")
+        tool.write_text(script)
+        self.environment.update(LC_ALL='C', PYTHONUTF8='0', PYTHONCOERCECLOCALE='0')
+        result = self.run_benchmark(repeats=1)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        report = json.loads((self.root / 'output/report.json').read_text())
+        self.assertEqual(report['phases'][0]['artifacts'],
+                         [dict(package_id='fake#0.1', target='fake', fresh=True)])
+        self.assertIn(chr(0x2028).encode(), (self.root / 'output/warmup.stdout.jsonl').read_bytes())
+
     def test_explicit_fast_profile_is_still_forwarded(self):
         result = self.run_benchmark('--profile', 'fast', repeats=1)
         self.assertEqual(result.returncode, 0, result.stderr.decode())

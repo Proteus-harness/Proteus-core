@@ -959,3 +959,62 @@ fn live_history_routes_same_tool_call_id_to_its_owning_thread() {
         assert_eq!(child_row.effective_args, None);
     }
 }
+
+#[test]
+fn long_turn_preserves_text_indexes_across_reasoning_insert_remove_and_next_turn() {
+    let mut progress = TurnProgress::default();
+    let ids: Vec<_> = (1..=256).map(uuid::Uuid::from_u128).collect();
+    for &id in &ids {
+        apply(
+            &mut progress,
+            Event::AssistantMessageCompleted {
+                message_id: id,
+                phase: None,
+                text: "answer".into(),
+            },
+        );
+    }
+    assert!(progress.text_slots.is_some());
+    let early = ids[50];
+    apply(
+        &mut progress,
+        Event::AssistantReasoningTextDelta {
+            message_id: early,
+            offset: 0,
+            text: "early thought".into(),
+        },
+    );
+    assert_eq!(progress.messages[50].role, "reasoning");
+    assert_eq!(progress.messages[51].role, "assistant");
+    let later = ids[240];
+    apply(
+        &mut progress,
+        Event::AssistantMessageCompleted {
+            message_id: later,
+            phase: None,
+            text: "later updated".into(),
+        },
+    );
+    assert_eq!(progress.messages[241].text, "later updated");
+    apply(
+        &mut progress,
+        Event::AssistantReasoningMessageCompleted {
+            message_id: early,
+            text: String::new(),
+        },
+    );
+    assert_eq!(progress.messages[50].role, "assistant");
+    assert_eq!(progress.messages[240].text, "later updated");
+    progress.finish_started_turn();
+    assert!(progress.text_slots.is_none());
+    apply(
+        &mut progress,
+        Event::AssistantMessageCompleted {
+            message_id: later,
+            phase: None,
+            text: "next turn".into(),
+        },
+    );
+    assert_eq!(progress.messages.len(), 1);
+    assert_eq!(progress.messages[0].text, "next turn");
+}

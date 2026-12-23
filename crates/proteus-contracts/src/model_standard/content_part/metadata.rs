@@ -4,7 +4,7 @@
 //! still the plain JSON value.
 use std::{
     ops::{Deref, DerefMut},
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, Weak},
 };
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
@@ -25,7 +25,27 @@ enum Repr {
 
 static NULL: Value = Value::Null;
 
+// A weak handle cannot keep the JSON alive or allow its allocation to be
+// reused. DerefMut uses Arc::get_mut, so even a sole owner must detach while
+// a memo observes this representation. Never compare bare, unpinned addresses.
+#[derive(Clone)]
+pub(super) struct Identity(Option<Weak<Repr>>);
+
+impl Identity {
+    pub(super) fn matches(&self, current: &MessageMetadata) -> bool {
+        match (&self.0, &current.0) {
+            (None, None) => true,
+            (Some(saved), Some(now)) => std::ptr::eq(saved.as_ptr(), Arc::as_ptr(now)),
+            _ => false,
+        }
+    }
+}
+
 impl MessageMetadata {
+    pub(super) fn identity(&self) -> Identity {
+        Identity(self.0.as_ref().map(Arc::downgrade))
+    }
+
     pub fn is_null(&self) -> bool {
         match self.0.as_deref() {
             None => true,

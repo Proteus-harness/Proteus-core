@@ -13,14 +13,12 @@ fn split<'a>(
         return None;
     }
     let extra = &messages[..at];
-    let before = extra.strip_suffix(opening);
-    // Equality alone conflates numbers like -0.0 and 0.0 in metadata.
-    let reuse = before.is_some()
-        && !opening.is_empty()
-        && WorkflowCheckpointPrefix::of(opening)
-            .ok()?
-            .matches(&extra[at - opening.len()..]);
-    let keep = if reuse { before? } else { extra };
+    let reuse = exact_opening(opening, extra)?;
+    let keep = if reuse {
+        &extra[..at - opening.len()]
+    } else {
+        extra
+    };
     Some((
         keep,
         WorkflowCheckpointInput {
@@ -28,6 +26,30 @@ fn split<'a>(
             opening: reuse,
         },
     ))
+}
+
+// ends_with compares every typed field first. A body-free, compact
+// reference on both sides has only one serialization for that digest. For
+// other rows equality can conflate -0.0 and 0.0: compare canonical hashes
+// in order. This is a local equality check, not the accepted suffix receipt.
+fn exact_opening(opening: &[CanonicalMessage], extra: &[CanonicalMessage]) -> Option<bool> {
+    use proteus_contracts::model_standard::history_message_sha256;
+    if opening.is_empty() || !extra.ends_with(opening) {
+        return Some(false);
+    }
+    let candidate = &extra[extra.len() - opening.len()..];
+    for (left, right) in opening.iter().zip(candidate) {
+        if left.parts.is_empty()
+            && left.metadata.history_ref_digest().is_some()
+            && right.metadata.history_ref_digest().is_some()
+        {
+            continue;
+        }
+        if history_message_sha256(left).ok()? != history_message_sha256(right).ok()? {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 impl WorkflowCheckpointStream {
@@ -173,6 +195,45 @@ mod tests {
         rows[2].name = Some("edited".into());
         assert!(split(base, initial, &rows).is_none());
         assert!(split(base, initial, &[]).is_none());
+    }
+
+    #[test]
+    fn checkpoint_input_checks_interior_references_and_visible_rows_even_with_shared_empty_parts() {
+        use proteus_contracts::contracts::HISTORY_REF_KEY;
+        let reference = |token: &str| json!({(HISTORY_REF_KEY):token.repeat(32)});
+        let first =
+            CanonicalMessage::new(MessageRole::Assistant, vec![]).with_metadata(reference("aa"));
+        let second = first
+            .clone()
+            .with_id(proteus_contracts::domain::new_message_id())
+            .with_metadata(reference("bb"));
+        let visible = CanonicalMessage::text(MessageRole::Assistant, "visible")
+            .with_metadata(json!({"value": -0.0}));
+        let opening = [first, second, visible];
+        let mut rows = opening.to_vec();
+        rows.push(CanonicalMessage::text(MessageRole::Tool, "tail"));
+        let base = WorkflowCheckpointPrefix::of(&rows[3..]).unwrap();
+        assert!(split(base, &opening, &rows).unwrap().1.opening);
+        for changed in [
+            rows[1].clone().with_metadata(reference("bc")),
+            rows[1].clone().with_name("changed"),
+            rows[1].clone().with_id(rows[0].id),
+            {
+                let mut m = rows[1].clone();
+                m.parts = rows[2].parts.clone();
+                m
+            },
+        ] {
+            rows[1] = changed;
+            let (keep, view) = split(base, &opening, &rows).unwrap();
+            assert!(!view.opening);
+            assert_eq!(keep, &rows[..3]);
+        }
+        rows[1] = opening[1].clone();
+        rows[2].metadata["value"] = json!(0.0);
+        assert!(!split(base, &opening, &rows).unwrap().1.opening);
+        rows[3].name = Some("edited tail".into());
+        assert!(split(base, &opening, &rows).is_none());
     }
 
     #[test]

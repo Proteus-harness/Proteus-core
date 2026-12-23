@@ -6,15 +6,24 @@ use super::super::{
 };
 use crate::core::session_read_cache::TranscriptWindow;
 use ring::digest::{Digest, SHA256, digest};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{BufWriter, Read, Seek, SeekFrom, Write},
+    io::{BufWriter, Write},
     ops::Range,
+};
+#[cfg(not(unix))]
+use std::{
+    io::{Read, Seek, SeekFrom},
     sync::Mutex,
 };
 
 pub(in super::super) struct Staged {
+    #[cfg(unix)]
+    file: File,
+    #[cfg(not(unix))]
     file: Mutex<File>,
     offsets: Vec<(usize, usize, Digest)>,
     pub(super) users: Vec<usize>,
@@ -66,8 +75,11 @@ impl Staged {
             file.write_all(&bytes).ok()?;
             start = end;
         }
+        let file = file.into_inner().ok()?;
+        #[cfg(not(unix))]
+        let file = Mutex::new(file);
         Some(Self {
-            file: Mutex::new(file.into_inner().ok()?),
+            file,
             offsets,
             users,
             tools,
@@ -79,21 +91,65 @@ impl Staged {
     }
 
     pub(in super::super) fn read(&self, index: usize) -> Option<AppTranscriptMessage> {
+        self.read_with_scratch(index, &mut Vec::new())
+    }
+
+    fn read_with_scratch(
+        &self,
+        index: usize,
+        scratch: &mut Vec<u8>,
+    ) -> Option<AppTranscriptMessage> {
         let &(start, bytes, expected) = self.offsets.get(index)?;
-        let mut data = vec![0; bytes];
+        // Reuse normal row storage, but do not carry a huge exceptional row
+        // through the rest of a page or a background publication.
+        let mut oversized = Vec::new();
+        let data = if bytes <= 256 * 1024 {
+            scratch
+        } else {
+            &mut oversized
+        };
+        if data.len() < bytes {
+            data.resize(bytes, 0);
+        }
+        let data = &mut data[..bytes];
+        // A streaming cache writer and foreground pages share this immutable
+        // handle. Positional reads avoid serializing unrelated rows through a
+        // cursor lock and save a separate seek per row.
+        #[cfg(unix)]
+        self.file.read_exact_at(data, start as u64).ok()?;
+        #[cfg(not(unix))]
         {
             let mut file = self.file.lock().ok()?;
             file.seek(SeekFrom::Start(start as u64)).ok()?;
-            file.read_exact(&mut data).ok()?;
+            file.read_exact(data).ok()?;
         }
-        if digest(&SHA256, &data).as_ref() != expected.as_ref() {
+        if digest(&SHA256, data).as_ref() != expected.as_ref() {
             return None;
         }
-        serde_json::from_slice(&data).ok()
+        serde_json::from_slice(data).ok()
+    }
+
+    pub(in super::super) fn iter_range(
+        &self,
+        range: Range<usize>,
+    ) -> impl Iterator<Item = Option<AppTranscriptMessage>> + '_ {
+        let mut scratch = Vec::new();
+        range.map(move |index| self.read_with_scratch(index, &mut scratch))
     }
 
     pub(in super::super) fn range(&self, range: Range<usize>) -> Option<Vec<AppTranscriptMessage>> {
-        range.map(|index| self.read(index)).collect()
+        self.iter_range(range).collect()
+    }
+
+    /// Visit every checked row, while keeping one bounded read scratch.
+    pub(in super::super) fn visit(
+        &self,
+        mut consume: impl FnMut(&AppTranscriptMessage),
+    ) -> Option<()> {
+        for row in self.iter_range(0..self.len()) {
+            consume(&row?);
+        }
+        Some(())
     }
 
     pub(super) fn page(&self, window: TranscriptWindow, revision: &str) -> CachedTranscriptPage {
@@ -117,5 +173,54 @@ impl Staged {
                 .ok_or("cannot read staged transcript page")?,
             base: None,
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::{Seek, SeekFrom};
+
+    #[test]
+    fn staged_ranges_leave_the_shared_file_cursor_untouched() {
+        let mut file = tempfile::tempfile().unwrap();
+        let mut cursor = file.try_clone().unwrap();
+        let rows = ["first row", "middle row", "last row"];
+        let offsets = rows
+            .iter()
+            .map(|text| {
+                let row = AppTranscriptMessage {
+                    message_id: None,
+                    timestamp_ms: None,
+                    phase: None,
+                    role: "user".into(),
+                    text: (*text).into(),
+                    images: vec![],
+                    tool: None,
+                    subagent: None,
+                    streaming: false,
+                    turn_metrics: None,
+                };
+                let bytes = serde_json::to_vec(&row).unwrap();
+                let start = file.stream_position().unwrap() as usize;
+                file.write_all(&bytes).unwrap();
+                (start, bytes.len(), digest(&SHA256, &bytes))
+            })
+            .collect();
+        cursor.seek(SeekFrom::Start(7)).unwrap();
+        let archive = Staged {
+            file,
+            offsets,
+            users: Vec::new(),
+            tools: BTreeMap::new(),
+        };
+        std::thread::scope(|scope| {
+            let tail = scope.spawn(|| archive.range(1..3).unwrap());
+            assert_eq!(archive.read(0).unwrap().text, rows[0]);
+            let tail = tail.join().unwrap();
+            assert_eq!(tail[0].text, rows[1]);
+            assert_eq!(tail[1].text, rows[2]);
+        });
+        assert_eq!(cursor.stream_position().unwrap(), 7);
     }
 }

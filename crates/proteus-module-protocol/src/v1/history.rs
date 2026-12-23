@@ -222,14 +222,17 @@ impl Base {
         value: &mut Value,
     ) -> Option<Self> {
         let items = value.as_array()?;
-        // A short new run can grow into a long sequence of tool calls.
-        let minimum = if export.slot == "workflow" {
-            0
-        } else {
-            MIN_BYTES
-        };
+        // A short workflow can grow into a long sequence of tool calls. A
+        // packed hook history is already long: keep its base across the
+        // threshold so both the next request and the reply can reuse rows.
         let size = weight(value);
-        if size < minimum {
+        if size < MIN_BYTES
+            && export.slot != "workflow"
+            && !(export.slot == "hook"
+                && items
+                    .iter()
+                    .any(|row| row["metadata"][REF_FEATURE]["run_v1"].is_u64()))
+        {
             return None;
         }
         let previous = previous.filter(|b| b.export == *export && b.scope() == scope);

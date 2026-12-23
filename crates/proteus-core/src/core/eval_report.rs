@@ -7,8 +7,8 @@ use anyhow::Result;
 
 use crate::{
     core::{
-        JournalEntry, JournalRecord, ModelResponseOutcome, ToolCallRecordPhase, TurnSettlementStatus,
-        session_store::read_canonical_journal,
+        JournalEntry, JournalRecord, ModelResponseOutcome, ToolCallRecordPhase,
+        TurnSettlementStatus, session_store::open_canonical_journal,
     },
     domain::{ToolCall, ToolCallResolution},
 };
@@ -48,10 +48,19 @@ pub fn read_eval_report(
     storage: crate::core::StorageService,
     path: impl AsRef<Path>,
 ) -> Result<EvalReport> {
-    let (store, records) = read_canonical_journal(storage, path.as_ref())?;
+    let store = open_canonical_journal(storage, path.as_ref())?;
+    tally_validated(store.journal_path(), |observe| {
+        store.visit_validated_records(observe)
+    })
+}
+
+fn tally_validated(
+    path: PathBuf,
+    scan: impl FnOnce(&mut dyn FnMut(JournalRecord)) -> Result<()>,
+) -> Result<EvalReport> {
     let mut report = EvalReport {
-        journal_path: PathBuf::new(),
-        records: records.len(),
+        journal_path: path,
+        records: 0,
         turns_started: 0,
         turns_finished: 0,
         turns_failed: 0,
@@ -69,114 +78,161 @@ pub fn read_eval_report(
         duration_ms: None,
         failure_reason: None,
     };
-    report.tally_validated(&records)?;
-    report.journal_path = store.journal_path();
+    let mut tally = EvalTally::default();
+    let mut projection_error = None;
+    scan(&mut |record| {
+        // The full validator still takes precedence over a tally error.
+        if projection_error.is_none() {
+            projection_error = tally.observe(&mut report, record).err();
+        }
+    })?;
+    if let Some(error) = projection_error {
+        return Err(error);
+    }
+    tally.finish(&mut report);
     Ok(report)
 }
 
-impl EvalReport {
-    // The shared journal gate has already guaranteed one open per turn and
-    // at most one settlement of that previously opened root turn.
-    fn tally_validated(&mut self, records: &[JournalRecord]) -> Result<()> {
-        let mut timestamp_bounds_ms = None;
-        let mut changed_files = BTreeSet::new();
-        let mut calls = BTreeMap::new();
-        let mut settled_tools = BTreeSet::new();
+#[derive(Default)]
+struct EvalTally {
+    timestamp_bounds_ms: Option<(i64, i64)>,
+    changed_files: BTreeSet<String>,
+    calls: BTreeMap<String, FileEffect>,
+    effects_before_result: BTreeSet<String>,
+}
 
-        for record in records {
-            let time = record.timestamp_ms;
-            let (first, last) = timestamp_bounds_ms.get_or_insert((time, time));
-            *first = (*first).min(time);
-            *last = (*last).max(time);
-
-            match &record.entry {
-                JournalEntry::ContextRequestRecorded(_)
-                | JournalEntry::ContextResponseRecorded(_) => {}
-                JournalEntry::TurnOpened(_) => self.turns_started += 1,
-                JournalEntry::ModelRequestRecorded(model) => {
-                    self.model_calls += 1;
-                    let bytes = crate::json_size::exact_encoded_len(&model.request)?;
-                    self.estimated_input_tokens = self
-                        .estimated_input_tokens
-                        .saturating_add((bytes / 4).max(1) as u64);
-                }
-                JournalEntry::ModelRequestSummaryRecorded(model) => {
-                    self.model_calls += 1;
-                    self.estimated_input_tokens = self
-                        .estimated_input_tokens
-                        .saturating_add((model.encoded_request_bytes / 4).max(1) as u64);
-                }
-                JournalEntry::ModelResponseRecorded(model) => {
-                    if let ModelResponseOutcome::Response { response } = &model.outcome
-                        && let Some(usage) = &response.usage
-                    {
-                        self.provider_input_tokens = self
-                            .provider_input_tokens
-                            .saturating_add(u64::from(usage.input_tokens));
-                        self.provider_output_tokens = self
-                            .provider_output_tokens
-                            .saturating_add(u64::from(usage.output_tokens));
-                    }
-                }
-                JournalEntry::ToolCallRecorded(tool) => match &tool.phase {
-                    ToolCallRecordPhase::Requested { .. } => {
-                        self.tool_calls += 1;
-                        calls.insert(&tool.call.id, &tool.call);
-                    }
-                    ToolCallRecordPhase::ApprovalRequested { .. } => {
-                        self.approvals_requested += 1;
-                    }
-                    ToolCallRecordPhase::Resolved { resolution } => {
-                        if resolution.permits_side_effect() {
-                            calls.insert(&tool.call.id, &tool.call);
-                        }
-                        if resolution.requested_approval() {
-                            self.approvals_resolved += 1;
-                            match resolution {
-                                ToolCallResolution::Approved => self.approvals_approved += 1,
-                                ToolCallResolution::ApprovalDenied { .. } => {
-                                    self.approvals_denied += 1
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                },
-                JournalEntry::ToolEffectRecorded(tool) | JournalEntry::ToolResultRecorded(tool) => {
-                    if settled_tools.insert(&tool.result.call_id) && !tool.result.ok {
-                        self.tool_failures += 1;
-                    }
-                    if tool.result.ok
-                        && let Some(call) = calls.get(&tool.result.call_id)
-                    {
-                        record_changed_files(&mut changed_files, call, &tool.result.metadata);
-                    }
-                }
-                JournalEntry::TurnSettled(settled) => {
-                    self.turns_finished += 1;
-                    let failed = settled.status != TurnSettlementStatus::Success;
-                    self.turns_failed += usize::from(failed);
-                    if failed && self.failure_reason.is_none() {
-                        self.failure_reason = settled.error.clone().or_else(|| {
-                            Some(format!("turn settled with status {:?}", settled.status))
-                        });
-                    }
-                }
-                JournalEntry::HistoryMutated(_)
-                | JournalEntry::SubagentSessionBoundRecorded(_)
-                | JournalEntry::ModelMessageRecorded(_)
-                | JournalEntry::HookInvoked(_) => {}
+impl EvalTally {
+    fn remember_file_effect(&mut self, call: &ToolCall) {
+        let effect = match call.name.as_str() {
+            "write_file" => FileEffect::Write(
+                call.args
+                    .get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+            ),
+            "apply_patch" => FileEffect::Patch(
+                call.args
+                    .get("patch")
+                    .or_else(|| call.args.get("input"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(|patch| patch_paths(patch).map(str::to_owned).collect())
+                    .unwrap_or_default(),
+            ),
+            _ => {
+                self.calls.remove(&call.id);
+                return;
             }
-        }
+        };
+        self.calls.insert(call.id.clone(), effect);
+    }
 
-        let unfinished = self.turns_started - self.turns_finished;
-        self.turns_failed += unfinished;
-        if unfinished > 0 && self.failure_reason.is_none() {
-            self.failure_reason = Some(format!("{unfinished} unfinished turn(s)"));
+    fn observe(&mut self, report: &mut EvalReport, record: JournalRecord) -> Result<()> {
+        report.records += 1;
+        let time = record.timestamp_ms;
+        let (first, last) = self.timestamp_bounds_ms.get_or_insert((time, time));
+        *first = (*first).min(time);
+        *last = (*last).max(time);
+
+        match &record.entry {
+            JournalEntry::ContextRequestRecorded(_) | JournalEntry::ContextResponseRecorded(_) => {}
+            JournalEntry::TurnOpened(_) => report.turns_started += 1,
+            JournalEntry::ModelRequestRecorded(model) => {
+                report.model_calls += 1;
+                let bytes = crate::json_size::exact_encoded_len(&model.request)?;
+                report.estimated_input_tokens = report
+                    .estimated_input_tokens
+                    .saturating_add((bytes / 4).max(1) as u64);
+            }
+            JournalEntry::ModelRequestSummaryRecorded(model) => {
+                report.model_calls += 1;
+                report.estimated_input_tokens = report
+                    .estimated_input_tokens
+                    .saturating_add((model.encoded_request_bytes / 4).max(1) as u64);
+            }
+            JournalEntry::ModelResponseRecorded(model) => {
+                if let ModelResponseOutcome::Response { response } = &model.outcome
+                    && let Some(usage) = &response.usage
+                {
+                    report.provider_input_tokens = report
+                        .provider_input_tokens
+                        .saturating_add(u64::from(usage.input_tokens));
+                    report.provider_output_tokens = report
+                        .provider_output_tokens
+                        .saturating_add(u64::from(usage.output_tokens));
+                }
+            }
+            JournalEntry::ToolCallRecorded(tool) => match &tool.phase {
+                ToolCallRecordPhase::Requested { .. } => {
+                    report.tool_calls += 1;
+                    self.remember_file_effect(&tool.call);
+                }
+                ToolCallRecordPhase::ApprovalRequested { .. } => {
+                    report.approvals_requested += 1;
+                }
+                ToolCallRecordPhase::Resolved { resolution } => {
+                    if resolution.permits_side_effect() {
+                        self.remember_file_effect(&tool.call);
+                    }
+                    if resolution.requested_approval() {
+                        report.approvals_resolved += 1;
+                        match resolution {
+                            ToolCallResolution::Approved => report.approvals_approved += 1,
+                            ToolCallResolution::ApprovalDenied { .. } => {
+                                report.approvals_denied += 1
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            },
+            JournalEntry::ToolEffectRecorded(tool) | JournalEntry::ToolResultRecorded(tool) => {
+                let call_id = &tool.result.call_id;
+                let terminal = matches!(record.entry, JournalEntry::ToolResultRecorded(_));
+                let first = if terminal {
+                    !self.effects_before_result.remove(call_id)
+                } else {
+                    self.effects_before_result.insert(call_id.clone())
+                };
+                if first && !tool.result.ok {
+                    report.tool_failures += 1;
+                }
+                if tool.result.ok
+                    && let Some(call) = self.calls.get(call_id)
+                {
+                    call.record(&mut self.changed_files, &tool.result.metadata);
+                }
+                if terminal {
+                    // The validator forbids further effects for a completed call.
+                    self.calls.remove(call_id);
+                }
+            }
+            JournalEntry::TurnSettled(settled) => {
+                report.turns_finished += 1;
+                let failed = settled.status != TurnSettlementStatus::Success;
+                report.turns_failed += usize::from(failed);
+                if failed && report.failure_reason.is_none() {
+                    report.failure_reason = settled
+                        .error
+                        .clone()
+                        .or_else(|| Some(format!("turn settled with status {:?}", settled.status)));
+                }
+            }
+            JournalEntry::HistoryMutated(_)
+            | JournalEntry::SubagentSessionBoundRecorded(_)
+            | JournalEntry::ModelMessageRecorded(_)
+            | JournalEntry::HookInvoked(_) => {}
         }
-        self.duration_ms = duration_ms(timestamp_bounds_ms);
-        self.changed_files = changed_files.into_iter().map(str::to_owned).collect();
         Ok(())
+    }
+
+    fn finish(self, report: &mut EvalReport) {
+        let unfinished = report.turns_started - report.turns_finished;
+        report.turns_failed += unfinished;
+        if unfinished > 0 && report.failure_reason.is_none() {
+            report.failure_reason = Some(format!("{unfinished} unfinished turn(s)"));
+        }
+        report.duration_ms = duration_ms(self.timestamp_bounds_ms);
+        report.changed_files = self.changed_files.into_iter().collect();
     }
 }
 
@@ -184,32 +240,32 @@ fn duration_ms(bounds: Option<(i64, i64)>) -> Option<u64> {
     bounds.map(|(first, last)| last.abs_diff(first))
 }
 
-fn record_changed_files<'a>(
-    changed_files: &mut BTreeSet<&'a str>,
-    call: &'a ToolCall,
-    metadata: &'a serde_json::Value,
-) {
-    match call.name.as_str() {
-        "write_file" => {
-            if let Some(path) = metadata
-                .get("path")
-                .and_then(serde_json::Value::as_str)
-                .or_else(|| call.args.get("path").and_then(serde_json::Value::as_str))
-            {
-                changed_files.insert(path);
+enum FileEffect {
+    Write(Option<String>),
+    Patch(BTreeSet<String>),
+}
+
+impl FileEffect {
+    fn record(&self, changed_files: &mut BTreeSet<String>, metadata: &serde_json::Value) {
+        match self {
+            Self::Write(path) => {
+                if let Some(path) = metadata
+                    .get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| path.as_deref())
+                    && !changed_files.contains(path)
+                {
+                    changed_files.insert(path.to_owned());
+                }
+            }
+            Self::Patch(paths) => {
+                for path in paths {
+                    if !changed_files.contains(path) {
+                        changed_files.insert(path.clone());
+                    }
+                }
             }
         }
-        "apply_patch" => {
-            if let Some(patch) = call
-                .args
-                .get("patch")
-                .or_else(|| call.args.get("input"))
-                .and_then(serde_json::Value::as_str)
-            {
-                changed_files.extend(patch_paths(patch));
-            }
-        }
-        _ => {}
     }
 }
 
@@ -253,6 +309,69 @@ mod tests {
         assert_eq!(duration_ms(None), None);
         assert_eq!(duration_ms(Some((-1, -1))), Some(0));
         assert_eq!(duration_ms(Some((i64::MIN, i64::MAX))), Some(u64::MAX));
+    }
+
+    #[tokio::test]
+    async fn report_retires_file_facts_only_after_the_terminal_result() {
+        let config_dir = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(
+            crate::test_support::storage(workspace.path()),
+            config_dir.path(),
+            workspace.path(),
+            new_session_id(),
+        )
+        .unwrap();
+        let owner = ExecutionAttribution::detached(new_execution_id());
+        for ok in [true, false] {
+            let call = ToolCall::new(new_call_id(), "write_file", json!({"path":"input.rs"}));
+            for phase in [
+                ToolCallRecordPhase::Requested {
+                    owner: crate::contracts::OperationOwner::Workflow,
+                },
+                ToolCallRecordPhase::Resolved {
+                    resolution: ToolCallResolution::Allowed,
+                },
+            ] {
+                store
+                    .append_execution_journal_entry(
+                        owner,
+                        JournalEntry::ToolCallRecorded(ToolCallRecorded {
+                            call: call.clone(),
+                            phase,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let mut result = if ok {
+                ToolResult::ok(call.id.clone(), "written")
+            } else {
+                ToolResult::error(call.id.clone(), "fixture failure")
+            };
+            result.metadata = json!({"path":"from-effect.rs"});
+            store
+                .append_execution_journal_entry(
+                    owner,
+                    JournalEntry::ToolEffectRecorded(ToolResultRecorded {
+                        result: result.clone(),
+                    }),
+                )
+                .await
+                .unwrap();
+            result.metadata = json!({"path":"from-result.rs"});
+            store
+                .append_execution_journal_entry(
+                    owner,
+                    JournalEntry::ToolResultRecorded(ToolResultRecorded { result }),
+                )
+                .await
+                .unwrap();
+        }
+        let report = read_eval_report(store.storage_service(), store.session_dir()).unwrap();
+        assert_eq!(report.tool_calls, 2);
+        assert_eq!(report.tool_failures, 1);
+        assert_eq!(report.changed_files, ["from-effect.rs", "from-result.rs"]);
     }
 
     #[tokio::test]

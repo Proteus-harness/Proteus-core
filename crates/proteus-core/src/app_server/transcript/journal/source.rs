@@ -397,8 +397,17 @@ fn text_append_len(record: &JournalRecord) -> Option<usize> {
                 && m.compaction.is_none()
                 && m.tool_results.is_empty()
                 && m.messages.iter().all(|message| {
-                    matches!(message.parts.as_slice(),
-                    [part] if matches!(part.payload, ContentPart::Text { .. }))
+                    if message.parts.stored_plain_body_bytes().is_some() {
+                        // A stored plain body is either text or a tool result.
+                        // The binding index distinguishes them without decoding.
+                        let mut is_text = true;
+                        message.parts.for_each_binding(|_, _, result| is_text &= result.is_none());
+                        is_text
+                    } else {
+                        message.parts.with_parts(|parts| {
+                            matches!(parts, [part] if matches!(part.payload, ContentPart::Text { .. }))
+                        })
+                    }
                 }) =>
         {
             Some(m.messages.len())
@@ -500,9 +509,19 @@ pub(crate) fn journal_transcript_preview(records: Vec<JournalRecord>) -> Vec<App
     // citation or reset can change an earlier row. Check the whole shape
     // before consuming anything: mixed tails still need the full replay.
     // For small batches the extra queue can cost more than the rows it saves.
-    if records.iter().any(|record| {
-        matches!(&record.entry, JournalEntry::HistoryMutated(m) if m.messages.len() >= 2 * HISTORY_PAGE_ROWS)
-    }) && records.iter().all(|record| text_append_len(record).is_some()) {
+    // Count across physical records: ordinary saves can divide a large
+    // display tail into many small appends. Only certify parts once the
+    // cheap record lengths show that bounded rendering can save rows.
+    let mut candidates = 0usize;
+    let long_text_appends = records.iter().any(|record| {
+        if let JournalEntry::HistoryMutated(mutation) = &record.entry {
+            candidates = candidates.saturating_add(mutation.messages.len());
+        }
+        candidates >= 2 * HISTORY_PAGE_ROWS
+    }) && records
+        .iter()
+        .all(|record| text_append_len(record).is_some());
+    if long_text_appends {
         let mut appends = TextAppends::new(records.len() > 1);
         let mut tail = std::collections::VecDeque::new();
         for record in records {
@@ -628,6 +647,55 @@ mod tests {
         assert_eq!(rows[98].text, "109");
         assert_eq!(rows[99].text, "last");
         assert_eq!(rows[99].timestamp_ms, Some(42));
+    }
+
+    #[test]
+    fn preview_of_many_small_appends_matches_full_display() {
+        let session = new_session_id();
+        let mut records: Vec<_> = (0..32)
+            .map(|batch| {
+                let messages = (0..8)
+                    .map(|row| {
+                        CanonicalMessage::text(
+                            if row % 2 == 0 {
+                                MessageRole::User
+                            } else {
+                                MessageRole::Assistant
+                            },
+                            format!("{batch}:{row}"),
+                        )
+                    })
+                    .collect();
+                let mut record = history(HistoryMutationKind::Append, messages);
+                record.session_id = session;
+                record.session_seq = batch + 1;
+                record.timestamp_ms = 1000 - batch as i64;
+                let JournalEntry::HistoryMutated(mutation) = &mut record.entry else {
+                    unreachable!()
+                };
+                mutation.previous_revision = batch;
+                mutation.new_revision = batch + 1;
+                record
+            })
+            .collect();
+        // Preserve causal timestamps when a later append rehosts a row.
+        let JournalEntry::HistoryMutated(first) = &records[0].entry else {
+            unreachable!()
+        };
+        let mut last = CanonicalMessage::text(MessageRole::Assistant, "rehosted");
+        last.id = first.messages[0].id;
+        let JournalEntry::HistoryMutated(mutation) = &mut records[31].entry else {
+            unreachable!()
+        };
+        mutation.messages.push(last);
+        let full = TranscriptReplay::new(&records, 0).render(records.iter(), None);
+        let preview = journal_transcript_preview(records);
+        let limit = proteus_contracts::app_protocol::MAX_HISTORY_PAGE_ROWS;
+        assert_eq!(
+            serde_json::to_value(&preview).unwrap(),
+            serde_json::to_value(&full[full.len() - limit..]).unwrap()
+        );
+        assert_eq!(preview[limit - 1].timestamp_ms, Some(1000));
     }
 
     #[test]

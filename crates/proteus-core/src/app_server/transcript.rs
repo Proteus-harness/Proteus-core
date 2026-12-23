@@ -40,36 +40,10 @@ pub(super) fn preview_rows(rows: &[AppTranscriptMessage]) -> impl Iterator<Item 
         .map(|row| TranscriptRowRef::Full(row).preview_input())
 }
 
-#[cfg(test)]
 pub(super) fn transcript_messages(messages: &[CanonicalMessage]) -> Vec<AppTranscriptMessage> {
     let mut transcript = TranscriptRows::default();
     for message in messages {
         append_transcript_message(&mut transcript, message);
-    }
-    transcript.into_finalized_rows(|_| {})
-}
-
-pub(super) fn transcript_messages_owned(
-    messages: Vec<CanonicalMessage>,
-) -> Vec<AppTranscriptMessage> {
-    let mut transcript = TranscriptRows::default();
-    for mut message in messages {
-        if let [part] = message.parts.as_mut_slice() {
-            match &mut part.payload {
-                ContentPart::ToolResult { result } => {
-                    append_owned_transcript_tool_result(&mut transcript, result, None);
-                    continue;
-                }
-                ContentPart::Text { text } => {
-                    if let Some(text) = take_visible_text(text) {
-                        transcript.push(content_row(&message, text, None));
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        append_transcript_message(&mut transcript, &message);
     }
     transcript.into_finalized_rows(|_| {})
 }
@@ -87,7 +61,31 @@ fn take_visible_text(text: &mut String) -> Option<String> {
 }
 
 fn append_transcript_message(transcript: &mut TranscriptRows, message: &CanonicalMessage) {
-    append_transcript_parts(transcript, message, &message.parts, None, |_| None);
+    if message.parts.is_cold() && message.parts.len() == 1 {
+        // Decode a private body, then transfer the visible singleton as the
+        // owned path did. Only the parts handle is cloned, not the message.
+        let mut parts: Vec<CanonicalPart> = message.parts.clone().into();
+        if let [part] = parts.as_mut_slice() {
+            match &mut part.payload {
+                ContentPart::ToolResult { result } => {
+                    append_owned_transcript_tool_result(transcript, result, None);
+                    return;
+                }
+                ContentPart::Text { text } => {
+                    if let Some(text) = take_visible_text(text) {
+                        transcript.push(content_row(message, text, None));
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        append_transcript_parts(transcript, message, &parts, None, |_| None);
+        return;
+    }
+    message
+        .parts
+        .with_parts(|parts| append_transcript_parts(transcript, message, parts, None, |_| None));
 }
 
 fn append_transcript_parts<'a>(
@@ -524,6 +522,41 @@ mod tests {
         assert_eq!(transcript[1].message_id, Some(mixed.id));
         assert_eq!(transcript[1].phase, mixed.phase);
         assert_eq!(mixed.display_text(), "answer");
+    }
+
+    #[test]
+    fn borrowed_transcript_preserves_visible_payloads_without_pinning_cold_bodies() {
+        let body = "abc".repeat(1024 * 1024);
+        let mut history = vec![
+            CanonicalMessage::text(MessageRole::Assistant, body.clone()),
+            CanonicalMessage::text(MessageRole::Assistant, "   "),
+            CanonicalMessage::new(
+                MessageRole::Assistant,
+                vec![ContentPart::ToolCall {
+                    call: ToolCall::new("cold-tool", "read", json!({"path": "note.txt"})),
+                }],
+            ),
+            CanonicalMessage::new(
+                MessageRole::Tool,
+                vec![ContentPart::ToolResult {
+                    result: ToolResult::ok("cold-tool".into(), body.clone()),
+                }],
+            ),
+        ];
+        crate::model_standard::HistoryPages::default()
+            .evict(&mut history)
+            .unwrap();
+        assert!(history[0].parts.is_cold());
+        assert!(history[3].parts.is_cold());
+
+        let rows = transcript_messages(&history);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].text, body);
+        let tool = rows[1].tool.as_ref().unwrap();
+        assert_eq!(tool.status, "done");
+        assert_eq!(tool.result.as_deref(), Some(body.as_str()));
+        assert!(history[0].parts.is_cold());
+        assert!(history[3].parts.is_cold());
     }
 
     #[test]

@@ -45,6 +45,28 @@ pub(super) fn read(path: &Path, session: SessionId) -> Result<Arc<Telemetry>> {
     {
         return Ok(telemetry);
     }
+    // Concurrent requests often race on the first display after a session
+    // switch. Wait only for this log and session, then retry the cache using
+    // a fresh source observation, not the stamp taken before waiting.
+    let read_gate = before.as_ref().map(|_| cache::read_gate(scope));
+    let mut read = read_gate
+        .as_ref()
+        .map(|gate| gate.lock().unwrap_or_else(|poison| poison.into_inner()));
+    let before = if read.is_some() {
+        cache::SourceStamp::read(path)
+    } else {
+        before
+    };
+    if let Some(source) = before.as_ref() {
+        if let Some((stamp, telemetry)) = read.as_deref().and_then(Option::as_ref)
+            && stamp == source
+        {
+            return Ok(Arc::clone(telemetry));
+        }
+        if let Some(telemetry) = cache::get(scope, source) {
+            return Ok(telemetry);
+        }
+    }
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -70,6 +92,11 @@ pub(super) fn read(path: &Path, session: SessionId) -> Result<Arc<Telemetry>> {
         && opened.as_ref() == Some(&before)
         && cache::SourceStamp::read(path).as_ref() == Some(&before)
     {
+        if let Some(read) = read.as_deref_mut() {
+            // Oversized views can still satisfy in-flight readers, without
+            // bypassing the long-lived cache's ordinary memory budget.
+            *read = Some((before.clone(), Arc::clone(&telemetry)));
+        }
         cache::insert(scope, before, telemetry.clone());
     }
     Ok(telemetry)

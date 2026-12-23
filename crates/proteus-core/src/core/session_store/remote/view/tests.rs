@@ -1052,30 +1052,82 @@ fn compare_navigation_index_recovery() {
     }
 }
 
-#[tokio::test]
-async fn conditional_usage_skips_ledger_and_display_cache_on_an_unchanged_source() {
+#[test]
+fn conditional_usage_skips_ledger_and_display_cache_on_an_unchanged_source() {
+    let query = UsageSummaryQuery {
+        window: 2,
+        split: 100,
+        models: vec![],
+    };
     let (backend, store) = Backend::store();
     backend.append(5);
     store.project_read_model(full).unwrap();
-    let stamp = store
-        .clone()
-        .project_usage_if_changed(None, |_, tag| tag.unwrap())
-        .await
-        .unwrap()
-        .unwrap();
-    let reads = {
+    let (source, stamp) = store.project_usage_if_changed(None, None, &query).unwrap();
+    assert!(stamp.is_some());
+    let stamp = source.revision().unwrap();
+    let (reads, handles) = {
         let mut state = backend.0.lock().unwrap();
         state.cache_reads.clear();
-        state.record_reads
+        state.display_tail = true;
+        (state.record_reads, state.handles)
     };
     // This fixture does not implement ReadUsage. Nor may an unchanged
     // poll load the full ledger embedded in a display header.
-    let result = store
-        .project_usage_if_changed(Some(stamp), |_, _| ())
-        .await
+    for previous in [Some(stamp.as_str()), None] {
+        let (current, result) = store
+            .project_usage_if_changed(previous, Some(&source), &query)
+            .unwrap();
+        assert_eq!(current, source);
+        assert!(result.is_none());
+    }
+    {
+        let mut state = backend.0.lock().unwrap();
+        assert_eq!(state.handles, handles);
+        state.display_tail = false;
+    }
+    // Without confirmation the conditional token alone cannot prove freshness.
+    let (_, result) = store
+        .project_usage_if_changed(Some(&stamp), None, &query)
         .unwrap();
     assert!(result.is_none());
     let state = backend.0.lock().unwrap();
+    assert_eq!(state.handles, handles + 1);
     assert_eq!(state.record_reads, reads);
     assert!(state.cache_reads.is_empty());
+}
+
+#[test]
+fn usage_summary_rejects_an_unconfirmed_source_even_at_the_same_revision() {
+    let query = UsageSummaryQuery {
+        window: 2,
+        split: 100,
+        models: vec![],
+    };
+    let (backend, store) = Backend::store();
+    backend.append(5);
+    store.project_read_model(full).unwrap();
+    backend.0.lock().unwrap().display_tail = true;
+    let handles = backend.0.lock().unwrap().handles;
+    let (source, _) = store.project_usage_if_changed(None, None, &query).unwrap();
+    assert_eq!(backend.0.lock().unwrap().handles, handles);
+    let mut stale = source.clone();
+    stale.snapshot.content_sha256 = "f".repeat(64);
+    let (current, stamp) = store
+        .project_usage_if_changed(stale.revision().as_deref(), Some(&stale), &query)
+        .unwrap();
+    assert_eq!(current, source);
+    assert!(stamp.is_some());
+    let stamp = current.revision();
+    assert_eq!(stamp, source.revision());
+    assert_eq!(backend.0.lock().unwrap().handles, handles);
+
+    // An external append bypasses Core's writer. Neither a stale HEAD nor a
+    // failed strict read may return the old projection as a success.
+    backend.append(1);
+    assert!(
+        store
+            .project_usage_if_changed(stamp.as_deref(), Some(&source), &query)
+            .is_err()
+    );
+    assert_eq!(backend.0.lock().unwrap().handles, handles + 1);
 }

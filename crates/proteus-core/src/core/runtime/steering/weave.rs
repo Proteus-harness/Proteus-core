@@ -10,16 +10,64 @@ use crate::{
 
 use super::{SteeringDeliveries, SteeringDeliveryRecord};
 
+fn missing_deliveries<'a>(
+    messages: impl Iterator<Item = &'a CanonicalMessage>,
+    count: usize,
+    deliveries: &[SteeringDeliveryRecord],
+) -> Option<HashSet<MessageId>> {
+    // The index is proportional to deliveries, not the full prompt/history.
+    // For a small request or one steering message, keep the allocation-free path.
+    if count < 128 || deliveries.len() < 4 {
+        return None;
+    }
+    let mut missing: HashSet<_> = deliveries
+        .iter()
+        .map(|delivery| delivery.message.id)
+        .collect();
+    for message in messages {
+        if missing.remove(&message.id) && missing.is_empty() {
+            break;
+        }
+    }
+    Some(missing)
+}
+
+fn already_present<'a>(
+    missing: &mut Option<HashSet<MessageId>>,
+    id: MessageId,
+    mut messages: impl Iterator<Item = &'a CanonicalMessage>,
+) -> bool {
+    match missing {
+        // Once inserted, this identity also suppresses a later duplicate.
+        Some(missing) => !missing.remove(&id),
+        None => messages.any(|message| message.id == id),
+    }
+}
+
 pub(super) fn weave_deliveries_into_request(
     messages: &mut Vec<CanonicalMessage>,
     deliveries: &mut SteeringDeliveries,
 ) {
+    // A group delivered at one model boundary shares its response anchor.
+    // On large histories, locate that anchor and already present deliveries
+    // in one pass, then shift the suffix at most once. A small weave
+    // is faster without allocating or hashing the lookup table.
+    if messages.len() >= 4_096
+        && deliveries.len() >= 16
+        && let Some(first) = deliveries.first()
+        && deliveries.iter().all(|delivery| {
+            delivery.before_message_id == first.before_message_id
+                && Some(delivery.message.id) != first.before_message_id
+        })
+    {
+        let anchor = first.before_message_id;
+        weave_one_batch(messages, deliveries, anchor);
+        return;
+    }
+    let mut missing = missing_deliveries(messages.iter(), messages.len(), deliveries);
     for index in 0..deliveries.len() {
         let delivery = &deliveries[index];
-        if messages
-            .iter()
-            .any(|message| message.id == delivery.message.id)
-        {
+        if already_present(&mut missing, delivery.message.id, messages.iter()) {
             continue;
         }
         if let Some(index) = delivery
@@ -35,6 +83,43 @@ pub(super) fn weave_deliveries_into_request(
                 deliveries.make_mut()[index].awaiting_anchor = true;
             }
         }
+    }
+}
+
+fn weave_one_batch(
+    messages: &mut Vec<CanonicalMessage>,
+    deliveries: &mut SteeringDeliveries,
+    anchor: Option<MessageId>,
+) {
+    let mut missing: HashSet<_> = deliveries
+        .iter()
+        .map(|delivery| delivery.message.id)
+        .collect();
+    let mut position = None;
+    for (index, message) in messages.iter().enumerate() {
+        if position.is_none() && Some(message.id) == anchor {
+            position = Some(index);
+        }
+        missing.remove(&message.id);
+        if missing.is_empty() {
+            return;
+        }
+    }
+    let mut additions = Vec::with_capacity(missing.len());
+    for index in 0..deliveries.len() {
+        let delivery = &deliveries[index];
+        // Removing here also handles a repeated ID in the delivery list.
+        if missing.remove(&delivery.message.id) {
+            additions.push(delivery.message.clone());
+            if position.is_none() && !delivery.awaiting_anchor {
+                deliveries.make_mut()[index].awaiting_anchor = true;
+            }
+        }
+    }
+    if let Some(index) = position {
+        drop(messages.splice(index..index, additions));
+    } else {
+        messages.extend(additions);
     }
 }
 
@@ -74,12 +159,22 @@ fn weave(
         .iter()
         .map(|delivery| delivery.message.id)
         .collect();
-    for delivery in deliveries {
-        if new_messages
+    let count = new_messages.len() + history_replacement.as_ref().map_or(0, Vec::len);
+    let mut missing = missing_deliveries(
+        new_messages
             .iter()
-            .chain(history_replacement.iter().flatten())
-            .any(|message| message.id == delivery.message.id)
-        {
+            .chain(history_replacement.iter().flatten()),
+        count,
+        deliveries,
+    );
+    for delivery in deliveries {
+        if already_present(
+            &mut missing,
+            delivery.message.id,
+            new_messages
+                .iter()
+                .chain(history_replacement.iter().flatten()),
+        ) {
             continue;
         }
         if let Some(target) = delivery.before_message_id {
@@ -113,6 +208,102 @@ fn weave(
 mod tests {
     use super::*;
     use crate::{domain::AgentOutput, model_standard::MessageRole};
+
+    #[test]
+    fn common_anchor_batch_preserves_order_and_only_marks_appended_missing_deliveries() {
+        let prefix: Vec<_> = (0..4_096)
+            .map(|_| CanonicalMessage::text(MessageRole::Assistant, "earlier"))
+            .collect();
+        let anchor = CanonicalMessage::text(MessageRole::Assistant, "response");
+        let present = CanonicalMessage::text(MessageRole::User, "already present");
+        let first = CanonicalMessage::text(MessageRole::User, "first");
+        let second = CanonicalMessage::text(MessageRole::User, "second");
+        let order = [&first, &present, &first, &second];
+        for anchor_present in [false, true] {
+            let mut messages = prefix.clone();
+            messages.push(present.clone());
+            if anchor_present {
+                messages.push(anchor.clone());
+            }
+            let mut deliveries = SteeringDeliveries::default();
+            deliveries
+                .make_mut()
+                .extend(order.into_iter().cycle().take(16).cloned().map(|message| {
+                    SteeringDeliveryRecord {
+                        message,
+                        before_message_id: Some(anchor.id),
+                        awaiting_anchor: false,
+                    }
+                }));
+
+            weave_deliveries_into_request(&mut messages, &mut deliveries);
+            assert_eq!(&messages[..prefix.len()], &prefix);
+            let mut expected = vec![present.clone(), first.clone(), second.clone()];
+            if anchor_present {
+                expected.push(anchor.clone());
+            }
+            assert_eq!(&messages[prefix.len()..], &expected);
+            let pending = deliveries
+                .iter()
+                .map(|row| row.awaiting_anchor)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                &pending[..4],
+                &[!anchor_present, false, false, !anchor_present]
+            );
+            assert!(pending[4..].iter().all(|item| !item));
+            weave_deliveries_into_request(&mut messages, &mut deliveries);
+            assert_eq!(&messages[prefix.len()..], &expected);
+        }
+    }
+
+    #[test]
+    fn indexed_membership_keeps_duplicates_anchor_order_and_missing_anchor_errors() {
+        let mut rows: Vec<_> = (0..128)
+            .map(|n| CanonicalMessage::text(MessageRole::Assistant, n.to_string()))
+            .collect();
+        let anchor = rows[50].id;
+        let duplicate = CanonicalMessage::text(MessageRole::User, "insert once");
+        let existing = rows[80].clone();
+        let missing_anchor = CanonicalMessage::text(MessageRole::User, "needs an anchor");
+        let deliveries = [
+            SteeringDeliveryRecord {
+                message: existing,
+                before_message_id: None,
+                awaiting_anchor: false,
+            },
+            SteeringDeliveryRecord {
+                message: duplicate.clone(),
+                before_message_id: Some(anchor),
+                awaiting_anchor: false,
+            },
+            SteeringDeliveryRecord {
+                message: duplicate.clone(),
+                before_message_id: Some(anchor),
+                awaiting_anchor: false,
+            },
+            SteeringDeliveryRecord {
+                message: missing_anchor.clone(),
+                before_message_id: Some(crate::domain::new_message_id()),
+                awaiting_anchor: false,
+            },
+        ];
+        let mut records = SteeringDeliveries::default();
+        records.make_mut().extend(deliveries.clone());
+        let mut output = WorkflowOutput::new(AgentOutput::text("done"), rows.clone());
+        assert!(
+            weave_deliveries_into_output(&mut output, &deliveries)
+                .unwrap_err()
+                .to_string()
+                .contains("dropped steering response anchor")
+        );
+        weave_deliveries_into_request(&mut rows, &mut records);
+        assert_eq!(rows[50].id, duplicate.id);
+        assert_eq!(rows[51].id, anchor);
+        assert_eq!(rows.iter().filter(|row| row.id == duplicate.id).count(), 1);
+        assert_eq!(rows.last().unwrap().id, missing_anchor.id);
+        assert!(records[3].awaiting_anchor);
+    }
 
     #[test]
     fn failure_keeps_pending_delivery_after_completed_work_without_inventing_a_response() {

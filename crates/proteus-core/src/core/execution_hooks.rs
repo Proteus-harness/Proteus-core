@@ -15,6 +15,7 @@ use tokio::time::{Duration, Instant, sleep_until};
 
 const TURN_SETTLED_HOOK_BUDGET: Duration = Duration::from_secs(5);
 
+mod excerpt;
 mod history;
 
 enum HookModel {
@@ -231,6 +232,10 @@ impl ExecutionHooks for RuntimeHookChain {
                     .get()
                     .and_then(|ops| ops.tools.binding().terminal_registry());
                 terminal_hint(&mut invocation.event, registry).await;
+                // This is a recording capability, not a workflow setting. A
+                // hook must not excerpt tool output on a host that would have
+                // to journal the full original prompt on every model step.
+                excerpt::advertise(&mut invocation.event);
                 // Only this handler's scratch copy sees the host's recording
                 // capability. Older hosts count all insertions against three
                 // slots and would journal the entire unprojected prompt.
@@ -514,8 +519,8 @@ async fn terminal_hint(
 }
 
 // This is a recording policy, applied only after normal hook validation.
-// Only unchanged messages in original order and transient context insertions
-// qualify. Edits to instructions, user text, reasoning or tools retain the trace.
+// Only ordered originals, verified output excerpts and transient annotations
+// qualify. Other edits to instructions, text, reasoning or tools retain the trace.
 fn request_projection(event: &HookEvent, response: &HookResponse) -> bool {
     use crate::model_standard::{ContentPart, MessageRole, ModelOperation};
     let (
@@ -558,7 +563,7 @@ fn request_projection(event: &HookEvent, response: &HookResponse) -> bool {
                     return false;
                 }
             }
-        } else if !original.any(|m| m == message) {
+        } else if !original.any(|m| m == message || excerpt::matches(m, message)) {
             return false;
         }
         after_result = message.role == MessageRole::Tool;

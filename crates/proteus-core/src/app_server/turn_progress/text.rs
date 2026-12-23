@@ -1,6 +1,45 @@
 //! Separate answer and readable reasoning rows retain the same canonical item id.
 use super::{AppTranscriptMessage, TurnProgress, message_row};
 
+use crate::domain::MessageId;
+use std::collections::HashMap;
+
+const INDEX_AFTER_ROWS: usize = 128;
+const NO_ROW: usize = usize::MAX;
+
+#[derive(Default)]
+pub(super) struct TextSlots(HashMap<MessageId, [usize; 2]>);
+
+fn role_slot(role: &str) -> Option<usize> {
+    match role {
+        "assistant" => Some(0),
+        "reasoning" => Some(1),
+        _ => None,
+    }
+}
+
+impl TextSlots {
+    fn note(&mut self, row: &AppTranscriptMessage, index: usize) {
+        if let Some(id) = row.message_id
+            && let Some(slot) = role_slot(&row.role)
+        {
+            self.0.entry(id).or_insert([NO_ROW; 2])[slot] = index;
+        }
+    }
+
+    fn remove(&mut self, row: &AppTranscriptMessage) {
+        if let Some(id) = row.message_id
+            && let Some(slot) = role_slot(&row.role)
+            && let std::collections::hash_map::Entry::Occupied(mut entry) = self.0.entry(id)
+        {
+            entry.get_mut()[slot] = NO_ROW;
+            if *entry.get() == [NO_ROW; 2] {
+                entry.remove();
+            }
+        }
+    }
+}
+
 // Completion replaces (rather than extends) the streamed value. Reuse its
 // existing allocation when possible, but don't retain slack from the stream.
 fn replace_final_text(current: &mut String, text: &str) {
@@ -23,19 +62,45 @@ impl TurnProgress {
         timestamp_ms: i64,
     ) -> Option<usize> {
         let len = self.messages.len();
+        let slot = role_slot(role).expect("text row role");
+        // Ordinary stream updates remain a tail lookup. Build a point
+        // index only when the prefix is long and the tail did not match.
         let split = len.saturating_sub(2);
         let mut before_answer = None;
-        let (earlier, tail) = self.messages.split_at(split);
-        for (start, rows) in [(split, tail), (0, earlier)] {
-            for (i, row) in rows.iter().enumerate() {
+        for (i, row) in self.messages[split..].iter().enumerate() {
+            if row.message_id == Some(id) {
+                if row.role == role {
+                    return Some(split + i);
+                }
+                if row.role == "assistant" {
+                    before_answer.get_or_insert(split + i);
+                }
+            }
+        }
+        if self.text_slots.is_some() || len >= INDEX_AFTER_ROWS {
+            let index = self.text_slots.get_or_insert_with(|| {
+                let mut index = TextSlots::default();
+                for (i, row) in self.messages.iter().enumerate() {
+                    index.note(row, i);
+                }
+                index
+            });
+            if let Some(slots) = index.0.get(&id) {
+                if slots[slot] != NO_ROW {
+                    return Some(slots[slot]);
+                }
+                before_answer = (slots[0] != NO_ROW).then_some(slots[0]);
+            }
+        } else {
+            for (i, row) in self.messages[..split].iter().enumerate() {
                 if row.message_id != Some(id) {
                     continue;
                 }
                 if row.role == role {
-                    return Some(start + i);
+                    return Some(i);
                 }
                 if row.role == "assistant" {
-                    before_answer.get_or_insert(start + i);
+                    before_answer.get_or_insert(i);
                 }
             }
         }
@@ -48,12 +113,21 @@ impl TurnProgress {
             message_id: Some(id),
             ..message_row(role, text, Some(timestamp_ms))
         };
-        if let Some(index) = before_answer {
-            self.messages.insert(index, row);
-            Some(index)
-        } else {
+        let index = before_answer.unwrap_or(len);
+        if index == len {
             self.messages.push(row);
-            Some(len)
+        } else {
+            self.messages.insert(index, row);
+        }
+        self.reindex_text_suffix(index);
+        Some(index)
+    }
+
+    fn reindex_text_suffix(&mut self, start: usize) {
+        if let Some(index) = &mut self.text_slots {
+            for (offset, row) in self.messages[start..].iter().enumerate() {
+                index.note(row, start + offset);
+            }
         }
     }
 
@@ -102,7 +176,11 @@ impl TurnProgress {
             return;
         };
         if blank_final {
-            self.messages.remove(index);
+            let removed = self.messages.remove(index);
+            if let Some(slots) = &mut self.text_slots {
+                slots.remove(&removed);
+            }
+            self.reindex_text_suffix(index);
             if let Some(start) = &mut self.first_possible_stream
                 && index < *start
             {

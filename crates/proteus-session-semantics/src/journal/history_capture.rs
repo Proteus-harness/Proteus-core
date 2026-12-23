@@ -1,6 +1,7 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use anyhow::{Result, ensure};
@@ -18,10 +19,73 @@ use crate::{
 pub struct HistoryCapture {
     base: usize,
     calls: Vec<(WorkflowToolResultBinding, bool)>,
+    #[serde(skip)]
+    lookup: OnceLock<Option<BindingLookup>>,
+}
+
+#[derive(Debug, Clone)]
+struct BindingLookup {
+    by_call: HashMap<String, usize>,
+    // Fenwick tree over the settled flags; calls remains the order authority.
+    settled: Vec<usize>,
+}
+
+impl BindingLookup {
+    fn build(calls: &[(WorkflowToolResultBinding, bool)]) -> Option<Self> {
+        let mut index = Self {
+            by_call: HashMap::with_capacity(calls.len()),
+            settled: vec![0; calls.len() + 1],
+        };
+        for (at, (binding, recorded)) in calls.iter().enumerate() {
+            // An older decoded state is still handled by the former search if
+            // the execution and history IDs disagree. Do not merge their roles.
+            if binding.call_id != binding.execution_call.id {
+                return None;
+            }
+            index.by_call.entry(binding.call_id.clone()).or_insert(at);
+            let node = at + 1;
+            index.settled[node] += usize::from(*recorded);
+            let parent = node + (node & node.wrapping_neg());
+            if parent < index.settled.len() {
+                index.settled[parent] += index.settled[node];
+            }
+        }
+        Some(index)
+    }
+
+    fn before(&self, mut end: usize) -> usize {
+        let mut total = 0;
+        while end != 0 {
+            total += self.settled[end];
+            end &= end - 1;
+        }
+        total
+    }
+
+    fn note_settled(&mut self, at: usize) {
+        let mut node = at + 1;
+        while node < self.settled.len() {
+            self.settled[node] += 1;
+            node += node & node.wrapping_neg();
+        }
+    }
 }
 
 impl HistoryCapture {
+    fn lookup(&self) -> Option<&BindingLookup> {
+        const WIDE: usize = 128;
+        if self.calls.len() < WIDE {
+            return None;
+        }
+        self.lookup
+            .get_or_init(|| BindingLookup::build(&self.calls))
+            .as_ref()
+    }
+
     pub fn contains_call(&self, call_id: &str) -> bool {
+        if let Some(index) = self.lookup() {
+            return index.by_call.contains_key(call_id);
+        }
         self.calls
             .iter()
             .any(|(binding, _)| binding.call_id == call_id)
@@ -41,7 +105,19 @@ impl HistoryCapture {
         bindings: &[WorkflowToolResultBinding],
         compacted: bool,
     ) -> Result<(Self, Vec<CanonicalMessage>)> {
-        let mut next = Self::new(proposed, bindings)?;
+        self.rebase_proposal(current, Cow::Borrowed(proposed), bindings, compacted)
+    }
+
+    /// A checkpoint delta has already assembled a private proposal. Reuse
+    /// that buffer after the same checks as a borrowed full checkpoint.
+    pub(super) fn rebase_proposal(
+        &self,
+        current: &[CanonicalMessage],
+        proposed: Cow<'_, [CanonicalMessage]>,
+        bindings: &[WorkflowToolResultBinding],
+        compacted: bool,
+    ) -> Result<(Self, Vec<CanonicalMessage>)> {
+        let mut next = Self::new(&proposed, bindings)?;
         // new() has already rejected duplicate call IDs. Borrow this checkpoint's
         // bindings only; the ordered calls vector remains the result authority.
         let bindings_by_call = bindings
@@ -50,7 +126,7 @@ impl HistoryCapture {
             .collect::<HashMap<_, _>>();
         self.validate_reused_bindings(&bindings_by_call)?;
         if compacted || proposed.starts_with(current) {
-            return Ok((next, proposed.to_vec()));
+            return Ok((next, proposed.into_owned()));
         }
         let recorded = self.calls.iter().filter(|(_, recorded)| *recorded).count();
         ensure!(
@@ -63,13 +139,13 @@ impl HistoryCapture {
         let keys = if suffix.len() < proposed.len() {
             suffix
         } else {
-            proposed
+            proposed.as_ref()
         };
         let mut proposed_by_id: HashMap<_, _> =
             keys.iter().map(|message| (message.id, None)).collect();
-        for message in proposed {
+        for (index, message) in proposed.iter().enumerate() {
             if let Some(slot) = proposed_by_id.get_mut(&message.id) {
-                slot.get_or_insert(message);
+                slot.get_or_insert(index);
             }
         }
         let accepted =
@@ -80,8 +156,19 @@ impl HistoryCapture {
             .iter()
             .filter(|message| accepted(message).is_none())
             .count();
-        let mut history = Vec::with_capacity(proposed.len() + carry);
-        history.extend_from_slice(proposed);
+        // Carried results are inserted strictly after the proposal. Its
+        // indices remain stable even if reserving the suffix moves the Vec.
+        let mut history = match proposed {
+            Cow::Borrowed(rows) => {
+                let mut history = Vec::with_capacity(rows.len() + carry);
+                history.extend_from_slice(rows);
+                history
+            }
+            Cow::Owned(mut rows) => {
+                rows.reserve_exact(carry);
+                rows
+            }
+        };
         for ((binding, _), message) in self
             .calls
             .iter()
@@ -95,7 +182,7 @@ impl HistoryCapture {
             // canonical identities and payloads rather than synthesizing them.
             if let Some(accepted) = accepted(message) {
                 ensure!(
-                    accepted == message,
+                    &history[accepted] == message,
                     "checkpoint changed a committed tool result"
                 );
                 continue;
@@ -177,6 +264,7 @@ impl HistoryCapture {
             return Ok(Self {
                 base,
                 calls: Vec::new(),
+                lookup: OnceLock::new(),
             });
         }
         // Only reserved identities and calls from this checkpoint can affect its
@@ -221,15 +309,25 @@ impl HistoryCapture {
             ensure!(!recorded, "checkpoint binding already has a history result");
             calls.push((binding.clone(), false));
         }
-        Ok(Self { base, calls })
+        Ok(Self {
+            base,
+            calls,
+            lookup: OnceLock::new(),
+        })
     }
 
     pub fn validate_call(&self, call: &ToolCall) -> Result<()> {
-        if let Some((binding, _)) = self
-            .calls
-            .iter()
-            .find(|(binding, _)| binding.execution_call.id == call.id)
-        {
+        let binding = match self.lookup() {
+            Some(index) => index
+                .by_call
+                .get(call.id.as_str())
+                .map(|at| &self.calls[*at]),
+            None => self
+                .calls
+                .iter()
+                .find(|(binding, _)| binding.execution_call.id == call.id),
+        };
+        if let Some((binding, _)) = binding {
             ensure!(
                 call == &binding.execution_call,
                 "executed tool call disagrees with checkpoint execution binding"
@@ -288,6 +386,10 @@ impl HistoryCapture {
     }
 
     fn result_slot(&self, call_id: &str) -> Option<(usize, usize)> {
+        if let Some(index) = self.lookup() {
+            let at = *index.by_call.get(call_id)?;
+            return Some((at, index.before(at)));
+        }
         let mut offset = 0;
         for (index, (binding, recorded)) in self.calls.iter().enumerate() {
             if binding.call_id == call_id {
@@ -327,6 +429,9 @@ impl HistoryCapture {
         }
         history.insert(position, message(binding));
         self.calls[index].1 = true;
+        if let Some(Some(lookup)) = self.lookup.get_mut() {
+            lookup.note_settled(index);
+        }
         Ok(position)
     }
 }

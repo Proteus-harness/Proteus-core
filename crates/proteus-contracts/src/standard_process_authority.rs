@@ -26,9 +26,12 @@ pub const SESSION_STORAGE_COMPACT_COMMIT_ACK_FEATURE: &str = "compact_commit_ack
 pub const SESSION_STORAGE_COMMIT_PREFIX_FEATURE: &str = "commit_prefix_v1";
 /// Compare a read against the caller's durable history without transferring it.
 pub const SESSION_STORAGE_HISTORY_MATCH_FEATURE: &str = "history_match_v1";
+pub const SESSION_STORAGE_PREFIX_RESUME_FEATURE: &str = "session_storage.prefix_resume.v1";
 pub const SESSION_STORAGE_PAGED_RESUME_FEATURE: &str = "session_storage.paged_resume.v1";
 pub const WORKFLOW_CHECKPOINT_APPEND: &str = "workflow.checkpoint_append.v1";
 pub const WORKFLOW_CHECKPOINT_TAIL: &str = "checkpoint_tail_v1";
+/// Invocation-local compression of consecutive, already bound v1 references.
+pub const HISTORY_RUNS: &str = "proteus.history_runs.v1";
 pub const WORKFLOW_HISTORY_REFS: &str = "workflow.history_refs.v1";
 const NO_HOST_METHODS: &[&str] = &[];
 const NO_PROTOCOL_FEATURES: &[&str] = &[];
@@ -109,10 +112,12 @@ pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
             SESSION_STORAGE_COMMIT_PREFIX_FEATURE,
             SESSION_STORAGE_HISTORY_MATCH_FEATURE,
             SESSION_STORAGE_PAGED_RESUME_FEATURE,
+            SESSION_STORAGE_PREFIX_RESUME_FEATURE,
             crate::contracts::SESSION_STORAGE_CHECKPOINT_SUFFIX_FEATURE,
             crate::contracts::SESSION_STORAGE_CHECKPOINT_REBASE_FEATURE,
             crate::contracts::SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE,
             crate::contracts::SESSION_STORAGE_MODEL_STEPS_FEATURE,
+            crate::contracts::SESSION_STORAGE_USAGE_SUMMARY_FEATURE,
             crate::contracts::SESSION_STORAGE_WORKSPACE_HEALTH_FEATURE,
         ],
         required_features: NO_PROTOCOL_FEATURES,
@@ -165,6 +170,7 @@ pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
             crate::contracts::HOOK_NO_CONVERSATION_FEATURE,
             crate::contracts::HOOK_REQUEST_PROJECTION_FEATURE,
             crate::contracts::HOOK_INDEXED_HISTORY_FEATURE,
+            HISTORY_RUNS,
         ],
         required_features: NO_PROTOCOL_FEATURES,
     },
@@ -230,6 +236,7 @@ pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
         host_features: &[
             WORKFLOW_CHECKPOINT_TAIL,
             WORKFLOW_HISTORY_REFS,
+            HISTORY_RUNS,
             WORKFLOW_CHECKPOINT_APPEND,
         ],
         required_features: NO_PROTOCOL_FEATURES,
@@ -317,10 +324,12 @@ mod tests {
                 SESSION_STORAGE_COMMIT_PREFIX_FEATURE,
                 SESSION_STORAGE_HISTORY_MATCH_FEATURE,
                 SESSION_STORAGE_PAGED_RESUME_FEATURE,
+                SESSION_STORAGE_PREFIX_RESUME_FEATURE,
                 crate::contracts::SESSION_STORAGE_CHECKPOINT_SUFFIX_FEATURE,
                 crate::contracts::SESSION_STORAGE_CHECKPOINT_REBASE_FEATURE,
                 crate::contracts::SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE,
                 crate::contracts::SESSION_STORAGE_MODEL_STEPS_FEATURE,
+                crate::contracts::SESSION_STORAGE_USAGE_SUMMARY_FEATURE,
                 crate::contracts::SESSION_STORAGE_WORKSPACE_HEALTH_FEATURE,
             ]
         );
@@ -369,6 +378,7 @@ mod tests {
                 crate::contracts::HOOK_NO_CONVERSATION_FEATURE,
                 crate::contracts::HOOK_REQUEST_PROJECTION_FEATURE,
                 crate::contracts::HOOK_INDEXED_HISTORY_FEATURE,
+                HISTORY_RUNS,
             ]
         );
         assert!(authority.required_features.is_empty());

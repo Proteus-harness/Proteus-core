@@ -11,6 +11,8 @@ pub use sequence::HistoryBatchValidator;
 mod shared_blocks;
 mod subagent;
 mod suspended;
+mod tool_calls;
+use tool_calls::{RetainedCall, restore_tool_calls};
 
 // Random IDs leave a hash trie nearly one entry per 32-slot node. Whole-journal
 // indexes only grow, so keep them in dense ordered nodes; clones stay shared.
@@ -84,7 +86,7 @@ pub(super) struct ExecutionFactOwner {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ToolLifecycle {
     owner: Option<ExecutionFactOwner>,
-    call: Option<proteus_contracts::domain::ToolCall>,
+    call: Option<RetainedCall>,
     hook_reviewed: bool,
     approval_requested: bool,
     resolved: bool,
@@ -94,36 +96,6 @@ struct ToolLifecycle {
     subagent_binding: Option<Arc<proteus_contracts::domain::SubagentSessionBinding>>,
     binding_recorded: bool,
     completed: bool,
-}
-
-impl ToolLifecycle {
-    fn complete(&mut self) {
-        self.completed = true;
-        // Keep Some for duplicate requests, including in older checkpoint
-        // readers. Late subagent bindings need the owner and admission flags,
-        // not another copy of both the parsed and original arguments.
-        if let Some(call) = &mut self.call {
-            call.args = serde_json::Value::Null;
-            call.raw_arguments = None;
-        }
-    }
-}
-
-// Older snapshots contain full calls. Leave unfinished requests intact so
-// that hooks, approval and resolution still compare their exact arguments.
-fn restore_tool_calls<'de, D: serde::Deserializer<'de>>(
-    input: D,
-) -> Result<IndexMap<CallId, Arc<ToolLifecycle>>, D::Error> {
-    let calls = IndexMap::<CallId, ToolLifecycle>::deserialize(input)?;
-    Ok(calls
-        .into_iter()
-        .map(|(id, mut lifecycle)| {
-            if lifecycle.completed {
-                lifecycle.complete();
-            }
-            (id, Arc::new(lifecycle))
-        })
-        .collect())
 }
 
 impl JournalValidationState {
@@ -145,6 +117,48 @@ impl JournalValidationState {
 
     pub fn history(&self) -> &[CanonicalMessage] {
         &self.history
+    }
+
+    /// Only for a storage checkpoint whose authenticated envelope binds
+    /// both this suffix and the omitted immutable prefix. Never use the
+    /// detached validator to apply journal entries.
+    pub fn checkpoint_suffix(&self, prefix: usize) -> Self {
+        let mut checkpoint = self.clone();
+        checkpoint.history = Arc::new(self.history[prefix..].to_vec());
+        checkpoint.active_ids = None;
+        checkpoint
+    }
+
+    /// Reassemble before replaying any suffix. Callers must have verified the
+    /// checkpoint and the prefix's receipt, just as for a full deserialization.
+    pub fn restore_checkpoint_prefix(&mut self, mut prefix: Vec<CanonicalMessage>) -> Result<()> {
+        prefix.append(Arc::make_mut(&mut self.history));
+        if prefix.len() < self.explicit_history_prefix_len {
+            bail!("incomplete history prefix");
+        }
+        self.history = Arc::new(prefix);
+        self.active_ids = None;
+        Ok(())
+    }
+
+    // Arc::make_mut would clone a pinned Vec at exactly its current length,
+    // then double the entire buffer for one more row. Size the copy once.
+    fn extend_history(&mut self, added: impl ExactSizeIterator<Item = CanonicalMessage>) {
+        if added.len() == 0 {
+            return;
+        }
+        if let Some(rows) = Arc::get_mut(&mut self.history) {
+            if rows.len() >= 1024 && rows.capacity() - rows.len() < added.len() {
+                // Keep amortized growth for sequential replay, not a realloc per row.
+                rows.reserve_exact(added.len().max(rows.len() / 8));
+            }
+            rows.extend(added);
+        } else {
+            let mut rows = Vec::with_capacity(self.history.len() + added.len());
+            rows.extend_from_slice(&self.history);
+            rows.extend(added);
+            self.history = Arc::new(rows);
+        }
     }
 
     /// Pin this accepted history while encoding a read outside a storage lock.

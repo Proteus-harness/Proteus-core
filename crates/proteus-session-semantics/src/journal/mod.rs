@@ -3,6 +3,7 @@ mod context;
 pub mod history_capture;
 pub mod hooks;
 pub mod message_hash;
+mod ordered_pending;
 pub mod projection;
 pub mod redaction;
 pub mod usage;

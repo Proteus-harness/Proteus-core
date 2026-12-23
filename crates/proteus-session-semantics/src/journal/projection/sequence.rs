@@ -156,7 +156,7 @@ impl JournalValidationState {
                 if replace || self.history.is_empty() {
                     self.history = Arc::new(mutation.messages);
                 } else {
-                    Arc::make_mut(&mut self.history).extend(mutation.messages);
+                    self.extend_history(mutation.messages.into_iter());
                 }
             }
         } else {

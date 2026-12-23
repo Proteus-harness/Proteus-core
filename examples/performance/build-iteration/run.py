@@ -44,7 +44,7 @@ def build(command, project, output, name):
             raise
     elapsed = time.monotonic() - started
     artifacts = []
-    with (output / f'{name}.stdout.jsonl').open() as events:
+    with (output / f'{name}.stdout.jsonl').open(encoding='utf-8') as events:
         for line in events:
             try:
                 event = json.loads(line)

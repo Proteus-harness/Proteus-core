@@ -138,17 +138,21 @@ pub(crate) fn session_storage_binding(config: &AppConfig) -> Result<Option<serde
         ("config".into(), config.process_export_config(slot, id)?),
     ]))))
 }
+pub(super) fn open_canonical_journal(storage: StorageService, path: &Path) -> Result<SessionStore> {
+    SessionStore::open(storage, path.to_path_buf()).with_context(|| {
+        format!(
+            "failed to open canonical session journal at {}",
+            path.display()
+        )
+    })
+}
+
 /// Read-only diagnostics validate the whole journal without projecting state.
 pub(super) fn read_canonical_journal(
     storage: StorageService,
     path: &Path,
 ) -> Result<(SessionStore, Vec<super::JournalRecord>)> {
-    let store = SessionStore::open(storage, path.to_path_buf()).with_context(|| {
-        format!(
-            "failed to open canonical session journal at {}",
-            path.display()
-        )
-    })?;
+    let store = open_canonical_journal(storage, path)?;
     let records = store.load_validated_records()?;
     Ok((store, records))
 }

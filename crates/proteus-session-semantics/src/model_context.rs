@@ -18,6 +18,8 @@ use crate::{
 
 pub mod projection;
 
+const PENDING_REQUEST_REUSE_LIMIT: usize = 64;
+
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct ModelContextState {
     observations: Vec<ModelContextObservation>,
@@ -42,7 +44,32 @@ impl ModelContextState {
     /// history cut already provided under the writer lease.
     pub fn reset_observations(&mut self, observations: Vec<ModelContextObservation>) {
         self.observations = observations;
-        self.requests.clear();
+        self.discard_requests();
+    }
+
+    fn discard_requests(&mut self) {
+        if self.requests.capacity() > PENDING_REQUEST_REUSE_LIMIT {
+            self.requests = HashMap::new();
+        } else {
+            self.requests.clear();
+        }
+    }
+
+    fn release_sparse_requests(&mut self) {
+        let capacity = self.requests.capacity();
+        let live = self.requests.len();
+        if capacity > PENDING_REQUEST_REUSE_LIMIT && live <= capacity / 4 {
+            // Add headroom for another wave. Steady small tables remain
+            // reusable; a long-lived root need not keep its highest fanout.
+            self.requests
+                .shrink_to((PENDING_REQUEST_REUSE_LIMIT / 2).max(live * 2));
+        }
+    }
+
+    fn take_request(&mut self, exchange: ExchangeId) -> Option<(ModelCallOrigin, Option<u32>)> {
+        let request = self.requests.remove(&exchange)?;
+        self.release_sparse_requests();
+        Some(request)
     }
 
     pub fn restore_steps(&mut self, steps: Option<ModelSteps>) {
@@ -105,7 +132,7 @@ impl ModelContextState {
     }
 
     pub fn response(&mut self, exchange: ExchangeId, response: &CanonicalModelResponse) {
-        let Some((origin, _)) = self.requests.remove(&exchange) else {
+        let Some((origin, _)) = self.take_request(exchange) else {
             return;
         };
         let Some(usage) = &response.usage else { return };
@@ -141,8 +168,7 @@ impl ModelContextState {
     }
 
     pub fn failure(&mut self, exchange: ExchangeId, failure: &ModelFailure) {
-        let Some((ModelCallOrigin::Direct, Some(max_input_tokens))) =
-            self.requests.remove(&exchange)
+        let Some((ModelCallOrigin::Direct, Some(max_input_tokens))) = self.take_request(exchange)
         else {
             return;
         };
@@ -186,5 +212,87 @@ impl ModelContextState {
         // Incomplete exchanges from a dead process cannot complete in this one.
         state.requests = HashMap::new();
         state
+    }
+}
+
+#[cfg(test)]
+mod requests_tests {
+    use super::*;
+    use crate::{
+        domain::new_exchange_id,
+        model_standard::{FinishReason, TokenUsage},
+    };
+
+    #[test]
+    fn a_live_request_burst_retires_buckets_before_the_survivors_finish() {
+        let mut state = ModelContextState::default();
+        let ids: Vec<_> = (0..4096).map(|_| new_exchange_id()).collect();
+        for &id in &ids {
+            state.request_limits(id, ModelCallOrigin::Direct, Some(1024));
+        }
+        let peak = state.requests.capacity();
+        let empty = CanonicalModelResponse::from_messages(vec![], vec![], FinishReason::Stop);
+        let error = ModelFailure::new(ModelFailureKind::ContextWindowExceeded, "full");
+        let usage = empty.clone().with_usage(TokenUsage::new(10, 2));
+        for (i, &id) in ids[..4094].iter().enumerate() {
+            if i % 2 == 0 {
+                state.response(id, &empty);
+            } else {
+                state.failure(id, &error);
+            }
+        }
+        assert_eq!(state.requests.len(), 2);
+        let sparse = state.requests.capacity();
+        let observations = state.observations.len();
+        state.response(ids[0], &usage);
+        assert_eq!(state.observations.len(), observations);
+        state.response(ids[4094], &usage);
+        assert_eq!(
+            state.observations.last(),
+            Some(&ModelContextObservation::Usage {
+                total_tokens: 12,
+                last_tokens: 12
+            })
+        );
+        state.failure(ids[4095], &error);
+        assert_eq!(
+            state.observations.last(),
+            Some(&ModelContextObservation::ContextWindowExceeded {
+                max_input_tokens: 1024
+            })
+        );
+        assert!(state.requests.is_empty());
+        println!("model request buckets peak={peak}, with two still active={sparse}");
+        assert!(
+            sparse <= 64,
+            "two pending requests retained the old burst's buckets"
+        );
+    }
+
+    #[test]
+    fn admission_reset_discards_stale_requests_and_burst_buckets() {
+        let mut state = ModelContextState::default();
+        let mut old = new_exchange_id();
+        for _ in 0..4096 {
+            old = new_exchange_id();
+            state.request_limits(old, ModelCallOrigin::Direct, Some(1024));
+        }
+        let peak = state.requests.capacity();
+        let seed = ModelContextObservation::HistoryCompacted;
+        state.reset_observations(vec![seed.clone()]);
+        state.failure(
+            old,
+            &ModelFailure::new(ModelFailureKind::ContextWindowExceeded, "late"),
+        );
+        assert_eq!(state.snapshot(), [seed]);
+        assert!(state.requests.is_empty());
+        println!(
+            "model request buckets peak={peak}, after reset={}",
+            state.requests.capacity()
+        );
+        assert!(
+            state.requests.capacity() <= 64,
+            "admission retained a discarded burst's buckets"
+        );
     }
 }

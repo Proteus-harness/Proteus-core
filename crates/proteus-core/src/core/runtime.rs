@@ -196,7 +196,7 @@ struct SessionState {
     // Only sessions without durable storage read their interruption anchors here.
     interrupted_turns: Arc<Mutex<Vec<crate::contracts::WorkflowHistoryInterruption>>>,
     session_store: Option<SessionStore>,
-    deferred_resume_validation: Mutex<bool>,
+    deferred_resume_validation: Arc<Mutex<bool>>,
     // The writer's immutable display boundary before the first admitted turn.
     initial_display: std::sync::OnceLock<Option<String>>,
     steering: Arc<SessionSteering>,
@@ -229,7 +229,7 @@ impl SessionState {
             model_context: Default::default(),
             interrupted_turns: Default::default(),
             session_store,
-            deferred_resume_validation: Mutex::new(false),
+            deferred_resume_validation: Default::default(),
             initial_display: Default::default(),
             steering: Arc::new(SessionSteering::default()),
             visibility: Default::default(),
@@ -455,25 +455,14 @@ impl AgentRuntime {
                         })?.map_err(|recovery| {
                             anyhow::anyhow!("{error:#}; additionally failed to recover history after clear: {recovery:#}")
                         })?;
-                        history::refresh_committed_history(
-                            Arc::make_mut(&mut *session.history.lock().await),
-                            state.conversation.messages,
-                        )?;
-                        *session.model_context.lock().await =
-                            super::model_context::ModelContextState::from_snapshot(
-                                state.conversation.model_context,
-                            );
-                        *session.history_turn.lock().await = state.last_history_turn;
+                        session.install_clear_recovery(state).await?;
                         return Err(error);
                     }
                 }
                 session.steering.abort().await;
-                session.visibility.publish(None, &[]);
-                *session.history.lock().await = Arc::default();
+                session.clear_live_conversation().await;
                 session.pages.rotate();
-                *session.history_turn.lock().await = None;
                 session.interrupted_turns.lock().await.clear();
-                *session.model_context.lock().await = Default::default();
                 Ok(())
             }.await;
             session.release_history().await;
@@ -556,6 +545,58 @@ impl AgentRuntime {
 
     pub fn cwd(&self) -> &Path {
         &self.services.cwd
+    }
+}
+
+impl SessionState {
+    async fn install_clear_recovery(
+        &self,
+        state: crate::contracts::StorageResumeState,
+    ) -> Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let context = super::model_context::ModelContextState::from_snapshot(
+            state.conversation.model_context,
+        );
+        // Recovery and resume publish rows, context and turn identity together.
+        // Do not expose an intermediate recovery while the reader gate waits.
+        let mut history = self.history.lock().await;
+        let mut model_context = self.model_context.lock().await;
+        let mut history_turn = self.history_turn.lock().await;
+        history::refresh_committed_history(
+            Arc::make_mut(&mut *history),
+            state.conversation.messages,
+        )?;
+        let retired_context = std::mem::replace(&mut *model_context, context);
+        *history_turn = state.last_history_turn;
+        self.history_revision
+            .store(state.conversation.revision.history_revision, SeqCst);
+        drop(history_turn);
+        drop(model_context);
+        drop(history);
+        drop(retired_context);
+        Ok(())
+    }
+
+    async fn clear_live_conversation(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let mut history = self.history.lock().await;
+        let mut context = self.model_context.lock().await;
+        let mut turn = self.history_turn.lock().await;
+        self.visibility.publish(None, &[]);
+        let retired_history = std::mem::take(&mut *history);
+        let retired_context = std::mem::take(&mut *context);
+        *turn = None;
+        // An in-memory clear is also a new conversation revision.
+        if self.session_store.is_none() {
+            self.history_revision.fetch_add(1, SeqCst);
+        }
+        drop(turn);
+        drop(context);
+        drop(history);
+        drop(retired_history);
+        drop(retired_context);
     }
 }
 

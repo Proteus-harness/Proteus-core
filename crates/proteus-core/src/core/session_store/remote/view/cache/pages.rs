@@ -48,6 +48,54 @@ impl Section {
         start.max(range.start)..range.end
     }
 
+    /// Select the first storage object that might contain `start`. Call
+    /// only after validating rows and pack spans, and only for a nonempty range.
+    fn read_start(&self, start: usize) -> Option<(usize, usize, &[PackRef])> {
+        let in_unpacked_tail = start >= self.rows.saturating_sub(PAGE_ROWS);
+        if !in_unpacked_tail && start < self.rows / 2 {
+            return Some((0, 0, &self.packs));
+        }
+
+        // Scrollback usually starts just below the live window. Cap the
+        // reverse seek: a dense prefix can precede many singleton leaves, so
+        // a near-tail row coordinate need not imply a near-tail leaf.
+        const REVERSE_PROBE_LEAVES: usize = 64;
+        let mut offset = self.rows;
+        let Some(distance) = self
+            .pages
+            .iter()
+            .rev()
+            .take(REVERSE_PROBE_LEAVES)
+            .position(|page| {
+                offset -= page.rows;
+                offset <= start
+            })
+        else {
+            return Some((0, 0, &self.packs));
+        };
+        let mut index = self.pages.len() - 1 - distance;
+        if in_unpacked_tail {
+            return Some((index, offset, &[]));
+        }
+
+        // A leaf in the middle of a pack still needs its whole physical
+        // object. Realign the cursor, then decode only overlapping leaves.
+        let first = self
+            .packs
+            .partition_point(|pack| pack.first + pack.count <= index);
+        let spans = &self.packs[first..];
+        if let Some(pack) = spans.first()
+            && pack.first < index
+        {
+            offset -= self.pages[pack.first..index]
+                .iter()
+                .map(|page| page.rows)
+                .sum::<usize>();
+            index = pack.first;
+        }
+        Some((index, offset, spans))
+    }
+
     /// A page sealed by either budget must keep its original reference.
     fn take_partial_tail(&mut self) -> Option<PageRef> {
         self.pages
@@ -154,7 +202,9 @@ pub(super) fn write_staged(
 ) -> Option<Section> {
     let mut section = Section::default();
     let pack_before = rows.len().saturating_sub(PAGE_ROWS);
-    let iter = (0..rows.len()).map_while(|i| rows.read(i));
+    let iter = rows
+        .iter_range(0..rows.len())
+        .map_while(std::convert::identity);
     write_pages(store, source, iter, &mut section, pack_before)?;
     // A failed read can leave orphaned leaves, never a partial manifest.
     (section.rows == rows.len()).then_some(section)
@@ -366,19 +416,7 @@ fn visit_section_pages<T: DeserializeOwned>(
     if start == end {
         return Some(());
     }
-    let (mut index, mut offset, spans) =
-        if checked && start >= section.rows.saturating_sub(PAGE_ROWS) {
-            // Validated pack spans cannot cover any leaf intersecting the latest
-            // PAGE_ROWS. Walk backward only to the first overlapping leaf.
-            let mut offset = section.rows;
-            let index = section.pages.iter().rposition(|page| {
-                offset -= page.rows;
-                offset <= start
-            })?;
-            (index, offset, &[][..])
-        } else {
-            (0, 0, section.packs.as_slice())
-        };
+    let (mut index, mut offset, spans) = section.read_start(start)?;
     let mut packs = spans.iter().peekable();
     while offset < end {
         let pack = packs.next_if(|pack| pack.first == index);
@@ -432,4 +470,69 @@ pub(super) fn valid_section(section: &Section) -> bool {
             rows.checked_add(page.rows)
         }) == Some(section.rows)
         && packs::valid_spans(section)
+}
+
+#[cfg(test)]
+mod read_start_tests {
+    use super::*;
+
+    #[test]
+    fn older_seek_rewinds_only_to_the_pack_that_contains_the_first_leaf() {
+        let leaf = |rows| PageRef {
+            hash: "a".repeat(64),
+            rows,
+            bytes: 256,
+        };
+        let pack = |first, count| PackRef {
+            first,
+            count,
+            hash: "b".repeat(64),
+        };
+        let section = Section {
+            rows: 340,
+            pages: vec![
+                leaf(50),
+                leaf(50),
+                leaf(50),
+                leaf(50),
+                leaf(30),
+                leaf(20),
+                leaf(50),
+                leaf(40),
+            ],
+            packs: vec![pack(0, 2), pack(4, 2)],
+        };
+        assert!(valid_section(&section));
+        for (row, expected) in [
+            (100, (0, 0, 2)),
+            (194, (3, 150, 1)),
+            (235, (4, 200, 1)),
+            (260, (6, 250, 0)),
+            (335, (7, 300, 0)),
+        ] {
+            let (index, offset, packs) = section.read_start(row).unwrap();
+            assert_eq!((index, offset, packs.len()), expected);
+        }
+    }
+
+    #[test]
+    fn many_singleton_leaves_fall_back_to_the_forward_plan() {
+        let section = Section {
+            rows: 200,
+            pages: vec![
+                PageRef {
+                    hash: "a".repeat(64),
+                    rows: 1,
+                    bytes: 256
+                };
+                200
+            ],
+            packs: vec![],
+        };
+        assert!(valid_section(&section));
+        let (index, offset, _) = section.read_start(120).unwrap();
+        assert_eq!((index, offset), (0, 0));
+        let (index, offset, _) = section.read_start(147).unwrap();
+        assert_eq!((index, offset), (147, 147));
+    }
 }

@@ -1,3 +1,4 @@
+use crate::model_standard::is_sensitive_history_key as is_sensitive_key;
 use serde_json::Value;
 
 const REDACTED: &str = "[REDACTED]";
@@ -19,12 +20,7 @@ pub fn redacted_history(
     for message in messages {
         // Preserve the immutable page (including its identity) when serialization
         // cannot hide a value. Unknown payloads still take the full serde path.
-        if !has_sensitive_key(&message.metadata)
-            && (message.parts.stored_plain_body_bytes().is_some()
-                || message
-                    .parts
-                    .with_parts(|parts| parts.iter().all(|part| shareable(&part.payload))))
-        {
+        if message.can_share_for_redaction() {
             redacted.push(message.clone());
             continue;
         }
@@ -36,36 +32,6 @@ pub fn redacted_history(
         redacted.push(serde_json::from_value(row)?);
     }
     Ok(redacted)
-}
-
-fn has_sensitive_key(value: &Value) -> bool {
-    match value {
-        Value::Object(map) => map
-            .iter()
-            .any(|(key, item)| is_sensitive_key(key) || has_sensitive_key(item)),
-        Value::Array(items) => items.iter().any(has_sensitive_key),
-        _ => false,
-    }
-}
-
-fn shareable(payload: &crate::model_standard::ContentPart) -> bool {
-    use crate::{domain::ToolContent, model_standard::ContentPart};
-    match payload {
-        ContentPart::Text { .. }
-        | ContentPart::Reasoning { .. }
-        | ContentPart::ReasoningSummary { .. } => true,
-        ContentPart::ToolResult { result } => {
-            !has_sensitive_key(&result.metadata)
-                && result.content.iter().all(|item| match item {
-                    ToolContent::Text { .. }
-                    | ToolContent::Image { .. }
-                    | ToolContent::Binary { .. } => true,
-                    ToolContent::Json { value } => !has_sensitive_key(value),
-                    _ => false,
-                })
-        }
-        _ => false,
-    }
 }
 
 fn redact_at_path<'a>(value: &'a mut Value, path: &mut Vec<PathSegment<'a>>) -> bool {
@@ -152,27 +118,6 @@ pub fn contains_redacted_sensitive_value(value: &Value) -> bool {
     }
 }
 
-const SENSITIVE_KEYS: &[&str] = &[
-    "authorization",
-    "api_key",
-    "access_token",
-    "refresh_token",
-    "session_token",
-    "password",
-    "secret",
-    "cookie",
-    "set_cookie",
-];
-
-fn is_sensitive_key(key: &str) -> bool {
-    SENSITIVE_KEYS.iter().any(|expected| {
-        key.len() == expected.len()
-            && key.bytes().zip(expected.bytes()).all(|(actual, expected)| {
-                actual.eq_ignore_ascii_case(&expected) || (actual == b'-' && expected == b'_')
-            })
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -205,6 +150,55 @@ mod tests {
             let rows = redacted_history(std::slice::from_ref(&row)).unwrap();
             assert_eq!(serde_json::to_value(&rows).unwrap(), expected["messages"]);
             assert_eq!(rows[0].parts.as_ptr() == row.parts.as_ptr(), clean);
+        }
+    }
+
+    #[test]
+    fn paged_calls_and_results_match_full_journal_redaction_even_after_envelope_changes() {
+        use crate::{
+            domain::{ToolCall, ToolContent, ToolResult},
+            model_standard::{CanonicalMessage, ContentPart, HistoryPages, MessageRole},
+        };
+        let mut rows = Vec::new();
+        for nested in [json!({"elapsed":11}), json!([{"aPi-KeY":"synthetic"}])] {
+            rows.push(CanonicalMessage::new(
+                MessageRole::Assistant,
+                vec![ContentPart::ToolCall {
+                    call: ToolCall::new(
+                        "c",
+                        "example",
+                        json!({"arg":nested,"text":"x".repeat(4096)}),
+                    )
+                    .with_raw_arguments("verbatim"),
+                }],
+            ));
+            rows.push(CanonicalMessage::new(
+                MessageRole::Tool,
+                vec![ContentPart::ToolResult {
+                    result: ToolResult::ok("c".into(), "r".repeat(4096))
+                        .with_content(vec![ToolContent::Json { value: nested }]),
+                }],
+            ));
+        }
+        rows.push(CanonicalMessage::text(
+            MessageRole::User,
+            "t".repeat(2 << 20),
+        ));
+        HistoryPages::default().evict(&mut rows).unwrap();
+        rows.pop();
+        assert!(rows.iter().all(|r| r.parts.is_cold()));
+        rows.push(
+            rows[0]
+                .clone()
+                .with_metadata(json!({"data":[{"sEt-CoOkIe":"synthetic"}]})),
+        );
+        let mut expected = json!({"messages":rows});
+        assert!(redact_sensitive_values(&mut expected));
+        for _ in 0..2 {
+            let actual = redacted_history(&rows).unwrap();
+            assert_eq!(serde_json::to_value(&actual).unwrap(), expected["messages"]);
+            assert!(actual[..2].iter().all(|r| r.parts.is_cold()));
+            assert!(actual[2..].iter().all(|r| !r.parts.is_cold()));
         }
     }
 

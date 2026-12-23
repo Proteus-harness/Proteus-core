@@ -10,7 +10,7 @@ use crate::{
     },
 };
 
-use super::AgentRuntime;
+use super::{AgentRuntime, residency::SessionPages};
 
 impl AgentRuntime {
     #[cfg(test)]
@@ -21,13 +21,32 @@ impl AgentRuntime {
     }
 
     pub(super) async fn validate_cached_resume(&self) -> anyhow::Result<()> {
-        let mut deferred = self.session.deferred_resume_validation.lock().await;
+        let mut deferred = self
+            .session
+            .deferred_resume_validation
+            .clone()
+            .lock_owned()
+            .await;
         if !*deferred && self.session.history_resident.load(SeqCst) {
             return Ok(());
         }
         if let Some(store) = &self.session.session_store {
-            let state = store.prepare_resume_state().await?;
-            self.apply_resumed_state(state).await;
+            let mut state = store.prepare_resume_state().await?;
+            if state.conversation.messages.is_empty() {
+                self.apply_resumed_state(state, None).await;
+            } else {
+                // The scratch spill may write large bodies. Keep its admission
+                // owned until it finishes even if the current turn stops, and
+                // don't retain the unpublished file in the active generation.
+                let (prepared, pages, admission) = tokio::task::spawn_blocking(move || {
+                    let pages = SessionPages::default();
+                    pages.cool(&mut state.conversation.messages);
+                    (state, pages.take_generation(), deferred)
+                })
+                .await?;
+                deferred = admission;
+                self.apply_resumed_state(prepared, Some(pages)).await;
+            }
         }
         *deferred = false;
         Ok(())
@@ -92,8 +111,12 @@ impl AgentRuntime {
         Ok(display)
     }
 
-    async fn apply_resumed_state(&self, mut state: StorageResumeState) {
-        self.session.pages.cool(&mut state.conversation.messages);
+    async fn apply_resumed_state(
+        &self,
+        state: StorageResumeState,
+        pages: Option<crate::model_standard::HistoryPages>,
+    ) {
+        let context = ModelContextState::from_snapshot(state.conversation.model_context);
         let mut history = self.session.history.lock().await;
         let mut model_context = self.session.model_context.lock().await;
         // Acquire every guard before installing state. A canceled resume must
@@ -104,17 +127,26 @@ impl AgentRuntime {
             .store(state.conversation.messages.len(), SeqCst);
         // The writer owns validation history; this is the sole additional owned
         // history for execution. No raw projection or third copy is created.
-        *history = state.conversation.messages.into();
-        *model_context = ModelContextState::from_snapshot(state.conversation.model_context);
+        let retired_history = std::mem::replace(&mut *history, state.conversation.messages.into());
+        let retired_context = std::mem::replace(&mut *model_context, context);
+        let retired_pages = pages.map(|pages| self.session.pages.replace_generation(pages));
         self.session.history_resident.store(true, SeqCst);
         self.session
             .history_revision
             .store(state.conversation.revision.history_revision, SeqCst);
         *history_turn = state.last_history_turn;
         #[cfg(feature = "memory-diagnostics")]
+        let history_rows = history.len();
+        drop(history_turn);
+        drop(model_context);
+        drop(history);
+        drop(retired_history);
+        drop(retired_context);
+        drop(retired_pages);
+        #[cfg(feature = "memory-diagnostics")]
         crate::memory_diagnostics::point(
             "resume.compact_state_moved",
-            &[("history", history.len())],
+            &[("history", history_rows)],
         );
     }
 }

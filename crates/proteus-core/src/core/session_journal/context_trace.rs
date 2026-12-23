@@ -62,7 +62,9 @@ fn archive_context_input(trace: &mut HookTrace) {
         {
             for message in &output.messages {
                 messages.insert(message.id);
-                parts.extend(message.parts.iter().map(|part| part.part_id));
+                message.parts.for_each_binding(|id, _, _| {
+                    parts.insert(id);
+                });
             }
             for replacement in &output.user_message_replacements {
                 messages.insert(replacement.source_message_id);
@@ -72,7 +74,10 @@ fn archive_context_input(trace: &mut HookTrace) {
     }
     let ids: Vec<_> = input.messages.iter().map(|message| message.id).collect();
     input.messages.retain(|message| {
-        let mut keep = messages.contains(&message.id);
+        if messages.contains(&message.id) {
+            return true;
+        }
+        let mut keep = false;
         message
             .parts
             .for_each_binding(|id, _, _| keep |= parts.contains(&id));
@@ -100,6 +105,59 @@ mod tests {
         domain::{CompactionUserMessageReplacement, new_execution_id},
         model_standard::{CanonicalMessage, MessageRole, PartProvenance},
     };
+
+    #[test]
+    fn archive_reads_ids_without_materializing_cold_output_parts() {
+        use crate::model_standard::HistoryPages;
+
+        let original = CanonicalMessage::text(MessageRole::Assistant, "x".repeat(3 * 1024 * 1024));
+        let dropped = CanonicalMessage::text(MessageRole::Assistant, "not retained");
+        let mut moved = [original.clone()];
+        moved[0].id = crate::domain::new_message_id();
+        HistoryPages::default().evict(&mut moved).unwrap();
+        assert!(moved[0].parts.is_cold());
+        let accepted = moved[0].clone();
+        let mut trace = HookTrace {
+            owner: OperationOwner::Workflow,
+            output: None,
+            input: HookInput {
+                attribution: ExecutionAttribution::detached(new_execution_id()),
+                cwd: "/tmp".into(),
+                event: HookEvent::BeforeContext {
+                    input: ContextPreparationInput::new(
+                        vec![original.clone(), dropped.clone()],
+                        None,
+                    ),
+                    output: ContextPreparationOutput::unchanged(vec![original.clone(), dropped]),
+                    target: None,
+                    model_capabilities: None,
+                },
+                conversation: None,
+            },
+            steps: vec![HookStep {
+                invocation_id: uuid::Uuid::new_v4(),
+                module_id: "compact".into(),
+                outcome: HookStepOutcome::Accepted {
+                    response: HookResponse::ContextPreparation {
+                        output: ContextPreparationOutput::changed(Vec::from(moved), None),
+                    },
+                },
+            }],
+        };
+        archive_context_input(&mut trace);
+        assert!(
+            accepted.parts.is_cold(),
+            "reading part IDs must not pin the decoded body"
+        );
+        let HookEvent::BeforeContext { input, .. } = &trace.input.event else {
+            panic!()
+        };
+        assert_eq!(
+            input.messages,
+            [original],
+            "a moved part still keeps its source row"
+        );
+    }
 
     #[test]
     fn archived_context_replays_mappings_and_moved_parts_but_never_truncates_decisions() {

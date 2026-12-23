@@ -7,7 +7,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::contracts::{
-    StorageCommit, StorageCommitAck, StorageRecordAttribution, StorageRevision,
+    SESSION_STORAGE_USAGE_SUMMARY_FEATURE, StorageCommit, StorageCommitAck,
+    StorageRecordAttribution, StorageRevision, StorageSnapshot, UsageSummary, UsageSummaryQuery,
+    UsageSummaryReply,
 };
 use crate::domain::{RecordId, SessionId};
 use proteus_contracts::standard_process_authority::SESSION_STORAGE_COMMIT_PREFIX_FEATURE;
@@ -73,13 +75,8 @@ impl ProcessSessionStorage {
     ) -> Result<SessionStorageResponse> {
         let client = self.client_for(&request);
         let method = PROCESS_SESSION_STORAGE_EXECUTE_METHOD;
-        if let Some(mut resume) = paged_resume::Resume::prepare(client, &request)? {
-            loop {
-                let reply = client.invoke_value(method, resume.params()).await;
-                if let Some(response) = resume.accept(reply)? {
-                    return Ok(response);
-                }
-            }
+        if let Some(resume) = paged_resume::Resume::prepare(client, &request)? {
+            return read_pages(client, resume).await;
         }
         let response = if let SessionStorageRequest::Commit { commit } = request.as_ref() {
             let request = request.as_ref();
@@ -127,6 +124,20 @@ impl ProcessSessionStorage {
     }
 }
 
+async fn read_pages(
+    client: &ProcessExportClient,
+    mut resume: paged_resume::Resume<'_>,
+) -> Result<SessionStorageResponse> {
+    loop {
+        let reply = client
+            .invoke_value(PROCESS_SESSION_STORAGE_EXECUTE_METHOD, resume.params())
+            .await;
+        if let Some(response) = resume.accept(reply)? {
+            return Ok(response);
+        }
+    }
+}
+
 fn encode_request(
     request: &mut Cow<'_, SessionStorageRequest>,
     encode: impl FnOnce(&SessionStorageRequest) -> Result<Value>,
@@ -152,6 +163,35 @@ fn encode_request(
 
 #[async_trait]
 impl SessionStorage for ProcessSessionStorage {
+    fn supports_usage_summary(&self) -> bool {
+        self.client
+            .supports_feature(SESSION_STORAGE_USAGE_SUMMARY_FEATURE)
+    }
+
+    fn read_usage_summary_blocking(
+        &self,
+        snapshot: &StorageSnapshot,
+        query: &UsageSummaryQuery,
+    ) -> Result<UsageSummary> {
+        ensure!(
+            self.supports_usage_summary(),
+            "storage usage summaries were not negotiated"
+        );
+        query.validate()?;
+        let request = SessionStorageRequest::ReadUsage {
+            snapshot: snapshot.clone(),
+        };
+        request.validate()?;
+        let client = self.client_for(&request);
+        let method = PROCESS_SESSION_STORAGE_EXECUTE_METHOD;
+        let mut params = client.encode(method, &request)?;
+        params["summary"] = serde_json::to_value(query)?;
+        let reply: UsageSummaryReply = client
+            .invoke_blocking_value(method, params)
+            .map_err(|error| storage_failure(error, &request))?;
+        reply.checked(snapshot, query)
+    }
+
     fn supports_model_request_summary(&self) -> bool {
         self.client
             .supports_feature(SESSION_STORAGE_MODEL_REQUEST_SUMMARY_FEATURE)
@@ -190,6 +230,30 @@ impl SessionStorage for ProcessSessionStorage {
     fn supports_delete_closed(&self) -> bool {
         self.client
             .supports_feature(SESSION_STORAGE_DELETE_CLOSED_FEATURE)
+    }
+
+    #[cfg(unix)]
+    fn supports_resume_prefix(&self) -> bool {
+        self.client.supports_feature(
+            proteus_contracts::standard_process_authority::SESSION_STORAGE_PREFIX_RESUME_FEATURE,
+        )
+    }
+
+    #[cfg(unix)]
+    async fn execute_resume_with_prefix(
+        &self,
+        request: SessionStorageRequest,
+        candidate: proteus_contracts::contracts::session_storage::resume_prefix::LocalPrefix,
+    ) -> Result<SessionStorageResponse> {
+        let client = self.client_for(&request);
+        if self.supports_resume_prefix()
+            && let Some(mut resume) = paged_resume::Resume::prepare(client, &request)?
+        {
+            resume.candidate = Some(candidate);
+            return read_pages(client, resume).await;
+        }
+        drop(candidate);
+        self.execute(request).await
     }
 
     async fn execute_with_history(

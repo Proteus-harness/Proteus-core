@@ -534,3 +534,73 @@ fn cache_write_ack_only_needs_the_digest_for_a_positive_write() {
             .is_err()
     );
 }
+
+#[test]
+fn usage_summary_checks_the_pin_query_coverage_and_bucket_totals() {
+    use crate::contracts::ModelCallOrigin;
+    use crate::domain::{ModelRef, ModelRequestUsage, ModelUsageStatus, new_exchange_id};
+    use crate::model_standard::TokenUsage;
+    use serde_json::json;
+
+    let pin = snapshot();
+    let query = UsageSummaryQuery {
+        window: 1,
+        split: 90,
+        models: vec!["fixture".into()],
+    };
+    let mut row = ModelRequestUsage {
+        exchange_id: new_exchange_id(),
+        turn_id: None,
+        model: ModelRef::new("provider", "fixture"),
+        origin: ModelCallOrigin::Direct,
+        started_at_ms: 0,
+        finished_at_ms: Some(1),
+        status: ModelUsageStatus::Completed,
+        finish_reason: None,
+        usage: Some(
+            TokenUsage::new(100, 5)
+                .with_cached_input_tokens(Some(60))
+                .with_cache_creation_input_tokens(Some(10)),
+        ),
+        message_count: 1,
+        tool_count: 0,
+        reasoning_effort: None,
+        max_output_tokens: None,
+    };
+    let first = row.clone();
+    row.exchange_id = new_exchange_id();
+    row.usage = None;
+    row.finished_at_ms = None;
+    row.status = ModelUsageStatus::Unfinished;
+    let totals = query.summarize(&[first, row]);
+    let wire = json!(UsageSummaryReply {
+        snapshot: pin.clone(),
+        query: query.clone(),
+        totals
+    });
+    let check = |wire| {
+        serde_json::from_value::<UsageSummaryReply>(wire)
+            .unwrap()
+            .checked(&pin, &query)
+    };
+    assert!(check(wire.clone()).is_ok());
+    assert_eq!(wire["totals"]["cache_unmeasured"], 1);
+    assert_eq!(wire["totals"]["recent"]["n"], 0);
+    assert_eq!(wire["totals"]["groups"][0]["fresh"], 30);
+    assert_eq!(wire["totals"]["groups"][0]["long"], true);
+    for (path, value) in [
+        ("/snapshot/snapshot_id", json!("another")),
+        ("/query/window", json!(2)),
+        ("/totals/requests", json!(3)),
+        ("/totals/cache_hits", json!(101)),
+        ("/totals/last", json!(0.5)),
+        ("/totals/mean/sum", json!(1.2)),
+        ("/totals/groups/0/model", json!("unrequested")),
+        ("/totals/groups/0/fresh", json!(31)),
+        ("/totals/groups/0/output", json!(6)),
+    ] {
+        let mut changed = wire.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        assert!(check(changed).is_err(), "{path}");
+    }
+}

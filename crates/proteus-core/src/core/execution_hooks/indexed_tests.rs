@@ -234,6 +234,20 @@ fn reject_stale_overlapping_partial_or_forged_refs_without_loading_pages() {
     forged[2].metadata[HISTORY_REF_KEY] = "other".into();
     assert!(bound.restore(&mut forged).is_err());
     assert_eq!(forged[1], projected[1]);
+    for change in 0..4 {
+        let mut forged = projected.clone();
+        match change {
+            0 => forged[2].name = Some("different".into()),
+            1 => forged[2].tool_call_id = Some("mismatch".into()),
+            2 => forged[2].role = MessageRole::Assistant,
+            _ => forged[2].parts = rows[0].parts.clone(),
+        }
+        assert!(bound.restore(&mut forged).is_err());
+        assert_eq!(forged[1], projected[1]);
+    }
+    let mut restored = projected.clone();
+    bound.restore(&mut restored).unwrap();
+    assert_eq!(restored, rows);
     projected.swap(1, 2);
     assert!(bound.restore(&mut projected).is_err());
     assert!(rows[2].parts.is_cold());

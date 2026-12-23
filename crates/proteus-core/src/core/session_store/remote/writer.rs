@@ -79,36 +79,60 @@ pub(super) struct SessionHandles {
     pub(super) display_repair: std::sync::OnceLock<Arc<tokio::sync::Mutex<()>>>,
 }
 
+// Detached probes own the admission key, not a writer or lease. The key
+// persists across canceled readers dropping and reopening their handles.
+type DisplayProbeKey = (usize, proteus_contracts::contracts::SessionLocator);
+type DisplayProbeSet = std::sync::Mutex<std::collections::HashSet<DisplayProbeKey>>;
+static DISPLAY_PROBES: std::sync::LazyLock<DisplayProbeSet> =
+    std::sync::LazyLock::new(Default::default);
+
+struct ActiveDisplayProbe(DisplayProbeKey);
+
+impl ActiveDisplayProbe {
+    fn try_start(key: DisplayProbeKey) -> Option<Self> {
+        let admitted = DISPLAY_PROBES
+            .lock()
+            .expect("display probe registry poisoned")
+            .insert(key.clone());
+        admitted.then(|| Self(key))
+    }
+}
+
+impl Drop for ActiveDisplayProbe {
+    fn drop(&mut self) {
+        DISPLAY_PROBES
+            .lock()
+            .expect("display probe registry poisoned")
+            .remove(&self.0);
+    }
+}
+
 pub(super) fn shared_handles(
     service: &StorageService,
     session: &proteus_contracts::contracts::SessionLocator,
 ) -> Arc<SessionHandles> {
-    use std::{
-        collections::HashMap,
-        sync::{Mutex, OnceLock, Weak},
-    };
+    use crate::weak_registry::WeakRegistry;
+    use std::sync::{Mutex, OnceLock};
     type Key = (usize, proteus_contracts::contracts::SessionLocator);
-    type Handle = Weak<SessionHandles>;
-    static WRITERS: OnceLock<Mutex<HashMap<Key, Handle>>> = OnceLock::new();
+    static WRITERS: OnceLock<Mutex<WeakRegistry<Key, SessionHandles>>> = OnceLock::new();
     let mut writers = WRITERS
         .get_or_init(Default::default)
         .lock()
         .expect("storage writer registry poisoned");
     let key = (Arc::as_ptr(service) as *const () as usize, session.clone());
-    if let Some(writer) = writers.get(&key).and_then(Weak::upgrade) {
+    if let Some(writer) = writers.get(&key) {
         return writer;
     }
-    writers.retain(|_, writer| writer.strong_count() != 0);
-    let writer = RemoteWriter::new(service.clone(), session.clone());
-    let writer = Arc::new(SessionHandles {
-        display_writer_live: writer.display_writer_live.clone(),
-        writer: Arc::new(tokio::sync::Mutex::new(writer)),
-        publishing: Default::default(),
-        #[cfg(unix)]
-        display_repair: Default::default(),
-    });
-    writers.insert(key, Arc::downgrade(&writer));
-    writer
+    writers.insert_new(key, || {
+        let writer = RemoteWriter::new(service.clone(), session.clone());
+        Arc::new(SessionHandles {
+            display_writer_live: writer.display_writer_live.clone(),
+            writer: Arc::new(tokio::sync::Mutex::new(writer)),
+            publishing: Default::default(),
+            #[cfg(unix)]
+            display_repair: Default::default(),
+        })
+    })
 }
 
 impl RemoteWriter {
@@ -260,23 +284,39 @@ impl RemoteWriter {
     }
 
     async fn display_source(&self) -> Option<StorageSnapshot> {
-        let Response::Snapshot { snapshot } = self
-            .service
-            .execute(Request::OpenSnapshot {
-                session: self.session.clone(),
-            })
-            .await
-            .ok()?
-        else {
-            return None;
-        };
-        self.service
-            .execute(Request::ReleaseSnapshot {
-                snapshot: snapshot.clone(),
-            })
-            .await
-            .ok()?;
-        (snapshot.session == self.session && snapshot.revision == self.revision).then_some(snapshot)
+        // Display capture is optional. A canceled waiter's probe may still
+        // own a pin; do not enqueue another probe while it releases that pin.
+        let service = self.service.clone();
+        let active = ActiveDisplayProbe::try_start((
+            Arc::as_ptr(&service) as *const () as usize,
+            self.session.clone(),
+        ))?;
+        let revision = self.revision;
+        // The caller can stop waiting before either RPC has been acknowledged.
+        // The admitted snapshot probe owns its matching release independently,
+        // without retaining the conversation's writer lock.
+        tokio::spawn(async move {
+            let session = &active.0.1;
+            let Response::Snapshot { snapshot } = service
+                .execute(Request::OpenSnapshot {
+                    session: session.clone(),
+                })
+                .await
+                .ok()?
+            else {
+                return None;
+            };
+            service
+                .execute(Request::ReleaseSnapshot {
+                    snapshot: snapshot.clone(),
+                })
+                .await
+                .ok()?;
+            (&snapshot.session == session && snapshot.revision == revision).then_some(snapshot)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     async fn commit_with_recovery(&mut self, request: &mut Request) -> Result<StorageCommitAck> {
@@ -446,6 +486,30 @@ impl RemoteSessionStore {
         // The writer alone publishes its capture transitions. A busy mutex
         // neither proves a live capture nor makes an existing one disappear.
         self.handles.display_writer_live.load(Ordering::Acquire)
+    }
+
+    pub(super) fn read_usage_summary_blocking(
+        &self,
+        query: &crate::contracts::UsageSummaryQuery,
+        unchanged: impl FnOnce(&view::RemoteCacheSource) -> bool,
+    ) -> Result<(
+        view::RemoteCacheSource,
+        Option<crate::contracts::UsageSummary>,
+    )> {
+        // Fence only a live writer against advancing between pin and read.
+        let writer = self
+            .has_live_display_writer()
+            .then(|| self.handles.writer.blocking_lock());
+        let pin = self.snapshot()?;
+        let source = view::RemoteCacheSource::from_cursor(pin.cursor());
+        let totals = (!unchanged(&source))
+            .then(|| {
+                self.service
+                    .read_usage_summary_blocking(pin.descriptor(), query)
+            })
+            .transpose();
+        drop(writer);
+        Ok((source, totals?))
     }
 
     pub(super) fn read_current_usage_blocking(
@@ -743,9 +807,35 @@ impl RemoteSessionStore {
         Ok(self.snapshot()?.descriptor().revision.history_revision)
     }
     pub(crate) async fn prepare_resume_state(&self) -> Result<StorageResumeState> {
-        self.transaction(|writer| {
+        #[cfg(unix)]
+        let dir = self.session_dir().to_owned();
+        self.transaction(move |writer| {
             Box::pin(async move {
-                match writer.read_state(|lease| Request::Resume { lease }).await? {
+                #[cfg(unix)]
+                let response = if writer.service.supports_resume_prefix() {
+                    // Read in parallel with admission, never before taking the
+                    // writer mutex. A lease retry always uses ordinary resume.
+                    let id = writer.session.session_id;
+                    let local = tokio::task::spawn_blocking(move || {
+                        proteus_contracts::contracts::session_storage::resume_prefix::LocalPrefix::read(&dir, id).ok()
+                    });
+                    let lease = writer.acquire().await?;
+                    let reply = match local.await.ok().flatten() {
+                        Some(prefix) => writer.service.execute_resume_with_prefix(Request::Resume {lease}, prefix).await,
+                        None => writer.service.execute(Request::Resume {lease}).await,
+                    };
+                    match reply {
+                        Err(error) if lease_lost(&error) => {
+                            writer.clear_lease();
+                            let lease = writer.acquire().await?;
+                            writer.service.execute(Request::Resume {lease}).await?
+                        }
+                        result => result?,
+                    }
+                } else { writer.read_state(|lease| Request::Resume {lease}).await? };
+                #[cfg(not(unix))]
+                let response = writer.read_state(|lease| Request::Resume {lease}).await?;
+                match response {
                     Response::Resumed { state } => {
                         writer.revision = state.conversation.revision;
                         Ok(state)

@@ -360,7 +360,9 @@ impl TranscriptVisibility {
             visibility.observe_root(record);
             if let JournalEntry::HistoryMutated(mutation) = &record.entry {
                 for message in &mutation.messages {
-                    committed_parts.extend(message.parts.iter().map(|part| part.part_id));
+                    message.parts.for_each_binding(|id, _, _| {
+                        committed_parts.insert(id);
+                    });
                 }
             }
         }
@@ -418,11 +420,14 @@ impl TranscriptVisibility {
         let ModelResponseOutcome::Response { response: model } = &response.outcome else {
             return;
         };
-        let committed = model
-            .messages
-            .iter()
-            .flat_map(|message| &message.parts)
-            .any(|part| committed_parts.contains(&part.part_id));
+        // Visibility needs only a committed part ID, not a decoded payload.
+        let committed = model.messages.iter().any(|message| {
+            let mut found = false;
+            message.parts.for_each_binding(|id, _, _| {
+                found = found || committed_parts.contains(&id);
+            });
+            found
+        });
         let executed = model
             .tool_calls
             .iter()
@@ -461,6 +466,107 @@ impl TranscriptVisibility {
         turn_id
             .and_then(|turn| self.display_tool_calls.get(&turn))
             .is_some_and(|calls| calls.contains(call_id))
+    }
+}
+
+#[cfg(test)]
+mod cold_visibility_tests {
+    use super::*;
+    use crate::{
+        core::TurnOpened,
+        domain::{
+            AgentTask, new_exchange_id, new_record_id, new_session_id, new_thread_id, new_turn_id,
+        },
+        model_standard::{CanonicalModelResponse, FinishReason, HistoryPages, MessageRole},
+    };
+
+    #[test]
+    fn visibility_keeps_cold_commit_witnesses_and_responses_unloaded() {
+        let mut witness = [CanonicalMessage::text(
+            MessageRole::Assistant,
+            "x".repeat(3 * 1024 * 1024),
+        )];
+        let mut reply = witness.clone();
+        HistoryPages::default().evict(&mut witness).unwrap();
+        HistoryPages::default().evict(&mut reply).unwrap();
+        let [message] = witness;
+        let [reply] = reply;
+        let (witness_parts, reply_parts) = (message.parts.clone(), reply.parts.clone());
+        assert!(witness_parts.is_cold() && reply_parts.is_cold());
+
+        let (session, thread, turn, exchange) = (
+            new_session_id(),
+            new_thread_id(),
+            new_turn_id(),
+            new_exchange_id(),
+        );
+        let record = |session_seq, entry| JournalRecord {
+            schema_version: 21,
+            record_id: new_record_id(),
+            session_seq,
+            timestamp_ms: 0,
+            session_id: session,
+            execution_id: None,
+            thread_id: Some(thread),
+            turn_id: Some(turn),
+            entry,
+        };
+        let records = [
+            record(
+                1,
+                JournalEntry::TurnOpened(TurnOpened {
+                    intent: None,
+                    task: AgentTask::new("fixture", "/tmp".into()),
+                    base_history_revision: 0,
+                    module_epoch: 0,
+                    config_snapshot: serde_json::json!({}),
+                }),
+            ),
+            record(
+                2,
+                JournalEntry::ModelResponseRecorded(crate::core::ModelResponseRecorded {
+                    exchange_id: exchange,
+                    outcome: ModelResponseOutcome::Response {
+                        response: CanonicalModelResponse::new(reply, vec![], FinishReason::Stop),
+                    },
+                }),
+            ),
+            record(
+                3,
+                JournalEntry::HistoryMutated(HistoryMutated {
+                    previous_revision: 0,
+                    new_revision: 1,
+                    mutation: HistoryMutationKind::Append,
+                    messages: vec![message],
+                    compaction: None,
+                    tool_results: vec![],
+                }),
+            ),
+        ];
+        assert!(
+            TranscriptVisibility::from_records(&records, 1).displays_model_response(
+                Some(thread),
+                Some(turn),
+                None,
+                exchange
+            )
+        );
+        assert!(
+            !TranscriptVisibility::from_records(&records[..2], 1).displays_model_response(
+                Some(thread),
+                Some(turn),
+                None,
+                exchange
+            )
+        );
+        assert!(
+            witness_parts.is_cold(),
+            "committed IDs must not load the body"
+        );
+        assert!(
+            reply_parts.is_cold(),
+            "visibility must not render the model response"
+        );
     }
 }
 

@@ -455,3 +455,47 @@ async fn cold_analysis_drops_unshown_context_and_history_but_reports_the_source_
     ));
     assert_eq!(std::fs::read(store.journal_path()).unwrap(), before);
 }
+
+#[tokio::test]
+async fn cold_analysis_can_select_either_turn_after_streaming_the_same_journal() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(
+        crate::test_support::storage(std::path::Path::new(".")),
+        root.path(),
+        root.path(),
+        new_session_id(),
+    )
+    .unwrap();
+    let thread = new_thread_id();
+    let first = new_turn_id();
+    let second = new_turn_id();
+    for (turn, prompt) in [(first, "first"), (second, "second")] {
+        let owner =
+            ExecutionAttribution::for_turn(new_execution_id(), store.session_id(), thread, turn);
+        append(
+            &store,
+            owner,
+            JournalEntry::TurnOpened(TurnOpened {
+                task: AgentTask::new(prompt, root.path().into()),
+                intent: None,
+                base_history_revision: 0,
+                module_epoch: 0,
+                config_snapshot: serde_json::Value::Null,
+            }),
+        )
+        .await;
+    }
+    let query = format!("session_dir={}", store.session_dir().display());
+    let latest = read(Some(&query)).await.unwrap();
+    let older = read(Some(&format!("{query}&turn_id={first}")))
+        .await
+        .unwrap();
+    assert_eq!(latest.revision, 2);
+    assert_eq!(older.revision, latest.revision);
+    assert_eq!(
+        serde_json::to_value(older.turns).unwrap(),
+        serde_json::to_value(latest.turns).unwrap()
+    );
+    assert_eq!(older.selected.unwrap().task.text, "first");
+    assert_eq!(latest.selected.unwrap().task.text, "second");
+}

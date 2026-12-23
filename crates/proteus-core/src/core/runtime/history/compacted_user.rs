@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Result, ensure};
 
@@ -26,12 +26,20 @@ pub(super) fn validate_current_user(
             report.changed,
             "unchanged compaction cannot replace user messages"
         );
-        // Only explicit identity replacements need a freshness index.
+        // Only proposed identities can collide. A compaction that replaces one
+        // user message should not allocate a set the size of the whole chat.
         let identities = identities.get_or_insert_with(|| {
-            initial
+            let mut proposed: HashMap<_, _> = reports
                 .iter()
-                .map(|message| message.id)
-                .collect::<HashSet<_>>()
+                .flat_map(|report| &report.user_message_replacements)
+                .map(|item| (item.replacement_message_id, false))
+                .collect();
+            for message in initial {
+                if let Some(used) = proposed.get_mut(&message.id) {
+                    *used = true;
+                }
+            }
+            proposed
         });
         let mut sources = HashSet::new();
         let mut next_id = current_id;
@@ -40,8 +48,11 @@ pub(super) fn validate_current_user(
                 sources.insert(item.source_message_id),
                 "compaction duplicated a replacement source"
             );
+            let used = identities
+                .get_mut(&item.replacement_message_id)
+                .expect("all proposed replacement identities are indexed");
             ensure!(
-                identities.insert(item.replacement_message_id),
+                !std::mem::replace(used, true),
                 "compaction replacement must have a fresh message identity"
             );
             if item.source_message_id == current_id {
@@ -118,6 +129,34 @@ mod tests {
             &[together],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn replacement_cannot_reuse_an_unrelated_initial_id_or_a_prior_target() {
+        let original = CanonicalMessage::text(MessageRole::User, "accepted input");
+        let other = CanonicalMessage::text(MessageRole::User, "an unrelated input");
+        let mut reused = derived("replacement");
+        reused.id = other.id;
+        let history = [other, original.clone()];
+        let error = validate_current_user(
+            &history,
+            &original,
+            std::slice::from_ref(&reused),
+            &[report(&original, &reused)],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("fresh message identity"));
+
+        let first = derived("first representation");
+        let second = derived("second representation");
+        let error = validate_current_user(
+            &history,
+            &original,
+            std::slice::from_ref(&second),
+            &[report(&original, &first), report(&first, &first)],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("fresh message identity"));
     }
 
     #[test]

@@ -451,13 +451,13 @@ impl AppServerHandle {
             let refresh = persisted
                 .then(|| server.events.settle_preview())
                 .flatten()
-                .map(|ticket| {
+                .map(|preview| {
                     let superseded = CancellationToken::new();
                     if let Some(older) = runs.pending_display.replace(superseded.clone()) {
                         older.cancel();
                     }
                     runs.cleanup.push(settled.clone());
-                    (ticket, superseded)
+                    (preview, superseded)
                 });
             runs.active = None;
             runs.record_last(AppRun {
@@ -474,6 +474,9 @@ impl AppServerHandle {
             #[cfg(test)]
             let pause = runs.pause_display_cleanup.take();
             drop(runs);
+            // The preview was installed atomically; release any large omitted
+            // rows and archive after unlocking the run and its event view.
+            let refresh = refresh.map(|(preview, superseded)| (preview.into_ticket(), superseded));
 
             let snapshot = if capture_display {
                 if canceled_was_published {
@@ -493,12 +496,16 @@ impl AppServerHandle {
             };
             let mut reply = result.transpose().map(|value| (tx, value));
             if let Some((ticket, superseded)) = refresh {
-                // A cold startup can still be waiting for its first display.
-                // Synchronous clients already have the local window in that case.
-                if server
-                    .display_refresh
-                    .as_ref()
-                    .is_some_and(|r| r.borrow().is_none())
+                // A canceled run has already returned drafts, persisted the
+                // outcome and published the terminal state. A synchronous
+                // sender need not wait for the disposable display projection.
+                // Keep the cleanup barrier for shutdown, deletion and commands.
+                // A cold startup likewise already has a local window.
+                if (canceled_was_published
+                    || server
+                        .display_refresh
+                        .as_ref()
+                        .is_some_and(|r| r.borrow().is_none()))
                     && let Some((tx, value)) = reply.take()
                 {
                     let _ = tx.send(value);

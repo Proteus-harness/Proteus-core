@@ -14,19 +14,65 @@ pub(super) struct Memo {
 
 #[derive(Clone)]
 enum Key {
-    Plain {
-        id: crate::domain::MessageId,
-        role: super::MessageRole,
-        phase: Option<super::MessagePhase>,
-        tool_call_id: Option<crate::domain::CallId>,
+    Plain(Header),
+    Extended {
+        hash: [u8; 32],
+        // Keep ordinary rows compact. Only the extended case needs a name
+        // and a weak identity for the independently mutable JSON envelope.
+        shared: Option<Box<SharedEnvelope>>,
     },
-    Extended([u8; 32]),
 }
+
+#[derive(Clone)]
+struct Header {
+    id: crate::domain::MessageId,
+    role: super::MessageRole,
+    phase: Option<super::MessagePhase>,
+    tool_call_id: Option<Box<str>>,
+}
+
+impl Header {
+    fn new(row: &CanonicalMessage) -> Self {
+        Self {
+            id: row.id,
+            role: row.role.clone(),
+            phase: row.phase,
+            tool_call_id: row.tool_call_id.as_deref().map(Into::into),
+        }
+    }
+
+    fn matches(&self, row: &CanonicalMessage) -> bool {
+        self.id == row.id
+            && self.role == row.role
+            && self.phase == row.phase
+            && self.tool_call_id.as_deref() == row.tool_call_id.as_deref()
+    }
+}
+
+#[derive(Clone)]
+struct SharedEnvelope {
+    header: Header,
+    name: Option<Box<str>>,
+    metadata: super::metadata::Identity,
+}
+
+impl SharedEnvelope {
+    fn matches(&self, row: &CanonicalMessage) -> bool {
+        self.header.matches(row)
+            && self.name.as_deref() == row.name.as_deref()
+            && self.metadata.matches(&row.metadata)
+    }
+}
+
+const MAX_LABEL_BYTES: usize = 256;
 
 fn plain(row: &CanonicalMessage) -> bool {
     row.name.is_none()
         && row.metadata.is_null()
-        && row.tool_call_id.as_ref().is_none_or(|s| s.len() <= 256)
+        && row
+            .tool_call_id
+            .as_ref()
+            .is_none_or(|s| s.len() <= MAX_LABEL_BYTES)
 }
 
 fn envelope(message: &CanonicalMessage) -> Result<[u8; 32]> {
@@ -44,63 +90,92 @@ fn envelope(message: &CanonicalMessage) -> Result<[u8; 32]> {
 }
 
 impl Memo {
-    fn matches(&self, row: &CanonicalMessage) -> Result<bool> {
+    pub(super) fn matches(&self, row: &CanonicalMessage) -> Result<bool> {
         Ok(match &self.key {
-            Key::Plain {
-                id,
-                role,
-                phase,
-                tool_call_id,
-            } => {
-                plain(row)
-                    && *id == row.id
-                    && *role == row.role
-                    && *phase == row.phase
-                    && *tool_call_id == row.tool_call_id
+            Key::Plain(header) => plain(row) && header.matches(row),
+            Key::Extended { hash, shared } => {
+                // An independently rebuilt but byte-identical envelope can
+                // still reuse a cold page without reading its body.
+                shared.as_ref().is_some_and(|saved| saved.matches(row))
+                    || (!plain(row) && *hash == envelope(row)?)
             }
-            Key::Extended(hash) => !plain(row) && *hash == envelope(row)?,
         })
     }
 
-    pub(super) fn for_page(row: &CanonicalMessage) -> Result<Box<Self>> {
-        if let Some(saved) = row.parts.memo().get()
+    pub(super) fn for_page(row: &CanonicalMessage) -> Result<Self> {
+        if let Some(saved) = row.parts.memo()
             && saved.matches(row)?
         {
             return Ok(saved.clone());
         }
+        Self::with_digest(row, compute(row)?)
+    }
+
+    fn with_digest(row: &CanonicalMessage, digest: [u8; 32]) -> Result<Self> {
         let key = if plain(row) {
-            Key::Plain {
-                id: row.id,
-                role: row.role.clone(),
-                phase: row.phase,
-                tool_call_id: row.tool_call_id.clone(),
-            }
+            Key::Plain(Header::new(row))
         } else {
-            Key::Extended(envelope(row)?)
+            let labels = row.name.as_ref().map_or(0, String::len)
+                + row.tool_call_id.as_ref().map_or(0, String::len);
+            Key::Extended {
+                hash: envelope(row)?,
+                shared: (labels <= MAX_LABEL_BYTES).then(|| {
+                    Box::new(SharedEnvelope {
+                        header: Header::new(row),
+                        name: row.name.as_deref().map(Into::into),
+                        metadata: row.metadata.identity(),
+                    })
+                }),
+            }
         };
-        Ok(Box::new(Self {
-            key,
-            digest: compute(row)?,
-        }))
+        Ok(Self { key, digest })
+    }
+
+    /// Check the entire typed round trip, including escaped data and metadata,
+    /// before using one digest for both the canonical row and its backing.
+    #[cfg(unix)]
+    pub(super) fn verified(row: &CanonicalMessage, bytes: &[u8]) -> Result<(Self, [u8; 32])> {
+        struct Compare<'a>(&'a [u8]);
+        impl std::io::Write for Compare<'_> {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0 = self
+                    .0
+                    .strip_prefix(data)
+                    .ok_or_else(|| std::io::Error::other("noncanonical resume row"))?;
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut check = Compare(bytes);
+        serde_json::to_writer(&mut check, row)?;
+        anyhow::ensure!(check.0.is_empty(), "trailing resume row bytes");
+        let digest = ring::digest::digest(&SHA256, bytes)
+            .as_ref()
+            .try_into()
+            .unwrap();
+        Ok((Self::with_digest(row, digest)?, digest))
     }
 }
 
 pub fn history_message_sha256(message: &CanonicalMessage) -> Result<[u8; 32]> {
-    let cache = message.parts.memo();
-    if let Some(saved) = cache.get() {
+    if let Some(saved) = message.parts.memo() {
         if saved.matches(message)? {
             return Ok(saved.digest);
         }
         return compute(message);
     }
-    if !plain(message) {
+    // Body-free history references should remain compact: there is no
+    // payload to avoid hashing, and many can share the same empty page.
+    if message.parts.is_empty() && message.metadata.is_history_ref() {
         return compute(message);
     }
     let memo = Memo::for_page(message)?;
     let digest = memo.digest;
     // Concurrent readers may see different envelopes on the same page. Only
     // return this caller's result when another reader wins initialization.
-    cache.get_or_init(|| memo);
+    message.parts.remember_memo(memo);
     Ok(digest)
 }
 
@@ -216,7 +291,7 @@ mod tests {
         let mut row = CanonicalMessage::text(MessageRole::User, "x".repeat(8192));
         check(&row);
         let original = row.clone();
-        assert!(row.parts.memo().get().is_some());
+        assert!(row.parts.memo().is_some());
         check(&row.clone().with_phase(MessagePhase::Commentary));
         check(&row.clone().with_name("other"));
         check(&row.clone().with_id(crate::domain::new_message_id()));
@@ -233,12 +308,91 @@ mod tests {
         row.parts[0].payload = ContentPart::Text {
             text: "changed".into(),
         };
-        assert!(row.parts.memo().get().is_none());
+        assert!(row.parts.memo().is_none());
         check(&row);
         check(&original);
         row.parts.clear();
-        assert!(row.parts.memo().get().is_none());
+        assert!(row.parts.memo().is_none());
         check(&row);
+    }
+
+    #[test]
+    fn extended_memo_tracks_the_exact_envelope_even_with_a_single_metadata_owner() {
+        use super::super::{ContentPart, MessagePhase};
+        use serde_json::json;
+        let check = |row: &CanonicalMessage| {
+            let expected = ring::digest::digest(&SHA256, &serde_json::to_vec(row).unwrap());
+            let actual = history_message_sha256(row).unwrap();
+            assert_eq!(actual.as_slice(), expected.as_ref());
+            actual
+        };
+        let mut row = CanonicalMessage::text(MessageRole::Tool, "x".repeat(8192))
+            .with_name("example")
+            .with_tool_call_id("abc".to_owned())
+            .with_metadata(json!({"nested":[-0.0, "m".repeat(8192)]}));
+        let first = check(&row);
+        let Key::Extended {
+            shared: Some(saved),
+            ..
+        } = &row.parts.memo().unwrap().key
+        else {
+            panic!()
+        };
+        assert!(saved.matches(&row.clone()));
+        let (again, allocations) =
+            crate::test_alloc::measure(|| history_message_sha256(&row).unwrap());
+        assert_eq!(again, first);
+        assert_eq!(allocations.calls, 0);
+        for edited in [
+            row.clone().with_name("other"),
+            row.clone().with_tool_call_id("def".to_owned()),
+            row.clone().with_phase(MessagePhase::FinalAnswer),
+            row.clone().with_id(crate::domain::new_message_id()),
+            {
+                let mut other = row.clone();
+                other.role = MessageRole::User;
+                other
+            },
+        ] {
+            assert_ne!(check(&edited), first);
+        }
+        // Drop every strong clone before mutating: even this edit must
+        // invalidate the weak identity, though JSON equality reports true.
+        row.metadata["nested"][0] = json!(0.0);
+        assert!(!saved.matches(&row));
+        assert_ne!(check(&row), first);
+        row.metadata["nested"][0] = json!(-0.0);
+        assert!(row.parts.memo().unwrap().matches(&row).unwrap());
+        assert_eq!(check(&row), first);
+        let original = row.clone();
+        row.parts[0].payload = ContentPart::Text {
+            text: "other".into(),
+        };
+        assert!(row.parts.memo().is_none());
+        assert_ne!(check(&row), first);
+        assert_eq!(check(&original), first);
+    }
+
+    #[test]
+    fn large_labels_use_bounded_keys_and_body_free_references_stay_compact() {
+        let mut row = CanonicalMessage::text(MessageRole::Assistant, "a")
+            .with_name("n".repeat(MAX_LABEL_BYTES))
+            .with_tool_call_id("c".to_owned());
+        let first = history_message_sha256(&row).unwrap();
+        assert!(matches!(
+            &row.parts.memo().unwrap().key,
+            Key::Extended { shared: None, .. }
+        ));
+        row.name.as_mut().unwrap().push('!');
+        assert_ne!(history_message_sha256(&row).unwrap(), first);
+        row.parts.clear();
+        row.metadata =
+            serde_json::json!({(crate::contracts::HISTORY_REF_KEY):"ab".repeat(32)}).into();
+        assert_eq!(
+            history_message_sha256(&row).unwrap(),
+            compute(&row).unwrap()
+        );
+        assert!(row.parts.memo().is_none());
     }
 
     #[test]

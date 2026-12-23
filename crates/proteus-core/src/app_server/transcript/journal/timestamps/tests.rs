@@ -205,3 +205,53 @@ fn late_reasoning_does_not_redate_shifted_history() {
         ]
     );
 }
+
+#[test]
+fn replay_date_indexes_keep_large_text_and_tool_results_cold() {
+    use crate::{
+        domain::ToolResult,
+        model_standard::{ContentPart, HistoryPages},
+    };
+    let body = "x".repeat(3 * 1024 * 1024);
+    let mut messages = vec![
+        CanonicalMessage::text(MessageRole::Assistant, body.clone()),
+        CanonicalMessage::new(
+            MessageRole::Tool,
+            vec![ContentPart::ToolResult {
+                result: ToolResult::ok("long-tool".into(), body),
+            }],
+        ),
+    ];
+    HistoryPages::default().evict(&mut messages).unwrap();
+    assert!(messages.iter().all(|row| row.parts.is_cold()));
+    let make_record = |seq, date| JournalRecord {
+        schema_version: JOURNAL_SCHEMA_VERSION,
+        record_id: new_record_id(),
+        session_seq: seq,
+        timestamp_ms: date,
+        session_id: new_session_id(),
+        execution_id: None,
+        thread_id: None,
+        turn_id: None,
+        entry: JournalEntry::HistoryMutated(HistoryMutated {
+            previous_revision: seq - 1,
+            new_revision: seq,
+            mutation: HistoryMutationKind::Append,
+            messages: messages.clone(),
+            compaction: None,
+            tool_results: vec![],
+        }),
+    };
+    let records = [make_record(1, 42), make_record(2, 7)];
+    let index = TranscriptTimestamps::for_records(&records, 1);
+    for row in &messages {
+        assert_eq!(index.message(row), Some(42));
+        let mut rehosted = row.clone();
+        rehosted.id = crate::domain::new_message_id();
+        assert_eq!(index.message(&rehosted), Some(42));
+    }
+    assert_eq!(index.call("long-tool"), Some(42));
+    let cold = messages.iter().filter(|row| row.parts.is_cold()).count();
+    println!("large date-indexed source payload pages still cold: {cold}/2");
+    assert_eq!(cold, 2);
+}

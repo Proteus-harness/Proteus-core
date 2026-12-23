@@ -444,6 +444,7 @@ async fn project_usage_json<T: Send + 'static>(
 }
 
 mod usage_summary;
+pub(super) use usage_summary::SummaryReads;
 
 pub(super) async fn summary_response(
     state: &HttpAppState,
@@ -454,17 +455,8 @@ pub(super) async fn summary_response(
     let Some(store) = store else {
         return Ok(json_response(StatusCode::OK, &serde_json::Value::Null));
     };
-    let result = store
-        .project_usage_if_changed(previous, move |usage, revision| {
-            json_response(
-                StatusCode::OK,
-                &options.summarize(&usage.requests, revision),
-            )
-        })
-        .await;
-    Ok(checked_projection(state, resolved, result)
-        .await?
-        .unwrap_or_else(|| json_response(StatusCode::OK, &serde_json::json!({"unchanged":true}))))
+    let result = state.usage_summaries.read(store, options, previous).await;
+    checked_projection(state, resolved, result).await
 }
 
 async fn usage_store(

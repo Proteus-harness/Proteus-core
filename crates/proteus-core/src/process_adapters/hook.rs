@@ -1,4 +1,4 @@
-use super::{ProcessExportClient, ProcessExportConfig};
+use super::{ProcessExportClient, ProcessExportConfig, history_runs};
 use crate::contracts::{
     HOOK_SHARED_CONTEXT_MESSAGES_FEATURE, HookEvent, HookHandler, HookHost, HookInput,
     HookResponse, PROCESS_HOOK_CONTRACT_VERSION, PROCESS_HOOK_INVOKE_METHOD, ProcessHookResponse,
@@ -11,6 +11,9 @@ use std::{path::Path, sync::Arc};
 
 pub struct ProcessHookAdapter {
     client: ProcessExportClient,
+    // No bodies or cross-execution addressable handles. The immutable
+    // IndexedHistory checks the full ordered sequence before each invoke.
+    primed: std::sync::Mutex<Option<crate::contracts::ExecutionAttribution>>,
 }
 impl ProcessHookAdapter {
     pub fn new(
@@ -24,6 +27,7 @@ impl ProcessHookAdapter {
             workflow_timeout_ms.saturating_add(1_000)
         };
         Ok(Self {
+            primed: Default::default(),
             client: ProcessExportClient::connect(
                 "hook",
                 PROCESS_HOOK_CONTRACT_VERSION,
@@ -102,6 +106,31 @@ impl HookHandler for ProcessHookAdapter {
             }
             _ => None,
         };
+        let key = input.attribution;
+        let mut priming = false;
+        if self
+            .client
+            .supports_feature(proteus_contracts::standard_process_authority::HISTORY_RUNS)
+        {
+            let rows = match &mut input.event {
+                HookEvent::BeforeContext { input, .. } if reuse_input_messages.is_some() => {
+                    Some(&mut input.messages)
+                }
+                HookEvent::BeforeModel { request, .. } => Some(&mut request.messages),
+                _ => None,
+            };
+            if let Some(rows) = rows
+                && history_runs::eligible(rows)
+            {
+                if *self.primed.lock().unwrap() == Some(key) {
+                    if let Some(packed) = history_runs::packed(rows) {
+                        *rows = packed;
+                    }
+                } else {
+                    priming = true;
+                }
+            }
+        }
         let response: ProcessHookResponse = self
             .client
             .invoke_with_dispatcher_and_cancel_check(
@@ -115,6 +144,11 @@ impl HookHandler for ProcessHookAdapter {
             )
             .await
             .map_err(decode_hook_failure)?;
+        if matches!(response.result, HookResponse::RequireHistory) {
+            *self.primed.lock().unwrap() = None;
+        } else if priming {
+            *self.primed.lock().unwrap() = Some(key);
+        }
         Ok(response.result)
     }
 }

@@ -1,53 +1,143 @@
 //! Bounded projection for frequent usage reads. The caller chooses the model
 //! buckets and the long-input boundary; prices and presentation stay outside Core.
-use super::{ModelRequestUsage, Result, query_params};
-use anyhow::ensure;
+use super::{HttpResponse, Result, StatusCode, json_response, query_params};
+use crate::core::{SessionStore, session_read_cache::SourceFingerprint};
+use proteus_contracts::contracts::{SessionLocator, UsageSummary, UsageSummaryQuery};
 use serde::Serialize;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
-pub(super) struct Options {
-    window: usize,
-    split: u32,
-    models: Vec<String>,
+#[cfg(test)]
+mod tests;
+
+// Keep only the most recent bounded projection per locator, never the ledger,
+// a session owner, a writer lease or an open snapshot. Even a client that
+// missed the first response can retry without supplying a conditional token.
+struct Cached {
     key: String,
+    source: SourceFingerprint,
+    summary: Option<Summary>,
+    check_started: Instant,
 }
 
-#[derive(Default, Serialize)]
-pub(super) struct Summary {
-    revision: Option<String>,
-    requests: usize,
-    input: Option<u64>,
-    output: Option<u64>,
-    cache_input: u64,
-    cache_hits: u64,
-    cache_unmeasured: usize,
-    mean: Average,
-    recent: Average,
-    last: Option<f64>,
-    groups: Vec<Group>,
-}
+impl Cached {
+    fn current(&self, previous: Option<&str>) -> bool {
+        previous.is_some() && self.source.revision().as_deref() == previous
+    }
 
-#[derive(Default, Serialize)]
-struct Average {
-    sum: f64,
-    n: usize,
-}
-
-impl Average {
-    fn add(&mut self, ratio: f64) {
-        self.sum += ratio;
-        self.n += 1;
+    fn response(&self, previous: Option<&str>) -> Result<HttpResponse> {
+        if self.current(previous) {
+            return Ok(json_response(
+                StatusCode::OK,
+                &serde_json::json!({"unchanged":true}),
+            ));
+        }
+        let summary = self
+            .summary
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing usage summary"))?;
+        Ok(json_response(StatusCode::OK, summary))
     }
 }
 
-#[derive(Default, Serialize)]
-struct Group {
-    model: String,
-    long: bool,
-    requests: usize,
-    fresh: u64,
-    cached: u64,
-    written: u64,
-    output: u64,
+type Slot = Arc<tokio::sync::Mutex<Option<Cached>>>;
+
+#[derive(Default)]
+pub(in super::super) struct SummaryReads(Mutex<VecDeque<(SessionLocator, Slot)>>);
+
+impl SummaryReads {
+    fn admit(&self, session: &SessionLocator) -> Option<Slot> {
+        const SESSIONS: usize = 32;
+        const READERS: usize = 8;
+        let mut slots = self.0.lock().unwrap();
+        let slot = if let Some(i) = slots.iter().position(|(id, _)| id == session) {
+            // One reference belongs to this registry. Every other reference
+            // is either an async waiter or the one admitted blocking worker.
+            if Arc::strong_count(&slots[i].1) > READERS {
+                return None;
+            }
+            slots.remove(i)?.1
+        } else {
+            if slots.len() == SESSIONS {
+                let idle = slots
+                    .iter()
+                    .position(|(_, slot)| Arc::strong_count(slot) == 1)?;
+                slots.remove(idle);
+            }
+            Slot::default()
+        };
+        slots.push_back((session.clone(), slot.clone()));
+        Some(slot)
+    }
+
+    pub(super) async fn read(
+        &self,
+        store: SessionStore,
+        options: Options,
+        previous: Option<String>,
+    ) -> Result<HttpResponse> {
+        let arrived = Instant::now();
+        let Some(slot) = self.admit(&store.descriptor.session) else {
+            return Ok(super::super::responses::error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many pending usage summaries",
+            ));
+        };
+        // Cancellation drops a waiter before it can enqueue a blocking job.
+        // Once admitted, the worker itself owns the gate and publishes even
+        // after a disconnect. Followers must still verify the current source.
+        let mut slot = slot.lock_owned().await;
+        let matches = |entry: &Cached| {
+            entry.key == options.key
+                && (entry.summary.is_some() || entry.current(previous.as_deref()))
+        };
+        // Share a check only if it began *after* this request arrived. A
+        // caller joining a slow snapshot may already have seen a newer commit.
+        if let Some(entry) = slot.as_ref().filter(|entry| matches(entry))
+            && entry.check_started > arrived
+        {
+            return entry.response(previous.as_deref());
+        }
+        let known = slot.take().filter(matches);
+        tokio::task::spawn_blocking(move || {
+            let check_started = Instant::now();
+            let key = options.key.clone();
+            let (source, summary) = store.project_usage_if_changed(
+                previous.as_deref(),
+                known.as_ref().map(|entry| &entry.source),
+                &options.query,
+            )?;
+            let summary = summary
+                .map(|totals| Summary {
+                    revision: source.revision().map(|stamp| format!("{key}.{stamp}")),
+                    totals,
+                })
+                .or_else(|| known.filter(|entry| entry.source == source)?.summary);
+            slot.insert(Cached {
+                key,
+                source,
+                summary,
+                check_started,
+            })
+            .response(previous.as_deref())
+        })
+        .await?
+    }
+}
+
+pub(super) struct Options {
+    query: UsageSummaryQuery,
+    key: String,
+}
+
+#[derive(Serialize)]
+struct Summary {
+    revision: Option<String>,
+    #[serde(flatten)]
+    totals: UsageSummary,
 }
 
 impl Options {
@@ -55,107 +145,28 @@ impl Options {
         let [window, split, names, previous] =
             query_params(query, ["window", "split", "models", "if_current"])?;
         let window = window.as_deref().unwrap_or("20").parse::<usize>()?;
-        ensure!((1..=1000).contains(&window), "invalid usage window");
         let split = split.map(|n| n.parse()).transpose()?.unwrap_or(u32::MAX);
-        let mut models = Vec::new();
-        if let Some(names) = names {
-            for name in names.split(',') {
-                ensure!(
-                    models.len() < 32
-                        && (1..=128).contains(&name.len())
-                        && !models.iter().any(|m| m == name),
-                    "invalid usage model list"
-                );
-                models.push(name.to_owned());
-            }
-        }
+        let models = names
+            .as_deref()
+            .map(|s| s.split(',').take(33).map(str::to_owned).collect())
+            .unwrap_or_default();
+        let query = UsageSummaryQuery {
+            window,
+            split,
+            models,
+        };
+        query.validate()?;
         // Bind a conditional read to the projection as well as the session.
         let key = proteus_contracts::contracts::storage_value_etag(&serde_json::json!([
             "usage/summary-v1",
             window,
             split,
-            &models
+            &query.models
         ]))?;
         let previous = previous.as_deref().and_then(|token| {
             let (options, revision) = token.split_once('.')?;
             (options == key && revision.len() == 64).then(|| revision.to_owned())
         });
-        Ok((
-            Self {
-                window,
-                split,
-                models,
-                key,
-            },
-            previous,
-        ))
-    }
-
-    pub(super) fn summarize(self, rows: &[ModelRequestUsage], source: Option<String>) -> Summary {
-        let mut result = Summary {
-            revision: source.map(|source| format!("{}.{source}", self.key)),
-            requests: rows.len(),
-            ..Default::default()
-        };
-        for (i, row) in rows.iter().enumerate() {
-            let Some(usage) = &row.usage else {
-                result.cache_unmeasured += 1;
-                continue;
-            };
-            let input = usage.input_tokens;
-            let output = u64::from(usage.output_tokens);
-            *result.input.get_or_insert(0) += u64::from(input);
-            *result.output.get_or_insert(0) += output;
-            // Absent cache telemetry is not a measured zero. A known zero
-            // input cannot affect the weighted hit rate or its coverage.
-            if input > 0 {
-                if let Some(cached) = usage.cached_input_tokens.filter(|&c| c <= input) {
-                    result.cache_input += u64::from(input);
-                    result.cache_hits += u64::from(cached);
-                    let ratio = f64::from(cached) / f64::from(input);
-                    result.mean.add(ratio);
-                    if rows.len() - i <= self.window {
-                        result.recent.add(ratio);
-                    }
-                    if i + 1 == rows.len() {
-                        result.last = Some(ratio);
-                    }
-                } else {
-                    result.cache_unmeasured += 1;
-                }
-            }
-            let model = &row.model.model;
-            if !self.models.contains(model) {
-                continue;
-            }
-            let cached = usage.cached_input_tokens.unwrap_or(0);
-            let written = usage.cache_creation_input_tokens.unwrap_or(0);
-            let Some(fresh) = input
-                .checked_sub(cached)
-                .and_then(|n| n.checked_sub(written))
-            else {
-                continue;
-            };
-            let long = input > self.split;
-            let groups = &mut result.groups;
-            let index = groups
-                .iter()
-                .position(|g| g.model == *model && g.long == long)
-                .unwrap_or_else(|| {
-                    groups.push(Group {
-                        model: model.clone(),
-                        long,
-                        ..Default::default()
-                    });
-                    groups.len() - 1
-                });
-            let group = &mut groups[index];
-            group.requests += 1;
-            group.fresh += u64::from(fresh);
-            group.cached += u64::from(cached);
-            group.written += u64::from(written);
-            group.output += output;
-        }
-        result
+        Ok((Self { query, key }, previous))
     }
 }

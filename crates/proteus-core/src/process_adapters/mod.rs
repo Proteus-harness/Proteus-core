@@ -3,6 +3,7 @@
 mod client;
 mod config;
 mod context;
+mod history_runs;
 mod hook;
 mod host_rpc;
 mod invocation_error;

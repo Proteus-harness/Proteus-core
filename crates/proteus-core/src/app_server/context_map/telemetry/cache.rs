@@ -15,7 +15,7 @@ const MAX_ENTRY_BYTES: usize = 1024 * 1024;
 
 type Scope<'a> = (&'a Path, SessionId);
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct SourceStamp {
     identity: [u64; 7],
 }
@@ -75,6 +75,25 @@ struct Cache {
 fn cache() -> &'static Mutex<Cache> {
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
     CACHE.get_or_init(Mutex::default)
+}
+
+type InFlight = Mutex<Option<(SourceStamp, Arc<Telemetry>)>>;
+
+pub(super) fn read_gate(scope: Scope<'_>) -> Arc<InFlight> {
+    use crate::weak_registry::WeakRegistry;
+    type Key = (PathBuf, SessionId);
+    type Gates = WeakRegistry<Key, InFlight>;
+
+    static GATES: OnceLock<Mutex<Gates>> = OnceLock::new();
+    let mut gates = GATES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let key = (scope.0.to_path_buf(), scope.1);
+    if let Some(gate) = gates.get(&key) {
+        return gate;
+    }
+    gates.insert_new(key, || Arc::new(Mutex::new(None)))
 }
 
 pub(super) fn get(scope: Scope<'_>, source: &SourceStamp) -> Option<Arc<Telemetry>> {
@@ -160,5 +179,29 @@ pub(super) fn insert(scope: Scope<'_>, source: SourceStamp, telemetry: Arc<Telem
         let old = cache.entries.pop_front().unwrap();
         cache.bytes -= old.bytes;
         evicted.push(old.telemetry);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_gate_shares_only_the_same_log_and_session_and_never_owns_it() {
+        let path = Path::new("telemetry-gate-fixture");
+        let session = crate::domain::new_session_id();
+        let first = read_gate((path, session));
+        assert!(Arc::ptr_eq(&first, &read_gate((path, session))));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &read_gate((path, crate::domain::new_session_id()))
+        ));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &read_gate((Path::new("different-telemetry-log"), session))
+        ));
+        let weak = Arc::downgrade(&first);
+        drop(first);
+        assert!(weak.upgrade().is_none());
     }
 }

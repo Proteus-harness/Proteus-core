@@ -652,8 +652,11 @@ fn matches_prefix_bytes(
 }
 
 fn release_scan_line(line: &mut Vec<u8>, release: bool) {
-    // A memory hint only: the same loop continues to physical EOF and count.
-    if line.capacity() > MAX_RETAINED_FINAL_SCAN_BYTES && release {
+    // Reuse consecutive large records, but don't pin a large outlier through
+    // the remaining short records. This only runs after decoding the line.
+    // The scan still checks physical EOF and the same record count.
+    let capacity = line.capacity();
+    if capacity > MAX_RETAINED_FINAL_SCAN_BYTES && (release || line.len() < capacity / 4) {
         *line = Vec::new();
     }
 }
@@ -756,6 +759,50 @@ mod tests {
                 tool_results: vec![],
             }),
         }
+    }
+
+    #[test]
+    fn staged_read_retires_a_large_middle_buffer_after_short_records_resume() {
+        let mut wide = large_text_append();
+        let JournalEntry::HistoryMutated(mutation) = &mut wide.entry else {
+            unreachable!()
+        };
+        mutation.messages = vec![CanonicalMessage::text(
+            MessageRole::Assistant,
+            "x".repeat(6 * 1024 * 1024),
+        )];
+        let mut narrow = wide.clone();
+        narrow.session_seq = 2;
+        narrow.record_id = new_record_id();
+        let JournalEntry::HistoryMutated(mutation) = &mut narrow.entry else {
+            unreachable!()
+        };
+        mutation.messages = vec![CanonicalMessage::text(MessageRole::Assistant, "short")];
+        let mut last = narrow.clone();
+        last.session_seq = 3;
+        last.record_id = new_record_id();
+        let JournalEntry::HistoryMutated(mutation) = &mut last.entry else {
+            unreachable!()
+        };
+        mutation.messages = vec![CanonicalMessage::text(
+            MessageRole::Assistant,
+            "x".repeat(16384),
+        )];
+        let expected = [wide, narrow, last];
+        let (mut staged, _) = DisplayRecords::stage_for_test(&expected);
+        let mut after_short = None;
+        staged
+            .scan_lines(|line, release, index| {
+                let decoded: JournalRecord = serde_json::from_slice(line)?;
+                assert_eq!(decoded.record_id, expected[index].record_id);
+                release_scan_line(line, release);
+                if index == 1 {
+                    after_short = Some(line.capacity());
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(after_short, Some(0));
     }
 
     #[test]

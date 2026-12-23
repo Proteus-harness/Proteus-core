@@ -88,12 +88,17 @@ def matching_pids(current, owned):
 
 def tree_pids(current, seeds):
     """Include descendants of verified seeds only, never an unchecked root PID."""
+    children = {}
+    for pid, row in current.items():
+        children.setdefault(row["parent"], []).append(pid)
     roots = set(seeds)
-    while True:
-        more = {pid for pid, row in current.items() if row["parent"] in roots} - roots
-        if not more:
-            return roots
-        roots.update(more)
+    pending = list(roots)
+    while pending:
+        for child in children.get(pending.pop(), ()):
+            if child not in roots:
+                roots.add(child)
+                pending.append(child)
+    return roots
 
 
 def default_group(row: dict) -> str:

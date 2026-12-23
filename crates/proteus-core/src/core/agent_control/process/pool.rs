@@ -319,8 +319,16 @@ impl ProcessPool {
                     .extract_if(.., |entry| !entry.child.child.is_alive())
                     .map(|entry| entry.child),
             );
-            for dead in &evicted[first_removed..] {
-                self.purge_process(dead.id);
+            let dead = &evicted[first_removed..];
+            match dead {
+                [] => {}
+                [dead] => self.purge_process(dead.id),
+                // Several idle peers can exit together (for example after
+                // sleep). Expire their bindings in one walk under the pool lock.
+                dead => {
+                    let ids: HashSet<_> = dead.iter().map(|child| child.id).collect();
+                    self.purge_matching(|id| ids.contains(&id));
+                }
             }
         }
         self.clock = self.clock.saturating_add(1);
@@ -345,8 +353,12 @@ impl ProcessPool {
     }
 
     fn purge_process(&mut self, process_id: u64) {
+        self.purge_matching(|id| id == process_id);
+    }
+
+    fn purge_matching(&mut self, matches: impl Fn(u64) -> bool) {
         self.resumable.retain(|_, task| {
-            if task.process_id == process_id {
+            if matches(task.process_id) {
                 task.history.expire();
                 false
             } else {
@@ -432,6 +444,43 @@ mod tests {
             .reserve_resume("first", session_id, "helper", &cwd)
             .unwrap();
         assert_eq!(reservation.process_id, 1);
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_dead_idle_peers_preserves_the_live_resume_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let session = crate::domain::new_session_id();
+        let mut pool = ProcessPool::new(8);
+        let old: Vec<_> = (0..8).map(|_| HistoryRetention::new()).collect();
+        for (i, history) in old.iter().enumerate() {
+            assert!(
+                pool.release(
+                    fixture(i as u64, session, &cwd),
+                    true,
+                    session,
+                    i.to_string(),
+                    history.clone()
+                )
+                .retained
+            );
+        }
+        for entry in &mut pool.idle[1..] {
+            entry.child.child.kill().await;
+        }
+        let new = HistoryRetention::new();
+        let outcome = pool.release(
+            fixture(8, session, &cwd),
+            true,
+            session,
+            "new".into(),
+            new.clone(),
+        );
+        assert_eq!(outcome.evicted.len(), 7);
+        assert!(outcome.retained && new.is_retained() && old[0].is_retained());
+        assert!(old[1..].iter().all(|history| !history.is_retained()));
+        assert_eq!(pool.resumable.len(), 2);
+        assert!(pool.reserve_resume("0", session, "helper", &cwd).is_ok());
     }
 
     #[tokio::test]

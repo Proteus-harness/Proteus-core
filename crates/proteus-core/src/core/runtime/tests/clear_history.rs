@@ -173,3 +173,61 @@ async fn canceled_clear_caller_keeps_operation_owner_until_warm_and_cold_settle(
     clear_transaction_case(true, false).await;
     clear_transaction_case(true, true).await;
 }
+
+#[tokio::test]
+async fn in_memory_clear_publishes_a_new_revision_with_the_empty_conversation() {
+    let workspace = tempfile::tempdir().unwrap();
+    let runtime = AgentRuntime::builder(AppConfig::default(), workspace.path().into())
+        .with_module_catalog(test_catalog())
+        .build()
+        .unwrap();
+    assert!(runtime.session.session_store.is_none());
+    replace_workflow_for_test(&runtime, Arc::new(ModelCallingWorkflow)).await;
+    runtime
+        .services
+        .execution_state
+        .write()
+        .await
+        .registry_mut()
+        .replace_model_for_test(Arc::new(RecordingModel::default()));
+    runtime.run("existing history".into()).await.unwrap();
+
+    let before = runtime.conversation_snapshot().await.unwrap();
+    assert!(!before.messages.is_empty());
+    assert!(!before.model_context.is_empty());
+    runtime.clear_history().await.unwrap();
+    let after = runtime.conversation_snapshot().await.unwrap();
+    assert!(after.messages.is_empty());
+    assert!(after.model_context.is_empty());
+    assert_eq!(after.revision, before.revision + 1);
+}
+
+#[tokio::test]
+async fn clearing_resident_rows_waits_for_the_turn_boundary() {
+    let session_id = crate::domain::new_session_id();
+    let turn_id = crate::domain::new_turn_id();
+    let state = SessionState::new(
+        session_id,
+        crate::domain::new_thread_id(),
+        None,
+        vec![CanonicalMessage::text(MessageRole::User, "before clear")],
+        false,
+    );
+    *state.history_turn.lock().await = Some(turn_id);
+    let turn = state.history_turn.lock().await;
+    let mut clear = std::pin::pin!(state.clear_live_conversation());
+    std::future::poll_fn(|context| {
+        assert!(clear.as_mut().poll(context).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    assert!(state.history.try_lock().is_err());
+    assert_eq!(*turn, Some(turn_id));
+    assert_eq!(state.history_revision.load(Ordering::SeqCst), 0);
+    drop(turn);
+
+    clear.await;
+    assert!(state.history.lock().await.is_empty());
+    assert!(state.history_turn.lock().await.is_none());
+    assert_eq!(state.history_revision.load(Ordering::SeqCst), 1);
+}

@@ -51,7 +51,11 @@ impl PendingExchanges {
             Self::Many(pending) => {
                 pending.remove(&exchange);
                 if pending.len() <= 1 {
-                    *self = pending.iter().next().copied().map_or(Self::Empty, Self::One);
+                    *self = pending
+                        .iter()
+                        .next()
+                        .copied()
+                        .map_or(Self::Empty, Self::One);
                 }
             }
             Self::Empty | Self::One(_) => {}
@@ -139,8 +143,10 @@ impl ModelContextProjection {
                 if let (Some(turn), Some(thread), Some(execution)) =
                     (record.turn_id, record.thread_id, record.execution_id)
                 {
-                    self.root_executions
-                        .insert(turn, RootExecution(thread, execution, PendingExchanges::Empty));
+                    self.root_executions.insert(
+                        turn,
+                        RootExecution(thread, execution, PendingExchanges::Empty),
+                    );
                 }
             }
             JournalEntry::TurnSettled(_) if record.execution_id.is_none() => {
@@ -159,18 +165,12 @@ impl ModelContextProjection {
                     if self.root_executions.is_empty() {
                         // Reuse small tables between turns. A burst of
                         // cancellations must not pin their peak capacity.
-                        if self.context.requests.capacity() > REUSE_LIMIT {
-                            self.context.requests = HashMap::new();
-                        } else {
-                            self.context.requests.clear();
-                        }
+                        self.context.discard_requests();
                         if self.root_executions.capacity() > REUSE_LIMIT {
                             self.root_executions = HashMap::new();
                         }
-                    } else if self.context.requests.capacity() > REUSE_LIMIT
-                        && self.context.requests.len() <= self.context.requests.capacity() / 4
-                    {
-                        self.context.requests.shrink_to(REUSE_LIMIT / 2);
+                    } else {
+                        self.context.release_sparse_requests();
                     }
                 }
             }
@@ -363,12 +363,34 @@ mod tests {
         let mut reference_result = tool.clone();
         reference_result.metadata = serde_json::json!({ (HISTORY_REF_KEY): "ref" }).into();
         let rows = [
-            reference, tool.clone(), first.clone(), tool.clone(), first.clone(), tool.clone(),
-            second.clone(), reference_result, second.clone(), tool.clone(), first.clone(), tool,
+            reference,
+            tool.clone(),
+            first.clone(),
+            tool.clone(),
+            first.clone(),
+            tool.clone(),
+            second.clone(),
+            reference_result,
+            second.clone(),
+            tool.clone(),
+            first.clone(),
+            tool,
         ];
         let steps = ModelSteps::from([
-            (first.id, ModelStepUsage { input: 100, cached: None }),
-            (second.id, ModelStepUsage { input: 200, cached: Some(99) }),
+            (
+                first.id,
+                ModelStepUsage {
+                    input: 100,
+                    cached: None,
+                },
+            ),
+            (
+                second.id,
+                ModelStepUsage {
+                    input: 200,
+                    cached: Some(99),
+                },
+            ),
         ]);
         let mut context = ModelContextState::default();
         context.restore_steps(Some(steps.clone()));
@@ -379,7 +401,9 @@ mod tests {
                 .filter(|pair| {
                     pair[0].role == MessageRole::Assistant
                         && pair[1].role == MessageRole::Tool
-                        && pair.iter().all(|row| row.metadata.get(HISTORY_REF_KEY).is_none())
+                        && pair
+                            .iter()
+                            .all(|row| row.metadata.get(HISTORY_REF_KEY).is_none())
                 })
                 .filter_map(|pair| steps.get(&pair[0].id).map(|usage| (pair[0].id, *usage)))
                 .collect();
@@ -572,10 +596,7 @@ mod tests {
             }
         };
         apply(&mut projection, survivor.clone());
-        apply(
-            &mut projection,
-            request(&survivor, survivor_request, true),
-        );
+        apply(&mut projection, request(&survivor, survivor_request, true));
 
         for _ in 0..12 {
             let root = opened(new_turn_id());
@@ -599,10 +620,7 @@ mod tests {
         let wire = serde_json::to_value(&projection).unwrap();
         assert_eq!(
             wire["root_executions"][survivor.turn_id.unwrap().to_string()],
-            serde_json::json!([
-                survivor.thread_id.unwrap(),
-                survivor.execution_id.unwrap()
-            ])
+            serde_json::json!([survivor.thread_id.unwrap(), survivor.execution_id.unwrap()])
         );
         // Restoring the original checkpoint shape retains a live exchange
         // even though its in-memory retirement index is not persisted.

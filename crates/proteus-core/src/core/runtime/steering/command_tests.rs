@@ -215,3 +215,64 @@ async fn retained_attachment_requires_explicit_resend_and_survives_an_interrupte
     drop(queue.run_guard());
     assert!(snapshots.borrow().rows.is_empty());
 }
+
+#[tokio::test]
+async fn repeated_same_text_edits_keep_the_queued_canonical_payload() {
+    let queue = SessionSteering::default();
+    queue.reserve("initial".into()).await.unwrap();
+    let text = "d".repeat(MAX_MESSAGE_BYTES);
+    let UserMessageReservation::Queued(receipt) = queue.reserve(text.clone()).await.unwrap() else {
+        panic!("expected queued draft");
+    };
+    let watch = queue.subscribe_queue();
+    let initial_revision = watch.borrow().revision;
+    let original = queue.state.lock().unwrap().queued[0].message.clone();
+
+    for _ in 0..4 {
+        assert_eq!(
+            queue
+                .update_pending(receipt.message_id, Some(&text))
+                .unwrap(),
+            (receipt.active_turn_id, 1),
+        );
+    }
+
+    assert_eq!(watch.borrow().revision, initial_revision);
+    let items = queue.take_for_steering(receipt.active_turn_id).unwrap();
+    assert_eq!(items[0].message, original);
+    assert_eq!(items[0].message.parts.as_ptr(), original.parts.as_ptr());
+}
+
+#[tokio::test]
+async fn unchanged_display_text_still_normalizes_a_multi_part_draft() {
+    use crate::model_standard::ContentPart;
+    let queue = SessionSteering::default();
+    queue.reserve("initial".into()).await.unwrap();
+    let message = CanonicalMessage::new(
+        MessageRole::User,
+        vec![
+            ContentPart::Text {
+                text: "first".into(),
+            },
+            ContentPart::Text {
+                text: "second".into(),
+            },
+        ],
+    );
+    let text = message.display_text();
+    let UserMessageReservation::Queued(receipt) = queue
+        .reserve_message_with_options(message, Default::default())
+        .await
+        .unwrap()
+    else {
+        panic!("expected queued draft");
+    };
+    queue
+        .update_pending(receipt.message_id, Some(&text))
+        .unwrap();
+    let items = queue.take_for_steering(receipt.active_turn_id).unwrap();
+    assert!(matches!(
+        items[0].message.parts.as_slice(),
+        [part] if matches!(&part.payload, ContentPart::Text { text: body } if body == &text)
+    ));
+}

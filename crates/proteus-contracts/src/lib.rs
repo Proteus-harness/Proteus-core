@@ -9,6 +9,7 @@ pub mod contracts;
 pub mod domain;
 pub mod extension_metadata;
 pub mod git_support;
+mod json_size;
 pub mod model_standard;
 pub mod process_module;
 pub mod standard_process_authority;

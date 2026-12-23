@@ -128,7 +128,7 @@ def unpack_messages(session, kind, payload, expanded):
 def records(session):
     session = Path(session).resolve()
     previous = None
-    with (session / "journal.jsonl").open() as stream:
+    with (session / "journal.jsonl").open(encoding="utf-8") as stream:
         for line in stream:
             record = json.loads(line)
             if record["schema_version"] != 21:

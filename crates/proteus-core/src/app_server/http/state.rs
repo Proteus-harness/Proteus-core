@@ -30,6 +30,7 @@ pub(super) struct HttpAppState {
     pub(super) launch: Arc<HttpLaunchContext>,
     pub(super) storage: Option<crate::core::StorageService>,
     pub(super) operations: Operations,
+    pub(super) usage_summaries: Arc<super::sessions::SummaryReads>,
     pub(super) operations_only: bool,
     pub(super) managed_tui: bool,
     // Only operations on the same session must wait for terminal settlement.
@@ -127,6 +128,7 @@ impl HttpAppState {
             launch: Arc::new(launch),
             storage: server.as_ref().and_then(|server| server.storage.clone()),
             operations,
+            usage_summaries: Arc::default(),
             operations_only: server.is_none(),
             managed_tui: false,
             session_lifecycle: Arc::default(),
@@ -169,10 +171,7 @@ impl HttpAppState {
         Ok(())
     }
 
-    pub(super) async fn remember_server(
-        &self,
-        server: AppServerHandle,
-    ) -> anyhow::Result<()> {
+    pub(super) async fn remember_server(&self, server: AppServerHandle) -> anyhow::Result<()> {
         if let Some(session_dir) = server.session_dir_path() {
             let key = Arc::<Path>::from(session_key(session_dir));
             let mut sessions = self.session_servers.lock().await;
@@ -243,7 +242,11 @@ impl HttpAppState {
             .lock()
             .expect("session watcher lock")
             .remove(key.as_path());
-        self.session_servers.lock().await.by_dir.remove(key.as_path())
+        self.session_servers
+            .lock()
+            .await
+            .by_dir
+            .remove(key.as_path())
     }
 
     pub(super) async fn server_for_session_dir(

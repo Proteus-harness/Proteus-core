@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashMap};
 
 use anyhow::Result;
 
@@ -87,12 +87,7 @@ impl AgentRuntime {
             return Ok(());
         }
         let mut history = self.session.history.lock().await;
-        let messages = deliveries
-            .iter()
-            .map(|delivery| &delivery.message)
-            .filter(|message| !history.iter().any(|stored| stored.id == message.id))
-            .cloned()
-            .collect::<Vec<_>>();
+        let messages = missing_delivered_messages(&history, deliveries);
         if messages.is_empty() {
             return Ok(());
         }
@@ -107,4 +102,40 @@ impl AgentRuntime {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
+}
+
+fn missing_delivered_messages(
+    history: &[CanonicalMessage],
+    deliveries: &[SteeringDeliveryRecord],
+) -> Vec<CanonicalMessage> {
+    let delivered = deliveries.iter().map(|delivery| &delivery.message);
+    if deliveries.len() < 8 || history.len() < 256 {
+        return delivered
+            .filter(|message| !history.iter().any(|stored| stored.id == message.id))
+            .cloned()
+            .collect();
+    }
+
+    // Failed turns can retain many delivered inputs with a long resident history.
+    // Index only delivery IDs, so a long history costs one pass, not one per input.
+    let mut persisted: HashMap<_, _> = delivered
+        .clone()
+        .map(|message| (&message.id, false))
+        .collect();
+    let mut remaining = persisted.len();
+    for stored in history {
+        if let Some(seen) = persisted.get_mut(&stored.id)
+            && !*seen
+        {
+            *seen = true;
+            remaining -= 1;
+            if remaining == 0 {
+                return Vec::new();
+            }
+        }
+    }
+    delivered
+        .filter(|message| !persisted[&message.id])
+        .cloned()
+        .collect()
 }

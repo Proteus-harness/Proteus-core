@@ -313,9 +313,7 @@ impl AppEventPublisher {
         history: Option<super::read_model::CompletedTranscript>,
     ) -> Result<usize, broadcast::error::SendError<AppServerEvent>> {
         let mut view = self.lock_view();
-        if let Some(history) = history {
-            view.install_followup_prefix(history);
-        }
+        let retired = history.map(|history| view.install_followup_prefix(history));
         view.apply(&event);
         let mut pending = self
             .session()
@@ -362,6 +360,11 @@ impl AppEventPublisher {
             });
             self.publish_pending(&mut pending, queued);
         }
+        // The new prefix and its first event already share one sequenced
+        // publication. Dropping large former rows needs neither lock.
+        drop(pending);
+        drop(view);
+        drop(retired);
         result
     }
 
@@ -429,7 +432,9 @@ impl AppEventPublisher {
             .expect("pending sequence");
         // Coalesce intermediate revisions in the watch and share each
         // immutable payload across subscribers instead of copying on receive.
-        self.session().updates.send_replace(pending.shared_event(queued));
+        self.session()
+            .updates
+            .send_replace(pending.shared_event(queued));
     }
 }
 

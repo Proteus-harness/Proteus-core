@@ -55,7 +55,13 @@ impl std::fmt::Display for SessionStorageFailure {
 
 impl std::error::Error for SessionStorageFailure {}
 
+#[cfg(unix)]
+pub mod resume_prefix;
 mod retention;
+mod usage_summary;
+pub use usage_summary::{
+    SESSION_STORAGE_USAGE_SUMMARY_FEATURE, UsageSummary, UsageSummaryQuery, UsageSummaryReply,
+};
 #[cfg(test)]
 mod tests;
 mod validation;
@@ -531,6 +537,19 @@ impl SessionStorageRequest {
 
 #[async_trait]
 pub trait SessionStorage: Send + Sync {
+    fn supports_usage_summary(&self) -> bool {
+        false
+    }
+
+    /// Only offered by negotiated peers. Never retry an invalid reply as a ledger read.
+    fn read_usage_summary_blocking(
+        &self,
+        _snapshot: &StorageSnapshot,
+        _query: &UsageSummaryQuery,
+    ) -> Result<UsageSummary> {
+        anyhow::bail!("storage usage summaries were not negotiated")
+    }
+
     fn supports_model_request_summary(&self) -> bool {
         false
     }
@@ -571,6 +590,22 @@ pub trait SessionStorage: Send + Sync {
         request: &SessionStorageRequest,
     ) -> Result<SessionStorageResponse> {
         self.execute(request.clone()).await
+    }
+
+    #[cfg(unix)]
+    fn supports_resume_prefix(&self) -> bool {
+        false
+    }
+
+    /// Only a live writer can confirm that a private local prefix matches
+    /// the start of the leased conversation. Other backends ignore the hint.
+    #[cfg(unix)]
+    async fn execute_resume_with_prefix(
+        &self,
+        request: SessionStorageRequest,
+        _candidate: resume_prefix::LocalPrefix,
+    ) -> Result<SessionStorageResponse> {
+        self.execute(request).await
     }
 
     /// A local hint for a committed-turn read, never an authority. Implementations

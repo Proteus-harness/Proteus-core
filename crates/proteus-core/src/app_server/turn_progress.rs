@@ -43,6 +43,7 @@ impl SubmittedInput {
 #[derive(Default)]
 pub(super) struct TurnProgress {
     messages: Vec<AppTranscriptMessage>,
+    text_slots: Option<text::TextSlots>,
     // A lower bound: late deltas can reactivate any old text row.
     first_possible_stream: Option<usize>,
     turn_id: Option<crate::domain::TurnId>,
@@ -321,6 +322,7 @@ impl TurnProgress {
 
     fn clear_turn_rows(&mut self) {
         self.messages.clear();
+        self.text_slots = None;
         self.first_possible_stream = None;
     }
 

@@ -603,11 +603,13 @@ async fn canceled_run_is_terminal_and_accepts_the_next_send_during_display_clean
             .is_none()
     );
 
+    // A synchronous sender must see the terminal error even if rendering
+    // the saved journal cannot proceed. Cleanup is still registered.
+    assert!(bounded(result).await.unwrap().is_err());
+    assert!(!server.runs.lock().await.cleanup.is_empty());
     let next_result = start(&server, "next", "after cancellation").await;
     assert!(bounded(next_result).await.unwrap().is_ok());
     resume.send(()).unwrap();
-
-    assert!(bounded(result).await.unwrap().is_err());
     let snapshot = server.events.session_snapshot().unwrap();
     assert!(
         snapshot

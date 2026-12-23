@@ -44,7 +44,7 @@ pub fn from_text_rows<T>(
     from_text_row_iter(rows.iter(), is_user, text)
 }
 
-/// Prefer user text, then try every borrowed row in its original order.
+/// Prefer user text, then try non-user rows in their original order.
 pub fn from_text_row_iter<'a, T: 'a>(
     rows: impl Iterator<Item = &'a T> + Clone,
     is_user: impl Fn(&T) -> bool,
@@ -55,7 +55,8 @@ pub fn from_text_row_iter<'a, T: 'a>(
     source
         .clone()
         .filter(|row| authored_by_user(row))
-        .chain(source)
+        // Every user row reaching this fallback already had no excerpt.
+        .chain(source.filter(|row| !authored_by_user(row)))
         .find_map(|row| session_preview_text(text(row)))
 }
 
@@ -231,7 +232,9 @@ fn session_preview_text(text: &str) -> Option<String> {
     {
         // A visible scalar past the limit already proves truncation. Only
         // inspect the suffix when that first extra scalar is whitespace.
-        if next.is_whitespace() && text[end..].trim_end().is_empty() {
+        // Scan forward so the first visible scalar short-circuits even when
+        // followed by a long tail of indentation or command-output padding.
+        if next.is_whitespace() && text[end..].trim_start().is_empty() {
             return Some(text[..end].trim_end().to_owned());
         }
         let mut preview = String::with_capacity(end + 3);
@@ -271,6 +274,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fallback_does_not_read_blank_user_rows_a_second_time() {
+        let texts = [" \u{2003}", "", " first fallback ", "later fallback"];
+        let reads = std::cell::Cell::new([0; 4]);
+        let rows = [0, 1, 2, 3];
+        let preview = from_text_rows(
+            &rows,
+            |&row| row < 2,
+            |&row| {
+                let mut counts = reads.get();
+                counts[row] += 1;
+                reads.set(counts);
+                texts[row]
+            },
+        );
+        assert_eq!(preview.as_deref(), Some("first fallback"));
+        assert_eq!(reads.get(), [1, 1, 1, 0]);
     }
 
     #[test]
@@ -460,7 +482,10 @@ mod tests {
         assert_eq!(preview_tool_result(&result), expected);
         assert!(writer.preview.truncated);
         println!("structured preview formatter writes: {}", writer.writes);
-        assert_eq!(writer.writes, 1, "suffix was formatted after the excerpt was known");
+        assert_eq!(
+            writer.writes, 1,
+            "suffix was formatted after the excerpt was known"
+        );
         assert_eq!(status.unwrap_err().kind(), io::ErrorKind::WriteZero);
     }
 

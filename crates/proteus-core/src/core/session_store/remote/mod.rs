@@ -218,7 +218,10 @@ impl RemoteSessionStore {
         let response = self.request(request.clone())?;
         request.validate_response(&response)?;
         match response {
-            Response::DisplayTail { records, source_matches } => Ok((records, source_matches)),
+            Response::DisplayTail {
+                records,
+                source_matches,
+            } => Ok((records, source_matches)),
             _ => bail!("storage returned an unexpected display tail response"),
         }
     }
@@ -267,6 +270,22 @@ impl RemoteSessionStore {
             &records,
         )?;
         Ok(records)
+    }
+
+    /// Project only owned rows the caller needs while keeping the same
+    /// strict, sequenced validation as load_validated_records.
+    pub(crate) fn visit_validated_records(
+        &self,
+        mut consume: impl FnMut(JournalRecord),
+    ) -> Result<()> {
+        let mut snapshot = self.snapshot()?;
+        let mut validation = proteus_session_semantics::JournalValidationState::default();
+        let mut expected_seq = 1;
+        snapshot.scan(|record| {
+            validation.apply_sequenced(self.session_id(), &record, &mut expected_seq)?;
+            consume(record);
+            Ok(())
+        })
     }
 
     pub fn load_projection(&self) -> Result<proteus_session_semantics::JournalProjection> {

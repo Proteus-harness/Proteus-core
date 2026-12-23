@@ -262,13 +262,24 @@ fn prefer_record_pages(records: &[JournalRecord]) -> bool {
             return None;
         }
         change.messages.iter().try_fold(0usize, |bytes, message| {
-            let [part] = message.parts.as_slice() else {
-                return None;
+            // Stored singleton text and plain tool output share a body format.
+            // The binding metadata distinguishes them without loading either.
+            let text_len = if let Some(bytes) = message.parts.stored_plain_body_bytes() {
+                let mut is_text = true;
+                message
+                    .parts
+                    .for_each_binding(|_, _, result| is_text &= result.is_none());
+                is_text.then_some(bytes)
+            } else {
+                message.parts.with_parts(|parts| match parts {
+                    [part] => match &part.payload {
+                        ContentPart::Text { text } => Some(text.len()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
             };
-            let ContentPart::Text { text } = &part.payload else {
-                return None;
-            };
-            Some(bytes.saturating_add(text.len()))
+            Some(bytes.saturating_add(text_len?))
         })
     }
 
@@ -430,6 +441,34 @@ mod tests {
         };
         change.mutation = HistoryMutationKind::Replace;
         assert!(!prefer_record_pages(&[batch(n - 1, min), last]));
+    }
+
+    #[test]
+    fn record_page_hint_keeps_plain_text_and_tool_result_bodies_cold() {
+        use proteus_contracts::{domain::ToolResult, model_standard::HistoryPages};
+
+        for is_text in [true, false] {
+            let bytes = 3 * 1024 * 1024;
+            let mut entry = batch(8192, if is_text { bytes } else { 0 });
+            let JournalEntry::HistoryMutated(mutation) = &mut entry.entry else {
+                unreachable!()
+            };
+            if !is_text {
+                mutation.messages[0] = CanonicalMessage::new(
+                    MessageRole::Tool,
+                    vec![ContentPart::ToolResult {
+                        result: ToolResult::ok("result".into(), "x".repeat(bytes)),
+                    }],
+                );
+            }
+            HistoryPages::default()
+                .evict(&mut mutation.messages)
+                .unwrap();
+            let parts = mutation.messages[0].parts.clone();
+            assert!(parts.is_cold());
+            assert_eq!(prefer_record_pages(std::slice::from_ref(&entry)), is_text);
+            assert!(parts.is_cold(), "a display strategy hint pinned a body");
+        }
     }
 
     #[test]

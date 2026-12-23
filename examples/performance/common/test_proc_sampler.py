@@ -11,12 +11,26 @@ import unittest
 from unittest.mock import patch
 
 if __package__:
-    from .proc_sampler import Recorder, Tree
+    from .proc_sampler import Recorder, Tree, tree_pids
 else:
-    from proc_sampler import Recorder, Tree
+    from proc_sampler import Recorder, Tree, tree_pids
 
 
 class SamplerTests(unittest.TestCase):
+    def test_descendant_census_scans_once_even_for_a_deep_tree(self):
+        class Census(dict):
+            scans = 0
+
+            def items(self):
+                self.scans += 1
+                return super().items()
+
+        current = Census({pid: {"parent": pid - 1} for pid in range(100, 612)})
+        current[100]["parent"] = 611  # A mixed snapshot can form a cycle.
+        current[900] = {"parent": 901}
+        self.assertEqual(tree_pids(current, [100, 300]), set(range(100, 612)))
+        self.assertEqual(current.scans, 1)
+
     def fake_process(self, proc, pid, parent, start, rss, pss, cpu=0):
         path = proc / str(pid)
         path.mkdir(exist_ok=True)

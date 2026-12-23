@@ -239,6 +239,31 @@ def await_request(model, pending):
     raise TimeoutError("model request did not arrive within 300 s")
 
 
+def projected_output(folder, output, pairs, index=None):
+    # The warm fixture contains only recent, successful, ASCII read_file
+    # results. Old bundles send them whole; excerpt-aware bundles must also
+    # publish a recoverable original. verify_journal still checks the full text.
+    if not pairs or len(output) <= 24 * 1024:
+        return output
+    meter = json.loads((folder / "meter.json").read_bytes())
+    if "excerptedResults" not in meter:
+        return output
+    # A sequential reread keeps the earlier excerpt and returns the next
+    # result whole. Check the alternation independently of the meter, even
+    # after hiding the older pair and reopening the conversation.
+    reread = index is not None and "recoveredRead" in meter and len(output) <= 32_000
+    full = [reread and (index - pairs + offset) % 2 == 1 for offset in range(pairs)]
+    require(meter["excerptedResults"] == pairs - sum(full), "missing recent read_file excerpt")
+    if reread:
+        require(meter["recoveredRead"] == (pairs == 2 and full[-1]), "wrong read recovery")
+    body = output.encode("ascii")
+    key = digest(b"proteus/ocm/output-v1\0" + body)[:24]
+    archive = f"archive/blocks/{key}.txt"
+    require((folder / archive).read_bytes() == body, "incorrect archived read_file result")
+    short = f"{output[:8192]}\n[OCM: middle omitted; original $PROTEUS_CONTEXT/{archive}]\n{output[-8192:]}"
+    return tuple(output if whole else short for whole in full) if reread else short
+
+
 def visible(data, index, recovered, session_id, output):
     require(HIDDEN.encode() not in data and ANCHOR.encode() in data and PROMPT.encode() in data,
             "hidden text escaped, or visible anchor/prompt missing")
@@ -262,9 +287,14 @@ def visible(data, index, recovered, session_id, output):
                 "missing interruption marker or prompt after restart")
     for offset, (call, result) in enumerate(zip(pairs[::2], pairs[1::2])):
         expected = next_call(index - count + offset)
+        body = output[offset] if isinstance(output, tuple) else output
         require(call == expected and result == dict(type="function_call_output", call_id=expected["call_id"],
-                                                   output=output), "visible call/result mismatch")
+                                                   output=body), "visible call/result mismatch")
         call["call_id"] = result["call_id"] = f"pair_{offset}"
+    if isinstance(output, tuple) and count == 2:
+        # Normalize only the position of the two already verified bodies.
+        # provider_sha256 above still compares exact bytes across history sizes.
+        items[4]["output"], items[6]["output"] = sorted(output, key=len)
     return dict(provider_bytes=len(data), provider_items=len(items), provider_sha256=provider_hash,
                 visible_sha256=digest(encoded(request)))
 
@@ -342,7 +372,8 @@ def measure(server, model, pool, descriptor, folder, ids, paths, steps, output):
         arrived, data = await_request(model, pending)
         snapshot = server.sample()
         current = server.wire.snapshot()
-        check = visible(data, index, False, descriptor["session"]["session_id"], output)
+        check = visible(data, index, False, descriptor["session"]["session_id"],
+                        projected_output(folder, output, min(2, index), index))
         project(folder, ids, index)
         delta = current - previous
         if index <= WARMUP:
@@ -375,13 +406,14 @@ def measure(server, model, pool, descriptor, folder, ids, paths, steps, output):
                 cancel=server.phase(start, current), summary=summary(rows))
 
 
-def recover(server, model, pool, descriptor, args):
+def recover(server, model, pool, descriptor, folder, args):
     previous = server.wire.snapshot()
     start = time.monotonic()
     pending = pool.submit(server.post, "/send", id="after", session_dir=descriptor["local_path"], text=PROMPT)
     arrived, data = await_request(model, pending)
     stats = server.phase(start, previous)
-    check = visible(data, args.steps + WARMUP, True, descriptor["session"]["session_id"], args.output)
+    check = visible(data, args.steps + WARMUP, True, descriptor["session"]["session_id"],
+                    projected_output(folder, args.output, 1, args.steps + WARMUP))
     info = dict(reopen=server.opened, recovered_request=dict(stats, **check, step_ms=(arrived - start) * 1000))
     previous = server.wire.snapshot()
     start = time.monotonic()
@@ -405,7 +437,7 @@ def run_case(root, paths, args, size):
     start = time.monotonic()
     storage = paths["storage"]
     descriptor, folder, ids, records, info = seed(storage, env, workspace, int(size * MIB), args.mixed,
-                                                 args.display_tail)
+                                                 args.display_tail, getattr(args, "tool_groups", None))
     session = descriptor["local_path"]
     info["seed_s"] = time.monotonic() - start
     with ThreadingHTTPServer(("127.0.0.1", 0), FakeModel) as model, ThreadPoolExecutor(1) as pool:
@@ -416,7 +448,7 @@ def run_case(root, paths, args, size):
             with backend(paths, root, env, workspace, session, model) as server:
                 info.update(measure(server, model, pool, descriptor, folder, ids, paths, args.steps, args.output))
             with backend(paths, root, env, workspace, session, model) as server:
-                info.update(recover(server, model, pool, descriptor, args))
+                info.update(recover(server, model, pool, descriptor, folder, args))
         finally:
             model.answers.put(None)
             model.shutdown()
@@ -441,7 +473,10 @@ def main():
     parser.add_argument("--sizes", nargs="+", type=float, choices=SIZES, help="MiB; 90 and 180 enable the gate")
     parser.add_argument("--steps", type=int, help="warm steps per size (default 100)")
     parser.add_argument("--result-bytes", type=int, help="bytes in each new read_file result (1–32768)")
-    parser.add_argument("--mixed", action="store_true", help="4096 short messages + 64 large tool results")
+    shape = parser.add_mutually_exclusive_group()
+    shape.add_argument("--mixed", action="store_true", help="4096 short messages + 64 large tool results")
+    shape.add_argument("--tool-groups", type=int, choices=(64, 6400),
+                       help="spread hidden bytes over this many reasoning + call + result groups")
     parser.add_argument("--smoke", action="store_true", help="default to 0.5 MiB, 3 steps and no idle")
     parser.add_argument("--desktop", action="store_true", help="attach native Desktop in private Weston/Xwayland")
     parser.add_argument("--desktop-fixed-tail", action="store_true",
@@ -471,7 +506,7 @@ def main():
     report = dict(forge=os.environ["PROTEUS_FORGE_VERSION"], bin_dir=str(folder), sha256={},
                   kernel=platform.release(), machine=platform.machine(), python=platform.python_version(),
                   sizes_mib=args.sizes, steps=args.steps, warmup=WARMUP, mixed=args.mixed,
-                  result_bytes=len(args.output),
+                  result_bytes=len(args.output), tool_groups=args.tool_groups,
                   window_tokens=WINDOW, idle=not args.no_idle, tokio_workers=2, parallel_turns=1,
                   scope="Core and component processes, no UI", ui_budget_300_mib="not_measured",
                    history_trace=os.getenv("PROTEUS_HISTORY_TRACE") == "1", status="incomplete", cases={})

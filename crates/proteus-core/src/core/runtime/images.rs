@@ -1,4 +1,7 @@
-use std::{io::Write, path::PathBuf};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use crate::domain::{ImageRef, MAX_IMAGE_BYTES, MAX_INPUT_IMAGES, UserMessageInput};
 use crate::model_standard::{CanonicalMessage, ContentPart, MessageRole};
@@ -70,12 +73,7 @@ impl ImageStore {
             let id = crate::digest_hex::sha256(&image.bytes);
             let path = self.root.join(&id);
             if !path.exists() {
-                let temporary = self.root.join(format!(".{id}-{}", uuid::Uuid::new_v4()));
-                let mut file = std::fs::File::create(&temporary)?;
-                file.write_all(&image.bytes)?;
-                file.sync_all()?;
-                std::fs::rename(temporary, &path)?;
-                std::fs::File::open(&self.root)?.sync_all()?;
+                write_image_file(&self.root, &path, &id, &image.bytes)?;
             }
             let path = std::fs::canonicalize(path)?;
             parts.push(image_part(id, path, image.name, image.mime_type));
@@ -102,6 +100,24 @@ impl ImageStore {
         );
         Ok(std::fs::read(self.root.join(id))?)
     }
+}
+
+fn write_image_file(root: &Path, target: &Path, id: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let mut builder = tempfile::Builder::new();
+    // Preserve the previous File::create permissions, including the umask.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let prefix = format!(".{id}-");
+    let mut temporary = builder.prefix(&prefix).tempfile_in(root)?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    // Drop the tempfile part of PersistError immediately on a failed rename,
+    // not when the caller eventually frees its reported error.
+    temporary.persist(target).map_err(|error| error.error)?;
+    std::fs::File::open(root)?.sync_all()
 }
 
 // Filesystem and SessionStore admission have distinct durability policies,
@@ -144,5 +160,44 @@ impl super::AgentRuntime {
         self.run_input_completion(input, cancellation)
             .await?
             .into_result()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn image_publish_keeps_regular_create_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let expected = root.path().join("regular");
+        std::fs::File::create(&expected).unwrap();
+        let image = root.path().join("image");
+        write_image_file(root.path(), &image, "image", b"complete").unwrap();
+        let mode = |path| std::fs::metadata(path).unwrap().permissions().mode();
+        assert_eq!(mode(&image), mode(&expected));
+    }
+
+    #[test]
+    fn failed_publish_removes_uncommitted_image_but_preserves_existing_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("image");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("existing"), b"keep").unwrap();
+        let error = write_image_file(root.path(), &target, "image", b"uncommitted image bytes")
+            .unwrap_err();
+        // Keep the error alive while inspecting the directory.
+        assert_eq!(
+            std::fs::read_dir(root.path()).unwrap().count(),
+            1,
+            "{error}"
+        );
+        assert_eq!(std::fs::read(target.join("existing")).unwrap(), b"keep");
+        let next = root.path().join("next");
+        write_image_file(root.path(), &next, "next", b"complete").unwrap();
+        assert_eq!(std::fs::read(next).unwrap(), b"complete");
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
     }
 }

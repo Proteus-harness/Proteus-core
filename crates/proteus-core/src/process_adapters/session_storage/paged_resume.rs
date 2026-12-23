@@ -5,6 +5,8 @@ use super::{
     ProcessInvocationFailure, SessionStorageFailure, storage_failure,
 };
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(unix)]
+use proteus_contracts::contracts::session_storage::resume_prefix::{LocalPrefix, PrefixReceipt};
 use proteus_contracts::{
     contracts::{
         SESSION_STORAGE_MAX_PAGE_RECORDS, SESSION_STORAGE_MAX_RECORD_BYTES,
@@ -30,11 +32,15 @@ struct Receipt {
     offset: usize,
     total: usize,
     done: bool,
+    #[cfg(unix)]
+    prefix: Option<PrefixReceipt>,
 }
 
 pub(super) struct Resume<'a> {
     request: &'a Request,
     wire: Value,
+    #[cfg(unix)]
+    pub(super) candidate: Option<LocalPrefix>,
     remaining: usize,
     total: usize,
     state: Option<Box<StorageResumeState>>,
@@ -62,6 +68,8 @@ impl<'a> Resume<'a> {
         Self {
             request,
             wire,
+            #[cfg(unix)]
+            candidate: None,
             remaining: MAX_BYTES,
             total: 0,
             state: None,
@@ -79,6 +87,10 @@ impl<'a> Resume<'a> {
             "revision": history.map(|h| h.revision),
             "remaining_bytes": self.remaining,
         });
+        #[cfg(unix)]
+        if let Some(prefix) = &self.candidate {
+            params["resume_page"]["prefix"] = json!(prefix.receipt());
+        }
         params
     }
 
@@ -136,6 +148,28 @@ impl<'a> Resume<'a> {
             matches!(self.request, Request::Resume { lease } if *lease == receipt.lease),
             "resume page belongs to another writer lease"
         );
+        // The worker has checked the exact candidate against the leased
+        // history. Only the first page can confirm a prefix. A miss is an
+        // ordinary page zero, not a second invocation or a new boundary.
+        #[cfg(unix)]
+        let count = if let Some(received) = receipt.prefix {
+            ensure!(
+                self.state.is_none()
+                    && self
+                        .candidate
+                        .as_ref()
+                        .is_some_and(|p| p.receipt() == received),
+                "unmatched resume prefix"
+            );
+            self.remaining = self
+                .remaining
+                .checked_sub(received.bytes)
+                .filter(|&left| left >= bytes)
+                .context("resume exceeded total byte budget")?;
+            count + received.rows
+        } else {
+            count
+        };
         let offset = self
             .state
             .as_ref()
@@ -161,6 +195,16 @@ impl<'a> Resume<'a> {
         let mut value = reply.map_err(|error| self.failure(error))?;
         let receipt = self.check_page(&mut value)?;
         let reply: Response = serde_json::from_value(value)?;
+        #[cfg(unix)]
+        let reply = match (self.candidate.take(), receipt.prefix, reply) {
+            (Some(local), Some(_), Response::Resumed { mut state }) => {
+                let mut rows = local.into_messages();
+                rows.append(&mut state.conversation.messages);
+                state.conversation.messages = rows;
+                Response::Resumed { state }
+            }
+            (_, _, reply) => reply,
+        };
         if self.state.is_none() {
             self.request.validate_response(&reply)?;
         }

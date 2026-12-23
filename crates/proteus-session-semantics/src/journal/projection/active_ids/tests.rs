@@ -53,7 +53,7 @@ fn captured_id_collision_discards_partial_index_and_preserves_order() {
     for candidate in [row("fresh"), same_part, both] {
         for aliased in [false, true] {
             let mut state = initial.clone();
-            // Force the private-index path unless testing the aliased fallback.
+            // Force the private-index path unless testing a shared accepted index.
             if !aliased {
                 Arc::make_mut(state.active_ids.as_mut().unwrap());
             }
@@ -232,4 +232,74 @@ fn branches_and_replacement_follow_active_membership_not_all_known_parts() {
             .to_string(),
         expected
     );
+}
+
+#[test]
+fn unchanged_checkpoint_keeps_shared_indexes_but_still_checks_a_restored_prefix() {
+    let mut state = JournalValidationState::default();
+    let rows: Vec<_> = (0..2048).map(|_| row("old")).collect();
+    apply(&mut state, HistoryMutationKind::Append, rows).unwrap();
+    let parent = state.clone();
+    state.retain_prefix_ids(state.history.len());
+    state.extend_history(std::iter::empty());
+    state.check_active_ids(Some(0)).unwrap();
+    assert!(Arc::ptr_eq(&state.history, &parent.history));
+    assert!(Arc::ptr_eq(
+        state.active_ids.as_ref().unwrap(),
+        parent.active_ids.as_ref().unwrap()
+    ));
+    apply(&mut state, HistoryMutationKind::Append, vec![row("new")]).unwrap();
+    assert_eq!(state.history.len(), 2049);
+    assert_eq!(parent.history.len(), 2048);
+    assert!(state.history.capacity() < 3072);
+    assert_eq!(parent.active_ids.as_ref().unwrap().messages.len(), 2048);
+    let duplicate = state.history[0].clone();
+    state.active_ids = None;
+    state.extend_history(std::iter::once(duplicate));
+    assert!(state.check_active_ids(Some(0)).is_err());
+    assert!(state.active_ids.is_none());
+}
+
+#[test]
+fn wide_candidate_keeps_accepted_index_unchanged_and_rejects_collisions() {
+    let mut accepted = JournalValidationState::default();
+    let rows: Vec<_> = (0..2048).map(|i| row(&format!("message {i}"))).collect();
+    apply(&mut accepted, HistoryMutationKind::Append, rows).unwrap();
+    let before = accepted.active_ids.as_ref().unwrap();
+    assert!(matches!(&before.messages, super::ActiveSet::Wide(_)));
+    assert!(matches!(&before.parts, super::ActiveSet::Wide(_)));
+    let mut candidate = accepted.clone();
+    let index = candidate.history.len();
+    Arc::make_mut(&mut candidate.history).push(row("fresh capture"));
+    candidate.check_captured_active_ids(index).unwrap();
+    assert_eq!(before.messages.len(), index);
+    assert_eq!(before.parts.len(), index);
+    let updated = candidate.active_ids.as_ref().unwrap();
+    assert_eq!(updated.messages.len(), index + 1);
+    assert_eq!(updated.parts.len(), index + 1);
+    let (super::ActiveSet::Wide(before_messages), super::ActiveSet::Wide(updated_messages)) =
+        (&before.messages, &updated.messages)
+    else {
+        unreachable!("wide accepted and candidate index");
+    };
+    assert_eq!(
+        before_messages
+            .shards
+            .iter()
+            .zip(&updated_messages.shards)
+            .filter(|(left, right)| !Arc::ptr_eq(left, right))
+            .count(),
+        1
+    );
+
+    let mut collision = row("reused part");
+    collision.parts[0].part_id = accepted.history[5].parts[0].part_id;
+    Arc::make_mut(&mut candidate.history).push(collision);
+    let err = candidate.check_captured_active_ids(index + 1).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        full_check(candidate.history()).unwrap_err().to_string()
+    );
+    assert!(candidate.active_ids.is_none());
+    assert_eq!(before.parts.len(), index);
 }

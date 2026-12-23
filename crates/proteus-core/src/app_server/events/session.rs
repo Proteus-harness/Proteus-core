@@ -37,6 +37,19 @@ pub(super) struct SessionView {
     preview_archive: Option<Arc<CompletedTranscript>>,
 }
 
+pub(in crate::app_server) struct SettledPreview {
+    ticket: Weak<CompletedTranscript>,
+    _retired_history: Result<CompletedTranscript, Arc<CompletedTranscript>>,
+    _retired_archive: Option<Arc<CompletedTranscript>>,
+    _clipped_rows: Vec<AppTranscriptMessage>,
+}
+
+impl SettledPreview {
+    pub(in crate::app_server) fn into_ticket(self) -> Weak<CompletedTranscript> {
+        self.ticket
+    }
+}
+
 pub(in crate::app_server) struct TranscriptParts {
     pub history: Arc<CompletedTranscript>,
     progress: Vec<AppTranscriptMessage>,
@@ -65,6 +78,24 @@ impl TranscriptParts {
         rows.extend_from_slice(archived_tail);
         rows.extend(live_tail);
         rows
+    }
+}
+
+// Keep any evicted rows alive until the caller releases the view lock.
+fn append_previous_preview_rows(
+    old: &mut Result<CompletedTranscript, Arc<CompletedTranscript>>,
+    keep: usize,
+    next: &mut Vec<AppTranscriptMessage>,
+) {
+    match old {
+        Ok(previous) => {
+            let start = previous.messages.len() - keep;
+            next.extend(previous.messages.drain(start..));
+        }
+        Err(previous) => {
+            let start = previous.messages.len() - keep;
+            next.extend_from_slice(&previous.messages[start..]);
+        }
     }
 }
 
@@ -108,11 +139,27 @@ impl TranscriptSummaryParts {
     }
 }
 
+pub(super) type RetiredTranscript = (
+    Result<Arc<CompletedTranscript>, Arc<String>>,
+    Option<Arc<CompletedTranscript>>,
+);
+
 impl SessionView {
-    pub(super) fn install_followup_prefix(&mut self, history: CompletedTranscript) {
-        self.history = Ok(Arc::new(history));
-        self.preview_archive = None;
+    fn replace_history(
+        &mut self,
+        history: Result<Arc<CompletedTranscript>, Arc<String>>,
+    ) -> RetiredTranscript {
+        let previous = std::mem::replace(&mut self.history, history);
+        let archive = self.preview_archive.take();
         self.settled_preview_rows = 0;
+        (previous, archive)
+    }
+
+    pub(super) fn install_followup_prefix(
+        &mut self,
+        history: CompletedTranscript,
+    ) -> RetiredTranscript {
+        self.replace_history(Ok(Arc::new(history)))
     }
 
     fn is_idle_window(&self, expected: &Weak<CompletedTranscript>) -> bool {
@@ -424,23 +471,24 @@ impl AppEventPublisher {
 
     /// Keep the visible turn when the archive is still being reconstructed.
     /// This local window has no cursor and never authorizes a historical read.
-    pub(in crate::app_server) fn settle_preview(&self) -> Option<Weak<CompletedTranscript>> {
+    pub(in crate::app_server) fn settle_preview(&self) -> Option<SettledPreview> {
         let mut guard = self.lock_view();
         let view = &mut *guard;
         view.progress.turn_identity()?;
-        let previous = view.history.as_ref().ok()?;
-        // A confirmed page can still serve scrollback while we display the
-        // local suffix. Never attach its cursor to a clipped, gapped window.
-        if !previous.provisional && previous.cursor.is_some() {
-            view.preview_archive = Some(Arc::clone(previous));
-        }
+        let previous = view.history.as_mut().ok()?;
         let prior_rows = view.settled_preview_rows;
-        let rows = view.progress.take_completed_rows();
+        let mut rows = view.progress.take_completed_rows();
         view.settled_preview_rows = view.settled_preview_rows.saturating_add(rows.len());
         const WINDOW: usize = proteus_contracts::app_protocol::HISTORY_PAGE_ROWS;
-        if view.settled_preview_rows > WINDOW {
-            view.preview_archive = None;
-        }
+        // A confirmed page can still serve scrollback while we display the
+        // local suffix. Never attach its cursor to a clipped, gapped window.
+        let retired_archive = if view.settled_preview_rows > WINDOW {
+            view.preview_archive.take()
+        } else if !previous.provisional && previous.cursor.is_some() {
+            view.preview_archive.replace(Arc::clone(previous))
+        } else {
+            None
+        };
         // Take only rows that survive the same window trim. An evicted row
         // can contain a large response and never needs its text cloned.
         let live = rows.len().min(WINDOW);
@@ -452,21 +500,30 @@ impl AppEventPublisher {
             previous.messages.len()
         };
         let prior = available.min(WINDOW - live);
-        let mut messages = Vec::with_capacity(prior + live);
-        messages.extend_from_slice(&previous.messages[previous.messages.len() - prior..]);
+        let mut retired = Arc::try_unwrap(std::mem::replace(
+            previous,
+            Arc::new(CompletedTranscript {
+                messages: Vec::with_capacity(prior + live),
+                provisional: true,
+                ..Default::default()
+            }),
+        ));
+        let messages = &mut Arc::get_mut(previous)
+            .expect("unpublished preview")
+            .messages;
+        // A pinned archive or concurrent snapshot must keep the previous
+        // rows. A weak refresh ticket alone does not own their payloads.
+        append_previous_preview_rows(&mut retired, prior, messages);
         let skip = rows.len() - live;
-        messages.extend(rows.into_iter().skip(skip));
-        let history = Arc::new(CompletedTranscript {
-            messages,
-            provisional: true,
-            ..Default::default()
-        });
-        let ticket = Arc::downgrade(&history);
+        messages.extend(rows.drain(skip..));
+        let ticket = Arc::downgrade(previous);
         view.seq = view.seq.checked_add(1).expect("session sequence");
-        let old = std::mem::replace(&mut view.history, Ok(history));
-        drop(guard);
-        drop(old);
-        Some(ticket)
+        Some(SettledPreview {
+            ticket,
+            _retired_history: retired,
+            _retired_archive: retired_archive,
+            _clipped_rows: rows,
+        })
     }
 
     pub(in crate::app_server) fn finish_run_progress(&self, history: Result<CompletedTranscript>) {
@@ -500,12 +557,9 @@ fn replace_history_and_unlock(
     let history = history
         .map(Arc::new)
         .map_err(|error| Arc::new(format!("{error:#}")));
-    let previous = std::mem::replace(&mut view.history, history);
-    let archive = view.preview_archive.take();
-    view.settled_preview_rows = 0;
+    let retired = view.replace_history(history);
     drop(view);
-    drop(archive);
-    drop(previous);
+    drop(retired);
 }
 
 /// Bound after runtime assembly, before start_session/admission. No intermediate
@@ -575,5 +629,135 @@ impl EventSink for RuntimeEventSink {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod preview_reuse_tests {
+    use super::*;
+    use crate::app_server::transcript::message_row;
+
+    #[test]
+    fn preview_moves_retained_payloads_without_owning_old_weak_tickets() {
+        let first = message_row("assistant", "evicted".repeat(1_024), None);
+        let last = message_row("assistant", "retained".repeat(1_024), None);
+        let address = last.text.as_ptr();
+        let old = Arc::new(CompletedTranscript::from(vec![first, last]));
+        let ticket = Arc::downgrade(&old);
+        let mut retired = Arc::try_unwrap(old);
+        let mut next = Vec::new();
+        append_previous_preview_rows(&mut retired, 1, &mut next);
+        assert!(ticket.upgrade().is_none());
+        assert_eq!(next[0].text.as_ptr(), address);
+        assert_eq!(
+            retired.ok().unwrap().messages[0].text,
+            "evicted".repeat(1_024)
+        );
+    }
+
+    #[test]
+    fn preview_retains_clipped_rows_and_archive_until_run_unlock() {
+        use crate::domain::{Event, EventContext, new_session_id, new_thread_id, new_turn_id};
+
+        let session_id = new_session_id();
+        let thread_id = new_thread_id();
+        let turn_id = new_turn_id();
+        let publisher = AppEventPublisher::new(4, session_id, None);
+        let archive = {
+            let mut view = publisher.lock_view();
+            view.history = Ok(Arc::new(CompletedTranscript {
+                provisional: true,
+                ..Default::default()
+            }));
+            let archive = Arc::new(CompletedTranscript::from(vec![message_row(
+                "assistant",
+                "archive".repeat(1_024),
+                None,
+            )]));
+            let ticket = Arc::downgrade(&archive);
+            view.preview_archive = Some(archive);
+            let context = || EventContext::new(session_id, thread_id, Some(turn_id));
+            view.progress.apply(&EventEnvelope::new(
+                context(),
+                1,
+                Event::TurnStarted {
+                    session_id,
+                    thread_id,
+                    turn_id,
+                },
+            ));
+            for i in 0..=proteus_contracts::app_protocol::HISTORY_PAGE_ROWS as u128 {
+                view.progress.apply(&EventEnvelope::new(
+                    context(),
+                    i as u64 + 2,
+                    Event::AssistantMessageCompleted {
+                        message_id: uuid::Uuid::from_u128(i + 1),
+                        phase: None,
+                        text: format!("live row {i}"),
+                    },
+                ));
+            }
+            ticket
+        };
+
+        let retired = publisher.settle_preview().unwrap();
+        assert_eq!(retired._clipped_rows.len(), 1);
+        assert_eq!(retired._clipped_rows[0].text, "live row 0");
+        assert_eq!(archive.strong_count(), 1);
+        let ticket = retired.into_ticket();
+        assert_eq!(archive.strong_count(), 0);
+        let current = ticket.upgrade().unwrap();
+        assert_eq!(
+            current.messages.len(),
+            proteus_contracts::app_protocol::HISTORY_PAGE_ROWS
+        );
+        assert_eq!(current.messages[0].text, "live row 1");
+        assert!(publisher.lock_view().preview_archive.is_none());
+    }
+
+    #[test]
+    fn preview_leaves_pinned_rows_intact_for_a_concurrent_reader() {
+        let row = message_row("assistant", "archived".repeat(1_024), None);
+        let old = Arc::new(CompletedTranscript::from(vec![row]));
+        let reader = Arc::clone(&old);
+        let mut retired = Arc::try_unwrap(old);
+        let mut next = Vec::new();
+        append_previous_preview_rows(&mut retired, 1, &mut next);
+        assert_eq!(next[0].text, reader.messages[0].text);
+        assert_ne!(next[0].text.as_ptr(), reader.messages[0].text.as_ptr());
+    }
+}
+
+#[cfg(test)]
+mod followup_prefix_tests {
+    use super::*;
+
+    #[test]
+    fn replacing_followup_prefix_defers_retirement_while_installing_new_state() {
+        let id = crate::domain::new_session_id();
+        let publisher = AppEventPublisher::new(4, id, None);
+        let (retired, old, archive) = {
+            let mut view = publisher.lock_view();
+            let old = view.history_identity().unwrap();
+            let prior_archive = Arc::new(CompletedTranscript::default());
+            let archive = Arc::downgrade(&prior_archive);
+            view.preview_archive = Some(prior_archive);
+            view.settled_preview_rows = 2;
+            let next = CompletedTranscript {
+                provisional: true,
+                ..Default::default()
+            };
+            let retired = view.install_followup_prefix(next);
+            assert!(view.history.as_ref().unwrap().provisional);
+            assert!(view.preview_archive.is_none());
+            assert_eq!(view.settled_preview_rows, 0);
+            assert_ne!(view.history_identity().unwrap().as_ptr(), old.as_ptr());
+            assert_eq!(old.strong_count(), 1);
+            assert_eq!(archive.strong_count(), 1);
+            (retired, old, archive)
+        };
+        drop(retired);
+        assert_eq!(old.strong_count(), 0);
+        assert_eq!(archive.strong_count(), 0);
     }
 }

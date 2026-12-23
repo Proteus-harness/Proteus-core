@@ -272,17 +272,18 @@ async fn timed_approval_drops_projection_on_settlement(approve: bool) {
     );
 
     let (responder, reply) = oneshot::channel();
-    input.send(PendingApproval {
-        request: ApprovalRequest::new(
-            ToolCall::new(new_call_id(), "write_file", serde_json::json!({})),
-            PathBuf::from("."),
-            "test approval",
-            None,
-        ),
-        responder,
-    })
-    .await
-    .unwrap();
+    input
+        .send(PendingApproval {
+            request: ApprovalRequest::new(
+                ToolCall::new(new_call_id(), "write_file", serde_json::json!({})),
+                PathBuf::from("."),
+                "test approval",
+                None,
+            ),
+            responder,
+        })
+        .await
+        .unwrap();
     let AppServerEvent::ApprovalRequested { request } =
         tokio::time::timeout(Duration::from_secs(1), stream.recv())
             .await
@@ -1170,3 +1171,48 @@ async fn app_server_remember_uses_a_process_tool_without_a_turn() {
 
 mod context_resume;
 mod startup;
+
+#[tokio::test]
+async fn nonempty_resident_transcript_projects_off_the_async_worker() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    let mut config = crate::test_model::config();
+    crate::test_support::select_test_modules(&mut config, "coding.plan_execute_review");
+    let handle = AgentAppServer::launch_with_module_catalog(
+        config,
+        cwd.path().to_path_buf(),
+        None,
+        test_catalog(),
+    )
+    .await
+    .expect("app server");
+    let async_thread = std::thread::current().id();
+    let empty_thread = handle
+        .project_transcript(
+            |parts| {
+                assert!(parts.rows().next().is_none());
+                std::thread::current().id()
+            },
+            |_, _, _| unreachable!("fresh chat is resident"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_thread, async_thread);
+
+    let payload = "abc".repeat(512 * 1024);
+    handle
+        .events
+        .finish_progress(Ok(read_model::CompletedTranscript::from(vec![
+            transcript::message_row("assistant", payload.clone(), None),
+        ])));
+    let (worker, rows) = handle
+        .project_transcript(
+            |parts| (std::thread::current().id(), parts.into_rows()),
+            |_, _, _| unreachable!("explicitly resident transcript"),
+        )
+        .await
+        .unwrap();
+    assert_ne!(worker, async_thread);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].text, payload);
+    handle.shutdown().await;
+}

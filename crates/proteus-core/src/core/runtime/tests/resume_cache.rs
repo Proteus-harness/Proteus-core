@@ -86,6 +86,45 @@ async fn display_resume_and_settled_turns_do_not_retain_decoded_history() {
     }
 }
 
+#[tokio::test]
+async fn canceling_idle_release_before_context_lock_preserves_resident_history() {
+    use std::{
+        future::{Future, poll_fn},
+        task::Poll,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let store = cold_store(root.path(), workspace.path()).await;
+    let runtime = AgentRuntime::builder(AppConfig::default(), workspace.path().to_owned())
+        .with_config_path(Some(&root.path().join("config.toml")))
+        .with_module_catalog(test_catalog())
+        .resume_from_session_view(store, 1, 1, new_thread_id())
+        .build()
+        .unwrap();
+    runtime.validate_cached_resume().await.unwrap();
+    let saved = runtime.history().await.unwrap();
+    assert_eq!(saved.len(), 1);
+
+    let context = runtime.session.model_context.lock().await;
+    let mut release = Box::pin(runtime.session.release_history());
+    assert!(
+        poll_fn(|cx| Poll::Ready(release.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+    assert!(runtime.session.history.try_lock().is_err());
+    drop(release);
+    drop(context);
+
+    assert!(runtime.session.history_resident.load(Ordering::SeqCst));
+    assert_eq!(runtime.history().await.unwrap(), saved);
+    // A later uninterrupted cleanup can still retire the persisted history.
+    runtime.session.release_history().await;
+    assert!(!runtime.session.history_resident.load(Ordering::SeqCst));
+    assert_eq!(runtime.history().await.unwrap(), saved);
+}
+
 type HibernateAck = (
     tokio::sync::oneshot::Sender<()>,
     tokio::sync::oneshot::Receiver<()>,

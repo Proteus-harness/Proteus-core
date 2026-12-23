@@ -11,7 +11,7 @@ fn completed_tool_releases_effect_but_keeps_lifecycle_guards() {
     state.tool_calls.insert(
         result.call_id.clone(),
         Arc::new(ToolLifecycle {
-            call: Some(call.clone()),
+            call: Some(call.clone().into()),
             owner: Some(ExecutionFactOwner {
                 execution_id,
                 thread_id: None,
@@ -46,7 +46,13 @@ fn completed_tool_releases_effect_but_keeps_lifecycle_guards() {
     assert!(state.clone().apply(&conflicting).is_err());
     state.apply(&record).unwrap();
     let lifecycle = state.tool_calls.get(&result.call_id).unwrap();
-    assert!(lifecycle.completed && lifecycle.call.as_ref().unwrap().args.is_null());
+    assert!(lifecycle.completed && lifecycle.requested().is_none());
+    let wire = serde_json::to_value(&lifecycle.call).unwrap();
+    let saved = serde_json::from_value::<ToolCall>(wire).unwrap();
+    assert_eq!(
+        saved,
+        ToolCall::new("call", "exec_command", serde_json::Value::Null)
+    );
     assert!(state.pending_tool_effects.is_empty());
     record.record_id = new_record_id();
     assert!(

@@ -7,7 +7,7 @@ use proteus_contracts::{
         AppContextHistorySummary, AppLatestToolState, AppSessionSummary, AppTranscriptCursor,
         AppTranscriptMessage, AppTranscriptPage, AppTranscriptTurns,
     },
-    contracts::{ConversationSnapshot, StorageResumeState},
+    contracts::{ConversationSnapshot, StorageResumeState, UsageSummary, UsageSummaryQuery},
     domain::{ModelRequestUsage, SessionId, SessionUsageSnapshot},
 };
 use serde::{Deserialize, Serialize};
@@ -446,23 +446,90 @@ impl RemoteSessionStore {
             .await?
     }
 
-    /// Check the journal source before loading a potentially large usage report.
-    /// A response may finish an existing exchange without changing the row count.
-    pub(crate) async fn project_usage_if_changed<T: Send + 'static>(
-        self,
-        previous: Option<String>,
-        project: impl FnOnce(&SessionUsageSnapshot, Option<String>) -> T + Send + 'static,
-    ) -> Result<Option<T>> {
-        tokio::task::spawn_blocking(move || {
-            if let Some(revision) = previous
-                && PublishingTranscript::revision_is_current(&self, &revision) == Some(true)
-            {
-                return Ok(None);
+    /// Summary polls may reuse only a projection of this exact journal source.
+    /// A response can finish an exchange without changing the request count.
+    pub(crate) fn project_usage_if_changed(
+        &self,
+        previous: Option<&str>,
+        cached: Option<&RemoteCacheSource>,
+        query: &UsageSummaryQuery,
+    ) -> Result<(RemoteCacheSource, Option<UsageSummary>)> {
+        let unchanged = |source: &RemoteCacheSource| {
+            cached == Some(source)
+                || previous.is_some_and(|tag| source.revision().as_deref() == Some(tag))
+        };
+        let compact = self.service.supports_usage_summary();
+        // A stale display probe returns actual transcript rows. During an
+        // active turn use the writer's pin directly, including for conditional
+        // reads. In idle sessions the display proof still avoids cold replay.
+        if let Some(source) = cached
+            && (!compact || !self.has_live_display_writer())
+            && source.snapshot.session == self.descriptor.session
+            && source.confirmed_display(self)
+        {
+            return Ok((source.clone(), None));
+        }
+        if compact {
+            // A display header also embeds the full ledger. Do not read it for
+            // a small summary, even if the caller has no conditional token.
+            return self.read_usage_summary_blocking(query, unchanged);
+        }
+        // A legacy backend has not agreed to the compact response shape.
+        if self.has_live_display_writer() {
+            // Avoid turning a concurrent append into a historical usage replay.
+            let (usage, source) = self.read_current_usage_blocking()?;
+            let result = (!unchanged(&source)).then(|| query.summarize(&usage.requests));
+            return Ok((source, result));
+        }
+
+        // A cold request can often use the published header without a snapshot.
+        // On a failed confirmation, don't probe the same source a second time.
+        let probe_header = self.service.supports_display_tail();
+        let header = probe_header.then(|| cache::header(self)).flatten();
+        if let Some(header) = &header
+            && cached != Some(&header.source)
+            && header.source.confirmed_display(self)
+        {
+            let source = &header.source;
+            let result = (!unchanged(source)).then(|| query.summarize(&header.usage.requests));
+            return Ok((source.clone(), result));
+        }
+
+        // Pin once, even on a stale HEAD. This idle read needs no writer lock:
+        // both the ledger and its stamp come from the same immutable prefix.
+        let snapshot = self.snapshot()?;
+        let source = RemoteCacheSource::from_cursor(snapshot.cursor());
+        if unchanged(&source) {
+            return Ok((source, None));
+        }
+        let revision = source.revision();
+        if let Some(tag) = revision.as_deref()
+            && let Some(pending) = self.publishing_transcript(Some(tag))
+        {
+            let totals = query.summarize(&pending.usage.requests);
+            return Ok((source, Some(totals)));
+        }
+        let header = if probe_header {
+            header
+        } else {
+            cache::header(self)
+        };
+        let usage = match header {
+            Some(header) if header.source == source => header.usage,
+            _ => {
+                let request = super::Request::ReadUsage {
+                    snapshot: snapshot.descriptor().clone(),
+                };
+                let response = self.request(request.clone())?;
+                request.validate_response(&response)?;
+                let super::Response::Usage { usage } = response else {
+                    anyhow::bail!("storage returned an unexpected usage response")
+                };
+                usage
             }
-            // Never stamp the result with a second, possibly newer journal tip.
-            self.with_current_usage(|usage, revision| Some(project(&usage, revision)))
-        })
-        .await?
+        };
+        drop(snapshot);
+        Ok((source, Some(query.summarize(&usage.requests))))
     }
 
     fn with_current_usage<T>(

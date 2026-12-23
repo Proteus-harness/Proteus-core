@@ -2,6 +2,7 @@
 use super::*;
 use crate::journal::HistoryCapture;
 use anyhow::ensure;
+use std::borrow::Cow;
 
 impl JournalValidationState {
     pub fn apply(&mut self, record: &JournalRecord) -> Result<()> {
@@ -27,7 +28,7 @@ impl JournalValidationState {
                     })?;
                     let lifecycle = Arc::make_mut(lifecycle);
                     if lifecycle.owner != Some(owner)
-                        || lifecycle.call.as_ref() != Some(call)
+                        || lifecycle.requested() != Some(call)
                         || lifecycle.hook_reviewed
                         || lifecycle.approval_requested
                         || lifecycle.resolved
@@ -39,7 +40,7 @@ impl JournalValidationState {
                         call, ..
                     }) = &trace.output
                     {
-                        lifecycle.call = Some(call.clone());
+                        lifecycle.call = Some(call.clone().into());
                     }
                 }
                 for messages in crate::journal::hooks::model_messages(trace) {
@@ -91,7 +92,7 @@ impl JournalValidationState {
                     HistoryMutationKind::Append => {
                         validate_history_append(mutation)?;
                         self.note_explicit_append(mutation.messages.len());
-                        Arc::make_mut(&mut self.history).extend(mutation.messages.iter().cloned());
+                        self.extend_history(mutation.messages.iter().cloned());
                         appended = Some(mutation.messages.len());
                     }
                     HistoryMutationKind::Replace => {
@@ -101,7 +102,6 @@ impl JournalValidationState {
                     HistoryMutationKind::Checkpoint
                     | HistoryMutationKind::CheckpointRebase { .. } => {
                         let owner = self.checkpoint_owner(record, &mutation.tool_results)?;
-                        let proposal;
                         let messages = match mutation.mutation {
                             HistoryMutationKind::CheckpointRebase { prefix_len } => {
                                 ensure!(
@@ -122,12 +122,12 @@ impl JournalValidationState {
                                         "checkpoint rebase prefix exceeds current history"
                                     )
                                 })?;
-                                proposal = [prefix, &mutation.messages].concat();
-                                &proposal
+                                Cow::Owned([prefix, &mutation.messages].concat())
                             }
-                            _ => &mutation.messages,
+                            _ => Cow::Borrowed(mutation.messages.as_slice()),
                         };
-                        let (capture, history) = self.capture.rebase(
+                        let explicit_len = messages.len();
+                        let (capture, history) = self.capture.rebase_proposal(
                             &self.history,
                             messages,
                             &mutation.tool_results,
@@ -146,7 +146,7 @@ impl JournalValidationState {
                         self.history = Arc::new(history);
                         self.capture_owner = Some(owner);
                         // Carried results remain implicit until the workflow drains them.
-                        self.explicit_history_prefix_len = messages.len();
+                        self.explicit_history_prefix_len = explicit_len;
                     }
                     HistoryMutationKind::CheckpointSuffix { prefix_len } => {
                         ensure!(
@@ -171,7 +171,7 @@ impl JournalValidationState {
                         )?;
                         self.capture = Arc::new(capture);
                         self.capture_owner = Some(owner);
-                        Arc::make_mut(&mut self.history).extend(added.iter().cloned());
+                        self.extend_history(added.iter().cloned());
                         self.explicit_history_prefix_len = self.history.len();
                         appended = Some(added.len());
                     }
@@ -250,7 +250,7 @@ impl JournalValidationState {
                             bail!("tool call {} was requested more than once", tool.call.id);
                         }
                         lifecycle.owner = Some(owner);
-                        lifecycle.call = Some(tool.call.clone());
+                        lifecycle.call = Some(tool.call.clone().into());
                     }
                     ToolCallRecordPhase::ApprovalRequested { .. } => {
                         if lifecycle.resolved {
@@ -259,7 +259,7 @@ impl JournalValidationState {
                                 tool.call.id
                             );
                         }
-                        let Some(requested) = lifecycle.call.as_ref() else {
+                        let Some(requested) = lifecycle.requested() else {
                             bail!(
                                 "tool call {} requested approval before it was recorded",
                                 tool.call.id
@@ -283,7 +283,7 @@ impl JournalValidationState {
                         if lifecycle.resolved {
                             bail!("tool call {} was resolved more than once", tool.call.id);
                         }
-                        let Some(requested) = lifecycle.call.as_ref() else {
+                        let Some(requested) = lifecycle.requested() else {
                             bail!(
                                 "tool call {} resolved before it was requested",
                                 tool.call.id

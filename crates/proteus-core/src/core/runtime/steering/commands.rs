@@ -37,17 +37,37 @@ impl SessionSteering {
                 "root steering queue byte budget exceeded (max {MAX_QUEUED_BYTES} bytes)"
             );
             let queued = &mut items[index];
+            use crate::model_standard::{ContentPart, PartProvenance, PartScope};
+            // A byte-identical UI save must not silently replace the content
+            // identity or allocate a second copy of an already normalized draft.
+            if queued.text.as_str() == text
+                && queued.message.parts.with_parts(|parts| {
+                    parts.split_last().is_some_and(|(last, prefix)| {
+                        last.provenance == PartProvenance::User
+                            && last.scope == PartScope::Conversation
+                            && matches!(
+                                &last.payload,
+                                ContentPart::Text { text: body } if body == text
+                            )
+                            && prefix
+                                .iter()
+                                .all(|part| !matches!(part.payload, ContentPart::Text { .. }))
+                    })
+                })
+            {
+                return Ok((active_turn_id, state.queued.len()));
+            }
             queued
                 .message
                 .parts
-                .retain(|p| !matches!(p.payload, crate::model_standard::ContentPart::Text { .. }));
+                .retain(|p| !matches!(p.payload, ContentPart::Text { .. }));
             queued
                 .message
                 .parts
                 .push(crate::model_standard::CanonicalPart::new(
-                    crate::model_standard::PartProvenance::User,
-                    crate::model_standard::PartScope::Conversation,
-                    crate::model_standard::ContentPart::Text {
+                    PartProvenance::User,
+                    PartScope::Conversation,
+                    ContentPart::Text {
                         text: text.to_owned(),
                     },
                 ));

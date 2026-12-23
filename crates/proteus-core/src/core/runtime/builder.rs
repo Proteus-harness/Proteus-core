@@ -264,7 +264,7 @@ impl AgentRuntimeBuilder {
             history,
             session_started,
         );
-        session.deferred_resume_validation = Mutex::new(resume_history);
+        session.deferred_resume_validation = Arc::new(Mutex::new(resume_history));
         if let Some((revision, count)) = resumed_view {
             session
                 .history_resident

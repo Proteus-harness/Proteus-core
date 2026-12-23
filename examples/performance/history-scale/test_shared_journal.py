@@ -1,7 +1,10 @@
 """Independent content-addressed schema-21 fixtures; never open user storage."""
 import hashlib
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -38,6 +41,23 @@ class SharedJournalTests(unittest.TestCase):
         row = inline("history_mutated", dict(self.payload, messages=descriptor), 1)
         row["message_sequence_bytes"] = self.expanded if expanded is None else expanded
         self.journal.write_bytes(encode(row) + b"\n")
+
+    def test_canonical_utf8_journal_is_readable_in_ascii_locale(self):
+        payload = {"description": "Привет 🦀"}
+        self.journal.write_bytes(encode(inline("history_mutated", payload, 1)) + b"\n")
+        run = subprocess.run(
+            [sys.executable, "-X", "utf8=0", "-c",
+             "import codecs, locale, sys; from journal import records\n"
+             "if codecs.lookup(locale.getencoding()).name != 'ascii': sys.exit(77)\n"
+             "assert next(records(sys.argv[1]))[1]['description'] == "
+             "'\\u041f\\u0440\\u0438\\u0432\\u0435\\u0442 \\U0001f980'",
+             str(self.root)],
+            cwd=Path(__file__).parent,
+            env={**os.environ, "LC_ALL": "C", "PYTHONCOERCECLOCALE": "0"},
+        )
+        if run.returncode == 77:
+            self.skipTest("the C locale does not use ASCII on this platform")
+        run.check_returncode()
 
     def test_inline_and_packed_give_identical_seed_and_packed_request(self):
         self.journal.write_bytes(encode(inline("history_mutated", self.payload, 1)) + b"\n")

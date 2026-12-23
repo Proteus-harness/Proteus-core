@@ -9,7 +9,7 @@ use crate::{
         WorkflowHistoryInterruption,
     },
     domain::MessageId,
-    model_standard::{CanonicalMessage, MessageRole},
+    model_standard::{CanonicalMessage, MessageMetadata, MessageParts, MessageRole},
 };
 use anyhow::{Result, ensure};
 use std::{
@@ -29,8 +29,17 @@ pub(super) struct IndexedHistory {
 
 struct Entry {
     index: usize,
-    reference: CanonicalMessage,
+    reference: MessageMetadata,
     original: CanonicalMessage,
+}
+
+impl Entry {
+    // The projected row differs only in its empty parts and reference metadata.
+    // Keep one envelope; compare every field, even on a reused message ID.
+    fn matches(&self, row: &CanonicalMessage) -> bool {
+        self.original
+            .matches_history_reference(row, &self.reference)
+    }
 }
 
 fn is_ref(message: &CanonicalMessage) -> bool {
@@ -49,7 +58,13 @@ impl IndexedHistory {
             plan.revision == revision,
             "history selection changed revision"
         );
-        let mut entries = Vec::new();
+        // Do not let a peer's unchecked range lengths size the allocation.
+        let count = plan
+            .hidden
+            .iter()
+            .fold(0usize, |n, r| n.saturating_add(r.len()));
+        ensure!(count <= rows.len(), "invalid projected row count");
+        let mut entries = Vec::with_capacity(count);
         let protected: HashSet<_> = interruptions
             .iter()
             .flat_map(|i| [i.turn_id, i.after_message_id])
@@ -73,9 +88,7 @@ impl IndexedHistory {
                     matches!(row.role, MessageRole::Assistant | MessageRole::Tool),
                     "history projection cannot hide user or instruction rows"
                 );
-                let mut reference = row.clone();
-                reference.parts = Default::default();
-                reference.metadata = serde_json::json!({ (HISTORY_REF_KEY):
+                let reference = serde_json::json!({ (HISTORY_REF_KEY):
                     HistoryRowIdentity::from_message(row)?.sha256 })
                 .into();
                 entries.push(Entry {
@@ -112,8 +125,12 @@ impl IndexedHistory {
                 "acknowledged history no longer matches the projected prefix"
             );
         }
+        // Empty parts are immutable under sharing; an edit detaches one row.
+        let empty = MessageParts::default();
         for entry in &self.entries {
-            rows[entry.index] = entry.reference.clone();
+            let row = &mut rows[entry.index];
+            row.parts = empty.clone();
+            row.metadata = entry.reference.clone();
         }
         Ok(())
     }
@@ -132,7 +149,7 @@ impl IndexedHistory {
             }
             found = true;
             ensure!(
-                entries.next().is_some_and(|entry| row == &entry.reference),
+                entries.next().is_some_and(|entry| entry.matches(row)),
                 "unknown or reordered history reference"
             );
         }

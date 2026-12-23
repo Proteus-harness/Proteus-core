@@ -80,10 +80,14 @@ impl UsageProjection {
                         self.pending_by_turn = None;
                     }
                 }
-                // A burst can finish before any settlement built the index.
-                // Reclaim excess buckets only after the last real reply.
-                if self.pending.is_empty() {
-                    self.pending.shrink_to(INDEX_PENDING_THRESHOLD);
+                // A single late child may keep an exchange pending long
+                // after the burst drained. Rehash only after a fourfold
+                // drop, leaving room for newly arriving exchanges.
+                let live = self.pending.len();
+                let capacity = self.pending.capacity();
+                if live == 0 || (capacity > 64 && live <= capacity / 4) {
+                    self.pending
+                        .shrink_to(INDEX_PENDING_THRESHOLD.max(live * 2));
                 }
                 request.finished_at_ms = Some(record.timestamp_ms);
                 match &model.outcome {
@@ -96,8 +100,7 @@ impl UsageProjection {
                 }
             }
             JournalEntry::TurnSettled(settled) => {
-                if self.pending_by_turn.is_none() && self.pending.len() >= INDEX_PENDING_THRESHOLD
-                {
+                if self.pending_by_turn.is_none() && self.pending.len() >= INDEX_PENDING_THRESHOLD {
                     self.pending_by_turn = Some(
                         self.pending
                             .values()
@@ -139,6 +142,11 @@ impl UsageProjection {
             by_turn.insert((request.turn_id, index));
         }
         self.requests.push(request);
+    }
+
+    /// Ordered view while the owner holds the pinned writer or snapshot.
+    pub fn requests(&self) -> &[ModelRequestUsage] {
+        &self.requests
     }
 
     /// Finalize a temporary fold without duplicating its requests. Drop any
@@ -210,7 +218,11 @@ mod tests {
         )
     }
 
-    fn usage_settlement(turn: Option<u128>, seq: u64, status: TurnSettlementStatus) -> JournalRecord {
+    fn usage_settlement(
+        turn: Option<u128>,
+        seq: u64,
+        status: TurnSettlementStatus,
+    ) -> JournalRecord {
         use proteus_contracts::storage::journal::TurnSettled;
         usage_record(
             turn,
@@ -256,6 +268,12 @@ mod tests {
             usage.apply(&completed(exchange));
         }
         assert_eq!(usage.pending.len(), 1);
+        let sparse_capacity = usage.pending.capacity();
+        eprintln!("one late exchange retains {sparse_capacity} slots from {burst_capacity}");
+        assert!(
+            sparse_capacity <= 64,
+            "one late exchange pinned the burst index"
+        );
         assert!(usage.pending_by_turn.is_none());
         usage.apply(&completed(CALLS));
         assert!(usage.pending.is_empty());
@@ -337,14 +355,19 @@ mod tests {
         let snapshot = live.into_snapshot(canceled.session_id);
         assert_eq!(snapshot, restored.into_snapshot(canceled.session_id));
         assert_eq!(snapshot.revision, 70);
-        assert!(snapshot.requests[..63]
-            .iter()
-            .all(|row| row.status == ModelUsageStatus::Unfinished));
+        assert!(
+            snapshot.requests[..63]
+                .iter()
+                .all(|row| row.status == ModelUsageStatus::Unfinished)
+        );
         assert_eq!(snapshot.requests[63].status, ModelUsageStatus::Timeout);
         assert_eq!(snapshot.requests[64].status, ModelUsageStatus::Unfinished);
         assert_eq!(snapshot.requests[65].status, ModelUsageStatus::Completed);
         assert_eq!(snapshot.requests[65].finished_at_ms, Some(169));
-        assert_eq!(snapshot.requests[65].finish_reason, Some(FinishReason::Stop));
+        assert_eq!(
+            snapshot.requests[65].finish_reason,
+            Some(FinishReason::Stop)
+        );
         assert_eq!(snapshot.requests[66].status, ModelUsageStatus::Canceled);
         assert_eq!(snapshot.requests[66].finished_at_ms, None);
     }

@@ -260,6 +260,44 @@ fn messages() -> Value {
 }
 
 #[test]
+fn short_hook_runs_keep_a_delta_base_but_ordinary_small_events_do_not() -> Result<()> {
+    let hook = ProcessComponentExportRef::new("hook", "fixture");
+    let marker = json!({"metadata":{(REF_FEATURE):{"run_v1":19200,"first":"a".repeat(64)}}});
+    let input = |row: Value, step| {
+        json!({"event":{"event":"before_model","request":{"messages":[
+            row, {"id":"stable","text":"x".repeat(8192)}, {"id":"tail","step":step}
+        ]}}})
+    };
+    for scope in [None, Some(Scope::new()?)] {
+        let mut ordinary = input(json!({"metadata":{(REF_FEATURE):"a".repeat(64)}}), 0);
+        assert!(
+            Base::send_scoped(scope, None, "h:1:0", &hook, "hook.invoke", &mut ordinary).is_none()
+        );
+        let (mut sent, mut received) = (None, None);
+        for (step, id) in ["h:1:1", "h:1:2"].into_iter().enumerate() {
+            let original = input(marker.clone(), step);
+            let mut wire = original.clone();
+            sent = Base::send_scoped(scope, sent.as_ref(), id, &hook, "hook.invoke", &mut wire);
+            assert!(sent.is_some());
+            if step == 1 {
+                assert!(serde_json::to_vec(&wire)?.len() < 1024);
+            }
+            received = Base::receive_scoped(
+                scope,
+                received.as_ref(),
+                id,
+                &hook,
+                "hook.invoke",
+                &mut wire,
+            )?;
+            assert!(received.is_some());
+            assert_eq!(wire, original);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn history_ref_hook_rewrite_is_pinned_to_the_request_across_connection_updates() -> Result<()> {
     let scope = Some(Scope::new()?);
     let hook = ProcessComponentExportRef::new("hook", "fixture");

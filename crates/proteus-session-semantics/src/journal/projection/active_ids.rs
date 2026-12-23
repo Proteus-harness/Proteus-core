@@ -4,24 +4,107 @@ mod tests;
 
 use super::*;
 use proteus_contracts::domain::MessageId;
-use std::collections::HashSet;
+use std::{
+    collections::{HashSet, hash_map::RandomState},
+    hash::{BuildHasher, Hash},
+};
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct ActiveIds {
-    messages: HashSet<MessageId>,
-    parts: HashSet<PartId>,
+    messages: ActiveSet<MessageId>,
+    parts: ActiveSet<PartId>,
+}
+
+// The writer forks a candidate for each append. Flat sets are cheap for a
+// short history but otherwise force a full reallocation on every fork.
+#[derive(Clone, Debug)]
+enum ActiveSet<T: Clone + Eq + Hash> {
+    Small(HashSet<T>),
+    Wide(ShardedSet<T>),
+}
+
+// Keep the ordinary HashSet representation: persistent trie nodes cost
+// significantly more per UUID. A fork copies only the touched shard.
+#[derive(Clone, Debug)]
+struct ShardedSet<T: Clone + Eq + Hash> {
+    routing: RandomState,
+    shards: Box<[Arc<HashSet<T>>]>,
+}
+
+impl<T: Clone + Eq + Hash> ShardedSet<T> {
+    fn new(ids: HashSet<T>) -> Self {
+        const SHARDS: usize = 64;
+        let routing = RandomState::new();
+        let mut shards: [HashSet<T>; SHARDS] = std::array::from_fn(|_| HashSet::new());
+        for id in ids {
+            let slot = routing.hash_one(&id) as usize % SHARDS;
+            shards[slot].insert(id);
+        }
+        Self {
+            routing,
+            shards: shards.into_iter().map(Arc::new).collect(),
+        }
+    }
+
+    fn shard(&mut self, id: &T) -> &mut HashSet<T> {
+        let slot = self.routing.hash_one(id) as usize % self.shards.len();
+        Arc::make_mut(&mut self.shards[slot])
+    }
+}
+
+impl<T: Clone + Eq + Hash> Default for ActiveSet<T> {
+    fn default() -> Self {
+        Self::Small(HashSet::new())
+    }
+}
+
+impl<T: Clone + Eq + Hash> ActiveSet<T> {
+    fn insert(&mut self, id: T) -> bool {
+        const WIDE: usize = 1_024;
+        match self {
+            Self::Small(ids) => {
+                let inserted = ids.insert(id);
+                if inserted && ids.len() == WIDE {
+                    *self = Self::Wide(ShardedSet::new(std::mem::take(ids)));
+                }
+                inserted
+            }
+            Self::Wide(ids) => ids.shard(&id).insert(id),
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        match self {
+            Self::Small(ids) => ids.len(),
+            Self::Wide(ids) => ids.shards.iter().map(|set| set.len()).sum(),
+        }
+    }
+
+    fn remove(&mut self, id: &T) {
+        match self {
+            Self::Small(ids) => {
+                ids.remove(id);
+            }
+            Self::Wide(ids) => {
+                ids.shard(id).remove(id);
+            }
+        }
+    }
 }
 
 impl JournalValidationState {
     pub(super) fn check_captured_active_ids(&mut self, index: usize) -> Result<()> {
-        // An aliased index must not be mutated or copied for this fast path.
+        // A fork may share the accepted index. Copy only the paths changed
+        // by this insertion, and leave the previously accepted owner intact.
         if let Some(message) = self.history.get(index)
             && let [part] = message.parts.as_slice()
-            && let Some(ids) = self.active_ids.as_mut().and_then(Arc::get_mut)
-            && ids.messages.insert(message.id)
-            && ids.parts.insert(part.part_id)
+            && let Some(ids) = self.active_ids.as_mut()
         {
-            return Ok(());
+            let ids = Arc::make_mut(ids);
+            if ids.messages.insert(message.id) && ids.parts.insert(part.part_id) {
+                return Ok(());
+            }
         }
         // Rebuild without using the old index, including a partial insertion
         // above. This reports the first collision in history order.
@@ -49,7 +132,9 @@ impl JournalValidationState {
     // only the old suffix; check_active_ids will validate its replacement in
     // order, or rebuild the whole index if none was available after restore.
     pub(super) fn retain_prefix_ids(&mut self, prefix_len: usize) {
-        if let Some(ids) = &mut self.active_ids {
+        if prefix_len < self.history.len()
+            && let Some(ids) = &mut self.active_ids
+        {
             let ids = Arc::make_mut(ids);
             for message in &self.history[prefix_len..] {
                 ids.messages.remove(&message.id);
@@ -79,9 +164,13 @@ impl JournalValidationState {
         rows: &[CanonicalMessage],
     ) -> Result<()> {
         let mut ids = previous.unwrap_or_default();
-        let writable = Arc::make_mut(&mut ids);
-        writable.extend(prefix)?;
-        writable.extend(rows)?;
+        // An unchanged checkpoint often shares both sets with its parent.
+        // Missing indexes still pass through the full-prefix rebuild above.
+        if !prefix.is_empty() || !rows.is_empty() {
+            let writable = Arc::make_mut(&mut ids);
+            writable.extend(prefix)?;
+            writable.extend(rows)?;
+        }
         *destination = Some(ids);
         Ok(())
     }

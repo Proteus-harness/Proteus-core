@@ -196,8 +196,10 @@ try {
         await initialize(request);
       } else invoke(request);
     } catch (failure) {
-      if (typeof request?.id === "string") error(request.id, -32602, String(failure.message ?? failure));
-      else console.error(failure);
+      if (typeof request?.id === "string") {
+        const message = failure?.message ?? failure ?? "hook worker request failed without a reason";
+        error(request.id, -32602, String(message));
+      } else console.error(failure);
       if (!ready || typeof request?.id !== "string") {
         process.exitCode = 1;
         break;

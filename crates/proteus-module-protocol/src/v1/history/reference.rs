@@ -19,6 +19,8 @@ use serde_json::{Value, json};
 
 use super::{chunks::MAX_BATCH_BYTES, spool, weight};
 
+mod packed;
+
 pub const REF_FEATURE: &str = "proteus/history_ref_v1";
 const INLINE_BYTES: usize = 512 * 1024;
 // Bound index and span overhead independently of body size. Outliers use
@@ -58,7 +60,44 @@ impl Scope {
     }
 }
 
-fn sized(hash: &mut Hash, bytes: &[u8]) {
+// A row contains many one-byte tags, lengths and short keys. Feed the
+// exact v1 byte stream to SHA-256 in batches, without staging large strings.
+struct BufferedHash {
+    hash: Hash,
+    pending: [u8; 512],
+    used: usize,
+}
+
+impl BufferedHash {
+    fn new() -> Self {
+        Self {
+            hash: Hash::new(&SHA256),
+            pending: [0; 512],
+            used: 0,
+        }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        if bytes.len() > self.pending.len() - self.used {
+            self.hash.update(&self.pending[..self.used]);
+            self.used = 0;
+            if bytes.len() >= self.pending.len() {
+                self.hash.update(bytes);
+                return;
+            }
+        }
+        let end = self.used + bytes.len();
+        self.pending[self.used..end].copy_from_slice(bytes);
+        self.used = end;
+    }
+
+    fn finish(mut self) -> ring::digest::Digest {
+        self.hash.update(&self.pending[..self.used]);
+        self.hash.finish()
+    }
+}
+
+fn sized(hash: &mut BufferedHash, bytes: &[u8]) {
     hash.update(&(bytes.len() as u64).to_le_bytes());
     hash.update(bytes);
 }
@@ -66,7 +105,7 @@ fn sized(hash: &mut Hash, bytes: &[u8]) {
 // The two processes may use different serde_json map implementations. Hash
 // length-delimited, type-tagged values in key order, without encoding strings.
 fn digest(row: &Value) -> Digest {
-    fn visit(hash: &mut Hash, value: &Value) {
+    fn visit(hash: &mut BufferedHash, value: &Value) {
         match value {
             Value::Null => hash.update(b"n"),
             Value::Bool(true) => hash.update(b"t"),
@@ -89,23 +128,30 @@ fn digest(row: &Value) -> Digest {
             Value::Object(map) => {
                 hash.update(b"{");
                 hash.update(&(map.len() as u64).to_le_bytes());
-                let mut entries: Vec<_> = map.iter().collect();
-                entries.sort_unstable_by_key(|(key, _)| *key);
-                for (key, v) in entries {
+                // Default serde_json maps already iterate in key order. A
+                // peer built with preserve_order must produce the same bytes.
+                let mut entry = |(key, v): (&String, &Value)| {
                     sized(hash, key.as_bytes());
                     visit(hash, v);
+                };
+                if map.keys().is_sorted() {
+                    map.iter().for_each(&mut entry);
+                } else {
+                    let mut entries: Vec<_> = map.iter().collect();
+                    entries.sort_unstable_by_key(|(key, _)| *key);
+                    entries.into_iter().for_each(entry);
                 }
             }
         }
     }
-    let mut hash = Hash::new(&SHA256);
+    let mut hash = BufferedHash::new();
     visit(&mut hash, row);
     hash.finish().as_ref().try_into().unwrap()
 }
 
 fn revision(scope: Scope, export: &ProcessComponentExportRef, id: &str, rows: &[Row]) -> String {
     use std::fmt::Write;
-    let mut hash = Hash::new(&SHA256);
+    let mut hash = BufferedHash::new();
     hash.update(REF_FEATURE.as_bytes());
     hash.update(&scope.0);
     sized(&mut hash, export.slot.as_bytes());
@@ -157,6 +203,7 @@ impl Write for SegmentWriter {
 enum Body {
     IndexOnly,
     Inline(Arc<Value>),
+    Packed(Arc<packed::Packed>),
     Disk(Arc<Segment>, usize, usize),
 }
 
@@ -165,6 +212,27 @@ struct Row {
     digest: Digest,
     weight: usize,
     body: Body,
+}
+
+// A positive result implies an identical v1 digest and weight. Value's own
+// equality conflates the two floating point zeros. Different object iteration
+// order is a safe miss: the normal digest sorts keys on both sides.
+fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => {
+            x == y && (!x.is_f64() || x.as_f64().map(f64::to_bits) == y.as_f64().map(f64::to_bits))
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(a, b)| same_value(a, b))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y)
+                    .all(|((k, a), (l, b))| k == l && same_value(a, b))
+        }
+        _ => a == b,
+    }
 }
 
 impl Row {
@@ -176,9 +244,29 @@ impl Row {
         }
     }
 
+    fn outgoing(value: &Value, old: Option<&Self>) -> Self {
+        if let Some(old) = old
+            && match &old.body {
+                Body::Inline(saved) => same_value(value, saved),
+                Body::Packed(data) => data.matches(value),
+                Body::IndexOnly | Body::Disk(..) => false,
+            }
+        {
+            // Matching still picks the first eligible occurrence, which can
+            // differ from the row at this position after edits or duplicates.
+            return Self {
+                digest: old.digest,
+                weight: old.weight,
+                body: Body::IndexOnly,
+            };
+        }
+        Self::new(value)
+    }
+
     fn load(&self, scratch: &mut Vec<u8>) -> Result<Value> {
         match &self.body {
             Body::Inline(value) => Ok(value.as_ref().clone()),
+            Body::Packed(data) => Ok(data.load()?),
             Body::Disk(segment, offset, len) => {
                 let mut cursor = segment
                     .reader
@@ -203,7 +291,10 @@ impl Row {
 
 /// Share unchanged segments across concurrent readers. Repack from the
 /// caller's already materialized rows only to reclaim dead space or file slots.
-fn retain(rows: &mut [Row], values: &[Value]) -> Result<()> {
+fn retain(rows: &mut [Row], values: &[Value], slot: &str) -> Result<()> {
+    if matches!(slot, "workflow" | "hook" | "model") {
+        packed::promote(rows, values);
+    }
     let mut files = HashSet::new();
     let (mut allocated, mut live, mut inline) = (0usize, 0usize, 0usize);
     for row in rows.iter() {
@@ -215,14 +306,15 @@ fn retain(rows: &mut [Row], values: &[Value]) -> Result<()> {
                 live += len;
             }
             Body::Inline(_) => inline += row.weight,
-            Body::IndexOnly => {}
+            Body::Packed(_) | Body::IndexOnly => {}
         }
     }
     if files.len() >= MAX_SEGMENTS || allocated > live * 2 + INLINE_BYTES {
         for row in rows.iter_mut() {
-            row.body = Body::IndexOnly;
+            if matches!(row.body, Body::Disk(..)) {
+                row.body = Body::IndexOnly;
+            }
         }
-        inline = 0;
     }
     let mut writer = None;
     let mut offsets = Vec::new();
@@ -284,6 +376,7 @@ impl HistoryRef {
             .iter()
             .fold((0, 0), |(ram, disk), r| match r.body {
                 Body::Inline(_) => (ram + r.weight, disk),
+                Body::Packed(ref data) => (ram + data.charge(), disk),
                 Body::Disk(_, _, len) => (ram, disk + len),
                 Body::IndexOnly => (ram, disk),
             })
@@ -337,7 +430,9 @@ impl HistoryRef {
                 continue;
             };
             while *start < cursor {
-                let Some(i) = next[*start - prefix] else { break };
+                let Some(i) = next[*start - prefix] else {
+                    break;
+                };
                 *start = i;
             }
             if *start < cursor {
@@ -366,11 +461,15 @@ impl HistoryRef {
         keep_bodies: bool,
     ) -> Result<Self> {
         let items = value.as_array().context("missing history array")?;
-        let mut rows: Vec<_> = items.iter().map(Row::new).collect();
+        let mut rows: Vec<_> = items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| Row::outgoing(item, previous.and_then(|p| p.rows.get(i))))
+            .collect();
         let spans = previous.map(|p| p.matching(&mut rows)).unwrap_or_default();
         let revision = revision(scope, export, id, &rows);
         if keep_bodies {
-            retain(&mut rows, items)?;
+            retain(&mut rows, items, &export.slot)?;
         }
         let base = previous
             .filter(|_| !spans.is_empty())
@@ -463,7 +562,7 @@ impl HistoryRef {
         }
         messages.extend(added);
         if keep_bodies {
-            retain(&mut rows, &messages)?;
+            retain(&mut rows, &messages, &export.slot)?;
         }
         *value = Value::Array(messages);
         Ok(Self {
@@ -478,25 +577,167 @@ impl HistoryRef {
 mod matching_tests {
     use super::*;
 
+    #[test]
+    fn batched_history_hash_preserves_v1_framing_and_revision() {
+        // Build the original type-tagged stream independently, including
+        // key order, numeric spellings and a string spanning a buffer edge.
+        fn field(out: &mut Vec<u8>, bytes: &[u8]) {
+            out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        for len in [0, 1, 448, 511, 512, 513, 8192] {
+            let text = "x".repeat(len);
+            let value = json!({"z": [true, false, null, -0.0, "π"], "a": text});
+            let mut bytes = vec![b'{'];
+            bytes.extend_from_slice(&2u64.to_le_bytes());
+            field(&mut bytes, b"a");
+            bytes.push(b's');
+            field(&mut bytes, text.as_bytes());
+            field(&mut bytes, b"z");
+            bytes.push(b'[');
+            bytes.extend_from_slice(&5u64.to_le_bytes());
+            bytes.extend_from_slice(b"tfn#");
+            field(&mut bytes, b"-0.0");
+            bytes.push(b's');
+            field(&mut bytes, "π".as_bytes());
+            let expected = ring::digest::digest(&SHA256, &bytes);
+            assert_eq!(digest(&value), expected.as_ref());
+            let mut changed = value.clone();
+            changed["z"][3] = json!(0.0);
+            assert_ne!(digest(&changed), digest(&value));
+
+            let export = ProcessComponentExportRef::new("hook", "test");
+            let scope = Scope([42; 16]);
+            let rows = vec![Row::new(&value); 33];
+            let mut wire = REF_FEATURE.as_bytes().to_vec();
+            wire.extend_from_slice(&scope.0);
+            for part in ["hook", "test", "invocation"] {
+                field(&mut wire, part.as_bytes());
+            }
+            wire.extend_from_slice(&33u64.to_le_bytes());
+            for _ in &rows {
+                wire.extend_from_slice(expected.as_ref());
+            }
+            let hex: String = ring::digest::digest(&SHA256, &wire)
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            assert_eq!(revision(scope, &export, "invocation", &rows), hex);
+        }
+    }
+
+    #[test]
+    fn outgoing_reuses_exact_inline_facts_but_matching_still_assigns_bodies() -> Result<()> {
+        let original = json!({"id":"a", "nested":[null, true, {"n": -0.0}], "text":"π"});
+        let mut old = [Row::new(&original)];
+        retain(&mut old, std::slice::from_ref(&original), "hook")?;
+        let [mut old] = old;
+        // A sentinel makes the fast path observable without a global hash counter.
+        old.digest = [7; 32];
+        let reused = Row::outgoing(&original.clone(), Some(&old));
+        assert_eq!(reused.digest, old.digest);
+        assert_eq!(reused.weight, weight(&original));
+        assert!(matches!(reused.body, Body::IndexOnly));
+        for n in [json!(0.0), json!(0), json!(1), json!("-0.0")] {
+            let mut changed = original.clone();
+            changed["nested"][2]["n"] = n;
+            let row = Row::outgoing(&changed, Some(&old));
+            assert_eq!(row.digest, digest(&changed));
+            assert_ne!(row.digest, digest(&original));
+            assert_eq!(row.weight, weight(&changed));
+        }
+        old.body = Body::IndexOnly;
+        assert_eq!(
+            Row::outgoing(&original, Some(&old)).digest,
+            digest(&original)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_inline_edits_duplicates_and_inserts_match_full_v1_encoding() -> Result<()> {
+        let scope = Scope([9; 16]);
+        let export = ProcessComponentExportRef::new("workflow", "test");
+        let a = json!({"id":1, "meta":[-0.0], "text":"unmodified"});
+        let b = json!({"id":2, "meta":[false], "text":"other"});
+        let mut initial = json!([a, b, a, b]);
+        let base = HistoryRef::encode(scope, None, &export, "seed", &mut initial, true)?;
+        let mut edited = a.clone();
+        edited["meta"][0] = json!(0.0);
+        let mut changed = b.clone();
+        changed["text"] = json!("Other");
+        for current in [
+            json!([edited, b, a, b]),
+            json!([a, changed, a, b]),
+            json!([b, b, a, b, a]),
+            json!([a, a, a, b]),
+            json!([true, a, b, a, b]),
+        ] {
+            let mut rows: Vec<_> = current.as_array().unwrap().iter().map(Row::new).collect();
+            let spans = base.matching(&mut rows);
+            let mut wire = current.clone();
+            let next = HistoryRef::encode(scope, Some(&base), &export, "next", &mut wire, true)?;
+            assert_eq!(next.revision, revision(scope, &export, "next", &rows));
+            assert_eq!(wire["spans"], json!(spans));
+            assert_eq!(
+                wire["added"],
+                super::super::take_added(&mut current.clone(), &spans)
+            );
+            HistoryRef::decode(scope, Some(&base), &export, "next", &mut wire, true)?;
+            assert_eq!(serde_json::to_vec(&wire)?, serde_json::to_vec(&current)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn valid_json_spool_edits_still_fail_the_row_check() -> Result<()> {
+        let value = json!({"text":"a".repeat(INLINE_BYTES + 1)});
+        let mut rows = [Row::new(&value)];
+        retain(&mut rows, &[value], "hook")?;
+        let Body::Disk(segment, _, _) = &rows[0].body else {
+            panic!()
+        };
+        {
+            let mut cursor = segment.reader.lock().unwrap();
+            let file = cursor.reader.get_mut();
+            file.seek(SeekFrom::Start(1024))?;
+            file.write_all(b"b")?;
+        }
+        let error = rows[0].load(&mut Vec::new()).unwrap_err();
+        assert!(error.to_string().contains("history spool content mismatch"));
+        Ok(())
+    }
+
     fn opaque_row(id: usize, body: Body) -> Row {
         let mut digest = [0; 32];
         digest[..std::mem::size_of::<usize>()].copy_from_slice(&id.to_le_bytes());
-        Row { digest, weight: 1, body }
+        Row {
+            digest,
+            weight: 1,
+            body,
+        }
     }
 
     fn reference(rows: Vec<Row>) -> HistoryRef {
-        HistoryRef { scope: Scope([0; 16]), revision: String::new(), rows: rows.into() }
+        HistoryRef {
+            scope: Scope([0; 16]),
+            revision: String::new(),
+            rows: rows.into(),
+        }
     }
 
     fn tiny_histories() -> Vec<Vec<usize>> {
         (0..=4_u32)
             .flat_map(|len| {
                 (0..3_usize.pow(len)).map(move |mut code| {
-                    (0..len).map(|_| {
-                        let id = code % 3;
-                        code /= 3;
-                        id
-                    }).collect()
+                    (0..len)
+                        .map(|_| {
+                            let id = code % 3;
+                            code /= 3;
+                            id
+                        })
+                        .collect()
                 })
             })
             .collect()
@@ -506,11 +747,17 @@ mod matching_tests {
     fn matching_reuses_the_same_first_eligible_occurrences_after_an_equal_prefix() {
         let histories = tiny_histories();
         for prior in &histories {
-            let bodies = prior.iter().map(|id| Arc::new(json!(id)))
+            let bodies = prior
+                .iter()
+                .map(|id| Arc::new(json!(id)))
                 .collect::<Vec<_>>();
-            let base = reference(prior.iter().zip(&bodies).map(|(&id, body)| {
-                opaque_row(id, Body::Inline(Arc::clone(body)))
-            }).collect());
+            let base = reference(
+                prior
+                    .iter()
+                    .zip(&bodies)
+                    .map(|(&id, body)| opaque_row(id, Body::Inline(Arc::clone(body))))
+                    .collect(),
+            );
             for incoming in &histories {
                 // Direct greedy interpretation independent of prefix or index.
                 let mut reused = Vec::new();
@@ -521,12 +768,17 @@ mod matching_tests {
                         reused.push((target, cursor - 1));
                     }
                 }
-                let mut rows = incoming.iter().map(|&id| opaque_row(id, Body::IndexOnly))
+                let mut rows = incoming
+                    .iter()
+                    .map(|&id| opaque_row(id, Body::IndexOnly))
                     .collect::<Vec<_>>();
                 let spans = base.matching(&mut rows);
-                let expanded = spans.iter().flat_map(|&[target, source, count]| {
-                    (0..count).map(move |offset| (target + offset, source + offset))
-                }).collect::<Vec<_>>();
+                let expanded = spans
+                    .iter()
+                    .flat_map(|&[target, source, count]| {
+                        (0..count).map(move |offset| (target + offset, source + offset))
+                    })
+                    .collect::<Vec<_>>();
                 assert_eq!(expanded, reused, "prior={prior:?}, incoming={incoming:?}");
                 for (target, row) in rows.iter().enumerate() {
                     match (reused.iter().find(|(at, _)| *at == target), &row.body) {
@@ -537,10 +789,15 @@ mod matching_tests {
                         _ => panic!("unexpected retained body at {target}"),
                     }
                 }
-                assert!(!spans.windows(2).any(|pair| {
-                    let [[at, from, n], [next_at, next_from, _]] = pair else { unreachable!() };
-                    at + n == *next_at && from + n == *next_from
-                }), "adjacent reusable rows must share one span");
+                assert!(
+                    !spans.windows(2).any(|pair| {
+                        let [[at, from, n], [next_at, next_from, _]] = pair else {
+                            unreachable!()
+                        };
+                        at + n == *next_at && from + n == *next_from
+                    }),
+                    "adjacent reusable rows must share one span"
+                );
             }
         }
     }

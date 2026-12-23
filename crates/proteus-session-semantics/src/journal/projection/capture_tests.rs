@@ -138,7 +138,9 @@ impl Fixture {
 fn completed_arguments_are_released_across_old_and_new_checkpoints() {
     let mut fixture = Fixture::new();
     let args = json!({"code": "x".repeat(64 * 1024)});
-    let call = ToolCall::new("nested", "probe", args.clone()).with_raw_arguments(args.to_string());
+    let call = ToolCall::new("nested", "probe", args.clone())
+        .with_surface(crate::domain::ToolCallSurface::Freeform)
+        .with_raw_arguments(args.to_string());
     let request = JournalEntry::ToolCallRecorded(ToolCallRecorded {
         call: call.clone(),
         phase: ToolCallRecordPhase::Requested {
@@ -167,7 +169,7 @@ fn completed_arguments_are_released_across_old_and_new_checkpoints() {
     fixture.apply(JournalEntry::ToolResultRecorded(ToolResultRecorded {
         result: ToolResult::ok(call.id.clone(), "done"),
     }));
-    assert_eq!(before.tool_calls["nested"].call.as_ref(), Some(&call));
+    assert_eq!(before.tool_calls["nested"].requested(), Some(&call));
     let current = serde_json::to_value(&fixture.state).unwrap();
     let mut legacy = current.clone();
     legacy["tool_calls"]["nested"]["call"] = json!(call);
@@ -175,8 +177,13 @@ fn completed_arguments_are_released_across_old_and_new_checkpoints() {
     assert!(serde_json::to_vec(&legacy).unwrap().len() > compact + 128 * 1024);
     for snapshot in [legacy, current] {
         let state: JournalValidationState = serde_json::from_value(snapshot).unwrap();
-        let saved = state.tool_calls["nested"].call.as_ref().unwrap();
-        assert!(saved.args.is_null() && saved.raw_arguments.is_none());
+        assert!(state.tool_calls["nested"].requested().is_none());
+        let wire = serde_json::to_value(&state.tool_calls["nested"].call).unwrap();
+        let saved = serde_json::from_value::<ToolCall>(wire).unwrap();
+        assert_eq!(
+            saved,
+            ToolCall::new("nested", "probe", serde_json::Value::Null).with_surface(call.surface)
+        );
         assert_eq!(state.history(), before.history());
         for duplicate in [request.clone(), resolve(call.clone())] {
             assert!(state.clone().apply(&fixture.record(duplicate)).is_err());
@@ -451,8 +458,11 @@ fn root_settlement_releases_its_effect_without_discarding_a_child_effect() {
     assert_eq!(before_settlement.pending_tool_effects.len(), 2);
     assert_eq!(fixture.state.pending_tool_effects.len(), 1);
     let calls = &fixture.state.tool_calls;
-    assert!(calls["first"].call.as_ref().unwrap().args.is_null());
-    assert_eq!(calls["second"].call.as_ref().unwrap().args, json!({}));
+    assert!(calls["first"].requested().is_none());
+    let saved = serde_json::to_value(&calls["first"].call).unwrap();
+    assert_eq!(saved["id"], "first");
+    assert!(saved["args"].is_null());
+    assert_eq!(calls["second"].requested().unwrap().args, json!({}));
     assert_eq!(
         JournalProjection::from_validated(vec![], fixture.state.clone()).unresolved_tool_calls,
         ["second"],
@@ -696,5 +706,40 @@ fn owned_replacement_rejects_invalid_compaction_before_active_collisions() {
             .unwrap_err();
         assert_eq!(error.to_string(), actual.to_string());
         assert_eq!(owned_seq, stock_seq);
+    }
+}
+
+#[test]
+fn restored_tool_call_map_preserves_legacy_duplicate_and_invalid_input_behavior() {
+    let mut pending = ToolLifecycle::default();
+    pending.call = Some(ToolCall::new("same", "search", json!({"query":"page"})).into());
+    let mut completed = pending.clone();
+    completed.completed = true;
+    let pending = serde_json::to_string(&pending).unwrap();
+    let completed = serde_json::to_string(&completed).unwrap();
+    for wire in [
+        format!(r#"{{"same":{pending},"same":{completed}}}"#),
+        format!(r#"{{"same":{completed},"same":{pending}}}"#),
+        format!(r#"{{"same":null,"same":{pending}}}"#),
+        "[]".to_owned(),
+    ] {
+        let old = serde_json::from_str::<IndexMap<CallId, ToolLifecycle>>(&wire).map(|calls| {
+            calls
+                .into_iter()
+                .map(|(id, mut lifecycle)| {
+                    if lifecycle.completed {
+                        lifecycle.complete();
+                    }
+                    (id, Arc::new(lifecycle))
+                })
+                .collect::<IndexMap<CallId, Arc<ToolLifecycle>>>()
+        });
+        let new = restore_tool_calls(&mut serde_json::Deserializer::from_str(&wire));
+        assert_eq!(
+            new.map(|calls| serde_json::to_value(calls).unwrap())
+                .map_err(|error| error.to_string()),
+            old.map(|calls| serde_json::to_value(calls).unwrap())
+                .map_err(|error| error.to_string())
+        );
     }
 }

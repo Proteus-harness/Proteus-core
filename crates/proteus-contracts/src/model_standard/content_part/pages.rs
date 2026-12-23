@@ -1,5 +1,5 @@
 //! Session-local backing for immutable message parts. The file is a sequence
-//! of raw UTF-8 bodies or compact JSON arrays, without delimiters. Only the
+//! of raw UTF-8 bodies or compact JSON records, without delimiters. Only the
 //! in-memory descriptor supplies the format, offset, byte count and SHA-256.
 //! No paths, lengths or offsets are ever accepted from a wire message.
 use super::{
@@ -39,10 +39,16 @@ impl HistoryPages {
             if row.parts.is_cold() {
                 continue;
             }
-            let record = if let Some(record) = row.parts.record() {
+            let (record, override_memo) = if let Some(record) = row.parts.record() {
                 // A Deref pinned a copy. Drop only this owner's reference,
                 // without touching the old record or borrowing other readers.
-                Arc::clone(record)
+                let changed = !record.memo.matches(row).map_err(io::Error::other)?;
+                let other = changed
+                    .then(|| message_hash::Memo::for_page(row))
+                    .transpose()
+                    .map_err(io::Error::other)?
+                    .map(Box::new);
+                (Arc::clone(record), other)
             } else {
                 let bytes = payload_bytes(&row.parts);
                 if bytes < MIN_PAGE_BYTES {
@@ -52,16 +58,21 @@ impl HistoryPages {
                     budget = left;
                     continue;
                 }
-                Arc::new(self.append(&row.parts, bytes)?)
+                let memo = message_hash::Memo::for_page(row).map_err(io::Error::other)?;
+                (Arc::new(self.append(&row.parts, bytes, memo)?), None)
             };
-            let memo = message_hash::Memo::for_page(row).map_err(io::Error::other)?;
             released += record.payload_bytes;
-            row.parts = MessageParts::stored(record, memo);
+            row.parts = MessageParts::stored(record, override_memo);
         }
         Ok(released)
     }
 
-    fn append(&self, parts: &MessageParts, payload_bytes: usize) -> io::Result<Record> {
+    fn append(
+        &self,
+        parts: &MessageParts,
+        payload_bytes: usize,
+        memo: message_hash::Memo,
+    ) -> io::Result<Record> {
         // Avoid allocating an escaped copy of the largest, most common rows.
         let encoded;
         let (format, bytes) = if let [part] = parts.as_slice()
@@ -84,14 +95,57 @@ impl HistoryPages {
                 ));
             }
         }
-        let mut bindings = Vec::with_capacity(parts.len());
-        parts.for_each_binding(|id, call, result| {
-            bindings.push(Binding {
-                id,
-                call: call.map(Into::into),
-                result: result.map(Into::into),
-            })
-        });
+        self.store(
+            parts,
+            payload_bytes,
+            format,
+            bytes,
+            checksum.as_ref().try_into().unwrap(),
+            memo,
+        )
+    }
+
+    // A restart prefix already contains exact canonical JSON. The compact
+    // binding index lets callers use cold parts without decoding them again.
+    // Never back a live row with a mutable, named file from the session.
+    #[cfg(unix)]
+    pub(crate) fn read_prefix_row(
+        &self,
+        bytes: &[u8],
+    ) -> anyhow::Result<(CanonicalMessage, [u8; 32])> {
+        let mut row: CanonicalMessage = serde_json::from_slice(bytes)?;
+        let (memo, checksum) = message_hash::Memo::verified(&row, bytes)?;
+        let size = payload_bytes(&row.parts);
+        if size >= MIN_PAGE_BYTES {
+            let plain = match row.parts.as_slice() {
+                [part] => raw_body(part).map(str::len),
+                _ => None,
+            };
+            let record = self.store(
+                &row.parts,
+                size,
+                Format::Canonical(plain),
+                bytes,
+                checksum,
+                memo,
+            )?;
+            row.parts = MessageParts::stored(Arc::new(record), None);
+        } else {
+            row.parts.remember_memo(memo);
+        }
+        Ok((row, checksum))
+    }
+
+    fn store(
+        &self,
+        parts: &MessageParts,
+        payload_bytes: usize,
+        format: Format,
+        bytes: &[u8],
+        checksum: [u8; 32],
+        memo: message_hash::Memo,
+    ) -> io::Result<Record> {
+        let bindings = Bindings::new(parts);
         let offset = {
             let mut slot = self.file.lock().unwrap_or_else(|e| e.into_inner());
             if slot.is_none() {
@@ -107,8 +161,13 @@ impl HistoryPages {
             offset,
             len: bytes.len(),
             payload_bytes,
-            checksum: checksum.as_ref().try_into().expect("SHA256 digest length"),
-            bindings: bindings.into_boxed_slice(),
+            checksum,
+            bindings,
+            // Derive these while the verified parts are still in memory. A
+            // detached or modified page cannot inherit the old record.
+            redaction_safe: super::history::redaction_safe(parts),
+            context_bytes: super::history::context_size(parts).0,
+            memo,
             reflexive: !matches!(&format, Format::Json(scores) if scores.iter().any(Score::is_nan)),
             format,
         })
@@ -144,11 +203,43 @@ pub(super) struct Binding {
     pub result: Option<Box<str>>,
 }
 
+// Nearly all cold rows have just one part. Keep that binding in the
+// record, without a separate allocation or a self-referential slice.
+enum Bindings {
+    One(Binding),
+    Many(Box<[Binding]>),
+}
+
+impl Bindings {
+    fn new(parts: &MessageParts) -> Self {
+        let mut one = None;
+        let mut many = Vec::new();
+        if parts.len() > 1 {
+            many.reserve_exact(parts.len());
+        }
+        parts.for_each_binding(|id, call, result| {
+            let binding = Binding {
+                id,
+                call: call.map(Into::into),
+                result: result.map(Into::into),
+            };
+            if parts.len() == 1 {
+                one = Some(binding);
+            } else {
+                many.push(binding);
+            }
+        });
+        one.map_or_else(|| Self::Many(many.into_boxed_slice()), Self::One)
+    }
+}
+
 enum Format {
     // Exactly one part. A result binding distinguishes a simple successful
     // tool output from a text part; neither has other payload fields to store.
     Utf8(PartProvenance, PartScope),
     Json(Box<[Score]>),
+    #[cfg(unix)]
+    Canonical(Option<usize>),
 }
 
 fn raw_body(part: &CanonicalPart) -> Option<&str> {
@@ -172,14 +263,29 @@ pub(super) struct Record {
     len: usize,
     payload_bytes: usize,
     checksum: [u8; 32],
-    pub bindings: Box<[Binding]>,
+    bindings: Bindings,
+    pub memo: message_hash::Memo,
     pub reflexive: bool,
+    pub redaction_safe: bool,
+    pub context_bytes: usize,
     format: Format,
 }
 
 impl Record {
+    pub(super) fn bindings(&self) -> &[Binding] {
+        match &self.bindings {
+            Bindings::One(binding) => std::slice::from_ref(binding),
+            Bindings::Many(bindings) => bindings,
+        }
+    }
+
     pub(super) fn plain_body_bytes(&self) -> Option<usize> {
-        matches!(self.format, Format::Utf8(..)).then_some(self.len)
+        match self.format {
+            Format::Utf8(..) => Some(self.len),
+            #[cfg(unix)]
+            Format::Canonical(plain) => plain,
+            Format::Json(_) => None,
+        }
     }
 
     pub(super) fn read(&self) -> io::Result<Vec<CanonicalPart>> {
@@ -200,7 +306,7 @@ impl Record {
             Format::Utf8(provenance, scope) => {
                 let text = String::from_utf8(bytes)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                let binding = &self.bindings[0];
+                let binding = &self.bindings()[0];
                 let payload = match &binding.result {
                     Some(id) => ContentPart::ToolResult {
                         result: ToolResult::ok(id.to_string(), text),
@@ -214,6 +320,10 @@ impl Record {
                     payload,
                 }])
             }
+            #[cfg(unix)]
+            Format::Canonical(_) => Ok(serde_json::from_slice::<CanonicalMessage>(&bytes)?
+                .parts
+                .into()),
             Format::Json(scores) => {
                 let mut parts: Vec<CanonicalPart> = serde_json::from_slice(&bytes)?;
                 for score in scores {

@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+mod history;
+pub use history::is_sensitive_history_key;
 mod message_hash;
 pub use message_hash::history_message_sha256;
 mod metadata;
@@ -148,6 +150,27 @@ pub enum ContentPart {
 }
 
 impl CanonicalMessage {
+    /// Match a body-free projection without allocating a second envelope.
+    /// Destructure exhaustively so a new envelope field cannot go unchecked.
+    pub fn matches_history_reference(&self, row: &Self, reference: &MessageMetadata) -> bool {
+        let Self {
+            id,
+            role,
+            phase,
+            parts,
+            name,
+            tool_call_id,
+            metadata,
+        } = row;
+        *id == self.id
+            && *role == self.role
+            && *phase == self.phase
+            && parts.is_empty()
+            && *name == self.name
+            && *tool_call_id == self.tool_call_id
+            && metadata == reference
+    }
+
     pub fn image_refs(&self) -> impl Iterator<Item = &crate::domain::ImageRef> {
         self.parts.iter().filter_map(|part| match &part.payload {
             ContentPart::Image { image } => Some(image),

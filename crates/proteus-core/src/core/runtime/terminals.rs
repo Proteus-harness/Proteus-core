@@ -91,11 +91,17 @@ impl ToolTerminalHost for TerminalRegistry {
         };
         let _admission = self.admission.lock().await;
         let candidates = {
-            let entries = self.entries.lock().await;
-            if entries.len() >= 32 {
-                entries.iter().cloned().collect::<Vec<_>>()
-            } else {
+            let mut entries = self.entries.lock().await;
+            if entries.len() < 32 {
                 Vec::new()
+            } else if let Some(index) = entries.iter().position(|entry| entry.controller.is_none())
+            {
+                // A typed expiry is already proof. Reuse the oldest known
+                // tombstone without asking unrelated workers for a status.
+                entries.remove(index);
+                Vec::new()
+            } else {
+                entries.iter().cloned().collect::<Vec<_>>()
             }
         };
         // Never evict a live process just because newer commands completed.
@@ -379,6 +385,54 @@ mod eviction_tests {
         assert!(!ids.contains(&terminal.id));
         assert!(poll().await.is_err(), "older expired ID was recycled");
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn known_expiry_does_not_wait_for_an_unrelated_terminal_worker() -> Result<()> {
+        use std::time::Duration;
+
+        struct Waiting;
+        #[async_trait]
+        impl ToolTerminalController for Waiting {
+            async fn control(&self, _: ToolTerminalAction) -> Result<ToolTerminalResponse> {
+                std::future::pending().await
+            }
+        }
+        let registry = TerminalRegistry::default();
+        let descriptor = || ToolTerminalDescriptor {
+            handle: "terminal".into(),
+            title: "test".into(),
+            tty: true,
+            columns: 80,
+            rows: 24,
+        };
+        let first = registry.publish(descriptor(), Arc::new(Waiting)).await?;
+        for _ in 0..30 {
+            registry
+                .publish(descriptor(), Arc::new(Record(false)))
+                .await?;
+        }
+        let expired = registry
+            .publish(descriptor(), Arc::new(Record(true)))
+            .await?;
+        assert_eq!(
+            registry
+                .control(expired.id, ToolTerminalAction::Stop)
+                .await?,
+            ToolTerminalResponse::Unavailable
+        );
+
+        let replacement = tokio::time::timeout(
+            Duration::from_millis(100),
+            registry.publish(descriptor(), Arc::new(Record(false))),
+        )
+        .await
+        .expect("known expiry need not probe unrelated workers")?;
+        let ids = registry.registered_terminal_ids().await.unwrap();
+        assert_eq!(ids.len(), 32);
+        assert!(ids.contains(&first.id) && ids.contains(&replacement.id));
+        assert!(!ids.contains(&expired.id));
         Ok(())
     }
 

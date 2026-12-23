@@ -583,3 +583,295 @@ async fn live_display_ownership_follows_the_writer_not_mutex_contention() {
     }
     assert!(fixture.0.lock().unwrap().steps.is_empty());
 }
+
+#[test]
+fn live_usage_summary_pins_once_without_fetching_a_stale_display_or_ledger() {
+    use crate::contracts::{UsageSummary, UsageSummaryQuery};
+
+    struct Compact {
+        pin: StorageSnapshot,
+        pending: Mutex<VecDeque<&'static str>>,
+    }
+    #[async_trait]
+    impl SessionStorage for Compact {
+        fn supports_display_tail(&self) -> bool {
+            true
+        }
+        fn supports_usage_summary(&self) -> bool {
+            true
+        }
+        async fn execute(&self, request: Request) -> Result<Response> {
+            self.execute_blocking(request)
+        }
+        fn execute_blocking(&self, request: Request) -> Result<Response> {
+            match (self.pending.lock().unwrap().pop_front(), request) {
+                (Some("open"), Request::OpenSnapshot { session })
+                    if session == self.pin.session =>
+                {
+                    Ok(Response::Snapshot {
+                        snapshot: self.pin.clone(),
+                    })
+                }
+                (Some("close"), Request::ReleaseSnapshot { snapshot }) if snapshot == self.pin => {
+                    Ok(Response::Done)
+                }
+                (Some("release"), Request::ReleaseWriter { lease })
+                    if lease.session == self.pin.session =>
+                {
+                    Ok(Response::Done)
+                }
+                _ => panic!("unexpected live summary operation"),
+            }
+        }
+        fn read_usage_summary_blocking(
+            &self,
+            snapshot: &StorageSnapshot,
+            query: &UsageSummaryQuery,
+        ) -> Result<UsageSummary> {
+            assert_eq!(snapshot, &self.pin);
+            assert_eq!(self.pending.lock().unwrap().pop_front(), Some("summary"));
+            Ok(query.summarize(&[]))
+        }
+    }
+    let session = SessionLocator {
+        session_id: Uuid::from_u128(42),
+        key: "usage-live".into(),
+    };
+    let backend = Arc::new(Compact {
+        pin: StorageSnapshot {
+            session: session.clone(),
+            snapshot_id: "current".into(),
+            revision: START,
+            content_sha256: "a".repeat(64),
+        },
+        pending: Mutex::new(["open", "summary", "close", "open", "close", "release"].into()),
+    });
+    let store = RemoteSessionStore::from_descriptor(
+        backend.clone(),
+        StorageSessionDescriptor {
+            session,
+            parent_session_id: None,
+            workspace_path: PathBuf::from("/workspace"),
+            local_path: None,
+            record_location: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        },
+    );
+    let mut old = view::RemoteCacheSource {
+        snapshot: backend.pin.clone(),
+    };
+    old.snapshot.revision.session_seq -= 1;
+    old.snapshot.content_sha256 = "b".repeat(64);
+    {
+        let mut writer = store.handles.writer.blocking_lock();
+        writer.lease = Some(StorageWriterLease {
+            session: backend.pin.session.clone(),
+            token: Uuid::from_u128(1),
+            generation: Uuid::from_u128(99),
+        });
+        writer.revision = backend.pin.revision;
+        writer.begin_live_display_capture(DisplayCapture {
+            start: old.snapshot.clone(),
+            records: DisplayRecordWriter::new().unwrap(),
+        });
+    }
+    let query = UsageSummaryQuery {
+        window: 20,
+        split: 100,
+        models: vec![],
+    };
+    let read = |source: &view::RemoteCacheSource| {
+        store
+            .project_usage_if_changed(source.revision().as_deref(), Some(source), &query)
+            .unwrap()
+    };
+    let (fresh, totals) = read(&old);
+    assert_eq!(fresh.snapshot, backend.pin);
+    assert_eq!(totals, Some(query.summarize(&[])));
+    assert_eq!(read(&fresh), (fresh, None));
+    drop(store);
+    assert!(backend.pending.lock().unwrap().is_empty());
+}
+
+#[test]
+fn shared_handles_keep_service_and_full_locator_identity() {
+    let service = || -> StorageService {
+        Arc::new(Fixture(Mutex::new(Script {
+            steps: VecDeque::new(),
+            submitted: None,
+        })))
+    };
+    let first = service();
+    let other = service();
+    let locator = SessionLocator {
+        session_id: crate::domain::new_session_id(),
+        key: "generation-a".into(),
+    };
+    let replacement = SessionLocator {
+        key: "generation-b".into(),
+        ..locator.clone()
+    };
+    let handles = shared_handles(&first, &locator);
+    assert!(Arc::ptr_eq(&handles, &shared_handles(&first, &locator)));
+    assert!(!Arc::ptr_eq(&handles, &shared_handles(&other, &locator)));
+    assert!(!Arc::ptr_eq(
+        &handles,
+        &shared_handles(&first, &replacement)
+    ));
+    let expired = Arc::downgrade(&handles);
+    drop(handles);
+    assert!(expired.upgrade().is_none());
+    let fresh = shared_handles(&first, &locator);
+    assert!(!std::sync::Weak::ptr_eq(&expired, &Arc::downgrade(&fresh)));
+}
+
+struct PausedDisplayProbe {
+    snapshot: StorageSnapshot,
+    entered_open: tokio::sync::Notify,
+    deliver_open: tokio::sync::Notify,
+    released: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl SessionStorage for PausedDisplayProbe {
+    async fn execute(&self, request: Request) -> Result<Response> {
+        match request {
+            Request::OpenSnapshot { session } => {
+                assert_eq!(session, self.snapshot.session);
+                // The server now owns a pin; the open response hasn't arrived.
+                self.entered_open.notify_one();
+                self.deliver_open.notified().await;
+                Ok(Response::Snapshot {
+                    snapshot: self.snapshot.clone(),
+                })
+            }
+            Request::ReleaseSnapshot { snapshot } => {
+                assert_eq!(snapshot, self.snapshot);
+                self.released.notify_one();
+                Ok(Response::Done)
+            }
+            _ => unreachable!("display probe requested unrelated state"),
+        }
+    }
+
+    fn execute_blocking(&self, _: Request) -> Result<Response> {
+        unreachable!("the display writer probe uses asynchronous storage")
+    }
+}
+
+#[tokio::test]
+async fn canceled_display_probe_cannot_strand_the_open_snapshot() {
+    let session = SessionLocator {
+        session_id: crate::domain::new_session_id(),
+        key: "fixture".into(),
+    };
+    let storage = Arc::new(PausedDisplayProbe {
+        snapshot: StorageSnapshot {
+            session: session.clone(),
+            snapshot_id: "fixture-pinned-view".into(),
+            revision: START,
+            content_sha256: "a".repeat(64),
+        },
+        entered_open: Default::default(),
+        deliver_open: Default::default(),
+        released: Default::default(),
+    });
+    let mut writer = RemoteWriter::new(storage.clone(), session);
+    writer.revision = START;
+    let caller = tokio::spawn(async move { writer.display_source().await });
+    storage.entered_open.notified().await;
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    storage.deliver_open.notify_one();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        storage.released.notified(),
+    )
+    .await
+    .expect("admitted probe must release its snapshot even after its waiter canceled");
+}
+
+#[tokio::test]
+async fn display_probe_releases_a_stale_snapshot_without_publishing_it() {
+    let session = SessionLocator {
+        session_id: crate::domain::new_session_id(),
+        key: "fixture".into(),
+    };
+    let storage = Arc::new(PausedDisplayProbe {
+        snapshot: StorageSnapshot {
+            session: session.clone(),
+            snapshot_id: "fixture-stale-pinned-view".into(),
+            revision: StorageRevision {
+                session_seq: START.session_seq + 1,
+                ..START
+            },
+            content_sha256: "a".repeat(64),
+        },
+        entered_open: Default::default(),
+        deliver_open: Default::default(),
+        released: Default::default(),
+    });
+    let mut writer = RemoteWriter::new(storage.clone(), session);
+    writer.revision = START;
+    storage.deliver_open.notify_one();
+    assert!(writer.display_source().await.is_none());
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        storage.released.notified(),
+    )
+    .await
+    .expect("an unusable snapshot still has to be released");
+}
+
+#[tokio::test]
+async fn display_probe_retries_do_not_queue_behind_a_canceled_waiter() {
+    let session = SessionLocator {
+        session_id: crate::domain::new_session_id(),
+        key: "fixture-probe-retry".into(),
+    };
+    let storage = Arc::new(PausedDisplayProbe {
+        snapshot: StorageSnapshot {
+            session: session.clone(),
+            snapshot_id: "fixture-pinned-view".into(),
+            revision: START,
+            content_sha256: "a".repeat(64),
+        },
+        entered_open: Default::default(),
+        deliver_open: Default::default(),
+        released: Default::default(),
+    });
+    let service: StorageService = storage.clone();
+    let mut writer = RemoteWriter::new(service.clone(), session.clone());
+    writer.revision = START;
+    let caller = tokio::spawn(async move { writer.display_source().await });
+    storage.entered_open.notified().await;
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+
+    // A newly opened writer must see the canceled reader's in-flight probe
+    // even though that reader no longer owns a writer.
+    let mut writer = RemoteWriter::new(service, session);
+    writer.revision = START;
+    for _ in 0..32 {
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            writer.display_source(),
+        )
+        .await
+        .expect("optional capture must not wait behind canceled capture");
+        assert!(result.is_none());
+    }
+    storage.deliver_open.notify_one();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        storage.released.notified(),
+    )
+    .await
+    .expect("the original open must be released");
+    storage.deliver_open.notify_one();
+    let next = tokio::time::timeout(std::time::Duration::from_secs(1), writer.display_source())
+        .await
+        .expect("the probe gate must reopen once release completes");
+    assert_eq!(next, Some(storage.snapshot.clone()));
+}

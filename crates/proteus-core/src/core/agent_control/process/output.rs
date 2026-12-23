@@ -119,7 +119,8 @@ async fn read_outputs(
 ) -> Result<()> {
     let bytes = Arc::new(Semaphore::new(DEFAULT_MAX_BUFFERED_BYTES));
     let mut reader = BufReader::new(stdout);
-    while let Some(line) = read_line(&mut reader).await? {
+    let mut line = Vec::new();
+    while read_line(&mut reader, &mut line).await? {
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
@@ -147,12 +148,19 @@ async fn read_outputs(
 
 /// Check the wire limit before growing the frame, including unterminated
 /// lines. BufReader::lines() could allocate without bound before enqueue.
-async fn read_line(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Option<Vec<u8>>> {
-    let mut line = Vec::new();
+async fn read_line(reader: &mut (impl AsyncBufRead + Unpin), line: &mut Vec<u8>) -> Result<bool> {
+    // Reuse storage for ordinary progress frames, but do not keep a large
+    // transient reply resident while an idle subagent waits for its next turn.
+    const MAX_RETAINED_LINE_BYTES: usize = 16 * 1024;
+    if line.capacity() > MAX_RETAINED_LINE_BYTES {
+        *line = Vec::new();
+    } else {
+        line.clear();
+    }
     loop {
         let chunk = reader.fill_buf().await.context("read subagent stdout")?;
         if chunk.is_empty() {
-            return Ok((!line.is_empty()).then_some(line));
+            return Ok(!line.is_empty());
         }
         let end = chunk.iter().position(|byte| *byte == b'\n');
         let take = end.map_or(chunk.len(), |end| end + 1);
@@ -162,7 +170,33 @@ async fn read_line(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Option<Ve
         line.extend_from_slice(&chunk[..take]);
         reader.consume(take);
         if end.is_some() {
-            return Ok(Some(line));
+            return Ok(true);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stdout_line_storage_reuses_small_frames_but_releases_large_frames_at_eof() {
+        let large = "x".repeat(32 * 1024);
+        let input = format!("alpha\nbeta\n{large}");
+        let mut source = BufReader::with_capacity(4, input.as_bytes());
+        let mut line = Vec::new();
+        assert!(read_line(&mut source, &mut line).await.unwrap());
+        assert_eq!(line, b"alpha\n");
+        let small_capacity = line.capacity();
+
+        assert!(read_line(&mut source, &mut line).await.unwrap());
+        assert_eq!(line, b"beta\n");
+        assert_eq!(line.capacity(), small_capacity);
+
+        // A final frame without a newline is still delivered exactly once.
+        assert!(read_line(&mut source, &mut line).await.unwrap());
+        assert_eq!(line, large.as_bytes());
+        assert!(!read_line(&mut source, &mut line).await.unwrap());
+        assert_eq!(line.capacity(), 0);
     }
 }

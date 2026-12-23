@@ -48,17 +48,13 @@ impl CompletedMessageProgress {
         // Index all immutable request identities together before reading the stream.
         for message in &request.messages {
             progress.request_ids.insert(message.id);
-            for part in &message.parts {
-                progress.part_ids.insert(part.part_id);
-                let call_id = match &part.payload {
-                    ContentPart::ToolCall { call } => Some(&call.id),
-                    ContentPart::ToolResult { result } => Some(&result.call_id),
-                    _ => None,
-                };
-                if let Some(id) = call_id {
-                    progress.call_ids.insert(id.clone());
+            // The part metadata is available even for spilled history rows.
+            message.parts.for_each_binding(|part_id, call, result| {
+                progress.part_ids.insert(part_id);
+                if let Some(id) = call.or(result) {
+                    progress.call_ids.insert(id.to_owned());
                 }
-            }
+            });
         }
         progress
     }
@@ -229,4 +225,47 @@ fn same_message_ignoring_part_ids(left: &CanonicalMessage, right: &CanonicalMess
                 && left.scope == right.scope
                 && left.payload == right.payload
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        domain::{ModelRef, ToolCall, ToolResult},
+        model_standard::HistoryPages,
+    };
+
+    #[test]
+    fn progress_indexes_a_cold_tool_result_without_pinning_its_body() {
+        let call = CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![ContentPart::ToolCall {
+                call: ToolCall::new("requested", "read_file", serde_json::json!({})),
+            }],
+        );
+        let result = CanonicalMessage::new(
+            MessageRole::Tool,
+            vec![ContentPart::ToolResult {
+                result: ToolResult::ok("finished".into(), "x".repeat(3 * 1024 * 1024)),
+            }],
+        );
+        let expected_ids = [call.parts[0].part_id, result.parts[0].part_id];
+        let mut messages = vec![call, result];
+        HistoryPages::default().evict(&mut messages).unwrap();
+        assert!(messages[1].parts.is_cold());
+        let request = CanonicalModelRequest::new(ModelRef::new("fixture", "model"), messages);
+        let progress = CompletedMessageProgress::new(&request);
+        assert_eq!(progress.request_ids.len(), 2);
+        assert_eq!(progress.part_ids, expected_ids.into_iter().collect());
+        assert_eq!(
+            progress.call_ids,
+            ["requested".to_owned(), "finished".to_owned()]
+                .into_iter()
+                .collect()
+        );
+        assert!(
+            request.messages[1].parts.is_cold(),
+            "ID indexing pinned the decoded tool result"
+        );
+    }
 }

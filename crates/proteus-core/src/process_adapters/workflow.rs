@@ -7,6 +7,7 @@ use proteus_contracts::standard_process_authority::{
 };
 
 mod append;
+mod inputs;
 use proteus_module_protocol::{
     ProcessModuleRpcError,
     v1::{AsyncHostRequestDispatcher, ComponentHostRequest, HostRequestFuture},
@@ -128,6 +129,12 @@ impl Workflow for ProcessWorkflowAdapter {
                         && !input.history.is_empty()
                         && self.client.supports_feature(WORKFLOW_CHECKPOINT_APPEND);
                     Arc::new(ProcessWorkflowDispatcher {
+                        runs: self.client.supports_feature(
+                            proteus_contracts::standard_process_authority::HISTORY_RUNS,
+                        ) && input
+                            .history
+                            .iter()
+                            .any(|row| row.metadata.history_ref_digest().is_some()),
                         prefix: checkpoint_prefix(input.history, continuation, append, || {
                             self.client.supports_feature(WORKFLOW_CHECKPOINT_TAIL)
                         }),
@@ -163,6 +170,7 @@ impl Workflow for ProcessWorkflowAdapter {
 }
 
 struct ProcessWorkflowDispatcher {
+    runs: bool,
     append: Option<Arc<append::Receipts>>,
     prefix: Option<Arc<Vec<CanonicalMessage>>>,
     runtime: Arc<WorkflowHostRuntime>,
@@ -244,6 +252,7 @@ impl AsyncHostRequestDispatcher for ProcessWorkflowDispatcher {
             return self.append_checkpoint(request);
         }
         let method = request.method;
+        let inputs = self.inputs();
         // Decode before retaining the runtime. Keep each host call in its own future.
         macro_rules! call {
             ($request:ty, |$host:ident, $input:ident| $operation:expr) => {
@@ -279,13 +288,13 @@ impl AsyncHostRequestDispatcher for ProcessWorkflowDispatcher {
             WORKFLOW_HOST_COMPLETE_MODEL_METHOD => {
                 call!(
                     WorkflowCompleteModelRequest,
-                    |host, input| host.complete_model(input.request).await,
+                    |host, input| inputs.complete(&host, input.request).await,
                     encode_model_response
                 )
             }
             WORKFLOW_HOST_START_MODEL_STREAM_METHOD => {
                 call!(WorkflowCompleteModelRequest, |host, input| {
-                    host.start_model_stream(input.request).await
+                    inputs.start(&host, input.request).await
                 })
             }
             WORKFLOW_HOST_NEXT_MODEL_STREAM_METHOD => {
@@ -297,7 +306,7 @@ impl AsyncHostRequestDispatcher for ProcessWorkflowDispatcher {
             }
             WORKFLOW_HOST_PREPARE_CONTEXT_METHOD => {
                 call!(WorkflowPrepareContextRequest, |host, input| {
-                    host.prepare_context(input.input).await
+                    inputs.prepare(&host, input.input).await
                 })
             }
             WORKFLOW_HOST_VISIBLE_TOOLS_METHOD => {

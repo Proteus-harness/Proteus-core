@@ -64,14 +64,12 @@ use context_map::ContextMapInput;
 use path_utils::paths_equal;
 #[cfg(test)]
 pub(crate) use transcript::journal_transcript_append_committed;
-#[cfg(test)]
-use transcript::transcript_messages;
 pub use transcript::{AppTranscriptMessage, AppTranscriptSubagent, AppTranscriptTool};
 pub(crate) use transcript::{
     journal_transcript_append_from_source, journal_transcript_from_source,
     journal_transcript_preview,
 };
-use transcript::{journal_transcript_for_startup, transcript_messages_owned};
+use transcript::{journal_transcript_for_startup, transcript_messages};
 use turn_progress::TurnProgress;
 mod startup;
 
@@ -378,11 +376,12 @@ impl AppServerHandle {
         Ok(Some((store, revision.to_owned())))
     }
 
-    // Capture the resident state once. Keep storage reads and their projection
-    // on the blocking pool; only structural callers need a complete row vector.
+    // Capture the transcript state once. Full exports can copy or encode large
+    // payloads even without storage reads, so nonempty projections use the
+    // blocking pool; only structural callers need a complete row vector.
     async fn project_transcript<T: Send + 'static>(
         &self,
-        resident: impl FnOnce(events::TranscriptParts) -> T,
+        resident: impl FnOnce(events::TranscriptParts) -> T + Send + 'static,
         stored: impl FnOnce(
             &crate::core::SessionStore,
             Option<&str>,
@@ -411,7 +410,10 @@ impl AppServerHandle {
             return tokio::task::spawn_blocking(move || stored(&store, Some(&revision), tail))
                 .await?;
         }
-        Ok(resident(parts))
+        if parts.rows().next().is_none() {
+            return Ok(resident(parts));
+        }
+        Ok(tokio::task::spawn_blocking(move || resident(parts)).await?)
     }
 
     async fn wait_for_display_refresh(
@@ -471,17 +473,13 @@ impl AppServerHandle {
         };
         #[cfg(not(unix))]
         let summary = None;
-        let messages = if summary.is_none() {
-            self.runtime.history().await?
-        } else {
-            Vec::new()
+        let history = match summary {
+            Some(summary) => summary,
+            None => self.runtime.context_history_summary().await?,
         };
         let event_log_path = self.live_event_log_path.clone();
         let workspace_path = Some(self.cwd.clone());
         tokio::task::spawn_blocking(move || {
-            let history =
-                summary.unwrap_or_else(|| crate::core::summarize_context_history(&messages));
-            drop(messages);
             context_map::build_context_map_snapshot(ContextMapInput {
                 session_dir,
                 session_id,
@@ -976,7 +974,7 @@ async fn completed_transcript(
     runtime: Arc<AgentRuntime>,
 ) -> Result<read_model::CompletedTranscript> {
     if runtime.session_dir().is_none() {
-        return Ok(transcript_messages_owned(runtime.history().await?).into());
+        return Ok(runtime.project_history(transcript_messages).await?.into());
     }
     tokio::task::spawn_blocking(move || {
         let store = runtime

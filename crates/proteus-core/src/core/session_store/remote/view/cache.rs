@@ -62,7 +62,7 @@ impl RemoteCacheSource {
     }
 
     // Display checks cannot supply a snapshot handle for execution or writes.
-    fn confirmed_display(&self, store: &RemoteSessionStore) -> bool {
+    pub(super) fn confirmed_display(&self, store: &RemoteSessionStore) -> bool {
         if !store.service.supports_display_tail() {
             return false;
         }
@@ -575,9 +575,7 @@ impl<'a> NamedTranscript<'a> {
             Self::Pending(pending) => match &pending.rows {
                 PendingRows::Memory(rows) => rows.visit(visit),
                 PendingRows::Staged(rows) => {
-                    for i in 0..rows.len() {
-                        visit(TranscriptRowRef::Full(&rows.read(i)?));
-                    }
+                    rows.visit(|row| visit(TranscriptRowRef::Full(row)))?;
                 }
             },
             Self::Saved(saved) => saved.visit(|row| visit(TranscriptRowRef::Full(row)))?,
@@ -591,10 +589,7 @@ impl<'a> NamedTranscript<'a> {
                 PendingRows::Memory(rows) => Some((rows.len(), rows.preview())),
                 PendingRows::Staged(rows) => {
                     let mut preview = TextPreview::default();
-                    for i in 0..rows.len() {
-                        let row = rows.read(i)?;
-                        preview.observe(row.role == "user", &row.text);
-                    }
+                    rows.visit(|row| preview.observe(row.role == "user", &row.text))?;
                     Some((rows.len(), preview))
                 }
             },

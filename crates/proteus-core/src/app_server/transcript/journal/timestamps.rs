@@ -92,9 +92,9 @@ impl TranscriptTimestamps {
     pub(super) fn require_message(&mut self, message: &CanonicalMessage) {
         self.messages.entry(message.id).or_default();
         // Dates use all original parts, including hidden and duplicate parts.
-        for part in &message.parts {
-            self.parts.entry(part.part_id).or_default();
-        }
+        message.parts.for_each_binding(|part_id, _, _| {
+            self.parts.entry(part_id).or_default();
+        });
     }
 
     fn collect<const SCOPED: bool>(mut self, records: &[JournalRecord]) -> Self {
@@ -151,19 +151,14 @@ impl TranscriptTimestamps {
 
     fn record_message<const SCOPED: bool>(&mut self, message: &CanonicalMessage, at: RecordedAt) {
         record_date::<SCOPED, _>(&mut self.messages, message.id, at);
-        for part in &message.parts {
-            record_date::<SCOPED, _>(&mut self.parts, part.part_id, at);
-            let call_id = match &part.payload {
-                ContentPart::ToolCall { call } => Some(&call.id),
-                ContentPart::ToolResult { result } => Some(&result.call_id),
-                _ => None,
-            };
-            if let Some(id) = call_id {
+        message.parts.for_each_binding(|part_id, call, result| {
+            record_date::<SCOPED, _>(&mut self.parts, part_id, at);
+            if let Some(id) = call.or(result) {
                 // Hosted cards can reuse an old call ID. Keep call dates global
                 // instead of adding an unbounded set of absent hosted-call IDs.
                 self.record_call(id, at.timestamp_ms);
             }
-        }
+        });
     }
 
     pub(super) fn record_staged_text_append(&mut self, timestamp_ms: i64) {
@@ -185,20 +180,21 @@ impl TranscriptTimestamps {
         if let Some(date) = self.certified_text_append_date() {
             return Some(date);
         }
-        self.messages
+        let mut first = self
+            .messages
             .get(&message.id)
-            .into_iter()
-            .chain(
-                message
-                    .parts
-                    .iter()
-                    .filter_map(|part| self.parts.get(&part.part_id)),
-            )
-            .filter(|at| at.sequence.is_some())
-            // Journal order, not wall-clock ordering: a clock adjustment must
-            // not move an existing message's creation time to a later record.
-            .min_by_key(|at| at.sequence)
-            .map(|at| at.timestamp_ms)
+            .filter(|at| at.sequence.is_some());
+        message.parts.for_each_binding(|part_id, _, _| {
+            if let Some(at) = self.parts.get(&part_id)
+                && at.sequence.is_some()
+                && first.is_none_or(|first| at.sequence < first.sequence)
+            {
+                // Journal sequence wins over clock adjustments. On a tie
+                // keep the first message/part in the original order.
+                first = Some(at);
+            }
+        });
+        first.map(|at| at.timestamp_ms)
     }
 
     fn record_call(&mut self, id: &str, timestamp_ms: i64) {
