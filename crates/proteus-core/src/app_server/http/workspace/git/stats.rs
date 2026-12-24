@@ -32,15 +32,9 @@ pub(super) fn annotate(
     truncated: bool,
 ) -> Result<()> {
     // An empty view or one with only untracked files cannot use numstat.
-    let output = if entries.iter().all(Change::untracked) {
-        None
-    } else {
-        Some(tracked_numstat(root, head)?)
-    };
-    let counts = output
-        .as_ref()
-        .filter(|output| output.success || output.truncated)
-        .map(|output| {
+    if entries.iter().any(|entry| !entry.untracked()) {
+        let output = tracked_numstat(root, head)?;
+        let counts = if output.success || output.truncated {
             visible_numstat(
                 &output.bytes,
                 truncated,
@@ -49,19 +43,28 @@ pub(super) fn annotate(
                     .filter(|entry| !entry.untracked())
                     .map(|entry| entry.path.as_str()),
             )
-        })
-        .unwrap_or_default();
-    let mut budget = MAX_UNTRACKED_TOTAL_BYTES;
-    for entry in entries {
-        let lines = if entry.untracked() {
-            count_untracked(root, &entry.path, &mut budget)
         } else {
-            counts.get(entry.path.as_str()).copied().flatten()
+            HashMap::new()
         };
-        entry.added = lines.map(|(added, _)| added);
-        entry.deleted = lines.map(|(_, deleted)| deleted);
+        for entry in entries.iter_mut().filter(|entry| !entry.untracked()) {
+            let lines = counts.get(entry.path.as_str()).copied().flatten();
+            set_line_counts(entry, lines);
+        }
+        // Both the raw numstat and its borrowed index die here. A long
+        // untracked file read no longer holds the tracked listing in memory.
+    }
+
+    let mut budget = MAX_UNTRACKED_TOTAL_BYTES;
+    for entry in entries.iter_mut().filter(|entry| entry.untracked()) {
+        let lines = count_untracked(root, &entry.path, &mut budget);
+        set_line_counts(entry, lines);
     }
     Ok(())
+}
+
+fn set_line_counts(entry: &mut Change, lines: LineCounts) {
+    entry.added = lines.map(|(added, _)| added);
+    entry.deleted = lines.map(|(_, deleted)| deleted);
 }
 
 fn tracked_numstat(root: &Path, head: Option<&str>) -> Result<Output> {
@@ -146,7 +149,9 @@ fn count_untracked(root: &Path, relative: &str, budget: &mut u64) -> LineCounts 
         return None;
     }
     *budget -= size;
-    count_text_lines(fs::File::open(path).ok()?.take(MAX_UNTRACKED_FILE_BYTES))
+    // Count only the prefix charged to this refresh. A growing log must not
+    // spend the enclosing scan's remaining budget a second time.
+    count_text_lines(fs::File::open(path).ok()?.take(size))
 }
 
 fn count_text_lines(mut input: impl Read) -> LineCounts {

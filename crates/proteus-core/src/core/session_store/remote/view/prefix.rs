@@ -24,57 +24,77 @@ pub(crate) struct PrefixIdentities {
 
 impl PrefixIdentities {
     pub(crate) fn visit(&mut self, record: &JournalRecord, suffix: bool) -> bool {
-        let mut independent = self.visit_turn(record.turn_id, suffix);
+        // A suffix is only a dependency probe, never an inventory update.
+        // Once it cannot extend the cached view, leave the remaining work
+        // to the full renderer rather than opening more history bodies here.
+        if !self.visit_turn(record.turn_id, suffix) {
+            return false;
+        }
         match &record.entry {
-            JournalEntry::HistoryMutated(mutation) => {
-                for message in &mutation.messages {
-                    independent &= self.visit_history_message(message, suffix);
-                }
-            }
+            JournalEntry::HistoryMutated(mutation) => mutation
+                .messages
+                .iter()
+                .all(|message| self.visit_history_message(message, suffix)),
             // Even invisible, uncommitted or hidden model messages determine
             // dates and may become visible when a later record commits a part.
             JournalEntry::ModelMessageRecorded(item) => {
-                independent &= identity(&mut self.exchanges, item.exchange_id, suffix);
-                independent &= self.message(&item.message, suffix, false);
+                identity(&mut self.exchanges, item.exchange_id, suffix)
+                    && self.message(&item.message, suffix, false)
             }
             JournalEntry::ModelResponseRecorded(item) => {
-                independent &= identity(&mut self.exchanges, item.exchange_id, suffix);
-                if let ModelResponseOutcome::Response { response } = &item.outcome {
-                    for message in &response.messages {
-                        independent &= self.message(message, suffix, false);
+                identity(&mut self.exchanges, item.exchange_id, suffix)
+                    && match &item.outcome {
+                        ModelResponseOutcome::Response { response } => {
+                            response
+                                .messages
+                                .iter()
+                                .all(|message| self.message(message, suffix, false))
+                                && response
+                                    .tool_calls
+                                    .iter()
+                                    .all(|call| self.visit_call(&call.id, suffix))
+                        }
+                        _ => true,
                     }
-                    for call in &response.tool_calls {
-                        independent &= self.visit_call(&call.id, suffix);
-                    }
-                }
             }
             JournalEntry::SubagentSessionBoundRecorded(binding) => {
-                independent &= self.visit_call(&binding.source_call_id, suffix);
+                self.visit_call(&binding.source_call_id, suffix)
             }
-            JournalEntry::ToolCallRecorded(item) => {
-                independent &= self.visit_call(&item.call.id, suffix);
-            }
+            JournalEntry::ToolCallRecorded(item) => self.visit_call(&item.call.id, suffix),
             JournalEntry::ToolResultRecorded(item) | JournalEntry::ToolEffectRecorded(item) => {
-                independent &= self.visit_call(&item.result.call_id, suffix);
+                self.visit_call(&item.result.call_id, suffix)
             }
-            _ => {}
+            _ => true,
         }
-        independent
     }
 
     pub(in crate::core::session_store::remote) fn visit_owned_prefix(
         &mut self,
         record: JournalRecord,
     ) {
-        if let JournalEntry::HistoryMutated(mutation) = record.entry {
-            self.visit_turn(record.turn_id, false);
-            for message in mutation.messages {
-                self.visit_history_message(&message, false);
-                // No later prefix visit needs this row's decoded payload.
+        let call_id = match record.entry {
+            JournalEntry::HistoryMutated(mutation) => {
+                self.visit_turn(record.turn_id, false);
+                for message in mutation.messages {
+                    self.visit_history_message(&message, false);
+                    // No later prefix visit needs this row's decoded payload.
+                }
+                return;
             }
-        } else {
-            self.visit(&record, false);
-        }
+            JournalEntry::ToolCallRecorded(item) => item.call.id,
+            JournalEntry::ToolResultRecorded(item) | JournalEntry::ToolEffectRecorded(item) => {
+                item.result.call_id
+            }
+            JournalEntry::SubagentSessionBoundRecorded(binding) => binding.source_call_id,
+            _ => {
+                self.visit(&record, false);
+                return;
+            }
+        };
+        self.visit_turn(record.turn_id, false);
+        // Reuse the decoded ID allocation. No other prefix fact depends on
+        // these lifecycle records' bodies, and duplicates need no new String.
+        self.calls.insert(call_id);
     }
 
     // The narrow reader has a single Text part per history message. Include
@@ -116,13 +136,19 @@ impl PrefixIdentities {
     }
 
     fn message(&mut self, message: &CanonicalMessage, suffix: bool, explicit: bool) -> bool {
-        let mut independent = identity(&mut self.messages, message.id, suffix);
+        // Suffix probes never record identities. A message already in the
+        // prefix rules out incremental rendering without opening its parts.
+        if !identity(&mut self.messages, message.id, suffix) {
+            return false;
+        }
         // Include every part, regardless of scope or provenance. Hidden parts
         // can be rehosted and still determine the first durable occurrence.
         message.parts.with_parts(|parts| {
-            for part in parts {
+            parts.iter().all(|part| {
                 if suffix {
-                    independent &= !self.parts.contains_key(&part.part_id);
+                    if self.parts.contains_key(&part.part_id) {
+                        return false;
+                    }
                 } else if explicit {
                     self.parts.insert(part.part_id, true);
                 } else {
@@ -130,23 +156,18 @@ impl PrefixIdentities {
                     self.parts.entry(part.part_id).or_insert(false);
                 }
                 match &part.payload {
-                    ContentPart::ToolCall { call } => {
-                        independent &= self.visit_call(&call.id, suffix);
-                    }
-                    ContentPart::ToolResult { result } => {
-                        independent &= self.visit_call(&result.call_id, suffix);
-                    }
+                    ContentPart::ToolCall { call } => self.visit_call(&call.id, suffix),
+                    ContentPart::ToolResult { result } => self.visit_call(&result.call_id, suffix),
                     ContentPart::HostedToolActivity { activity } => {
-                        independent &= self.visit_call(activity.id(), suffix);
+                        self.visit_call(activity.id(), suffix)
                     }
                     // Citation rendering searches backwards by tool name, without
                     // an explicit identity; it could update an old hosted card.
-                    ContentPart::Citation { .. } if suffix => independent = false,
-                    _ => {}
+                    ContentPart::Citation { .. } if suffix => false,
+                    _ => true,
                 }
-            }
-        });
-        independent
+            })
+        })
     }
 }
 
@@ -156,5 +177,40 @@ fn identity<T: Eq + std::hash::Hash>(set: &mut HashSet<T>, id: T, suffix: bool) 
     } else {
         set.insert(id);
         true
+    }
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    use crate::{
+        core::{JOURNAL_SCHEMA_VERSION, ToolResultRecorded},
+        domain::{ToolResult, new_record_id, new_session_id, new_turn_id},
+    };
+
+    #[test]
+    fn owned_tool_effect_adopts_decoded_identity_without_copying() {
+        let call_id = "historical tool call".to_owned();
+        let allocation = call_id.as_ptr();
+        let turn_id = new_turn_id();
+        let mut prefix = PrefixIdentities::default();
+        prefix.visit_owned_prefix(JournalRecord {
+            schema_version: JOURNAL_SCHEMA_VERSION,
+            record_id: new_record_id(),
+            session_seq: 1,
+            timestamp_ms: 1,
+            session_id: new_session_id(),
+            execution_id: None,
+            thread_id: None,
+            turn_id: Some(turn_id),
+            entry: JournalEntry::ToolEffectRecorded(ToolResultRecorded {
+                result: ToolResult::ok(call_id, "effect"),
+            }),
+        });
+        assert_eq!(
+            prefix.calls.get("historical tool call").unwrap().as_ptr(),
+            allocation
+        );
+        assert!(prefix.turns.contains(&turn_id));
     }
 }

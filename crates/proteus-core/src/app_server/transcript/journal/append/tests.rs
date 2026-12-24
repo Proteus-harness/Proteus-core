@@ -505,3 +505,33 @@ fn late_reasoning_on_an_old_item_requires_full_projection_and_preserves_first_da
     assert_eq!(rows[1].timestamp_ms, Some(100));
     assert!(rows[2].tool.is_some());
 }
+
+#[test]
+fn large_checkpoint_suffix_drops_unused_canonical_row_capacity() {
+    let retained = 8_192;
+    let prefix = CanonicalMessage::text(MessageRole::User, "old");
+    let tail = [
+        CanonicalMessage::text(MessageRole::Assistant, "answer é"),
+        CanonicalMessage::text(MessageRole::User, "next 🦀"),
+    ];
+    let mut rows = Vec::with_capacity(retained + tail.len());
+    rows.resize(retained, prefix);
+    rows.extend(tail.iter().cloned());
+    let mut record = history(2, rows);
+    let JournalEntry::HistoryMutated(mutation) = &mut record.entry else {
+        unreachable!();
+    };
+    mutation.mutation = HistoryMutationKind::Checkpoint;
+    strip_checkpoint_baseline(&mut record, retained).unwrap();
+    let JournalEntry::HistoryMutated(mutation) = &record.entry else {
+        unreachable!();
+    };
+    assert_eq!(mutation.messages, tail);
+    assert_eq!(mutation.messages.capacity(), tail.len());
+    assert!(
+        strip_checkpoint_baseline(&mut record, 3)
+            .unwrap_err()
+            .to_string()
+            .contains("checkpoint prefix changed")
+    );
+}

@@ -10,8 +10,8 @@ use super::{AppTranscriptMessage, AppTranscriptTool};
 pub(super) struct TranscriptRows {
     pub(super) rows: Vec<AppTranscriptMessage>,
     latest_tools: HashMap<String, usize>,
-    // Every tool card is in this prefix, including cards with duplicate IDs.
-    tool_rows_end: usize,
+    // Ordered positions of every card, including duplicate call IDs.
+    tool_positions: Vec<usize>,
     // A late thought goes before the first answer. Once a reasoning row
     // exists, all later thoughts append there and need no answer position.
     message_rows: HashMap<crate::domain::MessageId, usize>,
@@ -58,7 +58,7 @@ impl TranscriptRows {
             self.message_rows.insert(id, self.rows.len());
         }
         if let Some(tool) = &row.tool {
-            self.tool_rows_end = self.rows.len() + 1;
+            self.tool_positions.push(self.rows.len());
             self.latest_tools
                 .insert(tool.call_id.clone(), self.rows.len());
         }
@@ -70,24 +70,49 @@ impl TranscriptRows {
         self,
         mut decorate: impl FnMut(&mut AppTranscriptTool),
     ) -> Vec<AppTranscriptMessage> {
-        let (mut rows, tool_rows_end) = {
+        let (mut rows, tool_positions) = {
             let transcript = self;
-            (transcript.rows, transcript.tool_rows_end)
+            (transcript.rows, transcript.tool_positions)
         };
-        for tool in tool_cards(&mut rows[..tool_rows_end]) {
+        for tool in tool_cards(&mut rows, &tool_positions) {
             if tool.status == "running" {
                 tool.status = "interrupted".to_owned();
             }
             decorate(tool);
         }
+        // A journal replacement can leave a short view backed by its old
+        // row allocation. Keep normal Vec headroom, not a discarded history.
+        let capacity = rows.capacity();
+        if capacity >= 4_096 && rows.len() <= capacity / 4 {
+            rows.shrink_to_fit();
+        }
         rows
     }
 
     pub(super) fn clear(&mut self) {
-        self.rows.clear();
-        self.latest_tools.clear();
-        self.tool_rows_end = 0;
-        self.message_rows.clear();
+        // A reset discards the old display and all of its identities.
+        // Do not hold large backing allocations through the replacement scan.
+        const MAX_REUSABLE_CAPACITY: usize = 4_096;
+        if self.rows.capacity() >= MAX_REUSABLE_CAPACITY {
+            self.rows = Vec::new();
+        } else {
+            self.rows.clear();
+        }
+        if self.latest_tools.capacity() >= MAX_REUSABLE_CAPACITY {
+            self.latest_tools = HashMap::new();
+        } else {
+            self.latest_tools.clear();
+        }
+        if self.tool_positions.capacity() >= MAX_REUSABLE_CAPACITY {
+            self.tool_positions = Vec::new();
+        } else {
+            self.tool_positions.clear();
+        }
+        if self.message_rows.capacity() >= MAX_REUSABLE_CAPACITY {
+            self.message_rows = HashMap::new();
+        } else {
+            self.message_rows.clear();
+        }
         self.text_append_ceiling = 0;
     }
 
@@ -142,35 +167,8 @@ impl TranscriptRows {
     // The inserted thought takes the first answer's exact position. Only
     // later message slots move; no second insert or map growth is needed.
     fn shift_inserted_suffix(&mut self, start: usize) {
-        let tool_end = self.tool_rows_end;
-        if start < tool_end {
-            self.tool_rows_end += 1;
-        }
-        let moved = self.rows.len() - start;
-        let indexed = self.latest_tools.len() + self.message_rows.len();
-        if moved <= 16
-            && indexed >= (moved * 8).max(64)
-            && self.rows[start..tool_end.max(start)]
-                .iter()
-                .filter_map(|row| row.tool.as_ref())
-                .all(|tool| tool.call_id.len() <= 128)
-        {
-            // A late reasoning row usually shifts just the current tail. Walk it
-            // backwards so a shifted pointer never looks like another old row.
-            for position in (start..self.rows.len()).rev() {
-                let row = &self.rows[position];
-                if let Some(tool) = &row.tool {
-                    shift_if_selected(self.latest_tools.get_mut(&tool.call_id), position);
-                }
-                if position != start
-                    && let Some(id) = &row.message_id
-                    && matches!(row.role.as_str(), "assistant" | "reasoning")
-                {
-                    shift_if_selected(self.message_rows.get_mut(id), position);
-                }
-            }
-            return;
-        }
+        let first = self.tool_positions.partition_point(|&index| index < start);
+        let tool_suffix = &mut self.tool_positions[first..];
         let shift_from = |first: usize| {
             move |position: &mut usize| {
                 if *position >= first {
@@ -178,19 +176,52 @@ impl TranscriptRows {
                 }
             }
         };
-        // When the insertion follows every tool card, their indexes cannot move.
-        if start < tool_end {
-            self.latest_tools.values_mut().for_each(shift_from(start));
+        // Compare each index with its own affected suffix. A wide text turn
+        // need not sweep historical tools, and a duplicate-heavy tool turn
+        // need not sweep historical messages. Bound lookup work and avoid
+        // repeatedly hashing an unusually large ID.
+        let cheaper_to_probe =
+            |suffix: usize, indexed: usize| indexed >= suffix.saturating_mul(8).max(64);
+        if !tool_suffix.is_empty() {
+            if cheaper_to_probe(tool_suffix.len(), self.latest_tools.len())
+                && tool_suffix.iter().all(|&position| {
+                    self.rows[position].tool.as_ref().unwrap().call_id.len() <= 128
+                })
+            {
+                // Backwards so a shifted duplicate never matches an old row.
+                for &position in tool_suffix.iter().rev() {
+                    let tool = self.rows[position]
+                        .tool
+                        .as_ref()
+                        .expect("indexed tool card");
+                    shift_if_selected(self.latest_tools.get_mut(&tool.call_id), position);
+                }
+            } else {
+                self.latest_tools.values_mut().for_each(shift_from(start));
+            }
+            tool_suffix.iter_mut().for_each(|position| *position += 1);
         }
-        self.message_rows
-            .values_mut()
-            .for_each(shift_from(start + 1));
+        let first_message = start + 1;
+        let message_suffix = &self.rows[first_message..];
+        if cheaper_to_probe(message_suffix.len(), self.message_rows.len()) {
+            for (offset, row) in message_suffix.iter().enumerate().rev() {
+                if let Some(id) = &row.message_id
+                    && matches!(row.role.as_str(), "assistant" | "reasoning")
+                {
+                    shift_if_selected(self.message_rows.get_mut(id), first_message + offset);
+                }
+            }
+        } else {
+            self.message_rows
+                .values_mut()
+                .for_each(shift_from(first_message));
+        }
     }
 
     pub(super) fn tool_cards_mut(
         &mut self,
     ) -> impl DoubleEndedIterator<Item = &mut AppTranscriptTool> {
-        tool_cards(&mut self.rows[..self.tool_rows_end])
+        tool_cards(&mut self.rows, &self.tool_positions)
     }
 
     pub(super) fn tool_mut(&mut self, call_id: &str) -> Option<&mut AppTranscriptTool> {
@@ -199,10 +230,46 @@ impl TranscriptRows {
     }
 }
 
-fn tool_cards(
-    rows: &mut [AppTranscriptMessage],
-) -> impl DoubleEndedIterator<Item = &mut AppTranscriptTool> {
-    rows.iter_mut().filter_map(|row| row.tool.as_mut())
+fn tool_cards<'a>(
+    rows: &'a mut [AppTranscriptMessage],
+    positions: &'a [usize],
+) -> impl DoubleEndedIterator<Item = &'a mut AppTranscriptTool> {
+    ToolCards {
+        front: 0,
+        back: rows.len(),
+        rows: rows.iter_mut(),
+        positions: positions.iter(),
+    }
+}
+
+struct ToolCards<'a> {
+    front: usize,
+    back: usize,
+    rows: std::slice::IterMut<'a, AppTranscriptMessage>,
+    positions: std::slice::Iter<'a, usize>,
+}
+
+impl<'a> Iterator for ToolCards<'a> {
+    type Item = &'a mut AppTranscriptTool;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let &index = self.positions.next()?;
+        let row = self.rows.nth(index - self.front).expect("indexed tool row");
+        self.front = index + 1;
+        Some(row.tool.as_mut().expect("indexed tool card"))
+    }
+}
+
+impl DoubleEndedIterator for ToolCards<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let &index = self.positions.next_back()?;
+        let row = self
+            .rows
+            .nth_back(self.back - index - 1)
+            .expect("indexed tool row");
+        self.back = index;
+        Some(row.tool.as_mut().expect("indexed tool card"))
+    }
 }
 
 fn shift_if_selected(slot: Option<&mut usize>, old: usize) {

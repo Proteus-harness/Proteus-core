@@ -8,6 +8,7 @@ mod model_stream;
 use std::{borrow::Cow, future::Future, path::PathBuf};
 
 use anyhow::{Result, anyhow};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 
 use crate::{
     contracts::{
@@ -403,14 +404,19 @@ async fn execute_tool_batch(
         .detached_tools()
         .visible_specs_for(&task.cwd, calls.iter().map(|call| call.name.as_str()))
         .await?;
+    // visible_specs_for sorts distinct names before filtering. Visibility
+    // can remove entries but cannot reorder the remaining snapshot.
+    let spec_for = |name: &str| {
+        specs
+            .binary_search_by(|spec| spec.name.as_str().cmp(name))
+            .ok()
+            .map(|index| &specs[index])
+    };
     let ordinary_parallel = |call: &ToolCall| {
         // Task calls belong to the separate role-based scheduler, even
         // when a registered spec advertises ordinary parallel execution.
         call.name != TASK_TOOL
-            && specs
-                .iter()
-                .find(|spec| spec.name == call.name)
-                .is_some_and(|spec| spec.supports_parallel_tool_calls)
+            && spec_for(&call.name).is_some_and(|spec| spec.supports_parallel_tool_calls)
     };
 
     // The batch owns the task until all its calls complete. Only the
@@ -439,7 +445,7 @@ async fn execute_tool_batch(
                 .and_then(|ctx| ctx.agent_control.as_ref())
                 && calls_are_parallel_eligible(&group, &control.profiles())
             {
-                let delegated_batch = specs.iter().any(|spec| spec.name == TASK_TOOL)
+                let delegated_batch = spec_for(TASK_TOOL).is_some()
                     && host
                         .ctx
                         .execution()
@@ -451,9 +457,7 @@ async fn execute_tool_batch(
             host.ensure_active()?;
         }
         if parallel {
-            for output in futures_util::future::join_all(group.into_iter().map(execute)).await {
-                results.push(output?);
-            }
+            collect_parallel_group(group.into_iter().map(execute), &mut results).await?;
         } else {
             for call in group {
                 results.push(execute(call).await?);
@@ -461,6 +465,74 @@ async fn execute_tool_batch(
         }
     }
     Ok(results)
+}
+
+/// Parallel calls must all settle, including after one returns an error.
+/// Keep request order and first-in-request error precedence without retaining
+/// unreturnable outputs behind an unrelated slow sibling.
+async fn collect_parallel_group<T>(
+    mut calls: impl ExactSizeIterator<Item = impl Future<Output = Result<T>>>,
+    results: &mut Vec<T>,
+) -> Result<()> {
+    let count = calls.len();
+    if count == 1 {
+        results.push(calls.next().expect("single parallel call").await?);
+        return Ok(());
+    }
+    let mut pending: FuturesUnordered<_> = calls
+        .enumerate()
+        .map(|(index, call)| async move { (index, call.await) })
+        .collect();
+    let mut ordered: Vec<_> = std::iter::repeat_with(|| None).take(count).collect();
+    let mut first_error: Option<(usize, anyhow::Error)> = None;
+    while let Some((index, outcome)) = pending.next().await {
+        match outcome {
+            Ok(value) if first_error.is_none() => ordered[index] = Some(value),
+            Ok(_) => {}
+            Err(error) => {
+                if first_error.is_none() {
+                    ordered = Vec::new();
+                    *results = Vec::new();
+                }
+                if first_error
+                    .as_ref()
+                    .is_none_or(|(first_index, _)| index < *first_index)
+                {
+                    first_error = Some((index, error));
+                }
+            }
+        }
+    }
+    if let Some((_, error)) = first_error {
+        return Err(error);
+    }
+    results.extend(ordered.into_iter().map(|row| row.expect("completed call")));
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn parallel_group_releases_failed_outputs_without_cancelling_siblings() {
+    use std::sync::Arc;
+
+    let output = Arc::new(());
+    let weak = Arc::downgrade(&output);
+    let (finish, pending) = tokio::sync::oneshot::channel();
+    let calls = [
+        Box::pin(async move { Ok(output) }) as std::pin::Pin<Box<dyn Future<Output = _> + Send>>,
+        Box::pin(async move {
+            pending.await?;
+            Err(anyhow!("earlier error"))
+        }),
+        Box::pin(async { Err(anyhow!("later error")) }),
+    ];
+    let mut results = Vec::new();
+    let collection = collect_parallel_group(calls.into_iter(), &mut results);
+    tokio::pin!(collection);
+    assert!(futures_util::poll!(&mut collection).is_pending());
+    assert!(weak.upgrade().is_none());
+    finish.send(()).unwrap();
+    assert_eq!(collection.await.unwrap_err().to_string(), "earlier error");
 }
 
 #[cfg(test)]

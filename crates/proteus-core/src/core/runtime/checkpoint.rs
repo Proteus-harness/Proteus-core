@@ -94,7 +94,13 @@ impl PendingEffects {
     fn push_indexed(&mut self, result: ToolResult) {
         let index = self.next;
         self.next = self.next.checked_add(1).expect("tool effect sequence");
-        let previous = self.latest.insert(result.call_id.clone(), index);
+        // Repeated effects for the same call only advance the existing link.
+        let previous = if let Some(latest) = self.latest.get_mut(&result.call_id) {
+            Some(std::mem::replace(latest, index))
+        } else {
+            self.latest.insert(result.call_id.clone(), index);
+            None
+        };
         self.ordered.insert(index, (result, previous));
     }
 

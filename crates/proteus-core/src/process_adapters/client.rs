@@ -184,6 +184,16 @@ impl ProcessExportClient {
             );
         }
         let value = self.encode(method, &params)?;
+        // Encoding a wide history can take long enough for a real Stop to
+        // arrive. Before building the dispatcher or starting the broker
+        // request, consult the token again. Callback-only hosts keep their
+        // existing predicate polling schedule.
+        if matches!(&cancellation, CancellationSource::Token(token) if token.is_cancelled()) {
+            bail!(
+                "process module {:?}: {method} was canceled",
+                self.module_id()
+            );
+        }
         let dispatcher = make_dispatcher(params);
         let mut handle = {
             let start = self.start(method, value, dispatcher);

@@ -155,6 +155,19 @@ impl TurnTracker {
         }
     }
 
+    /// Only the winning terminal text and counters are needed while the
+    /// caller releases the child and publishes the terminal event.
+    pub(super) fn into_finished(
+        mut self,
+        end: TurnEnd,
+    ) -> (AgentLifecycleStatus, String, u32, u64) {
+        let (status, summary) = match end {
+            TurnEnd::Completed(text) => (AgentLifecycleStatus::Completed, text),
+            TurnEnd::Interrupted(status) => (status, self.take_partial_text()),
+        };
+        (status, summary, self.iterations, self.delivered_messages)
+    }
+
     fn completed_text(&self, text: String) -> String {
         match self.summary_limit {
             Some(limit) => retain_summary(text, limit),
@@ -607,6 +620,56 @@ mod summary_tests {
             message_id: crate::domain::new_message_id(),
             phase: None,
             text: text.to_owned(),
+        }
+    }
+
+    #[test]
+    fn finishing_retires_source_owner_and_preserves_matching_summary() {
+        use crate::contracts::NoopToolExecutionRecorder;
+        for (end, current, expected, expected_status) in [
+            (
+                TurnEnd::Completed("final".into()),
+                "stream",
+                "final",
+                AgentLifecycleStatus::Completed,
+            ),
+            (
+                TurnEnd::Interrupted(AgentLifecycleStatus::Cancelled),
+                "new",
+                "new",
+                AgentLifecycleStatus::Cancelled,
+            ),
+            (
+                TurnEnd::Interrupted(AgentLifecycleStatus::TimedOut),
+                "  ",
+                "previous",
+                AgentLifecycleStatus::TimedOut,
+            ),
+        ] {
+            let recorder: Arc<dyn ToolExecutionRecorder> = Arc::new(NoopToolExecutionRecorder);
+            let weak = Arc::downgrade(&recorder);
+            let mut tracker = TurnTracker {
+                source_binding: Some(SourceCallBinding {
+                    call_id: "parent".into(),
+                    recorder,
+                }),
+                iterations: 7,
+                delivered_messages: 3,
+                ..TurnTracker::default()
+            };
+            tracker.observe(&text_event("previous"));
+            tracker.observe(&Event::ModelResponseReceived {
+                finish_reason: FinishReason::Stop,
+            });
+            tracker.observe(&text_event(current));
+            let (status, summary, iterations, delivered) = tracker.into_finished(end);
+            assert!(
+                weak.upgrade().is_none(),
+                "source turn remained owned after finalization"
+            );
+            assert_eq!(summary, expected);
+            assert_eq!((iterations, delivered), (7, 3));
+            assert_eq!(status, expected_status);
         }
     }
 

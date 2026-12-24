@@ -61,24 +61,26 @@ impl ModuleCatalog {
         record_inventory: bool,
     ) -> Result<BuiltToolSurface> {
         let mut tools = ToolRegistry::new();
-        let filtered;
-        let selected = if config.disabled_components.is_empty() {
-            &config.tools.enabled
+        let filtered_storage;
+        let (direct, filtered): (&[String], &[&String]) = if config.disabled_components.is_empty() {
+            (&config.tools.enabled, &[])
         } else {
-            filtered = config.available_tools().cloned().collect::<Vec<_>>();
-            &filtered
+            // Reuse the filtered selection across all three passes without
+            // allocating a second string for every enabled name.
+            filtered_storage = config.available_tools().collect::<Vec<_>>();
+            (&[], &filtered_storage)
         };
+        let selected = || direct.iter().chain(filtered.iter().copied());
         let owners = &config.tools.owners;
         // An unqualified legacy selection may need any declared export. When
         // every selected process tool has a binding, no discovery is necessary
         // outside that set. The settings catalog can discover those on demand.
         let bound = (!owners.is_empty()
-            && selected.iter().all(|name| {
+            && selected().all(|name| {
                 RequestUserInputTool::named(name).is_some() || owners.contains_key(name)
             }))
         .then(|| {
-            selected
-                .iter()
+            selected()
                 .filter_map(|name| owners.get(name))
                 .map(|owner| (owner.component_id.as_str(), owner.module_id.as_str()))
                 .collect::<HashSet<_>>()
@@ -90,7 +92,7 @@ impl ModuleCatalog {
         });
         let mut offers = HashMap::new();
         let mut builtins = Vec::new();
-        for name in selected {
+        for name in selected() {
             if let Some(tool) = RequestUserInputTool::named(name) {
                 builtins.push(tool);
             } else {
@@ -111,7 +113,7 @@ impl ModuleCatalog {
                 }
             });
         let mut selected_process_tools = Vec::new();
-        for name in selected {
+        for name in selected() {
             let Some(matches) = offers.get(name.as_str()) else {
                 continue;
             };
@@ -219,11 +221,14 @@ fn process_specs<'a>(
 
 impl ToolListing {
     pub(crate) fn sorted(mut specs: Vec<(ToolSource, Self)>) -> Vec<(ToolSource, Self)> {
-        specs.sort_by(|(left_owner, left), (right_owner, right)| {
-            left.name
-                .cmp(&right.name)
-                .then_with(|| left_owner.label().cmp(&right_owner.label()))
-        });
+        specs.sort_by(|(_, left), (_, right)| left.name.cmp(&right.name));
+        // Most names have one provider. For ties, format each source label
+        // once rather than allocating both labels for every comparison.
+        for group in specs.chunk_by_mut(|(_, left), (_, right)| left.name == right.name) {
+            if group.len() > 1 {
+                group.sort_by_cached_key(|(source, _)| source.label());
+            }
+        }
         specs
     }
 }
@@ -293,6 +298,42 @@ mod inspection_tests {
             error.contains("\"unavailable\"/tool/broken_probe"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn disabled_components_keep_filtered_inspection_selection_and_ordered_errors() {
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path();
+        let config: AppConfig = serde_json::from_value(json!({
+            "tools": { "enabled": ["unavailable_a", "request_user_input", "unavailable_z"] },
+        }))
+        .unwrap();
+        let catalog = ModuleCatalog::from_config(&config).unwrap();
+        let Err(error) = catalog.build_tools_for_inspection(&config, cwd) else {
+            panic!("the first unavailable selection must be reported");
+        };
+        assert!(error.to_string().contains("unavailable_a"));
+        let filtered: AppConfig = serde_json::from_value(json!({
+            "tools": config.tools,
+            "disabled_components": [{
+                "id": "disabled-probe",
+                "unbound_tools": ["unavailable_a", "unavailable_z"]
+            }],
+            "components": {
+                "disabled-probe": {
+                    "command": cwd.join("absent-disabled-worker"),
+                    "exports": { "tool": { "disabled-probe": {} } }
+                }
+            }
+        }))
+        .unwrap();
+        let filtered_catalog = ModuleCatalog::from_config(&filtered).unwrap();
+        let tools = filtered_catalog
+            .build_tools_for_inspection(&filtered, cwd)
+            .unwrap();
+        assert!(tools.get("request_user_input").is_some());
+        assert!(tools.get("unavailable_a").is_none());
+        assert!(tools.get("unavailable_z").is_none());
     }
 
     #[test]

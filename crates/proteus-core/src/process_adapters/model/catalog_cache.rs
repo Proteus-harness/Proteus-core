@@ -48,7 +48,12 @@ impl ConnectionCatalog {
 
     fn record(&self, catalog: CachedCatalog) -> SharedCatalog {
         let catalog = catalog.map(Arc::new);
-        *self.cached.lock().unwrap() = Some((Some(Instant::now()), catalog.clone()));
+        let retired = self
+            .cached
+            .lock()
+            .unwrap()
+            .replace((Some(Instant::now()), catalog.clone()));
+        drop(retired);
         catalog
     }
 
@@ -201,21 +206,24 @@ fn connection_entry(key: [u8; 32]) -> Entry {
         entry.touch();
         return entry.clone();
     }
-    if catalogs.len() >= MAX_CONNECTIONS {
+    let retired = if catalogs.len() >= MAX_CONNECTIONS {
         let oldest = catalogs
             .iter()
             .filter(|(_, entry)| Arc::strong_count(entry) == 1)
             .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
             .map(|(key, _)| *key);
-        if let Some(oldest) = oldest {
-            catalogs.remove(&oldest);
-        }
-    }
+        oldest.and_then(|key| catalogs.remove(&key))
+    } else {
+        None
+    };
     let entry = Entry::default();
     entry.touch();
     if catalogs.len() < MAX_CONNECTIONS {
         catalogs.insert(key, entry.clone());
     }
+    // An evicted connection can own the last copy of its catalog.
+    drop(catalogs);
+    drop(retired);
     entry
 }
 

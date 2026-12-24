@@ -36,15 +36,62 @@ pub(super) fn encoded_json_response(
     body: serde_json::Result<Vec<u8>>,
 ) -> HttpResponse {
     match body {
-        Ok(body) => response_with_body(status, "application/json", Bytes::from(body)),
+        Ok(mut body) => {
+            trim_large_wire_buffer(&mut body);
+            response_with_body(status, "application/json", Bytes::from(body))
+        }
         Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("{error:#}")),
     }
 }
 
 pub(super) fn ndjson_line(value: &impl serde::Serialize) -> serde_json::Result<Bytes> {
     let mut line = serde_json::to_vec(value)?;
+    // A delimiter must not double a full history buffer before queuing it.
+    line.reserve_exact(1);
     line.push(b'\n');
+    trim_large_wire_buffer(&mut line);
     Ok(line.into())
+}
+
+fn trim_large_wire_buffer(buffer: &mut Vec<u8>) {
+    // Includes both regular history responses and streamed resume pages.
+    // A slow client should not hold large unused serialization headroom.
+    if buffer.capacity() - buffer.len() >= (buffer.len() / 2).max(64 * 1024) {
+        buffer.shrink_to_fit();
+    }
+}
+
+#[cfg(test)]
+mod ndjson_tests {
+    use super::*;
+
+    #[test]
+    fn resume_frame_keeps_wire_bytes_but_not_large_spare_capacity() {
+        // Escaped line breaks cause many small writes by the real serializer.
+        // This history fills the 256 KiB geometric bucket exactly as JSON.
+        let value = "\n".repeat(131_071);
+        let mut expected = serde_json::to_vec(&value).unwrap();
+        expected.push(b'\n');
+        let line = ndjson_line(&value).unwrap();
+        assert_eq!(line.as_ref(), expected);
+        let line = line.try_into_mut().unwrap();
+        assert_eq!(line.len(), 262_145);
+        assert_eq!(line.capacity(), line.len());
+
+        // A frame that is already over capacity before its newline is trimmed
+        // only when that spare capacity is large, as for ordinary HTTP JSON.
+        let value = "\n".repeat(140_000);
+        let mut expected = serde_json::to_vec(&value).unwrap();
+        expected.push(b'\n');
+        let line = ndjson_line(&value).unwrap();
+        assert_eq!(line.as_ref(), expected);
+        let line = line.try_into_mut().unwrap();
+        assert_eq!(line.capacity(), line.len());
+
+        let small = "control response";
+        let line = ndjson_line(&small).unwrap();
+        assert_eq!(line.as_ref(), b"\"control response\"\n");
+    }
 }
 
 // Producers keep their own order and error handling. Never buffer the stream here.

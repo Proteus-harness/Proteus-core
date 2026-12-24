@@ -156,9 +156,9 @@ pub(crate) fn checkout(root: &Path, branch: &str, create: bool) -> Result<Change
     changes(root)
 }
 
-fn git(root: &Path, args: &[&str], paths: &[String], action: &str) -> Result<()> {
+fn git(root: &Path, args: &[&str], paths: &[impl AsRef<OsStr>], action: &str) -> Result<()> {
     let mut args = os(args);
-    args.extend(paths.iter().map(OsStr::new));
+    args.extend(paths.iter().map(AsRef::as_ref));
     write(root, &args)?.checked(action)?;
     Ok(())
 }
@@ -170,11 +170,21 @@ fn selected(root: &Path, selection: &Selection) -> Result<Vec<SelectedChange>> {
         !scoped.truncated,
         "too many changes in the selection; narrow it down"
     );
-    let mut entries = scoped.entries;
+    let entries = scoped.entries;
     if let Selection::Paths(_) = selection {
         // A pathspec hides the other side of a staged rename from status, so the
         // pair is taken from the bounded listing of the whole cwd.
         let renames = scan_selected(root, &[".".to_owned()], true)?.entries;
+        return Ok(merge_selected_renames(entries, renames));
+    }
+    Ok(entries)
+}
+
+fn merge_selected_renames(
+    mut entries: Vec<SelectedChange>,
+    renames: Vec<SelectedChange>,
+) -> Vec<SelectedChange> {
+    if entries.len() < 32 || renames.len() < 32 {
         for rename in renames {
             let paired = |change: &SelectedChange| {
                 change.path == rename.path || rename.original.as_ref() == Some(&change.path)
@@ -184,16 +194,56 @@ fn selected(root: &Path, selection: &Selection) -> Result<Vec<SelectedChange>> {
                 entries.push(rename);
             }
         }
+        return entries;
     }
-    Ok(entries)
+
+    // Track every active row, including paths reported twice (such as an index
+    // deletion and an untracked replacement). Renames become candidates for
+    // later pairs exactly as in the small path. Compact only once at the end.
+    use std::collections::HashMap;
+    let mut current = HashMap::with_capacity(entries.len());
+    // Only initial rows can share a path; a rename removes its whole pair
+    // before inserting itself as the sole row for its destination.
+    let mut previous = Vec::with_capacity(entries.len());
+    let mut keep = vec![false; entries.len() + renames.len()];
+    for (index, entry) in entries.iter().enumerate() {
+        previous.push(current.insert(entry.path.as_str(), index));
+        keep[index] = true;
+    }
+    for (rename_index, rename) in renames.iter().enumerate() {
+        let mut matched = false;
+        for path in [Some(rename.path.as_str()), rename.original.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            let mut row = current.remove(path);
+            while let Some(index) = row {
+                keep[index] = false;
+                matched = true;
+                row = previous.get(index).copied().flatten();
+            }
+        }
+        if matched {
+            let index = entries.len() + rename_index;
+            keep[index] = true;
+            current.insert(rename.path.as_str(), index);
+        }
+    }
+    drop((current, previous));
+    entries
+        .into_iter()
+        .chain(renames)
+        .zip(keep)
+        .filter_map(|(entry, keep)| keep.then_some(entry))
+        .collect()
 }
 
 /// Exact entry paths plus rename sources that lie inside the session cwd.
-fn with_sources<'a>(changes: impl Iterator<Item = &'a SelectedChange>) -> Vec<String> {
+fn with_sources<'a>(changes: impl Iterator<Item = &'a SelectedChange>) -> Vec<&'a str> {
     let mut paths = Vec::new();
     for change in changes {
-        paths.push(change.path.clone());
-        paths.extend(change.original.clone());
+        paths.push(change.path.as_str());
+        paths.extend(change.original.as_deref());
     }
     paths
 }
@@ -221,5 +271,24 @@ fn remove_untracked(root: &Path, relative: &str) -> Result<()> {
         Ok(_) => Ok(fs::remove_file(target)?),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn bulk_rename_paths_borrow_both_buffers_in_git_argument_order() {
+    let entries = (0..400)
+        .map(|index| SelectedChange {
+            path: format!("rename-{index}"),
+            original: Some(format!("original-{index}")),
+            staged: true,
+            untracked: false,
+        })
+        .collect::<Vec<_>>();
+    let arguments = with_sources(entries.iter());
+    assert_eq!(arguments.len(), 800);
+    for (pair, entry) in arguments.chunks_exact(2).zip(&entries) {
+        assert_eq!(pair[0].as_ptr(), entry.path.as_ptr());
+        assert_eq!(pair[1].as_ptr(), entry.original.as_ref().unwrap().as_ptr());
     }
 }

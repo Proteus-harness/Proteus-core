@@ -2,6 +2,7 @@
 import json
 import sys
 import os
+import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -468,6 +469,20 @@ class ConformanceSelection(unittest.TestCase):
         for package in ("proteus-module-*", "proteus-module-sdk@0.2.0"):
             self.assert_source_only(["-p", package])
 
+    @unittest.skipUnless(os.name == "posix", "POSIX inventory symlinks")
+    def test_inventory_exposes_only_the_selected_workers(self):
+        with TemporaryDirectory() as shared, TemporaryDirectory() as system:
+            for binary in [Path(shared, "git"), Path(shared, "worker"), Path(system, "git")]:
+                binary.touch(mode=0o700)
+            env = {"PATH": system}
+            with runner.ExitStack() as resources:
+                worker = Path(shared, "worker")
+                runner.add_inventory(env, {"selected": str(worker)}, resources)
+                link = Path(shutil.which("worker", path=env["PATH"]))
+                self.assertEqual(link.resolve(), worker.resolve())
+                self.assertEqual(shutil.which("git", path=env["PATH"]), str(Path(system, "git")))
+            self.assertFalse(link.exists())
+
     def test_capability_environment_uses_only_the_skill_pack(self):
         fixture = {"skill-pack": "/fixture/bin/skill-pack"}
         for options in (["-p", "proteus-core", "--test", "capability_environment"],
@@ -477,7 +492,7 @@ class ConformanceSelection(unittest.TestCase):
                 env = self.assert_locked_run(
                     options, (0, 0), {"PATH": "/original/bin"}, single="skill-pack")
                 self.assertEqual(json.loads(env["PROTEUS_TEST_MODULE_BINARIES"]), fixture)
-                self.assertEqual(env["PATH"], os.pathsep.join(["/fixture/bin", "/original/bin"]))
+                self.assertEqual(env["PATH"].split(os.pathsep)[1:], ["/original/bin"])
                 self.assertNotIn("PROTEUS_TEST_SESSION_STORAGE_MODULE", env)
                 self.assertNotIn("PROTEUS_TEST_REFERENCE_MODULE", env)
 

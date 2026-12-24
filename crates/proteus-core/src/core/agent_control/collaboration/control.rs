@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
+    fmt,
     sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 
@@ -161,8 +162,11 @@ impl CollaborationControl {
         role: &str,
     ) -> Result<AgentReservation> {
         let path = AgentAddress::child(task_name)?;
+        // Declare before the lock so an evicted session is freed after it,
+        // including if admission returns early.
+        let _retired_session;
         let mut state = self.lock()?;
-        state.ensure_session(session_id)?;
+        _retired_session = state.ensure_session(session_id)?;
         let seq = state.next_seq;
         state.next_seq = state.next_seq.wrapping_add(1);
         let session = state
@@ -172,8 +176,7 @@ impl CollaborationControl {
         if session.agents.contains_key(&path) {
             bail!("task_name '{task_name}' is already owned by this session");
         }
-        session.prune_for_spawn()?;
-        session.ensure_completion_capacity()?;
+        session.prepare_spawn()?;
         session.agents.insert(
             path.clone(),
             AgentRecord {
@@ -271,7 +274,17 @@ impl CollaborationControl {
         generation: u64,
         result: Result<AgentControlResult>,
     ) {
-        let notify = {
+        // Formatting a result can allocate or run a component's Display
+        // implementation. Only publication needs the collaboration lock.
+        let (outcome, summary, error) = match result {
+            Ok(result) => (
+                terminal_result(&result),
+                Some(retain_summary(result.summary, MAX_RETAINED_SUMMARY_BYTES)),
+                None,
+            ),
+            Err(error) => (AgentOutcome::Error, None, Some(completion_error(&error))),
+        };
+        let (notify, retired_owner) = {
             let Ok(mut state) = self.lock() else {
                 return;
             };
@@ -284,26 +297,11 @@ impl CollaborationControl {
             if record.generation != generation || record.outcome.is_some() {
                 return;
             }
-            let (outcome, summary, error) = match result {
-                Ok(result) => (
-                    terminal_result(&result),
-                    Some(retain_summary(result.summary, MAX_RETAINED_SUMMARY_BYTES)),
-                    None,
-                ),
-                Err(error) => (
-                    AgentOutcome::Error,
-                    None,
-                    Some(retain_summary(
-                        format!("{error:#}"),
-                        MAX_RETAINED_ERROR_BYTES,
-                    )),
-                ),
-            };
             record.outcome = Some(outcome);
             // The completion queue owns the one-shot presentation data. The
             // originating host owns a full AgentWorkflowContext/registry snapshot
             // and is needed only while the child is addressable.
-            record.owned_handle = None;
+            let retired_owner = record.owned_handle.take();
             record.interrupt_requested = false;
             let mut snapshot = view(path, record);
             snapshot.summary = summary;
@@ -313,8 +311,9 @@ impl CollaborationControl {
                 history: record.history.clone(),
             };
             session.completions.push_back(completion);
-            session.notify.clone()
+            (session.notify.clone(), retired_owner)
         };
+        drop(retired_owner);
         notify.notify_waiters();
     }
 
@@ -363,8 +362,11 @@ impl CollaborationControl {
     }
 
     pub(super) fn session_notify(&self, session_id: SessionId) -> Result<Arc<Notify>> {
+        // Declare before the lock so an evicted session is freed after it,
+        // including if admission returns early.
+        let _retired_session;
         let mut state = self.lock()?;
-        state.ensure_session(session_id)?;
+        _retired_session = state.ensure_session(session_id)?;
         Ok(state
             .sessions
             .get(&session_id)
@@ -519,26 +521,26 @@ impl CollaborationControl {
 }
 
 impl ControlState {
-    fn ensure_session(&mut self, session_id: SessionId) -> Result<()> {
+    fn ensure_session(&mut self, session_id: SessionId) -> Result<Option<SessionState>> {
         if self.sessions.contains_key(&session_id) {
-            return Ok(());
+            return Ok(None);
         }
-        while self.sessions.len() >= MAX_SESSIONS {
-            let evict = self
+        // Each insertion can make room for only one new session, and all
+        // insertions go through this cap.
+        let retired = if self.sessions.len() >= MAX_SESSIONS {
+            let id = self
                 .sessions
                 .iter()
                 .filter(|(_, session)| session.all_terminal())
                 .min_by_key(|(_, session)| session.seq)
-                .map(|(id, _)| *id);
-            match evict {
-                Some(id) => {
-                    self.sessions.remove(&id);
-                }
-                None => bail!(
+                .map(|(id, _)| *id)
+                .ok_or_else(|| anyhow!(
                     "collaboration session capacity reached ({MAX_SESSIONS}); active sessions are not evicted"
-                ),
-            }
-        }
+                ))?;
+            self.sessions.remove(&id)
+        } else {
+            None
+        };
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         self.sessions.insert(
@@ -550,7 +552,7 @@ impl ControlState {
                 completions: VecDeque::new(),
             },
         );
-        Ok(())
+        Ok(retired)
     }
 }
 
@@ -561,37 +563,48 @@ impl SessionState {
             .all(|record| record.outcome.is_some() && record.reserved_generation.is_none())
     }
 
-    fn prune_for_spawn(&mut self) -> Result<()> {
-        while self.agents.len() >= MAX_AGENTS_PER_SESSION {
-            let evict = self
-                .agents
-                .iter()
-                .filter(|(_, record)| {
-                    record.outcome.is_some() && record.reserved_generation.is_none()
-                })
-                .min_by_key(|(_, record)| record.seq)
-                .map(|(path, _)| path.clone());
-            match evict {
-                Some(path) => {
-                    self.agents.remove(&path);
-                    self.completions
-                        .retain(|queued| queued.snapshot.path != path);
-                }
-                None => bail!(
-                    "collaboration agent capacity reached ({MAX_AGENTS_PER_SESSION}); active agents are not evicted"
-                ),
-            }
+    fn prepare_spawn(&mut self) -> Result<()> {
+        if self.agents.len() < MAX_AGENTS_PER_SESSION {
+            return self.ensure_completion_capacity();
         }
+        let path = self
+            .agents
+            .iter()
+            .filter(|(_, record)| {
+                record.outcome.is_some() && record.reserved_generation.is_none()
+            })
+            .min_by_key(|(_, record)| record.seq)
+            .map(|(path, _)| path)
+            .ok_or_else(|| anyhow!(
+                "collaboration agent capacity reached ({MAX_AGENTS_PER_SESSION}); active agents are not evicted"
+            ))?;
+        // Some terminal agents have already had their notifications drained.
+        // Do not delete their resume address if that still leaves no room
+        // to admit the new child.
+        let removed = self
+            .completions
+            .iter()
+            .filter(|queued| queued.snapshot.path == *path)
+            .count();
+        self.ensure_completion_capacity_for_queue(self.completions.len() - removed)?;
+        let path = path.clone();
+        self.agents.remove(&path);
+        self.completions
+            .retain(|queued| queued.snapshot.path != path);
         Ok(())
     }
 
     fn ensure_completion_capacity(&self) -> Result<()> {
+        self.ensure_completion_capacity_for_queue(self.completions.len())
+    }
+
+    fn ensure_completion_capacity_for_queue(&self, queued: usize) -> Result<()> {
         let active = self
             .agents
             .values()
             .filter(|record| record.outcome.is_none() || record.reserved_generation.is_some())
             .count();
-        if self.completions.len().saturating_add(active) >= MAX_OUTSTANDING_COMPLETIONS {
+        if queued.saturating_add(active) >= MAX_OUTSTANDING_COMPLETIONS {
             bail!(
                 "collaboration completion capacity reached ({MAX_OUTSTANDING_COMPLETIONS}); drain updates with wait_agent before starting more work"
             );
@@ -632,6 +645,51 @@ fn view(path: &AgentAddress, record: &AgentRecord) -> AgentRecordSnapshot {
     }
 }
 
+fn completion_error(error: &anyhow::Error) -> String {
+    #[derive(Default)]
+    struct Prefix {
+        text: String,
+        truncated: bool,
+    }
+
+    impl fmt::Write for Prefix {
+        fn write_str(&mut self, fragment: &str) -> fmt::Result {
+            if self.truncated {
+                return Err(fmt::Error);
+            }
+            let remaining = MAX_RETAINED_ERROR_BYTES - self.text.len();
+            let end = fragment.floor_char_boundary(remaining);
+            self.truncated = end != fragment.len();
+            let needed = self.text.len() + end;
+            if needed > self.text.capacity() {
+                let next = needed
+                    .max(self.text.capacity() * 2)
+                    .min(MAX_RETAINED_ERROR_BYTES);
+                self.text.reserve_exact(next - self.text.len());
+            }
+            // If a scalar straddles the limit, later fragments may not fill
+            // the unused bytes: the excerpt must stay an exact prefix.
+            self.text.push_str(&fragment[..end]);
+            if self.truncated {
+                Err(fmt::Error)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let mut prefix = Prefix::default();
+    let formatted = fmt::write(&mut prefix, format_args!("{error:#}"));
+    if prefix.truncated {
+        // The prefix is complete. Propagate the writer's stop signal through
+        // Display so no formatter has to render discarded suffix fragments.
+        prefix.text.shrink_to_fit();
+    } else {
+        formatted.expect("completion error formats");
+    }
+    prefix.text
+}
+
 fn terminal_result(result: &AgentControlResult) -> AgentOutcome {
     let child_thread_id = result
         .metadata
@@ -661,6 +719,36 @@ fn normalize_target(target: &str) -> Result<AgentAddress> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admitting_a_session_evicts_the_oldest_terminal_session_not_an_active_one() {
+        let control = CollaborationControl::default();
+        let active = crate::domain::new_session_id();
+        control.reserve(active, "running", "role").unwrap();
+        let terminal = crate::domain::new_session_id();
+        let agent = control.reserve(terminal, "finished", "role").unwrap();
+        control.complete(
+            terminal,
+            &agent.path,
+            agent.generation,
+            Ok(AgentControlResult::new(
+                "completed child",
+                AgentLifecycleStatus::Completed,
+            )),
+        );
+        for _ in 2..MAX_SESSIONS {
+            control
+                .session_notify(crate::domain::new_session_id())
+                .unwrap();
+        }
+
+        let incoming = crate::domain::new_session_id();
+        control.reserve(incoming, "new", "role").unwrap();
+        assert_eq!(control.list(active, None).unwrap().len(), 1);
+        assert_eq!(control.list(incoming, None).unwrap().len(), 1);
+        assert!(control.drain_completions(terminal).unwrap().is_empty());
+        assert!(!control.lock().unwrap().sessions.contains_key(&terminal));
+    }
 
     #[test]
     fn long_summaries_and_errors_are_owned_only_by_the_completion_queue() {
@@ -708,5 +796,110 @@ mod tests {
                 .iter()
                 .all(|row| { row.summary.is_none() && row.error.is_none() })
         );
+    }
+
+    #[test]
+    fn completion_stops_formatting_after_utf8_prefix_is_full() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        #[derive(Debug)]
+        struct FragmentedError(Arc<AtomicUsize>);
+        impl fmt::Display for FragmentedError {
+            fn fmt(&self, writer: &mut fmt::Formatter<'_>) -> fmt::Result {
+                writer.write_str(&"x".repeat(MAX_RETAINED_ERROR_BYTES - 1))?;
+                writer.write_str("🦀")?;
+                self.0.fetch_add(1, Relaxed);
+                writer.write_str("discarded")
+            }
+        }
+        impl std::error::Error for FragmentedError {}
+
+        let control = CollaborationControl::default();
+        let session = crate::domain::new_session_id();
+        let failed = control.reserve(session, "failure", "role").unwrap();
+        let suffix_visits = Arc::new(AtomicUsize::new(0));
+        control.complete(
+            session,
+            &failed.path,
+            failed.generation,
+            Err(anyhow::Error::new(FragmentedError(Arc::clone(
+                &suffix_visits,
+            )))),
+        );
+        let output = control.drain_completions(session).unwrap();
+        assert_eq!(output.len(), 1);
+        assert_eq!(
+            output[0].error.as_deref(),
+            Some("x".repeat(MAX_RETAINED_ERROR_BYTES - 1).as_str()),
+        );
+        assert_eq!(suffix_visits.load(Relaxed), 0);
+    }
+
+    fn filled_registry() -> (CollaborationControl, SessionId) {
+        let control = CollaborationControl::default();
+        let session = crate::domain::new_session_id();
+        for i in 0..MAX_AGENTS_PER_SESSION {
+            let agent = control
+                .reserve(session, &format!("worker_{i}"), "role")
+                .unwrap();
+            control.complete(
+                session,
+                &agent.path,
+                agent.generation,
+                Ok(
+                    AgentControlResult::new("done", AgentLifecycleStatus::Completed)
+                        .with_child_thread_id(crate::domain::new_thread_id())
+                        .with_metadata(serde_json::json!({ "resumable": true })),
+                ),
+            );
+        }
+        (control, session)
+    }
+
+    #[test]
+    fn rejected_spawn_keeps_oldest_resumable_agent_if_pruning_cannot_free_a_slot() {
+        let (control, session) = filled_registry();
+        let old = control.list(session, Some("worker_0")).unwrap();
+        assert!(old[0].child_thread_id.is_some());
+        let drained = control.drain_completions(session).unwrap().len();
+        assert_eq!(drained, MAX_COMPLETIONS_PER_WAIT);
+        for i in drained..2 * drained {
+            assert!(matches!(
+                control
+                    .begin_followup(session, &format!("worker_{i}"))
+                    .unwrap(),
+                FollowupRequest::Idle(_)
+            ));
+        }
+        let rejection = control.reserve(session, "new", "role").err().unwrap();
+        assert!(
+            rejection
+                .to_string()
+                .contains("completion capacity reached")
+        );
+        let remaining = control.list(session, Some("worker_0")).unwrap();
+        assert_eq!(
+            remaining.len(),
+            1,
+            "refusing a new child must not delete the old resume address"
+        );
+        assert_eq!(remaining[0].child_thread_id, old[0].child_thread_id);
+
+        assert_eq!(control.drain_completions(session).unwrap().len(), drained);
+        control.reserve(session, "new", "role").unwrap();
+        assert!(control.list(session, Some("worker_0")).unwrap().is_empty());
+        assert_eq!(
+            control.list(session, None).unwrap().len(),
+            MAX_AGENTS_PER_SESSION
+        );
+    }
+
+    #[test]
+    fn full_queue_can_admit_spawn_if_evicted_agent_has_a_queued_completion() {
+        let (control, session) = filled_registry();
+        control.reserve(session, "new", "role").unwrap();
+        assert!(control.list(session, Some("worker_0")).unwrap().is_empty());
+        let drained = control.drain_completions(session).unwrap();
+        assert_eq!(drained[0].task_name, "worker_1");
     }
 }

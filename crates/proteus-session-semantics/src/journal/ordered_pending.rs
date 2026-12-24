@@ -10,6 +10,18 @@ pub(super) fn ordered_pending_ids<'a, K: Copy + Ord + 'a>(
     if completed.is_empty() {
         return requested.copied().collect();
     }
+    // Restored checkpoints can have many completion keys not represented in
+    // this request view. A sparse lookup need not walk that entire prefix.
+    if requested
+        .size_hint()
+        .1
+        .is_some_and(|upper| upper < completed.len() / 32)
+    {
+        return requested
+            .filter(|id| !completed.contains(*id))
+            .copied()
+            .collect();
+    }
     let mut completed = completed.iter().peekable();
     requested
         .filter(|requested| {
@@ -79,6 +91,24 @@ mod tests {
             self.comparisons.set(self.comparisons.get() + 1);
             self.id.cmp(&other.id)
         }
+    }
+
+    #[test]
+    fn sparse_requests_do_not_scan_the_completion_prefix() {
+        const COMPLETIONS: usize = 50_000;
+        let comparisons = Cell::new(0);
+        let row = |id| Counted {
+            id,
+            comparisons: &comparisons,
+        };
+        let complete: OrdSet<_> = (0..COMPLETIONS).map(row).collect();
+        let requested = [row(COMPLETIONS - 1), row(COMPLETIONS + 1)];
+        comparisons.set(0);
+        let pending = ordered_pending_ids(requested.iter(), &complete);
+        let probes = comparisons.get();
+        assert!(pending.into_iter().map(|key| key.id).eq([COMPLETIONS + 1]));
+        println!("sparse requests: {probes} comparisons against {COMPLETIONS} completions");
+        assert!(probes < 256, "sparse requests scanned old completion IDs");
     }
 
     #[test]

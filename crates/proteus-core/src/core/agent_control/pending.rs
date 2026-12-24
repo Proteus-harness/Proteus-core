@@ -58,41 +58,47 @@ impl PendingChildren {
         agent_target: Option<AgentAddress>,
         max_parallel: usize,
         evictable_when_ready: bool,
-    ) -> Result<()> {
-        if self.entries.contains_key(spawn_id) {
-            bail!("duplicate subagent spawn_id: {spawn_id}");
-        }
-        while self.entries.len() >= max_parallel {
-            let finished_oldest = self
-                .entries
-                .iter()
-                .filter(|(_, entry)| entry.evictable_when_ready && entry.outcome.is_ready())
-                .min_by_key(|(_, entry)| entry.seq)
-                .map(|(id, _)| id.clone());
-            match finished_oldest {
-                Some(id) => {
-                    self.entries.remove(&id);
-                }
-                None => bail!(
-                    "too many concurrent subagent children (max_parallel {max_parallel}); \
-                     wait for spawned tasks before starting new ones"
-                ),
+    ) -> (Result<()>, Vec<PendingChild>) {
+        // Keep displaced terminal payloads alive until the caller has
+        // released its shared registry lock, including on admission failure.
+        let mut retired = Vec::new();
+        let result = (|| {
+            if self.entries.contains_key(spawn_id) {
+                bail!("duplicate subagent spawn_id: {spawn_id}");
             }
-        }
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1);
-        self.entries.insert(
-            spawn_id.to_owned(),
-            PendingChild {
-                seq,
-                cancel,
-                mailbox,
-                agent_target,
-                outcome: Arc::new(PendingOutcome::default()),
-                evictable_when_ready,
-            },
-        );
-        Ok(())
+            while self.entries.len() >= max_parallel {
+                let finished_oldest = self
+                    .entries
+                    .iter()
+                    .filter(|(_, entry)| entry.evictable_when_ready && entry.outcome.is_ready())
+                    .min_by_key(|(_, entry)| entry.seq)
+                    .map(|(id, _)| id.clone());
+                match finished_oldest {
+                    Some(id) => {
+                        retired.extend(self.entries.remove(&id));
+                    }
+                    None => bail!(
+                        "too many concurrent subagent children (max_parallel {max_parallel}); \
+                         wait for spawned tasks before starting new ones"
+                    ),
+                }
+            }
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
+            self.entries.insert(
+                spawn_id.to_owned(),
+                PendingChild {
+                    seq,
+                    cancel,
+                    mailbox,
+                    agent_target,
+                    outcome: Arc::new(PendingOutcome::default()),
+                    evictable_when_ready,
+                },
+            );
+            Ok(())
+        })();
+        (result, retired)
     }
 
     /// Прикрепляет JoinHandle к зарезервированному слоту.
@@ -246,6 +252,7 @@ mod tests {
         let mut pending = PendingChildren::default();
         pending
             .reserve("a", CancellationToken::new(), mailbox(), None, 4, true)
+            .0
             .expect("reserve");
         pending.attach("a", dummy_join());
         let outcome = pending.outcome("a").expect("outcome");
@@ -263,10 +270,12 @@ mod tests {
         let mut pending = PendingChildren::default();
         pending
             .reserve("a", CancellationToken::new(), mailbox(), None, 1, true)
+            .0
             .expect("reserve");
         // Слот занят активной (не завершённой) резервацией: cap жёсткий.
         let error = pending
             .reserve("b", CancellationToken::new(), mailbox(), None, 1, true)
+            .0
             .expect_err("cap");
         assert!(error.to_string().contains("max_parallel"));
     }
@@ -276,6 +285,7 @@ mod tests {
         let mut pending = PendingChildren::default();
         pending
             .reserve("a", CancellationToken::new(), mailbox(), None, 1, true)
+            .0
             .expect("reserve");
         pending.attach("a", dummy_join());
         let outcome = pending.outcome("a").expect("outcome");
@@ -284,6 +294,7 @@ mod tests {
         }
         pending
             .reserve("b", CancellationToken::new(), mailbox(), None, 1, true)
+            .0
             .expect("evicts finished entry");
         assert!(pending.outcome("a").is_err(), "запись вытеснена");
     }
@@ -293,6 +304,7 @@ mod tests {
         let mut pending = PendingChildren::default();
         pending
             .reserve("a", CancellationToken::new(), mailbox(), None, 1, false)
+            .0
             .expect("reserve retained child");
         pending.attach("a", dummy_join());
         let outcome = pending.outcome("a").expect("outcome");
@@ -302,6 +314,7 @@ mod tests {
 
         let error = pending
             .reserve("b", CancellationToken::new(), mailbox(), None, 1, true)
+            .0
             .expect_err("control-owned result must remain addressable");
         assert!(error.to_string().contains("max_parallel"));
         assert!(pending.outcome("a").is_ok());
@@ -314,9 +327,11 @@ mod tests {
         let second = CancellationToken::new();
         pending
             .reserve("a", first.clone(), mailbox(), None, 4, true)
+            .0
             .expect("reserve a");
         pending
             .reserve("b", second.clone(), mailbox(), None, 4, true)
+            .0
             .expect("reserve b");
         pending.begin_cancel_and_close_mailbox("a").expect("cancel");
         assert!(first.is_cancelled());
@@ -330,6 +345,7 @@ mod tests {
         let token = CancellationToken::new();
         pending
             .reserve("a", token.clone(), mailbox(), None, 1, true)
+            .0
             .expect("reserve");
         pending.attach("a", dummy_join());
         let outcome = pending.outcome("a").expect("outcome");
@@ -345,6 +361,7 @@ mod tests {
         let mut pending = PendingChildren::default();
         pending
             .reserve("a", CancellationToken::new(), mailbox(), None, 1, true)
+            .0
             .unwrap();
         let outcome = pending.outcome("a").unwrap();
         let result = AgentControlResult::new("finished", AgentLifecycleStatus::Completed);
@@ -354,6 +371,7 @@ mod tests {
         // The monitor completed, but another admission runs before the waiter.
         pending
             .reserve("b", CancellationToken::new(), mailbox(), None, 1, true)
+            .0
             .unwrap();
         assert!(
             pending.outcome("a").is_err(),
@@ -372,6 +390,7 @@ mod tests {
         let mut pending = PendingChildren::default();
         pending
             .reserve("a", CancellationToken::new(), mailbox(), None, 1, true)
+            .0
             .unwrap();
         let first = pending.outcome("a").unwrap();
         let second = pending.outcome("a").unwrap();
@@ -399,6 +418,7 @@ mod tests {
         let mut pending = PendingChildren::default();
         pending
             .reserve("a", CancellationToken::new(), mailbox(), None, 1, true)
+            .0
             .unwrap();
         let old = pending.outcome("a").unwrap();
         old.complete(Ok(AgentControlResult::new(
@@ -407,10 +427,12 @@ mod tests {
         )));
         pending
             .reserve("b", CancellationToken::new(), mailbox(), None, 1, true)
+            .0
             .unwrap();
         pending.release("b");
         pending
             .reserve("a", CancellationToken::new(), mailbox(), None, 1, true)
+            .0
             .unwrap();
         let replacement = pending.outcome("a").unwrap();
 
@@ -425,6 +447,7 @@ mod tests {
         let mut pending = PendingChildren::default();
         pending
             .reserve("a", CancellationToken::new(), mailbox(), None, 1, true)
+            .0
             .unwrap();
         let outcome = pending.outcome("a").unwrap();
         {

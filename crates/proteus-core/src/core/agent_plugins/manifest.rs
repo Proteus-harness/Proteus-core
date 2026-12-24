@@ -38,31 +38,26 @@ pub(super) fn parse(mut value: Value, warnings: &mut Vec<String>) -> Result<Mani
     let object = value
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("plugin.json must be an object"))?;
-    // Keep removal order: it also determines error precedence with ordered JSON maps.
-    let mut unknown = object.keys().filter(|key| {
-        ![
-            "$schema",
-            "name",
-            "version",
-            "description",
-            "author",
-            "homepage",
-            "repository",
-            "license",
-            "keywords",
-            "extensions",
-        ]
-        .contains(&key.as_str())
-    });
-    if let Some(first) = unknown.next() {
-        let mut keys = Vec::with_capacity(object.len());
-        keys.push(first.clone());
-        keys.extend(unknown.cloned());
-        for key in keys {
+    // Keep the map's visit order for warnings and for subsequent validation.
+    object.retain(|key, _| {
+        let known = matches!(
+            key.as_str(),
+            "$schema"
+                | "name"
+                | "version"
+                | "description"
+                | "author"
+                | "homepage"
+                | "repository"
+                | "license"
+                | "keywords"
+                | "extensions"
+        );
+        if !known {
             warnings.push(format!("unknown plugin.json field ignored: {key}"));
-            object.remove(&key);
         }
-    }
+        known
+    });
     for (key, value) in object.iter() {
         if key != "extensions" && value.is_null() {
             bail!("plugin.json field {key} has an invalid null value");

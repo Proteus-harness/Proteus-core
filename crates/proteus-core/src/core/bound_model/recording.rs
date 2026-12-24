@@ -56,18 +56,23 @@ pub(super) fn bound_recording_stream(
                 }
             };
             let Some(item) = item else {
+                drop(stream);
                 let failure = ModelFailure::other("model stream ended without Response event");
                 return reject(&recorder, exchange_id, progress, failure).await?;
             };
             let event = match item {
                 Ok(event) => event,
                 Err(error) => {
+                    drop(stream);
                     let failure = ModelFailure::from_error(&error);
                     return reject(&recorder, exchange_id, progress, failure).await?;
                 }
             };
             match event {
                 ModelStreamEvent::Response { mut response } => {
+                    // A terminal response no longer needs provider state.
+                    // Release it even if validation or durable recording fails.
+                    drop(stream);
                     if let Err(error) = progress.reconcile_response(&mut response) {
                         // Only accepted progress belongs to a failed exchange.
                         drop(response);
@@ -81,15 +86,13 @@ pub(super) fn bound_recording_stream(
                     recorder
                         .model_response_recorded(exchange_id, &response)
                         .await?;
-                    // Readers need not poll again after a recorded terminal event.
-                    drop(stream);
                     yield ModelStreamEvent::Response { response };
                     return;
                 }
                 ModelStreamEvent::Error { failure } => {
+                    drop(stream);
                     let failure = progress.attach_to_failure(failure);
                     let failure = record_failure(&recorder, exchange_id, failure).await?;
-                    drop(stream);
                     yield ModelStreamEvent::Error { failure };
                     return;
                 }
@@ -102,6 +105,7 @@ pub(super) fn bound_recording_stream(
                         }
                         Ok(false) => {}
                         Err(error) => {
+                            drop(stream);
                             let failure =
                                 ModelFailure::other(format!("model protocol error: {error}"));
                             return reject(&recorder, exchange_id, progress, failure).await?;

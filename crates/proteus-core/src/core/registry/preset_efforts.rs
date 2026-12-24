@@ -10,21 +10,23 @@ impl PresetEfforts {
     pub(super) fn from_config(config: &AppConfig) -> Self {
         let mut levels = Self::default();
         for preset in config.providers.values() {
-            for level in preset
+            let mut values = preset
                 .reasoning_efforts
                 .iter()
                 .chain(&preset.reasoning.effort)
-            {
-                let value = level.trim();
-                if value.is_empty() {
-                    continue;
-                }
-                let choices = levels
-                    .0
-                    .entry(preset.provider.clone())
-                    .or_default()
-                    .entry(preset.model.clone())
-                    .or_default();
+                .map(|level| level.trim())
+                .filter(|value| !value.is_empty());
+            let Some(first) = values.next() else {
+                continue;
+            };
+            // Resolve the route once, and leave all-blank presets unindexed.
+            let choices = levels
+                .0
+                .entry(preset.provider.clone())
+                .or_default()
+                .entry(preset.model.clone())
+                .or_default();
+            for value in std::iter::once(first).chain(values) {
                 if !choices.iter().any(|old| old == value) {
                     choices.push(value.to_owned());
                 }

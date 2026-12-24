@@ -31,7 +31,7 @@ static ACTIVE: Semaphore = Semaphore::const_new(4);
 pub(crate) struct ReportStream {
     fifo: Fifo<Row, Result<(), Failure>>,
     cursor: Uuid,
-    _permit: Arc<SemaphorePermit<'static>>,
+    permit: Arc<SemaphorePermit<'static>>,
     generation: Arc<Generation>,
     root: PathBuf,
     report_id: Uuid,
@@ -127,7 +127,7 @@ impl ReportStream {
         Ok(Self {
             fifo,
             cursor,
-            _permit: permit,
+            permit,
             generation,
             root,
             report_id: input.report_id,
@@ -167,9 +167,10 @@ impl ReportStream {
         let report_id = self.report_id;
         let count = rows.len() as u32;
         let root = self.root.clone();
-        let staged =
-            tokio::task::spawn_blocking(move || artifact::Staged::prepare(root, report_id, rows))
-                .await??;
+        let staged = spawn_report_stage(self.permit.clone(), move || {
+            artifact::Staged::prepare(root, report_id, rows)
+        })
+        .await??;
         // No await between publication and notification. A detached staging
         // task can only drop its private temporary file, never publish it.
         let expected = staged.report.sha256.clone();
@@ -189,6 +190,58 @@ impl ReportStream {
             count,
             sha256: report.sha256,
         })
+    }
+}
+
+// A disconnected report consumer can no longer publish, but its blocking
+// preparation still needs to count against the active-report cap until it stops.
+fn spawn_report_stage<R: Send + 'static>(
+    permit: Arc<SemaphorePermit<'static>>,
+    prepare: impl FnOnce() -> R + Send + 'static,
+) -> tokio::task::JoinHandle<R> {
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        prepare()
+    })
+}
+
+#[cfg(test)]
+mod staging_lifetime_tests {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn canceled_report_keeps_admission_until_blocking_stage_stops() {
+        static SLOT: Semaphore = Semaphore::const_new(1);
+        let permit = Arc::new(SLOT.try_acquire().unwrap());
+        let (started, entered) = oneshot::channel();
+        let (resume, blocked) = std::sync::mpsc::channel();
+        let report = tokio::spawn(async move {
+            spawn_report_stage(permit.clone(), move || {
+                started.send(()).unwrap();
+                blocked.recv().unwrap();
+            })
+            .await
+            .unwrap();
+            drop(permit);
+        });
+        entered.await.unwrap();
+        report.abort();
+        assert!(report.await.unwrap_err().is_cancelled());
+        let while_staged = SLOT.available_permits();
+        // Unblock even if the preceding observation is wrong, so a RED test
+        // can terminate its Tokio runtime instead of waiting for the stage.
+        resume.send(()).unwrap();
+        assert_eq!(
+            while_staged, 0,
+            "unfinished report staging stopped counting"
+        );
+        let permit = tokio::time::timeout(std::time::Duration::from_secs(1), SLOT.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(permit);
+        assert_eq!(SLOT.available_permits(), 1);
     }
 }
 

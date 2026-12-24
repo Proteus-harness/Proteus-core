@@ -191,7 +191,7 @@ impl Tool for RequestUserInputTool {
     }
 
     async fn invoke(&self, call: &ToolCall, ctx: ToolContext) -> Result<ToolResult> {
-        let request = parse_request(call.args.clone(), call.id.clone(), ctx.cwd)?;
+        let request = parse_request(&call.args, call.id.clone(), ctx.cwd)?;
         let transport = ctx
             .user_input
             .ok_or_else(|| anyhow!("{}: no user input transport configured", self.name))?;
@@ -212,11 +212,11 @@ impl Tool for RequestUserInputTool {
 }
 
 fn parse_request(
-    value: Value,
+    value: &Value,
     request_id: String,
     cwd: std::path::PathBuf,
 ) -> Result<UserInputRequest> {
-    let mut args: RequestUserInputArgs = serde_json::from_value(value)
+    let mut args = RequestUserInputArgs::deserialize(value)
         .map_err(|error| anyhow!("request_user_input: invalid args: {error}"))?;
     let questions = questions_from_args(&mut args)?;
     let mut request = UserInputRequest::new(request_id, cwd, questions);
@@ -411,7 +411,7 @@ mod tests {
     #[test]
     fn parses_group_title_and_option_preview() {
         let request = parse_request(
-            json!({
+            &json!({
                 "title": "Telegram bot",
                 "questions": [{
                     "id": "stack",

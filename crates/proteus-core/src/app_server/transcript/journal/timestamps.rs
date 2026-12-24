@@ -184,6 +184,13 @@ impl TranscriptTimestamps {
             .messages
             .get(&message.id)
             .filter(|at| at.sequence.is_some());
+        // No part can precede the first validated journal record, and a
+        // same-record tie keeps the canonical message date.
+        if let Some(at) = first
+            && at.sequence.is_some_and(|sequence| sequence.get() == 1)
+        {
+            return Some(at.timestamp_ms);
+        }
         message.parts.for_each_binding(|part_id, _, _| {
             if let Some(at) = self.parts.get(&part_id)
                 && at.sequence.is_some()

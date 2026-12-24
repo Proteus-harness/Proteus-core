@@ -235,10 +235,22 @@ pub(in crate::core::session_store::remote::view) fn append_section<
     } else {
         vec![]
     };
+    // Move decoded old rows through the writer so each one can retire after
+    // encoding. Borrow the caller's new rows without cloning their payloads.
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum AppendRow<'a, T> {
+        Old(T),
+        New(&'a T),
+    }
+
     write_pages(
         store,
         source,
-        partial.iter().chain(added.iter()),
+        partial
+            .into_iter()
+            .map(AppendRow::Old)
+            .chain(added.iter().map(AppendRow::New)),
         &mut section,
         rows.saturating_sub(PAGE_ROWS),
     )?;

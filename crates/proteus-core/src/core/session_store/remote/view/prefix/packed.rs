@@ -56,7 +56,9 @@ impl<C: Serialize> Packed<C, GeneratedBase64> {
         };
         crate::json_size::encoded_len(&overhead, limit).map(|_| ())
     }
+}
 
+impl Packed<Cow<'_, HashSet<CallId>>, GeneratedBase64> {
     pub(in crate::core::session_store::remote::view) fn into_bounded_value(self) -> Option<Value> {
         self.fits_bytes(LIMIT)?;
         // Match the derived field order, including when Map preserves insertion order.
@@ -67,7 +69,13 @@ impl<C: Serialize> Packed<C, GeneratedBase64> {
         object.insert("exchanges".to_owned(), Value::String(self.exchanges.0));
         object.insert("messages".to_owned(), Value::String(self.messages.0));
         object.insert("parts".to_owned(), Value::String(self.parts.0));
-        object.insert("calls".to_owned(), serde_json::to_value(self.calls).ok()?);
+        // Startup already owns the call IDs. Transfer them into the JSON
+        // array instead of serializing from a borrow and cloning every ID.
+        let calls = match self.calls {
+            Cow::Borrowed(calls) => calls.iter().cloned().map(Value::String).collect(),
+            Cow::Owned(calls) => calls.into_iter().map(Value::String).collect(),
+        };
+        object.insert("calls".to_owned(), Value::Array(calls));
         Some(Value::Object(object))
     }
 }
@@ -121,13 +129,24 @@ fn ids(set: &HashSet<Uuid>) -> GeneratedBase64 {
 }
 
 fn unpack<const N: usize>(s: String, mut visit: impl FnMut([u8; N]) -> Option<()>) -> Option<()> {
-    let raw = STANDARD.decode(s).ok()?;
-    let chunks = raw.chunks_exact(N);
-    if !chunks.remainder().is_empty() {
-        return None;
-    }
-    for bytes in chunks {
-        visit(bytes.try_into().ok()?)?;
+    // 48 records occupy a multiple of three bytes for either field
+    // width. Decode directly into fixed scratch while building the index.
+    let mut records = [[0; N]; 48];
+    let batch_bytes = records.as_flattened().len();
+    let encoded_bytes = base64::encoded_len(batch_bytes, true)?;
+    let mut chunks = s.as_bytes().chunks(encoded_bytes).peekable();
+    while let Some(chunk) = chunks.next() {
+        let len = STANDARD
+            .decode_slice(chunk, records.as_flattened_mut())
+            .ok()?;
+        // Internal batches may not contain padding, and the final batch
+        // must end exactly on a record boundary.
+        if !len.is_multiple_of(N) || (chunks.peek().is_some() && len != batch_bytes) {
+            return None;
+        }
+        for record in records[..len / N].iter().copied() {
+            visit(record)?;
+        }
     }
     Some(())
 }
@@ -305,3 +324,47 @@ impl PrefixIdentities {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod batch_reader_tests {
+    use super::*;
+
+    #[test]
+    fn packed_parts_cross_full_batches_and_reject_internal_padding() {
+        let expected: Vec<_> = (0u8..101).map(|x| [x; 17]).collect();
+        let field = pack(expected.iter().copied(), expected.len()).0;
+        let mut actual = Vec::new();
+        unpack(field, |part| {
+            actual.push(part);
+            Some(())
+        })
+        .unwrap();
+        assert_eq!(actual, expected);
+
+        // A complete encoded batch that ends in padding cannot be followed
+        // by another batch, even if both batches decode in isolation.
+        let padded = STANDARD.encode(vec![0; 48 * 17 - 1]);
+        let next = STANDARD.encode([0; 17]);
+        assert!(unpack::<17>(padded + &next, |_| Some(())).is_none());
+    }
+}
+
+#[cfg(test)]
+mod writer_ownership_tests {
+    use super::*;
+
+    #[test]
+    fn owned_prefix_json_keeps_original_call_id_allocation() {
+        let call_id = "archived call 🦀\n".repeat(256);
+        let ptr = call_id.as_ptr();
+        let prefix = PrefixIdentities {
+            calls: HashSet::from([call_id]),
+            ..Default::default()
+        };
+        let packed = prefix.into_encoded_cache().unwrap();
+        let expected = serde_json::to_value(&packed).unwrap();
+        let value = packed.into_bounded_value().unwrap();
+        assert_eq!(value, expected);
+        assert_eq!(value["calls"][0].as_str().unwrap().as_ptr(), ptr);
+    }
+}

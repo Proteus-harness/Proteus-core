@@ -2,7 +2,7 @@ pub(super) use proteus_contracts::app_protocol::config::ModelOption;
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
     time::Duration,
 };
@@ -226,31 +226,60 @@ pub(super) fn configured_inactive_model_groups<'a>(
     groups
 }
 
-fn configured_selection(
-    config: &AppConfig,
-    active: &ModelRef,
-    reasoning: &ReasoningConfig,
-) -> SelectionSummary {
-    let mut efforts = Vec::new();
-    let mut push_unique = |value: &str| {
+#[derive(Default)]
+struct ConfiguredEfforts<'a> {
+    values: Vec<String>,
+    first: [&'a str; 8],
+    seen: Option<HashSet<&'a str>>,
+}
+
+impl<'a> ConfiguredEfforts<'a> {
+    fn push(&mut self, value: &'a str) {
         let value = value.trim();
-        if !value.is_empty() && !efforts.iter().any(|item| item == value) {
-            efforts.push(value.to_owned());
+        if value.is_empty() {
+            return;
         }
-    };
-    let mut add_efforts = |profile: &ProviderProfileConfig| {
+        let len = self.values.len();
+        let added = if len < self.first.len() {
+            if self.first[..len].contains(&value) {
+                false
+            } else {
+                self.first[len] = value;
+                true
+            }
+        } else {
+            self.seen
+                .get_or_insert_with(|| self.first.into_iter().collect())
+                .insert(value)
+        };
+        if added {
+            self.values.push(value.to_owned());
+        }
+    }
+
+    fn profile(&mut self, profile: &'a ProviderProfileConfig) {
         for effort in profile
             .reasoning_efforts
             .iter()
             .chain(&profile.reasoning.effort)
         {
-            push_unique(effort);
+            self.push(effort);
         }
-    };
+    }
+}
+
+fn configured_selection(
+    config: &AppConfig,
+    active: &ModelRef,
+    reasoning: &ReasoningConfig,
+) -> SelectionSummary {
+    // Menus retain source order. Index borrowed values only when the common
+    // short-list scan no longer bounds the work.
+    let mut choices = ConfiguredEfforts::default();
     // Efforts use the raw configured alias first, even if the session switched routes.
     let selected = config.active_provider.as_ref();
     if let Some(profile) = selected.and_then(|id| config.providers.get(id)) {
-        add_efforts(profile);
+        choices.profile(profile);
     }
     let mut seen = BTreeSet::new();
     let mut models = Vec::new();
@@ -263,12 +292,13 @@ fn configured_selection(
         }
         // Distinct aliases for a single row can contribute different efforts.
         if Some(id) != selected && profile.model == active.model {
-            add_efforts(profile);
+            choices.profile(profile);
         }
     }
     if let Some(effort) = reasoning.effort.as_deref() {
-        push_unique(effort);
+        choices.push(effort);
     }
+    let mut efforts = choices.values;
     if !efforts.iter().any(|value| value == "none") {
         efforts.insert(0, "none".into());
     }

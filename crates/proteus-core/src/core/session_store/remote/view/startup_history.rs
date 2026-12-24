@@ -19,10 +19,20 @@ impl StartupHistory {
     pub(super) fn prepare(history: Vec<CanonicalMessage>, try_plain: bool) -> Self {
         // Canonical history is independent of the display journal. Validate every
         // donor before moving it; mixed histories keep their original owner.
-        if !try_plain
-            || !(4_096..=65_536).contains(&history.len())
-            || history.iter().any(|row| row.parts.is_cold())
-            || !history.iter().all(PlainHistoryMessage::accepts)
+        if !try_plain || !(4_096..=65_536).contains(&history.len()) {
+            return Self::Full(history);
+        }
+        // A named message, attachment or tool part near the start makes
+        // compact startup ineligible regardless of the remaining rows.
+        // Check a bounded head first; if a late cold row rejects the bulk,
+        // at most this many shape checks ran before the cold scan.
+        const HEAD_ROWS: usize = 32;
+        let (head, rest) = history.split_at(HEAD_ROWS);
+        if !head
+            .iter()
+            .all(|row| !row.parts.is_cold() && PlainHistoryMessage::accepts(row))
+            || rest.iter().any(|row| row.parts.is_cold())
+            || !rest.iter().all(PlainHistoryMessage::accepts)
         {
             return Self::Full(history);
         }

@@ -101,7 +101,8 @@ pub(crate) fn changes_summary(root: &Path) -> Result<ChangesSummary> {
         _ if !repository(root)? => return Ok(ChangesSummary::default()),
         result => result?,
     };
-    let (scan, count) = parse_status::<()>(output, "", MAX_ENTRIES, |_| None)?;
+    let (mut scan, count) = parse_status::<()>(output, "", MAX_ENTRIES, |_| None)?;
+    scan.resolve_branch(root)?;
     let detached_head = if let (None, Some(oid)) = (&scan.branch, &scan.head_oid) {
         let head = run(root, &["rev-parse", "--short", oid])?.checked("rev-parse")?;
         Some(String::from_utf8(head.bytes)?.trim_end().to_owned())
@@ -216,9 +217,14 @@ pub(super) fn scan_selected(
     pathspecs: &[String],
     rename_only: bool,
 ) -> Result<Scan<SelectedChange>> {
-    scan_with_prefix(root, pathspecs, &prefix(root)?, |row| {
+    let prefix = prefix(root)?;
+    // A write selection uses only the paths and truncation flag. Asking for
+    // branch data here can walk both sides of a divergent upstream twice.
+    let output = read_status(root, pathspecs, false)?;
+    parse_status(output, &prefix, MAX_ENTRIES, |row| {
         selected_row(row, rename_only)
     })
+    .map(|(scan, _)| scan)
 }
 
 fn scan_with_prefix<T>(
@@ -228,7 +234,9 @@ fn scan_with_prefix<T>(
     project: impl FnMut(StatusRow<'_>) -> Option<T>,
 ) -> Result<Scan<T>> {
     let output = read_status(root, pathspecs, true)?;
-    parse_status(output, prefix, MAX_ENTRIES, project).map(|(scan, _)| scan)
+    let (mut scan, _) = parse_status(output, prefix, MAX_ENTRIES, project)?;
+    scan.resolve_branch(root)?;
+    Ok(scan)
 }
 
 fn selected_row(row: StatusRow<'_>, rename_only: bool) -> Option<SelectedChange> {
@@ -412,15 +420,21 @@ fn status_fields<const N: usize>(record: &str) -> Result<[&str; N]> {
 }
 
 impl<T> Scan<T> {
+    fn resolve_branch(&mut self, root: &Path) -> Result<()> {
+        if let Some(label @ ("(detached)" | "(null)")) = self.branch.as_deref() {
+            // Porcelain v2 uses these labels for a detached HEAD and a HEAD
+            // outside refs/heads, but both are also legal branch names. Only
+            // accept the scanned name if symbolic-ref still confirms it.
+            self.branch = revision::symbolic_branch(root)?.filter(|name| name == label);
+        }
+        Ok(())
+    }
+
     fn header(&mut self, header: &str) -> Result<()> {
         let (key, value) = header.split_once(' ').unwrap_or((header, ""));
         match key {
             "branch.oid" => self.head_oid = (value != "(initial)").then(|| value.to_owned()),
-            "branch.head" => {
-                if let Some(branch) = revision::status_branch(value) {
-                    self.branch = Some(branch.to_owned());
-                }
-            }
+            "branch.head" => self.branch = Some(value.to_owned()),
             "branch.upstream" => self.upstream = Some(value.to_owned()),
             "branch.ab" => {
                 let (ahead, behind) = value.split_once(' ').context("invalid Git branch.ab")?;
@@ -513,6 +527,39 @@ mod tests {
         );
         stats::annotate(root, &mut scan.entries, None, scan.truncated)?;
         assert_eq!(scan.entries[0].added, None);
+        Ok(())
+    }
+
+    #[test]
+    fn literal_detached_branch_and_detached_head_are_distinct() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        for args in [
+            &["init", "-qb", "(detached)"][..],
+            &["config", "user.name", "Fixture"],
+            &["config", "user.email", "fixture@example.invalid"],
+            &["commit", "-qm", "first", "--allow-empty"],
+        ] {
+            run(root, args)?.checked(args[0])?;
+        }
+
+        let summary = serde_json::to_value(changes_summary(root)?)?;
+        assert_eq!(summary["branch"], "(detached)");
+        assert!(summary["detached_head"].is_null());
+        let full = serde_json::to_value(changes(root)?)?;
+        assert_eq!(full["branch"], "(detached)");
+        let refs = serde_json::to_value(revision::changes_refs(root)?)?;
+        assert_eq!(full["refs_revision"], refs["refs_revision"]);
+
+        run(root, &["switch", "--detach", "-q"])?.checked("switch")?;
+        let summary = serde_json::to_value(changes_summary(root)?)?;
+        assert!(summary["branch"].is_null());
+        assert!(summary["detached_head"].is_string());
+        let detached = serde_json::to_value(changes(root)?)?;
+        let detached_refs = serde_json::to_value(revision::changes_refs(root)?)?;
+        assert!(detached["branch"].is_null());
+        assert_eq!(detached["refs_revision"], detached_refs["refs_revision"]);
+        assert_ne!(detached["refs_revision"], full["refs_revision"]);
         Ok(())
     }
 }

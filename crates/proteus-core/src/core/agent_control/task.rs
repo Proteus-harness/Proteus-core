@@ -64,15 +64,20 @@ impl Tool for TaskTool {
         task_tool_spec(&self.roles, self.timeout_ms)
     }
 
-    async fn invoke(&self, call: &ToolCall, ctx: ToolContext) -> Result<ToolResult> {
+    async fn invoke(&self, call: &ToolCall, mut ctx: ToolContext) -> Result<ToolResult> {
         let parent_task = ctx
             .task
-            .clone()
+            .take()
             .ok_or_else(|| anyhow!("task tool requires current AgentTask in ToolContext"))?;
         let agent_control = ctx
             .agent_control
-            .clone()
+            .take()
             .ok_or_else(|| anyhow!("task tool requires AgentControlToolHost capability"))?;
+        let cancellation = ctx.cancellation.clone();
+        // The child request owns its parent task and uses only the passed
+        // control capability. Retire unused conversation/callback handles
+        // before a child can suspend this invocation.
+        drop(ctx);
         let role = self.role(call).cloned();
         let request = match parse_task_call(call, parent_task) {
             Ok(request) => request,
@@ -91,7 +96,7 @@ impl Tool for TaskTool {
                 request,
                 role,
                 agent_control,
-                ctx.cancellation,
+                cancellation,
             )
             .await;
         }
@@ -185,16 +190,37 @@ fn result_to_tool_result(
 ) -> ToolResult {
     let completed = result.status == AgentLifecycleStatus::Completed;
     let status = json!(result.status);
-    let mut output = if completed {
+    const INTERRUPTED_NOTE: &str = "\nTask completion was not confirmed. The summary below may be incomplete; actions may already have taken effect.\n\n";
+    let interruption = || format!("[task status: {status}]{INTERRUPTED_NOTE}");
+    let large = result.summary.len() >= 64 * 1024;
+    let mut output = if completed || large {
         result.summary
     } else {
         format!(
-            "[task status: {status}]\nTask completion was not confirmed. The summary below may be incomplete; actions may already have taken effect.\n\n{}",
+            "[task status: {status}]{INTERRUPTED_NOTE}{}",
             result.summary
         )
     };
+    const TASK_START: &str = "\n\n[task_id: ";
+    const TASK_END: &str = "]";
+    if large {
+        // An unlimited child can return a full buffer. A few status/locator
+        // bytes should not double it or require a second full formatted copy.
+        let prefix = (!completed).then(interruption);
+        let extra = prefix.as_ref().map_or(0, String::len)
+            + task_id.as_ref().map_or(0, |task_id| {
+                TASK_START.len() + task_id.len() + TASK_END.len()
+            })
+            + workspace_note.as_ref().map_or(0, |note| 1 + note.len());
+        output.reserve_exact(extra);
+        if let Some(prefix) = prefix {
+            output.insert_str(0, &prefix);
+        }
+    }
     if let Some(task_id) = task_id {
-        output.push_str(&format!("\n\n[task_id: {task_id}]"));
+        output.push_str(TASK_START);
+        output.push_str(&task_id);
+        output.push_str(TASK_END);
     }
     if let Some(note) = workspace_note {
         output.push('\n');
@@ -216,4 +242,50 @@ fn result_to_tool_result(
         ToolResult::error(call_id.to_owned(), output)
     };
     result.with_metadata(Value::Object(metadata))
+}
+
+#[cfg(test)]
+mod large_result_tests {
+    use super::*;
+
+    #[test]
+    fn task_envelope_does_not_double_or_copy_large_owned_summary() {
+        let limit = 1024 * 1024;
+        let output = "я".repeat(limit / 2);
+        let result = result_to_tool_result(
+            "call",
+            AgentControlResult::new(output, AgentLifecycleStatus::Completed),
+            Some("child".into()),
+            Some("worktree saved".into()),
+        );
+        assert!(result.ok);
+        let footer = "\n\n[task_id: child]\nworktree saved";
+        assert_eq!(result.output.len(), limit + footer.len());
+        assert!(result.output.ends_with(footer));
+        println!("completed task capacity: {}", result.output.capacity());
+        assert!(result.output.capacity() <= limit + 1024);
+
+        let mut partial = String::with_capacity(limit + 1024);
+        partial.push_str(&"я".repeat(limit / 2));
+        let owner = partial.as_ptr();
+        let result = result_to_tool_result(
+            "call",
+            AgentControlResult::new(partial, AgentLifecycleStatus::Cancelled),
+            None,
+            Some("worktree saved".into()),
+        );
+        assert!(!result.ok);
+        assert!(result.output.is_empty());
+        let error = result.error.unwrap();
+        let prefix = "[task status: \"cancelled\"]\nTask completion was not confirmed. The summary below may be incomplete; actions may already have taken effect.\n\n";
+        let body = error
+            .strip_prefix(prefix)
+            .unwrap()
+            .strip_suffix("\nworktree saved")
+            .unwrap();
+        assert_eq!(body, "я".repeat(limit / 2));
+        assert_eq!(error.as_ptr(), owner);
+        assert_eq!(result.metadata["tool"], "task");
+        assert_eq!(result.metadata["status"], "cancelled");
+    }
 }

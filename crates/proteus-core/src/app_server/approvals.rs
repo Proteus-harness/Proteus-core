@@ -33,7 +33,19 @@ pub(super) fn spawn_approval_forwarder(
         let mut next_seq: u64 = 0;
         while let Some(PendingApproval { request, responder }) = approval_rx.recv().await {
             next_seq += 1;
-            let preview = approval_preview_for(&request.call, &request.cwd);
+            let (request, preview) = if request.call.name == "write_file" {
+                // Reading the existing file can wait on the filesystem. Keep
+                // approval ordering here without blocking the async executor.
+                tokio::task::spawn_blocking(move || {
+                    let preview = approval_preview_for(&request.call, &request.cwd);
+                    (request, preview)
+                })
+                .await
+                .expect("write-file approval preview task failed")
+            } else {
+                let preview = approval_preview_for(&request.call, &request.cwd);
+                (request, preview)
+            };
             let app_request = AppApprovalRequest::new(
                 Uuid::new_v4().to_string(),
                 request.call,

@@ -186,6 +186,9 @@ struct SessionState {
     session_started: Mutex<bool>,
     history: ResidentHistory,
     cold_history_read: Arc<Mutex<()>>,
+    // Serialize owned canonical resident copies even after the history mutex
+    // is released or the caller disconnects.
+    owned_history_read: Arc<Mutex<()>>,
     pages: residency::SessionPages,
     history_resident: Arc<std::sync::atomic::AtomicBool>,
     writer_retirement_pending: std::sync::atomic::AtomicBool,
@@ -223,6 +226,7 @@ impl SessionState {
             writer_retirement_pending: Default::default(),
             history: Arc::new(Mutex::new(Arc::new(history))),
             cold_history_read: Default::default(),
+            owned_history_read: Default::default(),
             pages,
             history_revision: Default::default(),
             history_turn: Default::default(),
@@ -491,15 +495,18 @@ impl AgentRuntime {
     }
 
     pub async fn history(&self) -> Result<Vec<CanonicalMessage>> {
-        let admission = match conversation::history_read(
+        let admission = match conversation::owned_history_read(
             &self.session.history,
             &self.session.history_resident,
             &self.session.cold_history_read,
+            &self.session.owned_history_read,
         )
         .await
         {
-            conversation::HistoryRead::Resident(history) => return Ok(history.to_vec()),
-            conversation::HistoryRead::Cold(admission) => admission,
+            conversation::OwnedHistoryRead::Resident(history, _owned_read) => {
+                return Ok(history.to_vec());
+            }
+            conversation::OwnedHistoryRead::Cold(admission) => admission,
         };
         conversation::read_pinned_conversation(self.session.session_store.clone(), admission)
             .await

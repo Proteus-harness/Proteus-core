@@ -118,6 +118,7 @@ impl TurnProgress {
             self.messages.push(row);
         } else {
             self.messages.insert(index, row);
+            self.reindex_root_tools(index);
         }
         self.reindex_text_suffix(index);
         Some(index)
@@ -133,10 +134,7 @@ impl TurnProgress {
 
     fn set_streaming(&mut self, index: usize, streaming: bool) {
         self.messages[index].streaming = streaming;
-        if streaming {
-            let first = self.first_possible_stream.get_or_insert(index);
-            *first = (*first).min(index);
-        }
+        self.streaming_rows.update(index, streaming);
     }
 
     pub(super) fn update_text(
@@ -181,11 +179,8 @@ impl TurnProgress {
                 slots.remove(&removed);
             }
             self.reindex_text_suffix(index);
-            if let Some(start) = &mut self.first_possible_stream
-                && index < *start
-            {
-                *start -= 1;
-            }
+            self.reindex_root_tools(index);
+            self.streaming_rows.remove(index);
             return;
         }
         let message = &mut self.messages[index];

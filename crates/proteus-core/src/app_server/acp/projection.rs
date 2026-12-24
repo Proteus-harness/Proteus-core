@@ -7,6 +7,7 @@ use crate::domain::{Event, MessageId, SessionId as RuntimeSessionId, ThreadId};
 use Channel::{Answer, Thought};
 use agent_client_protocol::{Result, schema::v1::*};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::Arc,
 };
@@ -40,7 +41,7 @@ impl Projection {
     pub(super) fn event(
         &mut self,
         event: Arc<AppServerEvent>,
-        mut emit: impl FnMut(SessionUpdate) -> Result<()>,
+        emit: impl FnMut(SessionUpdate) -> Result<()>,
     ) -> Result<()> {
         // Check the borrowed envelope before taking ownership of a shared payload.
         let AppServerEvent::Runtime { envelope } = event.as_ref() else {
@@ -55,6 +56,45 @@ impl Projection {
         }
         if self.root != Some(envelope.thread_id) {
             return Ok(());
+        }
+        // These events never produce an ACP update, but can carry complete
+        // prompts, effective tool arguments or a terminal output. Don't copy
+        // their bodies just because another subscriber still owns the event.
+        if matches!(
+            &envelope.event,
+            Event::TaskReceived { .. }
+                | Event::SteeringQueued { .. }
+                | Event::SteeringEdited { .. }
+                | Event::SteeringDelivered { .. }
+                | Event::AssistantToolArgsDelta { .. }
+                | Event::ToolCallResolved { .. }
+                | Event::TurnFinished { .. }
+        ) {
+            return Ok(());
+        }
+        let completed = match &envelope.event {
+            Event::AssistantMessageCompleted {
+                message_id, text, ..
+            } => Some((&mut self.texts, message_id, text)),
+            Event::AssistantReasoningMessageCompleted { message_id, text } => {
+                Some((&mut self.thoughts, message_id, text))
+            }
+            _ => None,
+        };
+        if let Some((chunks, id, text)) = completed
+            && Arc::strong_count(&event) > 1
+            && let Some(current) = chunks.get_mut(id)
+            && current.as_str() == text.as_str()
+        {
+            // Exact final verification has no suffix to send. Compact the
+            // existing prefix instead of cloning the shared full message.
+            current.shrink_to_fit();
+            return Ok(());
+        }
+        if let Event::ToolFinished { result } = &envelope.event
+            && Arc::strong_count(&event) > 1
+        {
+            return self.emit_finished_tool(Cow::Borrowed(result), emit);
         }
         let AppServerEvent::Runtime { envelope } = Arc::unwrap_or_clone(event) else {
             unreachable!("matched runtime event");
@@ -100,30 +140,37 @@ impl Projection {
                 )))
             }
             Event::ToolFinished { result } => {
-                self.tools.remove(result.call_id.as_str());
-                let plan = super::tool_updates::plan(&result);
-                let id = ToolCallId::new(result.call_id.as_str());
-                let status = if result.ok {
-                    ToolCallStatus::Completed
-                } else {
-                    ToolCallStatus::Failed
-                };
-                let (text, raw_output) = finished_tool_output(result)?;
-                let update = SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-                    id,
-                    ToolCallUpdateFields::new()
-                        .status(status)
-                        .content(vec![ToolCallContent::Content(Content::new(
-                            ContentBlock::Text(TextContent::new(text)),
-                        ))])
-                        .raw_output(raw_output),
-                ));
-                emit(update)?;
-                return plan.into_iter().try_for_each(emit);
+                return self.emit_finished_tool(Cow::Owned(result), emit);
             }
             _ => None,
         };
         update.into_iter().try_for_each(emit)
+    }
+
+    fn emit_finished_tool(
+        &mut self,
+        result: Cow<'_, crate::domain::ToolResult>,
+        mut emit: impl FnMut(SessionUpdate) -> Result<()>,
+    ) -> Result<()> {
+        self.tools.remove(result.call_id.as_str());
+        let plan = super::tool_updates::plan(&result);
+        let id = ToolCallId::new(result.call_id.as_str());
+        let status = if result.ok {
+            ToolCallStatus::Completed
+        } else {
+            ToolCallStatus::Failed
+        };
+        let (text, raw_output) = finished_tool_output(result)?;
+        emit(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            id,
+            ToolCallUpdateFields::new()
+                .status(status)
+                .content(vec![ToolCallContent::Content(Content::new(
+                    ContentBlock::Text(TextContent::new(text)),
+                ))])
+                .raw_output(raw_output),
+        )))?;
+        plan.into_iter().try_for_each(emit)
     }
 
     #[cfg(test)]
@@ -206,13 +253,23 @@ impl Projection {
     }
 }
 
-fn finished_tool_output(result: crate::domain::ToolResult) -> Result<(String, serde_json::Value)> {
-    let selected = result.error.as_ref().unwrap_or(&result.output);
-    // Keep the borrowed-copy path for oversized inputs. Instead of copying a
-    // tight string, move it after serializing the separate raw output.
-    let compact = (selected.len() != selected.capacity()).then(|| selected.clone());
-    let raw = serde_json::to_value(&result).map_err(super::internal)?;
-    let text = compact.unwrap_or_else(|| result.error.unwrap_or(result.output));
+fn finished_tool_output(
+    result: Cow<'_, crate::domain::ToolResult>,
+) -> Result<(String, serde_json::Value)> {
+    // The raw output needs its own JSON value, but an additional complete
+    // ToolResult clone would copy every metadata field and content part.
+    let raw = serde_json::to_value(result.as_ref()).map_err(super::internal)?;
+    let text = match result {
+        Cow::Borrowed(result) => result.error.as_ref().unwrap_or(&result.output).clone(),
+        Cow::Owned(result) => {
+            let selected = result.error.unwrap_or(result.output);
+            if selected.len() == selected.capacity() {
+                selected
+            } else {
+                selected.as_str().to_owned()
+            }
+        }
+    };
     Ok((text, raw))
 }
 

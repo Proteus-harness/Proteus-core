@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::{
     core::{
@@ -19,9 +19,10 @@ pub(super) fn build_catalog_views(
         .iter()
         .map(|descriptor| descriptor.kind.as_str())
         .collect::<BTreeSet<_>>();
+    let active_hooks: HashSet<_> = hooks.iter().collect();
     let active = |slot: &str, id: &String| {
         if slot == "hook" {
-            hooks.contains(id)
+            active_hooks.contains(id)
         } else {
             active_modules.get(slot) == Some(id)
         }

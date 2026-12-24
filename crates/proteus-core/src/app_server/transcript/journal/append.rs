@@ -196,7 +196,15 @@ fn strip_checkpoint_baseline(record: &mut JournalRecord, retained: usize) -> Res
         );
         // Payloads are already hydrated one record at a time. Drop the retained
         // canonical prefix before rendering; never clone it into the suffix.
-        mutation.messages.drain(..retained);
+        let suffix = mutation.messages.len() - retained;
+        if retained >= 4_096 && suffix <= retained / 8 {
+            // A normal incremental checkpoint can append just a few rows to a
+            // very long history. Retire the old row allocation too, rather
+            // than carry it into display rendering for that small suffix.
+            mutation.messages = mutation.messages.split_off(retained);
+        } else {
+            mutation.messages.drain(..retained);
+        }
     }
     Ok(())
 }

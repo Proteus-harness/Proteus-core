@@ -15,33 +15,32 @@ pub(crate) struct ChangesRefs {
 
 /// Graph invalidation uses HEAD and refs, never the index or file contents.
 pub(crate) fn changes_refs(root: &Path) -> anyhow::Result<ChangesRefs> {
-    if !super::repository(root)? {
+    let Some(state) = super::worktree_head(root)? else {
         return Ok(ChangesRefs {
             refs_revision: None,
         });
-    }
-    let head = super::log::head_hash(root)?;
-    let symbolic = super::command::run(root, &["symbolic-ref", "--quiet", "HEAD"])?;
-    let branch = if symbolic.different {
-        // Git exits 1 when HEAD is detached.
-        None
-    } else {
-        let symbolic = symbolic.checked("symbolic-ref")?;
-        anyhow::ensure!(
-            !symbolic.truncated,
-            "Git HEAD exceeds the revision byte budget"
-        );
-        let name = std::str::from_utf8(&symbolic.bytes)?.trim_end_matches('\n');
-        status_branch(name.strip_prefix("refs/heads/").unwrap_or("(null)")).map(str::to_owned)
     };
+    let head = state.head;
+    let branch = symbolic_branch(root)?;
     Ok(ChangesRefs {
         refs_revision: Some(refs(root, head.as_deref(), branch.as_deref())?),
     })
 }
 
-/// The branch label used by Git's porcelain-v2 branch header.
-pub(super) fn status_branch(label: &str) -> Option<&str> {
-    (label != "(detached)").then_some(label)
+/// A symbolic branch name is literal, including a branch named `(detached)`.
+pub(super) fn symbolic_branch(root: &Path) -> anyhow::Result<Option<String>> {
+    let symbolic = super::command::run(root, &["symbolic-ref", "--quiet", "HEAD"])?;
+    if symbolic.different {
+        // Git exits 1 when HEAD is detached.
+        return Ok(None);
+    }
+    let symbolic = symbolic.checked("symbolic-ref")?;
+    anyhow::ensure!(
+        !symbolic.truncated,
+        "Git HEAD exceeds the revision byte budget"
+    );
+    let name = std::str::from_utf8(&symbolic.bytes)?.trim_end_matches('\n');
+    Ok(name.strip_prefix("refs/heads/").map(str::to_owned))
 }
 
 /// All refs affect branch pickers and graph decorations, even when HEAD does

@@ -55,7 +55,13 @@ pub(crate) fn diff(root: &Path, relative: String) -> Result<Diff> {
     }
     let (head, index) = source_state(root, &relative)?;
     let before = source_revision(root, &relative, &head, &index);
-    let mut result = working_diff(root, path, relative, head.success, !index.bytes.is_empty())?;
+    let head = head
+        .success
+        .then(|| std::str::from_utf8(&head.bytes).map(str::trim))
+        .transpose()?;
+    // Using the same captured base even if HEAD moves away and then back
+    // keeps the patch tied to the revision checked on both sides of the read.
+    let mut result = working_diff(root, path, relative, head, !index.bytes.is_empty())?;
     let (head, index) = source_state(root, &result.path)?;
     let after = source_revision(root, &result.path, &head, &index);
     // Never associate a patch with a newer source snapshot if a write,
@@ -80,7 +86,7 @@ fn working_diff(
     root: &Path,
     path: std::path::PathBuf,
     relative: String,
-    head: bool,
+    head: Option<&str>,
     tracked: bool,
 ) -> Result<Diff> {
     let mut result = Diff::unavailable(relative);
@@ -101,15 +107,18 @@ fn working_diff(
     // Index membership already selects the HEAD comparison. Only an
     // index-absent path needs a tree lookup to distinguish a staged deletion
     // from a genuinely untracked file.
-    let against_head = head
-        && (tracked
-            || !run(
-                root,
-                &["ls-tree", "--name-only", "HEAD", "--", &result.path],
-            )?
-            .bytes
-            .is_empty());
-    let output = if against_head {
+    let base = match head {
+        Some(oid)
+            if tracked
+                || !run(root, &["ls-tree", "--name-only", oid, "--", &result.path])?
+                    .bytes
+                    .is_empty() =>
+        {
+            Some(oid)
+        }
+        _ => None,
+    };
+    let output = if let Some(base) = base {
         run(
             root,
             &[
@@ -119,7 +128,7 @@ fn working_diff(
                 "--no-color",
                 "--no-renames",
                 "--relative",
-                "HEAD",
+                base,
                 "--",
                 &result.path,
             ],
@@ -146,4 +155,55 @@ fn working_diff(
         return Ok(result);
     };
     result.classify(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_stays_at_captured_commit_for_tracked_file_and_staged_deletion() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let git = |args: &[&str]| run(root, args)?.checked(args[0]);
+        git(&["init", "-q"])?;
+        fs::write(root.join("note"), "observed base\n")?;
+        git(&["add", "note"])?;
+        git(&[
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "observed",
+        ])?;
+        let (head, _) = source_state(root, "note")?;
+        let oid = std::str::from_utf8(&head.bytes)?.trim();
+        git(&["rm", "-q", "note"])?;
+        git(&[
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "HEAD moved",
+        ])?;
+        fs::write(root.join("note"), "worktree text\n")?;
+        for tracked in [false, true] {
+            if tracked {
+                git(&["add", "note"])?;
+            }
+            let result = working_diff(root, root.join("note"), "note".into(), Some(oid), tracked)?;
+            let patch = result.patch.expect("text diff");
+            assert!(patch.contains("-observed base\n"));
+            assert_eq!(patch.contains("+worktree text\n"), tracked);
+        }
+        Ok(())
+    }
 }

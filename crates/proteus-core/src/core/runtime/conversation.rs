@@ -63,6 +63,7 @@ impl super::SessionState {
         TurnConversation {
             history: self.history.clone(),
             cold_history_read: self.cold_history_read.clone(),
+            owned_history_read: self.owned_history_read.clone(),
             resident: self.history_resident.clone(),
             revision: self.history_revision.clone(),
             store: self.session_store.clone(),
@@ -74,6 +75,7 @@ impl super::SessionState {
 pub(super) struct TurnConversation {
     history: super::ResidentHistory,
     cold_history_read: Arc<Mutex<()>>,
+    owned_history_read: Arc<Mutex<()>>,
     resident: Arc<AtomicBool>,
     revision: Arc<std::sync::atomic::AtomicU64>,
     store: Option<crate::core::SessionStore>,
@@ -83,6 +85,36 @@ pub(super) struct TurnConversation {
 pub(super) enum HistoryRead<'a> {
     Resident(MutexGuard<'a, Arc<Vec<CanonicalMessage>>>),
     Cold(OwnedMutexGuard<()>),
+}
+
+pub(super) enum OwnedHistoryRead<'a> {
+    Resident(
+        MutexGuard<'a, Arc<Vec<CanonicalMessage>>>,
+        OwnedMutexGuard<()>,
+    ),
+    Cold(OwnedMutexGuard<()>),
+}
+
+pub(super) async fn owned_history_read<'a>(
+    history: &'a super::ResidentHistory,
+    resident: &AtomicBool,
+    cold_gate: &Arc<Mutex<()>>,
+    owned_gate: &Arc<Mutex<()>>,
+) -> OwnedHistoryRead<'a> {
+    loop {
+        if resident.load(Ordering::SeqCst) {
+            let admission = owned_gate.clone().lock_owned().await;
+            let rows = history.lock().await;
+            if resident.load(Ordering::SeqCst) {
+                return OwnedHistoryRead::Resident(rows, admission);
+            }
+        }
+        // Never occupy the owned-copy slot while waiting on a cold reader.
+        // If the source became resident, retry admission for that generation.
+        if let HistoryRead::Cold(admission) = history_read(history, resident, cold_gate).await {
+            return OwnedHistoryRead::Cold(admission);
+        }
+    }
 }
 
 pub(super) async fn history_read<'a>(
@@ -139,25 +171,49 @@ impl ConversationReader for TurnConversation {
 
     async fn read(&self) -> Result<ConversationSnapshot> {
         // Use checkpoint lock order: history before context.
-        let messages =
-            match history_read(&self.history, &self.resident, &self.cold_history_read).await {
-                HistoryRead::Resident(rows) => rows,
-                HistoryRead::Cold(admission) => {
-                    return read_pinned_conversation(self.store.clone(), admission).await;
-                }
-            };
+        let (messages, admission) = match owned_history_read(
+            &self.history,
+            &self.resident,
+            &self.cold_history_read,
+            &self.owned_history_read,
+        )
+        .await
+        {
+            OwnedHistoryRead::Resident(rows, admission) => (rows, admission),
+            OwnedHistoryRead::Cold(admission) => {
+                return read_pinned_conversation(self.store.clone(), admission).await;
+            }
+        };
         let context = self.context.lock().await;
         // Do not duplicate resident history while a store revision is pending or fails.
         let stored_revision = match &self.store {
             Some(store) => Some(store.history_revision().await?),
             None => None,
         };
-        Ok(ConversationSnapshot {
-            messages: messages.to_vec(),
-            revision: stored_revision
-                .unwrap_or_else(|| self.revision.load(std::sync::atomic::Ordering::SeqCst)),
-            model_context: context.snapshot(),
+        let revision = stored_revision
+            .unwrap_or_else(|| self.revision.load(std::sync::atomic::Ordering::SeqCst));
+        let model_context = context.snapshot();
+        if messages.is_empty() {
+            return Ok(ConversationSnapshot {
+                messages: Vec::new(),
+                revision,
+                model_context,
+            });
+        }
+        // Preserve the read's history, context and revision as one snapshot,
+        // but don't hold either state lock while copying canonical bodies.
+        let snapshot = Arc::clone(&messages);
+        drop(context);
+        drop(messages);
+        Ok(tokio::task::spawn_blocking(move || {
+            let _admission = admission;
+            ConversationSnapshot {
+                messages: snapshot.to_vec(),
+                revision,
+                model_context,
+            }
         })
+        .await?)
     }
 }
 

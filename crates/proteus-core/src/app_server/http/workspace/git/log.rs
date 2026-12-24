@@ -8,7 +8,7 @@ use serde::{Serialize, Serializer, ser::SerializeSeq};
 use super::{
     command::run,
     history::{LOG_COMMIT_FORMAT, encode_window, parse_commit_time},
-    repository,
+    worktree_head,
 };
 
 pub(crate) const DEFAULT_LOG_ENTRIES: usize = 50;
@@ -41,13 +41,6 @@ struct Ref<'a> {
     kind: &'static str,
 }
 
-pub(super) fn head_hash(root: &Path) -> Result<Option<String>> {
-    let output = run(root, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
-    Ok(output
-        .success
-        .then(|| String::from_utf8_lossy(&output.bytes).trim().to_owned()))
-}
-
 /// Commits of HEAD (or every branch, remote branch and tag with `all`)
 /// newest first; one extra commit is read to report `has_more`.
 pub(crate) fn log_json(root: &Path, query: LogQuery) -> Result<Bytes> {
@@ -55,12 +48,12 @@ pub(crate) fn log_json(root: &Path, query: LogQuery) -> Result<Bytes> {
         (1..=MAX_LOG_ENTRIES).contains(&query.limit),
         "log limit must be between 1 and {MAX_LOG_ENTRIES}"
     );
-    if !repository(root)? {
-        return encode_log(None, "", query.limit, false);
-    }
-    let head = head_hash(root)?;
+    let Some(state) = worktree_head(root)? else {
+        return encode_log(None, Vec::new(), query.limit, false);
+    };
+    let head = state.head;
     if head.is_none() && !query.all {
-        return encode_log(None, "", query.limit, false);
+        return encode_log(None, Vec::new(), query.limit, false);
     }
     let count = format!("--max-count={}", query.limit + 1);
     let skip = format!("--skip={}", query.skip);
@@ -83,15 +76,27 @@ pub(crate) fn log_json(root: &Path, query: LogQuery) -> Result<Bytes> {
     }
     args.push("--");
     let output = run(root, &args)?.checked_or_truncated("log")?;
-    let text = super::compact_display_text(output.bytes);
-    encode_log(head.as_deref(), &text, query.limit, output.truncated)
+    encode_log(head.as_deref(), output.bytes, query.limit, output.truncated)
 }
 
-fn encode_log(head: Option<&str>, text: &str, limit: usize, truncated: bool) -> Result<Bytes> {
+fn encode_log(
+    head: Option<&str>,
+    mut bytes: Vec<u8>,
+    limit: usize,
+    truncated: bool,
+) -> Result<Bytes> {
+    // Exclude the last delimiter: on capped output it either terminates a
+    // complete row or belongs to an incomplete one. The bytes after it
+    // cannot form a display row and need not be validated or decoded.
+    if truncated {
+        let end = bytes.iter().rposition(|&byte| byte == b'\0').unwrap_or(0);
+        bytes.truncate(end);
+    }
+    let text = super::compact_display_text(bytes);
     let (mut body, more) = encode_window(
         (br#"{"head":"#, br#","entries":"#),
         head,
-        log_records(text),
+        log_records(&text),
         limit,
         truncated,
         |[hash, short, parents, author, email, time, refs, summary]| {
@@ -159,5 +164,120 @@ fn head() -> Ref<'static> {
     Ref {
         name: "HEAD",
         kind: "head",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capped_log_only_emits_terminated_rows_including_empty_subjects() {
+        let first = "a\0a\0\0Author\0a@b\x001\0\0\0";
+        let second = "b\0b\0a\0Author\0a@b\x002\0\0é subject\0";
+        for cut in 0..second.len() {
+            let mut capture = first.as_bytes().to_vec();
+            capture.extend_from_slice(&second.as_bytes()[..cut]);
+            let body = encode_log(None, capture, 10, true).unwrap();
+            let wire: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(wire["entries"].as_array().unwrap().len(), 1, "cut {cut}");
+            assert_eq!(wire["entries"][0]["summary"], "");
+            assert_eq!(wire["has_more"], true);
+        }
+        let invalid_suffix = [first.as_bytes(), b"\xff\xff"].concat();
+        let body = encode_log(None, invalid_suffix, 10, true).unwrap();
+        let wire: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(wire["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(wire["has_more"], true);
+        let both = format!("{first}{second}");
+        let body = encode_log(None, both.into_bytes(), 10, true).unwrap();
+        let wire: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(wire["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(wire["entries"][1]["summary"], "é subject");
+        assert_eq!(wire["has_more"], true);
+    }
+}
+
+#[cfg(test)]
+mod graph_probe_tests {
+    use super::super::changes_refs;
+    use super::*;
+    use serde_json::Value;
+    use std::process::Command;
+
+    fn git(root: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {:?}", out.stderr);
+        String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+    }
+
+    fn graph(root: &Path, all: bool) -> (Value, Value) {
+        let body = log_json(
+            root,
+            LogQuery {
+                limit: 10,
+                skip: 0,
+                all,
+            },
+        )
+        .unwrap();
+        (
+            serde_json::from_slice(&body).unwrap(),
+            serde_json::to_value(changes_refs(root).unwrap()).unwrap(),
+        )
+    }
+
+    #[test]
+    fn git_graph_handles_nonworktree_unborn_detached_and_live_refs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path();
+        let (log, refs) = graph(outside, false);
+        assert!(log["head"].is_null() && refs["refs_revision"].is_null());
+        git(outside, &["init", "-q", "--bare", "bare"]);
+        let (log, refs) = graph(&outside.join("bare"), false);
+        assert!(log["head"].is_null() && refs["refs_revision"].is_null());
+
+        git(outside, &["init", "-q", "-b", "main", "worktree"]);
+        let root = &outside.join("worktree");
+        let (log, unborn) = graph(root, false);
+        assert!(log["head"].is_null());
+        assert_eq!(log["entries"].as_array().unwrap().len(), 0);
+        assert!(unborn["refs_revision"].is_string());
+
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=Proteus",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "root sample",
+            ],
+        );
+        let head = git(root, &["rev-parse", "HEAD"]);
+        let (log, committed) = graph(root, false);
+        assert_eq!(log["head"], head);
+        assert_eq!(log["entries"][0]["hash"], head);
+        assert_ne!(committed, unborn);
+
+        git(root, &["checkout", "-q", "--detach"]);
+        let (log, detached) = graph(root, false);
+        assert_eq!(log["head"], head);
+        assert_ne!(detached, committed);
+
+        git(root, &["checkout", "-q", "--orphan", "new-root"]);
+        let (all, _) = graph(root, true);
+        assert!(all["head"].is_null());
+        assert_eq!(all["entries"][0]["hash"], head);
     }
 }

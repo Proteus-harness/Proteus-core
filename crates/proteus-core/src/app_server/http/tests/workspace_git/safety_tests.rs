@@ -68,7 +68,11 @@ fn graph_ref_revision_matches_status_without_reading_files() {
     git(root, &["checkout", "-q", "--detach", "HEAD"]);
     assert_ne!(refs(root), attached);
     assert_eq!(refs(root), changes(root)["refs_revision"]);
-    for target in ["refs/tags/main", "refs/heads/(detached)"] {
+    for target in [
+        "refs/tags/main",
+        "refs/heads/(null)",
+        "refs/heads/(detached)",
+    ] {
         git(root, &["symbolic-ref", "HEAD", target]);
         assert_eq!(refs(root), changes(root)["refs_revision"], "{target}");
     }

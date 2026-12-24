@@ -59,6 +59,9 @@ impl ContextBuilder for BoundContext {
         // the cancellation boundary established when this builder was bound.
         let call_cancellation = input.scope.cancellation.clone();
         let result = if self.scope.cancellation.is_cancelled() || call_cancellation.is_cancelled() {
+            // The request is already durable. A builder that will never run
+            // does not need to keep its prompt alive during the error write.
+            drop(input);
             Err(anyhow!("turn canceled by client"))
         } else {
             tokio::select! {

@@ -1018,3 +1018,96 @@ fn long_turn_preserves_text_indexes_across_reasoning_insert_remove_and_next_turn
     assert_eq!(progress.messages.len(), 1);
     assert_eq!(progress.messages[0].text, "next turn");
 }
+
+#[test]
+fn delayed_root_tool_feedback_follows_reasoning_inserts_and_latest_duplicate() {
+    let mut progress = TurnProgress::default();
+    let request = |id, tag| Event::ToolCallRequested {
+        call: ToolCall::new(id, "probe", json!({ "tag": tag })),
+        parent_call_id: None,
+    };
+    let resolve = |id, tag| Event::ToolCallResolved {
+        call: ToolCall::new(id, "probe", json!({"resolved":tag})),
+    };
+    apply(&mut progress, delta_for(1, "answer"));
+    apply(&mut progress, request("original", 1));
+    apply(&mut progress, request("duplicate", 2));
+    for index in 2..1_500 {
+        apply(&mut progress, delta_for(index, "more"));
+    }
+    apply(&mut progress, resolve("original", 17));
+    apply(&mut progress, request("duplicate", 3));
+    apply(
+        &mut progress,
+        Event::AssistantReasoningTextDelta {
+            message_id: uuid::Uuid::from_u128(1),
+            offset: 0,
+            text: "late thought".into(),
+        },
+    );
+    apply(&mut progress, resolve("duplicate", 19));
+    apply(
+        &mut progress,
+        Event::AssistantReasoningMessageCompleted {
+            message_id: uuid::Uuid::from_u128(1),
+            text: String::new(),
+        },
+    );
+    for _ in 0..128 {
+        apply(&mut progress, resolve("original", 21));
+    }
+    let cards: Vec<_> = progress
+        .messages
+        .iter()
+        .filter_map(|row| row.tool.as_ref())
+        .collect();
+    assert_eq!(cards[0].effective_args, Some(json!({"resolved":21})));
+    assert_eq!(cards[1].effective_args, None);
+    assert_eq!(cards[2].effective_args, Some(json!({"resolved":19})));
+    progress.finish_started_turn();
+    apply(&mut progress, request("duplicate", 4));
+    apply(&mut progress, resolve("duplicate", 22));
+    assert_eq!(
+        progress.messages[0].tool.as_ref().unwrap().effective_args,
+        Some(json!({"resolved":22}))
+    );
+}
+
+#[test]
+fn single_late_stream_clears_without_changing_other_row_flags() {
+    let mut progress = TurnProgress::default();
+    for id in 1..=2_000 {
+        apply(&mut progress, delta_for(id, "chunk"));
+        apply(
+            &mut progress,
+            Event::AssistantMessageCompleted {
+                message_id: uuid::Uuid::from_u128(id),
+                phase: None,
+                text: "done".into(),
+            },
+        );
+    }
+    for id in 2_001..=2_064 {
+        apply(&mut progress, delta_for(1, "+"));
+        assert!(progress.messages[0].streaming);
+        apply(&mut progress, delta_for(id, "latest"));
+        assert!(!progress.messages[0].streaming);
+        assert!(progress.messages.last().unwrap().streaming);
+        apply(
+            &mut progress,
+            Event::AssistantMessageCompleted {
+                message_id: uuid::Uuid::from_u128(id),
+                phase: None,
+                text: "last".into(),
+            },
+        );
+    }
+    // Two existing-row deltas can legitimately overlap until a new segment.
+    apply(&mut progress, delta_for(1, "+"));
+    apply(&mut progress, delta_for(2, "+"));
+    assert!(progress.messages[0].streaming && progress.messages[1].streaming);
+    apply(&mut progress, delta_for(2_065, "next"));
+    assert!(progress.messages[0..2].iter().all(|row| !row.streaming));
+    assert!(progress.messages.last().unwrap().streaming);
+    assert_eq!(progress.messages[0].text, format!("done{}", "+".repeat(65)));
+}

@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::VecDeque,
     path::Path,
     pin::Pin,
     sync::{Arc, Mutex as StdMutex},
@@ -51,10 +51,100 @@ pub(crate) enum CatalogRead {
     Refresh,
 }
 
+// An export can be reused while users select many models. Keep recently
+// used schemas, not every successfully described model for this generation.
+const MAX_CACHED_DESCRIPTORS: usize = 64;
+
+#[derive(Default)]
+struct DescriptorCache(VecDeque<(ModelRef, Arc<ProcessModelDescriptor>)>);
+
+impl DescriptorCache {
+    fn get(&mut self, model: &ModelRef) -> Option<Arc<ProcessModelDescriptor>> {
+        if let Some((key, descriptor)) = self.0.back()
+            && key == model
+        {
+            return Some(Arc::clone(descriptor));
+        }
+        let index = self.0.iter().rposition(|(key, _)| key == model)?;
+        let entry = self.0.remove(index).expect("found model descriptor");
+        let descriptor = Arc::clone(&entry.1);
+        self.0.push_back(entry);
+        Some(descriptor)
+    }
+
+    fn insert(
+        &mut self,
+        model: ModelRef,
+        descriptor: Arc<ProcessModelDescriptor>,
+    ) -> Option<Arc<ProcessModelDescriptor>> {
+        // A concurrent describe may already have installed this key. Replace
+        // that entry rather than evicting an additional, still-useful model.
+        let retired = if let Some(index) = self.0.iter().rposition(|(key, _)| key == &model) {
+            self.0.remove(index)
+        } else if self.0.len() == MAX_CACHED_DESCRIPTORS {
+            self.0.pop_front()
+        } else {
+            None
+        };
+        self.0.push_back((model, descriptor));
+        retired.map(|(_, descriptor)| descriptor)
+    }
+}
+
+#[cfg(test)]
+mod descriptor_cache_tests {
+    use super::*;
+
+    fn descriptor(label: &str) -> Arc<ProcessModelDescriptor> {
+        Arc::new(ProcessModelDescriptor {
+            adapter_id: label.into(),
+            capabilities: ModelCapabilities::empty(),
+            hosted_tools: Vec::new(),
+            session_options: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn describing_many_models_retires_only_cold_unowned_descriptors() {
+        let mut cache = DescriptorCache::default();
+        let hot = ModelRef::new("provider", "hot");
+        let old = ModelRef::new("provider", "old");
+        let initial = descriptor("old");
+        let retired = Arc::downgrade(&initial);
+        cache.insert(hot.clone(), descriptor("hot"));
+        cache.insert(old.clone(), initial);
+        for i in 0..1_024 {
+            assert_eq!(cache.get(&hot).unwrap().adapter_id, "hot");
+            let key = ModelRef::new("provider", i.to_string());
+            cache.insert(key, descriptor("cold"));
+        }
+        assert!(
+            retired.upgrade().is_none(),
+            "old descriptor still owned by cache"
+        );
+        assert!(cache.get(&old).is_none());
+        assert_eq!(cache.get(&hot).unwrap().adapter_id, "hot");
+
+        let last = ModelRef::new("provider", "1023");
+        let owned = cache.get(&last).unwrap();
+        cache.insert(last.clone(), descriptor("replaced"));
+        cache.insert(ModelRef::new("other", "1023"), descriptor("other"));
+        assert_eq!(owned.adapter_id, "cold");
+        assert_eq!(cache.get(&last).unwrap().adapter_id, "replaced");
+        assert_eq!(
+            cache
+                .get(&ModelRef::new("other", "1023"))
+                .unwrap()
+                .adapter_id,
+            "other"
+        );
+    }
+}
+
 pub struct ProcessModel {
     client: Arc<ProcessExportClient>,
     adapter_id: String,
-    descriptions: StdMutex<BTreeMap<String, BTreeMap<String, ProcessModelDescriptor>>>,
+    descriptions: StdMutex<DescriptorCache>,
     stream: bool,
 }
 
@@ -83,13 +173,13 @@ impl ProcessModel {
             bail!("model describe returned an empty adapter_id");
         }
         let model = request.model;
+        let adapter_id = descriptor.adapter_id.clone();
+        let mut descriptions = DescriptorCache::default();
+        descriptions.insert(model, Arc::new(descriptor));
         Ok(Self {
             client,
-            adapter_id: descriptor.adapter_id.clone(),
-            descriptions: StdMutex::new(BTreeMap::from([(
-                model.provider,
-                BTreeMap::from([(model.model, descriptor)]),
-            )])),
+            adapter_id,
+            descriptions: StdMutex::new(descriptions),
             stream,
         })
     }
@@ -99,14 +189,11 @@ impl ProcessModel {
         model: &ModelRef,
         select: impl FnOnce(&ProcessModelDescriptor) -> T,
     ) -> Result<T> {
-        if let Some(descriptor) = self
-            .descriptions
-            .lock()
-            .unwrap()
-            .get(model.provider.as_str())
-            .and_then(|provider| provider.get(model.model.as_str()))
-        {
-            return Ok(select(descriptor));
+        let cached = self.descriptions.lock().unwrap().get(model);
+        if let Some(descriptor) = cached {
+            // Tool schemas and option lists can be sizable. Only the Arc
+            // lookup belongs under the metadata cache mutex.
+            return Ok(select(&descriptor));
         }
         // Never hold the cache lock across a broker call: another export of the
         // same component can be the active parent of this callback-free probe.
@@ -124,12 +211,9 @@ impl ProcessModel {
         }
         let selected = select(&descriptor);
         let model = request.model;
-        self.descriptions
-            .lock()
-            .unwrap()
-            .entry(model.provider)
-            .or_default()
-            .insert(model.model, descriptor);
+        let descriptor = Arc::new(descriptor);
+        let retired = self.descriptions.lock().unwrap().insert(model, descriptor);
+        drop(retired);
         Ok(selected)
     }
 }

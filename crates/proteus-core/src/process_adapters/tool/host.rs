@@ -13,10 +13,15 @@ use proteus_module_protocol::{
 };
 use std::sync::Arc;
 
+pub(super) struct InvocationContext {
+    pub(super) call_id: crate::domain::CallId,
+    pub(super) context: proteus_contracts::process_module::ToolModuleInvocationContext,
+}
+
 pub(super) struct ToolHost {
     pub terminal_host: Option<Arc<dyn crate::contracts::ToolTerminalHost>>,
     pub terminal_client: Arc<super::super::client::ProcessExportClient>,
-    pub input: Arc<crate::contracts::ProcessToolInvokeInput>,
+    pub input: Arc<InvocationContext>,
     pub terminal_ref: Arc<tokio::sync::Mutex<Option<crate::contracts::ToolTerminalRef>>>,
     pub operations: Option<Arc<dyn crate::contracts::ToolHost>>,
     pub conversation: Option<Arc<dyn ConversationReader>>,
@@ -48,12 +53,7 @@ impl AsyncHostRequestDispatcher for ToolHost {
                     let controller = Arc::new(TerminalController {
                         client,
                         // A controller can outlive its call. Never retain arguments there.
-                        context: proteus_contracts::process_module::ToolModuleInvocationContext {
-                            cwd: input.cwd.clone(),
-                            attribution: input.attribution,
-                            skills: input.skills.clone(),
-                            config: serde_json::Value::Null,
-                        },
+                        context: input.context.clone(),
                         generation: request.invocation.generation(),
                         handle: descriptor.handle.clone(),
                     });
@@ -101,7 +101,7 @@ impl AsyncHostRequestDispatcher for ToolHost {
                     reader.ok_or_else(|| anyhow::anyhow!("tool invocation has no conversation"))?;
                 let snapshot = reader.read().await?;
                 let snapshot = if method == TOOL_HOST_READ_CONVERSATION_METHOD {
-                    serde_json::to_value(snapshot.for_tool(&input.call)?)?
+                    serde_json::to_value(snapshot.for_tool_call_id(&input.call_id)?)?
                 } else {
                     serde_json::to_value(SessionConversationSnapshot {
                         session_id: session_id.ok_or_else(|| {
@@ -120,6 +120,20 @@ impl AsyncHostRequestDispatcher for ToolHost {
     }
 }
 
+// The controller owns both fields for its lifetime; a control request only
+// borrows them while the generation-pinned client encodes the wire payload.
+#[derive(serde::Serialize)]
+struct TerminalControlInput<'a> {
+    request: TerminalControlRequest<'a>,
+    context: &'a proteus_contracts::process_module::ToolModuleInvocationContext,
+}
+
+#[derive(serde::Serialize)]
+struct TerminalControlRequest<'a> {
+    handle: &'a str,
+    action: crate::contracts::ToolTerminalAction,
+}
+
 struct TerminalController {
     client: Arc<super::super::client::ProcessExportClient>,
     context: proteus_contracts::process_module::ToolModuleInvocationContext,
@@ -136,12 +150,12 @@ impl crate::contracts::ToolTerminalController for TerminalController {
             .invoke_for_generation(
                 self.generation,
                 crate::contracts::PROCESS_TOOL_TERMINAL_METHOD,
-                &crate::contracts::ProcessToolTerminalInput {
-                    request: crate::contracts::ToolTerminalRequest {
-                        handle: self.handle.clone(),
+                &TerminalControlInput {
+                    request: TerminalControlRequest {
+                        handle: &self.handle,
                         action,
                     },
-                    context: self.context.clone(),
+                    context: &self.context,
                 },
             )
             .await

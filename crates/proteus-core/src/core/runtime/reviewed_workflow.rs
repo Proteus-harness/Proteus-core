@@ -4,7 +4,7 @@ use crate::{
         AgentWorkflowContext, EventSink, ExecutionAttribution, HookEvent, HookEventKind, HookInput,
         Workflow, WorkflowContinuation, WorkflowHistoryUpdate, WorkflowOutput,
     },
-    domain::{AgentTask, Event, EventEnvelope},
+    domain::{AgentTask, Event, EventEnvelope, HistoryCompactionReport, MessageId},
     model_standard::{CanonicalMessage, InstructionBlock, InstructionKind},
 };
 use anyhow::{Context, Result, bail};
@@ -137,14 +137,8 @@ pub(super) async fn run(
         if attempt == MAX_CONTINUATIONS {
             bail!("before_stop continuation limit exceeded ({MAX_CONTINUATIONS})");
         }
-        let mut current_user_message_id = original_user_message_id;
-        for report in &output.compactions {
-            for replacement in &report.user_message_replacements {
-                if replacement.source_message_id == current_user_message_id {
-                    current_user_message_id = replacement.replacement_message_id;
-                }
-            }
-        }
+        let current_user_message_id =
+            reviewed_user_anchor(original_user_message_id, &output.compactions);
         // A validated ContinueTurn changes only the reason, not its input history.
         history = next_history;
         continuation = Some(WorkflowContinuation {
@@ -161,6 +155,21 @@ pub(super) async fn run(
     unreachable!("bounded completion review loop always settles")
 }
 
+fn reviewed_user_anchor(mut current: MessageId, reports: &[HistoryCompactionReport]) -> MessageId {
+    for report in reports {
+        // The checkpoint treats each report as a simultaneous mapping.
+        // A newly assigned ID can be a source only in a later report.
+        if let Some(replacement) = report
+            .user_message_replacements
+            .iter()
+            .find(|replacement| replacement.source_message_id == current)
+        {
+            current = replacement.replacement_message_id;
+        }
+    }
+    current
+}
+
 fn candidate_history(
     output: &WorkflowOutput,
     initial_history: &[CanonicalMessage],
@@ -170,4 +179,46 @@ fn candidate_history(
         .as_deref()
         .unwrap_or(initial_history);
     base.iter().chain(&output.new_messages).cloned().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::CompactionUserMessageReplacement;
+
+    #[test]
+    fn review_anchor_advances_only_once_per_committed_report() {
+        let original = MessageId::from_u128(1);
+        let first = MessageId::from_u128(2);
+        let unrelated = MessageId::from_u128(3);
+        let final_anchor = MessageId::from_u128(4);
+        let replacement = |source, destination| CompactionUserMessageReplacement {
+            source_message_id: source,
+            replacement_message_id: destination,
+        };
+        let report = |items| {
+            let mut report = HistoryCompactionReport::unchanged(1, None);
+            report.changed = true;
+            report.user_message_replacements = items;
+            report
+        };
+        let mut simultaneous = report(vec![
+            replacement(original, first),
+            replacement(first, unrelated),
+        ]);
+        assert_eq!(
+            reviewed_user_anchor(original, std::slice::from_ref(&simultaneous)),
+            first,
+        );
+        simultaneous.user_message_replacements.reverse();
+        assert_eq!(
+            reviewed_user_anchor(original, std::slice::from_ref(&simultaneous)),
+            first,
+        );
+        let final_report = report(vec![replacement(first, final_anchor)]);
+        assert_eq!(
+            reviewed_user_anchor(original, &[simultaneous, final_report]),
+            final_anchor,
+        );
+    }
 }

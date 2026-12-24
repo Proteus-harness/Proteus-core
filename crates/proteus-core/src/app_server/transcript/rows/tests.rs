@@ -235,3 +235,117 @@ fn tool_prefix_follows_late_reasoning_and_resets() {
     cite(&mut rows);
     assert!(rows.rows[0].tool.is_none());
 }
+
+#[test]
+fn finalizing_a_short_replacement_releases_the_old_display_row_slots() {
+    let mut transcript = TranscriptRows::default();
+    for _ in 0..16_384 {
+        transcript.push(message_row("assistant", "old".to_owned(), Some(20)));
+    }
+    let old_capacity = transcript.rows.capacity();
+    // Clear runs for a full journal replacement; only the new history remains.
+    transcript.clear();
+    transcript.push(message_row("user", "replacement".to_owned(), Some(21)));
+    let rows = transcript.into_finalized_rows(|_| panic!("no tool card expected"));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].text, "replacement");
+    assert_eq!(rows[0].timestamp_ms, Some(21));
+    eprintln!(
+        "final display row capacity: {old_capacity} -> {}",
+        rows.capacity()
+    );
+    assert!(rows.capacity() <= old_capacity / 4);
+}
+
+#[test]
+fn replacing_a_long_transcript_releases_its_lookup_storage_before_replaying() {
+    use crate::domain::new_message_id;
+
+    let answer = |text: &str| AppTranscriptMessage {
+        message_id: Some(new_message_id()),
+        ..message_row("assistant", text.to_owned(), None)
+    };
+    let mut rows = TranscriptRows::default();
+    for index in 0..8_192 {
+        rows.push(answer("old answer"));
+        rows.push(requested_tool_row(
+            &ToolCall::new(format!("old-{index}"), "probe", json!({})),
+            None,
+            None,
+        ));
+    }
+    let capacities = |rows: &TranscriptRows| {
+        [
+            rows.message_rows.capacity(),
+            rows.latest_tools.capacity(),
+            rows.tool_positions.capacity(),
+        ]
+    };
+    assert!(
+        capacities(&rows)
+            .into_iter()
+            .all(|capacity| capacity >= 8_192)
+    );
+    rows.clear();
+    let new_answer = answer("new answer");
+    let id = new_answer.message_id.unwrap();
+    rows.push(new_answer);
+    rows.push(requested_tool_row(
+        &ToolCall::new("old-0", "replacement", json!({})),
+        None,
+        None,
+    ));
+    rows.append_reasoning(id, "new reasoning", None);
+    rows.tool_mut("old-0").unwrap().result = Some("new result".into());
+    assert_eq!(rows.rows.len(), 3);
+    assert_eq!(rows.rows[0].text, "new reasoning");
+    assert_eq!(rows.rows[1].text, "new answer");
+    let tool = rows.rows[2].tool.as_ref().unwrap();
+    assert_eq!(tool.name, "replacement");
+    assert_eq!(tool.result.as_deref(), Some("new result"));
+    let actual = capacities(&rows);
+    eprintln!("lookup slots after reset and replacement: {actual:?}");
+    assert!(actual.into_iter().all(|capacity| capacity < 4_096));
+}
+
+#[test]
+fn late_reasoning_in_a_wide_turn_preserves_duplicate_and_sparse_tool_positions() {
+    let mut rows = TranscriptRows::default();
+    for index in 0..640 {
+        append_transcript_message(
+            &mut rows,
+            &CanonicalMessage::text(MessageRole::Assistant, "older"),
+        );
+        rows.push(requested_tool_row(
+            &ToolCall::new(format!("old-{index}"), "probe", json!({})),
+            None,
+            None,
+        ));
+    }
+    let answer = CanonicalMessage::text(MessageRole::Assistant, "answer");
+    let later = CanonicalMessage::text(MessageRole::Assistant, "later");
+    append_transcript_message(&mut rows, &answer);
+    for _ in 0..32 {
+        rows.push(message_row("user", "unindexed row".into(), None));
+    }
+    for _ in 0..2 {
+        rows.push(requested_tool_row(
+            &ToolCall::new("same", "probe", json!({})),
+            None,
+            None,
+        ));
+        append_transcript_message(&mut rows, &later);
+    }
+    rows.append_reasoning(answer.id, "late thought", None);
+    rows.append_reasoning(later.id, "later thought", None);
+    rows.append_reasoning(later.id, "continuation", None);
+    rows.tool_mut("same").unwrap().status = "done".into();
+
+    assert_eq!(rows.rows[1280].text, "late thought");
+    assert_eq!(rows.rows[1281].text, "answer");
+    assert_eq!(rows.rows[1315].text, "later thought\ncontinuation");
+    let mut duplicate_cards = rows.tool_cards_mut().filter(|tool| tool.call_id == "same");
+    assert_eq!(duplicate_cards.next().unwrap().status, "running");
+    assert_eq!(duplicate_cards.next_back().unwrap().status, "done");
+    assert!(duplicate_cards.next().is_none());
+}

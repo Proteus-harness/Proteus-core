@@ -109,9 +109,12 @@ fn missing_delivered_messages(
     deliveries: &[SteeringDeliveryRecord],
 ) -> Vec<CanonicalMessage> {
     let delivered = deliveries.iter().map(|delivery| &delivery.message);
+    // A failed turn only reconciles inputs delivered to that turn; already
+    // persisted inputs are usually near the end of the resident history.
+    let newest_first = history.iter().rev();
     if deliveries.len() < 8 || history.len() < 256 {
         return delivered
-            .filter(|message| !history.iter().any(|stored| stored.id == message.id))
+            .filter(|message| !newest_first.clone().any(|stored| stored.id == message.id))
             .cloned()
             .collect();
     }
@@ -123,7 +126,7 @@ fn missing_delivered_messages(
         .map(|message| (&message.id, false))
         .collect();
     let mut remaining = persisted.len();
-    for stored in history {
+    for stored in newest_first {
         if let Some(seen) = persisted.get_mut(&stored.id)
             && !*seen
         {

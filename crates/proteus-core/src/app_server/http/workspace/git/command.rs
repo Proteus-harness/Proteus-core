@@ -163,11 +163,30 @@ fn collect(command: &mut Command, limit: usize, stop_on_overflow: bool) -> Resul
     let errors = drain_stderr(&mut child);
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut bytes = Vec::new();
-    let mut read = (&mut stdout)
-        .take((limit + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map(drop);
-    let truncated = bytes.len() > limit;
+    let mut truncated = false;
+    let mut chunk = [0; 8 * 1024];
+    let mut read = loop {
+        let remaining = limit - bytes.len();
+        // At the cap, a single scratch byte distinguishes EOF from overflow.
+        let available = remaining.clamp(1, chunk.len());
+        match stdout.read(&mut chunk[..available]) {
+            Ok(0) => break Ok(()),
+            Ok(_) if remaining == 0 => {
+                truncated = true;
+                break Ok(());
+            }
+            Ok(count) => {
+                let cap = bytes.capacity();
+                if count > cap - bytes.len() && cap.saturating_mul(2) > limit {
+                    // Keep the final growth within the existing logical limit.
+                    bytes.reserve_exact(remaining);
+                }
+                bytes.extend_from_slice(&chunk[..count]);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => break Err(error),
+        }
+    };
     if truncated && !stop_on_overflow && read.is_ok() {
         read = io::copy(&mut stdout, &mut io::sink()).map(drop);
     }
@@ -178,7 +197,6 @@ fn collect(command: &mut Command, limit: usize, stop_on_overflow: bool) -> Resul
     let status = child.wait()?;
     let stderr = errors.join().unwrap_or_default();
     read?;
-    bytes.truncate(limit);
     Ok(Output {
         success: status.success(),
         different: status.code() == Some(1),

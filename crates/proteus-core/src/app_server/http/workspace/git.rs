@@ -47,6 +47,34 @@ fn repository(root: &Path) -> Result<bool> {
     Ok(result.success && result.bytes == b"true\n")
 }
 
+/// Keep absence of a worktree separate from a worktree with no commits.
+struct WorktreeHead {
+    head: Option<String>,
+}
+
+/// Both Git graph readers need these two facts; a single rev-parse yields
+/// the worktree marker even when HEAD is unborn (exit status 1).
+fn worktree_head(root: &Path) -> Result<Option<WorktreeHead>> {
+    let output = run(
+        root,
+        &[
+            "rev-parse",
+            "--is-inside-work-tree",
+            "--verify",
+            "--quiet",
+            "HEAD",
+        ],
+    )?;
+    let Some(head) = output.bytes.strip_prefix(b"true\n") else {
+        return Ok(None);
+    };
+    Ok(Some(WorktreeHead {
+        head: output
+            .success
+            .then(|| String::from_utf8_lossy(head).trim().to_owned()),
+    }))
+}
+
 fn require_repository(root: &Path) -> Result<()> {
     ensure!(
         repository(root)?,
@@ -62,9 +90,14 @@ fn has_head(root: &Path) -> Result<bool> {
 /// Absolute root of the working tree that contains the session cwd.
 fn toplevel(root: &Path) -> Result<PathBuf> {
     let output = run(root, &["rev-parse", "--show-toplevel"])?.checked("rev-parse")?;
-    Ok(PathBuf::from(
-        String::from_utf8(output.bytes)?.trim_end_matches('\n'),
-    ))
+    decode_toplevel(&output.bytes)
+}
+
+fn decode_toplevel(bytes: &[u8]) -> Result<PathBuf> {
+    let path = std::str::from_utf8(bytes)?;
+    // Git supplies exactly one final newline. Other newlines may belong
+    // to the repository path, including at the end of a Unix directory.
+    Ok(PathBuf::from(path.strip_suffix('\n').unwrap_or(path)))
 }
 
 /// The empty tree in the repository's object format: the base of a root commit.

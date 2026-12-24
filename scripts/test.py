@@ -3,6 +3,8 @@
 from fnmatch import fnmatchcase
 import json
 import os
+from contextlib import ExitStack
+from tempfile import TemporaryDirectory
 from pathlib import Path
 import subprocess
 import sys
@@ -26,9 +28,18 @@ def test_env():
     return env
 
 
-def add_inventory(env, binaries):
+def add_inventory(env, binaries, resources):
     env["PROTEUS_TEST_MODULE_BINARIES"] = json.dumps(binaries)
-    directories = list(dict.fromkeys(str(Path(path).parent) for path in binaries.values()))
+    # A shared Forge target may also contain extensions named `git`, etc.
+    # Only put the selected workers ahead of the inherited system tools.
+    if os.name == "posix":
+        directory = Path(resources.enter_context(TemporaryDirectory(prefix="proteus-workers-")))
+        for executable in dict.fromkeys(binaries.values()):
+            source = Path(executable).absolute()
+            (directory / source.name).symlink_to(source)
+        directories = [str(directory)]
+    else:
+        directories = list(dict.fromkeys(str(Path(path).parent) for path in binaries.values()))
     env["PATH"] = os.pathsep.join([*directories, env.get("PATH", "")])
 
 
@@ -124,6 +135,11 @@ def sdk_smoke():
 
 
 def main(args):
+    with ExitStack() as resources:
+        return run_tests(args, resources)
+
+
+def run_tests(args, resources):
     if args == ["sdk"]:
         return sdk_smoke()
     if not args or args == ["--help"]:
@@ -162,7 +178,7 @@ def main(args):
             prepare_fixtures = False
     if selected_test == "capability_environment" and not overrides:
         # Its isolated HOME scenarios launch only the skill-pack process.
-        add_inventory(env, build_packages(env=env, package="skill-pack"))
+        add_inventory(env, build_packages(env=env, package="skill-pack"), resources)
     elif prepare_fixtures:
         inventory_tests = {"config_profiles", "capability_environment", "module_swap"}
         storage_tests = {"session_ownership_slice", "session_writer_lock", "storage_launch"}
@@ -192,7 +208,7 @@ def main(args):
                                      package=None if needs_inventory else "session-storage")
             check_pin(source, pin)
             if needs_inventory:
-                add_inventory(env, workers)
+                add_inventory(env, workers, resources)
         elif need_storage:
             workers = json.loads(env["PROTEUS_TEST_MODULE_BINARIES"])
         if need_storage:

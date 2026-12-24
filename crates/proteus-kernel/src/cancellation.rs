@@ -106,22 +106,39 @@ async fn wait_for_cancellation(state: &Arc<CancellationState>, waiter_registered
     notified.await;
 }
 
-fn cancel_state(state: &Arc<CancellationState>) {
+fn start_cancel(state: &CancellationState) -> HashMap<usize, Weak<CancellationState>> {
     if state.cancelled.swap(true, Ordering::SeqCst) {
-        return;
+        return HashMap::new();
     }
     state.notify.notify_waiters();
-    let children = {
-        let mut children = state
-            .children
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        std::mem::take(&mut *children)
-    };
-    // Upgrade outside the mutex: dropping the last child owner unlinks it.
-    for child in children.into_values() {
-        if let Some(child) = child.upgrade() {
-            cancel_state(&child);
+    let mut children = state
+        .children
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::mem::take(&mut *children)
+}
+
+fn cancel_state(state: &Arc<CancellationState>) {
+    let mut branches = Vec::new();
+    let mut current = start_cancel(state).into_values();
+    loop {
+        if let Some(child) = current.next() {
+            // Upgrade outside the mutex: dropping the last child owner unlinks it.
+            if let Some(child) = child.upgrade() {
+                let descendants = start_cancel(&child);
+                if !descendants.is_empty() {
+                    // Only postpone remaining siblings. A long linear chain
+                    // needs neither recursive stack frames nor a heap stack.
+                    if current.len() != 0 {
+                        branches.push(current);
+                    }
+                    current = descendants.into_values();
+                }
+            }
+        } else if let Some(siblings) = branches.pop() {
+            current = siblings;
+        } else {
+            break;
         }
     }
 }
@@ -129,6 +146,38 @@ fn cancel_state(state: &Arc<CancellationState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deeply_nested_scopes_cancel_on_an_ordinary_worker_stack() {
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                let mut scopes = vec![CancellationToken::new()];
+                let mut siblings = Vec::new();
+                for depth in 0..4_096 {
+                    let parent = scopes.last().unwrap();
+                    if depth % 127 == 0 {
+                        siblings.push(parent.child_token());
+                    }
+                    scopes.push(parent.child_token());
+                }
+                scopes[0].cancel();
+                assert!(
+                    scopes
+                        .iter()
+                        .chain(&siblings)
+                        .all(CancellationToken::is_cancelled)
+                );
+                assert!(
+                    scopes
+                        .iter()
+                        .all(|scope| scope.inner.children.lock().unwrap().is_empty())
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn cancellation_token_wakes_waiters() {

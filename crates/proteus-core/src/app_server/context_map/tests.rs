@@ -299,7 +299,9 @@ fn telemetry_cache_invalidates_append_replacement_truncation_and_missing_log() {
             .is_none()
     );
     std::fs::write(&path, [0xff, b'\n']).unwrap();
-    assert!(telemetry::read(&path, session).is_err());
+    let invalid = telemetry::read(&path, session).unwrap();
+    assert!(invalid.latest_context.is_none());
+    assert_eq!(invalid.diagnostics, ["skipped 1 malformed event log lines"]);
 }
 
 #[cfg(unix)]

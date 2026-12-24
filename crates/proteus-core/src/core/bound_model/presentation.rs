@@ -22,8 +22,23 @@ pub(super) fn present_stream(
         let mut anonymous_summary_published = false;
 
         while let Some(event) = stream.next().await {
-            let event = event?;
+            let event = match event {
+                Ok(event) => event,
+                Err(error) => {
+                    drop((stream, messages, turn));
+                    return Err(error)?;
+                }
+            };
+            // The recorded stream stops after Response or Error. The
+            // consumer may park at that frame without polling EOF.
+            let terminal = matches!(
+                event,
+                ModelStreamEvent::Response { .. } | ModelStreamEvent::Error { .. }
+            );
+            // Recording may finish an accepted write after cancellation.
+            // Forward the accepted frame, without publishing its progress.
             match &event {
+                _ if cancellation.is_cancelled() => {}
                 ModelStreamEvent::Response { response } => {
                     for message in &response.messages {
                         if !turn
@@ -104,6 +119,11 @@ pub(super) fn present_stream(
                         .await;
                 }
                 _ => {}
+            }
+            if terminal {
+                drop((stream, messages, turn));
+                yield event;
+                return;
             }
             yield event;
         }

@@ -67,12 +67,14 @@ impl Tool for McpTool {
         let (content_text, images) =
             project_mcp_content(result.structured_content.as_ref(), result.content)?;
         let error = is_error.then(|| content_text.clone());
-        let metadata = json!({
+        let mut metadata = json!({
             "tool": call.name,
             "executor": "mcp",
             "remote_tool": self.remote_tool,
-            "structured_content": result.structured_content.unwrap_or(Value::Null),
         });
+        // Text projection has finished borrowing this tree. Move it instead
+        // of asking the JSON macro to serialize an owned Value by reference.
+        metadata["structured_content"] = result.structured_content.unwrap_or(Value::Null);
         Ok(ToolResult::new(
             call.id.clone(),
             !is_error,
@@ -157,10 +159,7 @@ fn project_mcp_content(
 ) -> Result<(String, Vec<ToolContent>)> {
     // Structured content replaces the text projection, not the image payloads.
     let structured = structured.filter(|content| !content.is_null());
-    let mut output = structured
-        .map(serde_json::to_string)
-        .transpose()?
-        .unwrap_or_default();
+    let mut output = String::new();
     let mut images = Vec::new();
     let mut first = true;
     for item in items {
@@ -184,6 +183,11 @@ fn project_mcp_content(
             }
             _ => {}
         }
+    }
+    // An MCP structured response may also carry a full text fallback. Drop
+    // the discarded blocks before allocating a second rendered copy.
+    if let Some(structured) = structured {
+        output = serde_json::to_string(structured)?;
     }
     Ok((output, images))
 }

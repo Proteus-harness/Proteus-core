@@ -63,43 +63,50 @@ pub(super) fn builder_tools(
     }
     let mut linear_probes = 8usize;
     let mut enabled_index = None;
-    let mut rows: Vec<_> = inventory
-        .rows
-        .iter()
-        .map(|(source, spec)| (source, spec, true))
-        .chain(added.values().map(|&(source, spec)| (source, spec, false)))
-        .map(|(source, spec, in_inventory)| {
-            let runtime_managed = in_inventory && runtime_managed_tool(source);
-            let enabled = runtime_managed
-                || (in_inventory
-                    && if use_index && linear_probes == 0 {
-                        enabled_index
-                            .get_or_insert_with(|| {
-                                enabled_tools
-                                    .iter()
-                                    .map(String::as_str)
-                                    .collect::<HashSet<_>>()
-                            })
-                            .contains(spec.name.as_str())
-                    } else {
-                        linear_probes = linear_probes.saturating_sub(1);
-                        enabled_tools.contains(&spec.name)
-                    });
-            ConfigBuilderTool {
-                name: spec.name.clone(),
-                source: source.label(),
-                owner: source.process_owner().cloned(),
-                safety: tool_safety_label(&spec.safety).to_owned(),
-                description: spec.description.clone(),
-                enabled,
-                runtime_managed,
-                registered: enabled,
-            }
-        })
-        .collect();
-    if !added.is_empty() {
-        rows.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-    }
+    // Both sources are ordered and disjoint. Merge borrowed entries before
+    // materializing their display rows, rather than sorting the owned rows.
+    let mut rows = Vec::with_capacity(inventory.rows.len() + added.len());
+    let mut registered = inventory.rows.iter().peekable();
+    let mut discovered = added.into_values().peekable();
+    let ordered = std::iter::from_fn(|| match (registered.peek(), discovered.peek()) {
+        (Some((_, current)), Some((_, fresh))) if fresh.name.cmp(&current.name).is_lt() => {
+            discovered
+                .next()
+                .map(|(source, spec)| (source, spec, false))
+        }
+        (Some(_), _) => registered.next().map(|(source, spec)| (source, spec, true)),
+        (None, _) => discovered
+            .next()
+            .map(|(source, spec)| (source, spec, false)),
+    });
+    rows.extend(ordered.map(|(source, spec, in_inventory)| {
+        let runtime_managed = in_inventory && runtime_managed_tool(source);
+        let enabled = runtime_managed
+            || (in_inventory
+                && if use_index && linear_probes == 0 {
+                    enabled_index
+                        .get_or_insert_with(|| {
+                            enabled_tools
+                                .iter()
+                                .map(String::as_str)
+                                .collect::<HashSet<_>>()
+                        })
+                        .contains(spec.name.as_str())
+                } else {
+                    linear_probes = linear_probes.saturating_sub(1);
+                    enabled_tools.contains(&spec.name)
+                });
+        ConfigBuilderTool {
+            name: spec.name.clone(),
+            source: source.label(),
+            owner: source.process_owner().cloned(),
+            safety: tool_safety_label(&spec.safety).to_owned(),
+            description: spec.description.clone(),
+            enabled,
+            runtime_managed,
+            registered: enabled,
+        }
+    }));
     (rows, warnings)
 }
 
@@ -260,6 +267,57 @@ mod tests {
             warnings[0]
                 .message
                 .contains(r#"registered source process [component="team/shared", module="text"]"#)
+        );
+    }
+
+    #[test]
+    fn refresh_merges_display_rows_without_changing_registration() {
+        let source = |module_id: &str| ToolSource::Process {
+            owner: ProcessToolOwner {
+                component_id: "component".into(),
+                module_id: module_id.into(),
+            },
+        };
+        let spec = |name: &str, description: &str| {
+            crate::domain::ToolSpec::new(
+                name,
+                description,
+                serde_json::json!({}),
+                crate::domain::ToolSafety::ReadOnly,
+            )
+            .into()
+        };
+        let inventory = crate::core::ToolInventory::new(
+            vec![
+                (source("installed"), spec("merge-d", "installed d")),
+                (source("installed"), spec("merge-b", "installed b")),
+            ],
+            vec![],
+        );
+        let (rows, warnings) = builder_tools(
+            &inventory,
+            Some(&[
+                (source("new"), spec("merge-e", "new e")),
+                (source("new"), spec("merge-a", "new a")),
+                (source("new"), spec("merge-c", "first c")),
+                (source("new"), spec("merge-c", "later c")),
+                (source("new"), spec("merge-b", "do not replace b")),
+            ]),
+            &["merge-b".into(), "merge-c".into()],
+        );
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.name.starts_with("merge-"))
+                .map(|row| (row.description.as_str(), row.enabled, row.registered))
+                .collect::<Vec<_>>(),
+            [
+                ("new a", false, false),
+                ("installed b", true, true),
+                ("first c", false, false),
+                ("installed d", false, false),
+                ("new e", false, false),
+            ],
         );
     }
 

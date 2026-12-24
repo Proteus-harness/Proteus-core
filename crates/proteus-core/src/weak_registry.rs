@@ -27,11 +27,24 @@ impl<K, V> Default for WeakRegistry<K, V> {
 }
 
 impl<K: Eq + Hash, V> WeakRegistry<K, V> {
-    pub(crate) fn get<Q: Eq + Hash + ?Sized>(&self, key: &Q) -> Option<Arc<V>>
+    pub(crate) fn get<Q: Eq + Hash + ?Sized>(&mut self, key: &Q) -> Option<Arc<V>>
     where
         K: Borrow<Q>,
     {
-        self.entries.get(key).and_then(Weak::upgrade)
+        let handle = self.entries.get(key)?.upgrade()?;
+        // A fanout can drain while one gate keeps getting hits and no new
+        // keys arrive. Reclaim the high-water table on an aged hit too.
+        // Ordinary small lookups need not read the clock.
+        if self.entries.capacity() > SMALL_REGISTRY * 4 {
+            let now = Instant::now();
+            if self
+                .last_sweep
+                .is_some_and(|last| now.saturating_duration_since(last) >= MAX_SWEEP_AGE)
+            {
+                self.sweep_if_due(now);
+            }
+        }
+        Some(handle)
     }
 
     /// Insert after a miss while still holding the caller's registry lock.
@@ -74,6 +87,29 @@ impl<K: Eq + Hash, V> WeakRegistry<K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aged_hot_hit_releases_retired_registry_without_replacing_the_gate() {
+        let mut registry = WeakRegistry::default();
+        let active: Vec<_> = (0..8_192)
+            .map(|i| registry.insert_new(i, || Arc::new(i)))
+            .collect();
+        let survivor = Arc::clone(&active[123]);
+        drop(active);
+        let before = registry.entries.capacity();
+        // Only an aged hit may pay for a sweep; no logical clock in the test.
+        registry.last_sweep = Some(Instant::now());
+        assert!(Arc::ptr_eq(&survivor, &registry.get(&123).unwrap()));
+        assert_eq!(registry.len(), 8_192);
+
+        registry.last_sweep = Some(Instant::now() - MAX_SWEEP_AGE);
+        assert!(Arc::ptr_eq(&survivor, &registry.get(&123).unwrap()));
+        let after = registry.entries.capacity();
+        println!("aged hot-gate capacity: {before} -> {after}");
+        assert_eq!(registry.len(), 1);
+        assert!(after <= SMALL_REGISTRY * 4);
+        assert!(registry.get(&789).is_none());
+    }
 
     #[test]
     fn a_later_miss_reclaims_a_large_retired_registry() {

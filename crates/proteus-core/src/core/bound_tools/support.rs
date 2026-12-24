@@ -20,9 +20,21 @@ pub(super) fn visibility_decision_allows(
     }
 }
 
-pub(super) fn truncate_utf8(value: String, max_bytes: usize, kind: &str) -> (String, bool, usize) {
+pub(super) fn truncate_utf8(
+    mut value: String,
+    max_bytes: usize,
+    kind: &str,
+) -> (String, bool, usize) {
     let original_bytes = value.len();
     if original_bytes <= max_bytes {
+        // Native tools can clip a large scratch buffer in place before
+        // returning. Do not retain that slack in recorded results while
+        // treating the already accepted UTF-8 bytes as ordinary output.
+        const MIN_SPARE_BYTES: usize = 256 * 1024;
+        let spare = value.capacity() - original_bytes;
+        if spare >= MIN_SPARE_BYTES && spare >= original_bytes.saturating_mul(3) {
+            value.shrink_to_fit();
+        }
         return (value, false, original_bytes);
     }
 
@@ -63,4 +75,44 @@ pub(super) fn metadata_with(metadata: Value, key: &str, value: Value) -> Value {
     };
     object.insert(key.to_owned(), value);
     Value::Object(object)
+}
+
+#[cfg(test)]
+mod payload_capacity_tests {
+    use super::super::BoundTools;
+    use crate::domain::ToolResult;
+    use serde_json::json;
+
+    #[test]
+    fn accepted_tool_payload_keeps_bytes_not_large_native_scratch_capacity() {
+        let clipped = |text: &str| {
+            let mut buffer = String::with_capacity(4 * 1024 * 1024);
+            buffer.push_str(text);
+            buffer
+        };
+        let mut result = ToolResult::error("scope".into(), clipped("не готово"));
+        result.output = clipped("result 🦀");
+        result.metadata = json!({"source": "local test"});
+        let expected = serde_json::to_vec(&result).unwrap();
+        let result = BoundTools::truncate_result(result);
+        assert_eq!(serde_json::to_vec(&result).unwrap(), expected);
+        let retained = result.output.capacity() + result.error.as_ref().unwrap().capacity();
+        println!("normalized tool text retained: {retained} bytes");
+        assert!(retained < 1024, "short result kept native scratch capacity");
+
+        let mut small = String::with_capacity(4096);
+        small.push_str("small ordinary result");
+        let owner = small.as_ptr();
+        let capacity = small.capacity();
+        let normal = BoundTools::truncate_result(ToolResult::ok("scope".into(), small));
+        assert_eq!(normal.output.as_ptr(), owner);
+        assert_eq!(normal.output.capacity(), capacity);
+        assert_eq!(normal.metadata, serde_json::Value::Null);
+
+        let long = BoundTools::truncate_result(ToolResult::ok("scope".into(), "я".repeat(110_000)));
+        assert!(long.output.len() <= 200_000);
+        assert!(long.output.contains("[tool output truncated:"));
+        assert_eq!(long.metadata["output_original_bytes"], 220_000);
+        assert_eq!(long.metadata["output_truncated"], true);
+    }
 }

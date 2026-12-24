@@ -13,7 +13,7 @@ use super::{
     complete_records,
     diff::Diff,
     empty_tree,
-    history::{DETAIL_COMMIT_FORMAT, parse_commit_time},
+    history::{DETAIL_COMMIT_FORMAT, DETAIL_WITH_PARENTS_FORMAT, parse_commit_time},
     prefix,
     stats::visible_numstat,
 };
@@ -78,27 +78,39 @@ fn read_commit<P>(
     hash: &str,
     project_patch: impl FnOnce(&Path, &str, &str) -> Result<P>,
 ) -> Result<(CommitSummary, P)> {
-    let (top, hash, parents) = resolve(root, hash, |parents| {
-        parents.map(str::to_owned).collect::<Vec<_>>()
-    })?;
-    let output = run(
-        root,
-        &[
-            "log",
-            "-1",
-            "--no-show-signature",
-            DETAIL_COMMIT_FORMAT,
-            &hash,
-            "--",
-        ],
-    )?
-    .checked("log")?;
+    let (top, hash) = resolve_commit(root, hash)?;
+    let output = commit_metadata(root, &hash, DETAIL_WITH_PARENTS_FORMAT)?;
+    let (output, independent_parents) = if output.truncated {
+        // An unusually large parent list/body may exceed the shared frame.
+        // Retain the independent parent and metadata caps on that rare path.
+        drop(output);
+        let parents: Vec<String> =
+            read_parents(root, &hash, |parents| parents.map(str::to_owned).collect())?;
+        (
+            commit_metadata(root, &hash, DETAIL_COMMIT_FORMAT)?,
+            Some(parents),
+        )
+    } else {
+        (output, None)
+    };
+    let output = output.checked("log")?;
     let mut body = match String::from_utf8(output.bytes) {
         Ok(text) => text,
         Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
     };
+    let (parents, metadata) = if let Some(parents) = independent_parents {
+        (parents, body.as_str())
+    } else {
+        let (parents, metadata) = body
+            .split_once('\0')
+            .context("invalid Git commit parent record")?;
+        (
+            parents.split_whitespace().map(str::to_owned).collect(),
+            metadata,
+        )
+    };
     let Some([short, author, email, time, summary, message]) =
-        super::take_fields(body.splitn(6, '\0'))
+        super::take_fields(metadata.splitn(6, '\0'))
     else {
         bail!("invalid Git commit record");
     };
@@ -138,6 +150,13 @@ fn read_commit<P>(
     ))
 }
 
+fn commit_metadata(root: &Path, hash: &str, format: &str) -> Result<super::command::Output> {
+    run(
+        root,
+        &["log", "-1", "--no-show-signature", format, hash, "--"],
+    )
+}
+
 fn aggregate_patch(top: &Path, base: &str, hash: &str) -> Result<(String, bool)> {
     let mut args = DIFF_FLAGS.to_vec();
     args.extend([base, hash, "--"]);
@@ -170,7 +189,8 @@ pub(crate) fn commit_diff(root: &Path, hash: &str, path: String) -> Result<Diff>
             .all(|part| matches!(part, Component::Normal(_))),
         "commit path must be relative to the repository root and cannot contain '..'"
     );
-    let (top, hash, parent) = resolve(root, hash, |mut parents| parents.next().map(str::to_owned))?;
+    let (top, hash) = resolve_commit(root, hash)?;
+    let parent = read_parents(root, &hash, |mut parents| parents.next().map(str::to_owned))?;
     let base = diff_base(root, parent.as_deref())?;
     let mut args = DIFF_FLAGS.to_vec();
     args.extend([base.as_ref(), hash.as_str(), "--", path.as_str()]);
@@ -181,41 +201,94 @@ pub(crate) fn commit_diff(root: &Path, hash: &str, path: String) -> Result<Diff>
     Diff::unavailable(path).classify(output)
 }
 
-/// Resolve the commit once; only the detail card needs the entire parent list.
-fn resolve<T>(
-    root: &Path,
-    hash: &str,
-    project_parents: impl FnOnce(std::str::SplitWhitespace<'_>) -> T,
-) -> Result<(PathBuf, String, T)> {
+fn resolve_commit(root: &Path, hash: &str) -> Result<(PathBuf, String)> {
     ensure!(
         (4..=64).contains(&hash.len()) && hash.bytes().all(|b| b.is_ascii_hexdigit()),
         "commit hash must be 4 to 64 hexadecimal digits"
     );
-    let top = commit_worktree(root)?;
-    let revision = format!("{hash}^{{commit}}");
-    let output = run(root, &["rev-parse", "--verify", "--quiet", &revision])?;
-    ensure!(output.success, "unknown commit: {hash}");
-    let full = String::from_utf8_lossy(&output.bytes).trim().to_owned();
-    let output = run(root, &["log", "-1", "--format=%P", &full, "--"])?.checked("log")?;
-    let parents = project_parents(String::from_utf8_lossy(&output.bytes).split_whitespace());
-    Ok((top, full, parents))
-}
-
-fn commit_worktree(root: &Path) -> Result<PathBuf> {
     const INSIDE: &[u8] = b"true\n";
+    let revision = format!("{hash}^{{commit}}");
+    // A single process resolves the enclosing worktree and commit from the
+    // same discovery. The worktree marker is still emitted for an unknown
+    // commit in a valid repository.
     let output = read(
         root,
-        &os(&["rev-parse", "--is-inside-work-tree", "--show-toplevel"]),
+        &os(&[
+            "rev-parse",
+            "--is-inside-work-tree",
+            "--show-toplevel",
+            "--verify",
+            "--quiet",
+            &revision,
+        ]),
         MAX_BYTES + INSIDE.len(),
     )?;
+    let Some(bytes) = output.bytes.strip_prefix(INSIDE) else {
+        bail!("session workspace is not a Git repository");
+    };
+    ensure!(output.success, "unknown commit: {hash}");
     ensure!(
-        output.bytes.starts_with(INSIDE),
-        "session workspace is not a Git repository"
+        !output.truncated,
+        "Git commit resolution exceeds the byte budget"
     );
-    let output = output.checked("rev-parse")?;
-    // The root can contain newlines; split off only the leading status.
-    let top = std::str::from_utf8(&output.bytes[INSIDE.len()..])?;
-    Ok(PathBuf::from(top.trim_end_matches('\n')))
+    // The OID is the final line; the directory itself can contain newlines.
+    let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let boundary = bytes
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .context("invalid Git commit resolution")?;
+    let full = std::str::from_utf8(&bytes[boundary + 1..])?;
+    ensure!(
+        matches!(full.len(), 40 | 64) && full.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "invalid Git commit resolution"
+    );
+    Ok((
+        super::decode_toplevel(&bytes[..=boundary])?,
+        full.to_owned(),
+    ))
+}
+
+fn read_parents<T>(
+    root: &Path,
+    hash: &str,
+    project: impl FnOnce(std::str::SplitWhitespace<'_>) -> T,
+) -> Result<T> {
+    let output = run(root, &["log", "-1", "--format=%P", hash, "--"])?.checked("log")?;
+    Ok(project(
+        String::from_utf8_lossy(&output.bytes).split_whitespace(),
+    ))
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn git_roots_keep_newlines_at_the_end_of_the_directory_name() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    for name in ["plain", "line\nbreak", "repository\n\n"] {
+        let root = temp.path().join(name);
+        let child = root.join("nested");
+        std::fs::create_dir_all(&child)?;
+        run(&root, &["init", "-q"])?.checked("init")?;
+        run(
+            &root,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-qm",
+                "first",
+                "--allow-empty",
+            ],
+        )?
+        .checked("commit")?;
+        let head = run(&root, &["rev-parse", "HEAD"])?.checked("rev-parse")?;
+        let head = std::str::from_utf8(&head.bytes)?.trim();
+        let expected = root.canonicalize()?;
+        assert_eq!(super::toplevel(&child)?, expected);
+        assert_eq!(resolve_commit(&child, head)?, (expected, head.to_owned()));
+    }
+    Ok(())
 }
 
 fn diff_base<'a>(root: &Path, parent: Option<&'a str>) -> Result<Cow<'a, str>> {
@@ -268,4 +341,129 @@ fn files(top: &Path, base: &str, hash: &str) -> Result<(Vec<CommitFile>, bool)> 
         }
     }
     Ok((files, truncated))
+}
+
+#[cfg(test)]
+mod commit_parent_tests {
+    use super::*;
+    use std::process::Command;
+
+    fn git(root: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {:?}", output.stderr);
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim_end()
+            .to_owned()
+    }
+
+    #[test]
+    fn inspector_preserves_parent_order_and_large_metadata_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "user.name", "Proteus"]);
+        git(root, &["config", "user.email", "test@example.invalid"]);
+        git(root, &["config", "core.abbrev", "7"]);
+        git(root, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(root.join("a"), "first\n").unwrap();
+        git(root, &["add", "a"]);
+        git(root, &["commit", "-qm", "root sample"]);
+        let original = git(root, &["rev-parse", "HEAD"]);
+        let summary = commit_inspector(root, &original[..12])
+            .unwrap()
+            .commit_summary;
+        assert!(summary.parents.is_empty());
+        assert_eq!(summary.files[0].path, "a");
+
+        git(root, &["checkout", "-qb", "second"]);
+        std::fs::write(root.join("b"), "child\n").unwrap();
+        git(root, &["add", "b"]);
+        git(root, &["commit", "-qm", "side sample"]);
+        let side = git(root, &["rev-parse", "HEAD"]);
+        git(root, &["checkout", "-q", "main"]);
+        git(
+            root,
+            &["commit", "-q", "--allow-empty", "-m", "first parent"],
+        );
+        let first = git(root, &["rev-parse", "HEAD"]);
+        git(
+            root,
+            &[
+                "merge",
+                "-q",
+                "--no-ff",
+                "second",
+                "-m",
+                "merge sample",
+                "-m",
+                "merge body",
+            ],
+        );
+        let merge = git(root, &["rev-parse", "HEAD"]);
+        let details = commit_details(root, &merge[..12]).unwrap();
+        assert_eq!(details.summary.parents, [first, side]);
+        assert_eq!(details.summary.summary, "merge sample");
+        assert_eq!(details.summary.body, "merge body");
+        assert_eq!(details.summary.files[0].path, "b");
+        assert!(details.patch.contains("+child"));
+
+        // The old independent metadata fits near the limit, but a combined
+        // record with its parent does not. Neither should clip the saved body.
+        let body = "x".repeat(MAX_BYTES - 82);
+        std::fs::write(root.join("message"), format!("bounded sample\n\n{body}\n")).unwrap();
+        git(root, &["commit", "-q", "--allow-empty", "-F", "message"]);
+        let large = git(root, &["rev-parse", "HEAD"]);
+        let summary = commit_inspector(root, &large[..12]).unwrap().commit_summary;
+        assert_eq!(summary.parents, [merge]);
+        assert_eq!(summary.body, body);
+        assert_eq!(summary.summary, "bounded sample");
+        assert!(summary.files.is_empty());
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn commit_resolution_keeps_trailing_newlines_and_unknown_commit_diagnostics() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("repo\n\n");
+    let child = root.join("nested");
+    std::fs::create_dir_all(&child)?;
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.name", "Fixture"],
+        &["config", "user.email", "fixture@example.invalid"],
+    ] {
+        run(&root, args)?.checked(args[0])?;
+    }
+    std::fs::write(root.join("tracked"), "line\n")?;
+    run(&root, &["add", "--", "tracked"])?.checked("add")?;
+    run(&root, &["commit", "-qm", "first"])?.checked("commit")?;
+    let head = run(&root, &["rev-parse", "HEAD"])?.checked("rev-parse")?;
+    let hash = std::str::from_utf8(&head.bytes)?.trim();
+
+    let inspector = serde_json::to_value(commit_inspector(&child, &hash[..12])?)?;
+    assert_eq!(inspector["commit_summary"]["hash"], hash);
+    assert_eq!(inspector["commit_summary"]["prefix"], "nested/");
+    assert_eq!(inspector["commit_summary"]["files"][0]["path"], "tracked");
+    let diff = serde_json::to_value(commit_diff(&child, hash, "tracked".to_owned())?)?;
+    assert!(diff["patch"].as_str().unwrap().contains("+line"));
+
+    let absent = "ffffffffffffffffffffffffffffffffffffffff";
+    let error = commit_inspector(&child, absent)
+        .err()
+        .context("unknown commit accepted")?;
+    assert_eq!(error.to_string(), format!("unknown commit: {absent}"));
+    let error = commit_inspector(temp.path(), hash)
+        .err()
+        .context("nonrepository accepted")?;
+    assert_eq!(
+        error.to_string(),
+        "session workspace is not a Git repository"
+    );
+    Ok(())
 }

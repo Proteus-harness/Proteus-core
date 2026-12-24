@@ -10,6 +10,7 @@ const MAX_CACHED_MESSAGES: usize = 4096;
 pub struct HistoryDecodeCache {
     messages: HashMap<Box<str>, CanonicalMessage>,
     remaining: usize,
+    largest_cached_json: usize,
 }
 
 impl Default for HistoryDecodeCache {
@@ -17,6 +18,7 @@ impl Default for HistoryDecodeCache {
         Self {
             messages: HashMap::new(),
             remaining: MAX_CACHED_BYTES,
+            largest_cached_json: 0,
         }
     }
 }
@@ -33,12 +35,18 @@ impl HistoryDecodeCache {
     }
 
     fn message(&mut self, json: &str) -> serde_json::Result<CanonicalMessage> {
-        if let Some(message) = self.messages.get(json) {
+        let len = json.len();
+        // A key longer than any admitted row cannot hit. This also avoids
+        // hashing large uncached rows after smaller rows consume the budget.
+        if len <= self.largest_cached_json
+            && let Some(message) = self.messages.get(json)
+        {
             return Ok(message.clone());
         }
         let message: CanonicalMessage = serde_json::from_str(json)?;
-        if json.len() <= self.remaining && self.messages.len() < MAX_CACHED_MESSAGES {
-            self.remaining -= json.len();
+        if len <= self.remaining && self.messages.len() < MAX_CACHED_MESSAGES {
+            self.remaining -= len;
+            self.largest_cached_json = self.largest_cached_json.max(len);
             self.messages.insert(json.into(), message.clone());
         }
         Ok(message)
@@ -49,6 +57,49 @@ impl HistoryDecodeCache {
 mod tests {
     use super::*;
     use crate::{model_standard::MessageRole, storage::journal::HistoryMutationKind};
+
+    #[test]
+    fn oversized_rows_remain_decodable_without_displacing_cache_entries() {
+        let make = |size| {
+            let row = CanonicalMessage::text(MessageRole::User, "x".repeat(size));
+            (serde_json::to_string(&row).unwrap(), row)
+        };
+        let overhead = make(0).0.len();
+        let (boundary, row) = make(MAX_CACHED_BYTES - overhead);
+        assert_eq!(boundary.len(), MAX_CACHED_BYTES);
+        let mut cache = HistoryDecodeCache::default();
+        assert_eq!(cache.message(&boundary).unwrap(), row);
+        assert_eq!(cache.remaining, 0);
+        let (oversized, row) = make(MAX_CACHED_BYTES - overhead + 1);
+        assert_eq!(oversized.len(), MAX_CACHED_BYTES + 1);
+        assert_eq!(cache.message(&oversized).unwrap(), row);
+        assert!(cache.messages.contains_key(boundary.as_str()));
+        assert!(!cache.messages.contains_key(oversized.as_str()));
+    }
+
+    #[test]
+    fn budget_misses_do_not_raise_the_largest_admitted_row() {
+        let make = |byte: char, size| {
+            let row = CanonicalMessage::text(MessageRole::User, byte.to_string().repeat(size));
+            (serde_json::to_string(&row).unwrap(), row)
+        };
+        let (first, first_row) = make('a', 768 * 1024);
+        let (second, second_row) = make('b', 768 * 1024);
+        let (small, small_row) = make('c', 10);
+        let (outlier, outlier_row) = make('d', 1024 * 1024);
+        let mut cache = HistoryDecodeCache::default();
+        assert_eq!(cache.message(&first).unwrap(), first_row);
+        assert_eq!(cache.message(&second).unwrap(), second_row);
+        assert_eq!(cache.message(&small).unwrap(), small_row);
+        let largest = first.len().max(second.len());
+        let remaining = cache.remaining;
+        assert!(remaining < outlier.len() && outlier.len() < MAX_CACHED_BYTES);
+        assert_eq!(cache.message(&outlier).unwrap(), outlier_row);
+        assert_eq!(cache.largest_cached_json, largest);
+        assert_eq!(cache.remaining, remaining);
+        assert_eq!(cache.messages.len(), 3);
+        assert_eq!(cache.message(&second).unwrap(), second_row);
+    }
 
     #[test]
     fn repeated_messages_are_reused_by_exact_bytes() {

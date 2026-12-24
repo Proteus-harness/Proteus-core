@@ -128,14 +128,14 @@ fn invalid_archive_objects_and_spans_are_cache_misses_not_mixed_rows() {
             assert!(cache::read_section::<u32>(&store, &bad, 903, 953).is_none());
         }
     }
-    let mut body = backend.0.lock().unwrap().cache.remove(&pack_key).unwrap();
+    backend.0.lock().unwrap().cache.remove(&pack_key).unwrap();
     assert!(cache::read_section::<u32>(&store, &section, 0, 1).is_none());
     assert_eq!(
         cache::read_section::<u32>(&store, &section, 903, 953).unwrap(),
         rows[903..]
     );
     // A hash-consistent object in the superseded unframed shape is a miss.
-    body = json!([rows[..50].to_vec()]);
+    let body = json!([rows[..50].to_vec()]);
     let mut bad = manifest.clone();
     bad["packs"][0]["hash"] = json!(digest(&body));
     backend
@@ -239,4 +239,32 @@ fn framed_pack_reads_recheck_backing_and_bound_logical_leaf_bytes() {
     shorter["pages"][0]["bytes"] = json!(shorter["pages"][0]["bytes"].as_u64().unwrap() - 1);
     let shorter = serde_json::from_value(shorter).unwrap();
     assert!(cache::read_section::<String>(&store, &shorter, 0, 1).is_none());
+}
+
+#[test]
+fn warm_large_leaf_preserves_the_committed_cache_object() {
+    let (backend, store) = Backend::store();
+    let source = RemoteCacheSource::read(&store).unwrap();
+    let rows = ["large response ".repeat(24_000)];
+    let original = cache::write_transcript(&store, &source, &rows).unwrap();
+    let original = serde_json::to_value(original).unwrap();
+    let logical_key = key(original["pages"][0]["hash"].as_str().unwrap());
+    let committed = {
+        let mut state = backend.0.lock().unwrap();
+        state.writes.clear();
+        state.cache_reads.clear();
+        state.cache[&logical_key].clone()
+    };
+    assert!(committed.get("display_leaf_deflate_v1").is_some());
+    let warm = cache::write_transcript(&store, &source, &rows).unwrap();
+    assert_eq!(serde_json::to_value(&warm).unwrap(), original);
+    {
+        let state = backend.0.lock().unwrap();
+        assert!(state.writes.is_empty());
+        assert_eq!(state.cache_reads, [logical_key]);
+    }
+    assert_eq!(
+        cache::read_section::<String>(&store, &warm, 0, 1).unwrap(),
+        rows
+    );
 }

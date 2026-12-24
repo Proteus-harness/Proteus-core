@@ -45,9 +45,17 @@ impl ConversationSnapshot {
     /// Resolve identity, not edited tool arguments: a workflow may explicitly
     /// select a different execution call for this canonical history call.
     pub fn for_tool(self, call: &ToolCall) -> Result<ToolConversationSnapshot> {
+        self.for_tool_call_id(&call.id)
+    }
+
+    /// Resolve the existing canonical owner without retaining the call payload.
+    pub fn for_tool_call_id(
+        self,
+        call_id: &crate::domain::CallId,
+    ) -> Result<ToolConversationSnapshot> {
         let mut owners = self.messages.iter().filter(|message| {
             message.role == MessageRole::Assistant && message.parts.iter().any(|part| {
-                matches!(&part.payload, ContentPart::ToolCall { call: original } if original.id == call.id)
+                matches!(&part.payload, ContentPart::ToolCall { call: original } if &original.id == call_id)
             })
         });
         let message_id = owners

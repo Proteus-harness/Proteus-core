@@ -194,6 +194,13 @@ fn simple_line_diff(path: &str, old: &str, new: &str) -> String {
     for part in ["--- ", path, "\n+++ ", path, "\n@@\n"] {
         diff.push(part);
     }
+    // A single proposed line can be many MiB while the preview is capped.
+    // Completed proposed lines emit at least their byte length (also for
+    // CRLF). If the final retained line can still be visible, its retained
+    // prefix exceeds the entire old input, so it cannot be mistaken for an
+    // unchanged line. Keep UTF-8 slack before taking the bounded view.
+    let scan_end = old.len().saturating_add(APPROVAL_PREVIEW_BODY_LIMIT + 4);
+    let new = &new[..new.floor_char_boundary(scan_end)];
     let (mut old, mut new) = (old.lines(), new.lines());
     while !diff.truncated {
         match (old.next(), new.next()) {
@@ -252,4 +259,24 @@ fn truncate_preview_body(body: &str) -> String {
 
 fn mark_truncated(prefix: &str) -> String {
     format!("{prefix}\n\n[approval preview truncated to {APPROVAL_PREVIEW_BODY_LIMIT} bytes]")
+}
+
+#[cfg(test)]
+#[test]
+fn large_proposed_line_keeps_the_exact_visible_approval_diff() {
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(cwd.path().join("note"), "keep\r\nold\r\n").unwrap();
+    let text = "é🦀".repeat(20_000);
+    let call = ToolCall::new(
+        crate::domain::new_call_id(),
+        "write_file",
+        json!({"path": "note", "content": format!("keep\r\n{text}\r\nnot visible")}),
+    );
+    let preview = approval_preview_for(&call, cwd.path()).unwrap();
+    let header = "--- note\n+++ note\n@@\n keep\n-old\n+";
+    let visible = text.floor_char_boundary(APPROVAL_PREVIEW_BODY_LIMIT - header.len());
+    assert_eq!(
+        preview.body.unwrap(),
+        mark_truncated(&format!("{header}{}", &text[..visible]))
+    );
 }

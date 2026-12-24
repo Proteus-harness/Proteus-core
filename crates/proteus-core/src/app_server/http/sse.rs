@@ -149,5 +149,11 @@ pub(super) fn encode_sse_output(output: &impl serde::Serialize) -> Bytes {
     // A two-byte terminator should not double a nearly full large buffer.
     frame.reserve_exact(2);
     frame.extend_from_slice(b"\n\n");
+    // Large snapshots can wait in a slow client's send buffer. Keep the
+    // ordinary small-frame path and avoid trimming modest spare capacity,
+    // but don't hand a nearly doubled allocation to the transport.
+    if frame.capacity() - frame.len() >= (frame.len() / 2).max(64 * 1024) {
+        frame.shrink_to_fit();
+    }
     Bytes::from(frame)
 }

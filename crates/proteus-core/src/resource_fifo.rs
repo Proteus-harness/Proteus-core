@@ -74,13 +74,16 @@ pub(super) struct Fifo<T, E> {
 
 struct Active<T, E> {
     id: Uuid,
+    // Preserve abort-before-receiver-drop on natural cursor retirement.
+    task: AbortOnDrop,
     items: mpsc::Receiver<Queued<T, E>>,
-    task: JoinHandle<()>,
 }
 
-impl<T, E> Drop for Active<T, E> {
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        self.task.abort();
+        self.0.abort();
     }
 }
 
@@ -121,7 +124,11 @@ impl<T, E> Fifo<T, E> {
             budget: Arc::new(Semaphore::new(limit)),
             limit,
         });
-        *active = Some(Active { id, items, task });
+        *active = Some(Active {
+            id,
+            items,
+            task: AbortOnDrop(task),
+        });
         Ok(id)
     }
 
@@ -144,11 +151,17 @@ impl<T, E> Fifo<T, E> {
 
     pub(super) async fn close(&self) -> bool {
         self.closing.cancel();
-        let Some(mut stream) = self.active.lock().await.take() else {
+        let Some(Active {
+            items, mut task, ..
+        }) = self.active.lock().await.take()
+        else {
             return false;
         };
-        stream.task.abort();
-        let _ = (&mut stream.task).await;
+        task.0.abort();
+        // No reader will consume these frames after closure. Release their
+        // payloads and permits while the aborted producer finishes cleanup.
+        drop(items);
+        let _ = (&mut task.0).await;
         true
     }
 }
@@ -156,6 +169,56 @@ impl<T, E> Fifo<T, E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn close_releases_unread_frames_before_waiting_for_producer_cleanup() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+        struct Payload(Arc<AtomicBool>);
+        impl Drop for Payload {
+            fn drop(&mut self) {
+                self.0.store(true, Relaxed);
+            }
+        }
+
+        struct ProducerExit {
+            freed: Arc<AtomicBool>,
+            observed: Arc<AtomicBool>,
+        }
+        impl Drop for ProducerExit {
+            fn drop(&mut self) {
+                self.observed.store(self.freed.load(Relaxed), Relaxed);
+            }
+        }
+
+        let fifo = Fifo::<Payload, ()>::default();
+        let freed = Arc::new(AtomicBool::new(false));
+        let observed = Arc::new(AtomicBool::new(false));
+        let payload = Payload(freed.clone());
+        let exit = ProducerExit {
+            freed: freed.clone(),
+            observed: observed.clone(),
+        };
+        let (queued, ready) = tokio::sync::oneshot::channel();
+        fifo.start(1, NonZeroU32::new(1).unwrap(), |sender| {
+            tokio::spawn(async move {
+                let _exit = exit;
+                sender.send(Frame::Item(payload), 1).await.unwrap();
+                queued.send(()).unwrap();
+                std::future::pending::<()>().await;
+            })
+        })
+        .unwrap();
+        ready.await.unwrap();
+        assert!(!freed.load(Relaxed));
+        assert!(fifo.close().await);
+        assert!(freed.load(Relaxed));
+        assert!(
+            observed.load(Relaxed),
+            "close kept the payload during producer cleanup"
+        );
+        assert!(!fifo.is_active());
+    }
 
     #[tokio::test]
     async fn typed_end_retires_only_after_delivery() {

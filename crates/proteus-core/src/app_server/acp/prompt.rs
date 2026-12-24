@@ -69,24 +69,30 @@ impl Prompt {
         let result = loop {
             tokio::select! {
                 biased;
-                event = self.events.recv() => {
-                    self.event(event.map_err(internal)?.event, cx).await?;
-                }
                 result = &mut self.result => {
                     self.settled = true;
-                    break result.map_err(internal)?;
+                    break result;
+                }
+                event = self.events.recv() => {
+                    self.event(event.map_err(internal)?.event, cx).await?;
                 }
             }
         };
         // Runtime publishes all terminal events before completing the receiver.
-        // Drain that same queue before sending the JSON-RPC prompt response.
-        loop {
+        // Drain that pending prefix but don't chase background subagents that
+        // publish to the same session after the parent's turn has settled.
+        let pending_at_settlement = self.events.len();
+        for _ in 0..pending_at_settlement {
             match self.events.try_recv() {
                 Ok(event) => self.event(event.event, cx).await?,
                 Err(broadcast::error::TryRecvError::Empty) => break,
                 Err(error) => return Err(internal(error)),
             }
         }
+        if self.events.is_closed() {
+            return Err(internal(broadcast::error::TryRecvError::Closed));
+        }
+        let result = result.map_err(internal)?;
         for update in self.projection.settle_tools() {
             Self::send(cx, &self.session, update)?;
         }

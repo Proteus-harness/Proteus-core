@@ -49,25 +49,77 @@ impl AppConfig {
     }
 
     pub(crate) fn tool_available(&self, name: &str) -> bool {
+        self.tool_available_by(
+            name,
+            |component| !self.component_enabled(component),
+            |name| {
+                self.disabled_components
+                    .iter()
+                    .any(|entry| entry.unbound_tools.iter().any(|n| n == name))
+            },
+        )
+    }
+
+    fn tool_available_by(
+        &self,
+        name: &str,
+        component_disabled: impl FnOnce(&str) -> bool,
+        unbound_disabled: impl FnOnce(&str) -> bool,
+    ) -> bool {
         if self.disabled_components.is_empty()
             || crate::tools::RequestUserInputTool::named(name).is_some()
         {
             return true;
         }
         if let Some(owner) = self.tools.owners.get(name) {
-            return self.component_enabled(&owner.component_id);
+            return !component_disabled(&owner.component_id);
         }
-        !self
-            .disabled_components
-            .iter()
-            .any(|entry| entry.unbound_tools.iter().any(|n| n == name))
+        !unbound_disabled(name)
     }
 
     pub(crate) fn available_tools(&self) -> impl Iterator<Item = &String> {
+        use std::collections::HashSet;
+        // Work from this immutable config snapshot. Small profiles and the
+        // single-name predicate retain their existing allocation-free path.
+        let mut index = (self.tools.enabled.len() >= 64
+            && self
+                .disabled_components
+                .iter()
+                .map(|entry| 1 + entry.unbound_tools.len())
+                .sum::<usize>()
+                >= 64)
+            .then_some((None, None));
         self.tools
             .enabled
             .iter()
-            .filter(|name| self.tool_available(name))
+            .filter(move |name| match &mut index {
+                Some((components, unbound)) => self.tool_available_by(
+                    name,
+                    |component| {
+                        components
+                            .get_or_insert_with(|| {
+                                self.disabled_components
+                                    .iter()
+                                    .map(|entry| entry.id.as_str())
+                                    .collect::<HashSet<_>>()
+                            })
+                            .contains(component)
+                    },
+                    |name| {
+                        unbound
+                            .get_or_insert_with(|| {
+                                self.disabled_components
+                                    .iter()
+                                    .flat_map(|entry| {
+                                        entry.unbound_tools.iter().map(String::as_str)
+                                    })
+                                    .collect::<HashSet<_>>()
+                            })
+                            .contains(name)
+                    },
+                ),
+                None => self.tool_available(name),
+            })
     }
 
     pub(crate) fn hook_available(&self, name: &str) -> bool {

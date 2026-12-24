@@ -149,17 +149,22 @@ pub(super) fn read(root: &Path, relative: String) -> Result<WorkspaceFile> {
     if size > MAX_BYTES as u64 {
         return Ok(result);
     }
-    let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take((MAX_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
+    let file = fs::File::open(path)?;
+    // The admitted regular file already has a size hint. Keep the bounded
+    // read because it may grow, but avoid geometric growth for a stable file.
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes)?;
     if bytes.len() > MAX_BYTES {
         return Ok(result);
     }
     result.kind = "binary";
     if !bytes.contains(&0)
-        && let Ok(text) = String::from_utf8(bytes)
+        && let Ok(mut text) = String::from_utf8(bytes)
     {
+        // Concurrent size changes can leave spare capture capacity.
+        if text.len() != size as usize {
+            text.shrink_to_fit();
+        }
         result.kind = "text";
         result.text = Some(text);
     }

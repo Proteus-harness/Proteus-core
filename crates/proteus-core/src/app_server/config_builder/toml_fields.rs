@@ -25,7 +25,14 @@ pub(super) fn retain_catalogue<'a, T>(
     if source.get(key).is_none() {
         source[key] = toml_edit::table();
     }
-    let entries = source.get_mut(key)?.as_table_like_mut()?;
+    let item = source.get_mut(key)?;
+    if let Item::Table(entries) = item {
+        // One stable compaction instead of cloning keys and shifting the
+        // remaining rows once per removal. Iteration skipped empty items.
+        entries.retain(|id, item| item.is_none() || definitions.contains_key(id));
+        return Some(entries);
+    }
+    let entries = item.as_table_like_mut()?;
     let removed = entries
         .iter()
         .filter(|(id, _)| !definitions.contains_key(*id))
@@ -52,5 +59,37 @@ pub(super) fn child_table<'a>(
 pub(super) fn ensure_table_shape(document: &mut Table, key: &str) {
     if document.get(key).is_none_or(|item| !item.is_table_like()) {
         document[key] = toml_edit::table();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use toml_edit::DocumentMut;
+
+    #[test]
+    fn retain_catalogue_preserves_table_shape_and_survivor_decor() {
+        for (original, expected, inline) in [
+            (
+                "[modes]\n# keep z\n'z' = {} # tail\nold = {}\n# keep a\na = {}\n",
+                "[modes]\n# keep z\n'z' = {} # tail\n# keep a\na = {}\n",
+                false,
+            ),
+            (
+                "modes = { 'z' = {}, old = {}, a = {} } # tail\n",
+                "modes = { 'z' = {}, a = {} } # tail\n",
+                true,
+            ),
+        ] {
+            let mut document = original.parse::<DocumentMut>().unwrap();
+            let definitions = BTreeMap::from([("a".into(), ()), ("z".into(), ())]);
+            let entries = retain_catalogue(document.as_table_mut(), "modes", &definitions).unwrap();
+            assert_eq!(
+                entries.iter().map(|(id, _)| id).collect::<Vec<_>>(),
+                ["z", "a"]
+            );
+            assert_eq!(document["modes"].is_inline_table(), inline);
+            assert_eq!(document.to_string(), expected);
+        }
     }
 }

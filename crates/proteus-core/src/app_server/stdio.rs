@@ -33,6 +33,80 @@ impl Serialize for WriterOutput {
     }
 }
 
+// The input can remain idle (or mid-line) indefinitely after commands finish.
+async fn read_line_reaping<T: 'static>(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    line: &mut String,
+    commands: &mut tokio::task::JoinSet<T>,
+) -> std::io::Result<usize> {
+    if commands.is_empty() {
+        return reader.read_line(line).await;
+    }
+    let read = reader.read_line(line);
+    tokio::pin!(read);
+    loop {
+        // read_line is not cancellation-safe: keep the same future when a
+        // command completes so partially received UTF-8 bytes stay intact.
+        tokio::select! {
+            biased;
+            result = &mut read => return result,
+            _ = commands.join_next(), if !commands.is_empty() => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod read_line_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::{io::BufReader, sync::oneshot};
+
+    #[tokio::test]
+    async fn reaps_completed_commands_while_preserving_a_partial_utf8_line() {
+        struct OnDrop(Option<oneshot::Sender<()>>);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.take().unwrap().send(());
+            }
+        }
+
+        let (mut input, output) = tokio::io::duplex(64);
+        let mut reader = BufReader::new(output);
+        let mut line = String::new();
+        let mut commands = tokio::task::JoinSet::new();
+        let (finish, started) = oneshot::channel();
+        let (release, dropped) = oneshot::channel();
+        commands.spawn(async move {
+            started.await.unwrap();
+            OnDrop(Some(release))
+        });
+        input.write_all(b"{\"body\":\"\xd0").await.unwrap();
+        let complete_line = async {
+            // Use an explicit poll below to ensure the reader accepted the
+            // prefix before allowing the command to return.
+            finish.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(1), dropped)
+                .await
+                .expect("completed command stayed retained while stdin waited")
+                .unwrap();
+            input.write_all(b"\xb0\"}\n").await.unwrap();
+        };
+        let (size, ()) = {
+            let read = read_line_reaping(&mut reader, &mut line, &mut commands);
+            tokio::pin!(read);
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(read.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            tokio::join!(read, complete_line)
+        };
+        assert_eq!(line, "{\"body\":\"а\"}\n");
+        assert_eq!(size.unwrap(), line.len());
+        assert!(commands.is_empty());
+    }
+}
+
 pub async fn run_stdio_app_server(
     config: AppConfig,
     cwd: PathBuf,
@@ -82,8 +156,11 @@ pub async fn run_stdio_app_server(
             serde_json::to_writer(&mut line, &output)?;
             // Do not retain the original snapshot while stdout is blocked.
             drop(output);
+            // Large frames bypass BufWriter; include the terminator in
+            // that write rather than scheduling a second stdout operation.
+            line.reserve_exact(1);
+            line.push(b'\n');
             stdout.write_all(&line).await?;
-            stdout.write_all(b"\n").await?;
             stdout.flush().await?;
             if line.capacity() > STDIO_RETAINED_LINE_LIMIT {
                 line = Vec::new();
@@ -101,7 +178,12 @@ pub async fn run_stdio_app_server(
     // entire request so rotation cannot retire its runtime midway.
     let mut commands = tokio::task::JoinSet::new();
 
-    while stdin.read_line(&mut line).await? != 0 {
+    let read_result = loop {
+        match read_line_reaping(&mut stdin, &mut line, &mut commands).await {
+            Ok(0) => break Ok(()),
+            Ok(_) => {}
+            Err(error) => break Err(error),
+        }
         while commands.try_join_next().is_some() {}
         let request = parse_stdio_line(&line);
         if line.capacity() > STDIO_RETAINED_LINE_LIMIT {
@@ -274,15 +356,17 @@ pub async fn run_stdio_app_server(
                 shutdown_requested = true;
                 server.shutdown().await;
                 send_stdio_response(&output_tx, id, Ok(None)).await;
-                break;
+                break Ok(());
             }
             command => {
                 let result = server.dispatch_command(command).await;
                 send_stdio_response(&output_tx, id, result).await;
             }
         }
-    }
+    };
 
+    // A failed local input transport still owns an admitted runtime and its
+    // outstanding requests. Shut down and drain just as for a clean EOF.
     if !shutdown_requested {
         server.shutdown().await;
     }
@@ -293,7 +377,11 @@ pub async fn run_stdio_app_server(
         let _ = bridge.await;
     }
     drop(output_tx);
-    writer.await??;
+    let writer_result = writer.await;
+    // A broken output can accompany a read failure. Keep the original error
+    // while still joining the writer and releasing its output queue.
+    read_result?;
+    writer_result??;
     Ok(())
 }
 

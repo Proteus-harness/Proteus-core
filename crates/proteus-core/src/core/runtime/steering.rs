@@ -319,10 +319,15 @@ impl SessionSteering {
     }
 
     pub(crate) async fn abort(&self) {
-        let _finalization_guard = self.finalization_gate.lock().await;
+        let finalization_guard = self.finalization_gate.lock().await;
         let mut state = self.state.lock().expect("steering state lock");
-        *state = SteeringQueueState::default();
+        let retired = std::mem::take(&mut *state);
         self.publish_queue_state(&state);
+        drop(state);
+        drop(finalization_guard);
+        // The empty queue is already visible. Release old message bodies and
+        // attachments without blocking new admissions or turn finalization.
+        drop(retired);
     }
 
     fn retain_undelivered(&self) {
@@ -426,11 +431,40 @@ pub(crate) struct SteeringDeliveryRecord {
 
 /// Point-in-time views keep the accepted rows alive without holding the lock.
 #[derive(Clone, Default)]
-pub(crate) struct SteeringDeliveries(Option<Arc<Vec<SteeringDeliveryRecord>>>);
+pub(crate) struct SteeringDeliveries {
+    rows: Option<Arc<Vec<SteeringDeliveryRecord>>>,
+    checked_prefix: usize,
+}
 
 impl SteeringDeliveries {
+    fn rows_mut(&mut self) -> &mut Vec<SteeringDeliveryRecord> {
+        Arc::make_mut(self.rows.get_or_insert_with(Arc::default))
+    }
+
     fn make_mut(&mut self) -> &mut Vec<SteeringDeliveryRecord> {
-        Arc::make_mut(self.0.get_or_insert_with(Arc::default))
+        // A missing anchor can make any old row pending again.
+        self.checked_prefix = 0;
+        self.rows_mut()
+    }
+
+    fn push_awaiting(&mut self, row: SteeringDeliveryRecord) {
+        self.rows_mut().push(row);
+    }
+
+    fn anchor_pending(&mut self, anchor: MessageId) {
+        let start = self.checked_prefix;
+        if let Some(first_pending) = self[start..].iter().position(|row| row.awaiting_anchor) {
+            for delivery in self.rows_mut()[start + first_pending..]
+                .iter_mut()
+                .filter(|row| row.awaiting_anchor)
+            {
+                delivery.before_message_id = Some(anchor);
+                delivery.awaiting_anchor = false;
+            }
+        }
+        // The prefix remains valid across appends only. Other mutations
+        // invalidate it so the next response can reanchor old deliveries.
+        self.checked_prefix = self.len();
     }
 }
 
@@ -438,7 +472,7 @@ impl std::ops::Deref for SteeringDeliveries {
     type Target = [SteeringDeliveryRecord];
 
     fn deref(&self) -> &Self::Target {
-        self.0.as_deref().map_or(&[], Vec::as_slice)
+        self.rows.as_deref().map_or(&[], Vec::as_slice)
     }
 }
 
@@ -506,7 +540,7 @@ impl SteeringModel {
                 queued_count: 0,
             });
             request.messages.push(message.clone());
-            deliveries.make_mut().push(SteeringDeliveryRecord {
+            deliveries.push_awaiting(SteeringDeliveryRecord {
                 message,
                 before_message_id: None,
                 awaiting_anchor: true,
@@ -526,20 +560,38 @@ impl SteeringModel {
 
     async fn observe_response(&self, response: &CanonicalModelResponse) {
         let mut deliveries = self.deliveries.lock().await;
-        if let Some(first_message) = response.messages.first()
-            && let Some(first_pending) = deliveries.iter().position(|item| item.awaiting_anchor)
-        {
-            for delivery in deliveries.make_mut()[first_pending..]
-                .iter_mut()
-                .filter(|delivery| delivery.awaiting_anchor)
-            {
-                delivery.before_message_id = Some(first_message.id);
-                delivery.awaiting_anchor = false;
-            }
+        if let Some(first_message) = response.messages.first() {
+            deliveries.anchor_pending(first_message.id);
         }
         self.ready_after_tool_response
             .store(!response.tool_calls.is_empty(), Ordering::Release);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cached_steering_anchor_prefix_is_invalidated_by_reweave() {
+    let mut deliveries = SteeringDeliveries::default();
+    let row = || SteeringDeliveryRecord {
+        message: CanonicalMessage::text(MessageRole::User, "input"),
+        before_message_id: None,
+        awaiting_anchor: true,
+    };
+    let a = crate::domain::new_message_id();
+    let b = crate::domain::new_message_id();
+    let c = crate::domain::new_message_id();
+    deliveries.push_awaiting(row());
+    deliveries.anchor_pending(a);
+    let checkpoint = deliveries.clone();
+    deliveries.push_awaiting(row());
+    deliveries.anchor_pending(b);
+    assert_eq!(deliveries[0].before_message_id, Some(a));
+    assert_eq!(deliveries[1].before_message_id, Some(b));
+    deliveries.make_mut()[0].awaiting_anchor = true;
+    deliveries.anchor_pending(c);
+    assert_eq!(deliveries[0].before_message_id, Some(c));
+    assert_eq!(deliveries[1].before_message_id, Some(b));
+    assert_eq!(checkpoint[0].before_message_id, Some(a));
 }
 
 #[async_trait]

@@ -107,16 +107,20 @@ fn parse(mut reader: impl BufRead, session: SessionId) -> Result<Telemetry> {
     let mut names = BTreeSet::new();
     let mut latest_usage = None;
     let mut skipped = 0usize;
-    let mut line = String::new();
-    while reader.read_line(&mut line)? != 0 {
-        if !line.trim().is_empty() {
-            match serde_json::from_str::<EventEnvelope>(&line) {
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line)? != 0 {
+        // Decode each record independently. A malformed byte sequence is a
+        // malformed log record, not a reason to discard all current telemetry.
+        match std::str::from_utf8(&line) {
+            Ok(text) if text.trim().is_empty() => {}
+            Ok(text) => match serde_json::from_str::<EventEnvelope>(text) {
                 Ok(envelope) if envelope.session_id == session => {
                     telemetry.apply(envelope, &mut names, &mut latest_usage);
                 }
                 Ok(_) => {}
                 Err(_) => skipped += 1,
-            }
+            },
+            Err(_) => skipped += 1,
         }
         recycle_line(&mut line);
     }
@@ -131,11 +135,11 @@ fn parse(mut reader: impl BufRead, session: SessionId) -> Result<Telemetry> {
     Ok(telemetry)
 }
 
-fn recycle_line(line: &mut String) {
+fn recycle_line(line: &mut Vec<u8>) {
     // Reuse scratch across consecutive large tool outputs, but release an
     // outlier once smaller events resume. This never limits a record's size.
     if line.capacity() > LARGE_LINE_CAPACITY && line.len() < line.capacity() / 4 {
-        *line = String::new();
+        *line = Vec::new();
     } else {
         line.clear();
     }
@@ -245,14 +249,50 @@ fn source_label(source: TokenUsageSource) -> &'static str {
 
 #[test]
 fn telemetry_releases_large_scratch_when_short_records_resume() {
-    let mut line = "x".repeat(LARGE_LINE_CAPACITY + 1);
+    let mut line = vec![b'x'; LARGE_LINE_CAPACITY + 1];
     let capacity = line.capacity();
     recycle_line(&mut line);
     assert!(line.is_empty());
     assert_eq!(line.capacity(), capacity);
 
-    line.push_str("{}\n");
+    line.extend_from_slice(b"{}\n");
     recycle_line(&mut line);
     assert!(line.is_empty());
     assert_eq!(line.capacity(), 0);
+}
+
+#[test]
+fn malformed_utf8_does_not_discard_the_rest_of_a_telemetry_log() {
+    use crate::domain::{EventContext, new_session_id, new_thread_id};
+    use std::io::Write;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("events.jsonl");
+    let session = new_session_id();
+    let context = EventContext::new(session, new_thread_id(), None);
+    let event = |seq, chunks| {
+        EventEnvelope::new(
+            context.clone(),
+            seq,
+            Event::ContextBuilt {
+                chunks,
+                token_estimate: Some(chunks as u32 * 10),
+            },
+        )
+    };
+    let mut file = File::create(&path).unwrap();
+    serde_json::to_writer(&mut file, &event(1, 1)).unwrap();
+    file.write_all(b"\n{\"partial\":\"\xff\"}\n").unwrap();
+    file.write_all("\u{2003}\n".as_bytes()).unwrap();
+    serde_json::to_writer(&mut file, &event(2, 2)).unwrap();
+    drop(file);
+
+    let telemetry = read(&path, session).unwrap();
+    let last = telemetry.latest_context.as_ref().unwrap();
+    assert_eq!(last.chunks, 2);
+    assert_eq!(last.token_estimate, Some(20));
+    assert_eq!(
+        telemetry.diagnostics,
+        ["skipped 1 malformed event log lines"]
+    );
 }

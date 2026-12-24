@@ -1,12 +1,15 @@
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 
 use crate::contracts::{
     PROCESS_TOOL_CONTRACT_VERSION, PROCESS_TOOL_INVOKE_METHOD, PROCESS_TOOL_LIST_METHOD,
-    ProcessToolDefinition, ProcessToolInvokeInput, ProcessToolInvokeResponse,
-    ProcessToolListResponse, ProcessToolOwner, ProvidedTool, Tool, ToolContext, ToolSource,
+    ProcessToolDefinition, ProcessToolInvokeResponse, ProcessToolListResponse, ProcessToolOwner,
+    ProvidedTool, Tool, ToolContext, ToolSource,
 };
 use crate::domain::{ToolCall, ToolResult, ToolSpec};
 
@@ -100,6 +103,16 @@ struct ProcessTool {
     skills: Arc<crate::domain::SkillRuntimeSettings>,
 }
 
+// The worker still decodes the exact ProcessToolInvokeInput wire fields.
+// Only callbacks need an independently owned context, not the full call.
+#[derive(serde::Serialize)]
+struct InvokeInput<'a> {
+    call: &'a ToolCall,
+    cwd: PathBuf,
+    attribution: crate::contracts::ExecutionAttribution,
+    skills: &'a crate::domain::SkillRuntimeSettings,
+}
+
 #[async_trait]
 impl Tool for ProcessTool {
     fn spec(&self) -> ToolSpec {
@@ -114,32 +127,42 @@ impl Tool for ProcessTool {
 
     async fn invoke(&self, call: &ToolCall, ctx: ToolContext) -> Result<ToolResult> {
         // The process request never includes the parent task. Release its
-        // private copy before cloning the tool call.
+        // private copy before preparing the wire request.
         drop(ctx.task);
-        // The wire request and host callbacks must describe the same invocation.
-        let input = Arc::new(ProcessToolInvokeInput {
-            call: call.clone(),
+        let input = InvokeInput {
+            call,
             cwd: ctx.cwd,
             attribution: ctx.attribution,
-            skills: self.skills.as_ref().clone(),
-        });
+            skills: self.skills.as_ref(),
+        };
         let terminal_ref = Arc::new(tokio::sync::Mutex::new(None));
         let cancellation = ctx.cancellation;
         let response: ProcessToolInvokeResponse = self
             .client
-            .invoke_with_dispatcher_and_cancellation(
+            .invoke_with_dispatcher_factory(
                 PROCESS_TOOL_INVOKE_METHOD,
-                input.as_ref(),
-                Arc::new(host::ToolHost {
-                    terminal_host: ctx.terminal_host,
-                    terminal_client: self.client.clone(),
-                    input: input.clone(),
-                    terminal_ref: terminal_ref.clone(),
-                    operations: ctx.host,
-                    conversation: ctx.conversation,
-                    session_id: ctx.conversation_session_id,
-                    cancellation: cancellation.clone(),
-                }),
+                input,
+                |input| {
+                    Arc::new(host::ToolHost {
+                        terminal_host: ctx.terminal_host,
+                        terminal_client: self.client.clone(),
+                        input: Arc::new(host::InvocationContext {
+                            call_id: input.call.id.clone(),
+                            context:
+                                proteus_contracts::process_module::ToolModuleInvocationContext {
+                                    cwd: input.cwd,
+                                    attribution: input.attribution,
+                                    skills: input.skills.clone(),
+                                    config: serde_json::Value::Null,
+                                },
+                        }),
+                        terminal_ref: terminal_ref.clone(),
+                        operations: ctx.host,
+                        conversation: ctx.conversation,
+                        session_id: ctx.conversation_session_id,
+                        cancellation: cancellation.clone(),
+                    })
+                },
                 &cancellation,
             )
             .await?;
@@ -152,6 +175,33 @@ impl Tool for ProcessTool {
         }
         Ok(result)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn borrowed_tool_invocation_has_the_exact_worker_wire_shape() {
+    let call = ToolCall::new("probe", "test", serde_json::json!({"text": "sample"}))
+        .with_raw_arguments("{\"text\":\"sample\"}");
+    let cwd = PathBuf::from("fixture");
+    let attribution =
+        crate::contracts::ExecutionAttribution::detached(crate::domain::new_execution_id());
+    let skills = crate::domain::SkillRuntimeSettings::default();
+    let owned = crate::contracts::ProcessToolInvokeInput {
+        call: call.clone(),
+        cwd: cwd.clone(),
+        attribution,
+        skills: skills.clone(),
+    };
+    let borrowed = InvokeInput {
+        call: &call,
+        cwd,
+        attribution,
+        skills: &skills,
+    };
+    assert_eq!(
+        serde_json::to_vec(&owned).unwrap(),
+        serde_json::to_vec(&borrowed).unwrap(),
+    );
 }
 
 mod host;

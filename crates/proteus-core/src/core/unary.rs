@@ -9,7 +9,7 @@ use proteus_contracts::{
         PROCESS_CONTRACT_AUTHORITIES, current_process_contract_authority,
     },
 };
-use proteus_kernel::ExecutionScope;
+use proteus_kernel::{CancellationToken, ExecutionScope};
 use proteus_module_protocol::{
     ProcessComponentBinding, ProcessContractAuthority, UnaryProcessContract, UnaryProcessFamily,
     v1::NoAsyncHostRequests,
@@ -158,15 +158,87 @@ impl RuntimeRegistry {
         );
         let export = self.unary.select::<F>(module_id)?;
         let cwd = self.cwd.clone();
-        let client = tokio::task::spawn_blocking(move || {
+        await_unary_handshake(&scope.cancellation, move || {
             UnaryProcessClient::connect(export, &cwd, timeout_ms)
         })
-        .await??;
-        ensure!(
-            !scope.cancellation.is_cancelled(),
+        .await
+    }
+}
+
+async fn await_unary_handshake<T: Send + 'static>(
+    cancellation: &CancellationToken,
+    connect: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let mut handshake = tokio::task::spawn_blocking(connect);
+    let result = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => {
+            // This prevents a queued handshake from starting. One already
+            // running can finish on the blocking pool, but no client is
+            // delivered and no request is dispatched by this handshake.
+            handshake.abort();
+            anyhow::bail!("canceled during unary handshake");
+        }
+        result = &mut handshake => result,
+    };
+    let client = result??;
+    ensure!(
+        !cancellation.is_cancelled(),
+        "canceled during unary handshake"
+    );
+    Ok(client)
+}
+
+#[cfg(test)]
+mod handshake_lifecycle_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stop_releases_the_waiter_while_the_handshake_is_still_blocked() {
+        use std::time::Duration;
+
+        let cancellation = CancellationToken::new();
+        let stop = cancellation.clone();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let waiter = tokio::spawn(async move {
+            await_unary_handshake(&cancellation, move || {
+                started.send(()).unwrap();
+                let _ = wait.recv();
+                Ok(42)
+            })
+            .await
+        });
+        running.await.unwrap();
+        stop.cancel();
+        let canceled = tokio::time::timeout(Duration::from_millis(250), waiter).await;
+        drop(release);
+        assert_eq!(
+            canceled
+                .expect("Stop must not wait for the blocking handshake")
+                .unwrap()
+                .unwrap_err()
+                .to_string(),
             "canceled during unary handshake"
         );
-        Ok(client)
+    }
+
+    #[tokio::test]
+    async fn uncanceled_handshake_preserves_success_and_failure() {
+        let cancellation = CancellationToken::new();
+        assert_eq!(
+            await_unary_handshake(&cancellation, || Ok(42))
+                .await
+                .unwrap(),
+            42
+        );
+        assert_eq!(
+            await_unary_handshake::<()>(&cancellation, || anyhow::bail!("closed pipe"))
+                .await
+                .unwrap_err()
+                .to_string(),
+            "closed pipe"
+        );
     }
 }
 

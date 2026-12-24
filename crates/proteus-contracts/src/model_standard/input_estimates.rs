@@ -114,59 +114,53 @@ impl ModelInputEstimate {
 
     /// Only matching opaque identities survive; a hint never changes material.
     pub fn retain_for(&mut self, messages: &[CanonicalMessage]) {
-        let mut opaque_ids = messages
-            .iter()
-            .flat_map(|message| &message.parts)
-            .filter(|part| matches!(part.payload, ContentPart::Opaque { .. }))
-            .map(|part| part.part_id);
         match self.parts.as_slice() {
             [] => {}
-            // A single checkpoint hint does not need an index of the history.
             [only] => {
-                if !opaque_ids.any(|id| id == only.part_id) {
+                if !any_opaque_id(messages, |id| id == only.part_id) {
                     self.parts.clear();
                 }
             }
             _ => {
-                // For a small retained context, use its opaque IDs directly.
-                // Otherwise switch after at most one entry per hint: never
-                // materialize the full history when only a few hints exist.
                 let limit = self.parts.len();
                 let mut allowed = HashSet::new();
-                let Some(next) = opaque_ids.find(|&id| {
-                    if allowed.len() < limit {
-                        allowed.insert(id);
-                        false
-                    } else {
-                        !allowed.contains(&id)
-                    }
-                }) else {
-                    self.parts.retain(|hint| allowed.contains(&hint.part_id));
-                    return;
-                };
-                let mut requested = self
-                    .parts
-                    .iter()
-                    .map(|hint| (hint.part_id, allowed.contains(&hint.part_id)))
-                    .collect::<HashMap<_, _>>();
-                drop(allowed);
-
-                let mut pending = requested.values().filter(|&&found| !found).count();
-                if pending == 0 {
-                    return;
-                }
-                for id in std::iter::once(next).chain(opaque_ids) {
-                    if let Some(found) = requested.get_mut(&id)
+                let mut requested = None;
+                let mut pending = 0;
+                let found_all = any_opaque_id(messages, |id| {
+                    let lookup = match &mut requested {
+                        Some(lookup) => lookup,
+                        None if allowed.len() < limit => {
+                            allowed.insert(id);
+                            return false;
+                        }
+                        None if allowed.contains(&id) => return false,
+                        None => {
+                            // Bound the history index by the number of hints;
+                            // after crossing it, track only requested IDs.
+                            let lookup = self
+                                .parts
+                                .iter()
+                                .map(|hint| (hint.part_id, allowed.contains(&hint.part_id)))
+                                .collect::<HashMap<_, _>>();
+                            allowed = HashSet::new();
+                            pending = lookup.values().filter(|&&found| !found).count();
+                            requested.insert(lookup)
+                        }
+                    };
+                    if let Some(found) = lookup.get_mut(&id)
                         && !*found
                     {
                         *found = true;
                         pending -= 1;
-                        if pending == 0 {
-                            return;
-                        }
+                    }
+                    pending == 0
+                });
+                if !found_all {
+                    match requested {
+                        Some(lookup) => self.parts.retain(|hint| lookup[&hint.part_id]),
+                        None => self.parts.retain(|hint| allowed.contains(&hint.part_id)),
                     }
                 }
-                self.parts.retain(|hint| requested[&hint.part_id]);
             }
         }
     }
@@ -236,3 +230,58 @@ impl ContextTokenEstimateSource {
 
 #[cfg(test)]
 mod tests;
+
+fn any_opaque_id(messages: &[CanonicalMessage], mut predicate: impl FnMut(PartId) -> bool) -> bool {
+    messages.iter().any(|message| {
+        // Deref would pin every decoded cold page in the conversation.
+        message.parts.with_parts(|parts| {
+            parts.iter().any(|part| {
+                matches!(part.payload, ContentPart::Opaque { .. }) && predicate(part.part_id)
+            })
+        })
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn retaining_input_hints_does_not_pin_old_history_bodies() {
+    use super::{HistoryPages, MessageRole};
+    use serde_json::json;
+
+    let opaque = || {
+        CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![ContentPart::Opaque {
+                format: "example".into(),
+                data: json!("b".repeat(256 * 1024)),
+            }],
+        )
+    };
+    let rows = (0..12).map(|_| opaque()).collect::<Vec<_>>();
+    let id = rows[7].parts[0].part_id;
+    let absent = opaque().parts[0].part_id;
+    let hint = |part_id| ModelPartTokenEstimate {
+        part_id,
+        tokens: 10,
+    };
+    for hints in [vec![hint(id)], vec![hint(absent), hint(id)]] {
+        let mut history = rows.clone();
+        let store = HistoryPages::default();
+        assert!(store.evict(&mut history).unwrap() > 0);
+        let cold = history
+            .iter()
+            .map(|row| row.parts.is_cold())
+            .collect::<Vec<_>>();
+        assert!(cold[0]);
+        let mut estimate = ModelInputEstimate { parts: hints };
+        estimate.retain_for(&history);
+        assert_eq!(estimate.parts, [hint(id)]);
+        assert_eq!(
+            history
+                .iter()
+                .map(|row| row.parts.is_cold())
+                .collect::<Vec<_>>(),
+            cold
+        );
+    }
+}

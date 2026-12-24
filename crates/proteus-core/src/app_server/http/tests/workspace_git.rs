@@ -384,7 +384,7 @@ fn workspace_search_respects_gitignore_and_skips_deleted_files() {
 }
 
 #[test]
-fn workspace_search_keeps_directory_first_on_a_literal_path_tie() {
+fn workspace_search_reports_live_directory_once_on_a_stale_file_tie() {
     let root = tempfile::tempdir().unwrap();
     init(root.path());
     let cwd = root.path();
@@ -397,7 +397,6 @@ fn workspace_search_keeps_directory_first_on_a_literal_path_tie() {
         search(cwd, "needle"),
         [
             ("needle".to_owned(), "directory".to_owned()),
-            ("needle".to_owned(), "file".to_owned()),
             ("needle/leaf".to_owned(), "file".to_owned()),
         ]
     );
@@ -433,14 +432,16 @@ fn workspace_search_keeps_ranking_and_result_budget_with_deleted_index_entries()
     };
     assert_eq!(paths(&first), expected);
 
-    // The cap is checked before probing remaining low-ranked candidates,
-    // even when the only candidate beyond it is a deleted index entry.
+    // A stale index path is not a hidden result. A real extra path is.
     fs::write(cwd.join("last-needle"), "").unwrap();
     git(cwd, &["add", "last-needle"]);
     fs::remove_file(cwd.join("last-needle")).unwrap();
     let second = read();
-    assert_eq!(second["truncated"], true);
-    assert_eq!(second["entries"], first["entries"]);
+    assert_eq!(second, first);
+    fs::write(cwd.join("last-needle"), "").unwrap();
+    let overflow = read();
+    assert_eq!(overflow["truncated"], true);
+    assert_eq!(overflow["entries"], first["entries"]);
 }
 
 #[test]

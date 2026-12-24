@@ -36,23 +36,28 @@ impl JsonlEventStore {
 
     async fn append_record(&self, envelope: impl Borrow<EventEnvelope> + Send) -> Result<()> {
         let _guard = self.lock.lock().await;
-        if let Some(parent) = self.path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .with_context(|| format!("failed to create {}", parent.display()))?;
-        }
-
         let mut line = serde_json::to_vec(envelope.borrow())?;
         // Only the encoded bytes are needed across the asynchronous file operations.
         drop(envelope);
         line.push(b'\n');
 
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .await
-            .with_context(|| format!("failed to open event log {}", self.path.display()))?;
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        let opened = match options.open(&self.path).await {
+            // Hot logs already have a parent. The fallback also recreates a
+            // directory removed between appends, without caching its presence.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = self.path.parent() {
+                    tokio::fs::create_dir_all(parent)
+                        .await
+                        .with_context(|| format!("failed to create {}", parent.display()))?;
+                }
+                options.open(&self.path).await
+            }
+            outcome => outcome,
+        };
+        let mut file =
+            opened.with_context(|| format!("failed to open event log {}", self.path.display()))?;
         file.write_all(&line).await?;
         file.flush().await?;
         Ok(())

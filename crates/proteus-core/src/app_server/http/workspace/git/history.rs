@@ -22,6 +22,12 @@ pub(super) const LOG_COMMIT_FORMAT: &str = concat!(
 pub(super) const DETAIL_COMMIT_FORMAT: &str =
     concat!("--format=%h%x00", commit_author_and_time!(), "%x00%s%x00%b");
 
+pub(super) const DETAIL_WITH_PARENTS_FORMAT: &str = concat!(
+    "--format=%P%x00%h%x00",
+    commit_author_and_time!(),
+    "%x00%s%x00%b"
+);
+
 pub(super) fn parse_commit_time(text: &str) -> Result<i64, ParseIntError> {
     text.parse()
 }
@@ -82,7 +88,13 @@ pub(crate) fn branches_json(root: &Path) -> Result<Bytes> {
     let head = head.success.then(|| String::from_utf8_lossy(&head.bytes));
     let current = head
         .as_deref()
-        .and_then(|text| text.trim_end().strip_prefix("refs/heads/"));
+        // Git emits exactly one line terminator. Unicode whitespace can
+        // belong to a ref name and must match the name in the branch rows.
+        .and_then(|text| {
+            text.strip_suffix('\n')
+                .unwrap_or(text)
+                .strip_prefix("refs/heads/")
+        });
     let count = format!("--count={}", MAX_ENTRIES + 1);
     let output = run(
         root,
@@ -194,4 +206,30 @@ mod tests {
         assert_eq!(value["branches"].as_array().unwrap().len(), MAX_ENTRIES);
         assert_eq!(value["truncated"], true);
     }
+}
+#[test]
+fn branches_report_the_exact_current_ref_including_unicode_whitespace() -> Result<()> {
+    let worktree = tempfile::tempdir()?;
+    let root = worktree.path();
+    let branch = "release\u{00a0}";
+    run(root, &["init", "-q", "-b", branch])?.checked("init")?;
+    run(
+        root,
+        &[
+            "-c",
+            "user.name=Example",
+            "-c",
+            "user.email=author@example.invalid",
+            "commit",
+            "--allow-empty",
+            "--no-gpg-sign",
+            "-qm",
+            "initial",
+        ],
+    )?
+    .checked("commit")?;
+    let wire: serde_json::Value = serde_json::from_slice(&branches_json(root)?)?;
+    assert_eq!(wire["branches"][0]["name"], branch);
+    assert_eq!(wire["current"], wire["branches"][0]["name"]);
+    Ok(())
 }

@@ -70,12 +70,15 @@ impl ModelStreams {
         let id = self
             .fifo
             .start(64, STREAM_QUEUE_BUDGET, |sender| {
-                let ctx = ctx.clone();
+                // The pump needs the bound model, not an owner of the
+                // workflow's tool, hook and approval state during backpressure.
+                let model = ctx.require_model().cloned();
                 tokio::spawn(with_model_call_origin(
                     ModelCallOrigin::Direct,
                     async move {
                         let result = async {
-                            let mut stream = ctx.require_model()?.stream(request).await?;
+                            let model = model?;
+                            let mut stream = model.stream(request).await?;
                             while let Some(event) = stream.next().await {
                                 let item = match event? {
                                     ModelStreamEvent::MessageCompleted { message } => {
@@ -195,6 +198,7 @@ mod tests {
                 Arc::new(crate::core::HeadlessApprovalTransport),
             );
             let streams = ModelStreams::default();
+            let hooks = Arc::downgrade(&ctx.hooks);
             let cursor = streams
                 .start(
                     &ctx,
@@ -202,6 +206,11 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            drop(ctx);
+            assert!(
+                hooks.upgrade().is_none(),
+                "model pump retained unrelated workflow hooks"
+            );
             assert!(matches!(
                 streams.next(cursor.clone()).await.unwrap(),
                 WorkflowModelStreamItem::MessageCompleted { message: item } if item == message

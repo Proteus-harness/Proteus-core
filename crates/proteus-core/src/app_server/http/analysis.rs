@@ -3,7 +3,9 @@ use std::{collections::HashMap, path::PathBuf};
 
 use anyhow::{Result, anyhow};
 use proteus_contracts::{
-    app_protocol::analysis::*, domain::TurnId, model_standard::CanonicalModelRequest,
+    app_protocol::analysis::*,
+    domain::{ExecutionId, TurnId},
+    model_standard::CanonicalModelRequest,
 };
 
 use super::{
@@ -55,6 +57,39 @@ async fn project_from_store(
     .await?
 }
 
+#[derive(Default)]
+struct SelectedRecords {
+    records: Vec<Option<JournalRecord>>,
+    last_tool_results: HashMap<Option<ExecutionId>, HashMap<String, usize>>,
+}
+
+impl SelectedRecords {
+    fn push(&mut self, record: JournalRecord) {
+        if let JournalEntry::ToolEffectRecorded(tool) | JournalEntry::ToolResultRecorded(tool) =
+            &record.entry
+        {
+            let last = self
+                .last_tool_results
+                .entry(record.execution_id)
+                .or_default();
+            let next = self.records.len();
+            // Analysis exposes only the last result for a call. Release any
+            // superseded raw output before the rest of the journal is decoded.
+            if let Some(previous) = last.get_mut(&tool.result.call_id) {
+                self.records[*previous] = None;
+                *previous = next;
+            } else {
+                last.insert(tool.result.call_id.clone(), next);
+            }
+        }
+        self.records.push(Some(record));
+    }
+
+    fn into_records(self) -> impl Iterator<Item = JournalRecord> {
+        self.records.into_iter().flatten()
+    }
+}
+
 fn project(
     session_id: proteus_contracts::domain::SessionId,
     requested: Option<TurnId>,
@@ -62,7 +97,7 @@ fn project(
 ) -> Result<AppSessionAnalysis> {
     let mut selected_id = requested;
     let mut revision = 0;
-    let mut selected_records = Vec::new();
+    let mut selected_records = SelectedRecords::default();
     let mut turns: Vec<AppAnalysisTurn> = Vec::new();
     // Journal validation guarantees one opening and at most one settlement per turn.
     // Only unsettled turns need an index; a requested turn may already have settled.
@@ -78,7 +113,7 @@ fn project(
         if requested.is_none() && matches!(record.entry, JournalEntry::TurnOpened(_)) {
             selected_id = Some(turn_id);
             // A previous provisional latest turn can be arbitrarily large.
-            selected_records = Vec::new();
+            selected_records = SelectedRecords::default();
         }
         let selected = Some(turn_id) == selected_id;
         match &mut record.entry {
@@ -132,7 +167,7 @@ fn project(
     }
     drop(unsettled_indices);
     let selected = selected_id
-        .map(|id| turn_details(selected_records, id))
+        .map(|id| turn_details(selected_records.into_records(), id))
         .transpose()?;
     Ok(AppSessionAnalysis {
         session_id,
@@ -162,7 +197,10 @@ fn prompt_preview(text: &mut String, selected: bool) -> String {
     }
 }
 
-fn turn_details(records: Vec<JournalRecord>, turn_id: TurnId) -> Result<AppTurnAnalysis> {
+fn turn_details(
+    records: impl IntoIterator<Item = JournalRecord>,
+    turn_id: TurnId,
+) -> Result<AppTurnAnalysis> {
     let mut detail = None;
     let mut steps: Vec<AppAnalysisStep> = Vec::new();
     // Validated journals cannot continue a model exchange after its terminal response.

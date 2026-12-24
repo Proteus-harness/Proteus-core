@@ -6,7 +6,9 @@ use serde_json::Value;
 
 use crate::{
     domain::ToolCall,
-    model_standard::{CanonicalMessage, CanonicalModelResponse, ContentPart, ModelFailure},
+    model_standard::{
+        CanonicalMessage, CanonicalModelResponse, CanonicalPart, ContentPart, ModelFailure,
+    },
 };
 
 pub(super) fn message(message: &CanonicalMessage, limit: usize) -> usize {
@@ -86,7 +88,13 @@ impl Budget {
         if msg.metadata.history_ref_digest().is_none() {
             self.json(&msg.metadata, 0);
         }
-        for part in &msg.parts {
+        // Weigh the frame without pinning decoded parts in its shared
+        // message owner. A cold page stays cold after admission.
+        msg.parts.with_parts(|parts| self.parts(parts));
+    }
+
+    fn parts(&mut self, parts: &[CanonicalPart]) {
+        for part in parts {
             if !self.enter(size_of_val(part)) {
                 break;
             }
@@ -170,6 +178,23 @@ impl Budget {
 mod tests {
     use super::*;
     use crate::model_standard::MessageRole;
+
+    #[test]
+    fn measuring_a_cold_message_preserves_its_storage_residency() {
+        use crate::model_standard::HistoryPages;
+
+        let mut rows = [CanonicalMessage::text(
+            MessageRole::Assistant,
+            "歴史".repeat(512 * 1024),
+        )];
+        let limit = 16 * 1024 * 1024;
+        let expected = message(&rows[0], limit);
+        let pages = HistoryPages::default();
+        assert!(pages.evict(&mut rows).unwrap() > 0);
+        assert!(rows[0].parts.is_cold());
+        assert_eq!(message(&rows[0], limit), expected);
+        assert!(rows[0].parts.is_cold());
+    }
 
     #[test]
     fn ordinary_text_and_metadata_charge_their_bytes_without_taking_the_whole_window() {

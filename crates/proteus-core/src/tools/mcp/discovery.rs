@@ -25,7 +25,7 @@ pub(super) fn mcp_tools_from_list(
             }
             let local_name = discovered_mcp_tool_name(&server.name, &remote_tool);
             let description = tool.description.as_deref().unwrap_or(remote_tool.as_str());
-            let input_schema = Value::Object((*tool.input_schema).clone());
+            let input_schema = Value::Object(std::sync::Arc::unwrap_or_clone(tool.input_schema));
             let metadata = json!({
                 "mcp_server": server.name,
                 "remote_tool": remote_tool,
@@ -113,6 +113,26 @@ mod tests {
             Some(read_only) => tool.with_annotations(ToolAnnotations::new().read_only(read_only)),
             None => tool,
         }
+    }
+
+    #[test]
+    fn discovery_reuses_the_owned_input_schema() {
+        let server = serde_json::from_value(json!({
+            "name": "probe", "command": "unused"
+        }))
+        .unwrap();
+        let mut schema = JsonObject::new();
+        schema.insert("type".into(), json!("object"));
+        schema.insert("description".into(), json!("exact description"));
+        let tool = Tool::new_with_raw("read", None, schema);
+        let original = tool.input_schema["description"].as_str().unwrap().as_ptr();
+
+        let discovered = mcp_tools_from_list(&server, vec![tool]).unwrap();
+        let description = discovered[0].spec.input_schema["description"]
+            .as_str()
+            .unwrap();
+        assert_eq!(description, "exact description");
+        assert_eq!(description.as_ptr(), original);
     }
 
     #[test]

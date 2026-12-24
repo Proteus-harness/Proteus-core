@@ -22,6 +22,7 @@ struct Recorder {
     facts: Mutex<Vec<Fact>>,
     reject_request: bool,
     reject_response: bool,
+    cancel_after_request: Option<CancellationToken>,
     observed_chunk: AtomicUsize,
 }
 
@@ -33,6 +34,10 @@ impl ExecutionRecorder for Recorder {
             .lock()
             .unwrap()
             .push(Fact::Request(id, task.clone()));
+        if let Some(token) = &self.cancel_after_request {
+            token.cancel();
+            tokio::task::yield_now().await;
+        }
         Ok(())
     }
     async fn context_response_recorded(
@@ -287,6 +292,30 @@ async fn already_canceled_execution_records_error_without_starting_effect() {
     let (bound, builder, input) = setup(Behavior::Success, Recorder::default(), 1000);
     input.scope.cancellation.cancel();
     let message = bound.build(input).await.unwrap_err().to_string();
+    assert_outcome(
+        &builder.recorder,
+        ContextBuildOutcome::Error {
+            message,
+            causes: vec![],
+        },
+        false,
+    );
+}
+
+#[tokio::test]
+async fn cancellation_during_request_recording_does_not_start_context_builder() {
+    let token = CancellationToken::new();
+    let (bound, builder, mut input) = setup(
+        Behavior::Success,
+        Recorder {
+            cancel_after_request: Some(token.clone()),
+            ..Default::default()
+        },
+        1000,
+    );
+    input.scope.cancellation = token;
+    let message = bound.build(input).await.unwrap_err().to_string();
+    assert_eq!(message, "turn canceled by client");
     assert_outcome(
         &builder.recorder,
         ContextBuildOutcome::Error {

@@ -50,6 +50,14 @@ impl<'a> TurnUsage<'a> {
             return Some(request);
         }
         if let Some(request) = self.deferred.remove(&id) {
+            // A single late response must not keep the entire earlier burst
+            // allocated through the remainder of transcript projection.
+            // Rehash only after a fourfold drop; keep small tables reusable.
+            let remaining = self.deferred.len();
+            let capacity = self.deferred.capacity();
+            if capacity >= 4_096 && remaining <= capacity / 4 {
+                self.deferred.shrink_to(16.max(remaining * 2));
+            }
             return Some(request);
         }
         let unread = std::mem::take(&mut self.unread);
@@ -97,7 +105,13 @@ impl<'a> TurnUsage<'a> {
         if let JournalEntry::HistoryMutated(mutation) = entry
             && super::resets_transcript(mutation)
         {
-            self.turns.clear();
+            if self.turns.capacity() >= 4_096 {
+                // A replacement invalidates all prior row positions. Do not
+                // carry a large interrupted turn table through the new scan.
+                self.turns = HashMap::new();
+            } else {
+                self.turns.clear();
+            }
         }
         if let JournalEntry::ModelResponseRecorded(response) = entry
             && let Some(request) = self.request(response.exchange_id)
@@ -117,9 +131,16 @@ impl<'a> TurnUsage<'a> {
         }
         if matches!(entry, JournalEntry::TurnSettled(_))
             && let Some(done) = self.turns.remove(&turn)
-            && let Some(row) = done.row.and_then(|i| rows.get_mut(i))
         {
-            row.turn_metrics = done.metrics;
+            if let Some(row) = done.row.and_then(|i| rows.get_mut(i)) {
+                row.turn_metrics = done.metrics;
+            }
+            let capacity = self.turns.capacity();
+            let remaining = self.turns.len();
+            // Reclaim a drained burst without rehashing at every settlement.
+            if capacity >= 4_096 && remaining <= capacity / 4 {
+                self.turns.shrink_to(16.max(remaining * 2));
+            }
         }
     }
 }
@@ -157,5 +178,173 @@ impl Turn {
         metrics.elapsed_ms = metrics
             .elapsed_ms
             .and_then(|ms| ms.checked_add(elapsed? as u64));
+    }
+}
+
+#[test]
+fn late_usage_record_does_not_pin_a_large_deferred_index() {
+    use crate::domain::{ModelRef, new_exchange_id, new_turn_id};
+    use proteus_contracts::{
+        model_standard::{
+            CanonicalMessage, CanonicalModelResponse, FinishReason, MessageRole, TokenUsage,
+        },
+        storage::journal::{ModelResponseOutcome, ModelResponseRecorded},
+    };
+
+    const EARLY: usize = 8_192;
+    let turn = new_turn_id();
+    let ledger: Vec<_> = (0..EARLY * 3)
+        .map(|_| ModelRequestUsage {
+            exchange_id: new_exchange_id(),
+            turn_id: Some(turn),
+            model: ModelRef::new("fixture", "model"),
+            origin: ModelCallOrigin::Direct,
+            started_at_ms: 10,
+            finished_at_ms: Some(13),
+            status: ModelUsageStatus::Completed,
+            finish_reason: None,
+            usage: Some(TokenUsage::new(20, 2)),
+            message_count: 1,
+            tool_count: 0,
+            reasoning_effort: None,
+            max_output_tokens: None,
+        })
+        .collect();
+    let mut usage = TurnUsage::new(&ledger);
+    let deliver = |usage: &mut TurnUsage<'_>, index: usize| {
+        let response = JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
+            exchange_id: ledger[index].exchange_id,
+            outcome: ModelResponseOutcome::Response {
+                response: CanonicalModelResponse::new(
+                    CanonicalMessage::text(MessageRole::Assistant, "response"),
+                    vec![],
+                    FinishReason::Stop,
+                ),
+            },
+        });
+        usage.observe(turn, &response, 0, &mut []);
+    };
+
+    // This response arrived before the earlier requests, deferring their
+    // accounting records. Deliver all but one of those, with later ledger
+    // records still to be replayed.
+    deliver(&mut usage, EARLY);
+    let burst_capacity = usage.deferred.capacity();
+    assert_eq!(usage.deferred.len(), EARLY);
+    for index in 1..EARLY {
+        deliver(&mut usage, index);
+    }
+    assert_eq!(usage.deferred.len(), 1);
+    assert_eq!(usage.unread.len(), EARLY * 2 - 1);
+    let sparse_capacity = usage.deferred.capacity();
+    eprintln!("deferred usage slots: {burst_capacity} -> {sparse_capacity}");
+    assert!(sparse_capacity <= burst_capacity / 2);
+
+    deliver(&mut usage, 0);
+    deliver(&mut usage, EARLY + 1);
+    let metrics = usage.turns[&turn].metrics.as_deref().unwrap();
+    assert_eq!(metrics.input_tokens, Some((EARLY as u64 + 2) * 20));
+    assert_eq!(metrics.output_tokens, Some((EARLY as u64 + 2) * 2));
+    assert_eq!(metrics.elapsed_ms, Some((EARLY as u64 + 2) * 3));
+    assert!(usage.deferred.is_empty());
+}
+
+#[test]
+fn retiring_open_turns_reclaims_their_metrics_slots_without_losing_new_footers() {
+    use crate::domain::{AgentTask, ModelRef, new_exchange_id, new_turn_id};
+    use proteus_contracts::{
+        model_standard::{
+            CanonicalMessage, CanonicalModelResponse, FinishReason, MessageRole, TokenUsage,
+        },
+        storage::journal::{
+            HistoryMutated, HistoryMutationKind, ModelResponseOutcome, ModelResponseRecorded,
+            TurnOpened, TurnSettled, TurnSettlementStatus,
+        },
+    };
+
+    let fresh = new_turn_id();
+    let ledger = [ModelRequestUsage {
+        exchange_id: new_exchange_id(),
+        turn_id: Some(fresh),
+        model: ModelRef::new("fixture", "new"),
+        origin: ModelCallOrigin::Direct,
+        started_at_ms: 10,
+        finished_at_ms: Some(13),
+        status: ModelUsageStatus::Completed,
+        finish_reason: None,
+        usage: Some(TokenUsage::new(20, 2)),
+        message_count: 1,
+        tool_count: 0,
+        reasoning_effort: None,
+        max_output_tokens: None,
+    }];
+    let opened = JournalEntry::TurnOpened(TurnOpened {
+        task: AgentTask::new("prompt", ".".into()),
+        intent: None,
+        base_history_revision: 0,
+        module_epoch: 0,
+        config_snapshot: serde_json::Value::Null,
+    });
+    let settled = JournalEntry::TurnSettled(TurnSettled {
+        status: TurnSettlementStatus::Canceled,
+        output: None,
+        error: None,
+    });
+    let replacement = JournalEntry::HistoryMutated(HistoryMutated {
+        previous_revision: 0,
+        new_revision: 1,
+        mutation: HistoryMutationKind::Replace,
+        messages: Vec::new(),
+        compaction: None,
+        tool_results: Vec::new(),
+    });
+    let response = JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
+        exchange_id: ledger[0].exchange_id,
+        outcome: ModelResponseOutcome::Response {
+            response: CanonicalModelResponse::new(
+                CanonicalMessage::text(MessageRole::Assistant, "answer"),
+                vec![],
+                FinishReason::Stop,
+            ),
+        },
+    });
+    let old: Vec<_> = (0..8_192).map(|_| new_turn_id()).collect();
+    for reset in [true, false] {
+        let mut usage = TurnUsage::new(&ledger);
+        for turn in &old {
+            usage.observe(*turn, &opened, 0, &mut []);
+        }
+        let peak = usage.turns.capacity();
+        if reset {
+            usage.observe(fresh, &replacement, 0, &mut []);
+        } else {
+            for turn in &old {
+                usage.observe(*turn, &settled, 0, &mut []);
+            }
+        }
+        assert!(usage.turns.is_empty());
+        let retained = usage.turns.capacity();
+        let mut rows = [AppTranscriptMessage {
+            message_id: None,
+            timestamp_ms: None,
+            phase: None,
+            role: "assistant".into(),
+            text: "answer".into(),
+            images: vec![],
+            tool: None,
+            subagent: None,
+            streaming: false,
+            turn_metrics: None,
+        }];
+        usage.observe(fresh, &opened, 0, &mut []);
+        usage.observe(fresh, &response, 0, &mut rows);
+        usage.observe(fresh, &settled, 1, &mut rows);
+        let footer = rows[0].turn_metrics.as_deref().unwrap();
+        assert_eq!(footer.models, [ledger[0].model.clone()]);
+        assert_eq!(footer.input_tokens, Some(20));
+        assert_eq!(footer.output_tokens, Some(2));
+        assert_eq!(footer.elapsed_ms, Some(3));
+        eprintln!("turn slots after reset={reset}: {peak} -> {retained}");
+        assert!(retained <= peak / 2);
     }
 }

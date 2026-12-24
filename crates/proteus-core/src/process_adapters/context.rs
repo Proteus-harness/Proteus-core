@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc};
+use std::{collections::HashSet, path::Path, sync::Arc};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -125,7 +125,7 @@ impl AsyncHostRequestDispatcher for ContextDispatcher {
                         .provide(input, attribution, &cancellation)
                         .await
                         .map_err(|error| callback_error(&method, &error))?;
-                    encode(chunks, &method)
+                    encode_context_chunks(chunks, &method)
                 })
             }
             _ => Box::pin(async move {
@@ -136,6 +136,99 @@ impl AsyncHostRequestDispatcher for ContextDispatcher {
             }),
         }
     }
+}
+
+fn encode_context_chunks(
+    chunks: Vec<ContextChunk>,
+    method: &str,
+) -> Result<serde_json::Value, ProcessModuleRpcError> {
+    use serde_json::Value;
+
+    let mut encoded = Vec::with_capacity(chunks.len());
+    for mut chunk in chunks {
+        // The provider already supplied owned text. Serde still owns the
+        // field layout and validates paths/metadata without a second body copy.
+        let content = std::mem::take(&mut chunk.content);
+        let mut item = encode(&chunk, method)?;
+        if let Some(slot) = item
+            .get_mut("content")
+            .filter(|slot| slot.as_str() == Some(""))
+        {
+            *slot = Value::String(content);
+        } else {
+            // Keep the normal encoding if the canonical type changes its wire shape.
+            chunk.content = content;
+            item = encode(chunk, method)?;
+        }
+        encoded.push(item);
+    }
+    Ok(Value::Array(encoded))
+}
+
+#[cfg(test)]
+mod chunk_relay_tests {
+    use super::*;
+    use crate::domain::ContextRenderMode;
+
+    #[test]
+    fn chunk_relay_moves_the_owned_bodies_without_changing_the_wire() {
+        let chunks = vec![
+            ContextChunk::new("repo", "строка 🦀 \n".repeat(8192))
+                .with_path(std::path::PathBuf::from("lib/код"))
+                .with_metadata(serde_json::json!({"z": [1], "a": true}))
+                .with_render_mode(ContextRenderMode::Verbatim)
+                .with_score(0.875),
+            ContextChunk::new("empty", ""),
+            ContextChunk::new("other", "second").with_score(f32::NAN),
+        ];
+        let expected = encode(&chunks, "context fixture").unwrap();
+        let body_owners = chunks
+            .iter()
+            .map(|chunk| chunk.content.as_ptr())
+            .collect::<Vec<_>>();
+        let output = encode_context_chunks(chunks, "context fixture").unwrap();
+        assert_eq!(
+            serde_json::to_vec(&output).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        let kept = output
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(body_owners)
+            .filter(|(row, pointer)| row["content"].as_str().unwrap().as_ptr() == *pointer)
+            .count();
+        println!("retained original body allocations: {kept}/3");
+        assert_eq!(kept, 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chunk_relay_keeps_path_serialization_errors() {
+        use std::os::unix::ffi::OsStringExt;
+        let invalid = std::ffi::OsString::from_vec(vec![0xff]);
+        let chunks = vec![
+            ContextChunk::new("valid", "valid"),
+            ContextChunk::new("bad path", "body").with_path(invalid.into()),
+        ];
+        let expected = encode(&chunks, "context fixture").unwrap_err();
+        let observed = encode_context_chunks(chunks, "context fixture").unwrap_err();
+        assert_eq!(format!("{expected:?}"), format!("{observed:?}"));
+    }
+}
+
+// Both worker methods read the immutable skill inventory from this generation.
+#[derive(serde::Serialize)]
+struct BorrowedProviderRequest<'a> {
+    input: ProcessContextProviderInput,
+    attribution: ExecutionAttribution,
+    skills: &'a crate::domain::SkillRuntimeSettings,
+}
+
+#[derive(serde::Serialize)]
+struct BorrowedCatalogInput<'a> {
+    cwd: &'a Path,
+    skills: &'a crate::domain::SkillRuntimeSettings,
 }
 
 pub struct ProcessContextProvider {
@@ -171,10 +264,10 @@ impl ProcessContextProvider {
         attribution: ExecutionAttribution,
         cancellation: &CancellationToken,
     ) -> Result<Vec<ContextChunk>> {
-        let request = crate::contracts::ProcessContextProviderRequest {
+        let request = BorrowedProviderRequest {
             input,
             attribution,
-            skills: self.skills.clone(),
+            skills: &self.skills,
         };
         let response: ProcessContextChunksResponse = self
             .client
@@ -196,16 +289,24 @@ impl ProcessContextProvider {
             .client
             .invoke(
                 crate::contracts::PROCESS_CONTEXT_PROVIDER_CATALOG_METHOD,
-                &crate::contracts::ProcessSkillCatalogInput {
-                    cwd: cwd.to_path_buf(),
-                    skills: self.skills.clone(),
+                &BorrowedCatalogInput {
+                    cwd,
+                    skills: &self.skills,
                 },
             )
             .await?;
         if let Some(catalog) = &mut response.result {
             catalog.validate().map_err(anyhow::Error::msg)?;
+            let disabled = &self.skills.disabled;
+            let index = (disabled.len() > 8 && catalog.skills.len() > 8)
+                .then(|| disabled.iter().map(String::as_str).collect::<HashSet<_>>());
             for skill in &mut catalog.skills {
-                skill.enabled &= !self.skills.disabled.contains(&skill.id);
+                if skill.enabled {
+                    skill.enabled = !index.as_ref().map_or_else(
+                        || disabled.contains(&skill.id),
+                        |ids| ids.contains(skill.id.as_str()),
+                    );
+                }
             }
         }
         Ok(response.result)

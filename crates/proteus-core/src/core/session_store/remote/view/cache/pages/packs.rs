@@ -1,14 +1,20 @@
 //! Several sealed logical leaves can share one content-addressed storage value.
 //! Singletons retain their original logical key. A large leaf can independently
 //! compress its payload without changing the manifest or requiring a second copy.
-use super::super::{hash, read_value, write_content_value};
+use super::super::{hash, read_content_value, read_value, write_content_value, write_value};
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use miniz_oxide::{
     deflate::core::{
         CompressorOxide, TDEFLFlush, TDEFLStatus, compress, create_comp_flags_from_zip_params,
     },
-    inflate::decompress_to_vec_with_limit,
+    inflate::{
+        TINFLStatus,
+        core::{
+            DecompressorOxide, decompress, inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+        },
+        decompress_to_vec_with_limit,
+    },
 };
 use proteus_contracts::contracts::storage_value_etag_with_len;
 use serde_json::{Map, Value};
@@ -46,16 +52,29 @@ pub(super) struct PackRef {
 /// Only inflate overlapping leaves. Check the bounded logical length, then
 /// verify the decoded leaf independently of the physical pack hash.
 pub(super) fn decode_leaf(body: Value, page: &PageRef) -> Option<Value> {
+    if page.bytes > MAX_BYTES {
+        return None;
+    }
     let body = {
-        // Neither compressed representation is needed by the JSON parser.
+        // Packed leaves have an exact bounded logical length. Size the
+        // destination once instead of growing from the compressed length.
         let raw = {
             let data = STANDARD.decode(body.as_str()?).ok()?;
             drop(body);
-            decompress_to_vec_with_limit(&data, page.bytes.min(MAX_BYTES)).ok()?
+            let mut raw = vec![0; page.bytes];
+            let mut inflater = Box::<DecompressorOxide>::default();
+            let (status, _, written) = decompress(
+                &mut inflater,
+                &data,
+                &mut raw,
+                0,
+                TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+            );
+            if status != TINFLStatus::Done || written != raw.len() {
+                return None;
+            }
+            raw
         };
-        if raw.len() != page.bytes {
-            return None;
-        }
         serde_json::from_slice(&raw).ok()?
     };
     (hash(&body).as_deref() == Some(&page.hash)).then_some(body)
@@ -133,6 +152,13 @@ pub(super) struct LeafScratch {
 
 impl LeafScratch {
     fn encode(&mut self, value: &Value, bytes: usize) -> serde_json::Result<Option<String>> {
+        if bytes <= MAX_BYTES - 2 && self.raw.capacity() > MAX_BYTES {
+            // Back in historical packs after a large singleton: its raw
+            // and deflate allocations need not live until the hot tail.
+            // Keep the dictionary allocation and reuse runs of large leaves.
+            self.raw = Vec::new();
+            self.compressed = Vec::new();
+        }
         self.raw.clear();
         self.raw.reserve_exact(bytes);
         serde_json::to_writer(&mut self.raw, value)?;
@@ -220,8 +246,16 @@ impl PendingPack {
             // A few very large transcript rows can exhaust the entire disposable
             // cache and evict their own first pages. Keep the existing hash and
             // bounded fallback for incompressible or exceptionally large rows.
-            let value = if (MAX_BYTES..=NORMAL_PAGE_BYTES).contains(&bytes)
-                && let Some(data) = scratch.encode(&value, bytes).ok()?
+            let digest = &section.pages[index].hash;
+            if !(MAX_BYTES..=NORMAL_PAGE_BYTES).contains(&bytes) {
+                return write_content_value(store, source, digest, value);
+            }
+            // A hit verifies the existing decoded content; computing a new
+            // frame first would serialize and deflate a leaf we won't write.
+            if read_content_value(store, digest).is_some() {
+                return Some(());
+            }
+            let value = if let Some(data) = scratch.encode(&value, bytes).ok()?
                 && data.len() <= bytes / 2
             {
                 Value::Object(Map::from_iter([(
@@ -231,7 +265,7 @@ impl PendingPack {
             } else {
                 value
             };
-            return write_content_value(store, source, &section.pages[index].hash, value);
+            return write_value(store, source, &format!("display-data-{digest}"), value);
         }
         let Some(frame) = scratch.encode(&value, bytes).ok()? else {
             self.flush(store, source, section)?;
@@ -301,6 +335,58 @@ impl PendingPack {
 mod tests {
     use super::*;
     use miniz_oxide::deflate::compress_to_vec;
+
+    #[test]
+    fn small_archive_pack_releases_large_singleton_scratch() {
+        let mut scratch = LeafScratch::default();
+        let large = serde_json::json!(["x".repeat(3 * 1024 * 1024)]);
+        let bytes = serde_json::to_vec(&large).unwrap();
+        let compressed = scratch.encode(&large, bytes.len()).unwrap().unwrap();
+        assert_eq!(compressed, STANDARD.encode(compress_to_vec(&bytes, 1)));
+        let large_capacity = scratch.raw.capacity() + scratch.compressed.capacity();
+        assert!(large_capacity > 3 * 1024 * 1024);
+        let compressor = scratch.compressor.as_deref().unwrap() as *const CompressorOxide;
+
+        let small = serde_json::json!(["старый ответ 🦀".repeat(128)]);
+        let bytes = serde_json::to_vec(&small).unwrap();
+        let compressed = scratch.encode(&small, bytes.len()).unwrap().unwrap();
+        assert_eq!(compressed, STANDARD.encode(compress_to_vec(&bytes, 1)));
+        assert!(scratch.raw.capacity() + scratch.compressed.capacity() <= MAX_BYTES);
+        assert_eq!(
+            scratch.compressor.as_deref().unwrap() as *const CompressorOxide,
+            compressor
+        );
+    }
+
+    #[test]
+    fn packed_history_leaf_requires_exact_decoded_length_and_content() {
+        let value = serde_json::json!([{
+            "message_id": null,
+            "timestamp_ms": -17,
+            "phase": null,
+            "role": "assistant",
+            "text": "older row 🦀".repeat(8192),
+            "images": [],
+            "tool": null,
+            "subagent": null,
+            "streaming": false
+        }]);
+        let raw = serde_json::to_vec(&value).unwrap();
+        let encoded = || Value::String(STANDARD.encode(compress_to_vec(&raw, 1)));
+        let mut page = PageRef {
+            hash: hash(&value).unwrap(),
+            rows: 1,
+            bytes: raw.len(),
+        };
+        assert_eq!(decode_leaf(encoded(), &page), Some(value));
+        page.bytes -= 1;
+        assert!(decode_leaf(encoded(), &page).is_none());
+        page.bytes += 2;
+        assert!(decode_leaf(encoded(), &page).is_none());
+        page.bytes -= 1;
+        page.hash = "00".repeat(32);
+        assert!(decode_leaf(encoded(), &page).is_none());
+    }
 
     #[test]
     fn reused_workspace_matches_raw_level_one_bitstream() {

@@ -115,7 +115,15 @@ impl EvalTally {
                     .get("patch")
                     .or_else(|| call.args.get("input"))
                     .and_then(serde_json::Value::as_str)
-                    .map(|patch| patch_paths(patch).map(str::to_owned).collect())
+                    .map(|patch| {
+                        let mut paths = BTreeSet::new();
+                        for path in patch_paths(patch) {
+                            if !paths.contains(path) {
+                                paths.insert(path.to_owned());
+                            }
+                        }
+                        paths
+                    })
                     .unwrap_or_default(),
             ),
             _ => {

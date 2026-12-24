@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     contracts::Model,
-    core::{JournalEntry, ModelResponseOutcome, session_store::read_canonical_journal},
+    core::{
+        JournalEntry, ModelResponseOutcome,
+        session_store::{open_canonical_journal, read_canonical_journal},
+    },
     domain::{ExchangeId, ExecutionId, ModelRef, SessionId, ThreadId, ToolSurface, TurnId},
     model_standard::{
         CanonicalModelRequest, CanonicalModelResponse, ContentPart, ModelResponseValidationContext,
@@ -117,8 +120,16 @@ pub async fn replay_prompt(
     model: Arc<dyn Model>,
     options: PromptReplayOptions,
 ) -> Result<PromptReplayReport> {
-    let (store, records) = read_canonical_journal(storage, path.as_ref())?;
-    let (request, exchange) = select_exchange(records, options.exchange_id)?;
+    let (store, (request, exchange)) = if let Some(id) = options.exchange_id {
+        let store = open_canonical_journal(storage, path.as_ref())?;
+        let exchange =
+            select_exchange_from_scan(Some(id), |observe| store.visit_validated_records(observe))?;
+        (store, exchange)
+    } else {
+        let (store, records) = read_canonical_journal(storage, path.as_ref())?;
+        let exchange = select_exchange(records, None)?;
+        (store, exchange)
+    };
     let request_hosted_tools = hosted_tool_names(&request);
     if !request_hosted_tools.is_empty() && !options.allow_hosted_tools {
         bail!(
@@ -165,36 +176,64 @@ struct PendingExchange {
     thread_id: Option<ThreadId>,
     turn_id: Option<TurnId>,
     request: Option<CanonicalModelRequest>,
+    summary_only: bool,
 }
 
 fn select_exchange(
     records: Vec<crate::core::JournalRecord>,
     requested_id: Option<ExchangeId>,
 ) -> Result<(CanonicalModelRequest, RecordedExchange)> {
+    select_exchange_from_scan(requested_id, |observe| {
+        records.into_iter().for_each(observe);
+        Ok(())
+    })
+}
+
+fn select_exchange_from_scan(
+    requested_id: Option<ExchangeId>,
+    scan: impl FnOnce(&mut dyn FnMut(crate::core::JournalRecord)) -> Result<()>,
+) -> Result<(CanonicalModelRequest, RecordedExchange)> {
     let mut requests = Vec::new();
     let mut outcomes = HashMap::new();
-    for record in records {
+    let mut selection_error = None;
+    let retain = |id| requested_id.is_none_or(|selected| id == selected);
+    scan(&mut |record| {
+        if selection_error.is_some() {
+            return;
+        }
         let (exchange_id, request) = match record.entry {
             JournalEntry::ModelRequestRecorded(recorded) => {
                 (recorded.exchange_id, Some(recorded.request))
             }
             JournalEntry::ModelRequestSummaryRecorded(recorded) => (recorded.exchange_id, None),
             JournalEntry::ModelResponseRecorded(recorded) => {
-                outcomes.insert(recorded.exchange_id, recorded.outcome);
-                continue;
+                // Keep unrelated response IDs for a missing-ID diagnostic,
+                // not their potentially large response bodies.
+                outcomes.insert(
+                    recorded.exchange_id,
+                    retain(recorded.exchange_id).then_some(recorded.outcome),
+                );
+                return;
             }
-            _ => continue,
+            _ => return,
         };
-        let execution_id = record.execution_id.ok_or_else(|| {
-            anyhow!("model exchange {exchange_id} request is missing execution_id")
-        })?;
+        let Some(execution_id) = record.execution_id else {
+            selection_error = Some(anyhow!(
+                "model exchange {exchange_id} request is missing execution_id"
+            ));
+            return;
+        };
         requests.push(PendingExchange {
             exchange_id,
             execution_id,
             thread_id: record.thread_id,
             turn_id: record.turn_id,
-            request,
+            summary_only: request.is_none(),
+            request: request.filter(|_| retain(exchange_id)),
         });
+    })?;
+    if let Some(error) = selection_error {
+        return Err(error);
     }
 
     if requests.is_empty() {
@@ -224,7 +263,7 @@ fn select_exchange(
             selected.exchange_id
         )
     })?;
-    let outcome = outcomes.remove(&selected.exchange_id).ok_or_else(|| {
+    let outcome = outcomes.remove(&selected.exchange_id).flatten().ok_or_else(|| {
         anyhow!(
             "model exchange {} is incomplete: model_request_recorded has no model_response_recorded",
             selected.exchange_id
@@ -244,21 +283,58 @@ fn select_exchange(
 
 fn available_exchange_ids(
     requests: &[PendingExchange],
-    outcomes: &HashMap<ExchangeId, ModelResponseOutcome>,
+    outcomes: &HashMap<ExchangeId, Option<ModelResponseOutcome>>,
 ) -> String {
-    requests
+    #[repr(u8)]
+    enum Availability {
+        Complete,
+        SummaryOnly,
+        Incomplete,
+    }
+    impl Availability {
+        fn suffix(&self) -> &'static str {
+            match self {
+                Self::Complete => "",
+                Self::SummaryOnly => " (summary only)",
+                Self::Incomplete => " (incomplete)",
+            }
+        }
+    }
+
+    // Preserve the entire diagnostic and journal order without building
+    // one allocated string for every exchange. Keep only a byte per status
+    // while sizing the output, so each outcome is looked up just once.
+    let mut bytes =
+        requests.len() * uuid::fmt::Hyphenated::LENGTH + requests.len().saturating_sub(1) * 2;
+    let states: Vec<_> = requests
         .iter()
         .map(|exchange| {
-            if exchange.request.is_none() {
-                format!("{} (summary only)", exchange.exchange_id)
+            let state = if exchange.summary_only {
+                Availability::SummaryOnly
             } else if outcomes.contains_key(&exchange.exchange_id) {
-                exchange.exchange_id.to_string()
+                Availability::Complete
             } else {
-                format!("{} (incomplete)", exchange.exchange_id)
-            }
+                Availability::Incomplete
+            };
+            bytes += state.suffix().len();
+            state
         })
-        .collect::<Vec<_>>()
-        .join(", ")
+        .collect();
+    let mut output = String::with_capacity(bytes);
+    let mut uuid_buffer = uuid::Uuid::encode_buffer();
+    for (index, (exchange, state)) in requests.iter().zip(states).enumerate() {
+        if index != 0 {
+            output.push_str(", ");
+        }
+        output.push_str(
+            exchange
+                .exchange_id
+                .hyphenated()
+                .encode_lower(&mut uuid_buffer),
+        );
+        output.push_str(state.suffix());
+    }
+    output
 }
 
 async fn invoke_model(

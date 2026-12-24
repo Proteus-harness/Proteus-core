@@ -98,9 +98,12 @@ impl ChildMailbox {
     pub(super) fn close_and_discard(&self) -> Result<usize> {
         let mut state = self.lock()?;
         state.closed = true;
-        let discarded = state.messages.len();
-        let _ = drain_locked(&mut state);
-        Ok(discarded)
+        state.queued_bytes = 0;
+        let discarded = std::mem::take(&mut state.messages);
+        drop(state);
+        // Cancellation neither delivers these envelopes nor reopens the
+        // mailbox. Release the original queue without constructing a batch.
+        Ok(discarded.len())
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, MailboxState>> {

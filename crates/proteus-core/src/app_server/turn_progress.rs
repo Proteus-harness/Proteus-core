@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashMap};
 
 use proteus_session_semantics::session_preview::TextPreview;
 
@@ -14,6 +14,8 @@ mod text;
 // Idle sessions reuse ordinary turn storage, not the largest burst ever seen.
 // This bounds only the empty row array; it never limits a live transcript.
 const MAX_IDLE_TURN_ROW_BYTES: usize = 256 * 1024;
+const ROOT_TOOL_INDEX_AFTER_ROWS: usize = 128;
+const ROOT_TOOL_INDEX_MAX_ID_BYTES: usize = 128;
 const MAX_BACKGROUND_SUBAGENTS: usize = 64;
 const MAX_SUBAGENT_TOOLS: usize = 64;
 const MAX_SUBAGENT_TOOL_RESULT_BYTES: usize = 10_000;
@@ -35,6 +37,35 @@ impl SubmittedInput {
     }
 }
 
+#[derive(Default)]
+enum StreamingRows {
+    #[default]
+    None,
+    One(usize),
+    // A conservative lower bound after late deltas overlap.
+    MultipleFrom(usize),
+}
+
+impl StreamingRows {
+    fn update(&mut self, index: usize, streaming: bool) {
+        *self = match (&*self, streaming) {
+            (Self::None, true) => Self::One(index),
+            (Self::One(first), true) if *first != index => Self::MultipleFrom((*first).min(index)),
+            (Self::MultipleFrom(first), true) => Self::MultipleFrom((*first).min(index)),
+            (Self::One(first), false) if *first == index => Self::None,
+            _ => return,
+        };
+    }
+
+    fn remove(&mut self, index: usize) {
+        match self {
+            Self::One(first) if *first == index => *self = Self::None,
+            Self::One(first) | Self::MultipleFrom(first) if index < *first => *first -= 1,
+            _ => {}
+        }
+    }
+}
+
 /// Живой прогресс незавершённого хода: сегменты текста и tool-вызовы,
 /// накопленные из stream-событий. History получает сообщения хода только при
 /// его коммите в конце, а у SSE нет replay — клиент, открывший страницу
@@ -44,8 +75,8 @@ impl SubmittedInput {
 pub(super) struct TurnProgress {
     messages: Vec<AppTranscriptMessage>,
     text_slots: Option<text::TextSlots>,
-    // A lower bound: late deltas can reactivate any old text row.
-    first_possible_stream: Option<usize>,
+    root_tool_rows: Option<HashMap<String, usize>>,
+    streaming_rows: StreamingRows,
     turn_id: Option<crate::domain::TurnId>,
     submitted: Option<SubmittedInput>,
     /// Collaboration-дети, запущенные через `spawn_agent`/`followup_task`,
@@ -323,13 +354,18 @@ impl TurnProgress {
     fn clear_turn_rows(&mut self) {
         self.messages.clear();
         self.text_slots = None;
-        self.first_possible_stream = None;
+        self.root_tool_rows = None;
+        self.streaming_rows = StreamingRows::None;
     }
 
     fn clear_streaming(&mut self) {
-        if let Some(start) = self.first_possible_stream.take() {
-            for message in &mut self.messages[start..] {
-                message.streaming = false;
+        match std::mem::take(&mut self.streaming_rows) {
+            StreamingRows::None => {}
+            StreamingRows::One(index) => self.messages[index].streaming = false,
+            StreamingRows::MultipleFrom(start) => {
+                for message in &mut self.messages[start..] {
+                    message.streaming = false;
+                }
             }
         }
     }
@@ -353,8 +389,10 @@ impl TurnProgress {
         }
 
         self.clear_streaming();
+        let index = self.messages.len();
         self.messages
             .push(requested_tool_row(call, parent, Some(timestamp_ms)));
+        self.reindex_root_tools(index);
     }
 
     // Only the owner can update a card. A missing child row (late or evicted)
@@ -384,13 +422,32 @@ impl TurnProgress {
                 return;
             }
         }
-        if let Some(tool) = self
-            .messages
-            .iter_mut()
-            .filter_map(|message| message.tool.as_mut())
-            .rfind(|t| t.call_id == call_id)
+        let index = if call_id.len() <= ROOT_TOOL_INDEX_MAX_ID_BYTES
+            && (self.root_tool_rows.is_some() || self.messages.len() >= ROOT_TOOL_INDEX_AFTER_ROWS)
+        {
+            let rows = self.root_tool_rows.get_or_insert_with(|| {
+                let mut tools = HashMap::new();
+                index_root_tools(&mut tools, &self.messages, 0);
+                tools
+            });
+            rows.get(call_id).copied()
+        } else {
+            self.messages.iter().rposition(|row| {
+                row.tool
+                    .as_ref()
+                    .is_some_and(|tool| tool.call_id == call_id)
+            })
+        };
+        if let Some(index) = index
+            && let Some(tool) = self.messages[index].tool.as_mut()
         {
             update(tool, false);
+        }
+    }
+
+    fn reindex_root_tools(&mut self, start: usize) {
+        if let Some(tools) = &mut self.root_tool_rows {
+            index_root_tools(tools, &self.messages, start);
         }
     }
 
@@ -436,6 +493,25 @@ impl TurnProgress {
             self.background_subagents.remove(index);
         }
         self.background_subagents.push(message());
+    }
+}
+
+fn index_root_tools(
+    tools: &mut HashMap<String, usize>,
+    rows: &[AppTranscriptMessage],
+    start: usize,
+) {
+    for (offset, row) in rows[start..].iter().enumerate() {
+        if let Some(tool) = &row.tool
+            && tool.call_id.len() <= ROOT_TOOL_INDEX_MAX_ID_BYTES
+        {
+            let position = start + offset;
+            if let Some(index) = tools.get_mut(&tool.call_id) {
+                *index = position;
+            } else {
+                tools.insert(tool.call_id.clone(), position);
+            }
+        }
     }
 }
 

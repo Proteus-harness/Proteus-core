@@ -3,7 +3,7 @@
 //! a bounded walk that skips `.git` provides them.
 use std::{
     cmp::Ordering,
-    collections::{BTreeSet, BinaryHeap},
+    collections::{BinaryHeap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -14,6 +14,9 @@ use serde::Serialize;
 use super::{super::query::query_params_for, WorkspaceEntry};
 
 const MAX_RESULTS: usize = 200;
+// A stale index can retain thousands of paths. Keep the extra work needed
+// to distinguish an exact fit from overflow bounded on each search.
+const MAX_OVERFLOW_PROBES: usize = 32;
 const MAX_WALK_ENTRIES: usize = 50_000;
 const MAX_LISTING_BYTES: usize = 32 * 1024 * 1024;
 
@@ -59,26 +62,45 @@ impl PartialOrd for Ranked<'_> {
     }
 }
 
-pub(crate) fn search(root: &Path, query: String) -> Result<WorkspaceSearch> {
+#[cfg(test)]
+pub(in crate::app_server::http) fn search(root: &Path, query: String) -> Result<WorkspaceSearch> {
+    search_until(root, query, &|| false)
+}
+
+fn check_canceled(canceled: &impl Fn() -> bool) -> Result<()> {
+    ensure!(!canceled(), "workspace search canceled");
+    Ok(())
+}
+
+pub(super) fn search_until(
+    root: &Path,
+    query: String,
+    canceled: &impl Fn() -> bool,
+) -> Result<WorkspaceSearch> {
+    check_canceled(canceled)?;
     let terms = terms(&query);
     let canonical = root.canonicalize()?;
-    let (entries, truncated) = match super::git::visible_files(&canonical, MAX_LISTING_BYTES)? {
-        Some(listing) => rank(
+    let listing = super::git::visible_files(&canonical, MAX_LISTING_BYTES)?;
+    check_canceled(canceled)?;
+    let (entries, truncated) = match listing {
+        Some(listing) => rank_until(
             root,
             &terms,
             listing.paths(),
             std::iter::empty(),
             listing.truncated,
-        ),
+            canceled,
+        )?,
         None => {
-            let (files, empty_dirs, truncated) = walk(&canonical);
-            rank(
+            let (files, empty_dirs, truncated) = walk_until(&canonical, canceled)?;
+            rank_until(
                 root,
                 &terms,
                 files.iter().map(String::as_str),
                 empty_dirs.iter().map(String::as_str),
                 truncated,
-            )
+                canceled,
+            )?
         }
     };
     Ok(WorkspaceSearch {
@@ -88,6 +110,7 @@ pub(crate) fn search(root: &Path, query: String) -> Result<WorkspaceSearch> {
     })
 }
 
+#[cfg(test)]
 fn rank<'a>(
     root: &Path,
     terms: &[String],
@@ -95,31 +118,73 @@ fn rank<'a>(
     empty_dirs: impl Iterator<Item = &'a str>,
     truncated: bool,
 ) -> (Vec<WorkspaceEntry>, bool) {
+    rank_until(root, terms, files, empty_dirs, truncated, &|| false).unwrap()
+}
+
+fn rank_until<'a>(
+    root: &Path,
+    terms: &[String],
+    files: impl Iterator<Item = &'a str>,
+    empty_dirs: impl Iterator<Item = &'a str>,
+    truncated: bool,
+    canceled: &impl Fn() -> bool,
+) -> Result<(Vec<WorkspaceEntry>, bool)> {
     // Git lists files, not directories. Score each unique borrowed
     // parent at discovery, reusing the separators needed to find it.
-    let mut directories = BTreeSet::new();
+    let mut directories = HashSet::new();
     let mut scored = Vec::new();
     let mut ascii_scratch = String::new();
-    for (path, directory) in files
+    let mut previous_parent = None;
+    for (index, (path, directory)) in files
         .map(|path| (path, false))
         .chain(empty_dirs.map(|path| (path, true)))
+        .enumerate()
     {
-        let mut name_start = 0;
-        let mut depth = 0;
-        for (index, _) in path.match_indices('/') {
-            let prefix = &path[..index];
-            if directories.insert(prefix)
-                && let Some(score) = score(terms, prefix, name_start, depth, &mut ascii_scratch)
-            {
-                scored.push(Ranked {
-                    score,
-                    path: prefix,
-                    directory: true,
-                });
-            }
-            depth += 1;
-            name_start = index + 1;
+        if index % 64 == 0 {
+            check_canceled(canceled)?;
         }
+        let parent_end = path.rfind('/');
+        let parent = parent_end.map(|end| &path[..end]);
+        let name_start = parent_end.map_or(0, |end| end + 1);
+        let depth = if let Some((last, depth)) = previous_parent
+            && last == parent
+        {
+            // Consecutive siblings have already discovered exactly the
+            // same directory candidates. Rank only the new basename.
+            depth
+        } else {
+            let depth = parent.map_or(0, |parent| {
+                1 + parent.bytes().filter(|&byte| byte == b'/').count() as i64
+            });
+            let mut separators = path.match_indices('/').rev().peekable();
+            let mut parent_depth = depth;
+            while let Some((index, _)) = separators.next() {
+                let prefix = &path[..index];
+                // Every admitted directory already has its ancestor chain
+                // recorded. A known prefix ends discovery, even across
+                // nonconsecutive siblings or different immediate parents.
+                if !directories.insert(prefix) {
+                    break;
+                }
+                parent_depth -= 1;
+                let component_start = separators.peek().map_or(0, |&(end, _)| end + 1);
+                if let Some(score) = score(
+                    terms,
+                    prefix,
+                    component_start,
+                    parent_depth,
+                    &mut ascii_scratch,
+                ) {
+                    scored.push(Ranked {
+                        score,
+                        path: prefix,
+                        directory: true,
+                    });
+                }
+            }
+            previous_parent = Some((parent, depth));
+            depth
+        };
         if (!directory || directories.insert(path))
             && let Some(score) = score(terms, path, name_start, depth, &mut ascii_scratch)
         {
@@ -131,40 +196,71 @@ fn rank<'a>(
         }
     }
     drop((directories, ascii_scratch));
+    check_canceled(canceled)?;
     // Heapify the borrowed candidates and rank only the matches we need.
     let mut scored = BinaryHeap::from(scored);
     let mut entries = Vec::new();
+    let mut emitted = HashSet::new();
     let mut candidate = PathBuf::new();
-    while entries.len() < MAX_RESULTS {
-        let Some(Ranked {
-            path, directory, ..
-        }) = scored.pop()
-        else {
-            break;
-        };
-        // Tracked files deleted from the work tree are still in the index.
-        root.clone_into(&mut candidate);
-        candidate.push(path);
-        if fs::symlink_metadata(&candidate).is_err() {
+    let mut overflow_probes = 0;
+    let mut classified = 0;
+    while let Some(Ranked { path, .. }) = scored.pop() {
+        if classified % 64 == 0 {
+            check_canceled(canceled)?;
+        }
+        classified += 1;
+        let at_limit = entries.len() == MAX_RESULTS;
+        if at_limit && (truncated || overflow_probes == MAX_OVERFLOW_PROBES) {
+            return Ok((entries, true));
+        }
+        overflow_probes += usize::from(at_limit);
+        // A stale Git index can name a file at the same path as a directory
+        // inferred from a child. Track only paths already returned, bounded
+        // by MAX_RESULTS, to keep the result list and its limit unique.
+        if emitted.contains(path) {
             continue;
         }
+        // Classify the live leaf without following links. An indexed
+        // directory such as a submodule still appears even without children.
+        root.clone_into(&mut candidate);
+        candidate.push(path);
+        let Ok(metadata) = fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if at_limit {
+            return Ok((entries, true));
+        }
+        emitted.insert(path);
         let name_len = path.rsplit('/').next().unwrap_or(path).len();
         entries.push(WorkspaceEntry::new(
             path.to_owned(),
             name_len,
-            if directory { "directory" } else { "file" },
+            if metadata.is_dir() {
+                "directory"
+            } else {
+                "file"
+            },
         ));
     }
-    (entries, truncated || !scored.is_empty())
+    Ok((entries, truncated))
+}
+
+#[cfg(test)]
+fn walk(root: &Path) -> (Vec<String>, Vec<String>, bool) {
+    walk_until(root, &|| false).unwrap()
 }
 
 /// Files and otherwise invisible empty directories below `root`, without following symlinks.
-fn walk(root: &Path) -> (Vec<String>, Vec<String>, bool) {
+fn walk_until(
+    root: &Path,
+    canceled: &impl Fn() -> bool,
+) -> Result<(Vec<String>, Vec<String>, bool)> {
     let mut empty_dirs = Vec::new();
     let mut files = Vec::new();
     let mut pending: Vec<PathBuf> = vec![PathBuf::new()];
     let mut seen = 0;
     while let Some(dir) = pending.pop() {
+        check_canceled(canceled)?;
         let Ok(read) = fs::read_dir(root.join(&dir)) else {
             continue;
         };
@@ -182,8 +278,11 @@ fn walk(root: &Path) -> (Vec<String>, Vec<String>, bool) {
         }
         for entry in read.flatten() {
             seen += 1;
+            if seen % 64 == 0 {
+                check_canceled(canceled)?;
+            }
             if seen > MAX_WALK_ENTRIES {
-                return (files, empty_dirs, true);
+                return Ok((files, empty_dirs, true));
             }
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
@@ -209,7 +308,7 @@ fn walk(root: &Path) -> (Vec<String>, Vec<String>, bool) {
             }
         }
     }
-    (files, empty_dirs, false)
+    Ok((files, empty_dirs, false))
 }
 
 /// Every term must match the path; `None` otherwise. Higher is better:
@@ -307,6 +406,86 @@ mod tests {
         )
     }
 
+    #[test]
+    fn sibling_paths_reuse_exact_parent_ranking_without_hiding_empty_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let folder = "a/needle/b/c";
+        fs::create_dir_all(root.join(folder).join("needle-empty")).unwrap();
+        fs::create_dir_all(root.join("else/needle-parent")).unwrap();
+        fs::write(root.join(folder).join("needle.txt"), "").unwrap();
+        let mut files = (0..4_096)
+            .map(|n| format!("{folder}/z{n:04}"))
+            .collect::<Vec<_>>();
+        files.push(format!("{folder}/needle.txt"));
+        let (entries, truncated) = rank(
+            root,
+            &terms("needle"),
+            files.iter().map(String::as_str),
+            ["a/needle/b/c/needle-empty", "else/needle-parent"].into_iter(),
+            false,
+        );
+        assert!(!truncated);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| (entry.path.as_str(), entry.kind))
+                .collect::<Vec<_>>(),
+            [
+                ("a/needle", "directory"),
+                ("else/needle-parent", "directory"),
+                ("a/needle/b/c/needle.txt", "file"),
+                ("a/needle/b/c/needle-empty", "directory"),
+                ("a/needle/b", "directory"),
+                ("a/needle/b/c", "directory"),
+            ],
+        );
+    }
+
+    #[test]
+    fn adjacent_distinct_parents_keep_all_shared_ancestor_ranks() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let deep = "start/needle/α/β/γ/δ";
+        let mut files = Vec::new();
+        for prefix in [deep, "else/needle"] {
+            for leaf in ["c", "a", "b"] {
+                let parent = format!("{prefix}/{leaf}");
+                fs::create_dir_all(root.join(&parent)).unwrap();
+                let file = format!("{parent}/needle.txt");
+                fs::write(root.join(&file), "").unwrap();
+                files.push(file);
+            }
+        }
+        files.swap(1, 4);
+        let git_like = rank(
+            root,
+            &terms("needle"),
+            files.iter().map(String::as_str),
+            std::iter::empty(),
+            false,
+        );
+        let (walked, dirs, truncated) = walk(root);
+        let walked = rank(
+            root,
+            &terms("needle"),
+            walked.iter().map(String::as_str),
+            dirs.iter().map(String::as_str),
+            truncated,
+        );
+        assert!(!git_like.1 && !walked.1);
+        let paths = |rows: &[WorkspaceEntry]| {
+            rows.iter()
+                .map(|entry| entry.path.clone())
+                .collect::<Vec<_>>()
+        };
+        let ranked = paths(&git_like.0);
+        assert_eq!(ranked, paths(&walked.0));
+        assert_eq!(ranked.first().map(String::as_str), Some("else/needle"));
+        assert!(ranked.iter().any(|path| path == deep));
+        assert_eq!(ranked.len(), 18);
+    }
+
     #[cfg(unix)]
     #[test]
     fn non_git_search_reuses_root_names_without_changing_walk_scope() {
@@ -358,17 +537,106 @@ mod tests {
         assert_eq!(result.entries.len(), MAX_RESULTS);
         assert_eq!(result.entries[0].path, "report");
         assert_eq!(result.entries[0].kind, "directory");
-        // The index still knows a file at the same path. Preserve the
-        // existing directory-before-file tie and the bounded ranking.
-        assert_eq!(result.entries[1].path, "report");
-        assert_eq!(result.entries[1].kind, "file");
-        for (index, entry) in result.entries[2..].iter().enumerate() {
+        // The old tracked file should not obscure the real directory or
+        // consume a row of the bounded results.
+        assert_eq!(
+            result
+                .entries
+                .iter()
+                .filter(|entry| entry.path == "report")
+                .count(),
+            1
+        );
+        for (index, entry) in result.entries[1..].iter().enumerate() {
             assert_eq!(entry.path, format!("report-{index:03}.txt"));
             assert_eq!(entry.kind, "file");
         }
         let result = search(root, "report-hidden".to_owned()).unwrap();
         assert!(result.entries.is_empty());
         assert!(!result.truncated);
+    }
+
+    #[test]
+    fn git_search_uses_the_live_kind_even_without_a_visible_child() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{:?}: {:?}", args, output.stderr);
+        };
+        git(&["init", "-q"]);
+        let path = root.join("indexed-entry");
+        fs::write(&path, "").unwrap();
+        git(&["add", "--", "indexed-entry"]);
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+
+        let result = search(root, "indexed-entry".to_owned()).unwrap();
+        assert_eq!(result.entries.len(), 1);
+        assert_eq!(result.entries[0].path, "indexed-entry");
+        assert_eq!(result.entries[0].kind, "directory");
+    }
+
+    #[test]
+    fn git_search_cap_is_not_truncated_by_a_deleted_tracked_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let run = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}: {:?}", output.stderr);
+        };
+        run(&["init", "-q"]);
+        let missing = "report-zzzzzzzz-archive";
+        fs::write(root.join(missing), "").unwrap();
+        run(&["add", "--", missing]);
+        fs::remove_file(root.join(missing)).unwrap();
+        for index in 0..MAX_RESULTS {
+            fs::write(root.join(format!("report-{index:03}")), "").unwrap();
+        }
+
+        let exact = search(root, "report".into()).unwrap();
+        assert_eq!(exact.entries.len(), MAX_RESULTS);
+        assert!(
+            !exact.truncated,
+            "a deleted tracked path is not a hidden result"
+        );
+
+        fs::write(root.join("report-extra"), "").unwrap();
+        let overflow = search(root, "report".into()).unwrap();
+        assert_eq!(overflow.entries.len(), MAX_RESULTS);
+        assert!(overflow.truncated);
+    }
+
+    #[test]
+    fn duplicate_does_not_claim_more_search_results_at_the_cap() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let directory = "report-zzzzzzzz-archive";
+        fs::create_dir(root.join(directory)).unwrap();
+        let mut files = vec![directory.to_owned()];
+        for index in 0..MAX_RESULTS - 1 {
+            let file = format!("report-{index:03}");
+            fs::write(root.join(&file), "").unwrap();
+            files.push(file);
+        }
+        let (entries, truncated) = rank(
+            root,
+            &terms("report"),
+            files.iter().map(String::as_str),
+            [directory].into_iter(),
+            false,
+        );
+        assert_eq!(entries.len(), MAX_RESULTS);
+        assert_eq!(entries.last().unwrap().path, directory);
+        assert!(!truncated, "an already emitted path is not a hidden result");
     }
 
     #[test]

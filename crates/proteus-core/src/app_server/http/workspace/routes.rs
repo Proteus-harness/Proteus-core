@@ -45,10 +45,7 @@ pub(crate) async fn get(
         }
         "/workspace/search" => {
             let text = search::query_text(query)?;
-            in_workspace_root(workspace_root_for_query(state, query).await?, move |root| {
-                search::search(root, text)
-            })
-            .await?
+            in_workspace_search(workspace_root_for_query(state, query).await?, text).await?
         }
         "/workspace/diff" => {
             let relative = query_path(query)?;
@@ -297,6 +294,27 @@ where
     let result = in_workspace_root(root, work).await;
     drop(server);
     result
+}
+
+// A workspace search is read-only. Its blocking scan can retire promptly
+// when the request future is dropped instead of waiting out the old query.
+async fn in_workspace_search(root: PathBuf, text: String) -> Result<Bytes> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    struct CancelOnDrop(Arc<AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let canceled = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(Arc::clone(&canceled));
+    in_workspace_root(root, move |root| {
+        search::search_until(root, text, &|| canceled.load(Ordering::Acquire))
+    })
+    .await
 }
 
 async fn in_workspace_root<T, F>(root: PathBuf, work: F) -> Result<Bytes>

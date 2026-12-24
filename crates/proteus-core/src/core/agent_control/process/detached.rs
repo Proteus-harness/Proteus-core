@@ -68,14 +68,16 @@ impl ProcessAgentControl {
         let mailbox = Arc::new(ChildMailbox::default());
         mailbox.close_and_discard()?;
         let mut reservation = SpawnReservation::new(self.inner.clone(), None);
-        self.inner.lock_pending()?.reserve(
+        let (reserve_result, retired) = self.inner.lock_pending()?.reserve(
             &handle.spawn_id,
             child_scope.cancellation.clone(),
             mailbox,
             None,
             self.inner.max_parallel,
             true,
-        )?;
+        );
+        drop(retired);
+        reserve_result?;
         reservation.reserve_pending(handle.spawn_id.clone());
         parent
             .events

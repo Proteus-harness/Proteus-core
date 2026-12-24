@@ -401,10 +401,7 @@ impl RunnerInner {
                     .then(|| leased.child.session().cloned())
                     .flatten();
 
-                let (status, summary) = match end {
-                    TurnEnd::Completed(text) => (AgentLifecycleStatus::Completed, text),
-                    TurnEnd::Interrupted(status) => (status, tracker.take_partial_text()),
-                };
+                let (status, summary, iterations, delivered_messages) = tracker.into_finished(end);
 
                 // Процесс возвращается в пул до освобождения permit-а,
                 // чтобы следующий ожидающий нашёл его в idle, а не спавнил
@@ -420,12 +417,12 @@ impl RunnerInner {
                     .await?;
                 drop(permit);
 
-                ctx.emit(ctx.parent.thread_id, finished(status, tracker.iterations))
+                ctx.emit(ctx.parent.thread_id, finished(status, iterations))
                     .await?;
 
                 let mut metadata = json!({
                     "resumable": resumable,
-                    "agent_messages_delivered": tracker.delivered_messages,
+                    "agent_messages_delivered": delivered_messages,
                 });
                 if let Some(session) = session {
                     metadata["subagent_session"] = serde_json::to_value(session)?;
@@ -437,6 +434,8 @@ impl RunnerInner {
             }
             Err(error) => {
                 history.expire();
+                let iterations = tracker.iterations;
+                drop(tracker);
                 // Fatal-путь (EOF, ошибка child turn-а): процесс считается
                 // невалидным — убиваем и хороним вместе с его task_id-ами.
                 leased.child.kill().await;
@@ -445,7 +444,7 @@ impl RunnerInner {
                 let _ = ctx
                     .emit(
                         ctx.parent.thread_id,
-                        finished(AgentLifecycleStatus::Errored, tracker.iterations),
+                        finished(AgentLifecycleStatus::Errored, iterations),
                     )
                     .await;
                 Err(error)
@@ -496,7 +495,7 @@ impl AgentControl for ProcessAgentControl {
         let spawn_id = new_call_id();
         let mailbox = Arc::new(ChildMailbox::default());
         let agent_target = requested_agent_target(&request)?;
-        let reserve_result = self.inner.lock_pending()?.reserve(
+        let (reserve_result, retired) = self.inner.lock_pending()?.reserve(
             &spawn_id,
             ctx.scope.cancellation.clone(),
             mailbox.clone(),
@@ -508,9 +507,8 @@ impl AgentControl for ProcessAgentControl {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         );
-        if let Err(error) = reserve_result {
-            return Err(error);
-        }
+        drop(retired);
+        reserve_result?;
 
         reservation.reserve_pending(spawn_id.clone());
         if let Err(error) = ctx
@@ -572,8 +570,19 @@ impl AgentControl for ProcessAgentControl {
     }
 }
 
-async fn terminate_evicted(children: Vec<PooledChild>) {
-    for mut child in children {
-        child.child.kill().await;
+async fn terminate_evicted(mut children: Vec<PooledChild>) {
+    if children.len() <= 1 {
+        if let Some(mut child) = children.pop() {
+            child.child.kill().await;
+        }
+        return;
     }
+
+    // The pool already removed this bounded batch from its ownership index.
+    // Each kill includes waiting for that child to be reaped; don't delay
+    // signaling unrelated evictions behind the first child's exit.
+    futures_util::future::join_all(children.into_iter().map(|mut child| async move {
+        child.child.kill().await;
+    }))
+    .await;
 }

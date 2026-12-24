@@ -79,8 +79,7 @@ impl BoundTools {
             }
         };
         tokio::pin!(timeout_future);
-        let invocation = tool.invoke(call, tool_ctx);
-        tokio::pin!(invocation);
+        let mut invocation = tool.invoke(call, tool_ctx);
         enum InvocationOutcome<T> {
             Completed(T),
             TimedOut,
@@ -117,6 +116,9 @@ impl BoundTools {
             }
         };
 
+        // A tool that did not settle inside the cancellation grace still
+        // owns its invocation state. Release it before recording or hooks.
+        drop(invocation);
         let mut result = Self::truncate_result(result);
         result.metadata = metadata_with(
             result.metadata,

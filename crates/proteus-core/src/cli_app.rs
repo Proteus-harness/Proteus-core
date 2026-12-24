@@ -282,6 +282,48 @@ fn permission_mode_arg(mode: PermissionMode) -> Result<&'static str> {
     Ok(mode.as_str())
 }
 
+fn approval_argument_preview(args: &Value) -> String {
+    struct Prefix {
+        text: String,
+        remaining: usize,
+        clipped: bool,
+    }
+
+    impl std::fmt::Write for Prefix {
+        fn write_str(&mut self, fragment: &str) -> std::fmt::Result {
+            let mut chars = fragment.char_indices();
+            while self.remaining > 0 {
+                if chars.next().is_none() {
+                    self.text.push_str(fragment);
+                    return Ok(());
+                }
+                self.remaining -= 1;
+            }
+            if let Some((end, _)) = chars.next() {
+                self.text.push_str(&fragment[..end]);
+                self.clipped = true;
+                return Err(std::fmt::Error);
+            }
+            self.text.push_str(fragment);
+            Ok(())
+        }
+    }
+
+    // Value's Display uses the compact JSON formatter. A rejected fragment
+    // ends formatting once we have proof of the 501st Unicode scalar.
+    let mut prefix = Prefix {
+        text: String::new(),
+        remaining: 500,
+        clipped: false,
+    };
+    let result = std::fmt::write(&mut prefix, format_args!("{args}"));
+    debug_assert!(result.is_ok() || prefix.clipped);
+    if prefix.clipped {
+        prefix.text.push_str("...");
+    }
+    prefix.text
+}
+
 fn prompt_approval(
     request: &proteus_contracts::app_protocol::AppApprovalRequest,
     interactive: bool,
@@ -297,12 +339,7 @@ fn prompt_approval(
     }
 
     clear_terminal_line()?;
-    let args = request.call.args.to_string();
-    let args = if args.chars().count() > 500 {
-        format!("{}...", args.chars().take(500).collect::<String>())
-    } else {
-        args
-    };
+    let args = approval_argument_preview(&request.call.args);
     eprintln!();
     eprintln!("Approval requested");
     if let Some(label) = request
