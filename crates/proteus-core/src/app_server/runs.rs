@@ -150,10 +150,10 @@ impl AppServerHandle {
     /// Atomically reserve an idle session for stdio rotation. No new admission
     /// can slip between the idle check and shutdown.
     pub(super) async fn close_idle_runs(&self) -> Result<()> {
-        let _admission = self
-            .message_admission
-            .try_lock()
-            .map_err(|_| anyhow!("new session requires an idle session"))?;
+        // A process peer publishes its terminal response before reclaiming
+        // idle components. Queue rotation behind maintenance, just like Send;
+        // the registry check still refuses active runs and commands.
+        let _admission = self.message_admission.lock().await;
         let mut runs = self.runs.lock().await;
         anyhow::ensure!(runs.is_idle(), "new session requires an idle session");
         runs.closed = true;

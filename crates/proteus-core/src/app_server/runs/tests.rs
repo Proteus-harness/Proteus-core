@@ -169,6 +169,26 @@ async fn shutdown_closes_admission_while_send_waits_for_finalization() {
 }
 
 #[tokio::test]
+async fn rotation_waits_for_post_response_maintenance_without_rejecting_an_idle_peer() {
+    let root = tempfile::tempdir().unwrap();
+    let server = crate::app_server::AgentAppServer::launch(
+        finalization_config(),
+        root.path().into(),
+        Some(&root.path().join("config.toml")),
+    )
+    .await
+    .unwrap();
+    let admission = server.message_admission.lock().await;
+    let rotation = server.close_idle_runs();
+    tokio::pin!(rotation);
+    assert!(futures_util::poll!(&mut rotation).is_pending());
+    drop(admission);
+    bounded(rotation).await.unwrap();
+    assert!(server.runs.lock().await.closed);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn rotation_reserves_only_idle_registry_and_closes_future_admission() {
     let root = tempfile::tempdir().unwrap();
     let server = crate::app_server::AgentAppServer::launch(
