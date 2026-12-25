@@ -2,6 +2,8 @@
 [[tools.mcp_servers]]
 name = "background_gui"
 command = "python3"
+# Optional: append "--video" (or "--native-video" for Astra Responses)
+# to args. Keep gui_video.py beside background_gui.py. See docs/guides/background-gui.md.
 args = ["-B", "/absolute/path/to/Proteus-core/examples/mcp/background_gui.py", "--helper", "/absolute/path/to/background-gui/scripts/bgui.py"]
 env_allowlist = ["HOME", "PATH", "XDG_STATE_HOME", "XDG_CACHE_HOME", "PROTEUS_BACKGROUND_GUI_SESSION"]
 safety = "RunsCommands"

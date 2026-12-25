@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+import contextlib
 import json
 import os
 import re
@@ -51,11 +52,15 @@ TOOLS = {
 }
 
 
-def tools_for_state_home(state_home):
+def tools_for_state_home(state_home, video=False, native=False):
+    specs = TOOLS.copy()
+    if video:
+        import gui_video
+        gui_video.register(specs, tool, native)
     if state_home is None:
-        return TOOLS
+        return specs
     tools = {}
-    for name, spec in TOOLS.items():
+    for name, spec in specs.items():
         schema = spec["inputSchema"]
         tools[name] = tool(spec["description"], {
             "session": {
@@ -126,11 +131,25 @@ def text(value):
     return {"type": "text", "text": value}
 
 
-def call_tool(helper, fixed_session, state_home, name, schema, params):
+def call_tool(helper, fixed_session, state_home, name, schema, params, clips=None):
     command, args = arguments(name, schema, params)
     session = fixed_session if state_home is None else params["session"]
     if not re.fullmatch(SESSION_PATTERN, session):
         raise ValueError("Invalid private background-gui session ID")
+    if command == "record":
+        if ("x" in params) != ("y" in params) or ("x" in params and "pixels" in params):
+            raise ValueError("Record with either x and y for one click, pixels to scroll, or no input")
+        action = None
+        if "pixels" in params:
+            def action():
+                helper_call(helper, session, "scroll", [f"--vertical={params['pixels']}"], state_home)
+        elif "x" in params:
+            def action():
+                helper_call(helper, session, "click", [str(params["x"]), str(params["y"])], state_home)
+        return [text(json.dumps(clips.record(session, params, action)))]
+    if command == "video_read":
+        meta, images = clips.read(session, params)
+        return [text(json.dumps(meta)), *images]
     if command != "screenshot":
         return [text(json.dumps(helper_call(helper, session, command, args, state_home), ensure_ascii=False))]
 
@@ -152,7 +171,7 @@ def call_tool(helper, fixed_session, state_home, name, schema, params):
         }]
 
 
-def dispatch(request, helper, fixed_session, state_home, tools):
+def dispatch(request, helper, fixed_session, state_home, tools, clips=None):
     if not isinstance(request, dict) or "id" not in request:
         return None
     method, params = request.get("method"), request.get("params", {})
@@ -173,7 +192,7 @@ def dispatch(request, helper, fixed_session, state_home, tools):
         else:
             try:
                 content = call_tool(helper, fixed_session, state_home, name, tools[name]["inputSchema"],
-                                    params.get("arguments", {}))
+                                    params.get("arguments", {}), clips)
                 response["result"] = {"content": content}
             except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
                 response["result"] = {"content": [text(str(error))], "isError": True}
@@ -187,6 +206,10 @@ def main():
     cli.add_argument("--helper", required=True, type=Path, help="Absolute path to background-gui's bgui.py")
     cli.add_argument("--state-home", type=Path,
                      help="Absolute dedicated XDG_STATE_HOME; require a private session ID on each call")
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument("--video", action="store_true", help="Record and sample short private window videos")
+    mode.add_argument("--native-video", action="store_true",
+                      help="Also enable the client-side video_read protocol for GPT-6.3 Astra")
     args = cli.parse_args()
     if not args.helper.is_absolute() or not args.helper.is_file():
         cli.error("--helper must name an existing absolute path")
@@ -198,13 +221,24 @@ def main():
         session = os.environ.get("PROTEUS_BACKGROUND_GUI_SESSION", "")
         if not re.fullmatch(SESSION_PATTERN, session):
             cli.error("Set PROTEUS_BACKGROUND_GUI_SESSION to the private ID returned by bgui.py start")
-    tools = tools_for_state_home(args.state_home)
+    video = args.video or args.native_video
+    tools = tools_for_state_home(args.state_home, video, args.native_video)
+    with contextlib.ExitStack() as stack:
+        clips = None
+        if video:
+            from gui_video import Clips
+            root = stack.enter_context(tempfile.TemporaryDirectory(prefix="proteus-clips-"))
+            clips = Clips(args.helper, args.state_home, root)
+        serve(args, session, tools, clips)
+
+
+def serve(args, session, tools, clips):
     # MCP and the Python helper both speak UTF-8 independently of the session locale.
     sys.stdin.reconfigure(encoding="utf-8", errors="strict")
     sys.stdout.reconfigure(encoding="utf-8", errors="strict")
     for line in sys.stdin:
         try:
-            response = dispatch(json.loads(line), args.helper, session, args.state_home, tools)
+            response = dispatch(json.loads(line), args.helper, session, args.state_home, tools, clips)
         except json.JSONDecodeError:
             response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
         if response is not None:
