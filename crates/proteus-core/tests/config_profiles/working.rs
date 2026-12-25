@@ -294,6 +294,9 @@ async fn default_editor_has_the_root_working_tools_but_not_its_delegation() {
     let types =
         &tools.get("spawn_agent").unwrap().spec().input_schema["properties"]["agent_type"]["enum"];
     assert_eq!(types, &serde_json::json!(["explore", "editor"]));
+    for role in &root.agent_control.roles {
+        assert_eq!(role.inherit_permission_mode, role.name == "editor");
+    }
     let role = root
         .agent_control
         .roles
@@ -332,4 +335,36 @@ async fn default_editor_has_the_root_working_tools_but_not_its_delegation() {
     assert!(child.agent_control.roles.is_empty());
     assert_eq!(child_value["agent_control"]["surface"], "none");
     assert_eq!(child.instructions[0].text, root.instructions[0].text);
+}
+
+#[tokio::test]
+async fn saved_roles_replace_the_shipped_editor_without_implicit_permission_inheritance() {
+    let dir = tempfile::tempdir().unwrap();
+    let shipped = workspace_root().join("configs/config.toml");
+    let path = dir.path().join("saved.toml");
+    let mut saved: toml::Value =
+        toml::from_str(&std::fs::read_to_string(&shipped).unwrap()).unwrap();
+    let roles = saved["agent_control"]["roles"].as_array_mut().unwrap();
+    for role in roles.iter_mut() {
+        role.as_table_mut()
+            .unwrap()
+            .remove("inherit_permission_mode");
+    }
+    let overlay = serde_json::json!({"include": [shipped], "agent_control": {"roles": roles}});
+    std::fs::write(&path, toml::to_string(&overlay).unwrap()).unwrap();
+    let config = AppConfig::load(Some(&path)).await.unwrap();
+    assert_eq!(
+        config.agent_control.shared_editor.as_deref(),
+        Some("editor")
+    );
+    assert_eq!(config.agent_control.roles.len(), 2);
+    for role in &config.agent_control.roles {
+        assert!(!role.inherit_permission_mode);
+        assert!(
+            serde_json::to_value(role)
+                .unwrap()
+                .get("inherit_permission_mode")
+                .is_none()
+        );
+    }
 }

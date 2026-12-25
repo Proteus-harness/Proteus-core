@@ -8,7 +8,7 @@ use serde_json::Value;
 use super::{super::mailbox::MAX_MAILBOX_MESSAGES, child::ChildProcess};
 use crate::{
     contracts::AgentControlMessage,
-    domain::{AgentOutput, new_call_id},
+    domain::{AgentOutput, PermissionMode, new_call_id},
 };
 
 pub(super) enum PeerMessageResponse {
@@ -36,7 +36,8 @@ impl PeerMessageDelivery {
         messages: impl IntoIterator<Item = AgentControlMessage>,
     ) -> Result<()> {
         for message in messages {
-            let request_id = send_envelope(child, message).await?;
+            // Steering uses the active execution; queued messages reject run options.
+            let request_id = send_envelope(child, message, None).await?;
             self.pending_receipts.insert(request_id);
         }
         Ok(())
@@ -49,12 +50,13 @@ impl PeerMessageDelivery {
         &mut self,
         child: &mut ChildProcess,
         messages: Vec<AgentControlMessage>,
+        permission_mode: Option<PermissionMode>,
     ) -> Result<String> {
         let mut messages = messages.into_iter();
         let first = messages
             .next()
             .expect("continuation requires at least one mailbox message");
-        let request_id = send_envelope(child, first).await?;
+        let request_id = send_envelope(child, first, permission_mode).await?;
         self.queue(child, messages).await?;
         Ok(request_id)
     }
@@ -97,9 +99,15 @@ impl PeerMessageDelivery {
 }
 
 /// Primary and steering sends share a wire format, not receipt ownership.
-async fn send_envelope(child: &mut ChildProcess, message: AgentControlMessage) -> Result<String> {
+async fn send_envelope(
+    child: &mut ChildProcess,
+    message: AgentControlMessage,
+    permission_mode: Option<PermissionMode>,
+) -> Result<String> {
     message.validate()?;
     let request_id = new_call_id();
-    child.send_text(&request_id, message.model_text()).await?;
+    child
+        .send_text(&request_id, message.model_text(), permission_mode)
+        .await?;
     Ok(request_id)
 }

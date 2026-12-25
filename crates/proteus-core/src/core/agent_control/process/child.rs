@@ -19,7 +19,10 @@ use tokio::{
 };
 
 use super::output::{ChildOutputs, OutputHealth};
-use crate::{contracts::CancellationToken, domain::ThreadId};
+use crate::{
+    contracts::CancellationToken,
+    domain::{PermissionMode, RunOptions, ThreadId},
+};
 use tokio::time::Instant;
 
 pub(super) struct ChildProcess {
@@ -89,12 +92,40 @@ impl ChildProcess {
         })
     }
 
-    pub(super) async fn send_text(&mut self, id: &str, text: String) -> Result<()> {
+    /// Ask the leased peer, not the source on disk: a pooled process can still
+    /// be running an older profile or have a restrictive CLI override.
+    pub(super) async fn permission_mode(&mut self) -> Result<PermissionMode> {
+        let id = crate::domain::new_call_id();
+        self.send(&StdioRequest::ConfigSummary {
+            id: Some(id.clone()),
+        })
+        .await?;
+        let summary = self
+            .control_response(&id, "permission mode")
+            .await?
+            .context("missing peer configuration")?;
+        let mode = summary["session_settings"]
+            .as_array()
+            .and_then(|settings| settings.iter().find(|setting| setting["id"] == "mode"))
+            .context("missing peer permission mode")?;
+        serde_json::from_value(mode["control"]["value"].clone())
+            .context("invalid peer permission mode")
+    }
+
+    pub(super) async fn send_text(
+        &mut self,
+        id: &str,
+        text: String,
+        permission_mode: Option<PermissionMode>,
+    ) -> Result<()> {
         self.send(&StdioRequest::Send {
             id: Some(id.to_owned()),
             text,
             images: Vec::new(),
-            options: Default::default(),
+            options: RunOptions {
+                permission_mode,
+                ..Default::default()
+            },
         })
         .await
     }

@@ -427,6 +427,7 @@ mode = "normal"
 
 [[agent_control.roles]]
 name = "editor"
+inherit_permission_mode = true
 description = "Edit assigned files with Bash and Code Mode in the shared workspace. One editor at a time; uses the current model and a separate working context."
 parallel_safe = false
 max_processes = 1

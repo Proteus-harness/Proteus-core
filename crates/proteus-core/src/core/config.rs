@@ -203,6 +203,9 @@ pub struct AgentProfileConfig {
     pub description: String,
     #[serde(default, skip_serializing_if = "AgentProfileExecution::is_session")]
     pub execution: AgentProfileExecution,
+    /// Opt in to the parent turn's permission mode for process Send only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inherit_permission_mode: bool,
     /// Named child config, путь или нормализованная ссылка на inline-role.
     /// Source loader принимает также объект полного child AppConfig и заменяет
     /// его ссылкой на ту же секцию исходного файла перед десериализацией.

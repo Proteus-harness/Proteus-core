@@ -324,6 +324,19 @@ pub async fn run_stdio_app_server(
                     Err(error) => send_stdio_response(&output_tx, id, Err(error)).await,
                 }
             }
+            // A process peer asks for the effective permission mode before Send.
+            // Remote catalog discovery here would make even a local permission
+            // check depend on provider availability. Public clients retain All.
+            StdioRequest::ConfigSummary { .. }
+                if child.as_ref().is_some_and(|c| c.peer_output.is_some()) =>
+            {
+                send_stdio_response(
+                    &output_tx,
+                    id,
+                    Ok(Some(server.local_config_summary().await)),
+                )
+                .await;
+            }
             StdioRequest::SetPermissionMode { mode, .. } => {
                 let result = server
                     .set_permission_mode(mode)

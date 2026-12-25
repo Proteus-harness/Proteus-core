@@ -17,6 +17,8 @@ mod origin;
 
 #[path = "process_agent_control/depth.rs"]
 mod depth;
+#[path = "process_agent_control/permissions.rs"]
+mod permissions;
 
 use std::{path::PathBuf, sync::Arc};
 

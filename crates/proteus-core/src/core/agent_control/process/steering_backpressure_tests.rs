@@ -32,7 +32,7 @@ async fn slow_peer_acknowledgements_bound_steering_without_losing_fifo_or_turn_r
     )
     .unwrap();
     child
-        .send_text("primary", "ordinary primary".into())
+        .send_text("primary", "ordinary primary".into(), None)
         .await
         .unwrap();
     let mailbox = ChildMailbox::default();
@@ -47,6 +47,7 @@ async fn slow_peer_acknowledgements_bound_steering_without_losing_fifo_or_turn_r
         mailbox.enqueue(message(n)).unwrap();
     }
     let ctx = PeerTurnContext {
+        inherited_mode: None,
         parent: AgentTurnAttribution::new(session, thread, turn),
         scope: ExecutionScope::fresh(CancellationToken::new()),
         events: Arc::new(EventEmitter::new(Arc::new(InMemoryEventStore::default()))),

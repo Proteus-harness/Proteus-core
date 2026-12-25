@@ -491,7 +491,7 @@ impl AgentControl for ProcessAgentControl {
         let prepared = self.inner.prepare(role, &request, &ctx)?;
         let mut reservation =
             reservation::SpawnReservation::new(self.inner.clone(), prepared.resume.clone());
-        let ctx = PeerTurnContext::from_parent(ctx);
+        let ctx = PeerTurnContext::from_parent(ctx, role.config.inherit_permission_mode);
         let spawn_id = new_call_id();
         let mailbox = Arc::new(ChildMailbox::default());
         let agent_target = requested_agent_target(&request)?;

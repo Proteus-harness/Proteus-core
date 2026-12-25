@@ -115,6 +115,7 @@ mod tests {
             name: name.to_owned(),
             description: "Explorer".to_owned(),
             execution: AgentProfileExecution::Session,
+            inherit_permission_mode: false,
             config: config.to_owned(),
             model: None,
             args: Vec::new(),

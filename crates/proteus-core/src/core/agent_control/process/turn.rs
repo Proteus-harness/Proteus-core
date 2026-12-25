@@ -18,7 +18,7 @@ use crate::{
         ApprovalRequest, ApprovalTransport, EventEmitter, ExecutionAttribution, ExecutionScope,
         RequestOrigin, ToolExecutionRecorder, UserInputResponse, UserInputTransport,
     },
-    domain::{AgentOutput, Event, EventContext, EventEnvelope, ThreadId},
+    domain::{AgentOutput, Event, EventContext, EventEnvelope, PermissionMode, ThreadId},
 };
 
 /// Терминальный исход turn-а ребёнка (fatal-ошибки идут через `Err`).
@@ -63,6 +63,7 @@ pub(super) struct TurnTracker {
     stream_truncated: bool,
     // Primary response and cancel target. Publish only after the whole Send batch is written.
     pub(super) active_send_id: Option<String>,
+    pub(super) permission_mode: Option<PermissionMode>,
     message_delivery: PeerMessageDelivery,
     /// Messages confirmed by the peer app-server during this logical
     /// generation. The initial task prompt is not counted.
@@ -181,14 +182,16 @@ impl TurnTracker {
 pub(super) struct PeerTurnContext {
     pub(super) parent: AgentTurnAttribution,
     pub(super) scope: ExecutionScope,
+    pub(super) inherited_mode: Option<PermissionMode>,
     events: Arc<EventEmitter>,
     approval: Arc<dyn ApprovalTransport>,
     user_input: Arc<dyn UserInputTransport>,
 }
 
 impl PeerTurnContext {
-    pub(super) fn from_parent(ctx: AgentWorkflowContext) -> Self {
+    pub(super) fn from_parent(ctx: AgentWorkflowContext, inherit_permission_mode: bool) -> Self {
         Self {
+            inherited_mode: inherit_permission_mode.then_some(ctx.permission_mode),
             parent: AgentTurnAttribution::new(ctx.session_id, ctx.thread_id, ctx.turn_id),
             scope: ctx.execution.scope.child_cancellation_scope(),
             events: ctx.events,
@@ -391,7 +394,7 @@ pub(super) async fn drive_turn(
             tracker.active_send_id = None;
             let continuation_id = tracker
                 .message_delivery
-                .start_continuation(child, messages)
+                .start_continuation(child, messages, tracker.permission_mode)
                 .await?;
             tracker.active_send_id = Some(continuation_id);
             continuation = true;

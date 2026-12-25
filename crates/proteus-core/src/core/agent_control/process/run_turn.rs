@@ -5,10 +5,23 @@ use super::{
     pool::PooledChild,
     turn::{ChildEventForwarder, TurnEnd, TurnTracker, drive_turn, finish_interrupted},
 };
-use crate::{contracts::AgentLifecycleStatus, core::ModelConfig, domain::new_call_id};
+use crate::{
+    contracts::AgentLifecycleStatus,
+    core::ModelConfig,
+    domain::{PermissionMode, new_call_id},
+};
 use anyhow::Result;
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
+
+fn inherited_mode(parent: PermissionMode, role: PermissionMode) -> PermissionMode {
+    use PermissionMode::{Auto, Plan};
+    match (parent, role) {
+        (Plan, _) | (_, Plan) => Plan,
+        (Auto, _) | (_, Auto) => Auto,
+        _ => parent,
+    }
+}
 
 impl RunnerInner {
     /// Turn на арендованном процессе: durable session bootstrap/rotation, `Send`,
@@ -39,7 +52,16 @@ impl RunnerInner {
             if !is_resume && let Some(model) = model {
                 leased.child.set_model_configuration(model).await?;
             }
-            leased.child.send_text(&send_id, prompt).await?;
+            if let Some(parent) = forwarder.ctx.inherited_mode {
+                tracker.permission_mode = Some(inherited_mode(
+                    parent,
+                    leased.child.permission_mode().await?,
+                ));
+            }
+            leased
+                .child
+                .send_text(&send_id, prompt, tracker.permission_mode)
+                .await?;
             tracker.active_send_id = Some(send_id);
             drive_turn(&mut leased.child, forwarder, tracker, mailbox).await
         };
