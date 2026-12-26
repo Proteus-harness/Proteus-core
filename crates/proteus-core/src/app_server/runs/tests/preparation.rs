@@ -955,7 +955,11 @@ async fn stopped_startup_display_case(step: PauseAt, keep_handle: bool) {
     let (server, resume) = paused_startup(root.path(), cwd.path(), step, &messages).await;
     let owner = std::sync::Arc::downgrade(&server.inner);
     let mut events = server.subscribe();
-    let mut ready = server.display_refresh.clone().expect("preview refresh");
+    let mut ready = server
+        .display_refresh
+        .as_ref()
+        .expect("preview refresh")
+        .subscribe();
     let journal = server
         .runtime
         .session_store()

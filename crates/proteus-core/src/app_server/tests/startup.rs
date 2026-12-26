@@ -459,15 +459,32 @@ async fn latest_http_releases_a_verified_empty_chat_without_reading_its_display_
 
 #[tokio::test]
 async fn http_resume_exposes_preview_while_strict_history_is_blocked() {
+    preview_recovery(0).await;
+}
+
+#[tokio::test]
+async fn provisional_history_recovers_from_a_temporary_storage_error() {
+    preview_recovery(1).await;
+}
+
+#[tokio::test]
+async fn reopening_retries_a_failed_preview_once_after_the_retry_budget() {
+    preview_recovery(3).await;
+}
+
+async fn preview_recovery(failures: usize) {
     use crate::contracts::{
         SessionStorage, SessionStorageRequest as Request, SessionStorageResponse as Response,
     };
     use crate::core::HistoryMutated;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Mutex, mpsc};
 
     struct BlockingProjection {
         storage: crate::core::StorageService,
         gate: Mutex<mpsc::Receiver<()>>,
+        reads: AtomicUsize,
+        failures: usize,
     }
     #[async_trait::async_trait]
     impl SessionStorage for BlockingProjection {
@@ -510,6 +527,9 @@ async fn http_resume_exposes_preview_while_strict_history_is_blocked() {
                         .lock()
                         .unwrap()
                         .recv_timeout(Duration::from_secs(10))?;
+                    if self.reads.fetch_add(1, Ordering::SeqCst) < self.failures {
+                        return Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into());
+                    }
                     self.storage.execute_blocking(request)
                 }
                 _ => self.storage.execute_blocking(request),
@@ -525,6 +545,8 @@ async fn http_resume_exposes_preview_while_strict_history_is_blocked() {
     let service = Arc::new(BlockingProjection {
         storage: store.storage_service(),
         gate: Mutex::new(gate),
+        failures,
+        reads: AtomicUsize::new(0),
     });
     let handle = tokio::time::timeout(
         Duration::from_secs(5),
@@ -533,7 +555,7 @@ async fn http_resume_exposes_preview_while_strict_history_is_blocked() {
             workspace.path().into(),
             Some(&config),
             store.session_dir().into(),
-            service,
+            service.clone(),
             None,
             true,
         ),
@@ -555,9 +577,20 @@ async fn http_resume_exposes_preview_while_strict_history_is_blocked() {
         .expect("the context indicator must not wait for strict history")
         .unwrap();
     assert_eq!(usage, None);
+    for _ in 0..failures {
+        release.send(()).unwrap();
+    }
+    if failures == 3 {
+        assert!(handle.wait_for_display_refresh().await.is_err());
+        assert!(handle.events.history_is_provisional());
+        assert_eq!(service.reads.load(Ordering::SeqCst), 3);
+        super::super::read_model::retry_failed_preview(&handle);
+        super::super::read_model::retry_failed_preview(&handle);
+    }
     release.send(()).unwrap();
     assert_eq!(handle.transcript().await.unwrap()[0].text, "verified");
     assert!(!handle.events.completed_history().unwrap().provisional);
+    assert_eq!(service.reads.load(Ordering::SeqCst), failures + 1);
     handle.shutdown().await;
 }
 

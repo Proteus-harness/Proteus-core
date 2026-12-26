@@ -232,6 +232,7 @@ async fn resume_session(
         (state.lock_session_lifecycle(&session_dir).await, None)
     };
     if let Some(existing) = state.server_for_session_dir(&session_dir).await {
+        crate::app_server::read_model::retry_failed_preview(&existing);
         return session_opened(&existing).await;
     }
     let launch = &state.launch;

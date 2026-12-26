@@ -419,13 +419,14 @@ impl AppServerHandle {
     async fn wait_for_display_refresh(
         &self,
     ) -> Result<Option<crate::core::session_read_cache::SourceFingerprint>> {
-        let Some(mut refresh) = self.display_refresh.clone() else {
+        let Some(refresh) = self.display_refresh.as_ref() else {
             return Ok(None);
         };
-        let ready = refresh.wait_for(Option::is_some).await?;
+        let mut status = refresh.subscribe();
+        let ready = status.wait_for(Option::is_some).await?;
         match ready.as_ref() {
             Some(Ok(receipt)) => Ok(receipt.clone()),
-            Some(Err(error)) => anyhow::bail!("{error}"),
+            Some(Err(error)) => anyhow::bail!("{}", error.message),
             None => Ok(None),
         }
     }
@@ -930,10 +931,10 @@ impl AgentAppServer {
             approval_timeout,
         );
 
-        let (refresh_ready, display_refresh) = display_restore
+        let refresh = display_restore.zip(events.completed_history_identity());
+        let display_refresh = refresh
             .as_ref()
-            .map(|_| tokio::sync::watch::channel(None))
-            .unzip();
+            .map(|_| tokio::sync::watch::channel(None).0);
         let storage = runtime.session_storage();
         let handle = AppServerHandle {
             inner: Arc::new(AppServerState {
@@ -960,8 +961,8 @@ impl AgentAppServer {
         #[cfg(feature = "memory-diagnostics")]
         crate::memory_diagnostics::point("startup.runtime.settings_ready", &[]);
         profile_watch::start(&handle).await;
-        if let Some((restore, ready)) = display_restore.zip(refresh_ready) {
-            read_model::refresh_in_background(&handle, restore, ready);
+        if let Some((restore, baseline)) = refresh {
+            read_model::refresh_in_background(&handle, restore, baseline);
         }
         Ok(handle)
     }

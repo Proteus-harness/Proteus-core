@@ -270,8 +270,14 @@ pub(super) fn project_completed_transcript(
     result
 }
 
-type StartupDisplayResult = Result<Option<SourceFingerprint>, std::sync::Arc<str>>;
-pub(super) type DisplayRefresh = tokio::sync::watch::Receiver<Option<StartupDisplayResult>>;
+pub(super) struct DisplayFailure {
+    pub message: std::sync::Arc<str>,
+    baseline: std::sync::Weak<CompletedTranscript>,
+    prefer_records: bool,
+}
+
+type StartupDisplayResult = Result<Option<SourceFingerprint>, DisplayFailure>;
+pub(super) type DisplayRefresh = tokio::sync::watch::Sender<Option<StartupDisplayResult>>;
 
 /// Only the latest idle window can replace its rows. The execution queue
 /// never joins this work, but shutdown owns it until the last read finishes.
@@ -394,14 +400,51 @@ pub(super) async fn refresh_after_turn(
     }
 }
 
+/// A failed read does not make a provisional tail authoritative. A later
+/// explicit resume can start one new read, but never for a post-turn ticket.
+pub(super) fn retry_failed_preview(server: &AppServerHandle) {
+    let Some(ready) = server.display_refresh.as_ref() else {
+        return;
+    };
+    let (baseline, prefer_records) = match &*ready.borrow() {
+        Some(Err(failure)) => (failure.baseline.clone(), failure.prefer_records),
+        _ => return,
+    };
+    if server.profile_stop.is_cancelled()
+        || !baseline.upgrade().is_some_and(|page| page.provisional)
+        || !server
+            .events
+            .completed_history_identity()
+            .is_some_and(|page| page.ptr_eq(&baseline))
+    {
+        return;
+    }
+    if ready.send_if_modified(|state| {
+        if matches!(state, Some(Err(failed)) if failed.baseline.ptr_eq(&baseline)) {
+            *state = None;
+            true
+        } else {
+            false
+        }
+    }) {
+        refresh_in_background(
+            server,
+            crate::core::DisplayRestore::RebuildPreview { prefer_records },
+            baseline,
+        );
+    }
+}
+
 pub(super) fn refresh_in_background(
     server: &AppServerHandle,
     restore: crate::core::DisplayRestore,
-    ready: tokio::sync::watch::Sender<Option<StartupDisplayResult>>,
+    baseline: std::sync::Weak<CompletedTranscript>,
 ) {
-    let Some(baseline) = server.events.completed_history_identity() else {
-        return;
-    };
+    let ready = server
+        .display_refresh
+        .as_ref()
+        .expect("startup display refresh")
+        .clone();
     let window = crate::core::session_read_cache::TranscriptWindow::startup(
         baseline
             .upgrade()
@@ -409,13 +452,25 @@ pub(super) fn refresh_in_background(
             .map_or(0, |h| h.messages.len()),
     );
     let owner = std::sync::Arc::downgrade(&server.inner);
-    let runtime = server.runtime.clone();
+    let runtime = std::sync::Arc::downgrade(&server.runtime);
     let stop = server.profile_stop.clone();
     tokio::spawn(async move {
-        let result: anyhow::Result<Option<SourceFingerprint>> = async {
+        // Never clone the potentially large cached projection for retries.
+        // After a failure, ask storage for a fresh, verified view instead.
+        let preview = restore.is_preview();
+        let prefer_records = matches!(
+            &restore,
+            crate::core::DisplayRestore::RebuildPreview {
+                prefer_records: true
+            }
+        );
+        let attempt = async |restore| {
             if stop.is_cancelled() || owner.strong_count() == 0 {
                 return Ok(None);
             }
+            let Some(runtime) = runtime.upgrade() else {
+                return Ok(None);
+            };
             let Some(store) = runtime.session_store().cloned() else {
                 return Ok(None);
             };
@@ -485,20 +540,44 @@ pub(super) fn refresh_in_background(
                 .events
                 .refresh_startup_history(&baseline, transcript, source.as_deref())?;
             Ok(receipt)
+        };
+        let mut result: anyhow::Result<Option<SourceFingerprint>> = attempt(restore).await;
+        if preview {
+            for delay in [300, 1500] {
+                if result.is_ok() || baseline.strong_count() == 0 || owner.strong_count() == 0 {
+                    break;
+                }
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => {},
+                }
+                if baseline.strong_count() == 0 {
+                    break;
+                }
+                result =
+                    attempt(crate::core::DisplayRestore::RebuildPreview { prefer_records }).await;
+            }
         }
-        .await;
-        ready.send_replace(Some(
-            result
-                .as_ref()
-                .map(Clone::clone)
-                .map_err(|error| format!("{error:#}").into()),
-        ));
+        ready.send_replace(Some(result.as_ref().cloned().map_err(|error| {
+            DisplayFailure {
+                message: format!("{error:#}").into(),
+                baseline: baseline.clone(),
+                prefer_records,
+            }
+        })));
         if let Err(error) = result
             && let Some(server) = owner.upgrade()
         {
             let _runs = server.runs.lock().await;
-            if !stop.is_cancelled() {
-                let message = format!("Не удалось обновить сохранённую историю: {error:#}");
+            if !stop.is_cancelled()
+                && server
+                    .events
+                    .completed_history_identity()
+                    .is_some_and(|page| page.ptr_eq(&baseline))
+            {
+                let message = format!(
+                    "Не удалось обновить сохранённую историю: {error:#}. Откройте чат заново для повторной проверки."
+                );
                 eprintln!("warning: {message}");
                 let _ = server.events.send(AppServerEvent::Error { message });
             }
