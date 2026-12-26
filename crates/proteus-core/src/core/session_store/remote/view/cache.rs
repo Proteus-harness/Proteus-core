@@ -314,8 +314,14 @@ fn matches<U: Borrow<SessionUsageSnapshot>>(
     store: &RemoteSessionStore,
     header: &Header<U>,
 ) -> bool {
-    header.format == FORMAT
-        && header.source.snapshot.session == store.descriptor.session
+    header.format == FORMAT && matches_contents(store, header)
+}
+
+fn matches_contents<U: Borrow<SessionUsageSnapshot>>(
+    store: &RemoteSessionStore,
+    header: &Header<U>,
+) -> bool {
+    header.source.snapshot.session == store.descriptor.session
         && summary_matches(&store.descriptor, &header.summary)
         && header.summary.message_count == header.conversation.rows
         && header.revision == header.source.snapshot.revision.history_revision
@@ -373,8 +379,16 @@ fn checked_header_without_ledger(
 
 fn check_without_ledger(
     store: &RemoteSessionStore,
-    mut value: Value,
+    value: Value,
 ) -> Option<CheckedHeader<SessionId>> {
+    let header = decode_without_ledger(store, value)?;
+    (header.format == FORMAT).then_some(CheckedHeader(header))
+}
+
+fn decode_without_ledger(
+    store: &RemoteSessionStore,
+    mut value: Value,
+) -> Option<Header<SessionId>> {
     if let Some(Value::Array(rows)) = value
         .get_mut("usage")
         .and_then(|usage| usage.get_mut("requests"))
@@ -388,11 +402,11 @@ fn check_without_ledger(
         }
     }
     let header: Header = serde_json::from_value(value).ok()?;
-    if !matches(store, &header) {
+    if !matches_contents(store, &header) {
         return None;
     }
     let usage_id = header.usage.session_id;
-    Some(CheckedHeader(header.with_usage(usage_id)))
+    Some(header.with_usage(usage_id))
 }
 
 pub(super) fn header_for_append(store: &RemoteSessionStore) -> Option<Header<()>> {
@@ -817,7 +831,35 @@ pub(super) fn load_startup_view(
     (source.display_is_current(store)).then_some((source, view))
 }
 
-pub(super) fn read_saved_startup_view(
+/// HTTP can show the old display tail while rebuilding block metrics. Do
+/// not issue a cursor, promote the header, or reuse this view for appends.
+pub(super) fn read_startup_candidate(
+    store: &RemoteSessionStore,
+) -> Option<(RemoteCacheSource, StartupTail)> {
+    let header = decode_without_ledger(store, read_value(store, HEAD)?)?;
+    match header.format {
+        FORMAT => {
+            let (source, view) = read_saved_view(store, CheckedHeader(header))?;
+            Some((source, StartupTail::Current(view)))
+        }
+        3 => {
+            let section = header.transcript;
+            let tail = section.bounded_range(section.rows.saturating_sub(PAGE_ROWS)..section.rows);
+            let transcript = read_section(store, &section, tail.start, tail.end)?;
+            let preview = SessionReadView {
+                summary: header.summary,
+                revision: header.revision,
+                transcript,
+                cursor: None,
+                archived_rows: 0,
+            };
+            Some((header.source, StartupTail::Preview(preview)))
+        }
+        _ => None,
+    }
+}
+
+fn read_saved_startup_view(
     store: &RemoteSessionStore,
 ) -> Option<(RemoteCacheSource, SessionReadView)> {
     read_saved_view(store, checked_header_without_ledger(store, HEAD)?)

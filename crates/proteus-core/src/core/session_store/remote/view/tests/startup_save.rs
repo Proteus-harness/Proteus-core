@@ -127,3 +127,85 @@ fn stale_startup_with_a_missing_or_corrupt_named_tail_keeps_full_render() {
         assert!(view.cursor.is_none());
     }
 }
+
+#[test]
+fn resume_preview_reuses_only_matching_v3_rows_without_promoting_their_revision() {
+    use crate::core::{DisplayRestore, PreparedSession, RefreshedDisplay};
+    for (format, advanced, expected) in [(3, false, 50), (3, true, 0), (2, false, 0), (5, false, 0)]
+    {
+        let (backend, store) = Backend::store();
+        backend.append(60);
+        store.project_read_model(full).unwrap();
+        {
+            let mut state = backend.0.lock().unwrap();
+            state.display_tail = true;
+            let header = state.cache.get_mut("display-view-v2-head").unwrap();
+            header["format"] = json!(format);
+        }
+        if advanced {
+            backend.append(1);
+        }
+        // No previous-format cursor may be used for paging, execution or
+        // incremental extension, even when the journal tip still matches.
+        assert!(store.cached_startup_view().is_none());
+        assert!(cache::header_for_append(&store).is_none());
+        let reads = backend.0.lock().unwrap().record_reads;
+        let prepared = PreparedSession::from_store_for_http(store).unwrap();
+        let (store, view, restore) = prepared
+            .into_startup_view(
+                |_, _, _| panic!("startup must not wait for a journal replay"),
+                |tail| {
+                    assert!(tail.is_empty());
+                    vec![]
+                },
+            )
+            .unwrap();
+        assert_eq!(view.transcript.len(), expected);
+        if expected != 0 {
+            assert_eq!(view.transcript.first().unwrap().text, "message-0-10");
+            assert_eq!(view.transcript.last().unwrap().timestamp_ms, Some(1));
+            assert_eq!(view.summary.message_count, 60);
+            assert_eq!(view.revision, 1);
+        }
+        assert_eq!(backend.0.lock().unwrap().record_reads, reads);
+        assert!(view.cursor.is_none());
+        assert_eq!(view.archived_rows, 0);
+        assert!(matches!(
+            restore,
+            Some(DisplayRestore::RebuildPreview { .. })
+        ));
+        if expected == 0 {
+            continue;
+        }
+        // A real upgrade has no named revision under the new format yet.
+        backend
+            .0
+            .lock()
+            .unwrap()
+            .cache
+            .retain(|key, _| !key.starts_with("display-revision-"));
+        let refreshed = restore
+            .unwrap()
+            .reconcile(store.clone(), |_, _, _| {
+                panic!("the previous format cannot be extended")
+            })
+            .unwrap()
+            .unwrap();
+        let RefreshedDisplay::Project(read) = refreshed else {
+            panic!("the preview must be rebuilt")
+        };
+        let rebuilt = store.project_validated_view(read, true, full).unwrap();
+        let cursor = rebuilt.cursor.unwrap();
+        assert_eq!(cursor.before, 10);
+        let page = store
+            .saved_transcript_page(Some(cursor.before), Some(&cursor.revision))
+            .unwrap();
+        assert_eq!(page.messages.len(), 10);
+        assert_eq!(page.messages.last().unwrap().text, "message-0-9");
+        let prepared = PreparedSession::from_store_for_http(store).unwrap();
+        let (_, reopened, restore) = prepared.into_display_view(full).unwrap();
+        assert!(restore.is_none());
+        assert_eq!(reopened.cursor.unwrap().revision, cursor.revision);
+        assert_eq!(reopened.transcript[0].text, view.transcript[0].text);
+    }
+}

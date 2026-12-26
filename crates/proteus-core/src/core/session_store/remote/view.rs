@@ -62,6 +62,13 @@ pub(crate) struct SessionReadView {
     pub archived_rows: usize,
 }
 
+/// The previous display format has compatible rows, not a usable revision.
+/// Only an exact storage match can show those rows, and only provisionally.
+pub(super) enum StartupTail {
+    Current(SessionReadView),
+    Preview(SessionReadView),
+}
+
 impl SessionReadView {
     fn from_page(summary: AppSessionSummary, revision: u64, page: AppTranscriptPage) -> Self {
         Self {
@@ -434,8 +441,8 @@ impl RemoteSessionStore {
         cache::load_startup_view(self)
     }
 
-    pub(super) fn saved_startup_candidate(&self) -> Option<(RemoteCacheSource, SessionReadView)> {
-        cache::read_saved_startup_view(self)
+    pub(super) fn saved_startup_candidate(&self) -> Option<(RemoteCacheSource, StartupTail)> {
+        cache::read_startup_candidate(self)
     }
 
     pub(crate) async fn project_usage<T: Send + 'static>(

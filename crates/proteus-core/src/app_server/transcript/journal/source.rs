@@ -539,10 +539,42 @@ pub(crate) fn journal_transcript_preview(records: Vec<JournalRecord>) -> Vec<App
     // and visibility, then consume the payloads once on the final pass.
     let start = super::replay_start(&records, None);
     let mut replay = TranscriptReplay::new(&records, start);
-    for mut record in records.into_iter().skip(start) {
+    let mut checkpoint_prompts = 0;
+    for (index, mut record) in records.into_iter().enumerate().skip(start) {
         replay.render_final_record(&mut record, None);
+        // A bounded read stops at a full checkpoint. It contains model
+        // memory, not a transcript: previous replies can be absent, and the
+        // checkpoint clock says nothing about the age of retained prompts.
+        if index == 0
+            && let JournalEntry::HistoryMutated(change) = &record.entry
+            && change.previous_revision != 0
+            && change.mutation.is_full_history()
+            && !resets_transcript(change)
+        {
+            let rows = &mut replay.state.transcript.rows;
+            let notice = change
+                .compaction
+                .as_ref()
+                .is_some_and(|report| report.changed);
+            for row in rows.iter_mut().rev().skip(usize::from(notice)) {
+                row.timestamp_ms = None;
+                checkpoint_prompts += usize::from(row.role == "user");
+            }
+        }
     }
-    bounded(replay.finish())
+    // Keep deduplication and call bindings intact until replay ends. Late
+    // reasoning may move the last prompt, so locate it in the final rows.
+    let mut rows = replay.finish();
+    if checkpoint_prompts > 0
+        && let Some((first, _)) = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.role == "user")
+            .nth(checkpoint_prompts - 1)
+    {
+        rows.drain(..first);
+    }
+    bounded(rows)
 }
 
 #[cfg(test)]
@@ -647,6 +679,58 @@ mod tests {
         assert_eq!(rows[98].text, "109");
         assert_eq!(rows[99].text, "last");
         assert_eq!(rows[99].timestamp_ms, Some(42));
+    }
+
+    #[test]
+    fn resume_preview_does_not_replay_compacted_prompts_as_new_messages() {
+        // The tail reader stops at the last complete model checkpoint. After
+        // compaction it can hold old prompts but none of their replies.
+        let mut messages: Vec<_> = (0..270)
+            .map(|n| CanonicalMessage::text(MessageRole::User, n.to_string()))
+            .collect();
+        messages.push(CanonicalMessage::text(MessageRole::Assistant, "answer"));
+        let mut base = history(HistoryMutationKind::Checkpoint, messages);
+        base.session_seq = 500;
+        let JournalEntry::HistoryMutated(change) = &mut base.entry else {
+            unreachable!()
+        };
+        change.previous_revision = 400;
+        change.new_revision = 401;
+        let mut later = history(
+            HistoryMutationKind::Append,
+            vec![CanonicalMessage::text(MessageRole::User, "next")],
+        );
+        later.session_id = base.session_id;
+        later.session_seq = 501;
+        later.timestamp_ms = 99;
+        let rows = journal_transcript_preview(vec![base, later]);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].text, "269");
+        assert_eq!(rows[1].text, "answer");
+        assert_eq!(rows[2].text, "next");
+        assert_eq!(rows[0].timestamp_ms, None);
+        assert_eq!(rows[1].timestamp_ms, None);
+        assert_eq!(rows[2].timestamp_ms, Some(99));
+    }
+
+    #[test]
+    fn resume_preview_dates_the_compaction_notice_but_not_the_rehosted_prompt() {
+        let messages = ["old", "latest"].map(|m| CanonicalMessage::text(MessageRole::User, m));
+        let mut base = history(HistoryMutationKind::Replace, messages.into());
+        let JournalEntry::HistoryMutated(change) = &mut base.entry else {
+            unreachable!()
+        };
+        change.previous_revision = 1;
+        change.new_revision = 2;
+        let mut report = crate::domain::HistoryCompactionReport::unchanged(2, None);
+        report.changed = true;
+        change.compaction = Some(report);
+        let rows = journal_transcript_preview(vec![base]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].text, "latest");
+        assert_eq!(rows[0].timestamp_ms, None);
+        assert_eq!(rows[1].role, "system");
+        assert_eq!(rows[1].timestamp_ms, Some(42));
     }
 
     #[test]

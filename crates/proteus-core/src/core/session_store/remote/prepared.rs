@@ -13,7 +13,7 @@ use proteus_contracts::{
 use super::{
     RemoteSessionStore, StorageService, catalog,
     snapshot::{RemoteJournalSnapshot, RemoteValidatedRead},
-    view::{CompactTextRow, DisplayRows, RemoteCacheSource, SessionReadView},
+    view::{CompactTextRow, DisplayRows, RemoteCacheSource, SessionReadView, StartupTail},
 };
 
 pub(crate) struct PreparedSession {
@@ -26,6 +26,7 @@ enum PreparedHistory {
     Cached(RemoteCacheSource, SessionReadView),
     // The storage module checked the source after reading the saved page.
     Confirmed(SessionReadView),
+    Rebuilding(SessionReadView),
     Preview(
         Vec<JournalRecord>,
         Option<Box<(RemoteCacheSource, SessionReadView)>>,
@@ -137,8 +138,16 @@ impl PreparedSession {
             let (records, source_matches) = store
                 .read_display_tail(cached.as_ref().map(|(source, _)| source.snapshot.clone()))?;
             let history = match cached {
-                Some((_, view)) if source_matches => PreparedHistory::Confirmed(view),
-                candidate => PreparedHistory::Preview(records, candidate.map(Box::new)),
+                Some((_, StartupTail::Current(view))) if source_matches => {
+                    PreparedHistory::Confirmed(view)
+                }
+                Some((_, StartupTail::Preview(view))) if source_matches => {
+                    PreparedHistory::Rebuilding(view)
+                }
+                Some((source, StartupTail::Current(view))) => {
+                    PreparedHistory::Preview(records, Some(Box::new((source, view))))
+                }
+                _ => PreparedHistory::Preview(records, None),
             };
             return Ok(Self { store, history });
         }
@@ -169,9 +178,9 @@ impl PreparedSession {
     pub(crate) fn message_count(&self) -> usize {
         match &self.history {
             PreparedHistory::Validated(read) => read.history().len(),
-            PreparedHistory::Cached(_, view) | PreparedHistory::Confirmed(view) => {
-                view.summary.message_count
-            }
+            PreparedHistory::Cached(_, view)
+            | PreparedHistory::Confirmed(view)
+            | PreparedHistory::Rebuilding(view) => view.summary.message_count,
             PreparedHistory::Preview(records, _) => preview_history_hint(records).0,
         }
     }
@@ -226,6 +235,12 @@ impl PreparedSession {
             // The runtime still validates canonical history under its writer
             // lease before executing the next turn.
             PreparedHistory::Confirmed(view) => (view, None),
+            PreparedHistory::Rebuilding(view) => (
+                view,
+                Some(DisplayRestore::RebuildPreview {
+                    prefer_records: false,
+                }),
+            ),
             PreparedHistory::Cached(source, view) => {
                 (view, Some(DisplayRestore::CheckCached(source)))
             }
