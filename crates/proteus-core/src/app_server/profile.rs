@@ -43,7 +43,8 @@ impl AppServerHandle {
         };
         let scoped = super::session_model::stored(self, &config).await?;
         let invalidated = match &scoped {
-            super::session_model::Stored::Invalidated => true,
+            super::session_model::Stored::Invalidated
+            | super::session_model::Stored::Disabled(_) => true,
             super::session_model::Stored::Absent => match self.config_path.as_deref() {
                 Some(path) => super::session_selection::binding_changed(&previous, &config, path)?,
                 None => false,

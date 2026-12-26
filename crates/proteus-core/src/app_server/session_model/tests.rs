@@ -931,6 +931,87 @@ async fn resume_restores_scoped_model_while_catalog_is_unavailable() {
 }
 
 #[tokio::test]
+async fn disabled_connection_does_not_block_history_or_override_a_later_choice() {
+    use crate::domain::{BehaviorModeDefinition, new_thread_id};
+    use crate::model_standard::{CanonicalMessage, MessageRole};
+
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let path = root.path().join("agent.json");
+    let mut baseline = config();
+    baseline.modes.insert(
+        "quiet".into(),
+        BehaviorModeDefinition {
+            permission_mode: Some(PermissionMode::Plan),
+            ..Default::default()
+        },
+    );
+    let server = launch(baseline.clone(), root.path(), cwd.path()).await;
+    let scoped = ModelRef::new("second", "second-other");
+    select(&server, scoped.clone()).await.unwrap();
+    server.set_behavior_mode("quiet".into()).await.unwrap();
+    let dir = server.session_dir_path().unwrap();
+    let store = server.runtime.session_store().unwrap();
+    store
+        .append_history(
+            new_thread_id(),
+            None,
+            &[CanonicalMessage::text(MessageRole::User, "before disable")],
+        )
+        .await
+        .unwrap();
+    let saved = store.read_metadata_document(FILE).await.unwrap().unwrap();
+    server.shutdown().await;
+    drop(server);
+
+    let mut disabled = baseline.clone();
+    disabled.disabled_model_connections.insert("second".into());
+    let resumed = AgentAppServer::launch_resumed(
+        disabled.clone(),
+        cwd.path().into(),
+        Some(&path),
+        dir.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        resumed.transcript().await.unwrap()[0].text,
+        "before disable"
+    );
+    assert_eq!(resumed.permission_mode().await, PermissionMode::Plan);
+    assert_eq!(
+        resumed.runtime.model_ref().await,
+        Some(ModelRef::new("first", "first-default"))
+    );
+    assert!(matches!(
+        stored(&resumed, &disabled).await.unwrap(),
+        Stored::Disabled(_)
+    ));
+    assert!(select(&resumed, scoped).await.is_err());
+    let after = resumed
+        .runtime
+        .session_store()
+        .unwrap()
+        .read_metadata_document(FILE)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.etag, after.etag);
+    // An explicit new selection must win even if the old provider comes back.
+    resumed.set_model_name("first-other".into()).await.unwrap();
+    resumed.shutdown().await;
+    drop(resumed);
+    let reopened = AgentAppServer::launch_resumed(baseline, cwd.path().into(), Some(&path), dir)
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened.runtime.model_ref().await,
+        Some(ModelRef::new("first", "first-other"))
+    );
+    reopened.shutdown().await;
+}
+
+#[tokio::test]
 async fn cold_resume_falls_back_when_catalog_already_reports_scoped_model_missing() {
     cold_resume_after_catalog_removal(false).await;
 }

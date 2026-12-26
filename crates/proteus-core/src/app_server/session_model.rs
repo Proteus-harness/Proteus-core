@@ -32,6 +32,7 @@ fn legacy_interactive_selection() -> bool {
 pub(super) enum Stored {
     Absent,
     Invalidated,
+    Disabled(Configuration),
     Current(Configuration),
 }
 
@@ -73,7 +74,13 @@ pub(super) async fn stored(server: &AppServerHandle, baseline: &AppConfig) -> Re
     match selected {
         None => Ok(Stored::Absent),
         Some(selected) if selected.binding == binding(baseline, &selected.model)? => {
-            Ok(Stored::Current(selected))
+            // Disabling a connection preserves its export and therefore its
+            // binding. Keep the saved choice dormant, never bind that route.
+            if !has_route(baseline, &selected.model.provider) {
+                Ok(Stored::Disabled(selected))
+            } else {
+                Ok(Stored::Current(selected))
+            }
         }
         Some(_) => Ok(Stored::Invalidated),
     }
@@ -587,7 +594,9 @@ pub(super) async fn restore(
         return Ok(());
     };
     let baseline = server.authored_profile().await;
-    if selected.binding != binding(&baseline, &selected.model)? {
+    if selected.binding != binding(&baseline, &selected.model)?
+        || !has_route(&baseline, &selected.model.provider)
+    {
         return Ok(());
     }
     let model = &selected.model;
@@ -649,7 +658,11 @@ pub(super) async fn persist_if_scoped(
     remember_effort: bool,
 ) -> Result<bool> {
     let baseline = server.authored_profile().await;
-    if let Stored::Current(previous) = stored(server, &baseline).await? {
+    // An explicit edit of the fallback must supersede a dormant selection,
+    // not leave it in a second file to shadow the edit on the next resume.
+    if let Stored::Current(previous) | Stored::Disabled(previous) =
+        stored(server, &baseline).await?
+    {
         persist_choice(
             server,
             &baseline,
