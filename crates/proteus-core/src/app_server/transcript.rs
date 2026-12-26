@@ -8,6 +8,7 @@ use crate::{
 };
 
 mod journal;
+pub(in crate::app_server) use journal::live_block_metrics;
 mod rows;
 use rows::TranscriptRows;
 

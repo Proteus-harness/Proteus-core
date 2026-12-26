@@ -66,6 +66,8 @@ fn model_request_entry(
 pub struct SessionExecutionRecorder {
     store: SessionStore,
     attribution: ExecutionAttribution,
+    pub(crate) live_usage:
+        Option<std::sync::Arc<std::sync::Mutex<proteus_session_semantics::UsageProjection>>>,
 }
 
 impl SessionExecutionRecorder {
@@ -77,13 +79,18 @@ impl SessionExecutionRecorder {
     ) -> Self {
         let attribution =
             ExecutionAttribution::for_turn(execution_id, store.session_id(), thread_id, turn_id);
-        Self { store, attribution }
+        Self {
+            store,
+            attribution,
+            live_usage: None,
+        }
     }
 
     pub fn detached(store: SessionStore, execution_id: ExecutionId) -> Self {
         Self {
             store,
             attribution: ExecutionAttribution::detached(execution_id),
+            live_usage: None,
         }
     }
 
@@ -97,12 +104,21 @@ impl SessionExecutionRecorder {
             .append_execution_journal_entry(self.attribution, entry)
     }
 
+    // Project only acknowledged model facts, never prompt or response bodies.
+    async fn append_model(&self, entry: JournalEntry) -> Result<()> {
+        let record = self.append(entry).await?;
+        if let Some(usage) = &self.live_usage {
+            usage.lock().expect("live usage").apply(&record);
+        }
+        Ok(())
+    }
+
     fn record_model_outcome(
         &self,
         exchange_id: ExchangeId,
         outcome: ModelResponseOutcome,
-    ) -> impl Future<Output = Result<super::JournalRecord>> {
-        self.append(JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
+    ) -> impl Future<Output = Result<()>> {
+        self.append_model(JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
             exchange_id,
             outcome,
         }))
@@ -169,7 +185,7 @@ impl ExecutionRecorder for SessionExecutionRecorder {
             .storage_service()
             .supports_model_request_summary()
             && !std::env::var_os("PROTEUS_MODEL_REQUEST_TRACE").is_some_and(|mode| mode == "full");
-        self.append(model_request_entry(
+        self.append_model(model_request_entry(
             exchange_id,
             origin,
             owner,
@@ -177,7 +193,6 @@ impl ExecutionRecorder for SessionExecutionRecorder {
             summarize,
         )?)
         .await
-        .map(drop)
     }
 
     async fn model_stream_event_recorded(
@@ -210,7 +225,6 @@ impl ExecutionRecorder for SessionExecutionRecorder {
             },
         )
         .await
-        .map(drop)
     }
 
     async fn model_error_recorded(
@@ -225,7 +239,6 @@ impl ExecutionRecorder for SessionExecutionRecorder {
             },
         )
         .await
-        .map(drop)
     }
 }
 

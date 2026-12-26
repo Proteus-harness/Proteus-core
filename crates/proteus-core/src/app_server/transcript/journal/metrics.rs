@@ -121,20 +121,21 @@ impl<'a> TurnUsage<'a> {
         {
             self.turns.entry(turn).or_default().add(request);
         }
-        // Steering can commit its user row *after* the already-rendered
-        // model answer. Deduplication emits no second copy of the answer.
-        if let Some(active) = self.turns.get_mut(&turn)
-            && let Some(added) = rows.get(before..)
-            && let Some(index) = added.iter().rposition(|row| row.role != "user")
-        {
-            active.row = Some(before + index);
+        // Only newly visible users close a block: a checkpoint can repeat
+        // the prompt or commit steering after an already rendered response.
+        if let Some(active) = self.turns.get_mut(&turn) {
+            for index in before..rows.len() {
+                if rows[index].role == "user" {
+                    active.finish_block(rows);
+                } else {
+                    active.row = Some(index);
+                }
+            }
         }
         if matches!(entry, JournalEntry::TurnSettled(_))
-            && let Some(done) = self.turns.remove(&turn)
+            && let Some(mut done) = self.turns.remove(&turn)
         {
-            if let Some(row) = done.row.and_then(|i| rows.get_mut(i)) {
-                row.turn_metrics = done.metrics;
-            }
+            done.finish_block(rows);
             let capacity = self.turns.capacity();
             let remaining = self.turns.len();
             // Reclaim a drained burst without rehashing at every settlement.
@@ -146,6 +147,12 @@ impl<'a> TurnUsage<'a> {
 }
 
 impl Turn {
+    fn finish_block(&mut self, rows: &mut [AppTranscriptMessage]) {
+        if let Some(row) = self.row.take().and_then(|i| rows.get_mut(i)) {
+            row.turn_metrics = self.metrics.take();
+        }
+    }
+
     fn add(&mut self, request: &ModelRequestUsage) {
         let metrics = self.metrics.get_or_insert_with(|| {
             Box::new(AppTurnMetrics {
@@ -179,6 +186,26 @@ impl Turn {
             .elapsed_ms
             .and_then(|ms| ms.checked_add(elapsed? as u64));
     }
+}
+
+// A live boundary uses the same acknowledged request facts and the same
+// independent missing-data rules as journal replay.
+pub(in crate::app_server) fn live_block_metrics(
+    requests: &[ModelRequestUsage],
+    turn: TurnId,
+    counted: &mut std::collections::HashSet<ExchangeId>,
+) -> Option<Box<AppTurnMetrics>> {
+    let mut block = Turn::default();
+    for request in requests {
+        if request.turn_id == Some(turn)
+            && request.origin == ModelCallOrigin::Direct
+            && request.status == ModelUsageStatus::Completed
+            && counted.insert(request.exchange_id)
+        {
+            block.add(request);
+        }
+    }
+    block.metrics
 }
 
 #[test]

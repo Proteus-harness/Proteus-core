@@ -19,6 +19,7 @@ pub(crate) use append::{
 mod timestamps;
 use timestamps::TranscriptTimestamps;
 mod metrics;
+pub(in crate::app_server) use metrics::live_block_metrics;
 
 use crate::{
     core::{

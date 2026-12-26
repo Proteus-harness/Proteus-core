@@ -24,8 +24,8 @@ use super::*;
 use crate::core::session_store::remote::snapshot::RemoteJournalCursor;
 pub(super) use proteus_session_semantics::session_preview::canonical as session_preview;
 
-// Rebuild older projections so completed turns display model usage from the journal.
-const FORMAT: u32 = 3;
+// Rebuild older projections to split journal usage at steering boundaries.
+const FORMAT: u32 = 4;
 pub(super) const PAGE_ROWS: usize = 50;
 const HEAD: &str = "display-view-v2-head";
 const PREFIX: &str = "display-view-v2-prefix";

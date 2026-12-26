@@ -203,6 +203,10 @@ struct SessionState {
     // The writer's immutable display boundary before the first admitted turn.
     initial_display: std::sync::OnceLock<Option<String>>,
     steering: Arc<SessionSteering>,
+    // The root execution recorder owns these facts only while the turn runs.
+    live_usage: std::sync::Mutex<
+        std::sync::Weak<std::sync::Mutex<proteus_session_semantics::UsageProjection>>,
+    >,
     visibility: super::projection::Visibility,
 }
 
@@ -236,6 +240,7 @@ impl SessionState {
             deferred_resume_validation: Default::default(),
             initial_display: Default::default(),
             steering: Arc::new(SessionSteering::default()),
+            live_usage: Default::default(),
             visibility: Default::default(),
         }
     }

@@ -74,6 +74,7 @@ impl StreamingRows {
 #[derive(Default)]
 pub(super) struct TurnProgress {
     messages: Vec<AppTranscriptMessage>,
+    measured: std::collections::HashSet<crate::domain::ExchangeId>,
     text_slots: Option<text::TextSlots>,
     root_tool_rows: Option<HashMap<String, usize>>,
     streaming_rows: StreamingRows,
@@ -351,7 +352,17 @@ impl TurnProgress {
         messages
     }
 
+    pub(super) fn close_steering_block(&mut self, requests: &[crate::domain::ModelRequestUsage]) {
+        if let Some(turn) = self.turn_id
+            && let Some(last) = self.messages.last_mut().filter(|row| row.role != "user")
+        {
+            last.turn_metrics =
+                super::transcript::live_block_metrics(requests, turn, &mut self.measured);
+        }
+    }
+
     fn clear_turn_rows(&mut self) {
+        self.measured = Default::default();
         self.messages.clear();
         self.text_slots = None;
         self.root_tool_rows = None;

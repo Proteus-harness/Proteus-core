@@ -58,6 +58,16 @@ impl ExecutionAdmissionSnapshot {
 pub(super) type ExecutionAdmission = AdmittedExecution<ExecutionAdmissionSnapshot>;
 
 impl AgentRuntime {
+    pub(crate) fn live_turn_usage(
+        &self,
+    ) -> Option<Arc<std::sync::Mutex<proteus_session_semantics::UsageProjection>>> {
+        self.session
+            .live_usage
+            .lock()
+            .expect("live usage owner")
+            .upgrade()
+    }
+
     /// Runs one configured tool as a top-level logical execution without
     /// creating chat/session lifecycle state.
     ///
@@ -127,7 +137,14 @@ impl SessionState {
         };
         let id = scope.execution_id;
         Arc::new(match turn_id {
-            Some(turn_id) => SessionExecutionRecorder::for_turn(store, id, self.thread_id, turn_id),
+            Some(turn_id) => {
+                let mut recorder =
+                    SessionExecutionRecorder::for_turn(store, id, self.thread_id, turn_id);
+                let usage = Arc::default();
+                *self.live_usage.lock().expect("live usage owner") = Arc::downgrade(&usage);
+                recorder.live_usage = Some(usage);
+                recorder
+            }
             None => SessionExecutionRecorder::detached(store, id),
         })
     }

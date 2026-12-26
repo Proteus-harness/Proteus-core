@@ -38,7 +38,7 @@ pub struct AppTranscriptBase {
     pub common_prefix: usize,
 }
 
-/// Direct, completed model calls of a settled root turn. Counters are
+/// Direct, completed model calls in one root response block. Counters are
 /// independent: absent provider data is not zero, and missing timestamps
 /// suppress the rate but not the reported output count.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -69,7 +69,7 @@ pub struct AppTranscriptMessage {
     /// Текст ещё стримится: сообщение — живой прогресс незавершённого хода
     /// (см. turn_progress), клиент продолжает дописывать в него дельты.
     pub streaming: bool,
-    /// Present on the last display row of a settled turn only.
+    /// On the last non-user row before steering or root turn settlement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_metrics: Option<Box<AppTurnMetrics>>,
 }

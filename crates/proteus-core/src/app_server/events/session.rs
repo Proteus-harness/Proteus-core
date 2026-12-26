@@ -209,7 +209,25 @@ impl SessionView {
     pub fn apply(&mut self, event: &AppServerEvent) {
         self.seq = self.seq.checked_add(1).expect("session sequence");
         match event {
-            AppServerEvent::Runtime { envelope } => self.progress.apply(envelope),
+            AppServerEvent::Runtime { envelope } => {
+                if matches!(
+                    envelope.event,
+                    crate::domain::Event::SteeringDelivered {
+                        kind: crate::domain::SteeringDeliveryKind::Steering,
+                        ..
+                    }
+                ) && self.progress.turn_identity()
+                    == envelope.turn_id.map(|turn| (envelope.thread_id, turn))
+                    && let Some(usage) = self
+                        .runtime
+                        .upgrade()
+                        .and_then(|runtime| runtime.live_turn_usage())
+                {
+                    self.progress
+                        .close_steering_block(usage.lock().expect("live usage").requests());
+                }
+                self.progress.apply(envelope);
+            }
             AppServerEvent::UserMessageSubmitted { text, images } => {
                 self.progress.submit_input(text.clone(), images.clone())
             }
@@ -612,6 +630,13 @@ impl EventSink for RuntimeEventSink {
                 None => None,
             };
             let followup = history.is_some();
+            let steering = matches!(
+                envelope.event,
+                crate::domain::Event::SteeringDelivered {
+                    kind: crate::domain::SteeringDeliveryKind::Steering,
+                    ..
+                }
+            );
             let delivered = events.send_with_history(
                 AppServerEvent::Runtime {
                     envelope: Box::new(envelope),
@@ -621,7 +646,7 @@ impl EventSink for RuntimeEventSink {
             // TurnStarted replaces progress, but it carries no committed
             // rows. Give already connected readers the same timestamps and
             // model totals as a fresh subscriber before the next delta.
-            if followup && delivered.is_ok() {
+            if (followup || steering) && delivered.is_ok() {
                 events.publish_snapshot()?;
             }
             if child_bound {

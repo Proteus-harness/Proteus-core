@@ -358,3 +358,155 @@ fn cache_totals_are_weighted_by_actual_input_and_do_not_require_a_clock() {
         );
     }
 }
+
+#[test]
+fn steering_closes_only_the_completed_block_before_settlement() {
+    let mut fixture = JournalFixture::new();
+    fixture.open(1, "initial");
+    let model = ModelRef::new("fixture", "first");
+    let next = ModelRef::new("fixture", "next");
+    for (start, tokens) in [(10, 7), (60, 3)] {
+        let response = fixture.exchange(
+            fixture.root,
+            ModelCallOrigin::Direct,
+            &model,
+            (start, start + 30),
+            Some(tokens),
+            "working",
+        );
+        fixture.append(start + 31, response);
+    }
+    for prompt in ["steering", "also"] {
+        fixture.append(100, CanonicalMessage::text(MessageRole::User, prompt));
+    }
+    let response = fixture.exchange(
+        fixture.root,
+        ModelCallOrigin::Direct,
+        &next,
+        (200, 270),
+        Some(5),
+        "answer",
+    );
+    fixture.append(280, response);
+    let before = fixture.render(true);
+    let measured = |rows: &[AppTranscriptMessage]| {
+        rows.iter()
+            .enumerate()
+            .filter_map(|(i, row)| row.turn_metrics.as_deref().cloned().map(|m| (i, m)))
+            .collect::<Vec<_>>()
+    };
+    let first = AppTurnMetrics {
+        models: vec![model],
+        input_tokens: Some(200),
+        cached_input_tokens: None,
+        output_tokens: Some(10),
+        elapsed_ms: Some(60),
+    };
+    assert_eq!(measured(&before), [(2, first.clone())]);
+    fixture.settle(300);
+    assert_eq!(
+        measured(&fixture.render(true)),
+        [
+            (2, first),
+            (
+                5,
+                AppTurnMetrics {
+                    models: vec![next],
+                    input_tokens: Some(100),
+                    cached_input_tokens: None,
+                    output_tokens: Some(5),
+                    elapsed_ms: Some(70),
+                }
+            )
+        ]
+    );
+}
+
+#[test]
+fn tool_before_steering_gets_the_same_usage_in_live_and_replayed_blocks() {
+    use crate::domain::{Event, EventContext, EventEnvelope, SteeringDeliveryKind};
+    let mut fixture = JournalFixture::new();
+    fixture.open(1, "prompt");
+    let mut progress = crate::app_server::TurnProgress::default();
+    let (session_id, thread_id, turn_id) = (fixture.session, fixture.root, fixture.turn);
+    let event = |e| {
+        EventEnvelope::new(
+            EventContext::new(session_id, thread_id, Some(turn_id)),
+            1,
+            e,
+        )
+    };
+    progress.submit_input("prompt".into(), vec![]);
+    progress.apply(&event(Event::TurnStarted {
+        session_id,
+        thread_id,
+        turn_id,
+    }));
+    let model = ModelRef::new("fixture", "live");
+    let mut usage = UsageProjection::default();
+    let mut applied = 0;
+    for (at, id, tokens) in [(10, "one", Some(12)), (100, "two", None)] {
+        let answer = fixture.exchange(
+            thread_id,
+            ModelCallOrigin::Direct,
+            &model,
+            (at, at + 20),
+            tokens,
+            "checking",
+        );
+        progress.apply(&event(Event::AssistantMessageCompleted {
+            message_id: answer.id,
+            phase: None,
+            text: "checking".into(),
+        }));
+        fixture.append(at + 21, answer);
+        let call = ToolCall::new(id, "read", json!({}));
+        fixture.push(
+            thread_id,
+            at + 22,
+            JournalEntry::ToolCallRecorded(ToolCallRecorded {
+                call: call.clone(),
+                phase: ToolCallRecordPhase::Requested {
+                    owner: OperationOwner::Workflow,
+                },
+            }),
+        );
+        progress.apply(&event(Event::ToolCallRequested {
+            call,
+            parent_call_id: None,
+        }));
+        for record in &fixture.records[applied..] {
+            usage.apply(record);
+        }
+        applied = fixture.records.len();
+        let user = CanonicalMessage::text(MessageRole::User, "steer");
+        progress.close_steering_block(usage.requests());
+        progress.apply(&event(Event::SteeringDelivered {
+            message_id: user.id,
+            text: "steer".into(),
+            images: vec![],
+            kind: SteeringDeliveryKind::Steering,
+            queued_count: 0,
+        }));
+        fixture.append(at + 25, user);
+    }
+    let live = progress.snapshot();
+    let history = fixture.render(false);
+    for rows in [&live, &history] {
+        let measured: Vec<_> = rows
+            .iter()
+            .filter_map(|row| {
+                let m = row.turn_metrics.as_ref()?;
+                Some((
+                    row.tool.as_ref().unwrap().call_id.as_str(),
+                    m.output_tokens,
+                    m.elapsed_ms,
+                ))
+            })
+            .collect();
+        assert_eq!(
+            measured,
+            [("one", Some(12), Some(20)), ("two", None, Some(20))]
+        );
+    }
+}
