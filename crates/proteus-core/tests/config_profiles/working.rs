@@ -260,6 +260,8 @@ async fn default_uses_bash_and_request_only_working_memory_with_read_only_recall
     let prompt = profile.instructions[0].text.as_deref().unwrap();
     assert!(prompt.contains("$PROTEUS_MEMORY") && prompt.contains("$PROTEUS_ARCHIVES"));
     assert!(prompt.contains("Do not poll") && !prompt.contains("meter.json"));
+    assert!(prompt.contains("milestone or budget reminder"));
+    assert!(prompt.contains("$PROTEUS_CONTEXT/index.jsonl") && prompt.contains("one batch"));
     let role = profile
         .agent_control
         .roles
