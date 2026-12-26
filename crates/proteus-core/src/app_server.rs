@@ -898,8 +898,9 @@ impl AgentAppServer {
         crate::memory_diagnostics::point("startup.runtime.built", &[]);
         let inherited_model =
             session_selection::restore(&runtime, &config, config_path, selection_is_new).await?;
-        let events = match child.and_then(|child| child.peer_output) {
-            Some(output) => AppEventPublisher::for_process_peer(output),
+        let (events, refresh) = match child.and_then(|child| child.peer_output) {
+            // Process peers only forward events. They have no display history to refresh.
+            Some(output) => (AppEventPublisher::for_process_peer(output), None),
             None => {
                 let events = AppEventPublisher::new(
                     1024,
@@ -912,7 +913,12 @@ impl AgentAppServer {
                     None => completed_transcript(runtime.clone()).await?,
                 };
                 events.attach_runtime(&runtime, transcript);
-                events
+                let refresh = display_restore.and_then(|restore| {
+                    events
+                        .completed_history_identity()
+                        .map(|baseline| (restore, baseline))
+                });
+                (events, refresh)
             }
         };
         let pending_approvals = Arc::new(Mutex::new(HashMap::new()));
@@ -931,7 +937,6 @@ impl AgentAppServer {
             approval_timeout,
         );
 
-        let refresh = display_restore.zip(events.completed_history_identity());
         let display_refresh = refresh
             .as_ref()
             .map(|_| tokio::sync::watch::channel(None).0);

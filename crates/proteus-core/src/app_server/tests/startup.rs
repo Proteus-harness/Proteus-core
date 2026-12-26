@@ -4,6 +4,38 @@ use std::collections::BTreeMap;
 use super::*;
 
 #[tokio::test]
+async fn process_peer_starts_on_its_writer_without_a_display_projection() {
+    let workspace = tempfile::tempdir().unwrap();
+    let (writer, mut output) = mpsc::channel(8);
+    let child = StdioChild {
+        parent: new_session_id(),
+        peer_output: Some(&writer),
+    };
+    let server = AgentAppServer::launch_fresh(
+        AppConfig {
+            active_provider: None,
+            ..AppConfig::default()
+        }
+        .into(),
+        workspace.path().into(),
+        None,
+        Some(&child),
+    )
+    .await
+    .unwrap();
+    assert!(!server.events.projects_transcript());
+    assert!(server.display_refresh.is_none());
+    server.start_session().await.unwrap();
+    let stdio::WriterOutput::Owned(StdioOutput::Event { event }) = output.try_recv().unwrap()
+    else {
+        panic!("expected the peer startup event");
+    };
+    assert!(matches!(*event, AppServerEvent::Runtime { envelope }
+        if matches!(envelope.event, Event::SessionStarted { session_id, .. } if session_id == server.session_id())));
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn baseline_profile_is_shared_with_the_runtime_across_publication() {
     let workspace = tempfile::tempdir().unwrap();
     let config = AppConfig {
