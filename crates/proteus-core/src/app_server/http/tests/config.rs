@@ -477,3 +477,93 @@ async fn component_switch_removes_inventory_and_execution_without_erasing_select
         server.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn model_connection_switch_preserves_presets_and_sibling_exports() {
+    for format in ["toml", "json"] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(format!("config.{format}"));
+        let mut config = crate::test_model::config();
+        config.components.insert(
+            "test-model".into(),
+            serde_json::from_value(json!({
+                "command":crate::test_model::reference_module(),
+                "exports":{"model":{"fake":{},"other":{}}}
+            }))
+            .unwrap(),
+        );
+        let settings = json!({"implementation":"fake","stream_delay_ms":3});
+        config
+            .module_config
+            .get_mut("model")
+            .unwrap()
+            .insert("other".into(), settings.clone());
+        config.providers.insert(
+            "backup".into(),
+            crate::core::ProviderProfileConfig {
+                provider: "other".into(),
+                model: "test-2".into(),
+                ..Default::default()
+            },
+        );
+        let source = if format == "toml" {
+            toml::to_string(&config).unwrap()
+        } else {
+            serde_json::to_string(&config).unwrap()
+        };
+        std::fs::write(&path, &source).unwrap();
+        let server = AgentAppServer::launch(config, root.path().into(), Some(&path))
+            .await
+            .unwrap();
+        let (shutdown, _) = broadcast::channel(1);
+        let state = HttpAppState::new(server.clone(), shutdown, test_security()).await;
+        let url = session_uri("/config/model-connections", &server);
+        for id in ["fake", "unknown", "backup"] {
+            let response = route_request(
+                state.clone(),
+                authed_json_request(&url, json!({"id":id,"enabled":false})),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        }
+        for enabled in [false, true] {
+            let response = route_request(
+                state.clone(),
+                authed_json_request(&url, json!({"id":"other","enabled":enabled})),
+            )
+            .await
+            .unwrap();
+            let status = response.status();
+            let bytes = response_bytes(response).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+            let builder: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(builder["models"]["backup"]["provider"], "other");
+            let ids = builder["model_modules"].as_array().unwrap();
+            assert!(ids.iter().any(|m| m["id"] == "fake"));
+            assert_eq!(ids.iter().any(|m| m["id"] == "other"), enabled);
+            let get = route_request(state.clone(), authed_get_request(&url))
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&response_bytes(get).await).unwrap(),
+                json!({"fake":true,"other":enabled})
+            );
+            let cold = crate::core::AppConfig::load(Some(&path)).await.unwrap();
+            assert_eq!(cold.model_enabled("other"), enabled);
+            assert_eq!(cold.module_config["model"]["other"], settings);
+            assert_eq!(cold.providers["backup"].model, "test-2");
+            let groups =
+                crate::app_server::model_selection::configured_inactive_model_groups(&cold, None);
+            assert_eq!(groups.contains_key("other"), enabled);
+            assert!(groups.contains_key("fake"));
+        }
+        server.shutdown().await;
+    }
+}

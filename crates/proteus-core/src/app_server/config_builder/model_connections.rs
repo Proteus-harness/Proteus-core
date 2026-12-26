@@ -44,6 +44,7 @@ pub(super) fn remove(
         if let Some(settings) = config.module_config.get_mut("model") {
             settings.remove(id);
         }
+        config.disabled_model_connections.remove(id);
         touched.insert(owner);
     }
     Ok(touched)

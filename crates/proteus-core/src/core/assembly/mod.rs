@@ -357,9 +357,7 @@ fn build_components(
     slots: &mut [AssemblySlotPlan],
 ) -> Result<Vec<AssemblyComponentPlan>> {
     config
-        .components
-        .iter()
-        .filter(|(id, _)| config.component_enabled(id))
+        .enabled_components()
         .map(|(component_id, component)| {
             // Catalog launchers retain BTreeMap component order. A caller
             // may supply a different catalog for a declaration-only plan.
@@ -367,8 +365,8 @@ fn build_components(
                 .components
                 .binary_search_by(|launcher| launcher.component_id().cmp(component_id))
                 .ok()
-                .and_then(|index| catalog.components[index].binding_for(component))
-                .or_else(|| catalog.unary.binding_for(component_id, component));
+                .and_then(|index| catalog.components[index].binding_for(&component))
+                .or_else(|| catalog.unary.binding_for(component_id, &component));
             let mut project = |slot: &str, module_id: &str, authority: ProcessContractAuthority| {
                 let use_state = if active_modules
                     .get(slot)

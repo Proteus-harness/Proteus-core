@@ -6,7 +6,7 @@ mod models;
 mod persistence;
 mod plugins;
 mod switches;
-pub(super) use switches::ComponentSwitch;
+pub(super) use switches::Switch;
 #[cfg(test)]
 mod tests;
 mod toml_fields;
@@ -163,7 +163,7 @@ impl AppServerHandle {
     async fn set_config_builder_owned<T>(
         &self,
         request: proteus_contracts::app_protocol::http::SetConfigBuilderRequest,
-        switch: Option<ComponentSwitch>,
+        switch: Option<Switch>,
         projected: impl Future<Output = T>,
     ) -> Result<T> {
         let model_delta = persistence::model_settings_delta(&request);

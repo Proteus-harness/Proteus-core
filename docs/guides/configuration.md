@@ -424,6 +424,14 @@ Reference-модуль экспортирует следующие model impleme
 - `openai_codex` (ChatGPT subscription OAuth);
 - `anthropic`.
 
+Верхнеуровневый список `disabled_model_connections = ["backup"]` отключает
+экспорты `model` по ID подключения, а не по имени пресета. Модели не попадают
+в каталог, но параметры подключения и пресеты сохраняются. Сначала смените
+модель чата, основную модель или модель роли, если они используют это подключение.
+В API `GET /config/model-connections` возвращает карту `id → enabled`,
+`POST` с `{"id":"backup","enabled":false}` применяет изменение и возвращает
+снимок настроек. Оба запроса адресуются сессии так же, как `/config/components`.
+
 `providers.<name>.provider` — exact id model-export, не встроенный provider enum.
 Reference `model-pack` требует `module_config.model.<id>.implementation`
 (`fake`, `openai`, `openai_compatible`, `openai_codex`, `anthropic`). Id export произвольный:

@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
@@ -86,6 +89,9 @@ pub struct AppConfig {
     pub components: BTreeMap<String, crate::process_adapters::ProcessComponentConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_components: Vec<DisabledComponent>,
+    /// Model export IDs, not preset aliases or entire process owners.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub disabled_model_connections: BTreeSet<String>,
     #[serde(default)]
     pub tools: ToolsConfig,
     #[serde(default)]
@@ -122,6 +128,7 @@ impl Default for AppConfig {
             module_config: BTreeMap::new(),
             components: BTreeMap::new(),
             disabled_components: Vec::new(),
+            disabled_model_connections: BTreeSet::new(),
             tools: ToolsConfig::default(),
             addons: crate::domain::AddonConfig::default(),
             agent_control: AgentControlConfig::default(),
@@ -316,12 +323,21 @@ impl AppConfig {
 
     /// Connections are declared by model exports. A new connection can have
     /// a discoverable catalog before the user creates its first named model.
-    pub(crate) fn model_connections(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn declared_model_connections(&self) -> impl Iterator<Item = &str> {
         self.components
             .iter()
             .filter(|(id, _)| self.component_enabled(id))
             .flat_map(|(_, component)| component.exports())
             .filter_map(|(slot, id, _)| (slot == "model").then_some(id))
+    }
+
+    pub(crate) fn model_connections(&self) -> impl Iterator<Item = &str> {
+        self.declared_model_connections()
+            .filter(|id| self.model_enabled(id))
+    }
+
+    pub(crate) fn model_enabled(&self, id: &str) -> bool {
+        !self.disabled_model_connections.contains(id)
     }
 
     /// Execution inputs shared by the two independent model preference bindings.

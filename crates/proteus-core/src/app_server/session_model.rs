@@ -188,7 +188,7 @@ async fn prepare_with_admission(
             profile.provider == selected.model.provider && profile.model == selected.model.model
         });
     ensure!(
-        exact.is_some() || has_route(baseline, &selected.model.provider),
+        has_route(baseline, &selected.model.provider),
         "selected model provider is not configured for this agent"
     );
     // Rebind the owned overlay, not a second copy of it. Admission still
@@ -231,8 +231,9 @@ async fn prepare_with_admission(
 }
 
 fn has_route(config: &AppConfig, provider: &str) -> bool {
-    config.providers.values().any(|p| p.provider == provider)
-        || config.model_connections().any(|id| id == provider)
+    config.model_enabled(provider)
+        && (config.providers.values().any(|p| p.provider == provider)
+            || config.model_connections().any(|id| id == provider))
 }
 
 async fn validate(

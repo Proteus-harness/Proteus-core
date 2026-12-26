@@ -9,7 +9,21 @@ pub(in crate::app_server) struct ComponentSwitch {
     enabled: bool,
 }
 
+pub(in crate::app_server) enum Switch {
+    Component(ComponentSwitch),
+    Model(ComponentSwitch),
+}
+
 impl AppServerHandle {
+    pub(in crate::app_server) async fn model_switches(&self) -> BTreeMap<String, bool> {
+        let runtime = self.runtime.snapshot().await;
+        let config = runtime.assembly_plan.authored_config();
+        config
+            .declared_model_connections()
+            .map(|id| (id.to_owned(), config.model_enabled(id)))
+            .collect()
+    }
+
     pub(in crate::app_server) async fn component_switches(&self) -> BTreeMap<String, bool> {
         let runtime = self.runtime.snapshot().await;
         let config = runtime.assembly_plan.authored_config();
@@ -21,9 +35,9 @@ impl AppServerHandle {
             .collect()
     }
 
-    pub(in crate::app_server) async fn set_component_switch(
+    pub(in crate::app_server) async fn set_switch(
         &self,
-        change: ComponentSwitch,
+        change: Switch,
     ) -> Result<ConfigBuilderSnapshot> {
         let server = self.clone();
         tokio::spawn(async move {
@@ -39,12 +53,31 @@ impl AppServerHandle {
         .context("component switch task failed")?
     }
 
-    pub(super) async fn apply_switch(
-        &self,
-        config: &mut AppConfig,
-        change: ComponentSwitch,
-    ) -> Result<()> {
-        let ComponentSwitch { id, enabled } = change;
+    pub(super) async fn apply_switch(&self, config: &mut AppConfig, change: Switch) -> Result<()> {
+        let ComponentSwitch { id, enabled } = match change {
+            Switch::Model(ComponentSwitch { id, enabled }) => {
+                anyhow::ensure!(
+                    config
+                        .declared_model_connections()
+                        .any(|provider| provider == id),
+                    "unknown model connection: {id}"
+                );
+                if enabled {
+                    config.disabled_model_connections.remove(&id);
+                } else {
+                    anyhow::ensure!(
+                        self.runtime
+                            .model_ref()
+                            .await
+                            .is_none_or(|m| m.provider != id),
+                        "Подключение «{id}» используется в этом чате. Сначала смените модель чата."
+                    );
+                    config.disabled_model_connections.insert(id);
+                }
+                return Ok(());
+            }
+            Switch::Component(component) => component,
+        };
         anyhow::ensure!(
             config.switchable_component(&id),
             "unknown or required component: {id}"

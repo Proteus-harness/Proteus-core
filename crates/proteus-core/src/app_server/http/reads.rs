@@ -54,6 +54,10 @@ async fn read(
             json_response(StatusCode::OK, &super::terminals::read(state, query).await?)
         }
         "/health" => super::responses::health_response(),
+        "/config/model-connections" => {
+            let server = server_for_query(state, query).await?;
+            json_response(StatusCode::OK, &server.model_switches().await)
+        }
         "/config/components" => {
             let server = server_for_query(state, query).await?;
             json_response(StatusCode::OK, &server.component_switches().await)

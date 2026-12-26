@@ -514,12 +514,17 @@ where
                 Err(error) => error_response(StatusCode::BAD_REQUEST, &format!("{error:#}")),
             }
         }
-        (Method::POST, "/config/components") => {
+        (Method::POST, "/config/components" | "/config/model-connections") => {
             let result = async {
                 let server = sessions::server_for_query(&state, query.as_deref()).await?;
-                let command =
-                    read_json::<super::config_builder::ComponentSwitch, _>(request).await?;
-                server.set_component_switch(command).await
+                use super::config_builder::Switch;
+                let command = read_json(request).await?;
+                let switch = if path == "/config/model-connections" {
+                    Switch::Model(command)
+                } else {
+                    Switch::Component(command)
+                };
+                server.set_switch(switch).await
             }
             .await;
             match result {

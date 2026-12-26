@@ -257,6 +257,18 @@ fn project_toml_fields(
         .parse::<toml_edit::DocumentMut>()?;
         doc["disabled_components"] = value["disabled_components"].clone();
     }
+    if baseline
+        .as_ref()
+        .is_some_and(|old| old.disabled_model_connections != config.disabled_model_connections)
+    {
+        doc["disabled_model_connections"] = toml_fields::string_array(
+            &config
+                .disabled_model_connections
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+    }
 
     toml_fields::ensure_table_shape(doc, "agent_control");
     doc["agent_control"]["surface"] = toml_edit::value(config.agent_control.surface.as_str());
@@ -423,6 +435,15 @@ async fn persist_json_profile(
         root.insert(
             "disabled_components".into(),
             serde_json::to_value(&config.disabled_components)?,
+        );
+    }
+    if baseline
+        .as_ref()
+        .is_some_and(|old| old.disabled_model_connections != config.disabled_model_connections)
+    {
+        root.insert(
+            "disabled_model_connections".into(),
+            serde_json::to_value(&config.disabled_model_connections)?,
         );
     }
     persist_json_model_source(

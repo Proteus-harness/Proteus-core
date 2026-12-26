@@ -32,6 +32,28 @@ impl AppConfig {
     }
 
     pub(crate) fn validate_disabled_components(&self) -> Result<()> {
+        for provider in &self.disabled_model_connections {
+            anyhow::ensure!(
+                self.export_owners("model", provider).count() == 1,
+                "unknown or ambiguous model connection: {provider}"
+            );
+            anyhow::ensure!(
+                self.selected_provider_profile()?
+                    .is_none_or(|p| p.provider != *provider),
+                "Подключение «{provider}» используется основной моделью. Сначала выберите другую модель."
+            );
+            if let Some(role) = self
+                .agent_control
+                .roles
+                .iter()
+                .find(|r| r.model.as_ref().is_some_and(|m| m.provider == *provider))
+            {
+                bail!(
+                    "Подключение «{provider}» используется агентом «{}». Сначала смените его модель.",
+                    role.name
+                );
+            }
+        }
         let mut ids = std::collections::BTreeSet::new();
         for entry in &self.disabled_components {
             anyhow::ensure!(
@@ -46,6 +68,31 @@ impl AppConfig {
             );
         }
         Ok(())
+    }
+
+    /// Filter both the launch declaration and its binding before any discovery.
+    /// Other exports of the same process stay available and keep their config.
+    pub(crate) fn enabled_components(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &String,
+            std::borrow::Cow<'_, crate::process_adapters::ProcessComponentConfig>,
+        ),
+    > {
+        self.components.iter().filter_map(|(id, source)| {
+            if !self.component_enabled(id) {
+                return None;
+            }
+            let mut component = std::borrow::Cow::Borrowed(source);
+            for provider in &self.disabled_model_connections {
+                if source.export("model", provider).is_some() {
+                    component.to_mut().remove_export("model", provider);
+                }
+            }
+            component.exports().next()?;
+            Some((id, component))
+        })
     }
 
     pub(crate) fn tool_available(&self, name: &str) -> bool {

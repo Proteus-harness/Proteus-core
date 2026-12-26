@@ -201,7 +201,10 @@ fn configured_profiles(
         .active_provider
         .as_ref()
         .zip(config.selected_provider_profile().ok().flatten());
-    selected.into_iter().chain(&config.providers)
+    selected
+        .into_iter()
+        .chain(&config.providers)
+        .filter(|(_, preset)| config.model_enabled(&preset.provider))
 }
 
 pub(super) fn configured_inactive_model_groups<'a>(

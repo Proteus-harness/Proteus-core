@@ -37,8 +37,9 @@ impl ModuleCatalog {
                         .filter(|(slot, _, _)| *slot == "context_provider")
                         .map(|(_, id, _)| id.to_owned()),
                 );
-                continue;
             }
+        }
+        for (component_id, component) in config.enabled_components() {
             let mut bindings = Vec::new();
             for (slot_name, module_id, _) in component.exports() {
                 let authority = authorities.iter().find(|entry| entry.slot == slot_name).ok_or_else(|| {
@@ -65,7 +66,7 @@ impl ModuleCatalog {
                     bail!("unary family {unary_slot} requires a dedicated single export");
                 };
                 let module_id = export.module_id.clone();
-                let launcher = ProcessComponentLauncher::new(component.clone(), binding)?;
+                let launcher = ProcessComponentLauncher::new(component.into_owned(), binding)?;
                 catalog
                     .unary
                     .insert(unary_slot, launcher.export(unary_slot, &module_id)?);
@@ -80,7 +81,7 @@ impl ModuleCatalog {
                 }
                 _ => None,
             };
-            let mut launch = component.clone();
+            let mut launch = component.into_owned();
             if let Some(limit) = timeout_cap {
                 launch = launch.with_handshake_timeout_cap(limit);
             }

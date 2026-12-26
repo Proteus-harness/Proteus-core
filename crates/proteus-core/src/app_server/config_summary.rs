@@ -155,7 +155,9 @@ impl super::AppServerHandle {
                         .chain(active_provider.as_deref()),
                 );
                 for provider in providers {
-                    snapshot.registry.preload_model_catalog(provider);
+                    if snapshot.assembly_plan.config().model_enabled(provider) {
+                        snapshot.registry.preload_model_catalog(provider);
+                    }
                 }
             })
             .await;
@@ -269,9 +271,7 @@ impl super::AppServerHandle {
             tools_enabled: config.available_tools().cloned().collect(),
             registered_tools,
             components: config
-                .components
-                .iter()
-                .filter(|(id, _)| config.component_enabled(id))
+                .enabled_components()
                 .map(|(id, component)| ConfigComponent {
                     id: id.clone(),
                     exports: component
