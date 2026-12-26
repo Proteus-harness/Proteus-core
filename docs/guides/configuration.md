@@ -987,12 +987,11 @@ export передаётся в component initialize.
 - non-object module config;
 - handshake component id или exact export-set mismatch.
 
-Один component может экспортировать несколько slots. Это общий lifecycle, а
-не объединение authority: callbacks проверяются по активному export. Runtime
-v2 допускает concurrent и nested invocation того же component; lineage,
-depth, counts и deadlines задаёт host, поэтому transport-cycle validation в
-config больше нет. Подробности — в
-`process-module-architecture.md`.
+Один процесс может обслуживать несколько слотов, но их права не складываются:
+Core проверяет обратные вызовы по активному экспорту. Допустимы параллельные
+и вложенные вызовы одного компонента. Цепочку вызовов, глубину, количество
+и сроки контролирует Core во время работы, а не загрузчик профиля.
+[Как устроен обмен с процессом](../architecture/process-module-architecture.md).
 
 Отдельный runnable пример с workflow, context, preparation hook и capabilities в
 одном component — `examples/configs/proteus.one-component.example.toml`.

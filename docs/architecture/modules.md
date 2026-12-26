@@ -680,8 +680,8 @@ memory/policy/context/preparation/workflow paths, включая callbacks.
 | Правило | Владелец и источник | Пример использования | Проверка |
 |---|---|---|---|
 | Имя слота в каталоге | `proteus_contracts::domain::ModuleKind::as_str` | `slot::MODEL` получает строку от `ModuleKind::Model`; конфигурация и описание связей используют тот же источник | `module_swap`, `config_profiles` |
-| Формат идентификатора сообщения | `proteus_module_protocol::v1::parse_wire_id` | Core и Rust-модуль используют общий разбор; `h:1:0` — `initialize`, `m:1:1` — обратный вызов модуля | `v3::wire_id`, `broker_v1`, проверка модуля |
-| Форма сообщения JSON-RPC | `proteus_module_protocol::v1::parse_component_frame` | Core и Rust-модуль получают `ComponentFrame` с запросом, уведомлением или ответом; содержимое запроса сохраняется без изменений | `v3::frame`, `broker_v1`, проверка модуля |
+| Формат идентификатора сообщения | `proteus_module_protocol::v1::parse_wire_id` | Core и Rust-модуль используют общий разбор; `h:1:0` — `initialize`, `m:1:1` — обратный вызов модуля | `v1::wire_id`, `broker_v1`, проверка модуля |
+| Форма сообщения JSON-RPC | `proteus_module_protocol::v1::parse_component_frame` | Core и Rust-модуль получают `ComponentFrame` с запросом, уведомлением или ответом; содержимое запроса сохраняется без изменений | `v1::frame`, `broker_v1`, проверка модуля |
 
 `ModuleKind` описывает виды записей каталога, но не все процессные контракты и
 не правила выбора. Например, слот `context_provider` имеет процессный
