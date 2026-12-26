@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeSet,
     fs::File,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::Path,
     sync::Arc,
 };
@@ -33,6 +33,68 @@ pub(super) struct Telemetry {
     pub latest_context: Option<AppContextBuildSnapshot>,
     pub latest_compaction: Option<AppContextCompactionSnapshot>,
     pub diagnostics: Vec<String>,
+}
+
+/// The indicator only needs the most recent sample. A chat can append many
+/// events per second, invalidating the full-report cache on every read. Try
+/// one bounded tail first and leave older, split or missing samples to the
+/// normal reader. Never install partial telemetry in the full-report cache.
+pub(super) fn recent_usage(
+    path: &Path,
+    session: SessionId,
+) -> Result<Option<AppContextUsageSnapshot>> {
+    if let Some(stamp) = cache::SourceStamp::read(path)
+        && let Some(report) = cache::get((path, session), &stamp)
+    {
+        return Ok(report.latest_usage.clone());
+    }
+    let Ok(mut file) = File::open(path) else {
+        return Ok(None);
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    tail_usage(&mut file, meta.len(), session)
+        .with_context(|| format!("failed to read {}", path.display()))
+}
+
+const USAGE_TAIL_BYTES: u64 = 64 * 1024;
+
+fn tail_usage(
+    file: &mut (impl Read + Seek),
+    len: u64,
+    session: SessionId,
+) -> Result<Option<AppContextUsageSnapshot>> {
+    let start = len.saturating_sub(USAGE_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::with_capacity((len - start) as usize);
+    file.take(len - start).read_to_end(&mut bytes)?;
+    let mut lines = bytes.split(|b| *b == b'\n');
+    if start != 0 {
+        lines.next();
+    } // Never decode a suffix of a truncated record.
+    for line in lines.rev() {
+        if let Ok(EventEnvelope {
+            session_id,
+            turn_id,
+            timestamp_ms,
+            event: Event::TokenUsageUpdated { usage },
+            ..
+        }) = serde_json::from_slice(line)
+            && session_id == session
+        {
+            return Ok(Some(
+                UsageSample {
+                    usage,
+                    turn_id,
+                    timestamp_ms,
+                }
+                .into_snapshot(),
+            ));
+        }
+    }
+    Ok(None)
 }
 
 /// Both the live runtime and stored sessions supply the authoritative UUID.
@@ -295,4 +357,64 @@ fn malformed_utf8_does_not_discard_the_rest_of_a_telemetry_log() {
         telemetry.diagnostics,
         ["skipped 1 malformed event log lines"]
     );
+}
+
+#[cfg(test)]
+mod tail_tests {
+    use super::*;
+    use crate::domain::{EventContext, ModelRef, new_session_id, new_thread_id};
+    use std::io::Cursor;
+
+    #[test]
+    fn reads_only_a_bounded_tail_and_skips_other_sessions_and_partial_records() {
+        let session = new_session_id();
+        let sample = |id, n| {
+            serde_json::to_vec(&EventEnvelope::new(
+                EventContext::new(id, new_thread_id(), None),
+                1,
+                Event::TokenUsageUpdated {
+                    usage: TokenUsageSnapshot::new(ModelRef::new("fixture", "model"), n, vec![]),
+                },
+            ))
+            .unwrap()
+        };
+        let mut bytes = vec![b'x'; 8 * 1024 * 1024];
+        for line in [
+            sample(session, 12),
+            sample(session, 34),
+            sample(new_session_id(), 56),
+            b"{bad".to_vec(),
+        ] {
+            bytes.push(b'\n');
+            bytes.extend(line);
+        }
+        let len = bytes.len() as u64;
+        struct Observed(Cursor<Vec<u8>>, usize);
+        impl Read for Observed {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buf)?;
+                self.1 += n;
+                Ok(n)
+            }
+        }
+        impl Seek for Observed {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.0.seek(pos)
+            }
+        }
+        let mut reader = Observed(Cursor::new(bytes), 0);
+        let usage = tail_usage(&mut reader, len, session).unwrap().unwrap();
+        assert_eq!(usage.estimated_input_tokens, 34);
+        assert_eq!(reader.1 as u64, USAGE_TAIL_BYTES);
+        let mut bytes = sample(session, 78);
+        bytes.extend_from_slice(b"\n");
+        bytes.extend(vec![b'x'; USAGE_TAIL_BYTES as usize]);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        assert!(recent_usage(file.path(), session).unwrap().is_none());
+        let older = super::super::latest_usage(file.path(), session)
+            .unwrap()
+            .unwrap();
+        assert_eq!(older.estimated_input_tokens, 78);
+    }
 }

@@ -68,6 +68,9 @@ pub(super) fn latest_usage(
     event_log_path: &Path,
     session_id: SessionId,
 ) -> Result<Option<AppContextUsageSnapshot>> {
+    if let Some(usage) = telemetry::recent_usage(event_log_path, session_id)? {
+        return Ok(Some(usage));
+    }
     let telemetry = telemetry::read(event_log_path, session_id)?;
     Ok(match std::sync::Arc::try_unwrap(telemetry) {
         Ok(telemetry) => telemetry.latest_usage,
