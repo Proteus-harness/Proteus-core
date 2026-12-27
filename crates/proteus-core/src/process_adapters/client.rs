@@ -107,18 +107,18 @@ impl ProcessExportClient {
         &self,
         method: &str,
         params: P,
+        encode: fn(&mut P) -> serde_json::Result<Value>,
         dispatcher: Arc<dyn AsyncHostRequestDispatcher>,
         is_cancelled: F,
     ) -> impl Future<Output = Result<R>>
     where
-        P: Serialize,
         R: DeserializeOwned,
         F: Fn() -> bool,
     {
         self.invoke_with_cancellation_source(
             method,
             params,
-            |params| serde_json::to_value(params),
+            encode,
             move |_| dispatcher,
             CancellationSource::Check {
                 check: is_cancelled,

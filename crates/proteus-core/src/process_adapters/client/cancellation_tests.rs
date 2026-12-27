@@ -213,6 +213,7 @@ async fn invoke_cancellable(
             .invoke_with_dispatcher_and_cancel_check(
                 PROCESS_CONTEXT_BUILD_METHOD,
                 request,
+                |params| serde_json::to_value(params),
                 Arc::new(NoAsyncHostRequests),
                 || cancellation.is_cancelled(),
             )
@@ -335,6 +336,7 @@ async fn assert_owned_input_drops_before_admission(event_driven: bool) {
                 .invoke_with_dispatcher_and_cancel_check::<_, Value, _>(
                     PROCESS_CONTEXT_BUILD_METHOD,
                     parameters,
+                    |params| serde_json::to_value(params),
                     Arc::new(NoAsyncHostRequests),
                     || false,
                 )

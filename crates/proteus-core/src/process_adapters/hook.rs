@@ -157,6 +157,14 @@ impl HookHandler for ProcessHookAdapter {
                 }
             }
         }
+        let compact_refs = priming
+            && reuse_input_messages.is_some()
+            && self
+                .client
+                .supports_feature(crate::contracts::HOOK_INDEXED_HISTORY_FEATURE)
+            && self
+                .client
+                .supports_feature(proteus_contracts::standard_process_authority::HOOK_COMPACT_REFS);
         let response: ProcessHookResponse = self
             .client
             .invoke_with_dispatcher_and_cancel_check(
@@ -164,7 +172,9 @@ impl HookHandler for ProcessHookAdapter {
                 HookInvocation {
                     input,
                     reuse_input_messages,
+                    compact_refs: compact_refs.then_some(true),
                 },
+                HookInvocation::encode,
                 Arc::new(super::operation_host::OperationHost::Hook(host.clone())),
                 move || host.is_cancelled(),
             )
@@ -187,6 +197,66 @@ struct BorrowedHistorySelection<'a> {
 #[cfg(test)]
 mod selection_wire_tests {
     use super::*;
+
+    #[test]
+    fn compact_opening_only_changes_reference_rows_and_opt_in_flag() {
+        use crate::{
+            contracts::{
+                ContextPreparationInput, ContextPreparationOutput, ExecutionAttribution,
+                HISTORY_REF_KEY,
+            },
+            domain::new_execution_id,
+            model_standard::{CanonicalMessage as Row, MessagePhase, MessageRole},
+        };
+        use serde_json::json;
+        let mut rows = vec![Row::text(MessageRole::User, "видимая строка 🧭")];
+        for i in 0..32 {
+            let mut row = Row::new(MessageRole::Tool, vec![])
+                .with_name("чтение")
+                .with_tool_call_id(format!("tool_{i}"));
+            row.metadata = json!({(HISTORY_REF_KEY):format!("{i:064x}")}).into();
+            rows.push(row);
+        }
+        let mut tail =
+            Row::new(MessageRole::Assistant, vec![]).with_phase(MessagePhase::Commentary);
+        tail.metadata = json!({(HISTORY_REF_KEY):"ab".repeat(32)}).into();
+        rows.push(tail);
+        assert!(history_runs::eligible(&rows));
+        let mut request = HookInvocation {
+            input: HookInput {
+                event: HookEvent::BeforeContext {
+                    input: ContextPreparationInput::new(rows, None),
+                    output: ContextPreparationOutput::unchanged(vec![]),
+                    model_capabilities: None,
+                    target: None,
+                },
+                attribution: ExecutionAttribution::detached(new_execution_id()),
+                cwd: "/fixture".into(),
+                conversation: None,
+            },
+            reuse_input_messages: Some(true),
+            compact_refs: None,
+        };
+        let mut expected = json!(request.input);
+        expected["reuse_input_messages"] = json!(true);
+        assert_eq!(request.encode().unwrap(), expected);
+        request.compact_refs = Some(true);
+        expected["compact_refs"] = json!(true);
+        for row in &mut expected["event"]["input"]["messages"]
+            .as_array_mut()
+            .unwrap()[1..]
+        {
+            *row = json!([
+                row["id"],
+                row["role"],
+                row["phase"],
+                row["name"],
+                row["tool_call_id"],
+                row["metadata"][HISTORY_REF_KEY]
+            ]);
+        }
+        assert_eq!(request.encode().unwrap(), expected);
+    }
 
     #[test]
     fn borrowed_selection_keeps_the_owned_request_wire_format() {
@@ -223,6 +293,26 @@ struct HookInvocation {
     input: HookInput,
     #[serde(skip_serializing_if = "Option::is_none")]
     reuse_input_messages: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compact_refs: Option<bool>,
+}
+
+impl HookInvocation {
+    // Preserve one ordered array for multipart framing and the transport's
+    // revision check. Only the first, uncompressed set of stubs is expensive;
+    // later calls already use run_v1 markers.
+    fn encode(&mut self) -> serde_json::Result<serde_json::Value> {
+        if self.compact_refs != Some(true) {
+            return serde_json::to_value(self);
+        }
+        let HookEvent::BeforeContext { input, .. } = &mut self.input.event else {
+            unreachable!("only a shared BeforeContext can seed the hook")
+        };
+        let rows = std::mem::take(&mut input.messages);
+        let mut params = serde_json::to_value(self)?;
+        params["event"]["input"]["messages"] = history_runs::opening(rows)?;
+        Ok(params)
+    }
 }
 
 fn decode_hook_failure(mut error: anyhow::Error) -> anyhow::Error {

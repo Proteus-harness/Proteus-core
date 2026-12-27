@@ -32,6 +32,9 @@ pub const WORKFLOW_CHECKPOINT_APPEND: &str = "workflow.checkpoint_append.v1";
 pub const WORKFLOW_CHECKPOINT_TAIL: &str = "checkpoint_tail_v1";
 /// Invocation-local compression of consecutive, already bound v1 references.
 pub const HISTORY_RUNS: &str = "proteus.history_runs.v1";
+/// Hook opening only: encode v1 references as positional rows without the
+/// empty parts array and per-row object keys.
+pub const HOOK_COMPACT_REFS: &str = "hook.compact_refs.v1";
 pub const WORKFLOW_HISTORY_REFS: &str = "workflow.history_refs.v1";
 const NO_HOST_METHODS: &[&str] = &[];
 const NO_PROTOCOL_FEATURES: &[&str] = &[];
@@ -171,6 +174,7 @@ pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
             crate::contracts::HOOK_REQUEST_PROJECTION_FEATURE,
             crate::contracts::HOOK_INDEXED_HISTORY_FEATURE,
             HISTORY_RUNS,
+            HOOK_COMPACT_REFS,
         ],
         required_features: NO_PROTOCOL_FEATURES,
     },
@@ -379,6 +383,7 @@ mod tests {
                 crate::contracts::HOOK_REQUEST_PROJECTION_FEATURE,
                 crate::contracts::HOOK_INDEXED_HISTORY_FEATURE,
                 HISTORY_RUNS,
+                HOOK_COMPACT_REFS,
             ]
         );
         assert!(authority.required_features.is_empty());

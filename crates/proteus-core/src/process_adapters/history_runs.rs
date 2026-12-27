@@ -39,6 +39,28 @@ pub(super) fn eligible(rows: &[Row]) -> bool {
     count >= MIN_REFS
 }
 
+// Called only on an eligible opening. Avoid materializing two JSON maps
+// (the envelope and digest metadata) per archived row in both processes.
+pub(super) fn opening(rows: Vec<Row>) -> serde_json::Result<serde_json::Value> {
+    let mut wire = Vec::with_capacity(rows.len());
+    for row in rows {
+        wire.push(if stub(&row) {
+            let digest = row.metadata.history_ref_digest().expect("stub");
+            serde_json::to_value((
+                row.id,
+                row.role,
+                row.phase,
+                row.name,
+                row.tool_call_id,
+                crate::digest_hex::encode(digest),
+            ))?
+        } else {
+            serde_json::to_value(row)?
+        });
+    }
+    Ok(serde_json::Value::Array(wire))
+}
+
 fn marker(first: &Row, count: usize) -> Row {
     let mut row = first.clone();
     // Serializing from the compact digest doesn't materialize a JSON object
