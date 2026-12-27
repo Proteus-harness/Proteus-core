@@ -127,6 +127,7 @@ impl Workflow for ProcessWorkflowAdapter {
             .invoke_with_dispatcher_factory(
                 PROCESS_WORKFLOW_METHOD,
                 input,
+                encode_workflow_input,
                 |input| {
                     let continuation = input.runtime.continuation.is_some();
                     let append = !continuation
@@ -178,6 +179,96 @@ struct ProcessWorkflowDispatcher {
     append: Option<Arc<append::Receipts>>,
     prefix: Option<Arc<Vec<CanonicalMessage>>>,
     runtime: Arc<WorkflowHostRuntime>,
+}
+
+fn encode_workflow_input(
+    input: &mut ProcessWorkflowInput,
+) -> serde_json::Result<serde_json::Value> {
+    let text = &input.task.text;
+    if text.len() < 128 * 1024 || text.len() != text.capacity() {
+        return serde_json::to_value(input);
+    }
+
+    // The dispatcher retains history for negotiated checkpoints, but never
+    // reads task.text. Transfer a large tight prompt into the same wire field
+    // rather than duplicating it while the complete request is encoded.
+    let text = std::mem::take(&mut input.task.text);
+    let mut value = serde_json::to_value(input)?;
+    value["task"]["text"] = serde_json::Value::String(text);
+    Ok(value)
+}
+
+#[cfg(test)]
+#[test]
+fn workflow_input_donates_only_large_tight_task_text() {
+    use crate::{
+        contracts::ProcessWorkflowRuntimeInfo,
+        domain::{PermissionMode, new_execution_id},
+        model_standard::MessageRole,
+    };
+
+    for (text, donate) in [
+        ("".into(), false),
+        ("/compact".into(), false),
+        ("x".repeat(128 * 1024 - 1), false),
+        ("x".repeat(128 * 1024), true),
+        ("é🦀\"\n".repeat(32_768), true),
+        (
+            {
+                let mut text = String::with_capacity(512 * 1024);
+                text.push_str(&"x".repeat(256 * 1024));
+                text
+            },
+            false,
+        ),
+    ] {
+        let mut input = ProcessWorkflowInput {
+            task: AgentTask::new(text, "/fixture/workspace".into()),
+            history: vec![CanonicalMessage::text(MessageRole::User, "user context")],
+            runtime: ProcessWorkflowRuntimeInfo {
+                execution_id: new_execution_id(),
+                conversation: None,
+                model_ref: None,
+                model_context: vec![],
+                interrupted_turns: vec![],
+                instructions: vec![],
+                intent: Some("test/workflow".into()),
+                continuation: None,
+                permission_mode: PermissionMode::Normal,
+                reasoning: Default::default(),
+                max_input_tokens: None,
+                model_timeout_ms: 30_000,
+                context_timeout_ms: 10_000,
+                workflow_timeout_ms: 300_000,
+            },
+        };
+        let original = serde_json::to_value(&input).unwrap();
+        let pointer = input.task.text.as_ptr();
+        let wire = encode_workflow_input(&mut input).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&wire).unwrap(),
+            serde_json::to_vec(&original).unwrap()
+        );
+        let text = wire["task"]["text"].as_str().unwrap();
+        if !text.is_empty() {
+            assert_eq!(text.as_ptr() == pointer, donate);
+        }
+        if donate {
+            assert!(input.task.text.is_empty());
+        } else {
+            assert_eq!(input.task.text, original["task"]["text"].as_str().unwrap());
+        }
+        assert_eq!(
+            serde_json::to_value(&input.history).unwrap(),
+            original["history"]
+        );
+        assert_eq!(
+            serde_json::to_value(&input.runtime).unwrap(),
+            original["runtime"]
+        );
+        let decoded: ProcessWorkflowInput = serde_json::from_value(wire).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), original);
+    }
 }
 
 // The request is already encoded. Only the negotiated ACK comparison

@@ -5,6 +5,8 @@ use bytes::Bytes;
 
 use super::AppServerEvent;
 
+const SHARED_MIN_BYTES: usize = 64 * 1024;
+
 #[derive(Clone)]
 pub(in crate::app_server) struct SequencedEvent {
     pub seq: u64,
@@ -14,7 +16,15 @@ pub(in crate::app_server) struct SequencedEvent {
 
 impl SequencedEvent {
     pub(super) fn new(seq: u64, event: Arc<AppServerEvent>, share: impl FnOnce() -> bool) -> Self {
-        let frame = (has_large_text(&event) && share()).then(|| Arc::new(Mutex::default()));
+        let shared = match &*event {
+            // A settled-turn snapshot is the same publication for all attached
+            // clients, unlike each subscriber's independent resync capture.
+            AppServerEvent::SessionSnapshot { snapshot } => {
+                share() && snapshot_has_large_body(&snapshot.transcript)
+            }
+            _ => has_large_text(&event) && share(),
+        };
+        let frame = shared.then(|| Arc::new(Mutex::default()));
         Self { seq, event, frame }
     }
 
@@ -54,9 +64,30 @@ impl AsRef<[u8]> for FrameOwner {
     }
 }
 
+fn snapshot_has_large_body(rows: &[proteus_contracts::app_protocol::AppTranscriptMessage]) -> bool {
+    // Keep the hint cheap: long row lists exceed this size in structure
+    // alone. For ordinary windows count visible text and tool output, without
+    // walking arbitrary metadata or serializing to compute a size.
+    if rows.len() >= 512 {
+        return true;
+    }
+    let mut bytes = 0usize;
+    for row in rows {
+        bytes = bytes.saturating_add(row.text.len()).saturating_add(
+            row.tool
+                .as_ref()
+                .and_then(|tool| tool.result.as_ref())
+                .map_or(0, String::len),
+        );
+        if bytes >= SHARED_MIN_BYTES {
+            return true;
+        }
+    }
+    false
+}
+
 fn has_large_text(event: &AppServerEvent) -> bool {
     use crate::domain::Event;
-    const SHARED_MIN_BYTES: usize = 64 * 1024;
     let size = match event {
         AppServerEvent::TurnOutput { output } => output.text.len(),
         AppServerEvent::UserMessageSubmitted { text, .. } => text.len(),
@@ -80,6 +111,70 @@ mod tests {
         Event, EventContext, EventEnvelope, ToolResult, new_session_id, new_thread_id,
     };
     use std::cell::Cell;
+
+    #[test]
+    fn published_snapshot_reuses_the_wire_only_while_matching_readers_hold_it() {
+        use proteus_contracts::app_protocol::{AppSessionSnapshot, AppTranscriptMessage};
+
+        let event = Arc::new(AppServerEvent::SessionSnapshot {
+            snapshot: Box::new(AppSessionSnapshot {
+                session_id: new_session_id(),
+                stream_id: "fixture".into(),
+                seq: 25,
+                root_thread_id: None,
+                transcript: (0..50)
+                    .map(|row| AppTranscriptMessage {
+                        message_id: None,
+                        timestamp_ms: Some(row),
+                        phase: None,
+                        role: "assistant".into(),
+                        text: "tool note 🦀\n".repeat(128),
+                        images: Vec::new(),
+                        tool: None,
+                        subagent: None,
+                        streaming: false,
+                        turn_metrics: None,
+                    })
+                    .collect(),
+                history: None,
+                execution: Default::default(),
+            }),
+        });
+        let encodes = Cell::new(0);
+        let encode = |event: &AppServerEvent| {
+            encodes.set(encodes.get() + 1);
+            Bytes::from(serde_json::to_vec(event).unwrap())
+        };
+        let live = SequencedEvent::new(25, event.clone(), || true);
+        let first = live.sse_frame(encode);
+        let second = live.clone().sse_frame(encode);
+        assert_eq!(first, second);
+        assert_eq!(first.as_ptr(), second.as_ptr());
+        assert_eq!(encodes.get(), 1);
+
+        let one_client = SequencedEvent::new(25, event.clone(), || false);
+        let private = one_client.sse_frame(encode);
+        assert_eq!(first, private);
+        assert_ne!(first.as_ptr(), private.as_ptr());
+        let resync = SequencedEvent::unsequenced(event);
+        let private = resync.sse_frame(encode);
+        assert_eq!(first, private);
+        assert_ne!(first.as_ptr(), private.as_ptr());
+        assert_eq!(encodes.get(), 3);
+
+        drop((first, second));
+        assert!(
+            live.frame
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .upgrade()
+                .is_none()
+        );
+        assert_eq!(live.sse_frame(encode), private);
+        assert_eq!(encodes.get(), 4);
+    }
 
     #[test]
     fn held_live_frames_share_only_their_own_transport_allocation() {

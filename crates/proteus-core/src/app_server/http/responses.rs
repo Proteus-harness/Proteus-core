@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use bytes::Bytes;
 use futures_core::Stream;
 use http_body_util::{BodyExt, Full, StreamBody};
@@ -26,6 +28,26 @@ pub(super) fn options_response<B>(
     };
     add_cors_headers(&mut response, cors_origin.as_ref());
     response
+}
+
+/// A validated, owned response sequence can release each row after it is written.
+/// The enclosing HTTP JSON response still publishes only a complete buffer.
+pub(super) struct OwnedRows<T>(Cell<Option<Vec<T>>>);
+
+impl<T> OwnedRows<T> {
+    pub(super) fn new(rows: Vec<T>) -> Self {
+        Self(Cell::new(Some(rows)))
+    }
+}
+
+impl<T: serde::Serialize> serde::Serialize for OwnedRows<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let rows = self
+            .0
+            .take()
+            .ok_or_else(|| serde::ser::Error::custom("owned response rows encoded twice"))?;
+        serializer.collect_seq(rows)
+    }
 }
 
 pub(super) fn json_response<T: serde::Serialize>(status: StatusCode, body: &T) -> HttpResponse {

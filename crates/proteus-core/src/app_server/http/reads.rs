@@ -104,7 +104,7 @@ async fn read(
         "/usage" => usage_response(state, query).await?,
         "/usage/summary" => super::sessions::summary_response(state, query).await?,
         "/usage/latest" => latest_usage_response(state, query).await?,
-        "/analysis" => json_response(StatusCode::OK, &super::analysis::read(state, query).await?),
+        "/analysis" => super::analysis::response(super::analysis::read(state, query).await?),
         path if path.starts_with("/workspace/") => {
             super::workspace::routes::get(state, path, query).await?
         }

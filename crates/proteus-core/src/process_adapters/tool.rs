@@ -146,6 +146,7 @@ impl Tool for ProcessTool {
             .invoke_with_dispatcher_factory(
                 PROCESS_TOOL_INVOKE_METHOD,
                 input,
+                |params| serde_json::to_value(params),
                 |input| {
                     Arc::new(host::ToolHost {
                         terminal_host: ctx.terminal_host,

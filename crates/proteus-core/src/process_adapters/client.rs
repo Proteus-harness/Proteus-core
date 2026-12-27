@@ -118,6 +118,7 @@ impl ProcessExportClient {
         self.invoke_with_cancellation_source(
             method,
             params,
+            |params| serde_json::to_value(params),
             move |_| dispatcher,
             CancellationSource::Check {
                 check: is_cancelled,
@@ -139,26 +140,33 @@ impl ProcessExportClient {
         P: Serialize,
         R: DeserializeOwned,
     {
-        self.invoke_with_dispatcher_factory(method, params, move |_| dispatcher, cancellation)
-            .await
+        self.invoke_with_dispatcher_factory(
+            method,
+            params,
+            |params| serde_json::to_value(params),
+            move |_| dispatcher,
+            cancellation,
+        )
+        .await
     }
 
-    /// Encoding borrows the input. Give its owner to the dispatcher factory
-    /// before admission so a callback can keep selected fields without copying.
+    /// Encode before broker admission. A specialized encoder can transfer
+    /// fields not needed by the dispatcher, which receives the remaining input.
     pub(super) async fn invoke_with_dispatcher_factory<P, R>(
         &self,
         method: &str,
         params: P,
+        encode: fn(&mut P) -> serde_json::Result<Value>,
         make_dispatcher: impl FnOnce(P) -> Arc<dyn AsyncHostRequestDispatcher>,
         cancellation: &CancellationToken,
     ) -> Result<R>
     where
-        P: Serialize,
         R: DeserializeOwned,
     {
         self.invoke_with_cancellation_source(
             method,
             params,
+            encode,
             make_dispatcher,
             CancellationSource::<fn() -> bool>::Token(cancellation),
         )
@@ -168,12 +176,12 @@ impl ProcessExportClient {
     async fn invoke_with_cancellation_source<P, R, F>(
         &self,
         method: &str,
-        params: P,
+        mut params: P,
+        encode: fn(&mut P) -> serde_json::Result<Value>,
         make_dispatcher: impl FnOnce(P) -> Arc<dyn AsyncHostRequestDispatcher>,
         mut cancellation: CancellationSource<'_, F>,
     ) -> Result<R>
     where
-        P: Serialize,
         R: DeserializeOwned,
         F: Fn() -> bool,
     {
@@ -183,7 +191,7 @@ impl ProcessExportClient {
                 self.module_id()
             );
         }
-        let value = self.encode(method, &params)?;
+        let value = encode(&mut params).with_context(|| self.encode_context(method))?;
         // Encoding a wide history can take long enough for a real Stop to
         // arrive. Before building the dispatcher or starting the broker
         // request, consult the token again. Callback-only hosts keep their
@@ -347,12 +355,14 @@ impl ProcessExportClient {
     }
 
     pub(super) fn encode<P: Serialize>(&self, method: &str, params: &P) -> Result<Value> {
-        serde_json::to_value(params).with_context(|| {
-            format!(
-                "process module {:?}: failed to serialize {method} request",
-                self.module_id()
-            )
-        })
+        serde_json::to_value(params).with_context(|| self.encode_context(method))
+    }
+
+    fn encode_context(&self, method: &str) -> String {
+        format!(
+            "process module {:?}: failed to serialize {method} request",
+            self.module_id()
+        )
     }
 
     pub(super) fn invocation_context(&self, method: &str) -> String {

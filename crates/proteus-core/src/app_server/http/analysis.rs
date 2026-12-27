@@ -38,6 +38,142 @@ pub(super) async fn read(state: &HttpAppState, query: Option<&str>) -> Result<Ap
     project_from_store(move || read_store(storage, session_dir, opened), requested).await
 }
 
+/// The journal was fully validated before this point. Keep the typed wire
+/// layout, but do not overlap all original tool/model bodies with the entire
+/// serialized response when displaying a large turn.
+pub(super) fn response(analysis: AppSessionAnalysis) -> super::HttpResponse {
+    use super::responses::{OwnedRows, json_response};
+    use hyper::StatusCode;
+    use proteus_contracts::domain::{AgentOutput, AgentTask, SessionId};
+
+    if analysis.turns.len() < 64
+        && analysis
+            .selected
+            .as_ref()
+            .is_none_or(|turn| turn.steps.len() < 2)
+    {
+        return json_response(StatusCode::OK, &analysis);
+    }
+
+    #[derive(serde::Serialize)]
+    struct Analysis {
+        session_id: SessionId,
+        revision: u64,
+        turns: OwnedRows<AppAnalysisTurn>,
+        selected: Option<Turn>,
+    }
+
+    #[derive(serde::Serialize)]
+    struct Turn {
+        turn_id: TurnId,
+        task: AgentTask,
+        module_epoch: u64,
+        config_snapshot: serde_json::Value,
+        steps: OwnedRows<AppAnalysisStep>,
+        output: Option<AgentOutput>,
+        error: Option<String>,
+    }
+
+    // Exhaustive destructuring keeps future DTO fields visible at this boundary.
+    let AppSessionAnalysis {
+        session_id,
+        revision,
+        turns,
+        selected,
+    } = analysis;
+    let selected = selected.map(
+        |AppTurnAnalysis {
+             turn_id,
+             task,
+             module_epoch,
+             config_snapshot,
+             steps,
+             output,
+             error,
+         }| Turn {
+            turn_id,
+            task,
+            module_epoch,
+            config_snapshot,
+            steps: OwnedRows::new(steps),
+            output,
+            error,
+        },
+    );
+    json_response(
+        StatusCode::OK,
+        &Analysis {
+            session_id,
+            revision,
+            turns: OwnedRows::new(turns),
+            selected,
+        },
+    )
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn owned_analysis_response_matches_canonical_success_and_missing_selection() {
+    use http_body_util::BodyExt;
+    use hyper::{StatusCode, header::CONTENT_TYPE};
+    use proteus_contracts::domain::{AgentOutput, AgentTask, ToolCall, ToolResult, new_session_id};
+    use serde_json::json;
+
+    let mut turns = Vec::new();
+    for number in 1..=64 {
+        turns.push(AppAnalysisTurn {
+            turn_id: TurnId::from_u128(number),
+            number: number as usize,
+            prompt_preview: "analysis 🦀\n".into(),
+            started_at_ms: -10,
+            finished_at_ms: Some(12),
+            status: AppAnalysisTurnStatus::Success,
+        });
+    }
+    let mut steps = Vec::new();
+    for sequence in 1..=4 {
+        let call_id = sequence.to_string();
+        steps.push(AppAnalysisStep {
+            sequence,
+            execution_id: None,
+            thread_id: None,
+            started_at_ms: -9,
+            finished_at_ms: Some(9),
+            data: AppAnalysisStepData::Tool {
+                call: ToolCall::new(&call_id, "read_file", json!({"path":"notes"})),
+                approval_reason: None,
+                resolution: None,
+                result: Some(ToolResult::ok(call_id, "structured\t note 🧪".repeat(8192))),
+            },
+        });
+    }
+    for selected in [
+        None,
+        Some(AppTurnAnalysis {
+            turn_id: TurnId::from_u128(64),
+            task: AgentTask::new("read note", PathBuf::from("/fixture")),
+            module_epoch: 12,
+            config_snapshot: json!({"provider": "fixture", "order":[-0.0,null,true]}),
+            steps,
+            output: Some(AgentOutput::new("analysis complete", json!({"ok":true}))),
+            error: None,
+        }),
+    ] {
+        let analysis = AppSessionAnalysis {
+            session_id: new_session_id(),
+            revision: 128,
+            turns: turns.clone(),
+            selected,
+        };
+        let expected = serde_json::to_vec(&analysis).unwrap();
+        let actual = response(analysis);
+        assert_eq!(actual.status(), StatusCode::OK);
+        assert_eq!(actual.headers()[CONTENT_TYPE], "application/json");
+        let body = actual.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), expected.as_slice());
+    }
+}
+
 mod response_parts;
 
 fn parse(query: Option<&str>) -> Result<(PathBuf, Option<TurnId>)> {

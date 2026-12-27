@@ -10,7 +10,11 @@ use hyper::{
 };
 
 use super::{HttpAppState, HttpResponse};
-use crate::app_server::{AppServerEvent, WireEvent, command_response};
+use crate::{
+    app_server::{AppServerEvent, WireEvent, command_response},
+    domain::Event,
+    json_wire::JsonWireBuffer,
+};
 
 const SSE_HEARTBEAT_SECS: u64 = 15;
 
@@ -128,7 +132,50 @@ fn catalog_update_frame() -> Frame<Bytes> {
 }
 
 pub(super) fn encode_sse_event(event: &AppServerEvent) -> Bytes {
-    encode_sse_output(&WireEvent::Event { event })
+    encode_sse_output_sized(
+        &WireEvent::Event { event },
+        completion_frame_capacity(event),
+    )
+}
+
+fn completion_frame_capacity(event: &AppServerEvent) -> Option<usize> {
+    let AppServerEvent::Runtime { envelope } = event else {
+        return None;
+    };
+    let text = match &envelope.event {
+        Event::AssistantMessageCompleted { text, .. }
+        | Event::AssistantReasoningMessageCompleted { text, .. } => text,
+        _ => return None,
+    };
+    // These events only add bounded fields around their text. Reserve once
+    // for a plausible long run rather than letting its closing quotes grow
+    // a nearly full Vec. Keep ordinary formatting for escape-heavy text.
+    if text.len() < 512 * 1024
+        || !JsonWireBuffer::may_help_with_text(text)
+        || !JsonWireBuffer::may_help_with_text(&text[text.floor_char_boundary(text.len() / 2)..])
+        || text.as_bytes()[text.len() - 128..]
+            .iter()
+            .copied()
+            .any(sse_text_needs_escape)
+        || !completion_text_needs_no_escape(text)
+    {
+        return None;
+    }
+    text.len().checked_add(4 * 1024)
+}
+
+// Only use a body-sized Vec when no escaping can grow it afterwards. Check
+// chunks so ordinary code with even one line break returns to the old path.
+fn completion_text_needs_no_escape(text: &str) -> bool {
+    text.as_bytes().chunks(32 * 1024).all(|chunk| {
+        chunk.iter().fold(0u8, |escape, &byte| {
+            escape | u8::from(sse_text_needs_escape(byte))
+        }) == 0
+    })
+}
+
+fn sse_text_needs_escape(byte: u8) -> bool {
+    (byte < b' ') | (byte == b'"') | (byte == b'\\')
 }
 
 fn encode_sse_snapshot(snapshot: &crate::app_server::events::SnapshotCapture) -> Bytes {
@@ -145,14 +192,28 @@ fn encode_sse_snapshot(snapshot: &crate::app_server::events::SnapshotCapture) ->
     })
 }
 
+const SSE_OUTPUT_PREFIX: &[u8] = b"event: output\ndata: ";
+
 pub(super) fn encode_sse_output(output: &impl serde::Serialize) -> Bytes {
-    const PREFIX: &[u8] = b"event: output\ndata: ";
-    let mut frame = Vec::with_capacity(128);
-    frame.extend_from_slice(PREFIX);
-    if let Err(error) = serde_json::to_writer(&mut frame, output) {
+    encode_sse_output_sized(output, None)
+}
+
+fn encode_sse_output_sized(output: &impl serde::Serialize, reserve: Option<usize>) -> Bytes {
+    let mut frame = Vec::new();
+    let tight = reserve.is_some_and(|size| frame.try_reserve_exact(size).is_ok());
+    if !tight {
+        frame.reserve_exact(128);
+    }
+    frame.extend_from_slice(SSE_OUTPUT_PREFIX);
+    let encoded = serde_json::to_writer(&mut frame, output).map(|()| frame);
+    finish_sse_frame(encoded, tight)
+}
+
+fn finish_sse_frame(encoded: serde_json::Result<Vec<u8>>, tight: bool) -> Bytes {
+    let mut frame = encoded.unwrap_or_else(|error| {
         // An error can follow a large partial event. Do not retain its buffer
         // in the small error response.
-        frame = PREFIX.to_vec();
+        let mut frame = SSE_OUTPUT_PREFIX.to_vec();
         serde_json::to_writer(
             &mut frame,
             &serde_json::json!({
@@ -164,15 +225,68 @@ pub(super) fn encode_sse_output(output: &impl serde::Serialize) -> Bytes {
             }),
         )
         .expect("fallback response serializes");
-    }
+        frame
+    });
     // A two-byte terminator should not double a nearly full large buffer.
     frame.reserve_exact(2);
     frame.extend_from_slice(b"\n\n");
     // Large snapshots can wait in a slow client's send buffer. Keep the
     // ordinary small-frame path and avoid trimming modest spare capacity,
     // but don't hand a nearly doubled allocation to the transport.
-    if frame.capacity() - frame.len() >= (frame.len() / 2).max(64 * 1024) {
+    if tight || frame.capacity() - frame.len() >= (frame.len() / 2).max(64 * 1024) {
         frame.shrink_to_fit();
     }
     Bytes::from(frame)
+}
+
+#[cfg(test)]
+mod completion_frame_tests {
+    use super::*;
+    use crate::domain::{
+        EventContext, EventEnvelope, new_message_id, new_session_id, new_thread_id,
+    };
+
+    #[test]
+    fn dominant_completion_frame_has_exact_bytes_and_no_retained_headroom() {
+        let completed = |text, reasoning| AppServerEvent::Runtime {
+            envelope: Box::new(EventEnvelope::new(
+                EventContext::new(new_session_id(), new_thread_id(), None),
+                1,
+                if reasoning {
+                    Event::AssistantReasoningMessageCompleted {
+                        message_id: new_message_id(),
+                        text,
+                    }
+                } else {
+                    Event::AssistantMessageCompleted {
+                        message_id: new_message_id(),
+                        phase: None,
+                        text,
+                    }
+                },
+            )),
+        };
+        for reasoning in [false, true] {
+            let event = completed("é🦀 note".repeat(65_536), reasoning);
+            assert!(completion_frame_capacity(&event).is_some());
+            let ordinary = encode_sse_output(&WireEvent::Event { event: &event });
+            let bounded = encode_sse_event(&event);
+            assert_eq!(bounded, ordinary);
+            let bounded = bounded.try_into_mut().unwrap();
+            assert_eq!(bounded.capacity(), bounded.len());
+        }
+        for text in [
+            "short completion".to_owned(),
+            "a".repeat(512 * 1024 - 1),
+            "\n\"🦀".repeat(65_536),
+            format!("{}{}", "a".repeat(192 * 1024), "\n".repeat(64 * 1024)),
+        ] {
+            let event = completed(text, false);
+            assert!(completion_frame_capacity(&event).is_none());
+            assert_eq!(
+                encode_sse_event(&event),
+                encode_sse_output(&WireEvent::Event { event: &event })
+            );
+        }
+    }
 }

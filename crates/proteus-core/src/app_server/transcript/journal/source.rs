@@ -15,7 +15,7 @@ use crate::{
         ModelResponseOutcome, StagedRenderRecord, StagedTextRow, ToolCallRecordPhase,
     },
     domain::{MessageId, ModelRequestUsage, SubagentSessionBinding, TurnId},
-    model_standard::ContentPart,
+    model_standard::{CanonicalMessage, ContentPart},
 };
 
 use super::{
@@ -85,6 +85,7 @@ fn render_source(
         },
         None,
         requests,
+        true, // render_source receives a validated, immutable journal prefix.
     )
     .map(DisplayRows::Full)
 }
@@ -94,7 +95,7 @@ pub(super) fn transcript_from_scan(
     live_turn_id: Option<TurnId>,
     requests: &[ModelRequestUsage],
 ) -> Result<Vec<AppTranscriptMessage>> {
-    transcript_from_passes(|_, visit| scan(visit), live_turn_id, requests)
+    transcript_from_passes(|_, visit| scan(visit), live_turn_id, requests, false)
 }
 
 enum ScanPass {
@@ -107,12 +108,16 @@ fn transcript_from_passes(
     mut scan: impl FnMut(ScanPass, &mut dyn FnMut(JournalRecord) -> Result<()>) -> Result<()>,
     live_turn_id: Option<TurnId>,
     requests: &[ModelRequestUsage],
+    validated_prefix: bool,
 ) -> Result<Vec<AppTranscriptMessage>> {
     let mut start = 0;
     let mut causal_history = true;
     let mut visibility = TranscriptVisibility::default();
     let mut last_response_with_parts = None;
     let mut last_response_with_calls = None;
+    let mut committed_rows = 0usize;
+    let mut workflow_requests = 0usize;
+    let mut wanted_parts = None;
     let mut final_results = std::collections::HashSet::new();
     let mut subagent_bindings = std::collections::HashMap::new();
     scan(ScanPass::Discover, &mut |record| {
@@ -124,6 +129,9 @@ fn transcript_from_passes(
             )
         {
             start = record.session_seq;
+            // Later responses cannot query IDs from responses discarded by the
+            // frontier. History witnesses before the frontier remain relevant.
+            wanted_parts = None;
         }
         visibility.observe_root(&record);
         causal_history &= matches!(
@@ -134,17 +142,32 @@ fn transcript_from_passes(
         );
         match record.entry {
             // A hosted card can take its date from a later tool call.
-            JournalEntry::HistoryMutated(mutation) if causal_history && start == 0 => {
-                causal_history = !mutation
-                    .messages
-                    .iter()
-                    .flat_map(|m| &m.parts)
-                    .any(|p| matches!(p.payload, ContentPart::HostedToolActivity { .. }));
+            JournalEntry::HistoryMutated(mutation) => {
+                committed_rows = committed_rows.saturating_add(mutation.messages.len());
+                if causal_history && start == 0 {
+                    causal_history = !mutation
+                        .messages
+                        .iter()
+                        .flat_map(|m| &m.parts)
+                        .any(|p| matches!(p.payload, ContentPart::HostedToolActivity { .. }));
+                }
             }
             JournalEntry::ModelResponseRecorded(item) => {
                 if let ModelResponseOutcome::Response { response } = item.outcome {
                     if response.messages.iter().any(|m| !m.parts.is_empty()) {
+                        // Only start a bounded index at the first eligible
+                        // response, after a reset of an already wide history.
+                        // Otherwise the ordinary index covers the whole suffix.
+                        if start != 0
+                            && last_response_with_parts.is_none_or(|seq| seq < start)
+                            && committed_rows >= 4_096
+                        {
+                            wanted_parts = Some(std::collections::HashSet::new());
+                        }
                         last_response_with_parts = Some(record.session_seq);
+                        if wanted_parts.is_some() {
+                            collect_replayed_part_ids(&mut wanted_parts, &response.messages);
+                        }
                     }
                     if !response.tool_calls.is_empty() {
                         last_response_with_calls = Some(record.session_seq);
@@ -165,6 +188,16 @@ fn transcript_from_passes(
                         session_dir,
                     },
                 );
+            }
+            JournalEntry::ToolCallRecorded(tool)
+                if matches!(
+                    tool.phase,
+                    ToolCallRecordPhase::Requested {
+                        owner: OperationOwner::Workflow
+                    }
+                ) =>
+            {
+                workflow_requests = workflow_requests.saturating_add(1);
             }
             JournalEntry::ToolResultRecorded(tool) => {
                 final_results.insert(tool.result.call_id);
@@ -201,9 +234,20 @@ fn transcript_from_passes(
     // Its evidence may precede a reset or follow the response itself.
     let need_commits = last_response_with_parts.is_some_and(|seq| seq >= start);
     let need_workflow_calls = last_response_with_calls.is_some_and(|seq| seq >= start);
+    // For a thin response suffix, the exact intersection is sufficient.
+    // An old witness can still establish a replayed response's visibility.
+    let mut wanted_parts = wanted_parts.filter(|_| need_commits);
     let mut committed_parts = std::collections::HashSet::new();
     let mut workflow_root_calls = std::collections::HashSet::new();
     let mut timestamps = TranscriptTimestamps::default();
+    // In a mostly textual history, carrying almost all of the commit table
+    // into rendering costs memory for very few tool records.
+    let minimum_workflow_calls = committed_rows.div_ceil(8);
+    let mut inline_dates = validated_prefix
+        && start == 0
+        && (128..=4_096).contains(&committed_rows)
+        && workflow_requests >= minimum_workflow_calls;
+    let mut response_ids = std::collections::HashSet::new();
     // This pass does not inspect ToolResultRecorded or ToolEffectRecorded.
     scan(ScanPass::Select, &mut |record| {
         if let JournalEntry::ToolCallRecorded(tool) = record.entry {
@@ -221,16 +265,33 @@ fn transcript_from_passes(
             }
             return Ok(());
         }
+        if inline_dates
+            && let JournalEntry::ModelResponseRecorded(response) = &record.entry
+            && (!response_ids.insert(response.exchange_id) || response_ids.len() > 2_048)
+        {
+            inline_dates = false;
+        }
         let commits = need_commits && matches!(record.entry, JournalEntry::HistoryMutated(_));
         let suffix = record.session_seq >= start;
         if commits || suffix {
             for message in projected_messages(&record.entry) {
                 if commits {
-                    for part in &message.parts {
-                        committed_parts.insert(part.part_id);
+                    if let Some(wanted) = &mut wanted_parts {
+                        for part in &message.parts {
+                            if wanted.remove(&part.part_id) {
+                                committed_parts.insert(part.part_id);
+                            }
+                        }
+                    } else {
+                        for part in &message.parts {
+                            committed_parts.insert(part.part_id);
+                        }
                     }
                 }
                 if suffix {
+                    if inline_dates && requires_forward_dates(message) {
+                        inline_dates = false;
+                    }
                     timestamps.require_message(message);
                 }
             }
@@ -238,19 +299,36 @@ fn transcript_from_passes(
         Ok(())
     })?;
 
-    // Resolve first occurrences in journal order, including model-message
-    // records and retained parts rehosted by replacement or compaction.
-    scan(ScanPass::Render, &mut |record| {
-        timestamps.collect_record::<true>(&record);
-        if record.session_seq >= start
-            && visibility.is_root_record(record.thread_id, record.turn_id)
-            && let JournalEntry::ModelResponseRecorded(response) = &record.entry
-        {
-            visibility.observe_response(response, &committed_parts, &workflow_root_calls);
-        }
-        Ok(())
-    })?;
-    drop((committed_parts, workflow_root_calls));
+    drop((wanted_parts, response_ids));
+
+    // Keeping these lookup tables during the display scan avoids one complete
+    // typed read. Bound the extra live overlap; larger or unusual histories
+    // keep the separate date/visibility pass and drop tables before rendering.
+    inline_dates = inline_dates
+        && committed_parts.capacity() <= 4_096
+        && workflow_root_calls.len() >= minimum_workflow_calls
+        && workflow_root_calls.capacity() <= 1_024
+        && workflow_root_calls
+            .iter()
+            .try_fold(32 * 1_024usize, |left, call| {
+                left.checked_sub(call.capacity())
+            })
+            .is_some();
+    if !inline_dates {
+        // Resolve first occurrences in journal order, including model-message
+        // records and retained parts rehosted by replacement or compaction.
+        scan(ScanPass::Render, &mut |record| {
+            timestamps.collect_record::<true>(&record);
+            if record.session_seq >= start
+                && visibility.is_root_record(record.thread_id, record.turn_id)
+                && let JournalEntry::ModelResponseRecorded(response) = &record.entry
+            {
+                visibility.observe_response(response, &committed_parts, &workflow_root_calls);
+            }
+            Ok(())
+        })?;
+    }
+    let inline_visibility = inline_dates.then_some((committed_parts, workflow_root_calls));
 
     let mut replay = TranscriptReplay {
         metrics: super::metrics::TurnUsage::new(requests),
@@ -263,12 +341,94 @@ fn transcript_from_passes(
         subagent_bindings,
     };
     scan(ScanPass::Render, &mut |mut record| {
+        let mut observed = false;
+        if let Some((committed, workflow_calls)) = &inline_visibility {
+            // Every rendered date now belongs to this record or an earlier
+            // occurrence. Hosted activities can refer forward and were excluded.
+            replay.state.timestamps.collect_record::<true>(&record);
+            if replay
+                .visibility
+                .is_root_record(record.thread_id, record.turn_id)
+                && let JournalEntry::ModelResponseRecorded(response) = &record.entry
+            {
+                replay
+                    .visibility
+                    .observe_response(response, committed, workflow_calls);
+                observed = true;
+            }
+        }
         if record.session_seq >= start {
             replay.render_final_record(&mut record, live_turn_id);
         }
+        if observed {
+            // The preceding scan established unique response IDs. This
+            // eligibility bit cannot be read by a different record.
+            replay.visibility.visible_model_responses.clear();
+        }
         Ok(())
     })?;
+    drop(inline_visibility);
     Ok(replay.finish())
+}
+
+fn requires_forward_dates(message: &CanonicalMessage) -> bool {
+    // A cold row cannot certify its payload shape without loading it. Tool
+    // calls/results below contribute their own binding before rendering.
+    message.parts.is_cold()
+        || message.parts.iter().any(|part| {
+            !matches!(
+                part.payload,
+                ContentPart::Text { .. }
+                    | ContentPart::Reasoning { .. }
+                    | ContentPart::ReasoningSummary { .. }
+                    | ContentPart::ToolCall { .. }
+                    | ContentPart::ToolResult { .. }
+                    | ContentPart::Image { .. }
+                    | ContentPart::Context { .. }
+                    | ContentPart::FileRef { .. }
+                    | ContentPart::Patch { .. }
+                    | ContentPart::Opaque { .. }
+                    | ContentPart::Citation { .. }
+            )
+        })
+}
+
+fn collect_replayed_part_ids(
+    wanted: &mut Option<std::collections::HashSet<crate::domain::PartId>>,
+    messages: &[CanonicalMessage],
+) {
+    const MAX_WANTED_PARTS: usize = 64;
+    for message in messages {
+        let Some(parts) = wanted.as_mut() else {
+            return;
+        };
+        // A dense response history keeps the ordinary committed-part index.
+        // This bound is conservative when a response repeats a known ID.
+        if message.parts.len() > MAX_WANTED_PARTS - parts.len() {
+            *wanted = None;
+            return;
+        }
+        message.parts.for_each_binding(|id, _, _| {
+            parts.insert(id);
+        });
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn part_witness_probe_falls_back_before_exceeding_its_bound() {
+    use crate::model_standard::MessageRole;
+    let mut exact = Some(std::collections::HashSet::new());
+    let messages = (0..64)
+        .map(|_| CanonicalMessage::text(MessageRole::Assistant, "stored reply"))
+        .collect::<Vec<_>>();
+    collect_replayed_part_ids(&mut exact, &messages);
+    let set = exact.as_ref().unwrap();
+    assert_eq!(set.len(), 64);
+    assert!(set.contains(&messages[0].parts[0].part_id));
+    let extra = CanonicalMessage::text(MessageRole::Assistant, "next reply");
+    collect_replayed_part_ids(&mut exact, std::slice::from_ref(&extra));
+    assert!(exact.is_none());
 }
 
 pub(super) fn render_causal(
@@ -626,6 +786,88 @@ mod tests {
                 tool_results: vec![],
             }),
         }
+    }
+
+    #[test]
+    fn hosted_activity_keeps_the_date_of_a_later_call() {
+        use crate::{
+            core::{ToolCallRecorded, TurnOpened},
+            domain::{
+                AgentTask, HostedToolActivity, HostedToolStatus, ToolCall, WebSearchAction,
+                new_thread_id, new_turn_id,
+            },
+        };
+
+        let mut messages = (0..128)
+            .map(|_| CanonicalMessage::text(MessageRole::User, "previous row"))
+            .collect::<Vec<_>>();
+        messages.push(CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![ContentPart::HostedToolActivity {
+                activity: HostedToolActivity::WebSearch {
+                    id: "later-search".into(),
+                    status: HostedToolStatus::Completed,
+                    action: WebSearchAction::Search {
+                        queries: vec!["notes".into()],
+                        sources: vec![],
+                    },
+                },
+            }],
+        ));
+        let mut first = history(HistoryMutationKind::Append, messages);
+        first.session_seq = 2;
+        first.thread_id = Some(new_thread_id());
+        first.turn_id = Some(new_turn_id());
+        let opened = JournalRecord {
+            record_id: new_record_id(),
+            session_seq: 1,
+            entry: JournalEntry::TurnOpened(TurnOpened {
+                task: AgentTask::new("notes", ".".into()),
+                intent: None,
+                base_history_revision: 0,
+                module_epoch: 1,
+                config_snapshot: serde_json::Value::Null,
+            }),
+            ..first.clone()
+        };
+        let call = |seq, id: String| JournalRecord {
+            record_id: new_record_id(),
+            session_seq: seq,
+            timestamp_ms: 81,
+            entry: JournalEntry::ToolCallRecorded(ToolCallRecorded {
+                call: ToolCall::new(id, "search", serde_json::json!({})),
+                phase: ToolCallRecordPhase::Requested {
+                    owner: OperationOwner::Workflow,
+                },
+            }),
+            ..first.clone()
+        };
+        let mut records = vec![opened, first.clone(), call(3, "later-search".into())];
+        records.extend((4..21).map(|seq| call(seq, format!("ordinary-{seq}"))));
+        let mut passes = 0;
+        let rows = transcript_from_passes(
+            |_, visit| {
+                passes += 1;
+                for record in &records {
+                    visit(record.clone())?;
+                }
+                Ok(())
+            },
+            None,
+            &[],
+            true,
+        )
+        .unwrap();
+        assert_eq!(passes, 4, "forward dates require the separate pass");
+        let hosted = rows
+            .iter()
+            .find(|row| {
+                row.tool
+                    .as_ref()
+                    .is_some_and(|tool| tool.call_id == "later-search")
+            })
+            .unwrap();
+        assert_eq!(hosted.timestamp_ms, Some(81));
     }
 
     #[test]

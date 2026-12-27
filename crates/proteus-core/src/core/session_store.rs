@@ -31,7 +31,33 @@ pub(crate) use remote::{
 };
 pub use workspace_dir::{decode_workspace_path, encode_workspace_path};
 pub(crate) mod read_cache {
-    use proteus_contracts::app_protocol::{HISTORY_PAGE_ROWS, MAX_HISTORY_PAGE_ROWS};
+    use proteus_contracts::app_protocol::{
+        AppTranscriptMessage, HISTORY_PAGE_ROWS, MAX_HISTORY_PAGE_ROWS,
+    };
+
+    pub(crate) trait TranscriptRowSize: serde::Serialize {
+        // These text bodies are always emitted with their full UTF-8 bytes
+        // or a longer JSON escape, in addition to the row object itself.
+        fn raw_body_bytes(&self) -> usize;
+    }
+
+    impl TranscriptRowSize for AppTranscriptMessage {
+        fn raw_body_bytes(&self) -> usize {
+            self.text.len().saturating_add(
+                self.tool
+                    .as_ref()
+                    .and_then(|tool| tool.result.as_ref())
+                    .map_or(0, String::len),
+            )
+        }
+    }
+
+    impl TranscriptRowSize for super::CompactTextRow {
+        fn raw_body_bytes(&self) -> usize {
+            self.text.as_str().len()
+        }
+    }
+
     /// One validated display window. On-disk leaves and startup snapshots
     /// retain their own sizes regardless of the size requested over HTTP.
     #[derive(Clone, Copy)]
@@ -61,7 +87,7 @@ pub(crate) mod read_cache {
             self.bounded || self.before.is_none()
         }
 
-        pub(crate) fn bound_live_tail<T: serde::Serialize>(
+        pub(crate) fn bound_live_tail<T: TranscriptRowSize>(
             self,
             rows: &[T],
             range: &mut std::ops::Range<usize>,
@@ -71,11 +97,17 @@ pub(crate) mod read_cache {
             }
             let mut budget = 4 * 1024 * 1024;
             for i in range.clone().rev() {
-                let Some(bytes) = crate::json_size::encoded_len(&rows[i], budget) else {
+                let row = &rows[i];
+                // The mandatory bodies alone exhaust the budget. Do not
+                // walk a huge string in the serializer merely to reject it.
+                if row.raw_body_bytes() < budget
+                    && let Some(bytes) = crate::json_size::encoded_len(row, budget)
+                {
+                    budget -= bytes;
+                } else {
                     range.start = (i + 1).min(range.end - 1);
                     return;
-                };
-                budget -= bytes;
+                }
             }
         }
 
@@ -107,6 +139,78 @@ pub(crate) mod read_cache {
                 rows: HISTORY_PAGE_ROWS,
                 bounded: false,
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod budget_tests {
+        use super::*;
+        use proteus_contracts::app_protocol::AppTranscriptTool;
+
+        fn text_row(text: String) -> AppTranscriptMessage {
+            AppTranscriptMessage {
+                message_id: None,
+                timestamp_ms: None,
+                phase: None,
+                role: "assistant".into(),
+                text,
+                images: Vec::new(),
+                tool: None,
+                subagent: None,
+                streaming: false,
+                turn_metrics: None,
+            }
+        }
+
+        #[test]
+        fn oversized_mandatory_bodies_preserve_exact_history_window_and_last_row() {
+            const LIMIT: usize = 4 * 1024 * 1024;
+            let tail = || text_row("last".into());
+            let remaining = LIMIT - serde_json::to_vec(&tail()).unwrap().len();
+            for len in [remaining - 512, remaining - 1, remaining, remaining + 1] {
+                for placement in 0..3 {
+                    let body = "x".repeat(len);
+                    let (mut row, tail_row) = if placement == 0 {
+                        (text_row(body), tail())
+                    } else {
+                        let mut tool_row = text_row("x".repeat(len / 2));
+                        tool_row.tool = Some(AppTranscriptTool {
+                            parent_call_id: None,
+                            terminal: None,
+                            call_id: "tool-fixture".into(),
+                            name: "read_file".into(),
+                            args: serde_json::json!({"path":"fixture.txt"}),
+                            effective_args: None,
+                            status: "done".into(),
+                            result: Some(body[len / 2..].to_owned()),
+                            metadata: serde_json::Value::Null,
+                        });
+                        (tool_row, tail())
+                    };
+                    if placement == 2 {
+                        // Escaping can still exhaust the budget even if the
+                        // sum of the raw bodies does not.
+                        row.text.replace_range(..2048, &"\0".repeat(2048));
+                    }
+                    let rows = [row, tail_row];
+                    let window = TranscriptWindow::startup(rows.len());
+                    let mut range = window.range(rows.len()).unwrap();
+                    window.bound_live_tail(&rows, &mut range);
+                    let fits = serde_json::to_vec(&rows[0]).unwrap().len() <= remaining;
+                    assert_eq!(range, (usize::from(!fits))..2);
+                }
+            }
+
+            let rows = [tail(), text_row("🦀".repeat(LIMIT / 4))];
+            let window = TranscriptWindow::startup(rows.len());
+            let mut range = window.range(rows.len()).unwrap();
+            window.bound_live_tail(&rows, &mut range);
+            assert_eq!(range, 1..2);
+
+            let unbounded = TranscriptWindow::new(Some(2), 2).unwrap();
+            let mut range = unbounded.range(rows.len()).unwrap();
+            unbounded.bound_live_tail(&rows, &mut range);
+            assert_eq!(range, 0..2);
         }
     }
 

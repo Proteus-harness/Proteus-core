@@ -48,6 +48,7 @@ fn single_record_reserve(count: usize, written: u64) -> usize {
 // Outliers use the ordinary renderer. The optional staging metadata must not
 // grow in proportion to an arbitrarily long journal.
 const MAX_STAGED_ROOTS: usize = 4096;
+const MAX_CAUSAL_PROSE_PARTS: usize = 8;
 const MIN_TOOL_RESULT_WITNESS_BYTES: usize = 64 * 1024;
 const MAX_TOOL_RESULT_WITNESSES: usize = 256;
 
@@ -58,6 +59,7 @@ struct CausalStage {
     pending_text: Option<PartId>,
     saw_response: bool,
     plain_history: bool,
+    prose_history: bool,
     text_append_rows: Option<usize>,
 }
 
@@ -68,6 +70,7 @@ impl CausalStage {
             pending_text: None,
             saw_response: false,
             plain_history: true,
+            prose_history: true,
             text_append_rows: Some(0),
         }
     }
@@ -115,36 +118,57 @@ impl CausalStage {
                         }
                         let text = matches!(part.payload, ContentPart::Text { .. });
                         self.plain_history &= text;
+                        self.prose_history &= text || reasoning(&part.payload);
                         compact &= text;
                         if Some(part.part_id) == self.pending_text {
                             self.pending_text = None;
                         }
                     }
                 }
-                (!self.saw_response || self.plain_history).then_some(compact && self.plain_history)
+                (!self.saw_response || self.prose_history).then_some(compact && self.plain_history)
+            }
+            JournalEntry::ModelMessageRecorded(item) => {
+                // Completed prose items only contribute an earlier timestamp.
+                // They never certify visibility of a terminal model response.
+                (item.message.parts.len() <= MAX_CAUSAL_PROSE_PARTS
+                    && item.message.parts.iter().all(|part| {
+                        matches!(part.payload, ContentPart::Text { .. }) || reasoning(&part.payload)
+                    }))
+                .then_some(false)
             }
             JournalEntry::ModelResponseRecorded(record) => {
-                if !self.plain_history || self.pending_text.is_some() {
+                if !self.prose_history || self.pending_text.is_some() {
                     return None;
                 }
                 let ModelResponseOutcome::Response { response } = &record.outcome else {
                     return None;
                 };
-                let [message] = response.messages.as_slice() else {
-                    return None;
-                };
-                let [part] = message.parts.as_slice() else {
-                    return None;
-                };
                 if !response.tool_calls.is_empty()
-                    || !matches!(part.payload, ContentPart::Text { .. })
+                    || response.messages.len() > MAX_CAUSAL_PROSE_PARTS
                 {
                     return None;
                 }
-                // A positive commit witness for every response proves the normal
-                // visibility rule without keeping a global set of committed parts.
+                // One later committed text ID proves the ordinary response
+                // visibility rule. Reasoning can accompany it: like text it
+                // needs no future tool timestamp or supersession lookup.
+                let mut witness = None;
+                for (index, part) in response
+                    .messages
+                    .iter()
+                    .flat_map(|message| &message.parts)
+                    .enumerate()
+                {
+                    if index == MAX_CAUSAL_PROSE_PARTS {
+                        return None;
+                    }
+                    if matches!(part.payload, ContentPart::Text { .. }) {
+                        witness.get_or_insert(part.part_id);
+                    } else if !reasoning(&part.payload) {
+                        return None;
+                    }
+                }
+                self.pending_text = Some(witness?);
                 self.saw_response = true;
-                self.pending_text = Some(part.part_id);
                 Some(false)
             }
             JournalEntry::TurnOpened(_) => {
@@ -165,6 +189,13 @@ impl CausalStage {
     fn finish(self) -> Option<RootBindings> {
         self.pending_text.is_none().then_some(self.roots)
     }
+}
+
+fn reasoning(payload: &ContentPart) -> bool {
+    matches!(
+        payload,
+        ContentPart::Reasoning { .. } | ContentPart::ReasoningSummary { .. }
+    )
 }
 
 pub(crate) fn is_display_kind(kind: JournalKind) -> bool {
@@ -688,6 +719,93 @@ mod tests {
         domain::{new_record_id, new_session_id},
         model_standard::{CanonicalMessage, MessageRole},
     };
+
+    #[test]
+    fn reasoning_replay_requires_a_later_text_witness_and_never_uses_compact_rows() {
+        use crate::{
+            core::{ModelMessageRecorded, ModelResponseRecorded},
+            domain::new_exchange_id,
+            model_standard::{
+                CanonicalModelResponse, CanonicalPart, FinishReason, PartProvenance, PartScope,
+            },
+        };
+
+        let mut assistant = CanonicalMessage::text(MessageRole::Assistant, "answer");
+        let mut parts: Vec<CanonicalPart> = assistant.parts.into();
+        let reasoning = CanonicalPart::new(
+            PartProvenance::Model,
+            PartScope::Conversation,
+            ContentPart::ReasoningSummary {
+                text: "outline".into(),
+            },
+        );
+        parts.insert(0, reasoning.clone());
+        assistant.parts = parts.into();
+
+        let response = JournalRecord {
+            schema_version: JOURNAL_SCHEMA_VERSION,
+            record_id: new_record_id(),
+            session_seq: 1,
+            timestamp_ms: 12,
+            session_id: new_session_id(),
+            execution_id: None,
+            thread_id: None,
+            turn_id: None,
+            entry: JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
+                exchange_id: new_exchange_id(),
+                outcome: ModelResponseOutcome::Response {
+                    response: CanonicalModelResponse::new(
+                        assistant.clone(),
+                        vec![],
+                        FinishReason::Stop,
+                    ),
+                },
+            }),
+        };
+
+        let JournalEntry::ModelResponseRecorded(model) = &response.entry else {
+            unreachable!();
+        };
+        let completed = JournalRecord {
+            record_id: new_record_id(),
+            session_seq: 1,
+            timestamp_ms: 10,
+            entry: JournalEntry::ModelMessageRecorded(ModelMessageRecorded {
+                exchange_id: model.exchange_id,
+                message: assistant.clone(),
+            }),
+            ..response.clone()
+        };
+        let mut response = response;
+        response.session_seq = 2;
+        for witnessed in [true, false] {
+            let mut stage = CausalStage::new();
+            assert_eq!(stage.note::<false>(&completed), Some(false));
+            assert!(stage.pending_text.is_none());
+            assert_eq!(stage.note::<false>(&response), Some(false));
+            let mut committed = assistant.clone();
+            if !witnessed {
+                committed.parts = vec![reasoning.clone()].into();
+            }
+            let commit = JournalRecord {
+                record_id: new_record_id(),
+                session_seq: 3,
+                entry: JournalEntry::HistoryMutated(HistoryMutated {
+                    previous_revision: 0,
+                    new_revision: 1,
+                    mutation: HistoryMutationKind::Append,
+                    messages: vec![committed],
+                    compaction: None,
+                    tool_results: vec![],
+                }),
+                ..response.clone()
+            };
+            assert_eq!(stage.note::<false>(&commit), Some(false));
+            assert!(!stage.plain_history);
+            assert_eq!(stage.text_append_rows, None);
+            assert_eq!(stage.finish().is_some(), witnessed);
+        }
+    }
 
     #[test]
     fn only_large_bounded_single_records_get_a_reserve_hint() {

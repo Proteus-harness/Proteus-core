@@ -385,7 +385,8 @@ pub(super) async fn conversation_response(
         ));
     }
 
-    use crate::app_server::conversation::{cached_view_body, project_view};
+    use super::responses::OwnedRows;
+    use crate::app_server::conversation::{cached_view_body, project_view, rebuilt_view_body};
     let storage = state.storage_service()?;
     let resolved = opened.as_ref().map(|_| session_dir.clone());
     let projection = read_display(
@@ -401,12 +402,42 @@ pub(super) async fn conversation_response(
                 store.session_id(),
                 crate::app_server::read_model::rebuild_conversation(store)?,
             );
-            Ok(serde_json::to_vec(&view))
+            Ok(rebuilt_view_body(view, OwnedRows::new))
         },
     )
     .await;
     let body = checked_projection(state, resolved, projection).await?;
     Ok(encoded_json_response(StatusCode::OK, body))
+}
+
+#[cfg(test)]
+#[test]
+fn rebuilt_conversation_body_keeps_the_canonical_wire() {
+    use super::responses::OwnedRows;
+    use crate::app_server::conversation::{project_view, rebuilt_view_body};
+    use crate::contracts::{ConversationSnapshot, ModelContextObservation};
+    use crate::domain::new_session_id;
+    use crate::model_standard::{CanonicalMessage, MessageRole};
+
+    let session = new_session_id();
+    for count in [0, 1, 96, 511, 512, 513] {
+        let messages = (0..count)
+            .map(|i| {
+                CanonicalMessage::text(
+                    MessageRole::Assistant,
+                    format!("{i} \" Escaped 🦀\n").repeat(128),
+                )
+            })
+            .collect();
+        let snapshot = ConversationSnapshot {
+            revision: 7,
+            messages,
+            model_context: vec![ModelContextObservation::HistoryCompacted],
+        };
+        let view = project_view(session, snapshot);
+        let expected = serde_json::to_vec(&view).unwrap();
+        assert_eq!(rebuilt_view_body(view, OwnedRows::new).unwrap(), expected);
+    }
 }
 
 pub(super) async fn usage_response(
@@ -639,26 +670,14 @@ pub(super) fn history_page_response(page: AppTranscriptPage) -> HttpResponse {
         return json_response(StatusCode::OK, &page);
     }
 
-    use std::cell::Cell;
-
-    struct Rows(Cell<Option<Vec<AppTranscriptMessage>>>);
-
-    impl serde::Serialize for Rows {
-        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let rows = self
-                .0
-                .take()
-                .ok_or_else(|| serde::ser::Error::custom("history page encoded twice"))?;
-            serializer.collect_seq(rows)
-        }
-    }
+    use super::responses::OwnedRows;
 
     #[derive(serde::Serialize)]
     struct Page {
         revision: String,
         start: usize,
         total: usize,
-        messages: Rows,
+        messages: OwnedRows<AppTranscriptMessage>,
         base: Option<proteus_contracts::app_protocol::AppTranscriptBase>,
     }
 
@@ -676,7 +695,7 @@ pub(super) fn history_page_response(page: AppTranscriptPage) -> HttpResponse {
             revision,
             start,
             total,
-            messages: Rows(Cell::new(Some(messages))),
+            messages: OwnedRows::new(messages),
             base,
         },
     )

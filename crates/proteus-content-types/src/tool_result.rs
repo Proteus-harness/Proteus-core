@@ -145,6 +145,17 @@ impl ToolResult {
                 return only.render().into_owned().into_boxed_str().into_string();
             }
             (Some(first), Some(second), None) => {
+                // An ordinary two-piece join is cheap, except when rendering
+                // a large JSON string already allocates the entire escaped
+                // body. Write it into the final row rather than retaining
+                // that temporary alongside the join. Arbitrary JSON still
+                // follows the exact-size join below.
+                if let Some(capacity) = first.streamed_pair_capacity(&second) {
+                    let mut text = String::with_capacity(capacity);
+                    write!(text, "{first}\n{second}").expect("write to String");
+                    text.shrink_to_fit();
+                    return text;
+                }
                 return [first.render(), second.render()].join("\n");
             }
             (Some(first), Some(second), Some(third)) => [first, second, third],
@@ -262,6 +273,34 @@ impl<'a> ToolDisplayItem<'a> {
         }
     }
 
+    fn streamed_pair_capacity(&self, other: &Self) -> Option<usize> {
+        const LARGE_JSON_BYTES: usize = 64 * 1024;
+        const MAX_PLAIN_SIBLING_BYTES: usize = 4 * 1024;
+        let left_json = self.json_string_len();
+        let right_json = other.json_string_len();
+        if left_json.unwrap_or(0).max(right_json.unwrap_or(0)) < LARGE_JSON_BYTES {
+            return None;
+        }
+        let left = self.minimum_display_bytes()?;
+        let right = other.minimum_display_bytes()?;
+        // Escaping can grow the destination past its lower bound. Do not
+        // double a large borrowed text sibling that the old join only copies
+        // once. A JSON sibling already needs its own formatted buffer.
+        if (left_json.is_none() && left > MAX_PLAIN_SIBLING_BYTES)
+            || (right_json.is_none() && right > MAX_PLAIN_SIBLING_BYTES)
+        {
+            return None;
+        }
+        left.checked_add(right)?.checked_add(1)
+    }
+
+    fn json_string_len(&self) -> Option<usize> {
+        match self {
+            Self::Json(serde_json::Value::String(text)) => Some(text.len()),
+            _ => None,
+        }
+    }
+
     fn minimum_display_bytes(&self) -> Option<usize> {
         match self {
             Self::Text(text) => Some(text.len()),
@@ -320,6 +359,51 @@ mod tests {
             assert_ne!(result, detached);
             assert_ne!(detached, result);
         }
+    }
+
+    #[test]
+    fn two_piece_large_json_display_matches_streamed_text_and_keeps_no_slack() {
+        let atom = "\u{0}\t\r\n\"\\é𐐀";
+        for bytes in [65_535, 65_536, 65_537, 150_000] {
+            let mut text = atom.repeat(bytes / atom.len());
+            text.extend(std::iter::repeat_n('x', bytes - text.len()));
+            let large = ToolContent::Json { value: json!(text) };
+            for other in [
+                ToolContent::Text {
+                    text: "title".into(),
+                },
+                ToolContent::Image {
+                    mime_type: "image/png".into(),
+                    data: "blob".into(),
+                },
+                ToolContent::Json {
+                    value: json!("more\nquoted text"),
+                },
+                ToolContent::Json {
+                    value: json!({"fallback":[13, true]}),
+                },
+                ToolContent::Text {
+                    text: "wide plain sibling".repeat(8192),
+                },
+            ] {
+                for content in [
+                    vec![large.clone(), other.clone()],
+                    vec![other, large.clone()],
+                ] {
+                    let result = ToolResult::ok("pair".into(), "").with_content(content);
+                    let expected = content_text_from_stream(&result);
+                    let actual = result.text_or_status();
+                    assert_eq!(actual.as_bytes(), expected);
+                    assert_eq!(actual.capacity(), actual.len());
+                }
+            }
+        }
+    }
+
+    fn content_text_from_stream(result: &ToolResult) -> Vec<u8> {
+        let mut expected = Vec::new();
+        result.write_text_or_status(&mut expected).unwrap();
+        expected
     }
 
     #[test]
