@@ -127,13 +127,10 @@ fn scan_usage_window(
     let skip = if range.start == 0 {
         0
     } else {
-        bytes
-            .iter()
-            .position(|&byte| byte == b'\n')
-            .map_or(bytes.len(), |end| end + 1)
+        memchr::memchr(b'\n', &bytes).map_or(bytes.len(), |end| end + 1)
     };
     let examined_from = range.start + skip as u64;
-    for line in bytes[skip..].rsplit(|&byte| byte == b'\n') {
+    for line in newest_usage_lines(&bytes[skip..]) {
         // On the wider scan, an unrelated variant need not allocate its
         // tool result or arguments. A possible match is still validated as
         // the ordinary EventEnvelope; neither a hint nor a foreign row wins.
@@ -166,6 +163,40 @@ fn scan_usage_window(
         }
     }
     Ok((None, examined_from))
+}
+
+// The bounded tail can include one tool record spanning most of a window.
+// Search delimiters in byte groups without inspecting JSON or UTF-8 here.
+fn newest_usage_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut end = bytes.len();
+    memchr::memrchr_iter(b'\n', bytes)
+        .map(|separator| separator + 1)
+        .chain(Some(0))
+        .map(move |start| {
+            let line = &bytes[start..end];
+            end = start.saturating_sub(1);
+            line
+        })
+}
+
+#[cfg(test)]
+#[test]
+fn newest_usage_lines_match_slice_rsplit_for_every_subrange() {
+    let mut bytes = Vec::new();
+    for &width in &[0, 1, 2, 15, 16, 31, 32, 63, 64, 65, 129] {
+        bytes.extend(std::iter::repeat_n(b'x', width));
+        bytes.extend_from_slice(b"\0\xff\r\n\n");
+    }
+    for start in 0..=bytes.len() {
+        for end in [start, (start + 32).min(bytes.len()), bytes.len()] {
+            let window = &bytes[start..end];
+            assert_eq!(
+                newest_usage_lines(window).collect::<Vec<_>>(),
+                window.rsplit(|&b| b == b'\n').collect::<Vec<_>>(),
+                "range {start}..{end}"
+            );
+        }
+    }
 }
 
 /// Both the live runtime and stored sessions supply the authoritative UUID.

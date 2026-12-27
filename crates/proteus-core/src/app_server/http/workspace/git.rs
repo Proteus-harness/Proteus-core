@@ -179,23 +179,24 @@ pub(super) struct VisibleFiles {
 
 impl VisibleFiles {
     pub(super) fn paths(&self) -> impl Iterator<Item = &str> {
-        let bytes = &self.bytes;
-        // Each NUL ends a complete record. Do not interpret an unfinished
-        // suffix at the byte limit or require the whole listing to be UTF-8.
-        memchr::memchr_iter(0, bytes)
-            .scan(0, |begin, end| {
-                let path = &bytes[*begin..end];
-                *begin = end + 1;
-                Some(path)
-            })
-            .filter(|path| !path.is_empty())
-            .filter_map(|path| std::str::from_utf8(path).ok())
+        complete_records(&self.bytes).filter_map(|path| std::str::from_utf8(path).ok())
     }
 }
 
 #[cfg(test)]
 mod visible_path_tests {
-    use super::VisibleFiles;
+    use super::{VisibleFiles, complete_records};
+
+    #[test]
+    fn nul_records_borrow_complete_ranges_and_leave_path_validation_to_callers() {
+        let raw = b"\0one\0\0\xff two\0partial";
+        let records = complete_records(raw).collect::<Vec<_>>();
+        assert_eq!(records, [b"one".as_slice(), b"\xff two"]);
+        assert_eq!(records[0].as_ptr(), raw[1..].as_ptr());
+        assert_eq!(records[1].as_ptr(), raw[6..].as_ptr());
+        assert!(complete_records(b"unterminated").next().is_none());
+        assert!(complete_records(b"\0\0").next().is_none());
+    }
 
     #[test]
     fn visible_paths_borrow_only_complete_individually_valid_names() {
@@ -240,10 +241,13 @@ fn take_fields<'a, const N: usize>(
 
 /// NUL-terminated records; an incomplete final record cut at the cap is dropped.
 fn complete_records(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let complete = bytes.iter().rposition(|b| *b == 0).map_or(0, |i| i + 1);
-    bytes[..complete]
-        .split(|b| *b == 0)
-        .filter(|s| !s.is_empty())
+    memchr::memchr_iter(0, bytes)
+        .scan(0, |begin, end| {
+            let record = &bytes[*begin..end];
+            *begin = end + 1;
+            Some(record)
+        })
+        .filter(|record| !record.is_empty())
 }
 
 // Deleted files have no canonical leaf. Check every existing ancestor and reject

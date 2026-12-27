@@ -603,3 +603,49 @@ fn two_binding_extension_checks_cold_witnesses_and_keeps_result_order() {
     assert_eq!(updated[3], bindings[1].message(second));
     assert!(history[0].parts.is_cold());
 }
+
+#[test]
+fn rebase_two_settled_results_preserves_first_match_and_pending_order() {
+    let a = ToolCall::new("a", "probe", json!({}));
+    let b = ToolCall::new("b", "probe", json!({}));
+    let calls = [a, b];
+    let bindings = calls.clone().map(WorkflowToolResultBinding::new);
+    let prefix = call_history(&calls);
+    let mut capture = HistoryCapture::new(&prefix, &bindings).unwrap();
+    let mut current = prefix.clone();
+    for id in ["b", "a"] {
+        capture
+            .record(&mut current, &ToolResult::ok(id.into(), id))
+            .unwrap();
+    }
+    let [first, second] = &current[prefix.len()..] else {
+        panic!("both calls settled");
+    };
+    let next = CanonicalMessage::text(MessageRole::Assistant, "next model item");
+    let mut partial = prefix.clone();
+    partial.extend([next.clone(), second.clone()]);
+    let (_, rebased) = capture
+        .rebase(&current, &partial, &bindings[..1], false)
+        .unwrap();
+    assert_eq!(&rebased[..partial.len()], &partial);
+    assert_eq!(rebased.last(), Some(first));
+
+    let mut edited = first.clone();
+    edited.parts[0].payload = ContentPart::Text {
+        text: "not the captured result".into(),
+    };
+    let mut both = prefix;
+    both.extend([next, second.clone(), first.clone(), edited.clone()]);
+    let (_, rebased) = capture.rebase(&current, &both, &[], false).unwrap();
+    assert_eq!(rebased, both);
+    let end = both.len();
+    both[end - 2] = edited;
+    both[end - 1] = first.clone();
+    assert_eq!(
+        capture
+            .rebase(&current, &both, &[], false)
+            .unwrap_err()
+            .to_string(),
+        "checkpoint changed a committed tool result"
+    );
+}

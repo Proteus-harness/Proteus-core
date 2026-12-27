@@ -141,6 +141,17 @@ impl ToolResult {
         // Keep exact sizing for short structured results without a sizing pass.
         let head = match (items.next(), items.next(), items.next()) {
             (None, _, _) => return self.empty_status().to_owned(),
+            (Some(ToolDisplayItem::Json(value @ serde_json::Value::String(text))), None, _)
+                if text.len() >= 64 * 1024 =>
+            {
+                // Compact Value display uses this same Serde serializer.
+                // Skip forwarding every escaped fragment through fmt into
+                // another string when this value is the entire display.
+                return serde_json::to_string(value)
+                    .expect("serialize a tool JSON display string")
+                    .into_boxed_str()
+                    .into_string();
+            }
             (Some(only), None, _) => {
                 return only.render().into_owned().into_boxed_str().into_string();
             }
@@ -358,6 +369,31 @@ mod tests {
             edit(&mut detached);
             assert_ne!(result, detached);
             assert_ne!(detached, result);
+        }
+    }
+
+    #[test]
+    fn large_single_json_string_keeps_the_compact_display_and_capacity() {
+        for atom in [
+            "plain text ",
+            "line \n\0\t\\\"\r",
+            "строка 🧪\u{2028}\u{2029}",
+            "source line (quoted) \n    return 1;\n",
+        ] {
+            for size in [3, 65_535, 65_536, 65_537, 163_840] {
+                let mut text = atom.repeat(size / atom.len());
+                text.extend(std::iter::repeat_n('x', size - text.len()));
+                let value = json!(text);
+                let result = ToolResult::ok("single-json".into(), "").with_content(vec![
+                    ToolContent::Json {
+                        value: value.clone(),
+                    },
+                ]);
+                let displayed = result.text_or_status();
+                assert_eq!(displayed, format!("{value}"));
+                assert_eq!(displayed.as_bytes(), content_text_from_stream(&result));
+                assert_eq!(displayed.capacity(), displayed.len());
+            }
         }
     }
 

@@ -415,8 +415,20 @@ fn parse_status<T>(
 }
 
 fn status_fields<const N: usize>(record: &str) -> Result<[&str; N]> {
-    super::take_fields(record.splitn(N, ' '))
-        .ok_or_else(|| anyhow::anyhow!("invalid Git status record"))
+    let mut fields = [""; N];
+    if let Some((last, prefix)) = fields.split_last_mut() {
+        let mut separators = memchr::memchr_iter(b' ', record.as_bytes());
+        let mut start = 0;
+        for slot in prefix {
+            let end = separators.next().context("invalid Git status record")?;
+            // An ASCII delimiter always starts on a UTF-8 character boundary.
+            *slot = &record[start..end];
+            start = end + 1;
+        }
+        // The last field is the path, including any more spaces.
+        *last = &record[start..];
+    }
+    Ok(fields)
 }
 
 impl<T> Scan<T> {
@@ -471,6 +483,36 @@ fn combined(staged: Option<ChangeStatus>, unstaged: Option<ChangeStatus>) -> Cha
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_status_fields_preserve_empty_fields_and_the_remaining_path() {
+        fn compare<const N: usize>(record: &str) {
+            assert_eq!(
+                status_fields::<N>(record).ok(),
+                super::super::take_fields(record.splitn(N, ' '))
+            );
+        }
+
+        for value in [
+            "",
+            "        ",
+            "prefix   field tail with spaces",
+            "1 M. N... 100644 100644 100644 a b  src/é name ",
+            "u UU N... 1 2 3 4 a b c path\n🦀",
+        ] {
+            for end in 0..=value.len() {
+                let Some(record) = value.get(..end) else {
+                    continue;
+                };
+                compare::<0>(record);
+                compare::<1>(record);
+                compare::<2>(record);
+                compare::<9>(record);
+                compare::<10>(record);
+                compare::<11>(record);
+            }
+        }
+    }
 
     #[test]
     fn derived_git_status_uses_the_captured_commit_when_head_moves() -> Result<()> {

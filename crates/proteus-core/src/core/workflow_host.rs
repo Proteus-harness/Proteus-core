@@ -423,19 +423,21 @@ async fn execute_tool_batch(
     // tool context needs its own snapshot, not each dispatch future.
     let execute = |call| host.execute_tool_inner(Cow::Borrowed(task), call);
     let mut results = Vec::with_capacity(calls.len());
-    let mut queue = calls.into_iter().peekable();
-    while let Some(call) = queue.next() {
+    let mut queue = calls.into_iter();
+    while let Some(call) = queue.as_slice().first() {
         let task_group = call.name == TASK_TOOL;
-        if !task_group && !ordinary_parallel(&call) {
-            results.push(execute(call).await?);
+        if !task_group && !ordinary_parallel(call) {
+            results.push(execute(queue.next().expect("pending call")).await?);
             continue;
         }
-        let mut group = vec![call];
-        while queue.peek().is_some_and(|next| {
-            (task_group && next.name == TASK_TOOL) || (!task_group && ordinary_parallel(next))
-        }) {
-            group.push(queue.next().expect("peeked call"));
-        }
+        // These calls already occupy a contiguous range in the batch.
+        // Borrow it for eligibility, then consume only this group in order.
+        let group_len = 1 + queue.as_slice()[1..]
+            .iter()
+            .take_while(|next| {
+                (task_group && next.name == TASK_TOOL) || (!task_group && ordinary_parallel(next))
+            })
+            .count();
         let mut parallel = !task_group;
         if task_group {
             if let Some(control) = host
@@ -443,7 +445,7 @@ async fn execute_tool_batch(
                 .agent()
                 .ok()
                 .and_then(|ctx| ctx.agent_control.as_ref())
-                && calls_are_parallel_eligible(&group, &control.profiles())
+                && calls_are_parallel_eligible(&queue.as_slice()[..group_len], &control.profiles())
             {
                 let delegated_batch = spec_for(TASK_TOOL).is_some()
                     && host
@@ -452,12 +454,13 @@ async fn execute_tool_batch(
                         .tools
                         .entry(TASK_TOOL)
                         .is_some_and(|entry| owns_tool_source(&entry.source));
-                parallel = !delegated_batch || control.permits_task_parallelism(group.len()).await;
+                parallel = !delegated_batch || control.permits_task_parallelism(group_len).await;
             }
             host.ensure_active()?;
         }
+        let group = queue.by_ref().take(group_len);
         if parallel {
-            collect_parallel_group(group.into_iter().map(execute), &mut results).await?;
+            collect_parallel_group(group.map(execute), &mut results).await?;
         } else {
             for call in group {
                 results.push(execute(call).await?);

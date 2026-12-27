@@ -758,15 +758,37 @@ fn compact_json(value: &serde_json::Value, max_bytes: usize) -> serde_json::Valu
     match write_tool_preview_json(writer, value, max_bytes) {
         Ok(()) => value.clone(),
         Err(error) if error.io_error_kind() == Some(std::io::ErrorKind::WriteZero) => {
-            // Serde writes valid UTF-8. Only the last scalar can be split by the limit.
-            let preview = prefix
-                .utf8_chunks()
-                .next()
-                .map_or("", |chunk| chunk.valid());
-            serde_json::json!({"truncated": true, "preview": preview})
+            truncated_tool_preview(prefix)
         }
         Err(error) => panic!("failed to serialize JSON value: {error}"),
     }
+}
+
+// Only the final scalar can be split: serde has already supplied UTF-8.
+// Transfer the bounded writer's buffer instead of allocating a second copy
+// for the display string. Keep the old exact-length retained capacity.
+#[inline(never)]
+fn truncated_tool_preview(prefix: Vec<u8>) -> serde_json::Value {
+    use serde_json::Value;
+
+    let mut text = match String::from_utf8(prefix) {
+        Ok(text) => text,
+        Err(error) => {
+            let valid = error.utf8_error().valid_up_to();
+            let mut bytes = error.into_bytes();
+            bytes.truncate(valid);
+            String::from_utf8(bytes).expect("valid tool preview prefix")
+        }
+    };
+    text.shrink_to_fit();
+    Value::Object(
+        [
+            ("truncated".to_owned(), Value::Bool(true)),
+            ("preview".to_owned(), Value::String(text)),
+        ]
+        .into_iter()
+        .collect(),
+    )
 }
 
 // A large unescaped string can make serde scan well past the bounded
@@ -937,6 +959,35 @@ fn shallow_tool_card_proof_keeps_exact_json_and_clipping() {
                 serde_json::to_vec(&actual).unwrap(),
                 serde_json::to_vec(&expected).unwrap()
             );
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn truncated_tool_preview_transfers_the_valid_prefix_without_capacity_slack() {
+    let ascii = "current tool argument: ";
+    let part = format!("{ascii}é🧪©你\n\u{0000}");
+    for repeats in [1, 200, 400] {
+        let text = part.repeat(repeats);
+        for len in 0..text.len() {
+            // Simulate a bounded writer that ended after any byte, with
+            // spare allocation as it does after geometric growth.
+            let mut prefix = Vec::with_capacity(len + 51);
+            prefix.extend_from_slice(&text.as_bytes()[..len]);
+            let expected = &text[..text.floor_char_boundary(len)];
+            let value = truncated_tool_preview(prefix);
+            assert_eq!(
+                serde_json::to_vec(&value).unwrap(),
+                serde_json::to_vec(&serde_json::json!({
+                    "truncated": true, "preview": expected
+                }))
+                .unwrap()
+            );
+            let serde_json::Value::String(preview) = &value["preview"] else {
+                panic!("expected a string");
+            };
+            assert_eq!(preview.capacity(), expected.len());
         }
     }
 }

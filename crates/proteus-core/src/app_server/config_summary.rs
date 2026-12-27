@@ -62,17 +62,78 @@ fn render_config_summary(summary: &ConfigSummary, subagent_surface: &str) -> Str
     if summary.registered_tools.is_empty() {
         text.push_str("\n  (none)");
     } else {
+        let tools = &summary.registered_tools;
+        if tools.len() >= 32
+            || tools
+                .first()
+                .is_some_and(|tool| tool.description.len() >= 16 * 1024)
+            || tools
+                .last()
+                .is_some_and(|tool| tool.description.len() >= 16 * 1024)
+        {
+            reserve_tool_display(&mut text, tools);
+        }
+        for tool in tools {
+            text.push_str("\n  - ");
+            text.push_str(&tool.name);
+            text.push_str(" [");
+            text.push_str(&tool.source);
+            text.push(' ');
+            text.push_str(&tool.safety);
+            text.push_str("] ");
+            text.push_str(&tool.description);
+        }
+    }
+
+    text
+}
+
+#[inline(never)]
+fn reserve_tool_display(text: &mut String, tools: &[ConfigTool]) {
+    const SEPARATORS: usize = "\n  - ".len() + " [".len() + " ".len() + "] ".len();
+    // Descriptions can dominate the text. Size the final append once from
+    // already owned UTF-8 strings rather than growing tier by tier.
+    let extra = tools.iter().fold(0usize, |total, tool| {
+        total.saturating_add(
+            SEPARATORS
+                + tool.name.len()
+                + tool.source.len()
+                + tool.safety.len()
+                + tool.description.len(),
+        )
+    });
+    let _ = text.try_reserve_exact(extra);
+}
+
+#[cfg(test)]
+#[test]
+fn tool_display_keeps_utf8_fields_and_exact_wide_capacity() {
+    let mut summary = ConfigSummary::default();
+    for (count, repeats) in [(1, 1), (31, 2), (32, 12), (33, 12), (2, 2_048)] {
+        summary.registered_tools = (0..count)
+            .map(|index| ConfigTool {
+                name: format!("tool {index}\n"),
+                source: "work/🧪".into(),
+                safety: "[mode]".into(),
+                description: "Résumé 例\0\n".repeat(repeats),
+                ..Default::default()
+            })
+            .collect();
+        let mut tail = String::from("\nregistered tools:");
         for tool in &summary.registered_tools {
             write!(
-                text,
+                tail,
                 "\n  - {} [{} {}] {}",
                 tool.name, tool.source, tool.safety, tool.description
             )
             .unwrap();
         }
+        let display = render_config_summary(&summary, "fixture");
+        assert!(display.ends_with(&tail));
+        if count >= 32 || repeats >= 2_048 {
+            assert_eq!(display.capacity(), display.len());
+        }
     }
-
-    text
 }
 
 fn registered_tool_summaries(tools: &ToolRegistry) -> Vec<ConfigTool> {

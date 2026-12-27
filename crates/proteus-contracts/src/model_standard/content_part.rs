@@ -260,8 +260,15 @@ impl CanonicalMessage {
     }
 }
 
+// Share the Unicode scan between the visible and reasoning projection loops.
+#[inline(never)]
+fn has_visible_text(text: &str) -> bool {
+    // A visible part keeps its original bytes, including trailing whitespace.
+    !text.trim_start().is_empty()
+}
+
 fn join_visible_parts<'a>(parts: impl Iterator<Item = &'a str>) -> String {
-    let mut parts = parts.filter(|text| !text.trim().is_empty());
+    let mut parts = parts.filter(|text| has_visible_text(text));
     let Some(first) = parts.next() else {
         return String::new();
     };
@@ -310,6 +317,39 @@ fn default_part_semantics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visible_parts_keep_their_original_whitespace_and_order() {
+        let cases = [
+            "",
+            " ",
+            "\u{85}\u{2003}",
+            "\u{b}",
+            "\u{200b}",
+            "  a ",
+            "x\n",
+            "é🦀\t",
+        ];
+        for count in 0..=30 {
+            for seed in 0..cases.len() {
+                let input = (0..count)
+                    .map(|i| cases[(seed + i) % cases.len()])
+                    .collect::<Vec<_>>();
+                let expected = input
+                    .iter()
+                    .copied()
+                    .filter(|text| !text.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert_eq!(join_visible_parts(input.into_iter()), expected);
+            }
+        }
+        let padded = format!(" visible{}", " ".repeat(128 * 1024));
+        assert_eq!(
+            join_visible_parts(["\u{2003}", padded.as_str(), "\u{85}"].into_iter()),
+            padded
+        );
+    }
 
     #[test]
     fn opaque_parts_retain_order_identity_and_conversation_scope_without_display_text() {

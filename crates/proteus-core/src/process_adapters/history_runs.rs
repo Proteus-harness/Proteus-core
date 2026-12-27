@@ -82,9 +82,22 @@ pub(super) fn packed(rows: &[Row]) -> Option<Vec<Row>> {
     if !eligible(rows) {
         return None;
     }
-    let refs = rows.iter().filter(|r| stub(r)).count();
 
-    let mut result = Vec::with_capacity(rows.len() - refs + 1);
+    // Eligibility checked the complete immutable opening. Each adjacent
+    // pair of admitted references collapses one row on the wire. A chat
+    // with isolated references cannot repay the cost of cloning its rows.
+    let mut previous_ref = false;
+    let mut removed = 0;
+    for row in rows {
+        let current_ref = row.metadata.is_history_ref();
+        removed += usize::from(previous_ref && current_ref);
+        previous_ref = current_ref;
+    }
+    if removed < MIN_REFS / 2 {
+        return None;
+    }
+
+    let mut result = Vec::with_capacity(rows.len() - removed);
     let mut rest = rows;
     while let Some(first) = rest.first() {
         if !stub(first) {
@@ -100,7 +113,8 @@ pub(super) fn packed(rows: &[Row]) -> Option<Vec<Row>> {
         }
         rest = &rest[count..];
     }
-    (result.len() + MIN_REFS / 2 <= rows.len()).then_some(result)
+    debug_assert_eq!(result.len(), rows.len() - removed);
+    Some(result)
 }
 
 pub(super) fn has_runs(rows: &[Row]) -> bool {
@@ -302,6 +316,32 @@ mod tests {
             // A missing singleton now refers to the next source row.
             changed.remove(0);
             assert!(expanded(&changed, &opening).is_err());
+        }
+    }
+
+    #[test]
+    fn pack_requires_exactly_the_existing_net_savings() {
+        let opening = refs();
+        for joined in [1, MIN_REFS / 2, MIN_REFS / 2 + 1] {
+            let mut input = opening[..joined].to_vec();
+            for stub in &opening[joined..] {
+                input.push(Row::text(MessageRole::User, "a normal interleaved turn"));
+                input.push(stub.clone());
+            }
+            assert!(eligible(&input));
+            if joined <= MIN_REFS / 2 {
+                assert!(packed(&input).is_none());
+            } else {
+                let packed = packed(&input).expect("exact minimum rows saved");
+                assert_eq!(packed.len(), input.len() - MIN_REFS / 2);
+                assert_eq!(expanded(&packed, &opening).unwrap(), input);
+            }
+
+            // The front of the history may already contain an adequate run.
+            // Continue checking every remaining reference before packing it.
+            input.last_mut().unwrap().name = Some("x".repeat(4 * 1024 * 1024 + 1));
+            assert!(!eligible(&input));
+            assert!(packed(&input).is_none());
         }
     }
 }

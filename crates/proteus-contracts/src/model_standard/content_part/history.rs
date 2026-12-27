@@ -132,26 +132,29 @@ fn json_string_content_bytes(text: &str) -> Option<usize> {
     text.as_bytes()
         .chunks(4_096)
         .try_fold(text.len(), |len, chunk| {
-            // Media data and ordinary prose often have long unescaped spans.
-            // Start exact counting at the first possible escaped byte group.
-            let (words, _) = chunk.as_chunks::<8>();
-            let plain = words
-                .iter()
-                .position(has_json_escape_byte)
-                .unwrap_or(words.len())
-                * 8;
-            // The largest extra is five bytes per byte (\u0000), so the chunk
-            // sum fits in u16 and the compiler can use a narrow vector reduction.
-            let extras = chunk[plain..]
-                .iter()
-                .map(|&byte| {
-                    let short_control = matches!(byte, b'\x08'..=b'\x0A' | b'\x0C'..=b'\x0D');
-                    let short = short_control || byte == b'"' || byte == b'\\';
-                    u16::from(short) + 5 * u16::from(byte < 0x20 && !short_control)
-                })
-                .sum::<u16>();
-            len.checked_add(usize::from(extras))
+            len.checked_add(usize::from(json_escape_bytes(chunk)))
         })
+}
+
+// A chunk is at most 4096 bytes. Five extra bytes per escaped byte fit
+// in u16; the short singleton case shares the same escape counting.
+#[inline]
+fn json_escape_bytes(chunk: &[u8]) -> u16 {
+    // Media data and prose often have long unchanged spans.
+    let (words, _) = chunk.as_chunks::<8>();
+    let plain = words
+        .iter()
+        .position(has_json_escape_byte)
+        .unwrap_or(words.len())
+        * 8;
+    chunk[plain..]
+        .iter()
+        .map(|&byte| {
+            let short_control = matches!(byte, b'\x08'..=b'\x0A' | b'\x0C'..=b'\x0D');
+            let short = short_control || byte == b'"' || byte == b'\\';
+            u16::from(short) + 5 * u16::from(byte < 0x20 && !short_control)
+        })
+        .sum()
 }
 
 // Common empty metadata and argument containers have fixed compact JSON sizes.
@@ -159,6 +162,23 @@ fn value_bytes(value: &Value) -> usize {
     match value {
         Value::Null => NULL_JSON_BYTES,
         Value::Object(fields) if fields.is_empty() => b"{}".len(),
+        Value::Object(fields) if fields.len() == 1 => {
+            // A path argument often has one short string field. Count both
+            // escaped strings and fixed object punctuation directly.
+            const SHORT_FIELD_BYTES: usize = 64;
+            if let Some((key, Value::String(text))) = fields.iter().next()
+                && key.len() <= SHORT_FIELD_BYTES
+                && text.len() <= SHORT_FIELD_BYTES
+            {
+                key.len()
+                    + text.len()
+                    + b"{\"\":\"\"}".len()
+                    + usize::from(json_escape_bytes(key.as_bytes()))
+                    + usize::from(json_escape_bytes(text.as_bytes()))
+            } else {
+                json_bytes(value)
+            }
+        }
         Value::Array(items) if items.is_empty() => b"[]".len(),
         Value::String(text) if text.len() >= LARGE_JSON_STRING_BYTES => {
             json_string_content_bytes(text)
@@ -333,6 +353,23 @@ mod exact_size_tests {
             let ordinary = serde_json::to_vec(&input).unwrap();
             assert_eq!(json_string_content_bytes(&input), Some(ordinary.len() - 2));
             assert_eq!(value_bytes(&Value::String(input)), ordinary.len());
+        }
+    }
+
+    #[test]
+    fn short_singleton_object_counts_exact_json_including_escapes() {
+        for key in ["", "path", "\0\"\\ é文", "😀"] {
+            for len in [0, 1, 7, 8, 9, 63, 64, 65, 128] {
+                for suffix in ["", "é🦀", "\t\r\\\"\0"] {
+                    let mut text = "x".repeat(len);
+                    text.push_str(suffix);
+                    let value = json!({ (key): text });
+                    assert_eq!(
+                        value_bytes(&value),
+                        serde_json::to_vec(&value).unwrap().len()
+                    );
+                }
+            }
         }
     }
 

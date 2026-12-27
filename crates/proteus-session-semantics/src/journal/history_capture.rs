@@ -8,7 +8,7 @@ use anyhow::{Result, ensure};
 
 use crate::{
     contracts::WorkflowToolResultBinding,
-    domain::{ToolCall, ToolResult},
+    domain::{MessageId, ToolCall, ToolResult},
     model_standard::CanonicalMessage,
 };
 
@@ -68,6 +68,75 @@ impl BindingLookup {
             self.settled[node] += 1;
             node += node & node.wrapping_neg();
         }
+    }
+}
+
+enum ResultPositions {
+    Single(Option<usize>),
+    Pair([Option<usize>; 2]),
+    Indexed(HashMap<MessageId, Option<usize>>),
+}
+
+impl ResultPositions {
+    // Keep the already-agreeing prefix path out of the mismatch's index code.
+    #[inline(never)]
+    fn from_mismatch(proposed: &[CanonicalMessage], suffix: &[CanonicalMessage]) -> Self {
+        match suffix {
+            [message] => Self::Single(proposed.iter().position(|row| row.id == message.id)),
+            // Leave older decoded records with repeated IDs on the exact generic path.
+            [first, second] if first.id != second.id => {
+                Self::Pair(two_result_positions(proposed, first.id, second.id))
+            }
+            _ => {
+                let keys = if suffix.len() < proposed.len() {
+                    suffix
+                } else {
+                    proposed
+                };
+                let mut positions: HashMap<_, _> =
+                    keys.iter().map(|message| (message.id, None)).collect();
+                for (index, message) in proposed.iter().enumerate() {
+                    if let Some(slot) = positions.get_mut(&message.id) {
+                        slot.get_or_insert(index);
+                    }
+                }
+                Self::Indexed(positions)
+            }
+        }
+    }
+
+    fn find(&self, row: &CanonicalMessage, suffix: &[CanonicalMessage]) -> Option<usize> {
+        match self {
+            Self::Single(index) => *index,
+            Self::Pair(indices) => indices[usize::from(row.id != suffix[0].id)],
+            Self::Indexed(positions) => positions.get(&row.id).copied().flatten(),
+        }
+    }
+}
+
+// Two results can settle before the next checkpoint. Find each first
+// match without hashing every proposal row, and stop when both are known.
+fn two_result_positions(
+    proposed: &[CanonicalMessage],
+    first: MessageId,
+    second: MessageId,
+) -> [Option<usize>; 2] {
+    let Some(index) = proposed
+        .iter()
+        .position(|row| row.id == first || row.id == second)
+    else {
+        return [None, None];
+    };
+    let remaining = |id| {
+        proposed[index + 1..]
+            .iter()
+            .position(|row| row.id == id)
+            .map(|position| index + 1 + position)
+    };
+    if proposed[index].id == first {
+        [Some(index), remaining(second)]
+    } else {
+        [remaining(first), Some(index)]
     }
 }
 
@@ -152,33 +221,11 @@ impl HistoryCapture {
                 ),
             "checkpoint discarded committed history without a new compaction"
         );
-        // Only recorded results can be carried across the checkpoint. One
-        // result needs only the first matching position, not a hash per row.
+        // Only recorded results can carry across the checkpoint. A small
+        // suffix needs just the first match for each ID, not an index.
         let suffix = &current[self.base..];
-        let (single, proposed_by_id) = match suffix {
-            [message] => (
-                proposed.iter().position(|row| row.id == message.id),
-                HashMap::new(),
-            ),
-            _ => {
-                let keys = if suffix.len() < proposed.len() {
-                    suffix
-                } else {
-                    proposed.as_ref()
-                };
-                let mut positions: HashMap<_, _> =
-                    keys.iter().map(|message| (message.id, None)).collect();
-                for (index, message) in proposed.iter().enumerate() {
-                    if let Some(slot) = positions.get_mut(&message.id) {
-                        slot.get_or_insert(index);
-                    }
-                }
-                (None, positions)
-            }
-        };
-        let accepted = |message: &CanonicalMessage| {
-            single.or_else(|| proposed_by_id.get(&message.id).copied().flatten())
-        };
+        let positions = ResultPositions::from_mismatch(&proposed, suffix);
+        let accepted = |message: &CanonicalMessage| positions.find(message, suffix);
         // Reserve space before copying the prefix: one pending result should
         // not double the retained capacity of the entire conversation.
         let carry = suffix

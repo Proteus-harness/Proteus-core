@@ -162,8 +162,8 @@ async fn read_line(reader: &mut (impl AsyncBufRead + Unpin), line: &mut Vec<u8>)
         if chunk.is_empty() {
             return Ok(!line.is_empty());
         }
-        let end = if !line.is_empty() && chunk.len() >= 1024 && !chunk.contains(&b'\n') {
-            None
+        let end = if chunk.len() >= 64 {
+            memchr::memchr(b'\n', chunk)
         } else {
             chunk.iter().position(|byte| *byte == b'\n')
         };

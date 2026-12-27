@@ -281,16 +281,43 @@ fn snapshot_path(key: &[u8; 32]) -> Option<PathBuf> {
 }
 
 fn read_snapshot(path: &Path) -> Option<ModelCatalog> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(MAX_SNAPSHOT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    const PREFIX_BYTES: usize = 4 * 1024;
+    const READ_LIMIT: u64 = MAX_SNAPSHOT_BYTES as u64 + 1;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut prefix = [0; PREFIX_BYTES];
+    let mut len = 0;
+    while len < prefix.len() {
+        match file.read(&mut prefix[len..]) {
+            Ok(0) => break,
+            Ok(bytes) => len += bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    let mut owned;
+    let bytes = if len == PREFIX_BYTES {
+        owned = Vec::new();
+        if let Ok(metadata) = file.metadata()
+            && metadata.is_file()
+        {
+            // This is only a size hint. The full length is still checked.
+            let hint = metadata.len().saturating_add(1).min(READ_LIMIT) as usize;
+            let _ = owned.try_reserve_exact(hint);
+        }
+        // If the hint could not reserve memory, keep the ordinary bounded read.
+        owned.try_reserve_exact(PREFIX_BYTES).ok()?;
+        owned.extend_from_slice(&prefix);
+        file.take(READ_LIMIT - PREFIX_BYTES as u64)
+            .read_to_end(&mut owned)
+            .ok()?;
+        owned.as_slice()
+    } else {
+        &prefix[..len]
+    };
     if bytes.len() > MAX_SNAPSHOT_BYTES {
         return None;
     }
-    let catalog: ModelCatalog = serde_json::from_slice(&bytes).ok()?;
+    let catalog: ModelCatalog = serde_json::from_slice(bytes).ok()?;
     catalog.validate().ok()?;
     Some(catalog)
 }
@@ -392,6 +419,24 @@ mod tests {
         write_snapshot(&path, None).unwrap();
         assert!(!path.exists());
     }
+    #[test]
+    fn disk_snapshot_read_still_requires_exact_bytes_at_the_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("catalog.json");
+        let catalog = test_catalog();
+        let mut bytes = serde_json::to_vec(&catalog).unwrap();
+        bytes.resize(MAX_SNAPSHOT_BYTES, b' ');
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(read_snapshot(&path), Some(catalog));
+        bytes.push(b' ');
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(read_snapshot(&path).is_none());
+        bytes.pop();
+        bytes[MAX_SNAPSHOT_BYTES - 1] = b'x';
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(read_snapshot(&path).is_none());
+    }
+
     #[test]
     fn disk_snapshot_accepts_exact_budget_and_keeps_it_on_oversize_refresh() {
         let directory = tempfile::tempdir().unwrap();

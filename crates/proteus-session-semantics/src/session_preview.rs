@@ -228,7 +228,7 @@ fn session_preview_text(text: &str) -> Option<String> {
     }
     // The public preview limit counts Unicode scalar values, not bytes.
     if text.len() > PREVIEW_CHARS
-        && let Some((end, next)) = text.char_indices().nth(PREVIEW_CHARS)
+        && let Some((end, next)) = preview_limit(text)
     {
         // A visible scalar past the limit already proves truncation. Only
         // inspect the suffix when that first extra scalar is whitespace.
@@ -245,9 +245,43 @@ fn session_preview_text(text: &str) -> Option<String> {
     Some(text.trim_end().to_owned())
 }
 
+fn preview_limit(text: &str) -> Option<(usize, char)> {
+    let end = text.floor_char_boundary(PREVIEW_CHARS);
+    let (prefix, rest) = text.split_at(end);
+    // Count the bounded prefix in bulk, then decode only the remaining scalars.
+    let remaining = PREVIEW_CHARS - prefix.chars().count();
+    rest.char_indices()
+        .nth(remaining)
+        .map(|(i, ch)| (end + i, ch))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_preview_boundary_preserves_scalars_and_trimming() {
+        // Put one-, two-, three- and four-byte scalars around the byte and
+        // scalar boundaries, with and without visible content after them.
+        for fill in ['x', 'é', '界', '🦀'] {
+            for prefix in 148..=164 {
+                for middle in ["", "é", "界", "🦀", "🦀test", "  \u{2003}", "\u{85}"] {
+                    for suffix in ["", " \n\t\r ", "visible", "   \u{a0}visible "] {
+                        let text = format!(
+                            " \u{2003}{}{middle}{suffix}",
+                            fill.to_string().repeat(prefix)
+                        );
+                        let trimmed = text.trim();
+                        let expected = trimmed.char_indices().nth(PREVIEW_CHARS).map_or_else(
+                            || trimmed.to_owned(),
+                            |(end, _)| format!("{}...", &trimmed[..end]),
+                        );
+                        assert_eq!(session_preview_text(&text), Some(expected), "{text:?}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn streaming_preview_matches_borrowed_rows_across_page_boundaries() {
