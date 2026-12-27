@@ -10,16 +10,10 @@ use crate::{
     domain::{EventEnvelope, SessionId},
 };
 use anyhow::{Result, anyhow};
-use proteus_contracts::app_protocol::{AppExecutionState, AppSessionSnapshot};
+use proteus_contracts::app_protocol::{AppExecutionState, AppSessionSnapshot, AppTranscriptCursor};
 use proteus_session_semantics::session_preview::TextPreview;
 use std::ops::Range;
 use std::sync::{Arc, MutexGuard, OnceLock, Weak};
-
-#[derive(Clone)]
-pub(in crate::app_server) struct SequencedEvent {
-    pub seq: u64,
-    pub event: Arc<AppServerEvent>,
-}
 
 pub(super) struct SessionView {
     session_id: SessionId,
@@ -78,6 +72,73 @@ impl TranscriptParts {
         rows.extend_from_slice(archived_tail);
         rows.extend(live_tail);
         rows
+    }
+}
+
+// A captured snapshot owns the live suffix and borrows the immutable completed
+// page through an Arc. The wire reader need not materialize that page again.
+#[derive(serde::Serialize)]
+pub(in crate::app_server) struct SnapshotCapture {
+    session_id: SessionId,
+    stream_id: String,
+    pub(in crate::app_server) seq: u64,
+    root_thread_id: Option<crate::domain::ThreadId>,
+    transcript: SnapshotTranscript,
+    history: Option<AppTranscriptCursor>,
+    execution: AppExecutionState,
+}
+
+struct SnapshotTranscript {
+    parts: TranscriptParts,
+    archive: Option<Arc<CompletedTranscript>>,
+    skip: usize,
+}
+
+impl serde::Serialize for SnapshotTranscript {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let archived = self
+            .archive
+            .iter()
+            .flat_map(|archive| archive.messages.iter());
+        serializer.collect_seq(archived.chain(self.parts.rows().skip(self.skip)))
+    }
+}
+
+impl SnapshotCapture {
+    pub(super) fn into_snapshot(self) -> AppSessionSnapshot {
+        let Self {
+            session_id,
+            stream_id,
+            seq,
+            root_thread_id,
+            transcript,
+            history,
+            execution,
+        } = self;
+        let SnapshotTranscript {
+            parts,
+            archive,
+            skip,
+        } = transcript;
+        let transcript = if let Some(archive) = archive {
+            let mut rows = archive.messages.clone();
+            rows.extend(parts.into_rows_after(skip));
+            rows
+        } else {
+            parts.into_rows()
+        };
+        AppSessionSnapshot {
+            session_id,
+            stream_id,
+            seq,
+            root_thread_id,
+            transcript,
+            history,
+            execution,
+        }
     }
 }
 
@@ -223,8 +284,7 @@ impl SessionView {
                         .upgrade()
                         .and_then(|runtime| runtime.live_turn_usage())
                 {
-                    self.progress
-                        .close_steering_block(usage.lock().expect("live usage").requests());
+                    self.progress.close_steering_block(&usage);
                 }
                 self.progress.apply(envelope);
             }
@@ -400,19 +460,19 @@ impl AppEventPublisher {
         parts.finish(Default::default())
     }
 
-    // Sample once. Only publication needs a weak ticket; both paths clone
-    // the cursor and render the captured rows after releasing the view lock.
-    fn capture_snapshot<T>(
-        &self,
-        ticket: impl FnOnce(&Arc<CompletedTranscript>) -> T,
-    ) -> Result<(AppSessionSnapshot, T)> {
-        let view = self.lock_view();
+    // A single view lock samples both the sequence and the visible live rows.
+    // Completed archives stay immutable after we release the lock.
+    pub(super) fn capture_snapshot(&self) -> Result<SnapshotCapture> {
+        Self::capture_snapshot_from_view(self.lock_view())
+    }
+
+    fn capture_snapshot_from_view(view: MutexGuard<'_, SessionView>) -> Result<SnapshotCapture> {
         let session_id = view.session_id;
         let stream_id = view.stream_id.clone();
         let seq = view.seq;
         let root_thread_id = view.progress.thread_id();
-        let transcript = view.transcript_parts()?;
-        let archive = transcript
+        let parts = view.transcript_parts()?;
+        let archive = parts
             .history
             .provisional
             .then(|| view.preview_archive.clone())
@@ -421,29 +481,32 @@ impl AppEventPublisher {
         let execution = view.execution.clone();
         drop(view);
 
-        let ticket = ticket(&transcript.history);
-        let (history, transcript) = if let Some(archive) = archive {
-            let skip = transcript.history.messages.len() - settled;
-            let mut rows = archive.messages.clone();
-            rows.extend(transcript.into_rows_after(skip));
-            (archive.cursor.clone(), rows)
+        let (skip, history) = if let Some(archive) = &archive {
+            (
+                parts.history.messages.len() - settled,
+                archive.cursor.clone(),
+            )
         } else {
-            (transcript.history.cursor.clone(), transcript.into_rows())
+            (0, parts.history.cursor.clone())
         };
-        let snapshot = AppSessionSnapshot {
+        Ok(SnapshotCapture {
             session_id,
             stream_id,
             seq,
             root_thread_id,
-            transcript,
+            transcript: SnapshotTranscript {
+                parts,
+                archive,
+                skip,
+            },
             history,
             execution,
-        };
-        Ok((snapshot, ticket))
+        })
     }
 
+    #[cfg(test)]
     pub(in crate::app_server) fn session_snapshot(&self) -> Result<AppSessionSnapshot> {
-        self.capture_snapshot(|_| ()).map(|(snapshot, ())| snapshot)
+        Ok(self.capture_snapshot()?.into_snapshot())
     }
 
     pub(in crate::app_server) fn publish_snapshot(&self) -> Result<()> {
@@ -451,7 +514,27 @@ impl AppEventPublisher {
             return Ok(());
         }
         loop {
-            let (mut snapshot, rendered_history) = self.capture_snapshot(Arc::downgrade)?;
+            let mut view = self.lock_view();
+            let session = self.session();
+            if session.sequenced.receiver_count() == 0 {
+                let mut raw = session.raw_events.lock().expect("raw event channel lock");
+                // Registration and this decision share the publication lock.
+                // A later subscriber captures the newly advanced sequence
+                // from the view instead of receiving a historical event.
+                if session.sequenced.receiver_count() == 0
+                    && !raw
+                        .as_ref()
+                        .is_some_and(|sender| sender.receiver_count() != 0)
+                {
+                    view.transcript_history()?;
+                    view.seq = view.seq.checked_add(1).expect("session sequence");
+                    *raw = None;
+                    return Ok(());
+                }
+            }
+            let captured = Self::capture_snapshot_from_view(view)?;
+            let rendered_history = Arc::downgrade(&captured.transcript.parts.history);
+            let mut snapshot = captured.into_snapshot();
             let previous_seq = snapshot.seq;
             snapshot.seq = previous_seq.checked_add(1).expect("session sequence");
             // Render the snapshot before taking the event lock, then validate
@@ -661,6 +744,50 @@ impl EventSink for RuntimeEventSink {
 mod preview_reuse_tests {
     use super::*;
     use crate::app_server::transcript::message_row;
+
+    #[test]
+    fn captured_wire_snapshot_matches_archive_overlap_and_owned_cursor() {
+        let publisher = AppEventPublisher::new(4, crate::domain::new_session_id(), None);
+        let cursor = AppTranscriptCursor {
+            revision: "named archive".into(),
+            before: 10,
+            base: None,
+        };
+        {
+            let row = |text: &str| message_row("assistant", text.into(), Some(12));
+            let mut view = publisher.lock_view();
+            view.seq = 17;
+            view.history = Ok(Arc::new(CompletedTranscript {
+                messages: vec![row("not repeated"), row("settled")],
+                provisional: true,
+                ..Default::default()
+            }));
+            view.settled_preview_rows = 1;
+            view.preview_archive = Some(Arc::new(CompletedTranscript {
+                messages: vec![row("archive 🧪")],
+                cursor: Some(cursor.clone()),
+                ..Default::default()
+            }));
+            view.progress.submit_input("draft".into(), vec![]);
+        }
+        let captured = publisher.capture_snapshot().unwrap();
+        let owned = publisher.session_snapshot().unwrap();
+        // Once captured, neither the following cursor nor a live edit can
+        // change an in-flight reader's snapshot.
+        publisher.finish_progress(Ok(CompletedTranscript::default()));
+        assert_eq!(captured.seq, 17);
+        assert_eq!(owned.history, Some(cursor));
+        let text: Vec<_> = owned
+            .transcript
+            .iter()
+            .map(|row| row.text.as_str())
+            .collect();
+        assert_eq!(text, ["archive 🧪", "settled", "draft"]);
+        assert_eq!(
+            serde_json::to_vec(&captured).unwrap(),
+            serde_json::to_vec(&owned).unwrap()
+        );
+    }
 
     #[test]
     fn preview_moves_retained_payloads_without_owning_old_weak_tickets() {

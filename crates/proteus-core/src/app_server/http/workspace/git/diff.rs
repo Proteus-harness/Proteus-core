@@ -6,7 +6,7 @@ use serde::Serialize;
 use super::{
     super::MAX_BYTES,
     command::{Output, run},
-    repository, revision, validate,
+    revision, validate, worktree_head,
 };
 
 #[derive(Serialize)]
@@ -50,36 +50,45 @@ impl Diff {
 
 pub(crate) fn diff(root: &Path, relative: String) -> Result<Diff> {
     let path = validate(root, &relative)?;
-    if !repository(root)? {
+    // Worktree discovery and the starting HEAD are one observation. The
+    // second, independent HEAD/index sample still guards the revision token.
+    let Some(state) = worktree_head(root)? else {
         return Ok(Diff::unavailable(relative));
-    }
-    let (head, index) = source_state(root, &relative)?;
-    let before = source_revision(root, &relative, &head, &index);
-    let head = head
-        .success
-        .then(|| std::str::from_utf8(&head.bytes).map(str::trim))
-        .transpose()?;
+    };
+    let head = state.head.as_deref();
+    let (before, tracked) = {
+        let index = read_index(root, &relative)?;
+        (
+            source_revision(root, &relative, head, &index),
+            !index.bytes.is_empty(),
+        )
+    };
     // Using the same captured base even if HEAD moves away and then back
     // keeps the patch tied to the revision checked on both sides of the read.
-    let mut result = working_diff(root, path, relative, head, !index.bytes.is_empty())?;
-    let (head, index) = source_state(root, &result.path)?;
-    let after = source_revision(root, &result.path, &head, &index);
+    let mut result = working_diff(root, path, relative, head, tracked)?;
+    let head = run(root, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
+    let index = read_index(root, &result.path)?;
+    let after = std::str::from_utf8(&head.bytes).ok().and_then(|oid| {
+        source_revision(
+            root,
+            &result.path,
+            head.success.then_some(oid.trim()),
+            &index,
+        )
+    });
     // Never associate a patch with a newer source snapshot if a write,
     // checkout or staging operation raced its construction.
     result.revision = before.filter(|before| Some(before) == after.as_ref());
     Ok(result)
 }
 
-fn source_state(root: &Path, relative: &str) -> Result<(Output, Output)> {
-    let head = run(root, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
-    let index = run(root, &["ls-files", "--stage", "-z", "--", relative])?.checked("ls-files")?;
-    Ok((head, index))
+fn read_index(root: &Path, relative: &str) -> Result<Output> {
+    run(root, &["ls-files", "--stage", "-z", "--", relative])?.checked("ls-files")
 }
 
-fn source_revision(root: &Path, path: &str, head: &Output, index: &Output) -> Option<String> {
-    let oid = std::str::from_utf8(&head.bytes).ok()?.trim();
+fn source_revision(root: &Path, path: &str, head: Option<&str>, index: &Output) -> Option<String> {
     let stages = revision::stages(&index.bytes)?;
-    revision::token(root, path, head.success.then_some(oid), &stages)
+    revision::token(root, path, head, &stages)
 }
 
 fn working_diff(
@@ -162,6 +171,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn diff_discovery_keeps_non_worktrees_and_unborn_repositories_distinct() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        fs::write(root.join("note"), "new file\n")?;
+        let outside = diff(root, "note".into())?;
+        assert_eq!(outside.kind, "unavailable");
+        assert!(outside.revision.is_none());
+
+        run(root, &["init", "-q"])?.checked("init")?;
+        let first = diff(root, "note".into())?;
+        assert_eq!(first.kind, "text");
+        assert!(first.patch.as_deref().unwrap().contains("+new file\n"));
+        assert!(first.revision.is_some());
+        assert_eq!(first.revision, diff(root, "note".into())?.revision);
+
+        run(root, &["add", "--", "note"])?.checked("add")?;
+        let staged = diff(root, "note".into())?;
+        assert_eq!(staged.patch, first.patch);
+        assert!(staged.revision.is_some());
+        assert_ne!(staged.revision, first.revision);
+        Ok(())
+    }
+
+    #[test]
     fn base_stays_at_captured_commit_for_tracked_file_and_staged_deletion() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
@@ -180,8 +213,8 @@ mod tests {
             "-qm",
             "observed",
         ])?;
-        let (head, _) = source_state(root, "note")?;
-        let oid = std::str::from_utf8(&head.bytes)?.trim();
+        let head = worktree_head(root)?.unwrap();
+        let oid = head.head.as_deref().unwrap();
         git(&["rm", "-q", "note"])?;
         git(&[
             "-c",

@@ -1,6 +1,10 @@
-use std::{borrow::Cow, collections::HashMap};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex, Weak},
+};
 
-use proteus_session_semantics::session_preview::TextPreview;
+use proteus_session_semantics::{UsageProjection, session_preview::TextPreview};
 
 use crate::domain::{Event, EventEnvelope, ThreadId, ToolCall, ToolResult};
 
@@ -66,6 +70,15 @@ impl StreamingRows {
     }
 }
 
+type UsageLedger = Mutex<UsageProjection>;
+
+#[derive(Default)]
+struct MeasuredUsage {
+    ledger: Weak<UsageLedger>,
+    first_unsettled: usize,
+    counted: HashSet<crate::domain::ExchangeId>,
+}
+
 /// Живой прогресс незавершённого хода: сегменты текста и tool-вызовы,
 /// накопленные из stream-событий. History получает сообщения хода только при
 /// его коммите в конце, а у SSE нет replay — клиент, открывший страницу
@@ -74,9 +87,11 @@ impl StreamingRows {
 #[derive(Default)]
 pub(super) struct TurnProgress {
     messages: Vec<AppTranscriptMessage>,
-    measured: std::collections::HashSet<crate::domain::ExchangeId>,
+    measured: MeasuredUsage,
     text_slots: Option<text::TextSlots>,
     root_tool_rows: Option<HashMap<String, usize>>,
+    // Positions of child cards mixed into the current turn, in row order.
+    root_subagent_rows: Vec<usize>,
     streaming_rows: StreamingRows,
     turn_id: Option<crate::domain::TurnId>,
     submitted: Option<SubmittedInput>,
@@ -110,9 +125,15 @@ impl TurnProgress {
                 message_id,
                 phase,
                 text,
-                ..
+                offset,
             } if self.accepts_assistant_text_from(envelope.thread_id) => {
-                self.update_text(*message_id, *phase, text, false, envelope.timestamp_ms);
+                self.update_text(
+                    *message_id,
+                    *phase,
+                    Some(*offset),
+                    text,
+                    envelope.timestamp_ms,
+                );
             }
             Event::AssistantTextDelta { .. } => {}
             Event::AssistantMessageCompleted {
@@ -120,7 +141,7 @@ impl TurnProgress {
                 phase,
                 text,
             } if self.accepts_assistant_text_from(envelope.thread_id) => {
-                self.update_text(*message_id, *phase, text, true, envelope.timestamp_ms);
+                self.update_text(*message_id, *phase, None, text, envelope.timestamp_ms);
             }
             Event::AssistantMessageCompleted { .. } => {}
             Event::AssistantReasoningTextDelta {
@@ -215,6 +236,7 @@ impl TurnProgress {
                 if self.background_agent_parent_is_running(description.as_deref()) {
                     self.push_background_subagent(message);
                 } else {
+                    self.root_subagent_rows.push(self.messages.len());
                     self.messages.push(message());
                 }
             }
@@ -225,8 +247,12 @@ impl TurnProgress {
             } => {
                 let mut key = ThreadId::encode_buffer();
                 let child_thread_id: &str = child_thread_id.hyphenated().encode_lower(&mut key);
-                for subagent in child_cards(&mut self.messages, child_thread_id)
-                    .chain(child_cards(&mut self.background_subagents, child_thread_id))
+                for subagent in indexed_child_cards(
+                    &mut self.messages,
+                    &self.root_subagent_rows,
+                    child_thread_id,
+                )
+                .chain(child_cards(&mut self.background_subagents, child_thread_id))
                 {
                     subagent.session = Some(proteus_contracts::app_protocol::AppSubagentSession {
                         session_id: *session_id,
@@ -242,12 +268,15 @@ impl TurnProgress {
             } => {
                 let mut key = ThreadId::encode_buffer();
                 let child_thread_id: &str = child_thread_id.hyphenated().encode_lower(&mut key);
-                if let Some(subagent) = child_cards(&mut self.messages, child_thread_id)
-                    .next_back()
-                    .or_else(|| {
-                        child_cards(&mut self.background_subagents, child_thread_id).next_back()
-                    })
-                {
+                if let Some(subagent) = indexed_child_cards(
+                    &mut self.messages,
+                    &self.root_subagent_rows,
+                    child_thread_id,
+                )
+                .next()
+                .or_else(|| {
+                    child_cards(&mut self.background_subagents, child_thread_id).next_back()
+                }) {
                     subagent.status = status.to_owned();
                     subagent.iterations = Some(*iterations);
                 }
@@ -352,12 +381,24 @@ impl TurnProgress {
         messages
     }
 
-    pub(super) fn close_steering_block(&mut self, requests: &[crate::domain::ModelRequestUsage]) {
+    pub(super) fn close_steering_block(&mut self, ledger: &Arc<UsageLedger>) {
         if let Some(turn) = self.turn_id
             && let Some(last) = self.messages.last_mut().filter(|row| row.role != "user")
         {
-            last.turn_metrics =
-                super::transcript::live_block_metrics(requests, turn, &mut self.measured);
+            let measured = &mut self.measured;
+            if !std::ptr::eq(measured.ledger.as_ptr(), Arc::as_ptr(ledger)) {
+                // A fresh owner may publish a different prefix. The weak
+                // identity cannot be reused while the cursor still exists.
+                measured.ledger = Arc::downgrade(ledger);
+                measured.first_unsettled = 0;
+            }
+            let usage = ledger.lock().expect("live usage");
+            last.turn_metrics = super::transcript::live_block_metrics(
+                usage.requests(),
+                turn,
+                &mut measured.counted,
+                &mut measured.first_unsettled,
+            );
         }
     }
 
@@ -366,6 +407,7 @@ impl TurnProgress {
         self.messages.clear();
         self.text_slots = None;
         self.root_tool_rows = None;
+        self.root_subagent_rows = Vec::new();
         self.streaming_rows = StreamingRows::None;
     }
 
@@ -391,9 +433,17 @@ impl TurnProgress {
         if self.turn_thread_id != Some(thread_id) {
             let mut key = ThreadId::encode_buffer();
             let child: &str = thread_id.hyphenated().encode_lower(&mut key);
-            if append_subagent_tool(&mut self.background_subagents, child, call, parent, true)
-                || append_subagent_tool(&mut self.messages, child, call, parent, false)
-                || self.turn_thread_id.is_some()
+            if append_subagent_tool(
+                child_cards(&mut self.background_subagents, child).rev(),
+                call,
+                parent,
+                true,
+            ) || append_subagent_tool(
+                indexed_child_cards(&mut self.messages, &self.root_subagent_rows, child),
+                call,
+                parent,
+                false,
+            ) || self.turn_thread_id.is_some()
             {
                 return;
             }
@@ -418,15 +468,15 @@ impl TurnProgress {
             let mut key = ThreadId::encode_buffer();
             let child: &str = thread_id.hyphenated().encode_lower(&mut key);
             let mut child_has_card = false;
-            for (rows, compact) in [
-                (&mut self.messages, false),
-                (&mut self.background_subagents, true),
-            ] {
-                for card in child_cards(rows, child).rev() {
-                    child_has_card = true;
-                    if let Some(tool) = card.tools.iter_mut().rfind(|t| t.call_id == call_id) {
-                        return update(tool, compact);
-                    }
+            let root = indexed_child_cards(&mut self.messages, &self.root_subagent_rows, child);
+            let background = child_cards(&mut self.background_subagents, child).rev();
+            for (card, compact) in root
+                .map(|card| (card, false))
+                .chain(background.map(|card| (card, true)))
+            {
+                child_has_card = true;
+                if let Some(tool) = card.tools.iter_mut().rfind(|t| t.call_id == call_id) {
+                    return update(tool, compact);
                 }
             }
             if child_has_card || self.turn_thread_id.is_some() {
@@ -459,6 +509,19 @@ impl TurnProgress {
     fn reindex_root_tools(&mut self, start: usize) {
         if let Some(tools) = &mut self.root_tool_rows {
             index_root_tools(tools, &self.messages, start);
+        }
+    }
+
+    fn shift_root_subagent_rows(&mut self, at: usize, inserted: bool) {
+        // Only text/reasoning edits insert or remove existing rows. A removed
+        // reasoning row itself is never in this index.
+        let first = self.root_subagent_rows.partition_point(|&pos| pos < at);
+        for pos in &mut self.root_subagent_rows[first..] {
+            if inserted {
+                *pos += 1;
+            } else {
+                *pos -= 1;
+            }
         }
     }
 
@@ -535,17 +598,32 @@ fn child_cards<'a>(
         .filter(move |card| card.child_thread_id == thread_id)
 }
 
-fn append_subagent_tool(
-    messages: &mut [AppTranscriptMessage],
-    thread_id: &str,
+/// Walk only child-card positions, newest first. A tool frame from a child
+/// does not need to visit the active turn's intervening text and tool rows.
+fn indexed_child_cards<'a>(
+    rows: &'a mut [AppTranscriptMessage],
+    positions: &'a [usize],
+    thread_id: &'a str,
+) -> impl Iterator<Item = &'a mut AppTranscriptSubagent> {
+    let mut end = rows.len();
+    let mut rows = rows.iter_mut();
+    positions.iter().rev().filter_map(move |&position| {
+        let card = rows
+            .nth_back(end - 1 - position)
+            .and_then(|row| row.subagent.as_mut())
+            .expect("indexed child card");
+        end = position;
+        (card.child_thread_id == thread_id).then_some(card)
+    })
+}
+
+fn append_subagent_tool<'a>(
+    mut cards: impl Iterator<Item = &'a mut AppTranscriptSubagent>,
     call: &ToolCall,
     parent: Option<&str>,
     compact: bool,
 ) -> bool {
-    let Some(subagent) = child_cards(messages, thread_id)
-        .rev()
-        .find(|subagent| subagent.status == "running")
-    else {
+    let Some(subagent) = cards.find(|subagent| subagent.status == "running") else {
         return false;
     };
     if !subagent.tools.iter().any(|tool| tool.call_id == call.id) {

@@ -114,6 +114,29 @@ fn write_pages<T: Serialize>(
     section: &mut Section,
     pack_before: usize,
 ) -> Option<()> {
+    write_measured_pages(
+        store,
+        source,
+        rows.map(measure),
+        section,
+        pack_before,
+        |row| serde_json::to_value(row).ok(),
+    )
+}
+
+fn measure<T: Serialize>(row: T) -> Option<(T, usize)> {
+    let bytes = encoded_len(&row, SESSION_STORAGE_MAX_CACHE_BYTES)?;
+    Some((row, bytes))
+}
+
+fn write_measured_pages<T>(
+    store: &RemoteSessionStore,
+    source: &RemoteCacheSource,
+    rows: impl Iterator<Item = Option<(T, usize)>>,
+    section: &mut Section,
+    pack_before: usize,
+    to_cache_value: impl Fn(T) -> Option<serde_json::Value>,
+) -> Option<()> {
     let mut pending = PendingPack::default();
     let mut scratch = LeafScratch::default();
     let mut page = Vec::with_capacity(PAGE_ROWS);
@@ -128,7 +151,7 @@ fn write_pages<T: Serialize>(
         // reusable slots, not its source payloads, through hashing and storage.
         let mut values = Vec::with_capacity(rows);
         for row in page.drain(..) {
-            values.push(serde_json::to_value(row).ok()?);
+            values.push(to_cache_value(row)?);
         }
         let value = serde_json::Value::Array(values);
         let hash = super::hash(&value)?;
@@ -143,7 +166,7 @@ fn write_pages<T: Serialize>(
         )
     };
     for row in rows {
-        let row_bytes = encoded_len(&row, SESSION_STORAGE_MAX_CACHE_BYTES)?;
+        let (row, row_bytes) = row?;
         if !page.is_empty()
             && (page.len() == PAGE_ROWS
                 || bytes.saturating_add(row_bytes).saturating_add(1) > NORMAL_PAGE_BYTES)
@@ -204,10 +227,36 @@ pub(super) fn write_staged(
     let pack_before = rows.len().saturating_sub(PAGE_ROWS);
     let iter = rows
         .iter_range(0..rows.len())
-        .map_while(std::convert::identity);
-    write_pages(store, source, iter, &mut section, pack_before)?;
+        .map_while(std::convert::identity)
+        .enumerate()
+        .map(|(index, row)| match rows.compact_row_bytes(index) {
+            Some(bytes) => (bytes <= SESSION_STORAGE_MAX_CACHE_BYTES).then_some((row, bytes)),
+            None => measure(row),
+        });
+    write_measured_pages(
+        store,
+        source,
+        iter,
+        &mut section,
+        pack_before,
+        staged_row_value,
+    )?;
     // A failed read can leave orphaned leaves, never a partial manifest.
     (section.rows == rows.len()).then_some(section)
+}
+
+fn staged_row_value(mut row: super::AppTranscriptMessage) -> Option<serde_json::Value> {
+    // Give the page the decoded DTO's owned strings. Serialize the remaining
+    // fields normally; text and result are unconditional fields in this DTO.
+    use serde_json::Value;
+    let text = std::mem::take(&mut row.text);
+    let result = row.tool.as_mut().and_then(|tool| tool.result.take());
+    let mut value = serde_json::to_value(row).ok()?;
+    *value.get_mut("text")? = Value::String(text);
+    if let Some(result) = result {
+        *value.get_mut("tool")?.get_mut("result")? = Value::String(result);
+    }
+    Some(value)
 }
 
 /// Existing complete pages are immutable; only a bounded partial tail is read.
@@ -487,6 +536,38 @@ pub(super) fn valid_section(section: &Section) -> bool {
 #[cfg(test)]
 mod read_start_tests {
     use super::*;
+
+    #[test]
+    fn staged_page_value_takes_the_decoded_text_without_changing_its_wire() {
+        let row: super::super::AppTranscriptMessage = serde_json::from_value(serde_json::json!({
+            "message_id": null,
+            "timestamp_ms": -17,
+            "phase": "final_answer",
+            "role": "assistant",
+            "text": "escaped\n\t\0🦀".repeat(120_000),
+            "images": [],
+            "tool": {
+                "call_id": "call-1",
+                "name": "read_file",
+                "args": {"path": "fixture.txt"},
+                "effective_args": null,
+                "status": "done",
+                "result": "output\n\0🦀".repeat(120_000),
+                "metadata": {"parts": [true, 7, "東"]}
+            },
+            "subagent": null,
+            "streaming": false,
+            "turn_metrics": {"models": [], "output_tokens": 9, "elapsed_ms": 7}
+        }))
+        .unwrap();
+        let expected = serde_json::to_vec(&serde_json::to_value(&row).unwrap()).unwrap();
+        let owner = row.text.as_ptr();
+        let result = row.tool.as_ref().unwrap().result.as_ref().unwrap().as_ptr();
+        let value = staged_row_value(row).unwrap();
+        assert_eq!(value["text"].as_str().unwrap().as_ptr(), owner);
+        assert_eq!(value["tool"]["result"].as_str().unwrap().as_ptr(), result);
+        assert_eq!(serde_json::to_vec(&value).unwrap(), expected);
+    }
 
     #[test]
     fn older_seek_rewinds_only_to_the_pack_that_contains_the_first_leaf() {

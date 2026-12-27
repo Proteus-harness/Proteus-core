@@ -8,6 +8,7 @@ use hyper::{
 };
 
 use super::{HttpResponse, Infallible};
+use crate::json_wire::JsonWireBuffer;
 
 pub(super) fn options_response<B>(
     request: &Request<B>,
@@ -28,7 +29,22 @@ pub(super) fn options_response<B>(
 }
 
 pub(super) fn json_response<T: serde::Serialize>(status: StatusCode, body: &T) -> HttpResponse {
-    encoded_json_response(status, serde_json::to_vec(body))
+    let mut wire = JsonWireBuffer::new();
+    let encoded = serde_json::to_writer(&mut wire, body).map(|()| wire.into_vec());
+    encoded_json_response(status, encoded)
+}
+
+#[cfg(test)]
+#[test]
+fn large_json_string_and_its_suffix_fit_without_doubling_the_wire_buffer() {
+    let text = "x".repeat(4 * 1024 * 1024);
+    let body = serde_json::json!({"text":text,"metadata":["я", "\n", 1]});
+    let expected = serde_json::to_vec(&body).unwrap();
+    let mut wire = JsonWireBuffer::new();
+    serde_json::to_writer(&mut wire, &body).unwrap();
+    let wire = wire.into_vec();
+    assert_eq!(wire, expected);
+    assert!(wire.capacity() - wire.len() <= 4 * 1024);
 }
 
 pub(super) fn encoded_json_response(

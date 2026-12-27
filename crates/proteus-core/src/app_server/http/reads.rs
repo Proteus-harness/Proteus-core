@@ -7,7 +7,7 @@ use super::{
     lifecycle::{bootstrap, config_summary_with_activity},
     responses::{error_response, json_response, text_response},
     sessions::{
-        context_response, conversation_json, history_response, latest_usage_response,
+        context_response, conversation_response, history_response, latest_usage_response,
         server_for_query, session_summaries_response, usage_response,
     },
     sse::sse_response,
@@ -77,9 +77,8 @@ async fn read(
         "/bootstrap" => json_response(StatusCode::OK, &bootstrap(state).await),
         "/sessions" => session_summaries_response(state, None).await?,
         "/history" => history_response(state, query).await?,
-        "/history/page" => json_response(
-            StatusCode::OK,
-            &super::sessions::history_page_view(
+        "/history/page" => super::sessions::history_page_response(
+            super::sessions::history_page_view(
                 state,
                 query,
                 headers
@@ -100,7 +99,7 @@ async fn read(
             StatusCode::OK,
             &super::sessions::tool_state_json(state, query).await?,
         ),
-        "/conversation" => json_response(StatusCode::OK, &conversation_json(state, query).await?),
+        "/conversation" => conversation_response(state, query).await?,
         "/context" => context_response(state, query).await?,
         "/usage" => usage_response(state, query).await?,
         "/usage/summary" => super::sessions::summary_response(state, query).await?,

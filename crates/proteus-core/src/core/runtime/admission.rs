@@ -68,7 +68,8 @@ impl AgentRuntime {
             return Ok(CanonicalMessage::text(MessageRole::User, input.text));
         }
         if let Some(store) = &self.session.session_store {
-            let input = tokio::task::spawn_blocking(move || ImageStore::decode(input)).await??;
+            let input = tokio::task::spawn_blocking(move || ImageStore::prepare_for_session(input))
+                .await??;
             return ImageStore::admit_to_session(input, store).await;
         }
         let images = self.services.images.clone();

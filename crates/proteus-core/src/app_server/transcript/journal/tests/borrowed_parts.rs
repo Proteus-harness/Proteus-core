@@ -275,3 +275,217 @@ fn owned_compaction_keeps_the_visible_text_buffer_but_not_the_summary_row() {
     assert_eq!(rows[1].role, "system");
     assert_eq!(rows[1].text, "Контекст сжат\npublic report");
 }
+
+#[test]
+fn owned_multipart_reply_keeps_the_large_answer_buffer_and_projection() {
+    let answer = "  Résumé 🦀\n".repeat(8_192);
+    let mut message = CanonicalMessage::new(
+        MessageRole::Assistant,
+        vec![
+            ContentPart::ReasoningSummary {
+                text: "summary".into(),
+            },
+            ContentPart::Text { text: answer },
+            ContentPart::Image {
+                image: image("attachment"),
+            },
+        ],
+    )
+    .with_phase(MessagePhase::FinalAnswer);
+    let ContentPart::Text { text } = &message.parts[1].payload else {
+        unreachable!()
+    };
+    let original = text.as_ptr();
+    let mut expected = TranscriptProjectionState::default();
+    expected.append_message(&message, false);
+    let mut state = TranscriptProjectionState::default();
+    state.append_owned_message(&mut message, false);
+    assert_eq!(
+        serde_json::to_vec(&state.transcript.rows).unwrap(),
+        serde_json::to_vec(&expected.transcript.rows).unwrap(),
+    );
+    assert_eq!(
+        state.transcript.rows.last().unwrap().text.as_ptr(),
+        original
+    );
+}
+
+#[test]
+fn donated_text_uses_the_same_grouping_and_id_filters() {
+    let text = "📌".repeat(16_384);
+    let call = ToolCall::new("probe", "read_file", json!({"path": "manual.txt"}));
+    let initial = CanonicalMessage::new(
+        MessageRole::Assistant,
+        vec![
+            ContentPart::Text { text },
+            ContentPart::Text {
+                text: " detail ".into(),
+            },
+            ContentPart::ToolCall { call: call.clone() },
+            ContentPart::Text {
+                text: "tail".into(),
+            },
+            ContentPart::ToolResult {
+                result: ToolResult::ok(call.id, "done"),
+            },
+        ],
+    );
+    let mut joined = TranscriptProjectionState::default();
+    let mut joined_input = initial.clone();
+    joined.append_owned_message(&mut joined_input, false);
+    let mut borrowed = TranscriptProjectionState::default();
+    borrowed.append_message(&initial, false);
+    assert_eq!(
+        serde_json::to_vec(&joined.transcript.rows).unwrap(),
+        serde_json::to_vec(&borrowed.transcript.rows).unwrap(),
+    );
+
+    let mut changed = initial.clone();
+    changed.parts[0].provenance = PartProvenance::Compactor;
+    changed.parts[1].part_id = initial.parts[0].part_id;
+    let mut expected = TranscriptProjectionState::default();
+    let mut state = TranscriptProjectionState::default();
+    for (mut input, hidden) in [(changed, true), (initial.clone(), false), (initial, false)] {
+        expected.append_message(&input, hidden);
+        state.append_owned_message(&mut input, hidden);
+        assert_eq!(
+            serde_json::to_vec(&state.transcript.rows).unwrap(),
+            serde_json::to_vec(&expected.transcript.rows).unwrap(),
+        );
+        assert_eq!(state.seen_parts, expected.seen_parts);
+        assert_eq!(state.seen_calls, expected.seen_calls);
+        assert_eq!(state.seen_results, expected.seen_results);
+    }
+}
+
+#[test]
+fn owned_durable_reasoning_moves_only_visible_tight_text_and_preserves_projection() {
+    for (role, scope, hidden, slack, joined, assistant_text, summary) in [
+        (
+            MessageRole::Assistant,
+            PartScope::Conversation,
+            false,
+            false,
+            false,
+            None,
+            false,
+        ),
+        (
+            MessageRole::Assistant,
+            PartScope::Conversation,
+            false,
+            false,
+            false,
+            Some("answer".to_owned()),
+            true,
+        ),
+        (
+            MessageRole::Assistant,
+            PartScope::Conversation,
+            false,
+            false,
+            true,
+            Some("answer".to_owned()),
+            false,
+        ),
+        (
+            MessageRole::Assistant,
+            PartScope::Trace,
+            false,
+            false,
+            false,
+            Some("answer".to_owned()),
+            true,
+        ),
+        (
+            MessageRole::Assistant,
+            PartScope::Conversation,
+            true,
+            false,
+            false,
+            Some("answer".to_owned()),
+            false,
+        ),
+        (
+            MessageRole::Assistant,
+            PartScope::Conversation,
+            false,
+            true,
+            false,
+            None,
+            true,
+        ),
+        (
+            MessageRole::User,
+            PartScope::Conversation,
+            false,
+            false,
+            false,
+            Some("input".to_owned()),
+            false,
+        ),
+    ] {
+        let mut text = "   решение 🦀 \n\"".repeat(3_072);
+        text.shrink_to_fit();
+        if slack {
+            text.reserve(16 * 1024);
+        }
+        let ptr = text.as_ptr();
+        let bytes = text.clone();
+        let payload = if summary {
+            ContentPart::ReasoningSummary { text }
+        } else {
+            ContentPart::Reasoning {
+                text,
+                signature: Some("opaque".to_owned()),
+            }
+        };
+        let mut payloads = vec![payload];
+        if let Some(text) = assistant_text {
+            payloads.push(ContentPart::Text { text });
+        }
+        if joined {
+            payloads.push(ContentPart::ReasoningSummary {
+                text: "other details".to_owned(),
+            });
+        }
+        let visible = role == MessageRole::Assistant && scope == PartScope::Conversation && !hidden;
+        let mut message = CanonicalMessage::new(role, payloads);
+        message.parts[0].scope = scope;
+        if hidden {
+            message.parts[0].provenance = PartProvenance::Compactor;
+        }
+        let mut borrowed = TranscriptProjectionState::default();
+        borrowed.append_message(&message, hidden);
+        let mut owned = TranscriptProjectionState::default();
+        owned.append_owned_message(&mut message, hidden);
+        assert_eq!(
+            serde_json::to_vec(&owned.transcript.rows).unwrap(),
+            serde_json::to_vec(&borrowed.transcript.rows).unwrap()
+        );
+        assert_eq!(owned.seen_parts, borrowed.seen_parts);
+        assert_eq!(owned.seen_calls, borrowed.seen_calls);
+        assert_eq!(owned.seen_results, borrowed.seen_results);
+        let reason = owned
+            .transcript
+            .rows
+            .iter()
+            .find(|row| row.role == "reasoning");
+        assert_eq!(reason.is_some(), visible);
+        if visible && !joined && !slack {
+            let reason = reason.unwrap();
+            assert_eq!(reason.text, bytes);
+            assert_eq!(reason.text.as_ptr(), ptr);
+            assert_eq!(reason.text.capacity(), reason.text.len());
+        }
+        if visible && slack {
+            let reason = reason.unwrap();
+            assert_eq!(reason.text, bytes);
+            assert_eq!(reason.text.capacity(), reason.text.len());
+            assert_ne!(reason.text.as_ptr(), ptr);
+        }
+        if let ContentPart::Reasoning { signature, .. } = &message.parts[0].payload {
+            assert_eq!(signature.as_deref(), Some("opaque"));
+        }
+    }
+}

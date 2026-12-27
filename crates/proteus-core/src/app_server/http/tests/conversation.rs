@@ -10,6 +10,10 @@ async fn read_conversation(
     state: &HttpAppState,
     session_dir: &std::path::Path,
 ) -> ConversationView {
+    serde_json::from_slice(&conversation_wire(state, session_dir).await).unwrap()
+}
+
+async fn conversation_wire(state: &HttpAppState, session_dir: &std::path::Path) -> Bytes {
     let response = route_request(
         state.clone(),
         authed_get_request(&format!(
@@ -20,7 +24,7 @@ async fn read_conversation(
     .await
     .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    serde_json::from_slice(&response_bytes(response).await).unwrap()
+    response_bytes(response).await
 }
 
 #[tokio::test]
@@ -98,8 +102,8 @@ async fn conversation_read_addresses_warm_and_cold_sessions_without_resuming_or_
         cold.conversation
     );
     assert_eq!(
-        read_conversation(&state, cold_store.session_dir()).await,
-        cold
+        conversation_wire(&state, cold_store.session_dir()).await,
+        serde_json::to_vec(&cold).unwrap()
     );
     assert_eq!(cold.source.session_id, cold_id);
     assert_ne!(cold.source.session_id, live.source.session_id);

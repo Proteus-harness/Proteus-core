@@ -1,6 +1,8 @@
 //! Publish the display projection from records acknowledged by the writer.
+use std::sync::{Arc, Weak};
+
 use super::*;
-use crate::core::history_message_sha256;
+use crate::{core::history_message_sha256, model_standard::CanonicalMessage};
 use proteus_contracts::{
     app_protocol::AppTranscriptBase,
     contracts::{StorageConversation, StorageSnapshot, StorageWriterLease},
@@ -29,11 +31,94 @@ pub(crate) struct CommittedDisplay {
 
 pub(crate) struct SealedDisplayCapture {
     /// A hint only: storage validates the exact pinned end before any reuse.
-    pub(crate) local: std::sync::Arc<Vec<crate::model_standard::CanonicalMessage>>,
+    pub(in crate::core::session_store::remote) local: DisplayLocalHistory,
     pub(in crate::core::session_store::remote) start: StorageSnapshot,
     pub(in crate::core::session_store::remote) end: StorageSnapshot,
     pub(in crate::core::session_store::remote) lease: StorageWriterLease,
     pub(in crate::core::session_store::remote) records: DisplayRecords,
+}
+
+#[derive(Default)]
+pub(in crate::core::session_store::remote) enum DisplayLocalHistory {
+    #[default]
+    Empty,
+    Resident(Weak<Vec<CanonicalMessage>>),
+    Retiring(Arc<Vec<CanonicalMessage>>),
+}
+
+impl DisplayLocalHistory {
+    pub(in crate::core::session_store::remote) fn resolve(
+        self,
+    ) -> Option<Arc<Vec<CanonicalMessage>>> {
+        match self {
+            Self::Empty => None,
+            Self::Resident(local) => local.upgrade(),
+            Self::Retiring(local) => Some(local),
+        }
+    }
+}
+
+impl SealedDisplayCapture {
+    pub(crate) fn attach_local_history(
+        &mut self,
+        history: &Arc<Vec<CanonicalMessage>>,
+        retiring_now: bool,
+    ) {
+        self.local = if retiring_now {
+            // Keep the existing warm seed when this path immediately unloads
+            // the conversation itself, including a failed managed turn.
+            DisplayLocalHistory::Retiring(Arc::clone(history))
+        } else {
+            // Deferred display cleanup must not own a second lease on history.
+            // An idle eviction or a new turn may retire it while we wait.
+            DisplayLocalHistory::Resident(Arc::downgrade(history))
+        };
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_deferred_display_seed_does_not_prevent_idle_history_retirement() {
+    use super::super::snapshot::DisplayRecordWriter;
+    use proteus_contracts::contracts::{SessionLocator, StorageRevision};
+
+    let session = SessionLocator {
+        session_id: crate::domain::new_session_id(),
+        key: "fixture".into(),
+    };
+    let snapshot = StorageSnapshot {
+        session: session.clone(),
+        snapshot_id: "fixture-end".into(),
+        revision: StorageRevision::default(),
+        content_sha256: "0".repeat(64),
+    };
+    let lease = StorageWriterLease {
+        session,
+        token: uuid::Uuid::from_u128(1),
+        generation: uuid::Uuid::from_u128(2),
+    };
+    for (retiring_now, retained) in [(false, false), (true, true)] {
+        let mut capture = SealedDisplayCapture {
+            local: DisplayLocalHistory::Empty,
+            start: snapshot.clone(),
+            end: snapshot.clone(),
+            lease: lease.clone(),
+            records: DisplayRecordWriter::new().unwrap().finish().unwrap(),
+        };
+        let history = Arc::new(vec![CanonicalMessage::text(
+            crate::model_standard::MessageRole::User,
+            "large retained prompt".repeat(32_768),
+        )]);
+        capture.attach_local_history(&history, retiring_now);
+        assert_eq!(Arc::strong_count(&history), if retained { 2 } else { 1 });
+        let owner = Arc::downgrade(&history);
+        drop(history);
+        assert_eq!(owner.strong_count() != 0, retained);
+        let decoded_hint = capture.local.resolve();
+        assert_eq!(decoded_hint.is_some(), retained);
+        drop(decoded_hint);
+        assert_eq!(owner.strong_count(), 0);
+    }
 }
 
 impl RemoteJournalSnapshot {
@@ -203,10 +288,18 @@ impl RemoteSessionStore {
             revision: next.source.revision()?,
             common_prefix: next.transcript.rows,
         };
-        next.source = source.clone();
+        let previous_source = std::mem::replace(&mut next.source, source.clone());
         next.summary = cache::summary(self, history).ok()?;
         next.revision = conversation.revision.history_revision;
-        next.context_summary = crate::core::summarize_context_history(history);
+        // The immutable conversation prefix was independently checked above.
+        // Reuse its exact counts only when this is the manifest we published.
+        let context_counts = self.handles.context_counts.after_verified_prefix(
+            &previous_source,
+            next.prefix.as_deref()?,
+            count,
+            history,
+        );
+        next.context_summary = context_counts.summary();
         let publish = || {
             next.conversation = cache::extend_known_section(
                 self,
@@ -229,6 +322,11 @@ impl RemoteSessionStore {
             drop(prefix);
             cache::update_tools(self, source, &mut next.tools, &added.transcript)?;
             cache::publish(self, &next)?;
+            self.handles.context_counts.remember_published(
+                source,
+                next.prefix.take(),
+                context_counts,
+            );
             // Read-back validates a fresh header; do not retain both inventories.
             drop(next);
             cache::load_published_view(self, source)

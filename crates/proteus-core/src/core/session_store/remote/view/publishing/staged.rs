@@ -5,13 +5,13 @@ use super::super::{
     cache,
 };
 use crate::core::session_read_cache::TranscriptWindow;
-use ring::digest::{Digest, SHA256, digest};
+use ring::digest::{Context, Digest, SHA256, digest};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{BufWriter, Write},
+    io::{self, BufWriter, Write},
     ops::Range,
 };
 #[cfg(not(unix))]
@@ -19,6 +19,8 @@ use std::{
     io::{Read, Seek, SeekFrom},
     sync::Mutex,
 };
+
+const READ_WINDOW_BYTES: usize = 64 * 1024;
 
 pub(in super::super) struct Staged {
     #[cfg(unix)]
@@ -28,6 +30,112 @@ pub(in super::super) struct Staged {
     offsets: Vec<(usize, usize, Digest)>,
     pub(super) users: Vec<usize>,
     pub(in super::super) tools: BTreeMap<String, usize>,
+    compact_text: bool,
+}
+
+const MAX_STAGE_BYTES: usize = 512 * 1024 * 1024;
+const STREAM_TEXT_BYTES: usize = 512 * 1024;
+
+#[cfg(test)]
+mod write_tests;
+
+// Large strings don't need a second contiguous allocation just to write and
+// authenticate the row. Buffer serde's short writes before hashing them.
+fn write_large_row(
+    file: &mut impl Write,
+    row: &impl serde::Serialize,
+    remaining: usize,
+) -> Option<(usize, Digest)> {
+    let mut writer = RowChunks {
+        pending: Vec::with_capacity(CHUNK_BYTES),
+        sink: MeasuredRow {
+            file,
+            remaining,
+            written: 0,
+            digest: Context::new(&SHA256),
+        },
+    };
+    serde_json::to_writer(&mut writer, row).ok()?;
+    writer.flush_pending().ok()?;
+    Some((writer.sink.written, writer.sink.digest.finish()))
+}
+
+const CHUNK_BYTES: usize = 32 * 1024;
+
+struct RowChunks<'a, W> {
+    pending: Vec<u8>,
+    sink: MeasuredRow<'a, W>,
+}
+
+impl<W: Write> RowChunks<'_, W> {
+    fn flush_pending(&mut self) -> io::Result<()> {
+        self.sink.write_all(&self.pending)?;
+        self.pending.clear();
+        Ok(())
+    }
+}
+
+impl<W: Write> Write for RowChunks<'_, W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.write_all(data)?;
+        Ok(data.len())
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        if data.len() > CHUNK_BYTES - self.pending.len() {
+            self.flush_pending()?;
+            // A contiguous long string already supplies its own buffer.
+            if data.len() >= CHUNK_BYTES {
+                return self.sink.write_all(data);
+            }
+        }
+        self.pending.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_pending()?;
+        self.sink.flush()
+    }
+}
+
+struct MeasuredRow<'a, W> {
+    file: &'a mut W,
+    remaining: usize,
+    written: usize,
+    digest: Context,
+}
+
+impl<W: Write> Write for MeasuredRow<'_, W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > self.remaining {
+            return Err(io::Error::other(
+                "staged transcript exceeds its byte budget",
+            ));
+        }
+        let written = self.file.write(data)?;
+        self.digest.update(&data[..written]);
+        self.remaining -= written;
+        self.written += written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+fn large_text(row: &TranscriptRowRef<'_>) -> bool {
+    let bytes = match row {
+        TranscriptRowRef::Full(row) => row.text.len().saturating_add(
+            row.tool
+                .as_ref()
+                .and_then(|tool| tool.result.as_ref())
+                .map_or(0, String::len),
+        ),
+        TranscriptRowRef::Text(row) => row.text.as_str().len(),
+    };
+    bytes >= STREAM_TEXT_BYTES
 }
 
 impl Staged {
@@ -56,12 +164,20 @@ impl Staged {
         let mut start = 0usize;
         let mut bytes = Vec::new();
         for (index, row) in rows.rows().enumerate() {
-            bytes.clear();
-            serde_json::to_writer(&mut bytes, &row).ok()?;
-            let end = start.checked_add(bytes.len())?;
-            if end > 512 * 1024 * 1024 {
-                return None;
-            }
+            let remaining = MAX_STAGE_BYTES.checked_sub(start)?;
+            let (len, checksum) = if large_text(&row) {
+                write_large_row(&mut file, &row, remaining)?
+            } else {
+                // Keep the small-row path and its reusable buffer. The writer
+                // never publishes a partial row or an incomplete archive.
+                bytes.clear();
+                serde_json::to_writer(&mut bytes, &row).ok()?;
+                if bytes.len() > remaining {
+                    return None;
+                }
+                file.write_all(&bytes).ok()?;
+                (bytes.len(), digest(&SHA256, &bytes))
+            };
             if let TranscriptRowRef::Full(row) = &row
                 && let Some(tool) = &row.tool
                 && cache::accepted(&tool.name, &tool.status)
@@ -71,9 +187,8 @@ impl Staged {
             if row.preview_input().0 {
                 users.push(index);
             }
-            offsets.push((start, bytes.len(), digest(&SHA256, &bytes)));
-            file.write_all(&bytes).ok()?;
-            start = end;
+            offsets.push((start, len, checksum));
+            start += len;
         }
         let file = file.into_inner().ok()?;
         #[cfg(not(unix))]
@@ -83,11 +198,22 @@ impl Staged {
             offsets,
             users,
             tools,
+            compact_text: matches!(rows, DisplayRows::Text(_)),
         })
     }
 
     pub(in super::super) fn len(&self) -> usize {
         self.offsets.len()
+    }
+
+    /// CompactTextRow's wire is identical to its expanded DTO. The offset
+    /// length comes from our own serializer, not from persisted cache metadata.
+    /// Use it only after the corresponding checked row has been decoded.
+    pub(in super::super) fn compact_row_bytes(&self, index: usize) -> Option<usize> {
+        self.offsets
+            .get(index)
+            .filter(|_| self.compact_text)
+            .map(|&(_, bytes, _)| bytes)
     }
 
     pub(in super::super) fn read(&self, index: usize) -> Option<AppTranscriptMessage> {
@@ -112,9 +238,13 @@ impl Staged {
             data.resize(bytes, 0);
         }
         let data = &mut data[..bytes];
-        // A streaming cache writer and foreground pages share this immutable
-        // handle. Positional reads avoid serializing unrelated rows through a
-        // cursor lock and save a separate seek per row.
+        self.read_at(start, data)?;
+        decode_row(data, &expected)
+    }
+
+    fn read_at(&self, start: usize, data: &mut [u8]) -> Option<()> {
+        // Streaming publication and foreground pages share an immutable
+        // handle. Positional reads leave other consumers' positions untouched.
         #[cfg(unix)]
         self.file.read_exact_at(data, start as u64).ok()?;
         #[cfg(not(unix))]
@@ -123,18 +253,68 @@ impl Staged {
             file.seek(SeekFrom::Start(start as u64)).ok()?;
             file.read_exact(data).ok()?;
         }
-        if digest(&SHA256, data).as_ref() != expected.as_ref() {
+        Some(())
+    }
+
+    fn read_window_bounds(&self, start: usize, end: usize) -> Option<(usize, Range<usize>)> {
+        let &(offset, bytes, _) = self.offsets.get(start)?;
+        let mut stop = offset.checked_add(bytes)?;
+        if bytes > READ_WINDOW_BYTES {
             return None;
         }
-        serde_json::from_slice(data).ok()
+        let mut next = start + 1;
+        for &(row_offset, bytes, _) in self.offsets.get(next..end.min(self.len()))? {
+            let row_end = row_offset.checked_add(bytes)?;
+            if row_offset != stop || row_end - offset > READ_WINDOW_BYTES {
+                break;
+            }
+            stop = row_end;
+            next += 1;
+        }
+        (next > start + 1).then_some((next, offset..stop))
     }
 
     pub(in super::super) fn iter_range(
         &self,
         range: Range<usize>,
     ) -> impl Iterator<Item = Option<AppTranscriptMessage>> + '_ {
+        let end = range.end;
         let mut scratch = Vec::new();
-        range.map(move |index| self.read_with_scratch(index, &mut scratch))
+        let mut rows_in_window = 0..0;
+        let mut buffered_from = 0;
+        let mut next_window = 0;
+        range.map(move |index| {
+            if !rows_in_window.contains(&index) {
+                rows_in_window = 0..0;
+                if index >= next_window
+                    && let Some((next, bytes)) = self.read_window_bounds(index, end)
+                {
+                    // A failed bulk read could end after a valid early row.
+                    // Fall back to individual reads for this window instead
+                    // of shifting the error or retrying the same read repeatedly.
+                    next_window = next;
+                    if scratch.capacity() < bytes.len() {
+                        let capacity = scratch
+                            .capacity()
+                            .saturating_mul(2)
+                            .clamp(bytes.len(), READ_WINDOW_BYTES);
+                        scratch.reserve_exact(capacity - scratch.len());
+                    }
+                    scratch.resize(bytes.len(), 0);
+                    if self.read_at(bytes.start, &mut scratch).is_some() {
+                        buffered_from = bytes.start;
+                        rows_in_window = index..next;
+                    }
+                }
+            }
+            if rows_in_window.contains(&index) {
+                let (offset, bytes, expected) = self.offsets.get(index)?;
+                let start = offset - buffered_from;
+                decode_row(scratch.get(start..start + bytes)?, expected)
+            } else {
+                self.read_with_scratch(index, &mut scratch)
+            }
+        })
     }
 
     pub(in super::super) fn range(&self, range: Range<usize>) -> Option<Vec<AppTranscriptMessage>> {
@@ -176,10 +356,102 @@ impl Staged {
     }
 }
 
+fn decode_row(data: &[u8], expected: &Digest) -> Option<AppTranscriptMessage> {
+    if digest(&SHA256, data).as_ref() != expected.as_ref() {
+        return None;
+    }
+    serde_json::from_slice(data).ok()
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::io::{Seek, SeekFrom};
+
+    fn sample_row(text: String) -> AppTranscriptMessage {
+        AppTranscriptMessage {
+            message_id: None,
+            timestamp_ms: None,
+            phase: None,
+            role: "user".into(),
+            text,
+            images: vec![],
+            tool: None,
+            subagent: None,
+            streaming: false,
+            turn_metrics: None,
+        }
+    }
+
+    #[test]
+    fn staged_windows_bound_adjacent_reads_without_changing_page_bytes() {
+        let rows = (0..257)
+            .map(|n| {
+                let text = if n == 78 || n == 207 {
+                    "oversized text with escapes 🦀\n".repeat(4096)
+                } else {
+                    format!("row {n}\t{}", "short text é ".repeat(43))
+                };
+                sample_row(text)
+            })
+            .collect::<Vec<_>>();
+        let archive = Staged::write(&DisplayRows::Full(rows.clone())).unwrap();
+        assert!(archive.offsets[78].1 > READ_WINDOW_BYTES);
+        assert!(archive.read_window_bounds(0, 78).unwrap().1.len() <= READ_WINDOW_BYTES);
+        assert!(archive.read_window_bounds(78, 100).is_none());
+
+        for range in [0..0, 55..119, 77..80, 187..257, 0..257] {
+            let read = archive.range(range.clone()).unwrap();
+            assert_eq!(
+                serde_json::to_vec(&read).unwrap(),
+                serde_json::to_vec(&rows[range]).unwrap()
+            );
+        }
+        let page = archive
+            .page(
+                TranscriptWindow::new(Some(120), 50).unwrap().bounded(),
+                "verified",
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::to_vec(&page.messages).unwrap(),
+            serde_json::to_vec(&rows[70..120]).unwrap()
+        );
+        assert_eq!((page.start, page.total), (70, rows.len()));
+    }
+
+    #[test]
+    fn failed_batch_reads_and_a_bad_middle_digest_preserve_individual_results() {
+        let rows = (0..5).map(|n| sample_row(format!("row {n}"))).collect();
+        let archive = Staged::write(&DisplayRows::Full(rows)).unwrap();
+        let bad_start = archive.offsets[1].0 as u64;
+        assert_eq!(archive.file.write_at(b"[", bad_start).unwrap(), 1);
+        let expected = vec![
+            Some("row 0".into()),
+            None,
+            Some("row 2".into()),
+            Some("row 3".into()),
+            Some("row 4".into()),
+        ];
+        let collect = || {
+            archive
+                .iter_range(0..5)
+                .map(|row| row.map(|row| row.text))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(collect(), expected);
+
+        // read_exact_at on the full window must fail. The good rows before
+        // the truncation still succeed just as on a direct row read.
+        archive
+            .file
+            .set_len(archive.offsets[4].0 as u64 + 1)
+            .unwrap();
+        let mut expected = expected;
+        expected[4] = None;
+        assert_eq!(collect(), expected);
+        assert!(archive.range(0..5).is_none());
+    }
 
     #[test]
     fn staged_ranges_leave_the_shared_file_cursor_untouched() {
@@ -189,18 +461,7 @@ mod tests {
         let offsets = rows
             .iter()
             .map(|text| {
-                let row = AppTranscriptMessage {
-                    message_id: None,
-                    timestamp_ms: None,
-                    phase: None,
-                    role: "user".into(),
-                    text: (*text).into(),
-                    images: vec![],
-                    tool: None,
-                    subagent: None,
-                    streaming: false,
-                    turn_metrics: None,
-                };
+                let row = sample_row((*text).into());
                 let bytes = serde_json::to_vec(&row).unwrap();
                 let start = file.stream_position().unwrap() as usize;
                 file.write_all(&bytes).unwrap();
@@ -213,6 +474,7 @@ mod tests {
             offsets,
             users: Vec::new(),
             tools: BTreeMap::new(),
+            compact_text: false,
         };
         std::thread::scope(|scope| {
             let tail = scope.spawn(|| archive.range(1..3).unwrap());
@@ -222,5 +484,52 @@ mod tests {
             assert_eq!(tail[1].text, rows[2]);
         });
         assert_eq!(cursor.stream_position().unwrap(), 7);
+    }
+
+    #[test]
+    fn staged_compact_text_has_the_same_size_after_checked_decode() {
+        use super::super::super::text_rows::CompactTextRow;
+        use proteus_contracts::{
+            domain::MessageId,
+            model_standard::{MessagePhase, MessageRole},
+        };
+
+        let rows = DisplayRows::Text(vec![
+            CompactTextRow {
+                message_id: MessageId::nil(),
+                timestamp_ms: i64::MIN,
+                phase: None,
+                role: MessageRole::User,
+                text: "short".to_owned().into(),
+            },
+            CompactTextRow {
+                message_id: MessageId::nil(),
+                timestamp_ms: i64::MAX,
+                phase: Some(MessagePhase::FinalAnswer),
+                role: MessageRole::Assistant,
+                text: "ключ\n\t\0\"🦀".repeat(60_000).into(),
+            },
+            CompactTextRow {
+                message_id: MessageId::nil(),
+                timestamp_ms: 0,
+                phase: Some(MessagePhase::Commentary),
+                role: MessageRole::Developer,
+                text: String::new().into(),
+            },
+        ]);
+        let stage = Staged::write(&rows).unwrap();
+        let full = Staged::write(&DisplayRows::Full(rows.into_full())).unwrap();
+        for index in 0..stage.len() {
+            let row = stage.read(index).unwrap();
+            let size = serde_json::to_vec(&row).unwrap().len();
+            assert_eq!(stage.compact_row_bytes(index), Some(size));
+            assert_eq!(full.compact_row_bytes(index), None);
+        }
+        assert_eq!(stage.compact_row_bytes(stage.len()), None);
+
+        // A certified length is not a substitute for reading and checking the row.
+        let start = stage.offsets[1].0 as u64;
+        stage.file.write_all_at(b"[", start).unwrap();
+        assert!(stage.read(1).is_none());
     }
 }

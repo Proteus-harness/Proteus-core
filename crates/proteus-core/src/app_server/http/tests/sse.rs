@@ -27,6 +27,52 @@ fn sse_output_wraps_protocol_output_as_json_data() {
 }
 
 #[tokio::test]
+async fn live_sse_clients_hold_one_large_frame_per_publication() {
+    let (state, server, _root) = test_state().await;
+    let mut receivers = vec![
+        super::super::sse::sse_response(state.clone(), server.clone())
+            .await
+            .into_body(),
+        super::super::sse::sse_response(state, server.clone())
+            .await
+            .into_body(),
+    ];
+    async fn read_type(body: &mut crate::app_server::http::HttpBody, kind: &str) -> bytes::Bytes {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(frame) = body.frame().await {
+                let bytes = frame.unwrap().into_data().unwrap();
+                let Some(data) = bytes.strip_prefix(b"event: output\ndata: ") else {
+                    continue;
+                };
+                let event: serde_json::Value = serde_json::from_slice(data).unwrap();
+                if event["event"]["type"] == kind {
+                    return bytes;
+                }
+            }
+            panic!("missing {kind}");
+        })
+        .await
+        .unwrap()
+    }
+    for body in &mut receivers {
+        read_type(body, "session_snapshot").await;
+    }
+    let event = AppServerEvent::UserMessageSubmitted {
+        text: "line\n🦀".repeat(12_000),
+        images: vec![],
+    };
+    let expected = super::super::sse::encode_sse_event(&event);
+    server.events.send(event).unwrap();
+    let first = read_type(&mut receivers[0], "user_message_submitted").await;
+    let second = read_type(&mut receivers[1], "user_message_submitted").await;
+    assert_eq!(first, expected);
+    assert_eq!(second, expected);
+    assert_eq!(first.as_ptr(), second.as_ptr());
+    drop(receivers);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn activity_subscribers_share_the_same_event_bytes() {
     let (state, server, _root) = test_state().await;
     let mut receivers: Vec<_> = (0..8)

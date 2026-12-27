@@ -117,7 +117,7 @@ pub async fn run_stdio_app_server(
 ) -> Result<()> {
     let original_config = Arc::new(config);
     let original_cwd = cwd.clone();
-    let (output_tx, mut output_rx) = mpsc::channel::<WriterOutput>(256);
+    let (output_tx, output_rx) = mpsc::channel::<WriterOutput>(256);
     let child = parent_session_id.map(|parent| super::StdioChild {
         parent,
         peer_output: (std::env::var_os(crate::core::PROCESS_PEER_EVENTS_ENV).as_deref()
@@ -148,28 +148,7 @@ pub async fn run_stdio_app_server(
     };
     let (mut bridge, _) = session::start_bridge(&server, &output_tx).await?;
 
-    let writer = tokio::spawn(async move {
-        let mut stdout = tokio::io::BufWriter::new(tokio::io::stdout());
-        let mut line = Vec::new();
-        while let Some(output) = output_rx.recv().await {
-            line.reserve(128);
-            serde_json::to_writer(&mut line, &output)?;
-            // Do not retain the original snapshot while stdout is blocked.
-            drop(output);
-            // Large frames bypass BufWriter; include the terminator in
-            // that write rather than scheduling a second stdout operation.
-            line.reserve_exact(1);
-            line.push(b'\n');
-            stdout.write_all(&line).await?;
-            stdout.flush().await?;
-            if line.capacity() > STDIO_RETAINED_LINE_LIMIT {
-                line = Vec::new();
-            } else {
-                line.clear();
-            }
-        }
-        Ok::<(), anyhow::Error>(())
-    });
+    let writer = tokio::spawn(write_stdio(output_rx));
 
     let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
     let mut line = String::new();
@@ -306,7 +285,7 @@ pub async fn run_stdio_app_server(
                         let pooled_child = child.is_some().then(|| server.clone());
                         tokio::spawn(async move {
                             let result = match result.await {
-                                Ok(result) => result.and_then(to_payload),
+                                Ok(result) => result.and_then(encode_turn_output),
                                 Err(error) => Err(error.into()),
                             };
                             send_stdio_response(&tx, id, result).await;
@@ -396,6 +375,102 @@ pub async fn run_stdio_app_server(
     read_result?;
     writer_result??;
     Ok(())
+}
+
+const STDIO_OWNED_WRITE_BYTES: usize = 256 * 1024;
+
+async fn write_owned_stdio_line(line: Vec<u8>) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(&line)?;
+        stdout.flush()
+    })
+    .await??;
+    Ok(())
+}
+
+async fn write_stdio(mut output_rx: mpsc::Receiver<WriterOutput>) -> Result<()> {
+    let mut stdout = tokio::io::BufWriter::new(tokio::io::stdout());
+    let mut line = Vec::new();
+    while let Some(output) = output_rx.recv().await {
+        line.reserve(128);
+        serde_json::to_writer(&mut line, &output)?;
+        // Do not retain the original snapshot while stdout is blocked.
+        drop(output);
+        // Large frames bypass BufWriter; include the terminator in
+        // that write rather than scheduling a second stdout operation.
+        line.reserve_exact(1);
+        line.push(b'\n');
+        if line.len() >= STDIO_OWNED_WRITE_BYTES {
+            // Each previous iteration already flushed. Move this whole
+            // encoded row into a blocking write rather than retaining it
+            // alongside Tokio Stdout's private copy while the pipe drains.
+            write_owned_stdio_line(std::mem::take(&mut line)).await?;
+        } else {
+            stdout.write_all(&line).await?;
+            stdout.flush().await?;
+        }
+        if line.capacity() > STDIO_RETAINED_LINE_LIMIT {
+            line = Vec::new();
+        } else {
+            line.clear();
+        }
+    }
+    Ok(())
+}
+
+/// The reply channel already owns the completed turn's text. For a large
+/// capacity-tight body, move it into the canonical payload's text field rather
+/// than retaining both the result and a second String during serialization.
+fn encode_turn_output(mut output: crate::domain::AgentOutput) -> Result<Option<Value>> {
+    const MIN_BODY_BYTES: usize = 64 * 1024;
+    if output.text.len() < MIN_BODY_BYTES || output.text.len() != output.text.capacity() {
+        return to_payload(output);
+    }
+
+    let text = std::mem::take(&mut output.text);
+    let mut json = serde_json::to_value(&output)?;
+    if let Some(Value::String(slot)) = json.get_mut("text")
+        && slot.is_empty()
+    {
+        *slot = text;
+        return Ok(Some(json));
+    }
+    // If the schema changes, preserve the ordinary typed serializer.
+    output.text = text;
+    drop(json);
+    to_payload(output)
+}
+
+#[cfg(test)]
+#[test]
+fn finished_turn_payload_preserves_text_owner_and_exact_jsonl_shape() {
+    for (len, spare) in [(13, 0), (65_535, 0), (65_536, 0), (65_537, 256 * 1024)] {
+        let mut text = String::with_capacity(len + spare);
+        text.push_str("🦀\n\"");
+        text.extend(std::iter::repeat_n('x', len - text.len()));
+        let address = text.as_ptr();
+        let output = crate::domain::AgentOutput::new(
+            text,
+            serde_json::json!({"z":{"nested":[null,"ю\r",-0.0]},"a":[1,true]}),
+        );
+        let expected = to_payload(&output).unwrap();
+        let encoded = encode_turn_output(output).unwrap();
+        let frame =
+            |data| WriterOutput::Owned(super::command_response(Some("done".into()), Ok(data)));
+        assert_eq!(
+            serde_json::to_vec(&frame(encoded.clone())).unwrap(),
+            serde_json::to_vec(&frame(expected)).unwrap()
+        );
+        let Value::String(selected) = &encoded.as_ref().unwrap()["text"] else {
+            panic!("text changed shape");
+        };
+        assert_eq!(selected.capacity(), len);
+        if len >= 65_536 && spare == 0 {
+            assert_eq!(selected.as_ptr(), address);
+        }
+    }
 }
 
 fn parse_stdio_line(line: &str) -> Option<serde_json::Result<StdioRequest>> {

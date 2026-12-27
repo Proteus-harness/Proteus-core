@@ -16,6 +16,7 @@ use crate::{
         AgentAppServer, AppServerHandle, ResumePreview, ResumeSource, StdioOutput, command_response,
     },
     core::{canonicalize_session_dir_path, config_store_root, delete_stored_session},
+    json_wire::{JsonWireBuffer, MIN_DOMINANT_WRITE_BYTES},
 };
 
 pub(super) async fn bootstrap(state: &HttpAppState) -> AppBootstrap {
@@ -92,13 +93,148 @@ fn send_resume_history(
         session_dir: dir.to_owned(),
         page,
     };
-    if let Ok(line) = ndjson_line(&update) {
+    if let Ok(line) = resume_history_line(&update) {
         let _ = sender.send(line);
     }
     let ResumeUpdate::History { page, .. } = update else {
         unreachable!("only a history envelope was built");
     };
     page
+}
+
+fn resume_history_line(
+    update: &proteus_contracts::app_protocol::http::ResumeUpdate,
+) -> serde_json::Result<bytes::Bytes> {
+    use proteus_contracts::app_protocol::http::ResumeUpdate;
+
+    if let ResumeUpdate::History { page, .. } = update
+        && resume_preview_has_dominant_text(page)
+    {
+        let mut wire = JsonWireBuffer::new();
+        serde_json::to_writer(&mut wire, update)?;
+        let mut line = wire.into_line();
+        // Only encoded bytes wait for HTTP. Discard the writer's temporary
+        // suffix reserve before publishing the frame.
+        line.shrink_to_fit();
+        return Ok(line.into());
+    }
+    ndjson_line(update)
+}
+
+fn resume_preview_has_dominant_text(page: &AppTranscriptPage) -> bool {
+    let mut dominant = false;
+    for row in &page.messages {
+        // An unbounded suffix (such as a large JSON result metadata value)
+        // defeats the small reserve. Keep the ordinary writer for rich rows.
+        if !row.images.is_empty()
+            || row.subagent.is_some()
+            || row.turn_metrics.as_ref().is_some_and(|metrics| {
+                metrics.models.len() > 4
+                    || metrics
+                        .models
+                        .iter()
+                        .any(|model| model.provider.len() > 128 || model.model.len() > 128)
+            })
+            || row.tool.as_ref().is_some_and(|tool| {
+                tool.terminal.is_some()
+                    || !compact_preview_value(&tool.args)
+                    || !tool
+                        .effective_args
+                        .as_ref()
+                        .is_none_or(compact_preview_value)
+                    || !compact_preview_value(&tool.metadata)
+            })
+        {
+            return false;
+        }
+        for body in [
+            Some(row.text.as_str()),
+            row.tool.as_ref().and_then(|tool| tool.result.as_deref()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if body.len() < MIN_DOMINANT_WRITE_BYTES {
+                continue;
+            }
+            // Sample later in the string as well, to avoid choosing this
+            // writer for a plain prefix with an escape-heavy tail.
+            if !JsonWireBuffer::may_help_with_text(body)
+                || (body.len() >= 2 * MIN_DOMINANT_WRITE_BYTES
+                    && !JsonWireBuffer::may_help_with_text(
+                        &body[body.floor_char_boundary(body.len() / 2)..],
+                    ))
+            {
+                return false;
+            }
+            dominant = true;
+        }
+    }
+    dominant
+}
+
+fn compact_preview_value(value: &Value) -> bool {
+    value.is_null()
+        || value.as_object().is_some_and(|fields| {
+            fields.len() <= 4
+                && fields.iter().all(|(key, value)| {
+                    key.len() <= 128
+                        && match value {
+                            Value::Null | Value::Bool(_) | Value::Number(_) => true,
+                            Value::String(text) => text.len() <= 128,
+                            _ => false,
+                        }
+                })
+        })
+}
+
+#[cfg(test)]
+#[test]
+fn large_resume_preview_matches_exact_ndjson_and_returns_original_page() {
+    use proteus_contracts::app_protocol::{AppTranscriptMessage, http::ResumeUpdate};
+
+    let path = Path::new("/fixture/long history");
+    for text in [
+        "x".repeat(2 * 1024 * 1024),
+        "α\n\"".repeat(32 * 1024),
+        String::from("short"),
+    ] {
+        let page = AppTranscriptPage {
+            revision: "revision".to_owned(),
+            start: 5,
+            total: 6,
+            messages: vec![AppTranscriptMessage {
+                role: "assistant".to_owned(),
+                text,
+                message_id: None,
+                timestamp_ms: Some(1),
+                phase: None,
+                images: vec![],
+                tool: None,
+                subagent: None,
+                streaming: false,
+                turn_metrics: None,
+            }],
+            base: None,
+        };
+        let ptr = page.messages[0].text.as_ptr();
+        let mut expected = serde_json::to_vec(&ResumeUpdate::History {
+            session_dir: path.to_owned(),
+            page: page.clone(),
+        })
+        .unwrap();
+        expected.push(b'\n');
+        let (sender, mut receiver) = tokio::sync::oneshot::channel();
+        let page = send_resume_history(sender, path, page);
+        let actual = receiver.try_recv().unwrap();
+        assert_eq!(actual.as_ref(), expected);
+        assert_eq!(page.messages[0].text.as_ptr(), ptr);
+
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        drop(receiver);
+        let page = send_resume_history(sender, path, page);
+        assert_eq!(page.messages[0].text.as_ptr(), ptr);
+    }
 }
 
 pub(super) async fn execute_new_session(

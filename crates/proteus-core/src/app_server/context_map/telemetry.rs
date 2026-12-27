@@ -2,12 +2,13 @@ use std::{
     collections::BTreeSet,
     fs::File,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    ops::Range,
     path::Path,
     sync::Arc,
 };
 
 use anyhow::{Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
@@ -37,8 +38,8 @@ pub(super) struct Telemetry {
 
 /// The indicator only needs the most recent sample. A chat can append many
 /// events per second, invalidating the full-report cache on every read. Try
-/// one bounded tail first and leave older, split or missing samples to the
-/// normal reader. Never install partial telemetry in the full-report cache.
+/// bounded tails first and leave older or missing samples to the normal
+/// reader. Never install partial telemetry in the full-report cache.
 pub(super) fn recent_usage(
     path: &Path,
     session: SessionId,
@@ -60,21 +61,88 @@ pub(super) fn recent_usage(
 }
 
 const USAGE_TAIL_BYTES: u64 = 64 * 1024;
+const USAGE_TOOL_TAIL_BYTES: u64 = 256 * 1024;
+const USAGE_EXTENDED_TAIL_BYTES: u64 = 512 * 1024;
+
+#[derive(Deserialize)]
+struct UsageCandidate {
+    session_id: SessionId,
+    #[serde(rename = "event")]
+    _event: UsageCandidateEvent,
+}
+
+#[derive(Deserialize)]
+enum UsageCandidateEvent {
+    TokenUsageUpdated(serde::de::IgnoredAny),
+}
 
 fn tail_usage(
     file: &mut (impl Read + Seek),
     len: u64,
     session: SessionId,
 ) -> Result<Option<AppContextUsageSnapshot>> {
-    let start = len.saturating_sub(USAGE_TAIL_BYTES);
-    file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::with_capacity((len - start) as usize);
-    file.take(len - start).read_to_end(&mut bytes)?;
-    let mut lines = bytes.split(|b| *b == b'\n');
-    if start != 0 {
-        lines.next();
-    } // Never decode a suffix of a truncated record.
-    for line in lines.rev() {
+    // Keep the small hint cheap. A tool result can push the sample outside
+    // it; widen only on a miss, without reexamining complete lines. Include
+    // the discarded partial prefix so a record crossing the boundary counts.
+    let mut end = len;
+    for budget in [
+        USAGE_TAIL_BYTES,
+        USAGE_TOOL_TAIL_BYTES,
+        USAGE_EXTENDED_TAIL_BYTES,
+    ] {
+        let start = len.saturating_sub(budget);
+        let (usage, examined_from) =
+            scan_usage_window(file, start..end, session, budget != USAGE_TAIL_BYTES)?;
+        if usage.is_some() || start == 0 {
+            return Ok(usage);
+        }
+        end = examined_from;
+    }
+    Ok(None)
+}
+
+const LARGE_USAGE_ROW: usize = 4 * 1024;
+
+fn usage_hint_cannot_match(line: &[u8], session: SessionId) -> bool {
+    line.trim_ascii_start().starts_with(b"{")
+        && !serde_json::from_slice::<UsageCandidate>(line)
+            .is_ok_and(|candidate| candidate.session_id == session)
+}
+
+#[cfg(test)]
+fn skip_large_unrelated_usage_row(line: &[u8], session: SessionId) -> bool {
+    line.len() >= LARGE_USAGE_ROW && usage_hint_cannot_match(line, session)
+}
+
+fn scan_usage_window(
+    file: &mut (impl Read + Seek),
+    range: Range<u64>,
+    session: SessionId,
+    skip_unrelated_payloads: bool,
+) -> Result<(Option<AppContextUsageSnapshot>, u64)> {
+    file.seek(SeekFrom::Start(range.start))?;
+    let count = range.end - range.start;
+    let mut bytes = Vec::with_capacity(count as usize);
+    file.take(count).read_to_end(&mut bytes)?;
+    let skip = if range.start == 0 {
+        0
+    } else {
+        bytes
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(bytes.len(), |end| end + 1)
+    };
+    let examined_from = range.start + skip as u64;
+    for line in bytes[skip..].rsplit(|&byte| byte == b'\n') {
+        // On the wider scan, an unrelated variant need not allocate its
+        // tool result or arguments. A possible match is still validated as
+        // the ordinary EventEnvelope; neither a hint nor a foreign row wins.
+        // Keep the full decoder for accepted sequence-form envelopes.
+        if (skip_unrelated_payloads || line.len() >= LARGE_USAGE_ROW)
+            && usage_hint_cannot_match(line, session)
+        {
+            continue;
+        }
         if let Ok(EventEnvelope {
             session_id,
             turn_id,
@@ -84,17 +152,20 @@ fn tail_usage(
         }) = serde_json::from_slice(line)
             && session_id == session
         {
-            return Ok(Some(
-                UsageSample {
-                    usage,
-                    turn_id,
-                    timestamp_ms,
-                }
-                .into_snapshot(),
+            return Ok((
+                Some(
+                    UsageSample {
+                        usage,
+                        turn_id,
+                        timestamp_ms,
+                    }
+                    .into_snapshot(),
+                ),
+                examined_from,
             ));
         }
     }
-    Ok(None)
+    Ok((None, examined_from))
 }
 
 /// Both the live runtime and stored sessions supply the authoritative UUID.
@@ -171,6 +242,7 @@ fn parse(mut reader: impl BufRead, session: SessionId) -> Result<Telemetry> {
     let mut skipped = 0usize;
     let mut line = Vec::new();
     while reader.read_until(b'\n', &mut line)? != 0 {
+        let reader_capacity = trim_decode_scratch(&mut line);
         // Decode each record independently. A malformed byte sequence is a
         // malformed log record, not a reason to discard all current telemetry.
         match std::str::from_utf8(&line) {
@@ -184,7 +256,7 @@ fn parse(mut reader: impl BufRead, session: SessionId) -> Result<Telemetry> {
             },
             Err(_) => skipped += 1,
         }
-        recycle_line(&mut line);
+        recycle_line(&mut line, reader_capacity);
     }
     // Only the last matching usage event contributes categories to the response.
     telemetry.latest_usage = latest_usage.map(UsageSample::into_snapshot);
@@ -197,13 +269,51 @@ fn parse(mut reader: impl BufRead, session: SessionId) -> Result<Telemetry> {
     Ok(telemetry)
 }
 
-fn recycle_line(line: &mut Vec<u8>) {
+fn trim_decode_scratch(line: &mut Vec<u8>) -> usize {
+    // A line just beyond a large geometric capacity can reserve nearly
+    // twice its length. Reclaim substantial slack before the typed JSON
+    // decoder allocates the same record's strings. Keep ordinary reuse.
+    let len = line.len();
+    let capacity = line.capacity();
+    if len >= LARGE_LINE_CAPACITY && capacity - len >= len / 2 {
+        line.shrink_to_fit();
+    }
+    capacity
+}
+
+#[cfg(test)]
+#[test]
+fn typed_decode_trims_only_substantial_room_in_oversized_lines() {
+    let mut line = Vec::with_capacity(4 * LARGE_LINE_CAPACITY);
+    line.resize(2 * LARGE_LINE_CAPACITY + 131_072, b'a');
+    *line.last_mut().unwrap() = b'\n';
+    let expected = line.clone();
+    let reader_capacity = trim_decode_scratch(&mut line);
+    assert_eq!(line, expected);
+    assert_eq!(line.capacity(), line.len());
+    recycle_line(&mut line, reader_capacity);
+    assert!(line.is_empty());
+    assert_eq!(line.capacity(), reader_capacity);
+
+    let mut ordinary = Vec::with_capacity(2 * LARGE_LINE_CAPACITY);
+    ordinary.resize(1_638_400, b'b');
+    let capacity = ordinary.capacity();
+    trim_decode_scratch(&mut ordinary);
+    assert_eq!(ordinary.capacity(), capacity);
+}
+
+fn recycle_line(line: &mut Vec<u8>, reader_capacity: usize) {
     // Reuse scratch across consecutive large tool outputs, but release an
     // outlier once smaller events resume. This never limits a record's size.
-    if line.capacity() > LARGE_LINE_CAPACITY && line.len() < line.capacity() / 4 {
+    if reader_capacity > LARGE_LINE_CAPACITY && line.len() < reader_capacity / 4 {
         *line = Vec::new();
     } else {
         line.clear();
+        if reader_capacity > line.capacity() {
+            // Decoding finished, so restoring the reader's reserve cannot
+            // overlap decoded bodies or alter the next line's growth band.
+            let _ = line.try_reserve_exact(reader_capacity);
+        }
     }
 }
 
@@ -313,12 +423,12 @@ fn source_label(source: TokenUsageSource) -> &'static str {
 fn telemetry_releases_large_scratch_when_short_records_resume() {
     let mut line = vec![b'x'; LARGE_LINE_CAPACITY + 1];
     let capacity = line.capacity();
-    recycle_line(&mut line);
+    recycle_line(&mut line, capacity);
     assert!(line.is_empty());
     assert_eq!(line.capacity(), capacity);
 
     line.extend_from_slice(b"{}\n");
-    recycle_line(&mut line);
+    recycle_line(&mut line, capacity);
     assert!(line.is_empty());
     assert_eq!(line.capacity(), 0);
 }
@@ -408,7 +518,7 @@ mod tail_tests {
         assert_eq!(reader.1 as u64, USAGE_TAIL_BYTES);
         let mut bytes = sample(session, 78);
         bytes.extend_from_slice(b"\n");
-        bytes.extend(vec![b'x'; USAGE_TAIL_BYTES as usize]);
+        bytes.extend(vec![b'x'; USAGE_EXTENDED_TAIL_BYTES as usize]);
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), bytes).unwrap();
         assert!(recent_usage(file.path(), session).unwrap().is_none());
@@ -416,5 +526,130 @@ mod tail_tests {
             .unwrap()
             .unwrap();
         assert_eq!(older.estimated_input_tokens, 78);
+    }
+    #[test]
+    fn extended_tail_recovers_usage_behind_a_large_tool_result() {
+        let session = new_session_id();
+        let thread = new_thread_id();
+        let mut bytes = Vec::new();
+        let usage = |id, n| {
+            EventEnvelope::new(
+                EventContext::new(id, thread, None),
+                n as u64,
+                Event::TokenUsageUpdated {
+                    usage: TokenUsageSnapshot::new(ModelRef::new("fixture", "model"), n, vec![]),
+                },
+            )
+        };
+        for item in [usage(session, 50), usage(session, 78)] {
+            serde_json::to_writer(&mut bytes, &item).unwrap();
+            bytes.push(b'\n');
+        }
+        let as_object = serde_json::to_value(usage(session, 79)).unwrap();
+        let sequence = [
+            "schema_version",
+            "event_id",
+            "session_id",
+            "thread_id",
+            "turn_id",
+            "seq",
+            "timestamp_ms",
+            "event",
+        ]
+        .map(|key| &as_object[key]);
+        serde_json::to_writer(&mut bytes, &sequence).unwrap();
+        bytes.push(b'\n');
+        for item in [
+            EventEnvelope::new(
+                EventContext::new(session, thread, None),
+                80,
+                Event::ToolFinished {
+                    result: crate::domain::ToolResult::ok("tool".into(), "x".repeat(160 * 1024)),
+                },
+            ),
+            usage(new_session_id(), 81),
+        ] {
+            serde_json::to_writer(&mut bytes, &item).unwrap();
+            bytes.push(b'\n');
+        }
+        // This has a plausible usage discriminator and UUID but is not an
+        // EventEnvelope. It must not conceal the older valid sample.
+        bytes.extend_from_slice(
+            format!(r#"{{"session_id":"{session}","event":{{"TokenUsageUpdated":{{}}}}}}"#)
+                .as_bytes(),
+        );
+        let mut reader = Cursor::new(bytes.as_slice());
+        let current = tail_usage(&mut reader, bytes.len() as u64, session)
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.estimated_input_tokens, 79);
+        let exact = parse(std::io::BufReader::new(bytes.as_slice()), session).unwrap();
+        assert_eq!(
+            serde_json::to_value(&current).unwrap(),
+            serde_json::to_value(exact.latest_usage).unwrap(),
+        );
+        assert_eq!(exact.tools.finished, 1);
+        assert_eq!(exact.diagnostics, ["skipped 1 malformed event log lines"]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn recent_usage_large_row_hint_only_filters_definite_non_matches() {
+    use crate::domain::{EventContext, ModelRef, ToolResult, new_session_id, new_thread_id};
+    use std::io::Cursor;
+
+    let session = new_session_id();
+    let context = EventContext::new(session, new_thread_id(), None);
+    let usage = TokenUsageSnapshot::new(ModelRef::new("fixture", "model"), 194, vec![])
+        .with_phase("π🦀".repeat(1024));
+    let record = EventEnvelope::new(context.clone(), 2, Event::TokenUsageUpdated { usage });
+    let matched = serde_json::to_vec(&record).unwrap();
+    let escaped_variant = String::from_utf8(matched.clone())
+        .unwrap()
+        .replace("TokenUsageUpdated", "TokenUsageUpd\\u0061ted");
+    let object = serde_json::to_value(&record).unwrap();
+    let array = [
+        "schema_version",
+        "event_id",
+        "session_id",
+        "thread_id",
+        "turn_id",
+        "seq",
+        "timestamp_ms",
+        "event",
+    ]
+    .map(|key| object[key].clone());
+    let array = serde_json::to_vec(&array).unwrap();
+    assert!(serde_json::from_slice::<EventEnvelope>(&array).is_ok());
+
+    let unrelated = serde_json::to_vec(&EventEnvelope::new(
+        context,
+        3,
+        Event::ToolFinished {
+            result: ToolResult::ok("fixture".into(), "TokenUsageUpdated\\nπ".repeat(2048)),
+        },
+    ))
+    .unwrap();
+    assert!(skip_large_unrelated_usage_row(&unrelated, session));
+    assert!(skip_large_unrelated_usage_row(&matched, new_session_id()));
+    let mut invalid_candidate = object;
+    invalid_candidate["thread_id"] = serde_json::json!(4);
+    let invalid_candidate = serde_json::to_vec(&invalid_candidate).unwrap();
+    assert!(!skip_large_unrelated_usage_row(&invalid_candidate, session));
+
+    for bytes in [
+        matched.as_slice(),
+        escaped_variant.as_bytes(),
+        array.as_slice(),
+    ] {
+        assert!(!skip_large_unrelated_usage_row(bytes, session));
+        let log = [bytes, b"\n", &unrelated, b"\n", &invalid_candidate, b"\n"].concat();
+        let len = log.len() as u64;
+        assert!(len < USAGE_TAIL_BYTES);
+        let usage = tail_usage(&mut Cursor::new(log), len, session)
+            .unwrap()
+            .unwrap();
+        assert_eq!(usage.estimated_input_tokens, 194);
     }
 }

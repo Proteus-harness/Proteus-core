@@ -1,4 +1,4 @@
-use std::fmt::Write;
+use std::{borrow::Cow, fmt::Write};
 
 use proteus_contracts::app_protocol::config::{ConfigSummary, ConfigTool};
 use serde_json::Value;
@@ -79,17 +79,23 @@ fn registered_tool_summaries(tools: &ToolRegistry) -> Vec<ConfigTool> {
     let mut summaries: Vec<_> = tools
         .iter()
         .map(|entry| {
-            // A live spec may own a large schema, which the summary doesn't
-            // use. Project one tool at a time instead of collecting schemas.
-            let mut spec = entry.tool.spec();
-            spec.name.shrink_to_fit();
-            spec.description.shrink_to_fit();
+            let spec = entry.tool.display_spec();
+            let safety = crate::tool_diagnostics::tool_safety_label(&spec.safety).to_owned();
+            let supports_parallel_tool_calls = spec.supports_parallel_tool_calls;
+            // Keep only the two strings this view actually shows. Dynamic
+            // adapters can still transfer them from their fresh owned sample.
+            let (mut name, mut description) = match spec {
+                Cow::Borrowed(spec) => (spec.name.clone(), spec.description.clone()),
+                Cow::Owned(spec) => (spec.name, spec.description),
+            };
+            name.shrink_to_fit();
+            description.shrink_to_fit();
             ConfigTool {
-                name: spec.name,
+                name,
                 source: entry.source.label(),
-                safety: crate::tool_diagnostics::tool_safety_label(&spec.safety).to_owned(),
-                supports_parallel_tool_calls: spec.supports_parallel_tool_calls,
-                description: spec.description,
+                safety,
+                supports_parallel_tool_calls,
+                description,
             }
         })
         .collect();
@@ -326,6 +332,77 @@ mod tests {
         summary.model = None;
         let text = super::render_config_summary(&summary, "none");
         assert!(!text.lines().any(|line| line.starts_with("model:")));
+    }
+
+    #[test]
+    fn config_tool_listing_borrows_static_specs_and_rereads_dynamic_tools() {
+        use crate::{
+            contracts::{Tool, ToolContext, ToolRegistry},
+            domain::{ToolCall, ToolResult, ToolSafety, ToolSpec},
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct Fixture {
+            spec: ToolSpec,
+            static_spec: bool,
+            reads: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl Tool for Fixture {
+            fn spec(&self) -> ToolSpec {
+                let read = self.reads.fetch_add(1, Ordering::Relaxed);
+                let mut spec = self.spec.clone();
+                if !self.static_spec {
+                    spec.description = format!("fresh {read}");
+                }
+                spec
+            }
+
+            fn display_spec(&self) -> super::Cow<'_, ToolSpec> {
+                if self.static_spec {
+                    super::Cow::Borrowed(&self.spec)
+                } else {
+                    super::Cow::Owned(self.spec())
+                }
+            }
+
+            async fn invoke(&self, _: &ToolCall, _: ToolContext) -> anyhow::Result<ToolResult> {
+                unreachable!("inventory never invokes a tool")
+            }
+        }
+
+        let mut tools = ToolRegistry::new();
+        let static_reads = Arc::new(AtomicUsize::new(0));
+        let dynamic_reads = Arc::new(AtomicUsize::new(0));
+        for (name, static_spec, reads) in [
+            ("b-static", true, Arc::clone(&static_reads)),
+            ("a-dynamic", false, Arc::clone(&dynamic_reads)),
+        ] {
+            tools.register(Fixture {
+                spec: ToolSpec::new(
+                    name, "🙂 fixture",
+                    serde_json::json!({"type": "object", "description": "large schema".repeat(4096)}),
+                    ToolSafety::ReadOnly,
+                ).with_parallel_tool_calls(true),
+                static_spec,
+                reads,
+            }).unwrap();
+        }
+
+        let first = super::registered_tool_summaries(&tools);
+        let second = super::registered_tool_summaries(&tools);
+        assert_eq!(first[0].name, "a-dynamic");
+        assert_ne!(first[0].description, second[0].description);
+        assert_eq!(dynamic_reads.load(Ordering::Relaxed), 3);
+        assert_eq!(static_reads.load(Ordering::Relaxed), 1);
+        assert_eq!(first[1], second[1]);
+        assert_eq!(first[1].description, "🙂 fixture");
+        assert_eq!(first[1].safety, "ReadOnly");
+        assert!(first[1].supports_parallel_tool_calls);
     }
 
     #[tokio::test]

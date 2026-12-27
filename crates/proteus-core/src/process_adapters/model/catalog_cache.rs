@@ -11,6 +11,7 @@ use std::{
 
 use anyhow::Result;
 use bytes::BufMut;
+use tokio::sync::{OwnedMutexGuard, Semaphore};
 
 use super::{
     CatalogRead, MODEL_DISCOVERY_BUDGET, MODEL_METADATA_BUDGET, ProcessExportClient,
@@ -29,11 +30,12 @@ type Entry = Arc<ConnectionCatalog>;
 static CATALOGS: LazyLock<Mutex<HashMap<[u8; 32], Entry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static CATALOG_ACCESSES: AtomicU64 = AtomicU64::new(1);
+static BACKGROUND_SNAPSHOT_WRITES: Semaphore = Semaphore::const_new(4);
 
 #[derive(Default)]
 struct ConnectionCatalog {
     cached: Mutex<Option<(Option<Instant>, SharedCatalog)>>,
-    fetching: tokio::sync::Mutex<()>,
+    fetching: Arc<tokio::sync::Mutex<()>>,
     snapshot_loaded: OnceLock<()>,
     last_used: AtomicU64,
 }
@@ -106,7 +108,7 @@ impl ProcessExportConfig {
         let Some(path) = snapshot_path(&key) else {
             return;
         };
-        let entry = connection_entry(key);
+        let (entry, _) = connection_entry(key);
         entry.snapshot_loaded.get_or_init(|| {
             if entry.cached.lock().unwrap().is_some() {
                 return;
@@ -140,14 +142,14 @@ impl ProcessExportConfig {
                 .map(Arc::new);
             return Ok((catalog, true));
         };
-        let entry = connection_entry(key);
+        let (entry, registered) = connection_entry(key);
         if !refresh && let Some(catalog) = entry.fresh() {
             return Ok((catalog, false));
         }
         // A short selection lookup must also stay bounded when a background
         // request already owns this connection's discovery lock.
         let started = Instant::now();
-        let _fetch = tokio::time::timeout(budget, entry.fetching.lock())
+        let fetch = tokio::time::timeout(budget, entry.fetching.clone().lock_owned())
             .await
             .map_err(|_| {
                 anyhow::anyhow!("process module {:?}: catalog timed out", self.module_id())
@@ -164,9 +166,14 @@ impl ProcessExportConfig {
                 .await?,
         );
         if let Some(path) = snapshot_path(&key) {
-            let snapshot = catalog.clone();
-            let _ = tokio::task::spawn_blocking(move || write_snapshot(&path, snapshot.as_deref()))
-                .await;
+            save_after_fetch(
+                entry,
+                fetch,
+                catalog.clone(),
+                registered.then_some(&BACKGROUND_SNAPSHOT_WRITES),
+                move |snapshot| write_snapshot(&path, snapshot.as_deref()),
+            )
+            .await;
         }
         Ok((catalog, true))
     }
@@ -193,6 +200,35 @@ impl ProcessExportConfig {
     }
 }
 
+async fn save_after_fetch(
+    entry: Entry,
+    fetch: OwnedMutexGuard<()>,
+    snapshot: SharedCatalog,
+    background: Option<&'static Semaphore>,
+    write: impl FnOnce(SharedCatalog) -> Result<()> + Send + 'static,
+) {
+    // Cached positive choices are ready now. Bound detached work globally;
+    // on saturation, keep the caller-owned wait instead of queuing a new
+    // background writer. An overflow entry isn't shared across callers, so
+    // it also keeps the wait. Negative replies still await stale-file removal.
+    let slot = snapshot
+        .as_ref()
+        .and(background)
+        .and_then(|background| background.try_acquire().ok());
+    let detach = slot.is_some();
+    let written = tokio::task::spawn_blocking(move || {
+        // Keep the same registry entry and fetch order until the snapshot is
+        // published, including after cancellation of a caller-backed wait.
+        let _slot = slot;
+        let _entry = entry;
+        let _fetch = fetch;
+        write(snapshot)
+    });
+    if !detach {
+        let _ = written.await;
+    }
+}
+
 fn find_connection(key: &[u8; 32]) -> Option<Entry> {
     let catalogs = CATALOGS.lock().unwrap();
     let entry = catalogs.get(key)?;
@@ -200,11 +236,12 @@ fn find_connection(key: &[u8; 32]) -> Option<Entry> {
     Some(entry.clone())
 }
 
-fn connection_entry(key: [u8; 32]) -> Entry {
+/// The second result confirms other lookups share this entry while it is owned.
+fn connection_entry(key: [u8; 32]) -> (Entry, bool) {
     let mut catalogs = CATALOGS.lock().unwrap();
     if let Some(entry) = catalogs.get(&key) {
         entry.touch();
-        return entry.clone();
+        return (entry.clone(), true);
     }
     let retired = if catalogs.len() >= MAX_CONNECTIONS {
         let oldest = catalogs
@@ -218,13 +255,14 @@ fn connection_entry(key: [u8; 32]) -> Entry {
     };
     let entry = Entry::default();
     entry.touch();
-    if catalogs.len() < MAX_CONNECTIONS {
+    let registered = catalogs.len() < MAX_CONNECTIONS;
+    if registered {
         catalogs.insert(key, entry.clone());
     }
     // An evicted connection can own the last copy of its catalog.
     drop(catalogs);
     drop(retired);
-    entry
+    (entry, registered)
 }
 
 fn snapshot_path(key: &[u8; 32]) -> Option<PathBuf> {
@@ -402,5 +440,201 @@ mod tests {
         assert!(entry.record(None).is_none());
         assert_eq!(entry.fresh(), Some(None));
         assert!(entry.last().is_none());
+    }
+
+    #[tokio::test]
+    async fn positive_catalog_returns_before_disk_but_a_new_fetch_stays_ordered() {
+        static SLOT: Semaphore = Semaphore::const_new(1);
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("catalog.json");
+        let entry = Entry::default();
+        let gate = entry.fetching.clone().lock_owned().await;
+        let old = test_catalog();
+        let cached = entry.record(Some(old.clone()));
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, parked) = std::sync::mpsc::channel::<()>();
+        let path = file.clone();
+        let disk = move |snapshot: SharedCatalog| {
+            let _ = started.send(());
+            let _ = parked.recv();
+            write_snapshot(&path, snapshot.as_deref())
+        };
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            save_after_fetch(entry.clone(), gate, cached, Some(&SLOT), disk),
+        )
+        .await
+        .expect("positive catalogue waited for the parked snapshot");
+        running.await.unwrap();
+        assert_eq!(entry.fresh().unwrap().as_deref(), Some(&old));
+        assert!(!file.exists());
+        assert_eq!(SLOT.available_permits(), 0);
+
+        let mut following = Box::pin(entry.fetching.clone().lock_owned());
+        assert!(futures_util::poll!(&mut following).is_pending());
+        drop(release);
+        let gate = following.await;
+        assert_eq!(read_snapshot(&file).as_ref(), Some(&old));
+
+        let mut new = old;
+        new.models[0].display_name = "Later".into();
+        let cached = entry.record(Some(new.clone()));
+        let path = file.clone();
+        save_after_fetch(entry.clone(), gate, cached, Some(&SLOT), move |snapshot| {
+            write_snapshot(&path, snapshot.as_deref())
+        })
+        .await;
+        let _gate = entry.fetching.lock().await;
+        assert_eq!(read_snapshot(&file).as_ref(), Some(&new));
+    }
+
+    #[tokio::test]
+    async fn saturated_or_negative_writes_wait_and_keep_order_after_cancellation() {
+        static NO_BACKGROUND: Semaphore = Semaphore::const_new(0);
+        static BACKGROUND: Semaphore = Semaphore::const_new(1);
+        for (positive, background) in [
+            (true, Some(&NO_BACKGROUND)),
+            (false, Some(&BACKGROUND)),
+            (true, None),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let file = home.path().join("catalog.json");
+            let old = test_catalog();
+            write_snapshot(&file, Some(&old)).unwrap();
+            let entry = Entry::default();
+            let lifetime = Arc::downgrade(&entry);
+            let fetching = entry.fetching.clone();
+            let gate = fetching.clone().lock_owned().await;
+            let cached = entry.record(positive.then_some(old.clone()));
+            let (started, running) = tokio::sync::oneshot::channel();
+            let (release, parked) = std::sync::mpsc::channel::<()>();
+            let path = file.clone();
+            let caller = tokio::spawn(save_after_fetch(
+                entry,
+                gate,
+                cached,
+                background,
+                move |snapshot| {
+                    let _ = started.send(());
+                    let _ = parked.recv();
+                    write_snapshot(&path, snapshot.as_deref())
+                },
+            ));
+            running.await.unwrap();
+            assert!(
+                !caller.is_finished(),
+                "fallback released the caller before disk"
+            );
+            caller.abort();
+            assert!(caller.await.unwrap_err().is_cancelled());
+            assert!(
+                fetching.try_lock().is_err(),
+                "canceled caller released the write gate"
+            );
+            assert!(
+                lifetime.upgrade().is_some(),
+                "pending snapshot lost registry ownership"
+            );
+            assert_eq!(read_snapshot(&file).as_ref(), Some(&old));
+            let successor = lifetime.upgrade().unwrap();
+            let mut following = Box::pin(fetching.clone().lock_owned());
+            assert!(futures_util::poll!(&mut following).is_pending());
+            drop(release);
+            let gate = following.await;
+            assert_eq!(file.exists(), positive);
+            let mut newer = old;
+            newer.models[0].display_name = "Winning refresh".into();
+            let snapshot = successor.record(Some(newer.clone()));
+            let path = file.clone();
+            save_after_fetch(successor, gate, snapshot, None, move |snapshot| {
+                write_snapshot(&path, snapshot.as_deref())
+            })
+            .await;
+            assert_eq!(read_snapshot(&file).as_ref(), Some(&newer));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_snapshot_from_another_profile_cannot_replace_the_new_profile() {
+        static SLOTS: Semaphore = Semaphore::const_new(2);
+        let home = tempfile::tempdir().unwrap();
+        let key_a = [0x12; 32];
+        let key_b = [0x34; 32];
+        let path = |key| home.path().join(crate::digest_hex::encode(key) + ".json");
+        let (first, _) = connection_entry(key_a);
+        let (next, _) = connection_entry(key_b);
+        let (release, parked) = std::sync::mpsc::channel::<()>();
+        let original = test_catalog();
+        let mut replacement = original.clone();
+        replacement.models[0].display_name = "Other profile".into();
+
+        let file_a = path(&key_a);
+        save_after_fetch(
+            first.clone(),
+            first.fetching.clone().lock_owned().await,
+            first.record(Some(original.clone())),
+            Some(&SLOTS),
+            move |snapshot| {
+                let _ = parked.recv();
+                write_snapshot(&file_a, snapshot.as_deref())
+            },
+        )
+        .await;
+        let file_b = path(&key_b);
+        save_after_fetch(
+            next.clone(),
+            next.fetching.clone().lock_owned().await,
+            next.record(Some(replacement.clone())),
+            Some(&SLOTS),
+            move |snapshot| write_snapshot(&file_b, snapshot.as_deref()),
+        )
+        .await;
+        let _written = tokio::time::timeout(Duration::from_secs(1), next.fetching.lock())
+            .await
+            .expect("unrelated profile waited for the old snapshot");
+        assert!(!path(&key_a).exists());
+        assert_eq!(read_snapshot(&path(&key_b)).as_ref(), Some(&replacement));
+        drop(release);
+        let _complete = first.fetching.lock().await;
+        assert_eq!(read_snapshot(&path(&key_a)).as_ref(), Some(&original));
+        assert_eq!(read_snapshot(&path(&key_b)).as_ref(), Some(&replacement));
+    }
+
+    #[test]
+    fn graceful_runtime_drop_drains_an_already_admitted_snapshot() {
+        static SLOT: Semaphore = Semaphore::const_new(1);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("catalog.json");
+        let disk = path.clone();
+        let catalog = test_catalog();
+        let entry = Entry::default();
+        let (release, parked) = std::sync::mpsc::channel::<()>();
+        let (started, running) = tokio::sync::oneshot::channel();
+        runtime.block_on(async {
+            let fetch = entry.fetching.clone().lock_owned().await;
+            let snapshot = entry.record(Some(catalog.clone()));
+            save_after_fetch(entry, fetch, snapshot, Some(&SLOT), move |snapshot| {
+                let _ = started.send(());
+                let _ = parked.recv();
+                write_snapshot(&disk, snapshot.as_deref())
+            })
+            .await;
+            running.await.unwrap();
+        });
+        assert!(!path.exists(), "snapshot worker was deliberately parked");
+        let (finished, observing) = std::sync::mpsc::channel();
+        let dropping = std::thread::spawn(move || {
+            drop(runtime);
+            let _ = finished.send(());
+        });
+        assert!(observing.recv_timeout(Duration::from_millis(25)).is_err());
+        drop(release);
+        dropping.join().unwrap();
+        observing.try_recv().unwrap();
+        assert_eq!(read_snapshot(&path).as_ref(), Some(&catalog));
     }
 }

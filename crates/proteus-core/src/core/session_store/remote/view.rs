@@ -9,6 +9,7 @@ use proteus_contracts::{
     },
     contracts::{ConversationSnapshot, StorageResumeState, UsageSummary, UsageSummaryQuery},
     domain::{ModelRequestUsage, SessionId, SessionUsageSnapshot},
+    model_standard::CanonicalMessage,
 };
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +20,8 @@ use super::{
 
 mod cache;
 mod committed;
+mod context_counts;
+pub(super) use context_counts::ContextCountMemo;
 mod incremental;
 pub(crate) use committed::{CommittedDisplay, SealedDisplayCapture};
 mod prefix;
@@ -358,6 +361,19 @@ impl RemoteSessionStore {
         cache::load_conversation(self)
     }
 
+    /// Project typed rows from the checked cache without assembling another
+    /// complete conversation vector. An incomplete read invalidates the result.
+    pub(crate) fn project_cached_conversation<T>(
+        &self,
+        project: impl FnOnce(
+            u64,
+            &[proteus_contracts::contracts::ModelContextObservation],
+            &dyn Fn(&mut dyn FnMut(CanonicalMessage)) -> Option<()>,
+        ) -> T,
+    ) -> Option<T> {
+        cache::project_conversation(self, project)
+    }
+
     pub(crate) fn fresh_read_transcript(&self) -> Option<Transcript> {
         cache::load_transcript(self)
     }
@@ -573,14 +589,52 @@ impl RemoteSessionStore {
         .await?)
     }
 
+    pub(crate) async fn project_cached_latest_usage<T: Send + 'static>(
+        self,
+        last_published: bool,
+        model: Option<(String, String)>,
+        project: impl FnOnce(Option<Cow<'_, SessionUsageSnapshot>>) -> T + Send + 'static,
+    ) -> Result<T> {
+        Ok(tokio::task::spawn_blocking(move || {
+            self.with_cached_usage_header(
+                last_published,
+                |store, published| {
+                    let model = model.as_ref().map(|(p, m)| (p.as_str(), m.as_str()));
+                    cache::latest_usage_header(store, published, model)
+                },
+                |usage, _| project(usage),
+            )
+        })
+        .await?)
+    }
+
     fn with_cached_usage<T>(
         &self,
         last_published: bool,
         project: impl FnOnce(Option<Cow<'_, SessionUsageSnapshot>>, Option<String>) -> T,
     ) -> T {
+        self.with_cached_usage_header(
+            last_published,
+            |store, published| {
+                if published {
+                    cache::header(store)
+                } else {
+                    cache::fresh_header(store)
+                }
+            },
+            project,
+        )
+    }
+
+    fn with_cached_usage_header<T>(
+        &self,
+        last_published: bool,
+        read_header: impl FnOnce(&Self, bool) -> Option<cache::Header>,
+        project: impl FnOnce(Option<Cow<'_, SessionUsageSnapshot>>, Option<String>) -> T,
+    ) -> T {
         // Do not retain display rows or a publication permit through projection.
         if last_published {
-            let saved = cache::header(self).map(|h| h.usage);
+            let saved = read_header(self, true).map(|h| h.usage);
             if let Some(usage) = saved {
                 return project(Some(Cow::Owned(usage)), None);
             }
@@ -592,7 +646,7 @@ impl RemoteSessionStore {
         {
             return project(Some(Cow::Borrowed(&usage)), Some(revision));
         }
-        match cache::fresh_header(self) {
+        match read_header(self, false) {
             Some(header) => project(Some(Cow::Owned(header.usage)), header.source.revision()),
             None => project(None, None),
         }

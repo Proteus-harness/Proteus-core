@@ -124,8 +124,8 @@ impl ModuleTransport {
             .writer
             .lock()
             .map_err(|_| anyhow!("worker writer lock poisoned"))?;
-        let outgoing = if self.chunks {
-            chunks::split(value, self.max_frame_bytes).map_err(|error| match error {
+        let (outgoing, measured) = if self.chunks {
+            chunks::split_measured(value, self.max_frame_bytes).map_err(|error| match error {
                 chunks::SplitError::Limit(bytes, limit) => {
                     anyhow!("worker history transfer requires {bytes} bytes, limit {limit}")
                 }
@@ -134,24 +134,32 @@ impl ModuleTransport {
                 }
             })?
         } else {
-            chunks::Outgoing::Single(value)
+            (chunks::Outgoing::Single(value), None)
         };
         match outgoing {
             chunks::Outgoing::Single(frame) => {
-                // Honor the same complete-frame preflight. While counting,
-                // keep at most one small frame; large frames still stream
-                // directly after admission without allocating an encoded copy.
-                let mut staged = [0; STAGED_FRAME_BYTES];
-                let mut counter = FramePreflight {
-                    remaining: self.max_frame_bytes.saturating_sub(1),
-                    written: 0,
-                    staged: &mut staged,
-                };
-                serde_json::to_writer(&mut counter, &frame)?;
-                if let Some(payload) = counter.staged.get(..counter.written) {
-                    writer.write_all(payload)?;
-                } else {
+                if let Some(bytes) = measured.filter(|&bytes| bytes > STAGED_FRAME_BYTES) {
+                    // The splitter measured this exact unmodified Value. Its
+                    // length excludes the required newline, as preflight did.
+                    if bytes >= self.max_frame_bytes {
+                        return Err(serde_json::Error::io(frame_budget_error()).into());
+                    }
                     serde_json::to_writer(&mut *writer, &frame)?;
+                } else {
+                    // Small frames benefit from staging while counting. A
+                    // larger unmeasured frame still needs full preflight.
+                    let mut staged = [0; STAGED_FRAME_BYTES];
+                    let mut counter = FramePreflight {
+                        remaining: self.max_frame_bytes.saturating_sub(1),
+                        written: 0,
+                        staged: &mut staged,
+                    };
+                    serde_json::to_writer(&mut counter, &frame)?;
+                    if let Some(payload) = counter.staged.get(..counter.written) {
+                        writer.write_all(payload)?;
+                    } else {
+                        serde_json::to_writer(&mut *writer, &frame)?;
+                    }
                 }
                 writer.write_all(b"\n")?;
             }
@@ -233,6 +241,10 @@ impl ModuleTransport {
     }
 }
 
+fn frame_budget_error() -> std::io::Error {
+    std::io::Error::other("worker output frame exceeded its configured byte budget")
+}
+
 struct FramePreflight<'a> {
     remaining: usize,
     written: usize,
@@ -242,9 +254,7 @@ struct FramePreflight<'a> {
 impl Write for FramePreflight<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         if bytes.len() > self.remaining {
-            return Err(std::io::Error::other(
-                "worker output frame exceeded its configured byte budget",
-            ));
+            return Err(frame_budget_error());
         }
         let end = self.written + bytes.len();
         if let Some(slot) = self.staged.get_mut(self.written..end) {
@@ -411,6 +421,59 @@ mod tests {
         assert!(bytes.lock().unwrap().is_empty());
         transport.write(json!({"ok":true})).unwrap();
         assert_eq!(&*bytes.lock().unwrap(), b"{\"ok\":true}\n");
+    }
+
+    #[test]
+    fn inline_resume_frame_reuses_only_exact_complete_payload_sizes() {
+        let rows = (0..7)
+            .map(|n| json!({"id": n, "text": "é🦀\n\t\0".repeat(32768)}))
+            .collect::<Vec<_>>();
+        let frame = json!({"jsonrpc":"2.0","id":"h:1:7","result":{
+            "resume_page":{"offset":0,"total":7,"done":true},
+            "conversation":{"messages":rows}
+        }});
+        let mut expected = serde_json::to_vec(&frame).unwrap();
+        assert!(expected.len() > 512 * 1024);
+        let (outgoing, measured) =
+            chunks::split_measured(frame.clone(), expected.len() + 1).unwrap();
+        assert!(matches!(outgoing, chunks::Outgoing::Single(row) if row == frame));
+        assert_eq!(measured, Some(expected.len()));
+        expected.push(b'\n');
+
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let transport = ModuleTransport::new(1, Capture(bytes.clone()), expected.len(), true);
+        transport.write(frame.clone()).unwrap();
+        assert_eq!(&*bytes.lock().unwrap(), &expected);
+        let mut input = FrameReader::new(Cursor::new(expected), 8 << 20);
+        assert_eq!(input.read().unwrap(), Some(frame.clone()));
+        assert!(input.read().unwrap().is_none());
+
+        // Without an RPC id the splitter cannot emit multipart data. It
+        // may still measure a single payload; that measurement doesn't
+        // authorize writing a frame with no room for its newline.
+        let mut unsplittable = frame;
+        unsplittable.as_object_mut().unwrap().remove("id");
+        let payload = serde_json::to_vec(&unsplittable).unwrap().len();
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let transport = ModuleTransport::new(1, Capture(bytes.clone()), payload, true);
+        let error = transport.write(unsplittable).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "worker output frame exceeded its configured byte budget"
+        );
+        assert_eq!(
+            error
+                .downcast_ref::<serde_json::Error>()
+                .unwrap()
+                .io_error_kind(),
+            Some(std::io::ErrorKind::Other)
+        );
+        assert!(bytes.lock().unwrap().is_empty());
+        let next = json!({"jsonrpc":"2.0","id":"h:1:8","result":null});
+        let mut expected = serde_json::to_vec(&next).unwrap();
+        expected.push(b'\n');
+        transport.write(next).unwrap();
+        assert_eq!(&*bytes.lock().unwrap(), &expected);
     }
 
     #[test]

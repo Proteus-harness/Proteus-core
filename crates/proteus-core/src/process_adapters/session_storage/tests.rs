@@ -23,7 +23,7 @@ mode = config.get('commit_reply')
 feature = 'compact_commit_ack'
 exports = [{ 'slot': e['slot'], 'module_id': e['module_id'],
  'contract_version': e['contract_version'], 'composition': e['composition'],
- 'module_features': [feature, 'commit_prefix_v1'] if mode == 'miss' else [feature] if mode in ('compact','wrong_entry','wrong_revision') and feature in e['host_features'] else [],
+ 'module_features': [feature, 'commit_prefix_v1'] if mode in ('prefix', 'miss') else [feature] if mode in ('compact','wrong_entry','wrong_revision') and feature in e['host_features'] else [],
  'config_schema': None } for e in binding['exports']]
 print(json.dumps({'jsonrpc':'2.0','id':init['id'],'result':{
  'protocol_version':'proteus.component/v1','component_id':binding['component_id'],'exports':exports}}), flush=True)
@@ -44,15 +44,19 @@ for line in sys.stdin:
         result = {'result':'done'} if bad else {'result':'sessions','sessions':[]}
     if mode:
         commit = req['params']['params']['commit']
-        if mode == 'miss':
+        if mode in ('prefix', 'miss'):
             suffix = req['params']['params'].get('prefix')
             messages = commit['entry']['payload']['messages']
             if suffix:
                 assert len(suffix['references']) == 10 and len(messages) == 2
-                first = commit['operation_id']
-                print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'result':'prefix_miss'}}), flush=True)
-                continue
-            assert len(messages) == 12 and commit['operation_id'] == first
+                assert suffix['entry_sha256'] == config['entry_sha256']
+                assert [row[0] for row in suffix['references']] == list(range(10))
+                if mode == 'miss':
+                    first = commit['operation_id']
+                    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'result':'prefix_miss'}}), flush=True)
+                    continue
+            else:
+                assert mode == 'miss' and len(messages) == 12 and commit['operation_id'] == first
         record = {
             'schema_version': config['journal_schema'],
             'record_id': commit['operation_id'],
@@ -233,8 +237,7 @@ fn owned_blob_encodes_the_original_string_allocation_without_changing_json() {
     }
 }
 
-#[tokio::test]
-async fn compact_commit_ack_reconstructs_only_the_negotiated_and_verified_entry() {
+fn checkpoint_request(messages: Vec<CanonicalMessage>) -> SessionStorageRequest {
     let commit = StorageCommit {
         lease: StorageWriterLease {
             session: SessionLocator {
@@ -256,15 +259,95 @@ async fn compact_commit_ack_reconstructs_only_the_negotiated_and_verified_entry(
             previous_revision: 0,
             new_revision: 1,
             mutation: HistoryMutationKind::Checkpoint,
-            messages: (0..12)
-                .map(|_| CanonicalMessage::text(MessageRole::User, "x".repeat(8192)))
-                .collect(),
+            messages,
             compaction: None,
             tool_results: Vec::new(),
         }),
     };
+    SessionStorageRequest::Commit { commit }
+}
+
+#[test]
+fn checkpoint_prefix_matches_the_entire_previous_wire_at_the_size_gate() {
+    use crate::{
+        contracts::WorkflowToolResultBinding,
+        domain::{ToolCall, new_call_id},
+    };
+
+    for (rows, bytes) in [(9, 131_072), (10, 65_535), (10, 65_536), (24, 256 * 1024)] {
+        let mut request = checkpoint_request(
+            (0..rows)
+                .map(|index| {
+                    let role = if index % 2 == 0 {
+                        MessageRole::User
+                    } else {
+                        MessageRole::Assistant
+                    };
+                    CanonicalMessage::text(role, format!("row {index}\n\"🦀"))
+                        .with_metadata(json!({"sequence": index}))
+                })
+                .collect(),
+        );
+        let SessionStorageRequest::Commit { commit } = &mut request else {
+            unreachable!()
+        };
+        let JournalEntry::HistoryMutated(change) = &mut commit.entry else {
+            unreachable!()
+        };
+        change
+            .tool_results
+            .push(WorkflowToolResultBinding::new(ToolCall::new(
+                new_call_id(),
+                "read_file",
+                json!({"path": "данные.txt"}),
+            )));
+        let padding = bytes - serde_json::to_vec(&commit.entry).unwrap().len();
+        let JournalEntry::HistoryMutated(change) = &mut commit.entry else {
+            unreachable!()
+        };
+        change.messages[0].metadata["sequence"] =
+            serde_json::Value::String("x".repeat(padding - 1));
+        let SessionStorageRequest::Commit { commit } = &request else {
+            unreachable!()
+        };
+        let body = serde_json::to_vec(&commit.entry).unwrap();
+        assert_eq!(body.len(), bytes);
+        let actual = super::prefix_request(&request, commit);
+        if rows < 10 || bytes < 65_536 {
+            assert!(actual.is_none());
+            continue;
+        }
+        let (actual, digest) = actual.unwrap();
+        let expected_digest = crate::digest_hex::sha256(&body);
+        let mut expected = serde_json::to_value(&request).unwrap();
+        let archived: Vec<_> = expected["commit"]["entry"]["payload"]["messages"]
+            .as_array_mut()
+            .unwrap()
+            .drain(..rows - 2)
+            .enumerate()
+            .map(|(index, mut row)| (index, row["id"].take()))
+            .collect();
+        expected["prefix"] = json!({"references": archived, "entry_sha256": expected_digest});
+        assert_eq!(digest, expected_digest);
+        assert_eq!(
+            serde_json::to_vec(&actual).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        assert_eq!(body, serde_json::to_vec(&commit.entry).unwrap());
+    }
+}
+
+#[tokio::test]
+async fn compact_commit_ack_reconstructs_only_the_negotiated_and_verified_entry() {
+    let request = checkpoint_request(
+        (0..12)
+            .map(|_| CanonicalMessage::text(MessageRole::User, "x".repeat(8192)))
+            .collect(),
+    );
+    let SessionStorageRequest::Commit { commit } = &request else {
+        unreachable!()
+    };
     let entry = commit.entry.clone();
-    let request = SessionStorageRequest::Commit { commit };
     let entry_sha256 = crate::digest_hex::json_sha256_hex(&entry).unwrap();
 
     for mode in [
@@ -273,6 +356,7 @@ async fn compact_commit_ack_reconstructs_only_the_negotiated_and_verified_entry(
         "unnegotiated",
         "wrong_entry",
         "wrong_revision",
+        "prefix",
         "miss",
     ] {
         let root = tempfile::tempdir().unwrap();
@@ -289,7 +373,7 @@ async fn compact_commit_ack_reconstructs_only_the_negotiated_and_verified_entry(
             .unwrap();
         let response = storage.execute_borrowed(&request).await;
         match mode {
-            "compact" | "full" | "miss" => {
+            "compact" | "full" | "prefix" | "miss" => {
                 let SessionStorageResponse::Committed { ack } = response.unwrap() else {
                     panic!("expected a committed entry");
                 };

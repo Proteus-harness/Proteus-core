@@ -118,6 +118,10 @@ impl Tool for ProcessTool {
     fn spec(&self) -> ToolSpec {
         self.spec.clone()
     }
+
+    fn display_spec(&self) -> std::borrow::Cow<'_, ToolSpec> {
+        std::borrow::Cow::Borrowed(&self.spec)
+    }
     fn model_visible(&self) -> bool {
         self.model_visible
     }

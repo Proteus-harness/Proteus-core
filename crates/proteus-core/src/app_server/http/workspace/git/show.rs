@@ -299,48 +299,144 @@ fn diff_base<'a>(root: &Path, parent: Option<&'a str>) -> Result<Cow<'a, str>> {
 }
 
 fn files(top: &Path, base: &str, hash: &str) -> Result<(Vec<CommitFile>, bool)> {
+    // Raw status and numstat share rename detection and the same path order.
+    // Do not ask Git to discover unique abbreviated object ids we won't use.
+    let mut args = DIFF_FLAGS.to_vec();
+    args.extend(["--raw", "--no-abbrev", "--numstat", "-z", base, hash, "--"]);
+    if let Ok(output) = read(top, &os(&args), MAX_BYTES)
+        && (output.success || output.truncated)
+        && let Some((mut files, truncated, numstat_start)) =
+            combined_records(&output.bytes, output.truncated)
+    {
+        if let Some(start) = numstat_start.filter(|_| !output.truncated) {
+            add_line_counts(&mut files, &output.bytes[start..], truncated);
+        } else {
+            // The status projection survived the cap, but line counts have
+            // their own budget. Read only that section again.
+            drop(output);
+            let numstat = read_numstat(top, base, hash)?;
+            add_line_counts(&mut files, &numstat.bytes, truncated);
+        }
+        return Ok((files, truncated));
+    }
+    // The raw status headers are larger than --name-status. If they reached
+    // the cap before proving the response, keep the two original budgets.
+    independent_files(top, base, hash)
+}
+
+fn read_numstat(top: &Path, base: &str, hash: &str) -> Result<super::command::Output> {
     let mut args = DIFF_FLAGS.to_vec();
     args.extend(["--numstat", "-z", base, hash, "--"]);
-    let numstat = read(top, &os(&args), MAX_BYTES)?;
-    args.truncate(DIFF_FLAGS.len());
+    read(top, &os(&args), MAX_BYTES)
+}
+
+fn independent_files(top: &Path, base: &str, hash: &str) -> Result<(Vec<CommitFile>, bool)> {
+    let numstat = read_numstat(top, base, hash)?;
+    let mut args = DIFF_FLAGS.to_vec();
     args.extend(["--name-status", "-z", base, hash, "--"]);
     let output = read(top, &os(&args), MAX_BYTES)?.checked_or_truncated("diff")?;
     let mut truncated = output.truncated;
     let mut files = Vec::new();
-    let mut records = complete_records(&output.bytes).map(String::from_utf8_lossy);
+    let mut records = complete_records(&output.bytes);
     while let Some(code) = records.next() {
-        let renamed = code.starts_with(['R', 'C']);
-        let original = if renamed { records.next() } else { None };
-        let Some(path) = records.next() else { break };
+        let Some((original, path)) = change_paths(code, &mut records) else {
+            break;
+        };
         if files.len() == MAX_ENTRIES {
             truncated = true;
             break;
         }
-        files.push(CommitFile {
-            status: match code.as_bytes().first() {
-                Some(b'A') | Some(b'C') => "added",
-                Some(b'D') => "deleted",
-                Some(b'R') => "renamed",
-                _ => "modified",
-            },
-            original: original.map(|original| original.into_owned()),
-            path: path.into_owned(),
-            added: None,
-            deleted: None,
-        });
+        files.push(commit_file(code, original, path));
     }
+    add_line_counts(&mut files, &numstat.bytes, truncated);
+    Ok((files, truncated))
+}
+
+/// The raw section is followed by numstat, with no separate section marker.
+/// Consume a rename's two paths before deciding whether a record is a header.
+fn combined_records(bytes: &[u8], cut: bool) -> Option<(Vec<CommitFile>, bool, Option<usize>)> {
+    let mut files = Vec::new();
+    let mut capped = false;
+    let mut offset = 0;
+    let mut records = complete_records(bytes);
+    while let Some(header) = records.next() {
+        let Some(raw) = header.strip_prefix(b":") else {
+            let mut stats_fields = header.splitn(3, |&byte| byte == b'\t');
+            let [added, deleted, path] = std::array::from_fn(|_| stats_fields.next());
+            let count = |value: Option<&[u8]>| {
+                value.is_some_and(|value| {
+                    value == b"-" || (!value.is_empty() && value.iter().all(u8::is_ascii_digit))
+                })
+            };
+            return (offset != 0 && count(added) && count(deleted) && path.is_some()).then_some((
+                files,
+                capped,
+                Some(offset),
+            ));
+        };
+        let mut fields = raw.split(|&byte| byte == b' ');
+        let [_, _, _, _, code] = std::array::from_fn(|_| fields.next());
+        let code = code.filter(|code| !code.is_empty())?;
+        if fields.next().is_some() {
+            return None;
+        }
+        let Some((original, path)) = change_paths(code, &mut records) else {
+            break;
+        };
+        offset += header.len() + 1 + path.len() + 1 + original.map_or(0, |path| path.len() + 1);
+        if files.len() == MAX_ENTRIES {
+            capped = true;
+        } else {
+            files.push(commit_file(code, original, path));
+        }
+    }
+    if bytes.is_empty() && !cut {
+        return Some((files, false, Some(0)));
+    }
+    // A complete extra raw row is enough to prove the cap even if the rest
+    // of the status section was cut. An incomplete row never proves it.
+    (cut && capped).then_some((files, true, None))
+}
+
+fn change_paths<'a>(
+    code: &[u8],
+    records: &mut impl Iterator<Item = &'a [u8]>,
+) -> Option<(Option<&'a [u8]>, &'a [u8])> {
+    let original = if matches!(code.first(), Some(b'R' | b'C')) {
+        Some(records.next()?)
+    } else {
+        None
+    };
+    Some((original, records.next()?))
+}
+
+fn commit_file(code: &[u8], original: Option<&[u8]>, path: &[u8]) -> CommitFile {
+    CommitFile {
+        status: match code.first() {
+            Some(b'A' | b'C') => "added",
+            Some(b'D') => "deleted",
+            Some(b'R') => "renamed",
+            _ => "modified",
+        },
+        original: original.map(|path| String::from_utf8_lossy(path).into_owned()),
+        path: String::from_utf8_lossy(path).into_owned(),
+        added: None,
+        deleted: None,
+    }
+}
+
+fn add_line_counts(files: &mut [CommitFile], bytes: &[u8], truncated: bool) {
     let counts = visible_numstat(
-        &numstat.bytes,
+        bytes,
         truncated,
         files.iter().map(|file| file.path.as_str()),
     );
-    for file in &mut files {
+    for file in files {
         if let Some(Some((added, deleted))) = counts.get(file.path.as_str()) {
             file.added = Some(*added);
             file.deleted = Some(*deleted);
         }
     }
-    Ok((files, truncated))
 }
 
 #[cfg(test)]
@@ -359,6 +455,99 @@ mod commit_parent_tests {
             .unwrap()
             .trim_end()
             .to_owned()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_diff_preserves_status_and_counts_for_renames_binary_and_literal_paths() {
+        use std::fs;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        git(root, &["init", "-q"]);
+        git(root, &["config", "user.name", "fixture"]);
+        git(root, &["config", "user.email", "fixture@example.invalid"]);
+        git(root, &["config", "commit.gpgsign", "false"]);
+        fs::write(root.join("old"), "distinct moved text\nstays here\n").unwrap();
+        fs::write(root.join("drop"), "only removed\n").unwrap();
+        fs::write(root.join("0\t0\t:note"), "before\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        let base = git(root, &["rev-parse", "HEAD"]);
+        let destination = ":move\twith\nnewline";
+        fs::rename(root.join("old"), root.join(destination)).unwrap();
+        fs::remove_file(root.join("drop")).unwrap();
+        fs::write(root.join("0\t0\t:note"), "before\nafter\n").unwrap();
+        fs::write(root.join("binary"), [0, 255]).unwrap();
+        git(root, &["add", "-A", "."]);
+        git(root, &["commit", "-qm", "change"]);
+        let head = git(root, &["rev-parse", "HEAD"]);
+
+        let reference = independent_files(root, &base, &head).unwrap();
+        let output = files(root, &base, &head).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&output).unwrap(),
+            serde_json::to_vec(&reference).unwrap()
+        );
+        let mut args = DIFF_FLAGS.to_vec();
+        args.extend([
+            "--raw",
+            "--no-abbrev",
+            "--numstat",
+            "-z",
+            &base,
+            &head,
+            "--",
+        ]);
+        let raw = read(root, &os(&args), MAX_BYTES).unwrap();
+        assert!(raw.success && !raw.truncated);
+        let (mut combined, capped, start) = combined_records(&raw.bytes, false).unwrap();
+        add_line_counts(&mut combined, &raw.bytes[start.unwrap()..], capped);
+        assert_eq!(
+            serde_json::to_vec(&(combined, capped)).unwrap(),
+            serde_json::to_vec(&reference).unwrap()
+        );
+        let moved = output
+            .0
+            .iter()
+            .find(|file| file.path == destination)
+            .unwrap();
+        assert_eq!(
+            (
+                moved.status,
+                moved.original.as_deref(),
+                moved.added,
+                moved.deleted
+            ),
+            ("renamed", Some("old"), Some(0), Some(0))
+        );
+        let binary = output.0.iter().find(|file| file.path == "binary").unwrap();
+        assert_eq!((binary.added, binary.deleted), (None, None));
+    }
+
+    #[test]
+    fn raw_cap_needs_one_complete_extra_row_or_the_separate_stats_section() {
+        // Truncating the raw header before the destination cannot prove either
+        // the old status byte cap or that a row was omitted.
+        let mut raw = Vec::new();
+        for _ in 0..MAX_ENTRIES {
+            raw.extend_from_slice(b":100644 100644 aaaa bbbb M\0path\0");
+        }
+        assert!(combined_records(&raw, true).is_none());
+        raw.extend_from_slice(b":100644 100644 aaaa bbbb R100\0prior\0");
+        assert!(combined_records(&raw, true).is_none());
+        raw.extend_from_slice(b"new\0");
+        let (names, capped, counts) = combined_records(&raw, true).unwrap();
+        assert_eq!(names.len(), MAX_ENTRIES);
+        assert!(capped && counts.is_none());
+
+        let mut raw = b":000000 100644 0000 aaaa A\0path\0".to_vec();
+        let offset = raw.len();
+        raw.extend_from_slice(b"1\t0\tpath\0partial");
+        let (names, capped, counts) = combined_records(&raw, true).unwrap();
+        assert_eq!(names.len(), 1);
+        assert!(!capped);
+        assert_eq!(counts, Some(offset));
     }
 
     #[test]

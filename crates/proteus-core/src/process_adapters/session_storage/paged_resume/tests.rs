@@ -241,3 +241,37 @@ fn lost_lease_after_the_first_page_cannot_trigger_a_remote_writer_retry() {
         Some(&cancel)
     );
 }
+
+#[test]
+fn paged_resume_does_not_double_the_array_past_the_verified_total() {
+    let request = request();
+    let mut read = Resume::new(&request, json!(request));
+    let total = 2_049;
+    let page_rows = (SESSION_STORAGE_MAX_PAGE_RECORDS as usize).min(128);
+    let mut offset = 0;
+    let mut expected_ids = Vec::new();
+    while offset < total {
+        let count = (total - offset).min(page_rows);
+        let rows: Vec<_> = (offset..offset + count)
+            .map(|row| text(format!("row {row}")))
+            .collect();
+        expected_ids.extend(rows.iter().map(|row| row.id));
+        let result = read
+            .accept(Ok(page(&request, offset, total, rows)))
+            .unwrap();
+        offset += count;
+        if offset < total {
+            assert!(result.is_none());
+        } else {
+            let Some(Response::Resumed { state }) = result else {
+                panic!("missing assembled resume")
+            };
+            let rows = state.conversation.messages;
+            assert_eq!(
+                rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+                expected_ids
+            );
+            assert_eq!(rows.capacity(), total + 32);
+        }
+    }
+}

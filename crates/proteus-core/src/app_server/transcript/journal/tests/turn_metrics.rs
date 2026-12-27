@@ -443,7 +443,7 @@ fn tool_before_steering_gets_the_same_usage_in_live_and_replayed_blocks() {
         turn_id,
     }));
     let model = ModelRef::new("fixture", "live");
-    let mut usage = UsageProjection::default();
+    let usage = std::sync::Arc::new(std::sync::Mutex::new(UsageProjection::default()));
     let mut applied = 0;
     for (at, id, tokens) in [(10, "one", Some(12)), (100, "two", None)] {
         let answer = fixture.exchange(
@@ -475,12 +475,15 @@ fn tool_before_steering_gets_the_same_usage_in_live_and_replayed_blocks() {
             call,
             parent_call_id: None,
         }));
-        for record in &fixture.records[applied..] {
-            usage.apply(record);
+        {
+            let mut usage = usage.lock().unwrap();
+            for record in &fixture.records[applied..] {
+                usage.apply(record);
+            }
         }
         applied = fixture.records.len();
         let user = CanonicalMessage::text(MessageRole::User, "steer");
-        progress.close_steering_block(usage.requests());
+        progress.close_steering_block(&usage);
         progress.apply(&event(Event::SteeringDelivered {
             message_id: user.id,
             text: "steer".into(),

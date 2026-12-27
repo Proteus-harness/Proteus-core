@@ -65,12 +65,17 @@ pub(super) async fn sse_response(
                 _ = heartbeat.tick() => {
                     yield Ok(Frame::data(Bytes::from_static(b": keep-alive\n\n")));
                 }
-                event = events.recv_shared() => {
+                event = async {
+                    if let Some(snapshot) = events.take_resync_capture()? {
+                        return Ok((false, encode_sse_snapshot(&snapshot)));
+                    }
+                    let event = events.recv_published().await?;
+                    let should_stop = matches!(*event.event, AppServerEvent::Shutdown);
+                    let bytes = event.sse_frame(encode_sse_event);
+                    Ok::<_, anyhow::Error>((should_stop, bytes))
+                } => {
                     match event {
-                        Ok(event) => {
-                            let should_stop = matches!(*event, AppServerEvent::Shutdown);
-                            let bytes = encode_sse_event(&event);
-                            drop(event);
+                        Ok((should_stop, bytes)) => {
                             if should_stop {
                                 // A paused final frame no longer needs either
                                 // subscription or its publisher.
@@ -124,6 +129,20 @@ fn catalog_update_frame() -> Frame<Bytes> {
 
 pub(super) fn encode_sse_event(event: &AppServerEvent) -> Bytes {
     encode_sse_output(&WireEvent::Event { event })
+}
+
+fn encode_sse_snapshot(snapshot: &crate::app_server::events::SnapshotCapture) -> Bytes {
+    #[derive(serde::Serialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum CaptureEvent<'a> {
+        SessionSnapshot {
+            snapshot: &'a crate::app_server::events::SnapshotCapture,
+        },
+    }
+
+    encode_sse_output(&WireEvent::Event {
+        event: &CaptureEvent::SessionSnapshot { snapshot },
+    })
 }
 
 pub(super) fn encode_sse_output(output: &impl serde::Serialize) -> Bytes {

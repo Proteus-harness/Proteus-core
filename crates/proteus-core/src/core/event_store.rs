@@ -1,15 +1,18 @@
 use std::{
     borrow::Borrow,
+    fs::OpenOptions,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex, OnceLock},
 };
 
 use anyhow::{Context, Result};
-use tokio::{fs::OpenOptions, io::AsyncWriteExt, sync::Mutex};
+use tokio::sync::Mutex;
 
 use crate::{
     contracts::{EventSink, is_streaming_delta},
     domain::{Event, EventEnvelope},
+    json_wire::{JsonWireBuffer, MIN_DOMINANT_WRITE_BYTES},
     path_gates::PathGates,
 };
 
@@ -35,33 +38,63 @@ impl JsonlEventStore {
     }
 
     async fn append_record(&self, envelope: impl Borrow<EventEnvelope> + Send) -> Result<()> {
-        let _guard = self.lock.lock().await;
-        let mut line = serde_json::to_vec(envelope.borrow())?;
+        let guard = self.lock.clone().lock_owned().await;
+        let line = encode_log_line(envelope.borrow())?;
         // Only the encoded bytes are needed across the asynchronous file operations.
         drop(envelope);
-        line.push(b'\n');
 
-        let mut options = OpenOptions::new();
-        options.create(true).append(true);
-        let opened = match options.open(&self.path).await {
-            // Hot logs already have a parent. The fallback also recreates a
-            // directory removed between appends, without caching its presence.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(parent) = self.path.parent() {
-                    tokio::fs::create_dir_all(parent)
-                        .await
-                        .with_context(|| format!("failed to create {}", parent.display()))?;
-                }
-                options.open(&self.path).await
-            }
-            outcome => outcome,
-        };
-        let mut file =
-            opened.with_context(|| format!("failed to open event log {}", self.path.display()))?;
-        file.write_all(&line).await?;
-        file.flush().await?;
-        Ok(())
+        let path = self.path.clone();
+        // Move the encoded row into one blocking job instead of copying chunks
+        // into Tokio's file buffer. Once submitted, retain the gate until the
+        // write finishes even if the async caller stops waiting.
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            append_line(&path, &line)
+        })
+        .await?
     }
+}
+
+fn encode_log_line(envelope: &EventEnvelope) -> serde_json::Result<Vec<u8>> {
+    let main_text = match &envelope.event {
+        Event::AssistantMessageCompleted { text, .. }
+        | Event::AssistantReasoningMessageCompleted { text, .. } => text,
+        Event::ToolFinished { result } => &result.output,
+        _ => "",
+    };
+    if JsonWireBuffer::may_help_with_text(main_text) {
+        let mut wire = JsonWireBuffer::new();
+        serde_json::to_writer(&mut wire, envelope)?;
+        return Ok(wire.into_line());
+    }
+    let mut line = serde_json::to_vec(envelope)?;
+    if line.len() >= MIN_DOMINANT_WRITE_BYTES {
+        line.reserve_exact(1);
+    }
+    line.push(b'\n');
+    Ok(line)
+}
+
+fn append_line(path: &Path, line: &[u8]) -> Result<()> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    let opened = match options.open(path) {
+        // Reopen each append so a rotated file or removed directory is not cached.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("failed to create {}", parent.display()))?;
+            }
+            options.open(path)
+        }
+        outcome => outcome,
+    };
+    let mut file =
+        opened.with_context(|| format!("failed to open event log {}", path.display()))?;
+    // File has no userspace write buffer; Tokio's flush only waited for that
+    // buffer previously. No fsync or durability-policy change is intended.
+    file.write_all(line)?;
+    Ok(())
 }
 
 #[async_trait::async_trait]

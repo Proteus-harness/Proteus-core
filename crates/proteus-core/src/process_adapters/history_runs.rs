@@ -41,8 +41,16 @@ pub(super) fn eligible(rows: &[Row]) -> bool {
 
 fn marker(first: &Row, count: usize) -> Row {
     let mut row = first.clone();
+    // Serializing from the compact digest doesn't materialize a JSON object
+    // in the immutable opening for every run anchor.
+    let digest = crate::digest_hex::encode(
+        first
+            .metadata
+            .history_ref_digest()
+            .expect("run anchor is a stub"),
+    );
     row.metadata = serde_json::json!({(HISTORY_REF_KEY): {
-        "run_v1": count, "first": first.metadata[HISTORY_REF_KEY]
+        "run_v1": count, "first": digest
     }})
     .into();
     row
@@ -93,21 +101,8 @@ pub(super) fn expanded(rows: &[Row], opening: &[Row]) -> Result<Vec<Row>> {
         let first = source
             .next()
             .ok_or_else(|| anyhow::anyhow!("unknown history run"))?;
-        if row == first {
-            used += 1;
-            result.push(first.clone());
-            continue;
-        }
-        let count = row.metadata[HISTORY_REF_KEY]["run_v1"]
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|n| (2..=MAX_REFS).contains(n))
-            .ok_or_else(|| anyhow::anyhow!("invalid history run length"))?;
+        let count = expansion_count(row, first, used)?;
         used += count;
-        ensure!(
-            used <= MAX_REFS && *row == marker(first, count),
-            "invalid history run anchor"
-        );
         result.push(first.clone());
         for _ in 1..count {
             let next = source
@@ -121,6 +116,54 @@ pub(super) fn expanded(rows: &[Row], opening: &[Row]) -> Result<Vec<Row>> {
         "incomplete history runs"
     );
     Ok(result)
+}
+
+fn expansion_count(row: &Row, first: &Row, used: usize) -> Result<usize> {
+    if row.metadata.history_ref_digest().is_some() {
+        ensure!(row == first, "invalid history run length");
+        return Ok(1);
+    }
+
+    // The checked history key is present, but this is not compact metadata.
+    // Inspect the received object directly: comparing to the stub's JSON
+    // would pin it, and constructing an expected marker allocates two maps.
+    let object = row
+        .metadata
+        .as_object()
+        .expect("history reference is an object");
+    let value = &object[HISTORY_REF_KEY];
+    let digest = first
+        .metadata
+        .history_ref_digest()
+        .expect("run anchor is a stub");
+    let has_digest = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .is_some_and(|text| crate::digest_hex::matches(digest, text))
+    };
+    // Check the full non-metadata envelope against the opening. The exact
+    // metadata shape and value are checked independently below.
+    let envelope_matches = || first.matches_history_reference(row, &row.metadata);
+    // A locally edited representation can spell a canonical singleton
+    // without being in the compact variant; accept the same value.
+    if object.len() == 1 && has_digest(value) && envelope_matches() {
+        return Ok(1);
+    }
+
+    let count = value["run_v1"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| (2..=MAX_REFS).contains(n))
+        .ok_or_else(|| anyhow::anyhow!("invalid history run length"))?;
+    ensure!(
+        count <= MAX_REFS.saturating_sub(used)
+            && object.len() == 1
+            && value.as_object().is_some_and(|marker| marker.len() == 2)
+            && has_digest(&value["first"])
+            && envelope_matches(),
+        "invalid history run anchor"
+    );
+    Ok(count)
 }
 
 #[cfg(test)]
@@ -206,5 +249,37 @@ mod tests {
         assert!(expanded(&moved, &opening).is_err());
         moved.reverse();
         assert_eq!(expanded(&moved, &opening).unwrap(), opening);
+    }
+    #[test]
+    fn run_anchor_retains_exact_envelope_and_noncompact_singleton_value() {
+        let mut opening = refs();
+        opening[1].phase = Some(proteus_contracts::model_standard::MessagePhase::Commentary);
+        opening[1].name = Some("worker".into());
+        opening[1].tool_call_id = Some("prior-call".into());
+
+        let mut singleton = opening[0].clone();
+        let original = singleton.metadata[HISTORY_REF_KEY].clone();
+        singleton.metadata[HISTORY_REF_KEY] = original;
+        assert!(singleton.metadata.history_ref_digest().is_none());
+        let run = marker(&opening[1], opening.len() - 1);
+        let wire = vec![singleton, run];
+        assert_eq!(expanded(&wire, &opening).unwrap(), opening);
+
+        for changed_field in 0..4 {
+            let mut changed = wire.clone();
+            match changed_field {
+                0 => changed[1].phase = None,
+                1 => changed[1].tool_call_id = Some("different-call".into()),
+                2 => changed[1].metadata["extra"] = json!(true),
+                _ => changed[1].metadata[HISTORY_REF_KEY]["extra"] = json!(true),
+            }
+            assert_eq!(
+                expanded(&changed, &opening).unwrap_err().to_string(),
+                "invalid history run anchor"
+            );
+            // A missing singleton now refers to the next source row.
+            changed.remove(0);
+            assert!(expanded(&changed, &opening).is_err());
+        }
     }
 }

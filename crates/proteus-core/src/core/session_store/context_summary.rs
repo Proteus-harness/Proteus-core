@@ -5,17 +5,44 @@ use proteus_contracts::app_protocol::AppContextHistorySummary;
 const NULL_JSON_BYTES: usize = b"null".len();
 
 pub(crate) fn summarize_context_history(messages: &[CanonicalMessage]) -> AppContextHistorySummary {
-    let mut summary = AppContextHistorySummary::default();
-    summary.messages = messages.len();
-    let mut bytes = 0usize;
-    for message in messages {
-        note_role(&mut summary, &message.role);
-        let (size, results) = message.history_context_size();
-        bytes += size + 4;
-        summary.tool_results += results;
+    let mut counts = ContextHistoryCounts::default();
+    counts.extend(messages);
+    counts.into_summary()
+}
+
+/// Preserve the unrounded sum across a verified append. The public estimate
+/// cannot be used as a seed because it has already rounded and saturated.
+#[derive(Clone, Default)]
+pub(super) struct ContextHistoryCounts {
+    summary: AppContextHistorySummary,
+    bytes: usize,
+}
+
+impl ContextHistoryCounts {
+    pub(super) fn len(&self) -> usize {
+        self.summary.messages
     }
-    summary.estimated_tokens = estimate_tokens_from_bytes(bytes);
-    summary
+
+    pub(super) fn extend(&mut self, messages: &[CanonicalMessage]) {
+        self.summary.messages += messages.len();
+        for message in messages {
+            note_role(&mut self.summary, &message.role);
+            let (size, results) = message.history_context_size();
+            self.bytes += size + 4;
+            self.summary.tool_results += results;
+        }
+    }
+
+    pub(super) fn summary(&self) -> AppContextHistorySummary {
+        let mut summary = self.summary.clone();
+        summary.estimated_tokens = estimate_tokens_from_bytes(self.bytes);
+        summary
+    }
+
+    pub(super) fn into_summary(mut self) -> AppContextHistorySummary {
+        self.summary.estimated_tokens = estimate_tokens_from_bytes(self.bytes);
+        self.summary
+    }
 }
 
 /// Counts over authoritative one-text-part rows as their compact owners are built.

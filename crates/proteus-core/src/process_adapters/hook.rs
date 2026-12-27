@@ -37,6 +37,21 @@ impl ProcessHookAdapter {
             )?,
         })
     }
+
+    async fn invoke_history_selection(
+        &self,
+        request: impl Serialize + Send,
+        cancellation: &crate::contracts::CancellationToken,
+    ) -> Result<Option<crate::contracts::HistorySelection>> {
+        self.client
+            .invoke_with_dispatcher_and_cancellation(
+                PROCESS_HOOK_INVOKE_METHOD,
+                request,
+                Arc::new(proteus_module_protocol::v1::NoAsyncHostRequests),
+                cancellation,
+            )
+            .await
+    }
 }
 #[async_trait]
 impl HookHandler for ProcessHookAdapter {
@@ -67,16 +82,27 @@ impl HookHandler for ProcessHookAdapter {
         query: crate::contracts::HistorySelectionQuery,
         cancellation: &crate::contracts::CancellationToken,
     ) -> Result<Option<crate::contracts::HistorySelection>> {
-        self.client
-            .invoke_with_dispatcher_and_cancellation(
-                PROCESS_HOOK_INVOKE_METHOD,
-                crate::contracts::HistorySelectionRequest {
-                    select_history: query,
-                },
-                Arc::new(proteus_module_protocol::v1::NoAsyncHostRequests),
-                cancellation,
-            )
-            .await
+        self.invoke_history_selection(
+            crate::contracts::HistorySelectionRequest {
+                select_history: query,
+            },
+            cancellation,
+        )
+        .await
+    }
+
+    async fn select_history_borrowed(
+        &self,
+        query: &crate::contracts::HistorySelectionQuery,
+        cancellation: &crate::contracts::CancellationToken,
+    ) -> Result<Option<crate::contracts::HistorySelection>> {
+        self.invoke_history_selection(
+            BorrowedHistorySelection {
+                select_history: query,
+            },
+            cancellation,
+        )
+        .await
     }
 
     fn projects_model_context(&self) -> bool {
@@ -150,6 +176,44 @@ impl HookHandler for ProcessHookAdapter {
             *self.primed.lock().unwrap() = Some(key);
         }
         Ok(response.result)
+    }
+}
+
+#[derive(Serialize)]
+struct BorrowedHistorySelection<'a> {
+    select_history: &'a crate::contracts::HistorySelectionQuery,
+}
+
+#[cfg(test)]
+mod selection_wire_tests {
+    use super::*;
+
+    #[test]
+    fn borrowed_selection_keeps_the_owned_request_wire_format() {
+        use crate::contracts::{
+            ExecutionAttribution, HistoryRowIdentity, HistorySelectionQuery,
+            HistorySelectionRequest,
+        };
+        use crate::domain::{MessageId, new_execution_id};
+
+        let query = HistorySelectionQuery {
+            cwd: "/workspace/пример".into(),
+            attribution: ExecutionAttribution::detached(new_execution_id()),
+            revision: 17,
+            rows: vec![HistoryRowIdentity {
+                id: MessageId::from_u128(2),
+                sha256: "ab".repeat(32),
+            }],
+        };
+        let borrowed = serde_json::to_vec(&BorrowedHistorySelection {
+            select_history: &query,
+        })
+        .unwrap();
+        let owned = serde_json::to_vec(&HistorySelectionRequest {
+            select_history: query,
+        })
+        .unwrap();
+        assert_eq!(borrowed, owned);
     }
 }
 

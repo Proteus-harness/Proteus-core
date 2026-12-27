@@ -15,8 +15,9 @@ use crate::{
 
 /// Completed assistant items accepted before a terminal model failure.
 pub(super) struct CompletedMessageProgress {
-    request_ids: HashSet<MessageId>,
-    part_ids: HashSet<PartId>,
+    request_ids: Vec<MessageId>,
+    request_part_ids: Vec<PartId>,
+    completed_part_ids: HashSet<PartId>,
     messages: Vec<CanonicalMessage>,
     positions: HashMap<MessageId, usize>,
     call_ids: HashSet<CallId>,
@@ -37,26 +38,35 @@ struct TerminalSuffix<'a> {
 
 impl CompletedMessageProgress {
     pub(super) fn new(request: &CanonicalModelRequest) -> Self {
-        let mut progress = Self {
-            request_ids: HashSet::with_capacity(request.messages.len()),
-            part_ids: HashSet::new(),
-            messages: Vec::new(),
-            positions: HashMap::new(),
-            call_ids: HashSet::new(),
-            response_validation: ModelResponseValidationContext::from_request(request).into_owned(),
-        };
-        // Index all immutable request identities together before reading the stream.
+        // The request never changes once the adapter starts reading it. Store
+        // just its packed UUIDs for collision checks, with no hash-table slack.
+        let mut request_ids = Vec::with_capacity(request.messages.len());
+        let mut request_part_ids =
+            Vec::with_capacity(request.messages.iter().map(|row| row.parts.len()).sum());
+        let mut call_ids = HashSet::new();
         for message in &request.messages {
-            progress.request_ids.insert(message.id);
+            request_ids.push(message.id);
             // The part metadata is available even for spilled history rows.
             message.parts.for_each_binding(|part_id, call, result| {
-                progress.part_ids.insert(part_id);
-                if let Some(id) = call.or(result) {
-                    progress.call_ids.insert(id.to_owned());
+                request_part_ids.push(part_id);
+                if let Some(id) = call.or(result)
+                    && !call_ids.contains(id)
+                {
+                    call_ids.insert(id.to_owned());
                 }
             });
         }
-        progress
+        request_ids.sort_unstable();
+        request_part_ids.sort_unstable();
+        Self {
+            request_ids,
+            request_part_ids,
+            completed_part_ids: HashSet::new(),
+            messages: Vec::new(),
+            positions: HashMap::new(),
+            call_ids,
+            response_validation: ModelResponseValidationContext::from_request(request).into_owned(),
+        }
     }
 
     pub(super) fn accept(&mut self, message: Cow<'_, CanonicalMessage>) -> Result<bool> {
@@ -64,7 +74,7 @@ impl CompletedMessageProgress {
             return Ok(false);
         };
         let message = message.into_owned();
-        self.part_ids.extend(ids.parts);
+        self.completed_part_ids.extend(ids.parts);
         self.call_ids.extend(ids.calls);
         self.positions.insert(message.id, self.messages.len());
         self.messages.push(message);
@@ -81,7 +91,7 @@ impl CompletedMessageProgress {
         if message.role != MessageRole::Assistant {
             bail!("completed model message must have the assistant role");
         }
-        if self.request_ids.contains(&message.id) {
+        if self.request_ids.binary_search(&message.id).is_ok() {
             bail!(
                 "completed model message id {} conflicts with the request history",
                 message.id
@@ -120,7 +130,8 @@ impl CompletedMessageProgress {
                     part.part_id
                 );
             }
-            if self.part_ids.contains(&part.part_id)
+            if self.request_part_ids.binary_search(&part.part_id).is_ok()
+                || self.completed_part_ids.contains(&part.part_id)
                 || suffix.is_some_and(|suffix| suffix.ids.parts.contains(&part.part_id))
                 || !ids.parts.insert(part.part_id)
             {
@@ -231,8 +242,8 @@ fn same_message_ignoring_part_ids(left: &CanonicalMessage, right: &CanonicalMess
 mod tests {
     use super::*;
     use crate::{
-        domain::{ModelRef, ToolCall, ToolResult},
-        model_standard::HistoryPages,
+        domain::{ModelRef, ToolCall, ToolResult, new_part_id},
+        model_standard::{FinishReason, HistoryPages},
     };
 
     #[test]
@@ -256,7 +267,12 @@ mod tests {
         let request = CanonicalModelRequest::new(ModelRef::new("fixture", "model"), messages);
         let progress = CompletedMessageProgress::new(&request);
         assert_eq!(progress.request_ids.len(), 2);
-        assert_eq!(progress.part_ids, expected_ids.into_iter().collect());
+        assert!(
+            expected_ids
+                .iter()
+                .all(|id| progress.request_part_ids.binary_search(id).is_ok())
+        );
+        assert!(progress.completed_part_ids.is_empty());
         assert_eq!(
             progress.call_ids,
             ["requested".to_owned(), "finished".to_owned()]
@@ -266,6 +282,84 @@ mod tests {
         assert!(
             request.messages[1].parts.is_cold(),
             "ID indexing pinned the decoded tool result"
+        );
+    }
+    #[test]
+    fn request_and_streamed_part_collisions_preserve_the_accepted_prefix() {
+        let request_row = CanonicalMessage::text(MessageRole::User, "request");
+        let request = CanonicalModelRequest::new(
+            ModelRef::new("fixture", "model"),
+            vec![request_row.clone()],
+        );
+        let mut progress = CompletedMessageProgress::new(&request);
+        // The request's message and part ID namespaces are independent.
+        let mut accepted = CanonicalMessage::text(MessageRole::Assistant, "accepted")
+            .with_id(request_row.parts[0].part_id);
+        accepted.parts[0].part_id = request_row.id;
+        assert!(progress.accept(Cow::Borrowed(&accepted)).unwrap());
+
+        let mut replay = accepted.clone();
+        replay.parts[0].part_id = new_part_id();
+        assert!(!progress.accept(Cow::Borrowed(&replay)).unwrap());
+
+        let mut from_request = CanonicalMessage::text(MessageRole::Assistant, "late");
+        from_request.parts[0].part_id = request_row.parts[0].part_id;
+        for reused in [request_row.parts[0].part_id, accepted.parts[0].part_id] {
+            let mut response = CanonicalModelResponse::from_messages(
+                vec![replay.clone(), from_request.clone()],
+                vec![],
+                FinishReason::Stop,
+            );
+            response.messages[1].parts[0].part_id = reused;
+            assert!(
+                progress
+                    .reconcile_response(&mut response)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("contains reused part id")
+            );
+        }
+
+        let invalid_failure = ModelFailure::other("provider error").with_completed_messages(vec![
+            CanonicalMessage::text(MessageRole::Assistant, "provisional suffix"),
+            from_request,
+        ]);
+        let failure = progress.attach_to_failure(invalid_failure);
+        assert!(failure.message.contains("contains reused part id"));
+        assert_eq!(failure.completed_messages, vec![accepted]);
+    }
+
+    #[test]
+    fn provider_cannot_reuse_a_call_id_present_only_in_a_request_result() {
+        let id = "prior-result".to_owned();
+        let result = CanonicalMessage::new(
+            MessageRole::Tool,
+            vec![ContentPart::ToolResult {
+                result: ToolResult::ok(id.clone(), "done"),
+            }],
+        );
+        let request = CanonicalModelRequest::new(
+            ModelRef::new("fixture", "model"),
+            vec![result.clone(), result],
+        );
+        let call = ToolCall::new(id, "read_file", serde_json::json!({"path":"notes.txt"}));
+        let mut progress = CompletedMessageProgress::new(&request);
+        assert_eq!(progress.call_ids.len(), 1);
+
+        let message =
+            CanonicalMessage::new(MessageRole::Assistant, vec![ContentPart::ToolCall { call }]);
+        assert!(
+            progress
+                .accept(Cow::Borrowed(&message))
+                .unwrap_err()
+                .to_string()
+                .contains("reused tool call id 'prior-result'")
+        );
+        assert!(
+            progress
+                .attach_to_failure(ModelFailure::other("EOF"))
+                .completed_messages
+                .is_empty()
         );
     }
 }

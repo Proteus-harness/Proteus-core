@@ -20,6 +20,46 @@ pub mod projection;
 
 const PENDING_REQUEST_REUSE_LIMIT: usize = 64;
 
+// New receipts often belong to the last few tool rounds of a long prompt.
+fn receipt_window_ranges(rows: &[CanonicalMessage]) -> (&[CanonicalMessage], &[CanonicalMessage]) {
+    const TAIL_PAIRS: usize = 64;
+    if rows.len() > 2 * TAIL_PAIRS {
+        let boundary = rows.len() - TAIL_PAIRS - 1;
+        // Share one boundary row; each adjacent pair is visited exactly once.
+        (&rows[..=boundary], &rows[boundary..])
+    } else {
+        (rows, &[])
+    }
+}
+
+#[inline]
+fn collect_receipts<'a>(
+    rows: impl Iterator<Item = &'a [CanonicalMessage]>,
+    steps: &ModelSteps,
+    selected: &mut ModelSteps,
+) -> bool {
+    let candidates = rows.filter_map(|pair| {
+        let (assistant, tool) = (&pair[0], &pair[1]);
+        if assistant.role != MessageRole::Assistant
+            || tool.role != MessageRole::Tool
+            || assistant.metadata.is_history_ref()
+            || tool.metadata.is_history_ref()
+        {
+            return None;
+        }
+        Some((assistant.id, *steps.get(&assistant.id)?))
+    });
+    for (id, usage) in candidates {
+        selected.insert(id, usage);
+        // Further matches can only repeat a stored ID with the same usage.
+        // Count distinct matches because a caller may repeat input rows.
+        if selected.len() == steps.len() {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct ModelContextState {
     observations: Vec<ModelContextObservation>,
@@ -86,25 +126,14 @@ impl ModelContextState {
         if self.steps.is_empty() {
             return Some(ModelSteps::new());
         }
-        let candidates = rows.windows(2).filter_map(|pair| {
-            let (assistant, tool) = (&pair[0], &pair[1]);
-            if assistant.role != MessageRole::Assistant
-                || tool.role != MessageRole::Tool
-                || assistant.metadata.is_history_ref()
-                || tool.metadata.is_history_ref()
-            {
-                return None;
-            }
-            Some((assistant.id, *self.steps.get(&assistant.id)?))
-        });
+        let (older, recent) = receipt_window_ranges(rows);
         let mut selected = ModelSteps::new();
-        for (id, usage) in candidates {
-            selected.insert(id, usage);
-            // Further matches can only repeat a stored ID with the same usage.
-            // Count distinct matches because a caller may repeat input rows.
-            if selected.len() == self.steps.len() {
-                break;
-            }
+        // Keep the fallback contiguous instead of chaining an iterator's
+        // reverse/forward branches into each step of the long scan.
+        if recent.is_empty()
+            || !collect_receipts(recent.windows(2).rev(), &self.steps, &mut selected)
+        {
+            collect_receipts(older.windows(2), &self.steps, &mut selected);
         }
         Some(selected)
     }
@@ -294,5 +323,101 @@ mod requests_tests {
             state.requests.capacity() <= 64,
             "admission retained a discarded burst's buckets"
         );
+    }
+}
+
+#[cfg(test)]
+mod receipt_window_tests {
+    use super::*;
+    use crate::contracts::HISTORY_REF_KEY;
+    use crate::model_standard::HistoryPages;
+
+    #[test]
+    fn recent_receipts_are_probed_first_without_skipping_any_pair() {
+        for rows in [0, 1, 2, 64, 127, 128, 129, 130, 193, 50_002] {
+            let messages: Vec<_> = (0..rows)
+                .map(|_| CanonicalMessage::text(MessageRole::User, "older text"))
+                .collect();
+            let (older, recent) = receipt_window_ranges(&messages);
+            let mut visits = recent.windows(2).rev().chain(older.windows(2));
+            if rows > 128 {
+                assert_eq!(visits.next().unwrap()[0].id, messages[rows - 2].id);
+                assert_eq!(
+                    visits.by_ref().nth(62).unwrap()[0].id,
+                    messages[rows - 65].id
+                );
+            }
+            let seen: Vec<_> = visits.map(|pair| pair[0].id).collect();
+            let expected: Vec<_> = messages[..rows.saturating_sub(if rows > 128 { 65 } else { 1 })]
+                .iter()
+                .map(|row| row.id)
+                .collect();
+            assert_eq!(seen, expected);
+        }
+    }
+
+    #[test]
+    fn receipts_on_both_sides_of_cut_keep_exact_usage_and_do_not_thaw_history() {
+        let mut rows: Vec<_> = (0..194)
+            .map(|_| CanonicalMessage::text(MessageRole::User, "long preserved prefix"))
+            .collect();
+        let mut first = CanonicalMessage::text(MessageRole::Assistant, "x".repeat(2_200_000));
+        HistoryPages::default()
+            .evict(std::slice::from_mut(&mut first))
+            .unwrap();
+        assert!(first.parts.is_cold());
+        rows[0] = first;
+        let answer = CanonicalMessage::text(MessageRole::Assistant, "assistant");
+        let finish = CanonicalMessage::text(MessageRole::Tool, "tool received");
+        rows[1] = finish.clone();
+        // Pair starts immediately before the split, so it must stay visible.
+        rows[128] = answer.clone();
+        rows[129] = finish.clone();
+        // Same id near the end but a reference, not a model receipt.
+        rows[192] = answer.clone();
+        rows[193] = finish.clone();
+        rows[193].metadata = serde_json::json!({ (HISTORY_REF_KEY): "ref" }).into();
+        let missing = CanonicalMessage::text(MessageRole::Assistant, "not in request");
+        let facts = ModelSteps::from([
+            (
+                rows[0].id,
+                ModelStepUsage {
+                    input: 30,
+                    cached: None,
+                },
+            ),
+            (
+                answer.id,
+                ModelStepUsage {
+                    input: 250,
+                    cached: Some(123),
+                },
+            ),
+            (
+                missing.id,
+                ModelStepUsage {
+                    input: 200,
+                    cached: None,
+                },
+            ),
+        ]);
+        let mut context = ModelContextState::default();
+        context.restore_steps(Some(facts.clone()));
+        for end in 127..=rows.len() {
+            let expected: ModelSteps = rows[..end]
+                .windows(2)
+                .filter(|p| {
+                    p[0].role == MessageRole::Assistant
+                        && p[1].role == MessageRole::Tool
+                        && !p[0].metadata.is_history_ref()
+                        && !p[1].metadata.is_history_ref()
+                })
+                .filter_map(|p| Some((p[0].id, *facts.get(&p[0].id)?)))
+                .collect();
+            assert_eq!(context.steps_for(&rows[..end]), Some(expected));
+        }
+        assert!(rows[0].parts.is_cold());
+        context.restore_steps(None);
+        assert_eq!(context.steps_for(&rows), None);
     }
 }

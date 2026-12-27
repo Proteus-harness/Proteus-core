@@ -41,13 +41,18 @@ pub(super) fn truncate_utf8(
     let mut content_limit = max_bytes;
     loop {
         let head_limit = content_limit / 2;
-        let head = &value[..value.floor_char_boundary(head_limit)];
-        let tail_start = original_bytes.saturating_sub(content_limit - head_limit);
-        let tail = &value[value.ceil_char_boundary(tail_start)..];
-        let notice = truncation_notice(kind, head.len() + tail.len(), original_bytes);
-        let combined_len = head.len() + notice.len() + tail.len();
+        let head_end = value.floor_char_boundary(head_limit);
+        let tail_start =
+            value.ceil_char_boundary(original_bytes.saturating_sub(content_limit - head_limit));
+        let shown_bytes = head_end + (original_bytes - tail_start);
+        let notice = truncation_notice(kind, shown_bytes, original_bytes);
+        let combined_len = shown_bytes + notice.len();
         if combined_len <= max_bytes {
-            return ([head, &notice, tail].concat(), true, original_bytes);
+            // Keep the original head and move only the retained tail. Don't
+            // hold a second result buffer or keep the oversized capacity.
+            value.replace_range(head_end..tail_start, &notice);
+            value.shrink_to_fit();
+            return (value, true, original_bytes);
         }
         if content_limit == 0 {
             return (

@@ -194,15 +194,29 @@ pub(in crate::app_server) fn live_block_metrics(
     requests: &[ModelRequestUsage],
     turn: TurnId,
     counted: &mut std::collections::HashSet<ExchangeId>,
+    first_unsettled: &mut usize,
 ) -> Option<Box<AppTurnMetrics>> {
     let mut block = Turn::default();
-    for request in requests {
-        if request.turn_id == Some(turn)
-            && request.origin == ModelCallOrigin::Direct
-            && request.status == ModelUsageStatus::Completed
-            && counted.insert(request.exchange_id)
-        {
-            block.add(request);
+    // The same live ledger only appends new request rows. A response may
+    // resolve any earlier unfinished row, so never skip that mutable suffix.
+    let start = if *first_unsettled <= requests.len() {
+        *first_unsettled
+    } else {
+        0
+    };
+    *first_unsettled = requests.len();
+    for (offset, request) in requests[start..].iter().enumerate() {
+        if request.turn_id != Some(turn) || request.origin != ModelCallOrigin::Direct {
+            continue;
+        }
+        match request.status {
+            ModelUsageStatus::Completed => {
+                if counted.insert(request.exchange_id) {
+                    block.add(request);
+                }
+            }
+            ModelUsageStatus::Error => {}
+            _ => *first_unsettled = (*first_unsettled).min(start + offset),
         }
     }
     block.metrics

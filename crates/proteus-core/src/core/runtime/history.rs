@@ -3,6 +3,7 @@ use std::{borrow::Cow, collections::HashSet, sync::Arc};
 mod compacted_user;
 
 use anyhow::{Result, ensure};
+use proteus_session_semantics::journal::redaction::redacted_history_row;
 
 use crate::{
     contracts::WorkflowHistoryUpdate,
@@ -13,6 +14,9 @@ use crate::{
 #[derive(Debug)]
 pub(super) struct PreparedHistoryUpdate<'a> {
     pub(super) final_messages: Vec<CanonicalMessage>,
+    // For terminal appends, final_messages holds only the new rows until
+    // storage reconciliation establishes which prefix was actually kept.
+    opening: Option<Arc<Vec<CanonicalMessage>>>,
     pub(super) changed_count: usize,
     latest_change: Option<(usize, &'a HistoryCompactionReport)>,
 }
@@ -78,6 +82,43 @@ pub(super) fn prepare_owned_history_update<'a>(
     )
 }
 
+pub(super) fn prepare_terminal_history_update<'a>(
+    opening: Arc<Vec<CanonicalMessage>>,
+    persisted_user_message: &CanonicalMessage,
+    new_messages: Vec<CanonicalMessage>,
+    history_replacement: Option<Vec<CanonicalMessage>>,
+    compactions: &'a [HistoryCompactionReport],
+    runtime_user_messages: &HashSet<MessageId>,
+) -> Result<PreparedHistoryUpdate<'a>> {
+    if history_replacement.is_some() || compactions.iter().any(|report| report.changed) {
+        return prepare_owned_history_update(
+            opening,
+            persisted_user_message,
+            new_messages,
+            history_replacement,
+            compactions,
+            runtime_user_messages,
+        );
+    }
+    ensure!(
+        !new_messages.is_empty(),
+        "workflow returned no new persistent turn messages"
+    );
+    validate_update_rows(
+        &opening,
+        persisted_user_message,
+        &new_messages,
+        None,
+        runtime_user_messages,
+    )?;
+    Ok(PreparedHistoryUpdate {
+        final_messages: new_messages,
+        opening: Some(opening),
+        changed_count: 0,
+        latest_change: None,
+    })
+}
+
 /// A checkpoint or failed workflow may contain a replacement without a later answer.
 pub(super) fn prepare_progress<'a>(
     current_history: &[CanonicalMessage],
@@ -117,26 +158,13 @@ fn prepare_update<'a>(
     compactions: &'a [HistoryCompactionReport],
     runtime_user_messages: &HashSet<MessageId>,
 ) -> Result<PreparedHistoryUpdate<'a>> {
-    ensure!(
-        current_history.last() == Some(persisted_user_message),
-        "runtime history does not end with the persisted current user message"
-    );
-    ensure!(
-        !new_messages
-            .iter()
-            .chain(history_replacement.iter().flat_map(|rows| rows.iter()))
-            .any(|row| row.metadata.is_history_ref()),
-        "an invocation history reference is not persistent content"
-    );
-    for (index, message) in new_messages.iter().enumerate() {
-        ensure!(
-            matches!(message.role, MessageRole::Assistant | MessageRole::Tool)
-                || (message.role == MessageRole::User
-                    && runtime_user_messages.contains(&message.id)),
-            "workflow new_messages[{index}] has non-persistent turn role {:?}",
-            message.role
-        );
-    }
+    validate_update_rows(
+        current_history.as_ref(),
+        persisted_user_message,
+        new_messages.as_ref(),
+        history_replacement.as_deref(),
+        runtime_user_messages,
+    )?;
 
     let mut changes = compactions
         .iter()
@@ -180,9 +208,74 @@ fn prepare_update<'a>(
     extend_history_messages(&mut final_messages, new_messages);
     Ok(PreparedHistoryUpdate {
         final_messages,
+        opening: None,
         changed_count: usize::from(replace) + changes.count(),
         latest_change,
     })
+}
+
+fn validate_update_rows(
+    current_history: &[CanonicalMessage],
+    persisted_user_message: &CanonicalMessage,
+    new_messages: &[CanonicalMessage],
+    history_replacement: Option<&[CanonicalMessage]>,
+    runtime_user_messages: &HashSet<MessageId>,
+) -> Result<()> {
+    ensure!(
+        current_history.last() == Some(persisted_user_message),
+        "runtime history does not end with the persisted current user message"
+    );
+    ensure!(
+        !new_messages
+            .iter()
+            .chain(history_replacement.into_iter().flatten())
+            .any(|row| row.metadata.is_history_ref()),
+        "an invocation history reference is not persistent content"
+    );
+    for (index, message) in new_messages.iter().enumerate() {
+        ensure!(
+            matches!(message.role, MessageRole::Assistant | MessageRole::Tool)
+                || (message.role == MessageRole::User
+                    && runtime_user_messages.contains(&message.id)),
+            "workflow new_messages[{index}] has non-persistent turn role {:?}",
+            message.role
+        );
+    }
+
+    Ok(())
+}
+
+// Return just the still-uncommitted suffix. A complete or incompatible
+// proposal takes the original full reconciliation and error path.
+fn terminal_suffix_offset(
+    current: &[CanonicalMessage],
+    opening: &[CanonicalMessage],
+    new_messages: &[CanonicalMessage],
+) -> Option<usize> {
+    let (prefix, committed) = current.split_at_checked(opening.len())?;
+    (committed.len() < new_messages.len()
+        && prefix == opening
+        && new_messages.starts_with(committed))
+    .then_some(committed.len())
+}
+
+fn complete_terminal_rows(
+    opening: Arc<Vec<CanonicalMessage>>,
+    mut appended: Vec<CanonicalMessage>,
+) -> Vec<CanonicalMessage> {
+    let mut rows = match Arc::try_unwrap(opening) {
+        Ok(mut rows) => {
+            rows.reserve_exact(appended.len());
+            rows
+        }
+        Err(opening) => {
+            let mut rows = Vec::with_capacity(opening.len() + appended.len());
+            rows.extend_from_slice(&opening);
+            rows
+        }
+    };
+    rows.append(&mut appended);
+    rows
 }
 
 impl super::AgentRuntime {
@@ -203,7 +296,7 @@ impl super::AgentRuntime {
             if recorded_compactions > update.changed_count {
                 // The journal has superseded this whole proposal.
                 drop(update);
-                refresh_committed_history(Arc::make_mut(&mut history), committed_history)?;
+                refresh_committed_history(&mut history, committed_history)?;
                 ensure!(
                     preserve_completed_suffix,
                     "successful workflow discarded a committed preparation checkpoint"
@@ -213,9 +306,18 @@ impl super::AgentRuntime {
             if recorded_compactions == update.changed_count {
                 pending_compaction = None;
             }
-            refresh_committed_history(Arc::make_mut(&mut history), committed_history)?;
+            refresh_committed_history(&mut history, committed_history)?;
         }
-        if history.starts_with(&update.final_messages) {
+        let mut opening = update.opening.take();
+        let append_from = opening
+            .as_ref()
+            .and_then(|opening| terminal_suffix_offset(&history, opening, &update.final_messages));
+        if append_from.is_none()
+            && let Some(opening) = opening.take()
+        {
+            update.final_messages = complete_terminal_rows(opening, update.final_messages);
+        }
+        if append_from.is_none() && history.starts_with(&update.final_messages) {
             ensure!(
                 preserve_completed_suffix || history.len() == update.final_messages.len(),
                 "successful workflow omitted committed checkpoint progress"
@@ -246,7 +348,9 @@ impl super::AgentRuntime {
             return Ok(());
         }
         // An equal-length prefix was already compared above.
-        let suffix = if history.len() < update.final_messages.len() {
+        let suffix = if let Some(start) = append_from {
+            Some(&update.final_messages[start..])
+        } else if history.len() < update.final_messages.len() {
             update.final_messages.strip_prefix(history.as_slice())
         } else {
             None
@@ -292,6 +396,23 @@ impl super::AgentRuntime {
         if replace_history {
             self.session.pages.rotate();
         }
+        if let Some(opening) = opening {
+            // A checkpoint suffix can compare equal yet serialize differently.
+            // Reuse the live buffer only when it is the original allocation.
+            let opening = if Arc::ptr_eq(&history, &opening) {
+                drop(opening);
+                if let Some(rows) = Arc::get_mut(&mut history) {
+                    rows.reserve_exact(update.final_messages.len());
+                    rows.append(&mut update.final_messages);
+                    self.session.pages.cool(rows);
+                    return Ok(());
+                }
+                Arc::clone(&history)
+            } else {
+                opening
+            };
+            update.final_messages = complete_terminal_rows(opening, update.final_messages);
+        }
         self.session.pages.cool(&mut update.final_messages);
         *history = Arc::new(update.final_messages);
         Ok(())
@@ -307,14 +428,15 @@ impl super::SessionState {
         let (committed, _) = store
             .committed_history_with_local(self.thread_id, turn_id, local)
             .await?;
-        refresh_committed_history(Arc::make_mut(&mut *self.history.lock().await), committed)
+        let mut history = self.history.lock().await;
+        refresh_committed_history(&mut history, committed)
     }
 }
 
 /// Reload missing committed progress without replacing still-live values with
 /// their redacted disk representation. Changed checkpoint snapshots still win.
 pub(super) fn refresh_committed_history(
-    history: &mut Vec<CanonicalMessage>,
+    history: &mut Arc<Vec<CanonicalMessage>>,
     mut durable: Vec<CanonicalMessage>,
 ) -> Result<()> {
     const BATCH: usize = 16;
@@ -326,31 +448,44 @@ pub(super) fn refresh_committed_history(
             .zip(prefix)
             .all(|(raw, row)| raw.id == row.id)
     {
-        let ids: HashSet<_> = history.iter().map(|row| row.id).collect();
+        // The immutable rows outlive the check. Keep exact ID equality
+        // without copying a UUID into every temporary bucket.
+        let ids: HashSet<_> = history.iter().map(|row| &row.id).collect();
         if ids.len() == count && added.iter().all(|row| !ids.contains(&row.id)) {
             drop(ids);
             // With unique aligned IDs, only differing rows need replacement.
             // Record their positions first: an error must not partially update live history.
             let mut changed = Vec::new();
-            for (batch, live) in history.chunks(BATCH).enumerate() {
-                let start = batch * BATCH;
-                let redacted = crate::core::session_journal::redacted_history(live)?;
-                changed.extend(redacted.iter().enumerate().filter_map(|(offset, row)| {
-                    let index = start + offset;
-                    (row != &prefix[index]).then_some(index)
-                }));
+            for (index, (live, stored)) in history.iter().zip(prefix).enumerate() {
+                if redacted_history_row(live)?.as_ref() != stored {
+                    changed.push(index);
+                }
             }
-            for index in changed {
-                std::mem::swap(&mut history[index], &mut durable[index]);
+            if changed.is_empty() && durable.len() == count {
+                return Ok(());
             }
-            // If the tail would grow the live buffer, reuse the complete
-            // response instead. Only take it if tail plus slack is smaller
-            // than the prefix, so a large response cannot inflate the reserve.
-            if durable.len() > history.capacity() && durable.capacity() - count < count {
-                durable[..count].swap_with_slice(history);
-                *history = durable;
+            if let Some(live) = Arc::get_mut(history) {
+                for index in changed {
+                    std::mem::swap(&mut live[index], &mut durable[index]);
+                }
+                // Reuse the response before growing a tight local buffer, but
+                // do not inherit a reserve larger than the old prefix.
+                if durable.len() > live.capacity() && durable.capacity() - count < count {
+                    durable[..count].swap_with_slice(live);
+                    *live = durable;
+                } else {
+                    live.extend(durable.into_iter().skip(count));
+                }
             } else {
-                history.extend(durable.into_iter().skip(count));
+                // A reader still owns the old history. Use the already
+                // decoded response, copying only the live envelopes we retain.
+                let mut changed = changed.into_iter().peekable();
+                for (index, (saved, live)) in durable.iter_mut().zip(history.iter()).enumerate() {
+                    if changed.next_if_eq(&index).is_none() {
+                        saved.clone_from(live);
+                    }
+                }
+                *history = Arc::new(durable);
             }
             return Ok(());
         }
@@ -361,7 +496,7 @@ pub(super) fn refresh_committed_history(
         // Compaction can discard almost the entire history. Index only IDs
         // still needed, using the end of the live slice for unmatched rows.
         originals.reserve(durable.len());
-        originals.extend(durable.iter().map(|row| (row.id, count)));
+        originals.extend(durable.iter().map(|row| (&row.id, count)));
         for (index, row) in history.iter().enumerate() {
             if let Some(source) = originals.get_mut(&row.id) {
                 *source = index;
@@ -370,7 +505,7 @@ pub(super) fn refresh_committed_history(
     } else {
         originals.reserve(count);
         for (index, row) in history.iter().enumerate() {
-            originals.insert(row.id, index);
+            originals.insert(&row.id, index);
         }
     }
     let source_for =
@@ -391,7 +526,7 @@ pub(super) fn refresh_committed_history(
     let Some(extra) = matches.next() else {
         drop(matches);
         drop(originals);
-        return refresh_sparse_checkpoint::<BATCH>(history, durable, &mut sparse[..matched]);
+        return refresh_sparse_checkpoint(history, durable, &mut sparse[..matched]);
     };
 
     // For a dense replacement, assign one contiguous range per live
@@ -430,65 +565,137 @@ pub(super) fn refresh_committed_history(
             }
         }
     }
-    for (live, range) in history.chunks_mut(BATCH).zip(offsets.windows(2)) {
-        let mut moved: [Option<usize>; BATCH] = [None; BATCH];
-        for &(source, index) in &targets[range[0]..range[1]] {
-            if source == BATCH {
-                continue;
-            }
-            if let Some(first) = moved[source] {
-                durable[index] = durable[first].clone();
-            } else {
-                std::mem::swap(&mut live[source], &mut durable[index]);
-                moved[source] = Some(index);
+    if let Some(history) = Arc::get_mut(history) {
+        for (live, range) in history.chunks_mut(BATCH).zip(offsets.windows(2)) {
+            let mut moved: [Option<usize>; BATCH] = [None; BATCH];
+            for &(source, index) in &targets[range[0]..range[1]] {
+                if source == BATCH {
+                    continue;
+                }
+                if let Some(first) = moved[source] {
+                    durable[index] = durable[first].clone();
+                } else {
+                    std::mem::swap(&mut live[source], &mut durable[index]);
+                    moved[source] = Some(index);
+                }
             }
         }
+        *history = durable;
+    } else {
+        for (live, range) in history.chunks(BATCH).zip(offsets.windows(2)) {
+            for &(source, index) in &targets[range[0]..range[1]] {
+                if source != BATCH {
+                    durable[index].clone_from(&live[source]);
+                }
+            }
+        }
+        *history = Arc::new(durable);
     }
-    *history = durable;
     Ok(())
 }
 
 /// A compaction with a handful of surviving IDs needs no worklists indexed
-/// by the old history length. Keep batch validation even for no survivors.
-fn refresh_sparse_checkpoint<const BATCH: usize>(
-    history: &mut Vec<CanonicalMessage>,
+/// by the old history length. Validate unmatched live rows too, without
+/// retaining a batch of redacted bodies just to compare a few values.
+fn refresh_sparse_checkpoint(
+    history: &mut Arc<Vec<CanonicalMessage>>,
     mut durable: Vec<CanonicalMessage>,
     targets: &mut [(usize, usize)],
 ) -> Result<()> {
     // Duplicate destinations for the same source stay in durable order.
     targets.sort_unstable();
     let mut remaining = targets.iter_mut().peekable();
-    for (batch, live) in history.chunks(BATCH).enumerate() {
-        let redacted = crate::core::session_journal::redacted_history(live)?;
+    for (position, live) in history.iter().enumerate() {
+        let redacted = redacted_history_row(live)?;
         while remaining
             .peek()
-            .is_some_and(|(source, _)| *source / BATCH == batch)
+            .is_some_and(|(source, _)| *source == position)
         {
-            let (source, index) = remaining.next().expect("matched source in batch");
-            if durable[*index] != redacted[*source % BATCH] {
+            let (source, index) = remaining.next().expect("matched source at position");
+            if &durable[*index] != redacted.as_ref() {
                 *source = usize::MAX;
             }
         }
     }
 
-    let mut first: Option<(usize, usize)> = None;
-    for &(source, index) in targets.iter().filter(|(source, _)| *source != usize::MAX) {
-        if let Some((previous, destination)) = first
-            && previous == source
-        {
-            durable[index] = durable[destination].clone();
-        } else {
-            std::mem::swap(&mut history[source], &mut durable[index]);
-            first = Some((source, index));
+    let matches = targets.iter().filter(|(source, _)| *source != usize::MAX);
+    if let Some(history) = Arc::get_mut(history) {
+        let mut first: Option<(usize, usize)> = None;
+        for &(source, index) in matches {
+            if let Some((previous, destination)) = first
+                && previous == source
+            {
+                durable[index] = durable[destination].clone();
+            } else {
+                std::mem::swap(&mut history[source], &mut durable[index]);
+                first = Some((source, index));
+            }
         }
+        *history = durable;
+    } else {
+        for &(source, index) in matches {
+            durable[index].clone_from(&history[source]);
+        }
+        *history = Arc::new(durable);
     }
-    *history = durable;
     Ok(())
 }
 
 #[cfg(test)]
+mod shared_refresh_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    // Keep the unique-owner tests focused on live and durable row allocations.
+    fn refresh_committed_history(
+        history: &mut Vec<CanonicalMessage>,
+        durable: Vec<CanonicalMessage>,
+    ) -> Result<()> {
+        let mut owner = Arc::new(std::mem::take(history));
+        let result = super::refresh_committed_history(&mut owner, durable);
+        *history = Arc::try_unwrap(owner).unwrap();
+        result
+    }
+
+    #[test]
+    fn terminal_append_keeps_opening_rows_lazy_and_only_writes_missing_suffix() {
+        let mut before: Vec<_> = (0..4_096)
+            .map(|_| CanonicalMessage::text(MessageRole::Assistant, "history"))
+            .collect();
+        before.push(CanonicalMessage::text(MessageRole::User, "prompt"));
+        let before = Arc::new(before);
+        let first = CanonicalMessage::text(MessageRole::Assistant, "first");
+        let last = CanonicalMessage::text(MessageRole::Assistant, "last");
+        let update = prepare_terminal_history_update(
+            Arc::clone(&before),
+            before.last().unwrap(),
+            vec![first.clone(), last.clone()],
+            None,
+            &[],
+            &HashSet::new(),
+        )
+        .unwrap();
+        let opening = update.opening.unwrap();
+        assert!(Arc::ptr_eq(&before, &opening));
+        assert_eq!(update.final_messages, [first.clone(), last]);
+        assert_eq!(
+            terminal_suffix_offset(&before, &opening, &update.final_messages),
+            Some(0)
+        );
+        let mut live = before.to_vec();
+        live.push(first);
+        assert_eq!(
+            terminal_suffix_offset(&live, &opening, &update.final_messages),
+            Some(1)
+        );
+        live[0] = CanonicalMessage::text(MessageRole::Assistant, "changed");
+        assert_eq!(
+            terminal_suffix_offset(&live, &opening, &update.final_messages),
+            None
+        );
+    }
 
     #[test]
     fn refreshing_unchanged_durable_history_keeps_the_live_buffer() {
@@ -562,6 +769,57 @@ mod tests {
         assert_eq!(history[16].parts.as_ptr(), changed);
         assert_eq!(history[16].name.as_deref(), Some("changed checkpoint"));
         assert_eq!(history[17].parts.as_ptr(), tail);
+    }
+
+    #[test]
+    fn aligned_refresh_keeps_unmodified_cold_bodies_and_applies_a_durable_edit() {
+        use crate::{
+            domain::ToolResult,
+            model_standard::{ContentPart, HistoryPages},
+        };
+        let mut history: Vec<_> = (0..33)
+            .map(|n| {
+                CanonicalMessage::new(
+                    MessageRole::Tool,
+                    vec![ContentPart::ToolResult {
+                        result: ToolResult::ok(format!("call-{n}"), "output ".repeat(2048))
+                            .with_metadata(serde_json::json!({"aUtHoRiZaTiOn": n})),
+                    }],
+                )
+            })
+            .collect();
+        // A recent body fills the ordinary hot tail, making the older rows cold.
+        history.push(CanonicalMessage::text(
+            MessageRole::Assistant,
+            "x".repeat(2 << 20),
+        ));
+        HistoryPages::default().evict(&mut history).unwrap();
+        history.pop();
+        assert!(history.iter().all(|row| row.parts.is_cold()));
+        let mut durable = crate::core::session_journal::redacted_history(&history).unwrap();
+        let disk = serde_json::to_value(&durable[16]).unwrap();
+        assert_eq!(
+            disk["parts"][0]["payload"]["ToolResult"]["result"]["metadata"]["aUtHoRiZaTiOn"],
+            "[REDACTED]"
+        );
+        durable[16].name = Some("durable edit".into());
+        let completed = CanonicalMessage::text(MessageRole::Assistant, "checkpoint result");
+        durable.push(completed.clone());
+
+        refresh_committed_history(&mut history, durable).unwrap();
+
+        assert_eq!(history.len(), 34);
+        assert_eq!(history[16].name.as_deref(), Some("durable edit"));
+        assert_eq!(history[33], completed);
+        for (n, row) in history[..33].iter().enumerate().filter(|(n, _)| *n != 16) {
+            assert!(row.parts.is_cold());
+            row.parts.with_parts(|parts| {
+                let ContentPart::ToolResult { result } = &parts[0].payload else {
+                    panic!("expected tool result");
+                };
+                assert_eq!(result.metadata["aUtHoRiZaTiOn"], n);
+            });
+        }
     }
 
     #[test]

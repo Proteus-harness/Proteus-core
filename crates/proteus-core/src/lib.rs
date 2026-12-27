@@ -9,6 +9,7 @@ mod diagnostic_table;
 mod digest_hex;
 pub mod domain_observers;
 mod json_size;
+mod json_wire;
 #[cfg(feature = "local-aggregate-lab")]
 #[doc(hidden)]
 pub mod local_aggregate_lab;

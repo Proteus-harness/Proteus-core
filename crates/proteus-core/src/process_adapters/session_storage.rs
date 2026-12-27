@@ -14,7 +14,9 @@ use crate::contracts::{
 use crate::domain::{RecordId, SessionId};
 use proteus_contracts::standard_process_authority::SESSION_STORAGE_COMMIT_PREFIX_FEATURE;
 use proteus_contracts::standard_process_authority::SESSION_STORAGE_COMPACT_COMMIT_ACK_FEATURE;
-use proteus_contracts::storage::journal::{JournalEntry, JournalRecord};
+use proteus_contracts::storage::journal::{
+    HistoryMutated, HistoryMutationKind, JournalEntry, JournalRecord,
+};
 
 use crate::contracts::{
     PROCESS_SESSION_STORAGE_CONTRACT_VERSION, PROCESS_SESSION_STORAGE_EXECUTE_METHOD,
@@ -351,13 +353,26 @@ fn prefix_request(
     request: &SessionStorageRequest,
     commit: &StorageCommit,
 ) -> Option<(Value, String)> {
+    const MIN_PREFIX_ENTRY_BYTES: usize = 64 * 1024;
     let (messages, path) = match &commit.entry {
         JournalEntry::HistoryMutated(change)
-            if change.mutation
-                == proteus_contracts::storage::journal::HistoryMutationKind::Checkpoint
+            if change.mutation == HistoryMutationKind::Checkpoint
                 && change.compaction.is_none() =>
         {
-            (&change.messages, "/commit/entry/payload/messages")
+            let count = change.messages.len().checked_sub(2)?;
+            if count < 8
+                || crate::json_size::encoded_len(&commit.entry, MIN_PREFIX_ENTRY_BYTES - 1)
+                    .is_some()
+            {
+                return None;
+            }
+            // Count at most one small prefix to decide eligibility, then hash
+            // the same original compact JSON directly without buffering it.
+            let digest = crate::digest_hex::json_sha256_hex(&commit.entry).ok()?;
+            return Some((
+                checkpoint_prefix_params(commit, change, count, &digest)?,
+                digest,
+            ));
         }
         JournalEntry::ModelRequestRecorded(model) => (
             &model.request.messages,
@@ -370,7 +385,7 @@ fn prefix_request(
         return None;
     }
     let bytes = serde_json::to_vec(&commit.entry).ok()?;
-    if bytes.len() < 64 * 1024 {
+    if bytes.len() < MIN_PREFIX_ENTRY_BYTES {
         return None;
     }
     let digest = crate::digest_hex::sha256(&bytes);
@@ -379,7 +394,6 @@ fn prefix_request(
     // Providers may splice small instructions into the conversation.
     // Refer to the immutable rows by ID, leaving user input and the current
     // sample in place. Any substituted content forces a full resubmission.
-    let model = matches!(commit.entry, JournalEntry::ModelRequestRecorded(_));
     let mut references = Vec::new();
     let rows = params
         .pointer_mut(path)?
@@ -388,7 +402,7 @@ fn prefix_request(
         .enumerate()
         .filter_map(|(index, row)| {
             let msg = &messages[index];
-            if index < count && !(model && msg.role == crate::model_standard::MessageRole::User) {
+            if index < count && msg.role != crate::model_standard::MessageRole::User {
                 references.push((index, msg.id));
                 None
             } else {
@@ -402,6 +416,79 @@ fn prefix_request(
     *params.pointer_mut(path)?.as_array_mut()? = rows;
     params["prefix"] = serde_json::json!({"references":references,"entry_sha256":digest});
     Some((params, digest))
+}
+
+fn checkpoint_prefix_params(
+    commit: &StorageCommit,
+    change: &HistoryMutated,
+    prefix_rows: usize,
+    digest: &str,
+) -> Option<Value> {
+    use serde::Serialize;
+    struct References<'a>(&'a [CanonicalMessage]);
+    impl Serialize for References<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.collect_seq(
+                self.0
+                    .iter()
+                    .enumerate()
+                    .map(|(index, row)| (index, row.id)),
+            )
+        }
+    }
+    #[derive(Serialize)]
+    struct Prefix<'a> {
+        references: References<'a>,
+        entry_sha256: &'a str,
+    }
+    let StorageCommit {
+        lease,
+        operation_id,
+        expected,
+        timestamp_ms,
+        attribution,
+        entry: _,
+    } = commit;
+    let HistoryMutated {
+        previous_revision,
+        new_revision,
+        mutation,
+        messages,
+        compaction,
+        tool_results,
+    } = change;
+    let (prefix, suffix) = messages.split_at(prefix_rows);
+    let mut params = serde_json::to_value(SessionStorageRequest::Commit {
+        commit: StorageCommit {
+            lease: lease.clone(),
+            operation_id: *operation_id,
+            expected: *expected,
+            timestamp_ms: *timestamp_ms,
+            attribution: *attribution,
+            entry: JournalEntry::HistoryMutated(HistoryMutated {
+                previous_revision: *previous_revision,
+                new_revision: *new_revision,
+                mutation: *mutation,
+                // Just the final two rows, whose bodies are Arc-backed.
+                messages: suffix.to_vec(),
+                compaction: compaction.clone(),
+                tool_results: Vec::new(),
+            }),
+        },
+    })
+    .ok()?;
+    // The binding arguments may themselves be large. Encode them by reference
+    // rather than cloning them into the temporary commit above.
+    if !tool_results.is_empty() {
+        *params.pointer_mut("/commit/entry/payload/tool_results")? =
+            serde_json::to_value(tool_results).ok()?;
+    }
+    params["prefix"] = serde_json::to_value(Prefix {
+        references: References(prefix),
+        entry_sha256: digest,
+    })
+    .ok()?;
+    Some(params)
 }
 
 #[derive(Deserialize)]

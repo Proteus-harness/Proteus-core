@@ -172,10 +172,55 @@ pub(super) async fn execute_send(
             let output = receiver
                 .await
                 .map_err(|_| anyhow!("send run task dropped before completion"))??;
-            serde_json::to_value(output).map_err(anyhow::Error::from)
+            owned_send_output(output).map_err(anyhow::Error::from)
         }
         SendDispatch::Queued(receipt) => Ok(queued_response(&receipt, None)),
     }
+}
+
+fn owned_send_output(mut output: crate::domain::AgentOutput) -> serde_json::Result<Value> {
+    if output.text.len() < 64 * 1024 {
+        return serde_json::to_value(output);
+    }
+    // The acknowledged send owns this answer. Use its allocation in the
+    // command payload rather than cloning it before HTTP serialization.
+    // The normal serializer still chooses the field order and metadata shape.
+    let text = std::mem::take(&mut output.text);
+    let mut payload = serde_json::to_value(output)?;
+    payload["text"] = Value::String(text.into_boxed_str().into_string());
+    Ok(payload)
+}
+
+#[cfg(test)]
+#[test]
+fn synchronous_send_output_moves_large_text_without_changing_reply_bytes() {
+    use crate::domain::AgentOutput;
+
+    let text = "строка 🦀\n\t\""
+        .repeat(8_000)
+        .into_boxed_str()
+        .into_string();
+    let ptr = text.as_ptr();
+    let output = AgentOutput::new(text, json!({"nested": [4, "α", null]}));
+    let expected = command_response(
+        Some("request-7".to_owned()),
+        Ok(Some(serde_json::to_value(&output).unwrap())),
+    );
+    let payload = owned_send_output(output).unwrap();
+    assert_eq!(payload["text"].as_str().unwrap().as_ptr(), ptr);
+    let actual = command_response(Some("request-7".to_owned()), Ok(Some(payload)));
+    assert_eq!(
+        serde_json::to_vec(&actual).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
+    );
+
+    let mut oversized = String::with_capacity(512 * 1024);
+    oversized.push_str(&"x".repeat(64 * 1024));
+    let value = owned_send_output(AgentOutput::text(oversized)).unwrap();
+    let Value::String(text) = &value["text"] else {
+        panic!("text output expected")
+    };
+    assert_eq!(text.capacity(), text.len());
 }
 
 pub(super) async fn spawn_send_run(

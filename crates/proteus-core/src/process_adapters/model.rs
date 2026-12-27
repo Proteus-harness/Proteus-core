@@ -37,6 +37,7 @@ mod catalog_cache;
 #[cfg(all(test, unix))]
 #[path = "model/metadata_cancellation_tests.rs"]
 mod metadata_cancellation_tests;
+mod request_encoding;
 
 /// Metadata can be fetched independently of generation. Keep its deadline in
 /// the broker so timeout also cancels the invocation in the worker.
@@ -397,7 +398,7 @@ impl Model for ProcessModel {
         let mut handle = client
             .start(
                 PROCESS_MODEL_STREAM_METHOD,
-                serde_json::to_value(ProcessModelInput {
+                request_encoding::encode(ProcessModelInput {
                     request,
                     stream: self.stream,
                 })?,

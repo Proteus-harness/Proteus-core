@@ -8,9 +8,13 @@ use super::{
 };
 use crate::domain::{HostedToolActivity, PartId, ToolContent, ToolResult};
 use ring::digest::{SHA256, digest};
+#[cfg(not(unix))]
+use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::{
     fs::File,
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Seek, SeekFrom, Write},
     sync::{Arc, Mutex},
 };
 
@@ -24,7 +28,7 @@ const MIN_PAGE_BYTES: usize = 1024;
 /// and outstanding messages keep it open even after the session is dropped.
 #[derive(Clone, Debug, Default)]
 pub struct HistoryPages {
-    file: Arc<Mutex<Option<File>>>,
+    file: Arc<Mutex<Option<Arc<File>>>>,
 }
 
 impl HistoryPages {
@@ -87,8 +91,13 @@ impl HistoryPages {
         if matches!(format, Format::Json(_)) {
             // Deep user JSON and serde's reserved map keys need not round-trip.
             // Prove the decoder accepts these bytes before releasing originals.
-            let decoded: Vec<CanonicalPart> = serde_json::from_slice(bytes)?;
-            if message_hash::hash_json(&decoded).map_err(io::Error::other)? != checksum.as_ref() {
+            let roundtrip = if parts.len() > 1 {
+                message_hash::hash_roundtrip_parts(bytes)?
+            } else {
+                let decoded: Vec<CanonicalPart> = serde_json::from_slice(bytes)?;
+                message_hash::hash_json(&decoded).map_err(io::Error::other)?
+            };
+            if roundtrip != checksum.as_ref() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "lossy history page",
@@ -146,17 +155,21 @@ impl HistoryPages {
         memo: message_hash::Memo,
     ) -> io::Result<Record> {
         let bindings = Bindings::new(parts);
-        let offset = {
-            let mut slot = self.file.lock().unwrap_or_else(|e| e.into_inner());
-            if slot.is_none() {
-                *slot = Some(open_file()?);
-            }
-            let file = slot.as_mut().expect("opened history file");
-            let offset = file.seek(SeekFrom::End(0))?;
-            file.write_all(bytes)?;
-            offset
-        };
+        let mut slot = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(Arc::new(open_file()?));
+        }
+        let file = slot.as_ref().expect("opened history file");
+        let mut cursor = file.as_ref();
+        let offset = cursor.seek(SeekFrom::End(0))?;
+        cursor.write_all(bytes)?;
+        #[cfg(unix)]
+        let file = Arc::clone(file);
+        drop(slot);
         Ok(Record {
+            #[cfg(unix)]
+            file,
+            #[cfg(not(unix))]
             owner: self.clone(),
             offset,
             len: bytes.len(),
@@ -258,6 +271,11 @@ fn raw_body(part: &CanonicalPart) -> Option<&str> {
 }
 
 pub(super) struct Record {
+    // Appends serialize on the generation's cursor. A completed range needs
+    // only its immutable descriptor and a positional read on the same file.
+    #[cfg(unix)]
+    file: Arc<File>,
+    #[cfg(not(unix))]
     owner: HistoryPages,
     offset: u64,
     len: usize,
@@ -290,9 +308,12 @@ impl Record {
 
     pub(super) fn read(&self) -> io::Result<Vec<CanonicalPart>> {
         let mut bytes = vec![0; self.len];
+        #[cfg(unix)]
+        self.file.read_exact_at(&mut bytes, self.offset)?;
+        #[cfg(not(unix))]
         {
-            let mut slot = self.owner.file.lock().unwrap_or_else(|e| e.into_inner());
-            let file = slot.as_mut().expect("committed history file");
+            let slot = self.owner.file.lock().unwrap_or_else(|e| e.into_inner());
+            let mut file = slot.as_deref().expect("committed history file");
             file.seek(SeekFrom::Start(self.offset))?;
             file.read_exact(&mut bytes)?;
         }

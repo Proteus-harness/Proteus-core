@@ -46,6 +46,10 @@ impl Tool for McpTool {
         self.spec.clone()
     }
 
+    fn display_spec(&self) -> std::borrow::Cow<'_, ToolSpec> {
+        std::borrow::Cow::Borrowed(&self.spec)
+    }
+
     async fn invoke(&self, call: &ToolCall, ctx: ToolContext) -> Result<ToolResult> {
         if ctx.cancellation.is_cancelled() {
             bail!("tool call canceled");

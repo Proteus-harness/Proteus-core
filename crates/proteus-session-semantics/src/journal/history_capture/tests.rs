@@ -236,6 +236,54 @@ fn rebase_message_index_keeps_the_first_equal_id_not_the_last() {
 }
 
 #[test]
+fn rebase_checks_the_immutable_boundary_before_carrying_a_late_result() {
+    use crate::model_standard::HistoryPages;
+
+    let call = ToolCall::new("a", "read_file", json!({"path": "test.txt"}));
+    let binding = [WorkflowToolResultBinding::new(call.clone())];
+    let mut prefix: Vec<_> = (0..257)
+        .map(|n| CanonicalMessage::text(MessageRole::Assistant, n.to_string()))
+        .collect();
+    prefix.extend(call_history(&[call]));
+    let mut capture = HistoryCapture::new(&prefix, &binding).unwrap();
+    let mut current = prefix.clone();
+    capture
+        .record(
+            &mut current,
+            &ToolResult::ok("a".into(), "x".repeat((2 << 20) + 1)),
+        )
+        .unwrap();
+    HistoryPages::default().evict(&mut current).unwrap();
+    assert!(current.last().unwrap().parts.is_cold());
+
+    // A shorter proposal verifies the prefix directly. A same-length proposal
+    // with a mismatch exactly at the boundary can carry the same original result.
+    for extended in [false, true] {
+        let mut proposal = prefix.clone();
+        if extended {
+            proposal.push(CanonicalMessage::text(MessageRole::Assistant, "later"));
+        }
+        let (_, committed) = capture
+            .rebase(&current, &proposal, &binding, false)
+            .unwrap();
+        assert_eq!(&committed[..proposal.len()], &proposal);
+        assert_eq!(committed.last().unwrap(), current.last().unwrap());
+        assert!(committed.last().unwrap().parts.is_cold());
+
+        // Equal IDs do not excuse altered content immediately before the boundary.
+        proposal[prefix.len() - 1].name = Some("invalid edit".into());
+        assert_eq!(
+            capture
+                .rebase(&current, &proposal, &binding, false)
+                .unwrap_err()
+                .to_string(),
+            "checkpoint discarded committed history without a new compaction"
+        );
+        assert!(current.last().unwrap().parts.is_cold());
+    }
+}
+
+#[test]
 fn rebasing_preserves_exact_results_and_bindings_in_call_order() {
     let calls = [
         ToolCall::new("a", "probe", json!({})),
@@ -458,4 +506,55 @@ fn wide_history_capture_rebuilds_order_index_after_wire_roundtrip() {
             .is_err()
     );
     assert_eq!(history.len(), COUNT + 1);
+}
+
+#[test]
+fn single_binding_extension_checks_cold_prefix_and_appended_call() {
+    use crate::model_standard::HistoryPages;
+
+    let old_id = "finished-file";
+    let original = ToolCall::new(old_id, "read_file", json!({"path":"fixture.txt"}));
+    let old_result = CanonicalMessage::new(
+        MessageRole::Tool,
+        vec![ContentPart::ToolResult {
+            result: ToolResult::ok(old_id.into(), "stored text\n".repeat(256 * 1024)),
+        }],
+    );
+    let part = old_result.parts[0].part_id;
+    let mut history = vec![old_result];
+    HistoryPages::default().evict(&mut history).unwrap();
+    assert!(history[0].parts.is_cold());
+
+    let added = ToolCall::new("new-file", "read_file", json!({"path":"fresh.txt"}));
+    let appended = call_history(std::slice::from_ref(&added));
+    let binding = WorkflowToolResultBinding::new(added);
+    let previous = HistoryCapture::new(&history, &[]).unwrap();
+    let mut capture = previous
+        .rebase_extension(&history, &appended, std::slice::from_ref(&binding))
+        .unwrap();
+    let mut updated = history.clone();
+    updated.extend_from_slice(&appended);
+    let result = ToolResult::ok(binding.call_id.clone(), "new result");
+    assert!(capture.record(&mut updated, &result).unwrap());
+    assert_eq!(updated[2], binding.message(result));
+
+    let mut collision = binding.clone();
+    collision.part_id = part;
+    assert_eq!(
+        previous
+            .rebase_extension(&history, &appended, &[collision])
+            .unwrap_err()
+            .to_string(),
+        "checkpoint result identities are not unique"
+    );
+    let reused = WorkflowToolResultBinding::new(original.clone());
+    let appended = call_history(std::slice::from_ref(&original));
+    assert_eq!(
+        previous
+            .rebase_extension(&history, &appended, &[reused])
+            .unwrap_err()
+            .to_string(),
+        "checkpoint binding already has a history result"
+    );
+    assert!(history[0].parts.is_cold());
 }

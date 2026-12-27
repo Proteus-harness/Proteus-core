@@ -19,6 +19,7 @@ use crate::app_server::{
     AppContextUsageSnapshot, AppServerHandle, AppSessionActivity, AppSessionSummary,
     AppTranscriptMessage,
 };
+use crate::json_wire::JsonWireBuffer;
 use proteus_contracts::{
     app_protocol::{AppTranscriptPage, AppTranscriptTurns},
     contracts::ModelCallOrigin,
@@ -211,7 +212,7 @@ fn cached_history_body(
     revision: Option<&str>,
     tail: &[AppTranscriptMessage],
 ) -> Option<serde_json::Result<Vec<u8>>> {
-    let mut body = Vec::with_capacity(128);
+    let mut body = JsonWireBuffer::new();
     let mut serializer = serde_json::Serializer::new(&mut body);
     let mut seq = serializer.serialize_seq(None).ok()?;
     let mut error = None;
@@ -227,17 +228,17 @@ fn cached_history_body(
         .for_each(|row| encode(TranscriptRowRef::Full(row)));
     Some(match error {
         Some(error) => Err(error),
-        None => seq.end().map(|()| body),
+        None => seq.end().map(|()| body.into_vec()),
     })
 }
 
 fn encode_rows(
     rows: impl IntoIterator<Item = impl serde::Serialize>,
 ) -> serde_json::Result<Vec<u8>> {
-    let mut body = Vec::with_capacity(128);
+    let mut body = JsonWireBuffer::new();
     // Drop each owned row once written; only a complete JSON response is observable.
     serde_json::Serializer::new(&mut body).collect_seq(rows)?;
-    Ok(body)
+    Ok(body.into_vec())
 }
 
 pub(super) async fn context_response(
@@ -372,36 +373,40 @@ async fn read_display<T: Send + 'static>(
     }
 }
 
-pub(super) async fn conversation_json(
+pub(super) async fn conversation_response(
     state: &HttpAppState,
     query: Option<&str>,
-) -> Result<crate::contracts::ConversationView> {
+) -> Result<HttpResponse> {
     let (session_dir, opened) = resolve_read(state, query).await?;
     if let Some(server) = state.server_for_session_dir(&session_dir).await {
-        return server.conversation_view().await;
+        return Ok(json_response(
+            StatusCode::OK,
+            &server.conversation_view().await?,
+        ));
     }
 
-    use crate::app_server::conversation::project_view;
+    use crate::app_server::conversation::{cached_view_body, project_view};
     let storage = state.storage_service()?;
     let resolved = opened.as_ref().map(|_| session_dir.clone());
     let projection = read_display(
         move || read_store(storage, session_dir, opened),
         |error| anyhow!("cold conversation task failed: {error}"),
         #[cfg(unix)]
+        |store| Ok(cached_view_body(store)),
         |store| {
-            Ok(store
-                .fresh_read_conversation()
-                .map(|snapshot| project_view(store.session_id(), snapshot)))
-        },
-        |store| {
-            Ok(project_view(
+            if let Some(body) = cached_view_body(store) {
+                return Ok(body);
+            }
+            let view = project_view(
                 store.session_id(),
-                crate::app_server::read_model::current_conversation(store)?,
-            ))
+                crate::app_server::read_model::rebuild_conversation(store)?,
+            );
+            Ok(serde_json::to_vec(&view))
         },
     )
     .await;
-    checked_projection(state, resolved, projection).await
+    let body = checked_projection(state, resolved, projection).await?;
+    Ok(encoded_json_response(StatusCode::OK, body))
 }
 
 pub(super) async fn usage_response(
@@ -409,13 +414,21 @@ pub(super) async fn usage_response(
     query: Option<&str>,
 ) -> Result<HttpResponse> {
     let [source] = query_params(query, ["source"])?;
-    project_usage_json(
-        state,
-        query,
-        usage_cache_only(source.as_deref())?,
-        |usage| json_response(StatusCode::OK, &usage.as_deref()),
-    )
+    let projection = if usage_cache_only(source.as_deref())? {
+        UsageRead::Published
+    } else {
+        UsageRead::Current
+    };
+    project_usage_json(state, query, projection, |usage| {
+        json_response(StatusCode::OK, &usage.as_deref())
+    })
     .await
+}
+
+enum UsageRead {
+    Current,
+    Published,
+    PublishedLatest(Option<(String, String)>),
 }
 
 fn usage_cache_only(source: Option<&str>) -> Result<bool> {
@@ -429,17 +442,25 @@ fn usage_cache_only(source: Option<&str>) -> Result<bool> {
 async fn project_usage_json<T: Send + 'static>(
     state: &HttpAppState,
     query: Option<&str>,
-    cache_only: bool,
+    projection: UsageRead,
     project: impl FnOnce(Option<Cow<'_, crate::domain::SessionUsageSnapshot>>) -> T + Send + 'static,
 ) -> Result<T> {
-    let (store, live, resolved) = usage_store(state, query, cache_only).await?;
-    match store {
-        Some(store) if cache_only => store.project_cached_usage(live, project).await,
-        Some(store) => {
+    let (store, live, resolved) =
+        usage_store(state, query, !matches!(projection, UsageRead::Current)).await?;
+    let Some(store) = store else {
+        return Ok(project(None));
+    };
+    match projection {
+        UsageRead::Published => store.project_cached_usage(live, project).await,
+        UsageRead::PublishedLatest(model) => {
+            store
+                .project_cached_latest_usage(live, model, project)
+                .await
+        }
+        UsageRead::Current => {
             let result = store.project_usage(move |usage| project(Some(usage))).await;
             checked_projection(state, resolved, result).await
         }
-        None => Ok(project(None)),
     }
 }
 
@@ -513,18 +534,18 @@ pub(super) async fn latest_usage_response(
         provider.is_some() == model.is_some(),
         "provider and model must be supplied together"
     );
-    project_usage_json(
-        state,
-        query,
-        usage_cache_only(source.as_deref())?,
-        move |usage| {
-            let model = provider.as_deref().zip(model.as_deref());
-            let latest = usage
-                .as_deref()
-                .map(|usage| latest_usage(&usage.requests, model));
-            json_response(StatusCode::OK, &latest)
-        },
-    )
+    let projection = if usage_cache_only(source.as_deref())? {
+        UsageRead::PublishedLatest(provider.clone().zip(model.clone()))
+    } else {
+        UsageRead::Current
+    };
+    project_usage_json(state, query, projection, move |usage| {
+        let model = provider.as_deref().zip(model.as_deref());
+        let latest = usage
+            .as_deref()
+            .map(|usage| latest_usage(&usage.requests, model));
+        json_response(StatusCode::OK, &latest)
+    })
     .await
 }
 
@@ -608,6 +629,98 @@ pub(super) async fn history_page_json(
         mobile_archive.then_some(b"mobile_archive".as_slice()),
     )
     .await
+}
+
+// The source and byte budget are already settled. Serialize the exact page
+// in one pass, but release each decoded body instead of overlapping the
+// complete input page with its complete encoded response.
+pub(super) fn history_page_response(page: AppTranscriptPage) -> HttpResponse {
+    if page.messages.len() <= 1 {
+        return json_response(StatusCode::OK, &page);
+    }
+
+    use std::cell::Cell;
+
+    struct Rows(Cell<Option<Vec<AppTranscriptMessage>>>);
+
+    impl serde::Serialize for Rows {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let rows = self
+                .0
+                .take()
+                .ok_or_else(|| serde::ser::Error::custom("history page encoded twice"))?;
+            serializer.collect_seq(rows)
+        }
+    }
+
+    #[derive(serde::Serialize)]
+    struct Page {
+        revision: String,
+        start: usize,
+        total: usize,
+        messages: Rows,
+        base: Option<proteus_contracts::app_protocol::AppTranscriptBase>,
+    }
+
+    // Exhaustive destructuring keeps any future DTO field visible here.
+    let AppTranscriptPage {
+        revision,
+        start,
+        total,
+        messages,
+        base,
+    } = page;
+    json_response(
+        StatusCode::OK,
+        &Page {
+            revision,
+            start,
+            total,
+            messages: Rows(Cell::new(Some(messages))),
+            base,
+        },
+    )
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn owned_history_page_matches_the_protocol_dto_bytes() {
+    use http_body_util::BodyExt;
+    use proteus_contracts::app_protocol::AppTranscriptBase;
+
+    for base in [
+        None,
+        Some(AppTranscriptBase {
+            revision: "previous".into(),
+            common_prefix: 123,
+        }),
+    ] {
+        let page = AppTranscriptPage {
+            revision: "current 🧪".into(),
+            start: 123,
+            total: 125,
+            messages: ["first\nline", r#"終わり ""#]
+                .map(|text| AppTranscriptMessage {
+                    role: "assistant".into(),
+                    text: text.into(),
+                    message_id: None,
+                    timestamp_ms: Some(12),
+                    phase: None,
+                    images: Vec::new(),
+                    tool: None,
+                    subagent: None,
+                    streaming: false,
+                    turn_metrics: None,
+                })
+                .into(),
+            base,
+        };
+        let expected = serde_json::to_vec(&page).unwrap();
+        let response = history_page_response(page);
+        assert_eq!(response.status(), StatusCode::OK);
+        let data = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(data.as_ref(), expected.as_slice());
+    }
 }
 
 pub(super) async fn history_page_view(

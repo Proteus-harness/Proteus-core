@@ -23,8 +23,23 @@ pub(super) fn prompt_text(mut blocks: Vec<ContentBlock>) -> Result<String> {
                 }
             };
         }
-        let mut prompt = String::with_capacity(len);
-        for (index, block) in blocks.into_iter().enumerate() {
+        // A large leading paste already owns most of the final prompt. Grow
+        // it exactly once after validation instead of allocating a second body
+        // while the input is still live. Don't keep excess donor capacity.
+        const REUSE_MIN_BYTES: usize = 64 * 1024;
+        let (mut prompt, skip) = match blocks.as_mut_slice() {
+            [ContentBlock::Text(first), ..]
+                if first.text.len() >= REUSE_MIN_BYTES
+                    && first.text.len() >= len - first.text.len()
+                    && first.text.capacity() <= len =>
+            {
+                let mut prompt = std::mem::take(&mut first.text);
+                prompt.reserve_exact(len - prompt.len());
+                (prompt, 1)
+            }
+            _ => (String::with_capacity(len), 0),
+        };
+        for (index, block) in blocks.into_iter().enumerate().skip(skip) {
             if index != 0 {
                 prompt.push('\n');
             }
@@ -110,3 +125,6 @@ pub(super) fn modes(mode: PermissionMode) -> Result<SessionModeState> {
     }
     Ok(SessionModeState::new(mode.as_str(), available))
 }
+
+#[cfg(test)]
+mod tests;

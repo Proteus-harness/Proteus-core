@@ -160,7 +160,10 @@ fn late_text_and_reasoning_keep_their_original_rows_behind_the_live_tail() {
     );
     apply(&mut progress, delta_for(2, "current answer"));
     apply(&mut progress, reasoning(last, 0, "current reasoning"));
-    apply(&mut progress, delta_for(2, " continues"));
+    apply(
+        &mut progress,
+        delta_at(2, "current answer".len(), " continues"),
+    );
     apply(&mut progress, reasoning(first, "мысль".len(), " ещё"));
     apply(
         &mut progress,
@@ -201,7 +204,7 @@ fn removing_earlier_reasoning_and_appending_a_tool_closes_every_live_row() {
     );
     apply(&mut progress, delta_for(2, "first"));
     apply(&mut progress, delta_for(3, "second"));
-    apply(&mut progress, delta_for(2, " late"));
+    apply(&mut progress, delta_at(2, "first".len(), " late"));
     assert_eq!(
         progress
             .snapshot()

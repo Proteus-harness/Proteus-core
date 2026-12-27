@@ -2,6 +2,8 @@
 use ring::digest::{Context as Digest, SHA256, digest};
 use std::io::{self, Write};
 
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
 pub(crate) fn sha256(bytes: &[u8]) -> String {
     encode(digest(&SHA256, bytes).as_ref())
 }
@@ -51,13 +53,22 @@ pub(crate) fn json_sha256_hex(value: &impl serde::Serialize) -> anyhow::Result<S
 }
 
 pub(crate) fn encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(bytes.len() * 2);
     for &byte in bytes {
         output.push(char::from(HEX[usize::from(byte >> 4)]));
         output.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     output
+}
+
+pub(crate) fn matches(bytes: &[u8], text: &str) -> bool {
+    text.len() == bytes.len().saturating_mul(2)
+        && bytes
+            .iter()
+            .zip(text.as_bytes().chunks_exact(2))
+            .all(|(&byte, pair)| {
+                pair[0] == HEX[usize::from(byte >> 4)] && pair[1] == HEX[usize::from(byte & 0x0f)]
+            })
 }
 
 #[cfg(test)]
@@ -69,6 +80,10 @@ mod tests {
         let bytes: Vec<_> = (0..=u8::MAX).collect();
         let legacy: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
         assert_eq!(encode(&bytes), legacy);
+        assert!(matches(&bytes, &legacy));
+        assert!(!matches(&bytes, &legacy.to_uppercase()));
+        assert!(!matches(&bytes, &legacy[..legacy.len() - 1]));
+        assert!(!matches(&[0xab], "é"));
         assert_eq!(
             sha256(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"

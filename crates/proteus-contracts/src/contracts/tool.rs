@@ -1,4 +1,4 @@
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, path::PathBuf, sync::Arc};
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -48,6 +48,13 @@ impl ToolContext {
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
+
+    /// Read-only inventory views can borrow an immutable specification.
+    /// Dynamic tools continue to take a fresh owned sample through spec().
+    fn display_spec(&self) -> Cow<'_, ToolSpec> {
+        Cow::Owned(self.spec())
+    }
+
     fn model_visible(&self) -> bool {
         true
     }

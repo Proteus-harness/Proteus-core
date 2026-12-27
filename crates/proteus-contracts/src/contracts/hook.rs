@@ -534,6 +534,16 @@ pub trait HookHandler: Send + Sync {
         Ok(None)
     }
 
+    /// A preflight may reuse the same query after priming. Implementations
+    /// that can serialize a borrowed query need not duplicate its rows.
+    async fn select_history_borrowed(
+        &self,
+        query: &HistorySelectionQuery,
+        cancellation: &super::CancellationToken,
+    ) -> Result<Option<HistorySelection>> {
+        self.select_history(query.clone(), cancellation).await
+    }
+
     /// A successful context-only projection is recorded in the final model
     /// request. Errors, child operations and full diagnostics keep the trace.
     fn projects_model_context(&self) -> bool {

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::core::{TranscriptRowRef, transcript_role};
 
 use serde_json::Value;
@@ -10,7 +12,7 @@ use crate::{
 mod journal;
 pub(in crate::app_server) use journal::live_block_metrics;
 mod rows;
-use rows::TranscriptRows;
+use rows::{HostedSearch, TranscriptRows};
 
 pub(crate) use journal::{
     journal_transcript_append_committed, journal_transcript_append_from_source,
@@ -81,34 +83,48 @@ fn append_transcript_message(transcript: &mut TranscriptRows, message: &Canonica
                 _ => {}
             }
         }
-        append_transcript_parts(transcript, message, &parts, None, |_| None);
+        append_transcript_parts(transcript, message, borrowed_parts(&parts), None, |_| None);
         return;
     }
-    message
-        .parts
-        .with_parts(|parts| append_transcript_parts(transcript, message, parts, None, |_| None));
+    message.parts.with_parts(|parts| {
+        append_transcript_parts(transcript, message, borrowed_parts(parts), None, |_| None)
+    });
+}
+
+fn borrowed_parts(
+    parts: &[CanonicalPart],
+) -> impl Iterator<Item = (&CanonicalPart, Option<String>)> {
+    parts.iter().map(|part| (part, None))
 }
 
 fn append_transcript_parts<'a>(
     transcript: &mut TranscriptRows,
     message: &CanonicalMessage,
-    parts: impl IntoIterator<Item = &'a CanonicalPart>,
+    parts: impl IntoIterator<Item = (&'a CanonicalPart, Option<String>)>,
     timestamp_ms: Option<i64>,
     call_timestamp_ms: impl Fn(&str) -> Option<i64>,
 ) {
     let tool_date = |id: &str| call_timestamp_ms(id).or(timestamp_ms);
     let mut text_parts = PendingText::default();
     let mut images = Vec::new();
-    for part in parts {
+    for (part, owned_text) in parts {
         match &part.payload {
             ContentPart::Reasoning { text, .. } | ContentPart::ReasoningSummary { text }
                 if message.role == MessageRole::Assistant =>
             {
-                transcript.append_reasoning(message.id, text, timestamp_ms);
+                transcript.append_reasoning(
+                    message.id,
+                    owned_text.map_or_else(|| Cow::Borrowed(text.as_str()), Cow::Owned),
+                    timestamp_ms,
+                );
             }
             ContentPart::Image { image } => images.push(image.clone()),
-            ContentPart::Text { text } if !text.trim_start().is_empty() => {
-                text_parts.push(text.as_str());
+            ContentPart::Text { text } => {
+                if let Some(text) = owned_text {
+                    text_parts.push(Cow::Owned(text));
+                } else if !text.trim_start().is_empty() {
+                    text_parts.push(Cow::Borrowed(text));
+                }
             }
             ContentPart::ToolCall { call } => {
                 flush_transcript_text(transcript, message, &mut text_parts, timestamp_ms);
@@ -283,26 +299,12 @@ fn append_hosted_tool_activity(
 }
 
 fn append_citation_metadata(transcript: &mut TranscriptRows, citation: &Citation) {
-    let tool_name = match citation {
-        Citation::Url { .. } => "web_search",
-        Citation::File { .. } => "file_search",
+    let kind = match citation {
+        Citation::Url { .. } => HostedSearch::Web,
+        Citation::File { .. } => HostedSearch::File,
         _ => return,
     };
-    let Some(tool) = transcript.tool_cards_mut().rev().find(|tool| {
-        tool.name == tool_name
-            && tool
-                .metadata
-                .get("provider_hosted")
-                .and_then(Value::as_bool)
-                == Some(true)
-    }) else {
-        return;
-    };
-    let Some(citations) = tool
-        .metadata
-        .get_mut("citations")
-        .and_then(Value::as_array_mut)
-    else {
+    let Some(citations) = transcript.hosted_citations_mut(kind) else {
         return;
     };
     if let Ok(citation) = serde_json::to_value(citation) {
@@ -315,12 +317,12 @@ fn append_citation_metadata(transcript: &mut TranscriptRows, citation: &Citation
 /// segments within the same message.
 #[derive(Default)]
 struct PendingText<'a> {
-    last: Option<&'a str>,
-    earlier: Vec<&'a str>,
+    last: Option<Cow<'a, str>>,
+    earlier: Vec<Cow<'a, str>>,
 }
 
 impl<'a> PendingText<'a> {
-    fn push(&mut self, text: &'a str) {
+    fn push(&mut self, text: Cow<'a, str>) {
         if let Some(previous) = self.last.replace(text) {
             self.earlier.push(previous);
         }
@@ -329,7 +331,7 @@ impl<'a> PendingText<'a> {
     fn take_joined(&mut self) -> Option<String> {
         let last = self.last.take()?;
         if self.earlier.is_empty() {
-            return Some(last.to_owned());
+            return Some(last.into_owned());
         }
         self.earlier.push(last);
         let text = self.earlier.join("\n");
@@ -430,13 +432,15 @@ fn apply_transcript_tool_result(
     let terminal = metadata
         .get("tool_terminal")
         .and_then(|value| serde::Deserialize::deserialize(value).ok());
-    if let Some(tool) = transcript.tool_mut(call_id) {
-        tool.terminal = terminal;
-        tool.status = status;
-        tool.result = Some(result_text);
-        tool.metadata = metadata;
-        return;
-    }
+    let metadata = match transcript.replace_tool_metadata(call_id, metadata) {
+        Ok(tool) => {
+            tool.terminal = terminal;
+            tool.status = status;
+            tool.result = Some(result_text);
+            return;
+        }
+        Err(metadata) => metadata,
+    };
 
     transcript.push(tool_row(
         AppTranscriptTool {

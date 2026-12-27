@@ -36,6 +36,48 @@ fn truncate_utf8_preserves_character_boundaries() {
 }
 
 #[test]
+fn normalized_output_and_error_keep_exact_notices_and_compact_capacity() {
+    let output = format!("first {} last", "a".repeat(400_000));
+    let error = format!("first {} last", "🦀a".repeat(80_000));
+    let mut result = ToolResult::error("tool".into(), error.clone());
+    result.output = output.clone();
+    result.metadata = json!({"fixture":"retain"});
+    let result = BoundTools::truncate_result(result);
+
+    fn check(text: &str, original: &str, kind: &str, omitted: usize, head: usize, tail: usize) {
+        assert_eq!(
+            text,
+            format!(
+                "{}\n[tool {kind} truncated: omitted {omitted} of {} bytes]\n{}",
+                &original[..head],
+                original.len(),
+                &original[original.len() - tail..],
+            )
+        );
+        assert!(text.len() <= DEFAULT_MAX_OUTPUT_BYTES);
+    }
+    check(&result.output, &output, "output", 200_068, 99_971, 99_972);
+    let shortened_error = result.error.as_ref().unwrap();
+    check(shortened_error, &error, "error", 200_069, 99_971, 99_971);
+    assert_eq!(result.output.len(), result.output.capacity());
+    assert_eq!(shortened_error.len(), shortened_error.capacity());
+    assert_eq!(
+        result.metadata,
+        json!({
+            "fixture":"retain",
+            "output_truncated":true,"output_original_bytes":output.len(),
+            "error_truncated":true,"error_original_bytes":error.len(),
+            "max_output_bytes":DEFAULT_MAX_OUTPUT_BYTES,
+        })
+    );
+    let exact = serde_json::to_vec(&result).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&BoundTools::truncate_result(result)).unwrap(),
+        exact
+    );
+}
+
+#[test]
 fn interactive_ask_keeps_local_tool_visible_but_hides_provider_hosted_tool() {
     let local = ToolSpec::new(
         "shell",

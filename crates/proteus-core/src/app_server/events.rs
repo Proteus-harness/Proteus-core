@@ -11,10 +11,13 @@ use super::{
 };
 
 mod binding_refresh;
+mod frame;
 mod session;
 use crate::{core::QueuedMessagesSnapshot, domain::SessionId};
+pub(super) use frame::SequencedEvent;
 use session::SessionView;
-pub(super) use session::{RuntimeEventSink, SequencedEvent, TranscriptParts};
+pub(in crate::app_server) use session::SnapshotCapture;
+pub(super) use session::{RuntimeEventSink, TranscriptParts};
 
 #[derive(Clone)]
 pub(super) enum AppEventPublisher {
@@ -65,40 +68,58 @@ impl AppSubscription {
         self.resync = true;
     }
 
+    // Both transports advance from the same sampled sequence, after the
+    // initial pending frame. Only the wire path can borrow completed rows.
+    pub(in crate::app_server) fn take_resync_capture(
+        &mut self,
+    ) -> anyhow::Result<Option<SnapshotCapture>> {
+        if self.initial || !self.resync {
+            return Ok(None);
+        }
+        let captured = self.publisher.capture_snapshot()?;
+        self.seq = captured.seq;
+        self.resync = false;
+        Ok(Some(captured))
+    }
+
     #[cfg(test)]
     pub(crate) async fn recv(&mut self) -> anyhow::Result<AppServerEvent> {
         self.recv_shared().await.map(Arc::unwrap_or_clone)
     }
 
     pub(crate) async fn recv_shared(&mut self) -> anyhow::Result<Arc<AppServerEvent>> {
+        self.recv_published().await.map(|published| published.event)
+    }
+
+    pub(in crate::app_server) async fn recv_published(&mut self) -> anyhow::Result<SequencedEvent> {
         if self.initial {
             self.initial = false;
-            return Ok(self.pending_event());
+            return Ok(SequencedEvent::unsequenced(self.pending_event()));
         }
         loop {
-            if self.resync {
-                let snapshot = self.publisher.session_snapshot()?;
-                self.seq = snapshot.seq;
-                self.resync = false;
-                return Ok(Arc::new(AppServerEvent::SessionSnapshot {
-                    snapshot: Box::new(snapshot),
-                }));
+            if let Some(captured) = self.take_resync_capture()? {
+                let snapshot = captured.into_snapshot();
+                return Ok(SequencedEvent::unsequenced(Arc::new(
+                    AppServerEvent::SessionSnapshot {
+                        snapshot: Box::new(snapshot),
+                    },
+                )));
             }
             tokio::select! {
                 biased;
                 changed = self.pending.changed() => {
                     changed?;
-                    return Ok(self.pending_event());
+                    return Ok(SequencedEvent::unsequenced(self.pending_event()));
                 }
                 event = self.events.recv() => match event {
                     Ok(event) if event.seq > self.seq || matches!(&*event.event, AppServerEvent::Shutdown) => {
                         self.seq = event.seq;
-                        return Ok(event.event);
+                        return Ok(event);
                     }
                     Ok(_) => {}, // Already included in the snapshot.
                     Err(broadcast::error::RecvError::Lagged(count)) => {
                         self.resync = true;
-                        return Ok(Arc::new(AppServerEvent::EventStreamLagged { count }));
+                        return Ok(SequencedEvent::unsequenced(Arc::new(AppServerEvent::EventStreamLagged { count })));
                     }
                     Err(error) => return Err(error.into()),
                 }
@@ -170,15 +191,14 @@ impl AppEventPublisher {
 
     /// Observe published events without the session snapshot or raw-event clone.
     pub(super) fn subscribe_events(&self) -> broadcast::Receiver<SequencedEvent> {
-        self.session().sequenced.subscribe()
-    }
-
-    /// Register at the same publication boundary as a raw subscriber, but
-    /// receive shared events without creating the raw broadcast ring.
-    pub(super) fn subscribe_ordered_events(&self) -> broadcast::Receiver<SequencedEvent> {
+        // Register at the same publication boundary as a raw subscriber.
         let session = self.session();
         let _publication = session.raw_events.lock().expect("raw event channel lock");
         session.sequenced.subscribe()
+    }
+
+    pub(super) fn subscribe_ordered_events(&self) -> broadcast::Receiver<SequencedEvent> {
+        self.subscribe_events()
     }
 
     pub(super) fn subscribe_session(&self) -> AppSubscription {
@@ -242,7 +262,7 @@ impl AppEventPublisher {
             .lock()
             .expect("pending projection lock");
         if let Some(queued) = self.queue_update(&mut pending) {
-            self.publish_pending(&mut pending, queued);
+            self.publish_pending(&mut pending, Some(queued));
         }
         pending
     }
@@ -354,10 +374,6 @@ impl AppEventPublisher {
         if changed || queued.is_some() {
             // A request-only update carries the same queue revision. Do not
             // resample steering after publishing the sequenced event.
-            let queued = queued.unwrap_or_else(|| {
-                let last = Arc::clone(&self.session().updates.borrow());
-                Self::published_pending(&last).queued_user_messages.clone()
-            });
             self.publish_pending(&mut pending, queued);
         }
         // The new prefix and its first event already share one sequenced
@@ -378,24 +394,19 @@ impl AppEventPublisher {
             return Ok(0);
         };
         let mut raw = session.raw_events.lock().expect("raw event channel lock");
+        let share = || session.sequenced.receiver_count() > 1;
         let Some(sender) = raw.as_ref().filter(|sender| sender.receiver_count() != 0) else {
             *raw = None;
             return session
                 .sequenced
-                .send(SequencedEvent {
-                    seq,
-                    event: Arc::new(event),
-                })
+                .send(SequencedEvent::new(seq, Arc::new(event), share))
                 .map_err(|error| broadcast::error::SendError(Arc::unwrap_or_clone(error.0.event)));
         };
 
         let event = Arc::new(event);
         let count = session
             .sequenced
-            .send(SequencedEvent {
-                seq,
-                event: Arc::clone(&event),
-            })
+            .send(SequencedEvent::new(seq, Arc::clone(&event), share))
             .unwrap_or(0);
         match sender.send(Arc::unwrap_or_clone(event)) {
             Ok(raw_count) => Ok(count + raw_count),
@@ -424,17 +435,55 @@ impl AppEventPublisher {
         Some(queued)
     }
 
-    fn publish_pending(&self, pending: &mut Pending, queued: Vec<AppQueuedUserMessage>) {
+    fn publish_pending(&self, pending: &mut Pending, queued: Option<Vec<AppQueuedUserMessage>>) {
         pending.snapshot.seq = pending
             .snapshot
             .seq
             .checked_add(1)
             .expect("pending sequence");
+        let updates = &self.session().updates;
         // Coalesce intermediate revisions in the watch and share each
         // immutable payload across subscribers instead of copying on receive.
-        self.session()
-            .updates
-            .send_replace(pending.shared_event(queued));
+        if let Some(queued) = queued {
+            updates.send_replace(pending.shared_event(queued));
+            return;
+        }
+
+        let mut next = pending.shared_event(Vec::new());
+        if updates.send_if_modified(|previous| {
+            // Request-only updates keep the same queue revision. Move the
+            // text only if no reader needs that immutable old snapshot.
+            let Some(previous_queue) = Self::writable_pending_queue(previous) else {
+                return false;
+            };
+            std::mem::swap(
+                previous_queue,
+                Self::writable_pending_queue(&mut next).expect("private pending snapshot"),
+            );
+            std::mem::swap(previous, &mut next);
+            true
+        }) {
+            // The old request payload in next drops outside the watch lock.
+            return;
+        }
+        // The pending mutex still serializes publishers. Copy a retained
+        // queue outside the watch lock before releasing the next revision.
+        let previous = Arc::clone(&updates.borrow());
+        *Self::writable_pending_queue(&mut next).expect("private pending snapshot") =
+            Self::published_pending(&previous)
+                .queued_user_messages
+                .clone();
+        drop(previous);
+        updates.send_replace(next);
+    }
+
+    fn writable_pending_queue(
+        event: &mut Arc<AppServerEvent>,
+    ) -> Option<&mut Vec<AppQueuedUserMessage>> {
+        let AppServerEvent::PendingRequestsUpdated { snapshot } = Arc::get_mut(event)? else {
+            unreachable!("the pending watch only publishes pending snapshots")
+        };
+        Some(&mut snapshot.queued_user_messages)
     }
 }
 

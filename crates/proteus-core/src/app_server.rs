@@ -88,8 +88,8 @@ use proteus_contracts::app_protocol::AppTranscriptPage;
 // Borrow the existing event envelope in both client serializers.
 #[derive(serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum WireEvent<'a> {
-    Event { event: &'a AppServerEvent },
+enum WireEvent<'a, E = AppServerEvent> {
+    Event { event: &'a E },
 }
 
 // Some(Null) is a valid command payload, distinct from an acknowledgement.

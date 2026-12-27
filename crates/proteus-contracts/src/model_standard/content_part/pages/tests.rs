@@ -291,8 +291,8 @@ fn corruption_is_detected_but_memo_equality_and_bindings_never_read_the_file() {
     let plain = spill(&pages, text(8192));
     let plain_digest = assert_digest(&plain);
     {
-        let mut slot = pages.file.lock().unwrap();
-        let file = slot.as_mut().unwrap();
+        let slot = pages.file.lock().unwrap();
+        let mut file = slot.as_deref().unwrap();
         // Change just one valid byte in the output, and truncate the next record.
         file.seek(SeekFrom::Start(1024)).unwrap();
         file.write_all(b"z").unwrap();
@@ -324,7 +324,7 @@ fn failed_append_leaves_hot_data_usable() {
     let pages = HistoryPages::default();
     // Inject a read-only handle without changing process-wide temp settings.
     let temp = tempfile::NamedTempFile::new().unwrap();
-    *pages.file.lock().unwrap() = Some(File::open(temp.path()).unwrap());
+    *pages.file.lock().unwrap() = Some(Arc::new(File::open(temp.path()).unwrap()));
     let mut rows = [text(HOT_BYTES + 1)];
     let before = assert_digest(&rows[0]);
     assert!(pages.evict(&mut rows).is_err());
@@ -405,4 +405,63 @@ fn checkpoint_rows_derive_facts_from_the_verified_body_and_detach_on_edit() {
     assert!(saved.can_share_for_redaction());
     assert!(saved.parts.is_cold());
     assert_eq!(serde_json::to_vec(&saved).unwrap(), bytes);
+}
+
+#[cfg(unix)]
+#[test]
+fn occupied_append_cursor_does_not_delay_verified_page_reads() {
+    use std::{sync::mpsc, time::Duration};
+
+    let pages = HistoryPages::default();
+    let raw = spill(&pages, text(32_768));
+    let json = spill(
+        &pages,
+        CanonicalMessage::new(
+            MessageRole::Tool,
+            vec![ContentPart::ToolResult {
+                result: ToolResult::ok("structured".into(), "π\n🦀".repeat(4096))
+                    .with_metadata(json!({"nested":["keep"]})),
+            }],
+        ),
+    );
+    let expected = [
+        serde_json::to_vec(&raw).unwrap(),
+        serde_json::to_vec(&json).unwrap(),
+    ];
+
+    let write_guard = pages.file.lock().unwrap();
+    let mut cursor = write_guard.as_ref().unwrap().try_clone().unwrap();
+    cursor.seek(SeekFrom::Start(7)).unwrap();
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel();
+        for (i, row) in [&raw, &json].into_iter().enumerate() {
+            let tx = tx.clone();
+            scope.spawn(move || tx.send((i, serde_json::to_vec(row).unwrap())).unwrap());
+        }
+        let first = rx.recv_timeout(Duration::from_secs(2));
+        let second = rx.recv_timeout(Duration::from_secs(2));
+        // Release before asserting so a regression cannot strand scoped threads.
+        drop(write_guard);
+        for (index, encoded) in [first.unwrap(), second.unwrap()] {
+            assert_eq!(encoded, expected[index]);
+        }
+    });
+    assert_eq!(cursor.stream_position().unwrap(), 7);
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..8 {
+                let later = spill(&pages, text(6144));
+                assert_eq!(later.display_text().len(), 6144);
+            }
+        });
+        for _ in 0..16 {
+            assert_eq!(serde_json::to_vec(&raw).unwrap(), expected[0]);
+            assert_eq!(serde_json::to_vec(&json).unwrap(), expected[1]);
+        }
+    });
+    drop(pages);
+    assert_eq!(serde_json::to_vec(&raw).unwrap(), expected[0]);
+    assert_eq!(serde_json::to_vec(&json).unwrap(), expected[1]);
+    assert!(raw.parts.is_cold() && json.parts.is_cold());
 }

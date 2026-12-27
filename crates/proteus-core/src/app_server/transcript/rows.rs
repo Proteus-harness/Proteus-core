@@ -1,4 +1,6 @@
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
+
+use serde_json::Value;
 
 use super::{AppTranscriptMessage, AppTranscriptTool};
 
@@ -12,11 +14,38 @@ pub(super) struct TranscriptRows {
     latest_tools: HashMap<String, usize>,
     // Ordered positions of every card, including duplicate call IDs.
     tool_positions: Vec<usize>,
+    // Citations bind to the latest hosted card of the corresponding kind,
+    // even when that card cannot accept a citation.
+    latest_hosted_search: [Option<usize>; 2],
     // A late thought goes before the first answer. Once a reasoning row
     // exists, all later thoughts append there and need no answer position.
     message_rows: HashMap<crate::domain::MessageId, usize>,
     // Only nonzero when the whole staged append is certified text-only.
     text_append_ceiling: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HostedSearch {
+    Web,
+    File,
+}
+
+impl HostedSearch {
+    fn of_tool(tool: &AppTranscriptTool) -> Option<Self> {
+        Self::of_name(&tool.name).filter(|_| Self::marked(&tool.metadata))
+    }
+
+    fn of_name(name: &str) -> Option<Self> {
+        match name {
+            "web_search" => Some(Self::Web),
+            "file_search" => Some(Self::File),
+            _ => None,
+        }
+    }
+
+    fn marked(metadata: &Value) -> bool {
+        metadata.get("provider_hosted").and_then(Value::as_bool) == Some(true)
+    }
 }
 
 #[cfg(test)]
@@ -58,7 +87,11 @@ impl TranscriptRows {
             self.message_rows.insert(id, self.rows.len());
         }
         if let Some(tool) = &row.tool {
-            self.tool_positions.push(self.rows.len());
+            let index = self.rows.len();
+            if let Some(kind) = HostedSearch::of_tool(tool) {
+                self.latest_hosted_search[kind as usize] = Some(index);
+            }
+            self.tool_positions.push(index);
             self.latest_tools
                 .insert(tool.call_id.clone(), self.rows.len());
         }
@@ -113,17 +146,19 @@ impl TranscriptRows {
         } else {
             self.message_rows.clear();
         }
+        self.latest_hosted_search = [None; 2];
         self.text_append_ceiling = 0;
     }
 
     /// Journal part de-duplication happens before this method. Multiple readable
     /// parts of one canonical item share one separate display row.
-    pub(super) fn append_reasoning(
+    pub(super) fn append_reasoning<'a>(
         &mut self,
         message_id: crate::domain::MessageId,
-        text: &str,
+        text: impl Into<Cow<'a, str>>,
         timestamp_ms: Option<i64>,
     ) {
+        let text = text.into();
         if text.trim_start().is_empty() {
             return;
         }
@@ -142,7 +177,7 @@ impl TranscriptRows {
                 let _ = row.text.try_reserve(text.len() + 1);
             }
             row.text.push('\n');
-            row.text.push_str(text);
+            row.text.push_str(&text);
             return;
         }
         let index = current.unwrap_or(self.rows.len());
@@ -154,7 +189,7 @@ impl TranscriptRows {
             .map_or(timestamp_ms, |answer| answer.timestamp_ms);
         let row = AppTranscriptMessage {
             message_id: Some(message_id),
-            ..super::message_row("reasoning", text.to_owned(), timestamp_ms)
+            ..super::message_row("reasoning", text.into_owned(), timestamp_ms)
         };
         if index == self.rows.len() {
             self.push(row);
@@ -167,6 +202,11 @@ impl TranscriptRows {
     // The inserted thought takes the first answer's exact position. Only
     // later message slots move; no second insert or map growth is needed.
     fn shift_inserted_suffix(&mut self, start: usize) {
+        for position in self.latest_hosted_search.iter_mut().flatten() {
+            if *position >= start {
+                *position += 1;
+            }
+        }
         let first = self.tool_positions.partition_point(|&index| index < start);
         let tool_suffix = &mut self.tool_positions[first..];
         let shift_from = |first: usize| {
@@ -218,15 +258,70 @@ impl TranscriptRows {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn tool_cards_mut(
         &mut self,
     ) -> impl DoubleEndedIterator<Item = &mut AppTranscriptTool> {
         tool_cards(&mut self.rows, &self.tool_positions)
     }
 
+    // Use replace_tool_metadata for a result, because that may change which
+    // card a later citation should target.
     pub(super) fn tool_mut(&mut self, call_id: &str) -> Option<&mut AppTranscriptTool> {
         let index = *self.latest_tools.get(call_id)?;
         self.rows[index].tool.as_mut()
+    }
+
+    pub(super) fn hosted_citations_mut(&mut self, kind: HostedSearch) -> Option<&mut Vec<Value>> {
+        let index = self.latest_hosted_search[kind as usize]?;
+        self.rows[index]
+            .tool
+            .as_mut()?
+            .metadata
+            .get_mut("citations")?
+            .as_array_mut()
+    }
+
+    pub(super) fn replace_tool_metadata(
+        &mut self,
+        call_id: &str,
+        metadata: Value,
+    ) -> Result<&mut AppTranscriptTool, Value> {
+        let Some(&index) = self.latest_tools.get(call_id) else {
+            return Err(metadata);
+        };
+        let tool = self.rows[index].tool.as_mut().expect("indexed tool card");
+        let changed = HostedSearch::of_name(&tool.name).and_then(|kind| {
+            let hosted = HostedSearch::marked(&metadata);
+            (hosted != HostedSearch::marked(&tool.metadata)).then_some((kind, hosted))
+        });
+        tool.metadata = metadata;
+        if let Some((kind, hosted)) = changed {
+            let latest = &mut self.latest_hosted_search[kind as usize];
+            if hosted {
+                if latest.is_none_or(|previous| previous < index) {
+                    *latest = Some(index);
+                }
+            } else if *latest == Some(index) {
+                // The newest eligible card lost its marker. No later card
+                // could qualify, so search only its older tool-card prefix.
+                let older = self
+                    .tool_positions
+                    .partition_point(|&position| position < index);
+                *latest = self.tool_positions[..older]
+                    .iter()
+                    .copied()
+                    .rev()
+                    .find(|&position| {
+                        let tool = self.rows[position]
+                            .tool
+                            .as_ref()
+                            .expect("indexed tool card");
+                        HostedSearch::of_tool(tool) == Some(kind)
+                    });
+            }
+        }
+        Ok(self.rows[index].tool.as_mut().expect("indexed tool card"))
     }
 }
 

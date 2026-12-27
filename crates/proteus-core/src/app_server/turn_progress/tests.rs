@@ -26,13 +26,17 @@ fn apply(progress: &mut TurnProgress, event: Event) {
     progress.apply(&envelope(root_thread_id(), event));
 }
 
-fn delta_for(message_id: u128, text: &str) -> Event {
+fn delta_at(message_id: u128, offset: usize, text: &str) -> Event {
     Event::AssistantTextDelta {
-        offset: 0,
+        offset,
         message_id: uuid::Uuid::from_u128(message_id),
         phase: None,
         text: text.to_owned(),
     }
+}
+
+fn delta_for(message_id: u128, text: &str) -> Event {
+    delta_at(message_id, 0, text)
 }
 
 fn delta(text: &str) -> Event {
@@ -190,10 +194,97 @@ fn session_binding_updates_only_the_exact_existing_child_row() {
 }
 
 #[test]
+fn root_child_cards_follow_reasoning_insert_and_remove_and_turn_reset() {
+    let mut progress = TurnProgress::default();
+    let root = root_thread_id();
+    let child = child_thread_id();
+    let sibling = new_thread_id();
+    let start = || Event::TurnStarted {
+        session_id: new_session_id(),
+        thread_id: root,
+        turn_id: new_turn_id(),
+    };
+    apply(&mut progress, start());
+    apply(&mut progress, delta_for(42, "answer before child cards"));
+    let spawn = |thread| Event::SubagentStarted {
+        role: "inline".into(),
+        description: None,
+        child_thread_id: thread,
+    };
+    let tool_request = || Event::ToolCallRequested {
+        parent_call_id: None,
+        call: ToolCall::new("same", "read_file", json!({})),
+    };
+    let finish = |output: &str| Event::ToolFinished {
+        result: ToolResult::ok("same".to_owned(), output),
+    };
+    for thread in [child, sibling, child] {
+        apply(&mut progress, spawn(thread));
+        progress.apply(&envelope(thread, tool_request()));
+    }
+    let reasoning = |text: &str| Event::AssistantReasoningMessageCompleted {
+        message_id: uuid::Uuid::from_u128(42),
+        text: text.to_owned(),
+    };
+    apply(&mut progress, reasoning("late reasoning"));
+    assert_eq!(progress.snapshot()[0].role, "reasoning");
+    let session_id = new_session_id();
+    apply(
+        &mut progress,
+        Event::SubagentSessionBound {
+            child_thread_id: child,
+            session_id,
+            session_dir: "/sessions/sparse-child".into(),
+        },
+    );
+    progress.apply(&envelope(child, finish("latest child only")));
+    apply(&mut progress, reasoning(""));
+    let rows = progress.snapshot();
+    assert_eq!(rows.len(), 4);
+    for (position, result, expected_session) in [
+        (1, None, Some(session_id)),
+        (2, None, None),
+        (3, Some("latest child only"), Some(session_id)),
+    ] {
+        let card = rows[position].subagent.as_ref().unwrap();
+        assert_eq!(card.tools[0].result.as_deref(), result);
+        assert_eq!(
+            card.session.as_ref().map(|bound| bound.session_id),
+            expected_session
+        );
+    }
+    progress.apply(&envelope(sibling, finish("still follows the shifted row")));
+    let rows = progress.take_completed_rows();
+    assert_eq!(
+        rows[2].subagent.as_ref().unwrap().tools[0]
+            .result
+            .as_deref(),
+        Some("still follows the shifted row")
+    );
+    apply(&mut progress, start());
+    apply(&mut progress, tool_request());
+    progress.apply(&envelope(child, finish("old child")));
+    assert_eq!(progress.snapshot()[0].tool.as_ref().unwrap().result, None);
+    apply(&mut progress, finish("root"));
+    assert_eq!(
+        progress.snapshot()[0]
+            .tool
+            .as_ref()
+            .unwrap()
+            .result
+            .as_deref(),
+        Some("root")
+    );
+}
+
+#[test]
 fn accumulates_text_segments_around_tool_calls() {
     let mut progress = TurnProgress::default();
     apply(&mut progress, delta("Сначала "));
-    apply(&mut progress, delta("посмотрю файл."));
+    apply(
+        &mut progress,
+        delta_at(1, "Сначала ".len(), "посмотрю файл."),
+    );
     apply(
         &mut progress,
         Event::ToolCallRequested {
@@ -837,7 +928,7 @@ fn creation_dates_do_not_follow_text_deltas_completion_or_tool_finish() {
     let mut progress = TurnProgress::default();
     let events = [
         delta("first"),
-        delta(" second"),
+        delta_at(1, "first".len(), " second"),
         Event::AssistantMessageCompleted {
             message_id: uuid::Uuid::from_u128(1),
             phase: None,
@@ -906,6 +997,7 @@ fn terminal_button_is_bound_before_tool_result_and_survives_final_metadata() {
 
 #[path = "tests/reasoning.rs"]
 mod reasoning;
+mod usage;
 
 #[test]
 fn live_history_routes_same_tool_call_id_to_its_owning_thread() {
@@ -1087,8 +1179,8 @@ fn single_late_stream_clears_without_changing_other_row_flags() {
             },
         );
     }
-    for id in 2_001..=2_064 {
-        apply(&mut progress, delta_for(1, "+"));
+    for (suffix, id) in (2_001..=2_064).enumerate() {
+        apply(&mut progress, delta_at(1, "done".len() + suffix, "+"));
         assert!(progress.messages[0].streaming);
         apply(&mut progress, delta_for(id, "latest"));
         assert!(!progress.messages[0].streaming);
@@ -1103,11 +1195,113 @@ fn single_late_stream_clears_without_changing_other_row_flags() {
         );
     }
     // Two existing-row deltas can legitimately overlap until a new segment.
-    apply(&mut progress, delta_for(1, "+"));
-    apply(&mut progress, delta_for(2, "+"));
+    apply(&mut progress, delta_at(1, "done".len() + 64, "+"));
+    apply(&mut progress, delta_at(2, "done".len(), "+"));
     assert!(progress.messages[0].streaming && progress.messages[1].streaming);
     apply(&mut progress, delta_for(2_065, "next"));
     assert!(progress.messages[0..2].iter().all(|row| !row.streaming));
     assert!(progress.messages.last().unwrap().streaming);
     assert_eq!(progress.messages[0].text, format!("done{}", "+".repeat(65)));
+}
+
+#[test]
+fn answer_delta_uses_byte_offsets_without_reopening_on_replay() {
+    use crate::model_standard::MessagePhase;
+
+    let mut progress = TurnProgress::default();
+    let message_id = uuid::Uuid::from_u128(1);
+    let text = |offset, text: &str, phase| Event::AssistantTextDelta {
+        message_id,
+        offset,
+        phase,
+        text: text.into(),
+    };
+    apply(
+        &mut progress,
+        text(0, "Я🦀", Some(MessagePhase::Commentary)),
+    );
+    for ignored in [
+        delta_at(2, 1, "missing prefix"),
+        text(0, "Я🦀", Some(MessagePhase::FinalAnswer)),
+        text(1, "not at a UTF-8 boundary", None),
+        text(2, "conflicting overlap", None),
+        text(7, "past the end", None),
+    ] {
+        apply(&mut progress, ignored);
+    }
+    assert_eq!(progress.messages.len(), 1);
+    assert_eq!(progress.messages[0].text, "Я🦀");
+    assert_eq!(progress.messages[0].phase, Some(MessagePhase::Commentary));
+    assert!(progress.messages[0].streaming);
+
+    apply(&mut progress, text("Я".len(), "🦀 дальше", None));
+    assert_eq!(progress.messages[0].text, "Я🦀 дальше");
+
+    apply(
+        &mut progress,
+        Event::AssistantMessageCompleted {
+            message_id,
+            phase: Some(MessagePhase::FinalAnswer),
+            text: "Готово".into(),
+        },
+    );
+    apply(
+        &mut progress,
+        text(0, "Готово", Some(MessagePhase::Commentary)),
+    );
+    assert_eq!(progress.messages[0].text, "Готово");
+    assert_eq!(progress.messages[0].phase, Some(MessagePhase::FinalAnswer));
+    assert!(!progress.messages[0].streaming);
+}
+
+#[test]
+fn larger_completion_replaces_partial_answer_and_reasoning_in_place() {
+    let mut progress = TurnProgress::default();
+    let id = uuid::Uuid::from_u128(1);
+    let partial = "🦀".repeat(64 * 1024);
+    let final_text = format!("\t{} — replacement\n", "Ω".repeat(512 * 1024));
+    apply(&mut progress, delta_for(1, &partial));
+    apply(
+        &mut progress,
+        Event::AssistantReasoningTextDelta {
+            message_id: id,
+            offset: 0,
+            text: partial,
+        },
+    );
+    let initial = progress.messages.iter().map(|row| row.text.capacity());
+    assert!(initial.into_iter().all(|cap| cap < final_text.len()));
+    apply(
+        &mut progress,
+        Event::AssistantReasoningMessageCompleted {
+            message_id: id,
+            text: final_text.clone(),
+        },
+    );
+    apply(
+        &mut progress,
+        Event::AssistantMessageCompleted {
+            message_id: id,
+            phase: Some(crate::model_standard::MessagePhase::FinalAnswer),
+            text: final_text.clone(),
+        },
+    );
+    assert_eq!(progress.messages.len(), 2);
+    let [thought, answer] = progress.messages.as_slice() else {
+        unreachable!()
+    };
+    assert_eq!(
+        (thought.role.as_str(), answer.role.as_str()),
+        ("reasoning", "assistant")
+    );
+    assert_eq!(
+        answer.phase,
+        Some(crate::model_standard::MessagePhase::FinalAnswer)
+    );
+    for row in [thought, answer] {
+        assert_eq!(row.message_id, Some(id));
+        assert!(!row.streaming);
+        assert_eq!(row.text, final_text);
+        assert_eq!(row.text.capacity(), final_text.len());
+    }
 }

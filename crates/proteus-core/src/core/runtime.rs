@@ -575,10 +575,7 @@ impl SessionState {
         let mut history = self.history.lock().await;
         let mut model_context = self.model_context.lock().await;
         let mut history_turn = self.history_turn.lock().await;
-        history::refresh_committed_history(
-            Arc::make_mut(&mut *history),
-            state.conversation.messages,
-        )?;
+        history::refresh_committed_history(&mut history, state.conversation.messages)?;
         let retired_context = std::mem::replace(&mut *model_context, context);
         *history_turn = state.last_history_turn;
         self.history_revision

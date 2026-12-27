@@ -1,4 +1,6 @@
-use crate::model_standard::is_sensitive_history_key as is_sensitive_key;
+use std::borrow::Cow;
+
+use crate::model_standard::{CanonicalMessage, is_sensitive_history_key as is_sensitive_key};
 use serde_json::Value;
 
 const REDACTED: &str = "[REDACTED]";
@@ -13,23 +15,28 @@ pub fn redact_sensitive_values(value: &mut Value) -> bool {
     redact_at_path(value, &mut Vec::new())
 }
 
-pub fn redacted_history(
-    messages: &[crate::model_standard::CanonicalMessage],
-) -> anyhow::Result<Vec<crate::model_standard::CanonicalMessage>> {
+/// A row projected at its journal path, borrowing the immutable value only
+/// when the normal redaction classifier allows it.
+pub fn redacted_history_row(
+    message: &CanonicalMessage,
+) -> anyhow::Result<Cow<'_, CanonicalMessage>> {
+    // Preserve the immutable page (including its identity) when serialization
+    // cannot hide a value. Unknown payloads still take the full serde path.
+    if message.can_share_for_redaction() {
+        return Ok(Cow::Borrowed(message));
+    }
+    // This row still occupies messages[] in the journal document.
+    let mut row = serde_json::to_value(message)?;
+    let mut path = Vec::with_capacity(8);
+    path.extend([PathSegment::Key("messages"), PathSegment::ArrayItem]);
+    redact_at_path(&mut row, &mut path);
+    Ok(Cow::Owned(serde_json::from_value(row)?))
+}
+
+pub fn redacted_history(messages: &[CanonicalMessage]) -> anyhow::Result<Vec<CanonicalMessage>> {
     let mut redacted = Vec::with_capacity(messages.len());
     for message in messages {
-        // Preserve the immutable page (including its identity) when serialization
-        // cannot hide a value. Unknown payloads still take the full serde path.
-        if message.can_share_for_redaction() {
-            redacted.push(message.clone());
-            continue;
-        }
-        // This row still occupies messages[] in the journal document.
-        let mut row = serde_json::to_value(message)?;
-        let mut path = Vec::with_capacity(8);
-        path.extend([PathSegment::Key("messages"), PathSegment::ArrayItem]);
-        redact_at_path(&mut row, &mut path);
-        redacted.push(serde_json::from_value(row)?);
+        redacted.push(redacted_history_row(message)?.into_owned());
     }
     Ok(redacted)
 }
@@ -147,6 +154,15 @@ mod tests {
                 CanonicalMessage::new(MessageRole::Tool, vec![ContentPart::ToolResult { result }]);
             let mut expected = json!({"messages":[&row]});
             redact_sensitive_values(&mut expected);
+            let projected = redacted_history_row(&row).unwrap();
+            assert_eq!(
+                matches!(projected, Cow::Borrowed(value) if std::ptr::eq(value, &row)),
+                clean
+            );
+            assert_eq!(
+                serde_json::to_value(projected).unwrap(),
+                expected["messages"][0]
+            );
             let rows = redacted_history(std::slice::from_ref(&row)).unwrap();
             assert_eq!(serde_json::to_value(&rows).unwrap(), expected["messages"]);
             assert_eq!(rows[0].parts.as_ptr() == row.parts.as_ptr(), clean);

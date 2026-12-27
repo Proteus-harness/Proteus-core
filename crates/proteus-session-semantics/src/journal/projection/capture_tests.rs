@@ -25,14 +25,19 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_tools(&["first", "second"])
+    }
+
+    fn with_tools(ids: &[&str]) -> Self {
         let mut fixture = Self {
             state: JournalValidationState::default(),
             session: new_session_id(),
             execution: new_execution_id(),
             thread: new_thread_id(),
             turn: new_turn_id(),
-            bindings: ["first", "second"]
-                .into_iter()
+            bindings: ids
+                .iter()
+                .copied()
                 .map(|id| WorkflowToolResultBinding::new(ToolCall::new(id, "probe", json!({}))))
                 .collect(),
         };
@@ -132,6 +137,33 @@ impl Fixture {
             tool_results: vec![],
         }));
     }
+}
+
+#[test]
+fn single_tool_checkpoint_replays_the_same_reserved_result_after_reload() {
+    let mut fixture = Fixture::with_tools(&["only"]);
+    let checkpoint = serde_json::to_vec(&fixture.state).unwrap();
+    let mut restored: JournalValidationState = serde_json::from_slice(&checkpoint).unwrap();
+    let binding = fixture.bindings[0].clone();
+    let result = ToolResult::ok(binding.call_id.clone(), "persisted fixture result");
+    let record = fixture.completion(result.clone(), false);
+    let persisted = serde_json::to_vec(&record).unwrap();
+    let replay: JournalRecord = serde_json::from_slice(&persisted).unwrap();
+    restored.apply(&replay).unwrap();
+    fixture.state.apply(&record).unwrap();
+
+    assert_eq!(restored.history(), fixture.state.history());
+    assert_eq!(restored.history().last(), Some(&binding.message(result)));
+    assert_eq!(
+        restored.history_revision(),
+        fixture.state.history_revision()
+    );
+    assert_eq!(
+        restored.explicit_history_prefix_len(),
+        fixture.state.explicit_history_prefix_len()
+    );
+    let duplicate = fixture.record(record.entry);
+    assert!(restored.apply(&duplicate).is_err());
 }
 
 #[test]

@@ -1,6 +1,60 @@
 use super::*;
 
 #[tokio::test]
+async fn snapshot_without_readers_advances_the_baseline_for_later_subscribers() {
+    let publisher = AppEventPublisher::new(4, crate::domain::new_session_id(), None);
+    let text = "typed note 🦀".repeat(16_384);
+    let _ = publisher.send(AppServerEvent::UserMessageSubmitted {
+        text: text.clone(),
+        images: Vec::new(),
+    });
+    drop(publisher.subscribe());
+    let prior = publisher.lock_view().seq;
+    publisher.publish_snapshot().unwrap();
+    assert_eq!(publisher.lock_view().seq, prior + 1);
+    assert!(publisher.session().raw_events.lock().unwrap().is_none());
+
+    let mut late = publisher.subscribe_session();
+    assert!(matches!(
+        late.recv().await.unwrap(),
+        AppServerEvent::PendingRequestsUpdated { .. }
+    ));
+    let AppServerEvent::SessionSnapshot { snapshot } = late.recv().await.unwrap() else {
+        panic!("expected current baseline");
+    };
+    assert_eq!(snapshot.seq, prior + 1);
+    assert_eq!(snapshot.transcript.last().unwrap().text, text);
+
+    let mut raw = publisher.subscribe();
+    let mut ordered = publisher.subscribe_events();
+    publisher.publish_snapshot().unwrap();
+    let AppServerEvent::SessionSnapshot { snapshot: direct } = raw.try_recv().unwrap() else {
+        panic!("expected the published snapshot for the raw observer");
+    };
+    let shared = ordered.try_recv().unwrap();
+    assert_eq!(shared.seq, prior + 2);
+    assert_eq!(
+        serde_json::to_vec(&AppServerEvent::SessionSnapshot { snapshot: direct }).unwrap(),
+        serde_json::to_vec(&*shared.event).unwrap()
+    );
+}
+
+#[test]
+fn unobserved_snapshot_still_reports_failed_history_without_advancing() {
+    let publisher = AppEventPublisher::new(4, crate::domain::new_session_id(), None);
+    let prior = {
+        let mut view = publisher.lock_view();
+        view.history = Err(Arc::new("archive read failed".to_owned()));
+        view.seq
+    };
+    assert_eq!(
+        publisher.publish_snapshot().unwrap_err().to_string(),
+        "archive read failed"
+    );
+    assert_eq!(publisher.lock_view().seq, prior);
+}
+
+#[tokio::test]
 async fn pending_queue_refresh_reaches_new_and_existing_subscribers() {
     let (queue, receiver) = watch::channel(QueuedMessagesSnapshot::default());
     let publisher = AppEventPublisher::new(4, crate::domain::new_session_id(), Some(receiver));
@@ -434,4 +488,58 @@ async fn reconnect_snapshot_replaces_live_progress_with_committed_transcript_onc
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn request_only_revisions_move_unpinned_queue_text_and_preserve_held_snapshots() {
+    let (queue, receiver) = watch::channel(QueuedMessagesSnapshot::default());
+    let publisher = AppEventPublisher::new(4, crate::domain::new_session_id(), Some(receiver));
+    let mut observer = publisher.subscribe_pending();
+    let id = crate::domain::new_message_id();
+    queue.send_replace(QueuedMessagesSnapshot {
+        revision: 1,
+        queued: 0,
+        rows: vec![(
+            id,
+            Arc::new(
+                "сохранённый черновик 🦀
+"
+                .repeat(4_096),
+            ),
+            2,
+        )],
+    });
+    drop(publisher.current_pending());
+    let ptr = {
+        let old = observer.borrow_and_update();
+        AppEventPublisher::published_pending(&old).queued_user_messages[0]
+            .text
+            .as_ptr()
+    };
+    let request = |id: &str| AppServerEvent::UserInputRequested {
+        request: Box::new(crate::contracts::UserInputRequest::new(
+            id,
+            "/workspace".into(),
+            Vec::new(),
+        )),
+    };
+    let _ = publisher.send(request("tool-a"));
+    let held = {
+        let event = observer.borrow_and_update();
+        let update = AppEventPublisher::published_pending(&event);
+        assert_eq!(update.seq, 2);
+        assert_eq!(update.queued_user_messages[0].text.as_ptr(), ptr);
+        Arc::clone(&event)
+    };
+    let held_bytes = serde_json::to_vec(&*held).unwrap();
+    let _ = publisher.send(request("tool-b"));
+    let event = observer.borrow_and_update();
+    let current = AppEventPublisher::published_pending(&event);
+    assert_eq!(current.seq, 3);
+    assert_eq!(current.user_inputs.len(), 2);
+    assert_eq!(
+        current.queued_user_messages,
+        AppEventPublisher::published_pending(&held).queued_user_messages
+    );
+    assert_eq!(serde_json::to_vec(&*held).unwrap(), held_bytes);
 }

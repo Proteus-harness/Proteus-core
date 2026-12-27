@@ -349,3 +349,73 @@ fn late_reasoning_in_a_wide_turn_preserves_duplicate_and_sparse_tool_positions()
     assert_eq!(duplicate_cards.next_back().unwrap().status, "done");
     assert!(duplicate_cards.next().is_none());
 }
+
+#[test]
+fn hosted_citations_follow_late_reasoning_reset_and_exact_metadata_marker() {
+    let mut rows = TranscriptRows::default();
+    let answer = CanonicalMessage::text(MessageRole::Assistant, "answer");
+    append_transcript_message(&mut rows, &answer);
+    append_hosted_tool_activity(&mut rows, &hosted("old"), None);
+    for index in 0..2048 {
+        rows.push(requested_tool_row(
+            &ToolCall::new(format!("other-{index}"), "read", json!({})),
+            None,
+            None,
+        ));
+    }
+    let promoted = "new";
+    rows.push(requested_tool_row(
+        &ToolCall::new(promoted, "web_search", json!({})),
+        None,
+        None,
+    ));
+    let complete = |rows: &mut TranscriptRows, id: &str, marker| {
+        let result = ToolResult::ok(id.into(), "").with_metadata(json!({
+            "provider_hosted": marker,
+            "citations": [],
+        }));
+        append_transcript_tool_result(rows, &result, None);
+    };
+    let n = |rows: &TranscriptRows, id: &str| {
+        rows.rows
+            .iter()
+            .filter_map(|row| row.tool.as_ref())
+            .find(|tool| tool.call_id == id)
+            .unwrap()
+            .metadata["citations"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+
+    // Late reasoning shifts both hosted and ordinary cards. A string or
+    // false must not qualify in place of the boolean true.
+    rows.append_reasoning(answer.id, "late reasoning", None);
+    complete(&mut rows, promoted, json!("true"));
+    cite(&mut rows);
+    assert_eq!(n(&rows, "old"), 1);
+    assert_eq!(n(&rows, promoted), 0);
+    complete(&mut rows, promoted, json!(true));
+    cite(&mut rows);
+    assert_eq!(n(&rows, promoted), 1);
+    complete(&mut rows, "old", json!(true));
+    cite(&mut rows);
+    assert_eq!(n(&rows, "old"), 0);
+    assert_eq!(n(&rows, promoted), 2);
+    complete(&mut rows, promoted, json!(false));
+    cite(&mut rows);
+    assert_eq!(n(&rows, "old"), 1);
+    assert_eq!(n(&rows, promoted), 0);
+
+    rows.clear();
+    rows.push(requested_tool_row(
+        &ToolCall::new("unhosted", "web_search", json!({})),
+        None,
+        None,
+    ));
+    cite(&mut rows);
+    assert!(rows.rows[0].tool.as_ref().unwrap().metadata.is_null());
+    append_hosted_tool_activity(&mut rows, &hosted("after reset"), None);
+    cite(&mut rows);
+    assert_eq!(n(&rows, "after reset"), 1);
+}

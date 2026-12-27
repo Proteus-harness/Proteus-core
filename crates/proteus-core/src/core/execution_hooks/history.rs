@@ -324,7 +324,7 @@ impl RuntimeHookChain {
         rows: &[CanonicalMessage],
     ) -> Result<Option<HistorySelection>> {
         let cancel = &self.scope.cancellation;
-        let response = hook.select_history(query.clone(), cancel).await?;
+        let response = hook.select_history_borrowed(&query, cancel).await?;
         if !matches!(&response, Some(s) if s.revision == query.revision && s.hidden.is_empty()) {
             return Ok(response);
         }
@@ -333,25 +333,7 @@ impl RuntimeHookChain {
         let mut start = 0;
         while start < rows.len() {
             ensure!(!cancel.is_cancelled(), "history indexing canceled");
-            let mut end = start;
-            let mut budget = 4 * 1024 * 1024;
-            for row in rows[start..].iter().take(256) {
-                if end > start
-                    && row
-                        .parts
-                        .stored_plain_body_bytes()
-                        .is_some_and(|n| n >= budget)
-                {
-                    break;
-                }
-                let len = crate::json_size::encoded_len(row, budget).unwrap_or(usize::MAX);
-                if len >= budget {
-                    end += usize::from(start == end);
-                    break;
-                }
-                end += 1;
-                budget -= len + 1;
-            }
+            let end = prime_page_end(rows, start);
             let page = HistoryIndexPage {
                 cwd: query.cwd.clone(),
                 attribution: query.attribution,
@@ -388,5 +370,66 @@ impl RuntimeHookChain {
         );
         bound.check(rows)?;
         Ok(Some(bound))
+    }
+}
+
+fn prime_page_end(rows: &[CanonicalMessage], start: usize) -> usize {
+    let mut end = start;
+    let mut budget = 4 * 1024 * 1024;
+    for row in rows[start..].iter().take(256) {
+        // The certified UTF-8 body alone is too large for the remaining
+        // budget. This proves the same split even for the first row; the
+        // RPC still serializes/validates that singleton when sending it.
+        let len = if row
+            .parts
+            .stored_plain_body_bytes()
+            .is_some_and(|n| n >= budget)
+        {
+            usize::MAX
+        } else {
+            crate::json_size::encoded_len(row, budget).unwrap_or(usize::MAX)
+        };
+        if len >= budget {
+            end += usize::from(start == end);
+            break;
+        }
+        end += 1;
+        budget -= len + 1;
+    }
+    end
+}
+
+#[cfg(test)]
+mod prime_page_tests {
+    use super::*;
+
+    #[test]
+    fn prime_planner_separates_oversize_cold_singletons_and_keeps_row_count_limit() {
+        use crate::model_standard::{ContentPart, HistoryPages};
+
+        let mut rows: Vec<_> = (0..258)
+            .map(|_| CanonicalMessage::text(MessageRole::User, "small"))
+            .collect();
+        rows.push(CanonicalMessage::text(
+            MessageRole::Assistant,
+            "x".repeat(4 * 1024 * 1024),
+        ));
+        rows.push(CanonicalMessage::new(
+            MessageRole::Tool,
+            vec![ContentPart::ToolResult {
+                result: crate::domain::ToolResult::ok("read".into(), "\t".repeat(3 * 1024 * 1024)),
+            }],
+        ));
+        rows.push(CanonicalMessage::text(MessageRole::User, "tail"));
+        HistoryPages::default().evict(&mut rows).unwrap();
+        assert!(rows[258].parts.is_cold() && rows[259].parts.is_cold());
+        assert_eq!(prime_page_end(&rows, 0), 256);
+        assert_eq!(prime_page_end(&rows, 256), 258);
+        assert_eq!(prime_page_end(&rows, 258), 259);
+        // Raw bytes are below the limit; JSON escaping still requires the
+        // exact serializer and puts the second cold body on its own page.
+        assert_eq!(prime_page_end(&rows, 259), 260);
+        assert_eq!(prime_page_end(&rows, 260), 261);
+        assert!(rows[258].parts.is_cold() && rows[259].parts.is_cold());
     }
 }

@@ -138,6 +138,33 @@ impl AsyncHostRequestDispatcher for ContextDispatcher {
     }
 }
 
+/// Relay the context builder's owned chunks without allocating a second body.
+pub(super) fn encode_context_bundle(
+    mut bundle: ContextBundle,
+    method: &str,
+) -> Result<serde_json::Value, ProcessModuleRpcError> {
+    // Preserve the straightforward serializer for empty/small replies.
+    let mut bytes = 0usize;
+    if !bundle.chunks.iter().any(|chunk| {
+        bytes = bytes.saturating_add(chunk.content.len());
+        bytes >= 8 * 1024
+    }) {
+        return encode(bundle, method);
+    }
+    let chunks = std::mem::take(&mut bundle.chunks);
+    let mut value = encode(&bundle, method)?;
+    if let Some(slot) = value
+        .get_mut("chunks")
+        .filter(|slot| slot.as_array().is_some_and(Vec::is_empty))
+    {
+        *slot = encode_context_chunks(chunks, method)?;
+        return Ok(value);
+    }
+    // The canonical type owns the wire shape, even if the layout changes.
+    bundle.chunks = chunks;
+    encode(bundle, method)
+}
+
 fn encode_context_chunks(
     chunks: Vec<ContextChunk>,
     method: &str,
@@ -202,6 +229,58 @@ mod chunk_relay_tests {
         assert_eq!(kept, 3);
     }
 
+    #[test]
+    fn workflow_context_preserves_exact_bundle_bytes_and_moves_large_chunks() {
+        for bytes in [0, 8_191, 8_192, 8_193, 64 * 1024] {
+            let bundle = ContextBundle::new(vec![
+                ContextChunk::new("repo", "x".repeat(bytes))
+                    .with_render_mode(ContextRenderMode::Verbatim)
+                    .with_score(0.5)
+                    .with_metadata(serde_json::json!({"z": [1, -0.0], "a": true})),
+                ContextChunk::new("file", "")
+                    .with_path(std::path::PathBuf::from("lib/код"))
+                    .with_score(f32::NAN),
+            ])
+            .with_summary("loaded \u{2028} context".into())
+            .with_token_estimate(45);
+            let expected = encode(&bundle, "workflow context fixture").unwrap();
+            let ptr = bundle.chunks[0].content.as_ptr();
+            let reply = encode_context_bundle(bundle, "workflow context fixture").unwrap();
+            assert_eq!(
+                serde_json::to_vec(&reply).unwrap(),
+                serde_json::to_vec(&expected).unwrap()
+            );
+            if bytes >= 8_192 {
+                assert_eq!(
+                    reply["chunks"][0]["content"].as_str().unwrap().as_ptr(),
+                    ptr
+                );
+            } else if bytes != 0 {
+                assert_ne!(
+                    reply["chunks"][0]["content"].as_str().unwrap().as_ptr(),
+                    ptr
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn workflow_context_moves_several_medium_chunks_in_order() {
+        let bundle = ContextBundle::new(vec![
+            ContextChunk::new("first", "b".repeat(4_096)),
+            ContextChunk::new("second", "a".repeat(4_096)),
+        ]);
+        let pointers = bundle
+            .chunks
+            .iter()
+            .map(|part| part.content.as_ptr())
+            .collect::<Vec<_>>();
+        let reply = encode_context_bundle(bundle, "workflow context fixture").unwrap();
+        for (row, ptr) in reply["chunks"].as_array().unwrap().iter().zip(pointers) {
+            assert_eq!(row["content"].as_str().unwrap().as_ptr(), ptr);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn chunk_relay_keeps_path_serialization_errors() {
@@ -213,6 +292,15 @@ mod chunk_relay_tests {
         ];
         let expected = encode(&chunks, "context fixture").unwrap_err();
         let observed = encode_context_chunks(chunks, "context fixture").unwrap_err();
+        assert_eq!(format!("{expected:?}"), format!("{observed:?}"));
+
+        let bundle = ContextBundle::new(vec![
+            ContextChunk::new("valid", "a".repeat(8_192)),
+            ContextChunk::new("bad path", "body")
+                .with_path(std::ffi::OsString::from_vec(vec![0xff]).into()),
+        ]);
+        let expected = encode(&bundle, "workflow context fixture").unwrap_err();
+        let observed = encode_context_bundle(bundle, "workflow context fixture").unwrap_err();
         assert_eq!(format!("{expected:?}"), format!("{observed:?}"));
     }
 }

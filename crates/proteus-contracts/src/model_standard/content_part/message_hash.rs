@@ -219,6 +219,60 @@ pub(super) fn hash_json(value: &(impl serde::Serialize + ?Sized)) -> Result<[u8;
         .expect("SHA256 digest length"))
 }
 
+/// The compact encoding of a decoded array, keeping only one owned part at
+/// a time. Parse all parts and trailing input even if re-encoding fails.
+pub(super) fn hash_roundtrip_parts(bytes: &[u8]) -> std::io::Result<[u8; 32]> {
+    use serde::{
+        Deserializer as _, Serializer as _,
+        de::{SeqAccess, Visitor},
+        ser::SerializeSeq,
+    };
+
+    struct Parts<'a, S: SerializeSeq> {
+        output: &'a mut S,
+        encoding_error: &'a mut Option<S::Error>,
+    }
+
+    impl<'de, S: SerializeSeq> Visitor<'de> for Parts<'_, S> {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a sequence")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut input: A) -> Result<(), A::Error> {
+            while let Some(part) = input.next_element::<super::CanonicalPart>()? {
+                if self.encoding_error.is_none() {
+                    *self.encoding_error = self.output.serialize_element(&part).err();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut writer = HashWriter::new();
+    let mut serializer = serde_json::Serializer::new(&mut writer);
+    let mut output = serializer
+        .serialize_seq(None)
+        .map_err(std::io::Error::other)?;
+    let mut encoding_error = None;
+    let mut input = serde_json::Deserializer::from_slice(bytes);
+    input.deserialize_seq(Parts {
+        output: &mut output,
+        encoding_error: &mut encoding_error,
+    })?;
+    input.end()?;
+    if let Some(error) = encoding_error {
+        return Err(std::io::Error::other(error));
+    }
+    output.end().map_err(std::io::Error::other)?;
+    Ok(writer
+        .finish()
+        .as_ref()
+        .try_into()
+        .expect("SHA256 digest length"))
+}
+
 const HASH_BUFFER_BYTES: usize = 1024;
 
 struct HashWriter {
@@ -277,6 +331,49 @@ impl std::io::Write for HashWriter {
 mod tests {
     use super::*;
     use crate::model_standard::MessageRole;
+
+    #[test]
+    fn streamed_roundtrip_has_the_same_digest_and_full_input_errors() {
+        use super::super::{CanonicalPart, ContentPart, MessageRole};
+        use std::io;
+        let check = |bytes: &[u8]| {
+            let whole = || -> io::Result<[u8; 32]> {
+                let parts: Vec<CanonicalPart> = serde_json::from_slice(bytes)?;
+                hash_json(&parts).map_err(io::Error::other)
+            };
+            let error = |error: io::Error| (error.kind(), error.to_string());
+            assert_eq!(
+                hash_roundtrip_parts(bytes).map_err(error),
+                whole().map_err(error)
+            );
+        };
+        check(b"[]");
+        check(b"{}");
+        check(b"[");
+        check(b"[null]");
+        let row = CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![
+                ContentPart::Text {
+                    text: "line\n\0🦀".repeat(4096),
+                },
+                ContentPart::Opaque {
+                    format: "fixture".into(),
+                    data: serde_json::json!({"z": [-0.0, u64::MAX], "a": "έ\t"}),
+                },
+            ],
+        );
+        let encoded = serde_json::to_vec(&row.parts).unwrap();
+        check(&encoded);
+        check(&encoded[..encoded.len() - 1]);
+        let mut with_trailing = encoded.clone();
+        with_trailing.extend_from_slice(b" []");
+        check(&with_trailing);
+        let mut with_bad_part = encoded;
+        with_bad_part.pop();
+        with_bad_part.extend_from_slice(b",null]");
+        check(&with_bad_part);
+    }
 
     #[test]
     fn immutable_memo_checks_envelope_and_detaches_before_mutation() {

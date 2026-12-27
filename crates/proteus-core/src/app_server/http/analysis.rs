@@ -4,7 +4,7 @@ use std::{collections::HashMap, path::PathBuf};
 use anyhow::{Result, anyhow};
 use proteus_contracts::{
     app_protocol::analysis::*,
-    domain::{ExecutionId, TurnId},
+    domain::{ExchangeId, ExecutionId, TurnId},
     model_standard::CanonicalModelRequest,
 };
 
@@ -38,6 +38,8 @@ pub(super) async fn read(state: &HttpAppState, query: Option<&str>) -> Result<Ap
     project_from_store(move || read_store(storage, session_dir, opened), requested).await
 }
 
+mod response_parts;
+
 fn parse(query: Option<&str>) -> Result<(PathBuf, Option<TurnId>)> {
     let session_dir = canonicalize_session_dir_path(required_session_query(query)?)?;
     let requested = addressed_param(query, "turn_id", |value| Ok(value.parse::<TurnId>()?))?;
@@ -57,39 +59,6 @@ async fn project_from_store(
     .await?
 }
 
-#[derive(Default)]
-struct SelectedRecords {
-    records: Vec<Option<JournalRecord>>,
-    last_tool_results: HashMap<Option<ExecutionId>, HashMap<String, usize>>,
-}
-
-impl SelectedRecords {
-    fn push(&mut self, record: JournalRecord) {
-        if let JournalEntry::ToolEffectRecorded(tool) | JournalEntry::ToolResultRecorded(tool) =
-            &record.entry
-        {
-            let last = self
-                .last_tool_results
-                .entry(record.execution_id)
-                .or_default();
-            let next = self.records.len();
-            // Analysis exposes only the last result for a call. Release any
-            // superseded raw output before the rest of the journal is decoded.
-            if let Some(previous) = last.get_mut(&tool.result.call_id) {
-                self.records[*previous] = None;
-                *previous = next;
-            } else {
-                last.insert(tool.result.call_id.clone(), next);
-            }
-        }
-        self.records.push(Some(record));
-    }
-
-    fn into_records(self) -> impl Iterator<Item = JournalRecord> {
-        self.records.into_iter().flatten()
-    }
-}
-
 fn project(
     session_id: proteus_contracts::domain::SessionId,
     requested: Option<TurnId>,
@@ -97,14 +66,15 @@ fn project(
 ) -> Result<AppSessionAnalysis> {
     let mut selected_id = requested;
     let mut revision = 0;
-    let mut selected_records = SelectedRecords::default();
+    let mut details = TurnDetails::default();
     let mut turns: Vec<AppAnalysisTurn> = Vec::new();
     // Journal validation guarantees one opening and at most one settlement per turn.
     // Only unsettled turns need an index; a requested turn may already have settled.
     let mut unsettled_indices = HashMap::new();
     let mut missing_requested = requested;
     // The scan validates physical EOF before any result is published.
-    // Keep only detail records for the requested or latest opened turn.
+    // Assemble only the requested or latest opened turn. Never publish a
+    // partial result if a later record fails physical journal validation.
     scan(&mut |mut record| {
         revision = record.session_seq;
         let Some(turn_id) = record.turn_id else {
@@ -113,24 +83,10 @@ fn project(
         if requested.is_none() && matches!(record.entry, JournalEntry::TurnOpened(_)) {
             selected_id = Some(turn_id);
             // A previous provisional latest turn can be arbitrarily large.
-            selected_records = SelectedRecords::default();
+            details = TurnDetails::default();
         }
         let selected = Some(turn_id) == selected_id;
         match &mut record.entry {
-            // Already validated; analysis never renders these context payloads
-            // or history mutations without a visible compaction report.
-            JournalEntry::ContextRequestRecorded(_) | JournalEntry::ContextResponseRecorded(_) => {
-                return;
-            }
-            JournalEntry::HistoryMutated(history) => {
-                if !selected || history.compaction.is_none() {
-                    return;
-                }
-                // The detail step consumes only the report and revision. Release
-                // the validated checkpoint's model history and bindings now.
-                history.messages = Vec::new();
-                history.tool_results = Vec::new();
-            }
             JournalEntry::TurnOpened(opened) => {
                 unsettled_indices.insert(turn_id, turns.len());
                 if missing_requested == Some(turn_id) {
@@ -159,16 +115,14 @@ fn project(
             _ => {}
         }
         if selected {
-            selected_records.push(record);
+            details.push(record, turn_id);
         }
     })?;
     if missing_requested.is_some() {
         return Err(anyhow!("requested turn does not belong to this session"));
     }
     drop(unsettled_indices);
-    let selected = selected_id
-        .map(|id| turn_details(selected_records.into_records(), id))
-        .transpose()?;
+    let selected = selected_id.map(|_| details.finish()).transpose()?;
     Ok(AppSessionAnalysis {
         session_id,
         revision,
@@ -197,16 +151,23 @@ fn prompt_preview(text: &mut String, selected: bool) -> String {
     }
 }
 
-fn turn_details(
-    records: impl IntoIterator<Item = JournalRecord>,
-    turn_id: TurnId,
-) -> Result<AppTurnAnalysis> {
-    let mut detail = None;
-    let mut steps: Vec<AppAnalysisStep> = Vec::new();
-    // Validated journals cannot continue a model exchange after its terminal response.
-    let mut pending_models = HashMap::new();
-    let mut tools = HashMap::new();
-    for record in records {
+#[derive(Default)]
+struct TurnDetails {
+    detail: Option<AppTurnAnalysis>,
+    steps: Vec<AppAnalysisStep>,
+    // Validated journals cannot continue an exchange after its response.
+    pending_models: HashMap<ExchangeId, usize>,
+    tools: HashMap<Option<ExecutionId>, HashMap<String, usize>>,
+}
+
+impl TurnDetails {
+    fn push(&mut self, record: JournalRecord, turn_id: TurnId) {
+        let Self {
+            detail,
+            steps,
+            pending_models,
+            tools,
+        } = self;
         let new_step = |data| AppAnalysisStep {
             sequence: record.session_seq,
             execution_id: record.execution_id,
@@ -228,7 +189,7 @@ fn turn_details(
         match record.entry {
             JournalEntry::ContextRequestRecorded(_) | JournalEntry::ContextResponseRecorded(_) => {}
             JournalEntry::TurnOpened(opened) => {
-                detail = Some(AppTurnAnalysis {
+                *detail = Some(AppTurnAnalysis {
                     turn_id,
                     task: opened.task,
                     module_epoch: opened.module_epoch,
@@ -238,9 +199,7 @@ fn turn_details(
                     error: None,
                 });
             }
-            JournalEntry::HookInvoked(mut trace) => {
-                trace.input.event =
-                    materialize_context_diagnostics(trace.input.event, &mut trace.steps)?;
+            JournalEntry::HookInvoked(trace) => {
                 let mut step = new_step(AppAnalysisStepData::Hook {
                     trace: Box::new(trace),
                 });
@@ -284,14 +243,21 @@ fn turn_details(
                     let step = &mut steps[index];
                     step.finished_at_ms = Some(record.timestamp_ms);
                     if let AppAnalysisStepData::Model {
-                        response, failure, ..
+                        response,
+                        failure,
+                        messages,
+                        ..
                     } = &mut step.data
                     {
                         match model.outcome {
-                            ModelResponseOutcome::Response { response: value } => {
+                            ModelResponseOutcome::Response {
+                                response: mut value,
+                            } => {
+                                response_parts::share(messages, &mut value.messages);
                                 *response = Some(Box::new(value))
                             }
-                            ModelResponseOutcome::Error { failure: value } => {
+                            ModelResponseOutcome::Error { failure: mut value } => {
+                                response_parts::share(messages, &mut value.completed_messages);
                                 *failure = Some(value)
                             }
                         }
@@ -299,8 +265,9 @@ fn turn_details(
                 }
             }
             JournalEntry::ToolCallRecorded(mut tool) => {
-                let key = (record.execution_id, std::mem::take(&mut tool.call.id));
-                let index = *tools.entry(key).or_insert_with_key(|(_, call_id)| {
+                let calls = tools.entry(record.execution_id).or_default();
+                let call_id = std::mem::take(&mut tool.call.id);
+                let index = *calls.entry(call_id).or_insert_with_key(|call_id| {
                     // Only the initial step needs another owner for this ID.
                     tool.call.id = call_id.clone();
                     steps.push(new_step(AppAnalysisStepData::Tool {
@@ -329,16 +296,15 @@ fn turn_details(
                 }
             }
             JournalEntry::ToolEffectRecorded(tool) | JournalEntry::ToolResultRecorded(tool) => {
-                let mut recorded_result = tool.result;
-                let key = (
-                    record.execution_id,
-                    std::mem::take(&mut recorded_result.call_id),
-                );
-                if let Some(&index) = tools.get(&key) {
+                if let Some(&index) = tools
+                    .get(&record.execution_id)
+                    .and_then(|calls| calls.get(&tool.result.call_id))
+                {
                     steps[index].finished_at_ms = Some(record.timestamp_ms);
                     if let AppAnalysisStepData::Tool { result, .. } = &mut steps[index].data {
-                        recorded_result.call_id = key.1;
-                        *result = Some(recorded_result);
+                        // The last result owns the card. Drop an earlier raw
+                        // effect as soon as the transformed result arrives.
+                        *result = Some(tool.result);
                     }
                 }
             }
@@ -353,7 +319,7 @@ fn turn_details(
                 }
             }
             JournalEntry::TurnSettled(settled) => {
-                if let Some(detail) = &mut detail {
+                if let Some(detail) = detail {
                     detail.output = settled.output;
                     detail.error = settled.error;
                 }
@@ -361,19 +327,33 @@ fn turn_details(
             JournalEntry::SubagentSessionBoundRecorded(_) => {}
         }
     }
-    let mut detail = detail.ok_or_else(|| anyhow!("turn has no recorded admission"))?;
-    detail.steps = steps;
-    Ok(detail)
+
+    fn finish(mut self) -> Result<AppTurnAnalysis> {
+        let mut detail = self
+            .detail
+            .ok_or_else(|| anyhow!("turn has no recorded admission"))?;
+        // Diagnostics can expand to a complete context for each hook step.
+        // Don't materialize them for provisional turns discarded by the scan.
+        for step in &mut self.steps {
+            if let AppAnalysisStepData::Hook { trace } = &mut step.data {
+                materialize_context_diagnostics(&mut trace.input.event, &mut trace.steps)?;
+            }
+        }
+        detail.steps = self.steps;
+        Ok(detail)
+    }
 }
 
 fn materialize_context_diagnostics(
-    mut event: crate::contracts::HookEvent,
+    event: &mut crate::contracts::HookEvent,
     steps: &mut [crate::contracts::HookStep],
-) -> Result<crate::contracts::HookEvent> {
-    use crate::contracts::{HookEvent, HookResponse, HookStepOutcome, apply_hook_response_owned};
+) -> Result<()> {
+    use crate::contracts::{
+        HookEvent, HookResponse, HookStepOutcome, HookTurnStatus, apply_hook_response_owned,
+    };
 
-    let HookEvent::BeforeContext { output, .. } = &event else {
-        return Ok(event);
+    let HookEvent::BeforeContext { output, .. } = &*event else {
+        return Ok(());
     };
     if !steps.iter().any(|step| {
         matches!(
@@ -383,12 +363,22 @@ fn materialize_context_diagnostics(
             }
         )
     }) {
-        return Ok(event);
+        return Ok(());
     }
 
     // Accepted BeforeContext responses compose only the output. Keep its
     // original value, not a second copy of all input messages and controls.
     let original = output.clone();
+    // The placeholder is private to this projection, which is discarded on
+    // failure. Move the recorded event out without copying its input history.
+    let mut current = std::mem::replace(
+        event,
+        HookEvent::TurnSettled {
+            status: HookTurnStatus::Success,
+            output: None,
+            error: None,
+        },
+    );
     let mut accepted = steps.iter_mut().filter_map(|step| match &mut step.outcome {
         HookStepOutcome::Accepted { response } => Some(response),
         _ => None,
@@ -397,9 +387,9 @@ fn materialize_context_diagnostics(
         .next_back()
         .expect("an accepted context diagnostic was found");
     for response in accepted {
-        event = apply_hook_response_owned(event, response)?;
+        current = apply_hook_response_owned(current, response)?;
         if matches!(response, HookResponse::ContextPreparationDiagnostics { .. }) {
-            let HookEvent::BeforeContext { output, .. } = &event else {
+            let HookEvent::BeforeContext { output, .. } = &current else {
                 unreachable!("validated diagnostics belong to context preparation");
             };
             *response = HookResponse::ContextPreparation {
@@ -407,16 +397,19 @@ fn materialize_context_diagnostics(
             };
         }
     }
-    event = apply_hook_response_owned(event, last)?;
-    let HookEvent::BeforeContext { output, .. } = &mut event else {
+    current = apply_hook_response_owned(current, last)?;
+    let HookEvent::BeforeContext { output, .. } = &mut current else {
         unreachable!("validated diagnostics belong to context preparation");
     };
     let composed = std::mem::replace(output, original);
     if matches!(last, HookResponse::ContextPreparationDiagnostics { .. }) {
         *last = HookResponse::ContextPreparation { output: composed };
     }
-    Ok(event)
+    *event = current;
+    Ok(())
 }
 
+#[cfg(test)]
+mod project_tests;
 #[cfg(test)]
 mod tests;

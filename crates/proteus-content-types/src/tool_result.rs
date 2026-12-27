@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 mod trailing_string_tests;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ToolResult {
@@ -20,6 +20,31 @@ pub struct ToolResult {
     pub content: Vec<ToolContent>,
     pub error: Option<String>,
     pub metadata: serde_json::Value,
+}
+
+impl PartialEq for ToolResult {
+    fn eq(&self, other: &Self) -> bool {
+        fn same_value<T: Eq>(left: &T, right: &T) -> bool {
+            std::ptr::eq(left, right) || left == right
+        }
+
+        let Self {
+            call_id,
+            ok,
+            output,
+            content,
+            error,
+            metadata,
+        } = self;
+        // A borrowed comparison of an unchanged captured result should not
+        // reread large identical strings. Nested content still uses PartialEq.
+        call_id == &other.call_id
+            && ok == &other.ok
+            && same_value(output, &other.output)
+            && content == &other.content
+            && same_value(error, &other.error)
+            && same_value(metadata, &other.metadata)
+    }
 }
 
 impl ToolResult {
@@ -271,6 +296,31 @@ pub enum ToolContent {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn result_equality_checks_every_field_of_detached_results() {
+        let result = ToolResult::ok("original".into(), "large result".repeat(4096))
+            .with_metadata(json!({"version":1,"values":[2,3]}))
+            .with_content(vec![ToolContent::Text {
+                text: "extra".into(),
+            }]);
+        assert_eq!(&result, &result);
+        let edits: [fn(&mut ToolResult); 6] = [
+            |next| next.call_id.push('x'),
+            |next| next.ok = false,
+            |next| next.output.push('!'),
+            |next| next.content.push(ToolContent::Json { value: json!(2) }),
+            |next| next.error = Some("edited".into()),
+            |next| next.metadata["version"] = json!(2),
+        ];
+        for edit in edits {
+            let mut detached = result.clone();
+            assert_eq!(result, detached);
+            edit(&mut detached);
+            assert_ne!(result, detached);
+            assert_ne!(detached, result);
+        }
+    }
 
     #[test]
     fn full_output_preserves_mixed_structured_text_and_streamed_bytes() {

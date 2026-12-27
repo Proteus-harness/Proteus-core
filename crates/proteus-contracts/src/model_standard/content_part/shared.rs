@@ -217,9 +217,39 @@ impl PartialEq for MessageParts {
         {
             return a.reflexive;
         }
+        if Arc::ptr_eq(&self.0, &other.0)
+            && let Page::Resident(parts, _) = self.0.as_ref()
+        {
+            // Cloned prefixes share the resident allocation. Only skip
+            // byte comparisons for variants whose fields have total equality.
+            return parts.iter().all(same_resident_part);
+        }
         self.len() == other.len() && self.with_parts(|a| other.with_parts(|b| a == b))
     }
 }
+
+fn same_resident_part(part: &CanonicalPart) -> bool {
+    fn equal_to_itself(_: impl Eq) -> bool {
+        true
+    }
+    let CanonicalPart {
+        part_id,
+        provenance,
+        scope,
+        payload,
+    } = part;
+    let header = (part_id, provenance, scope);
+    match payload {
+        ContentPart::Text { text } | ContentPart::ReasoningSummary { text } => {
+            equal_to_itself((header, text))
+        }
+        ContentPart::Reasoning { text, signature } => equal_to_itself((header, text, signature)),
+        ContentPart::Opaque { format, data } => equal_to_itself((header, format, data)),
+        // Typed scores may contain NaN even when both references are identical.
+        _ => PartialEq::eq(part, part),
+    }
+}
+
 impl IntoIterator for MessageParts {
     type Item = CanonicalPart;
     type IntoIter = std::vec::IntoIter<CanonicalPart>;
@@ -252,6 +282,89 @@ impl Serialize for MessageParts {
 impl<'de> Deserialize<'de> for MessageParts {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Vec::deserialize(deserializer).map(Self::from)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shared_resident_equality_preserves_out_of_page_and_copy_on_write_edits() {
+    use super::{CanonicalMessage, MessageRole, PartScope};
+    use crate::domain::{
+        ContextChunk, FileSearchResult, HostedToolActivity, HostedToolStatus, ToolContent,
+        ToolResult,
+    };
+    use serde_json::json;
+
+    let rows = CanonicalMessage::new(
+        MessageRole::Assistant,
+        vec![
+            ContentPart::Text {
+                text: "some text".repeat(8192),
+            },
+            ContentPart::Reasoning {
+                text: "thinking".into(),
+                signature: Some("sign".into()),
+            },
+            ContentPart::ReasoningSummary {
+                text: "summary".into(),
+            },
+            ContentPart::ToolResult {
+                result: ToolResult::ok("read".into(), "body".repeat(1024))
+                    .with_metadata(json!({"float": -0.0}))
+                    .with_content(vec![ToolContent::Json {
+                        value: json!({"ratio":0.5}),
+                    }]),
+            },
+            ContentPart::Opaque {
+                format: "preview".into(),
+                data: json!({"unknown":[0,1,2]}),
+            },
+        ],
+    );
+    let mut copy = rows.clone();
+    assert_eq!(rows, copy);
+    assert!(Arc::ptr_eq(&rows.parts.0, &copy.parts.0));
+    copy.name = Some("new envelope".into());
+    assert_ne!(rows, copy);
+    copy.name = rows.name.clone();
+    copy.parts[0].scope = PartScope::Trace;
+    assert_eq!(rows.id, copy.id);
+    assert!(!Arc::ptr_eq(&rows.parts.0, &copy.parts.0));
+    assert_ne!(rows, copy);
+    let mut mixed = rows.clone();
+    mixed.parts.push(CanonicalPart::new(
+        super::PartProvenance::ContextBuilder,
+        PartScope::Conversation,
+        ContentPart::Context {
+            chunk: ContextChunk::new("fixture", "plain context").with_score(f32::NAN),
+        },
+    ));
+    assert!(Arc::ptr_eq(&mixed.parts.0, &mixed.clone().parts.0));
+    assert_ne!(mixed, mixed.clone());
+
+    for score in [0.25, -0.0, f64::INFINITY, f64::NAN] {
+        let mut nested = rows.clone();
+        nested.parts.push(CanonicalPart::new(
+            super::PartProvenance::Model,
+            PartScope::Conversation,
+            ContentPart::HostedToolActivity {
+                activity: HostedToolActivity::FileSearch {
+                    id: "search".into(),
+                    status: HostedToolStatus::Completed,
+                    queries: vec!["query".into()],
+                    results: vec![FileSearchResult::new(
+                        "file",
+                        None,
+                        Some(score),
+                        None,
+                        json!({}),
+                    )],
+                },
+            },
+        ));
+        let twin = nested.clone();
+        assert!(Arc::ptr_eq(&nested.parts.0, &twin.parts.0));
+        assert_eq!(nested == twin, !score.is_nan());
     }
 }
 

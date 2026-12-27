@@ -162,10 +162,30 @@ async fn read_line(reader: &mut (impl AsyncBufRead + Unpin), line: &mut Vec<u8>)
         if chunk.is_empty() {
             return Ok(!line.is_empty());
         }
-        let end = chunk.iter().position(|byte| *byte == b'\n');
+        let end = if !line.is_empty() && chunk.len() >= 1024 && !chunk.contains(&b'\n') {
+            None
+        } else {
+            chunk.iter().position(|byte| *byte == b'\n')
+        };
         let take = end.map_or(chunk.len(), |end| end + 1);
         if take > DEFAULT_MAX_FRAME_BYTES - line.len() {
             bail!("subagent stdout frame exceeded {DEFAULT_MAX_FRAME_BYTES} bytes");
+        }
+        let needed = line.len() + take;
+        if needed >= 128 * 1024 && needed > line.capacity() {
+            // Use an intermediate step in a large geometric band, and don't
+            // reserve beyond the frame ceiling. When its terminator is already
+            // visible, there is no benefit to reserving any trailing space.
+            let band = needed.next_power_of_two().min(DEFAULT_MAX_FRAME_BYTES);
+            let middle = band - band / 4;
+            let target = if end.is_some() {
+                needed
+            } else if needed <= middle {
+                middle
+            } else {
+                band
+            };
+            line.reserve_exact(target - line.len());
         }
         line.extend_from_slice(&chunk[..take]);
         reader.consume(take);
@@ -198,5 +218,60 @@ mod tests {
         assert_eq!(line, large.as_bytes());
         assert!(!read_line(&mut source, &mut line).await.unwrap());
         assert_eq!(line.capacity(), 0);
+    }
+}
+
+#[cfg(test)]
+mod large_line_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fragmented_large_stdout_keeps_bytes_bounds_and_next_frame() {
+        for width in [1023, 4096, 8192, 17_000] {
+            let mut raw = vec![b'a'; 4 * 1024 * 1024 + 17];
+            // A multibyte character may straddle a transport buffer boundary.
+            raw[width - 1..width + 3].copy_from_slice("🦀".as_bytes());
+            let first = raw.len();
+            raw.extend_from_slice(b"\nsecond\nthird");
+            let mut input = BufReader::with_capacity(width, raw.as_slice());
+            let mut line = Vec::new();
+            assert!(read_line(&mut input, &mut line).await.unwrap());
+            assert!(line == raw[..first + 1]);
+            assert!(line.capacity() <= 6 * 1024 * 1024);
+            assert!(read_line(&mut input, &mut line).await.unwrap());
+            assert_eq!(line, b"second\n");
+            assert!(read_line(&mut input, &mut line).await.unwrap());
+            assert_eq!(line, b"third");
+            assert!(!read_line(&mut input, &mut line).await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn limit_still_counts_newline_but_allowed_eof_is_a_complete_frame() {
+        for (data, newline, accepted) in [
+            (DEFAULT_MAX_FRAME_BYTES - 1, true, true),
+            (DEFAULT_MAX_FRAME_BYTES, true, false),
+            (DEFAULT_MAX_FRAME_BYTES, false, true),
+            (DEFAULT_MAX_FRAME_BYTES + 1, false, false),
+        ] {
+            let mut raw = vec![b'a'; data];
+            if newline {
+                raw.push(b'\n');
+            }
+            let mut input = BufReader::with_capacity(8192, raw.as_slice());
+            let mut line = Vec::new();
+            let result = read_line(&mut input, &mut line).await;
+            if accepted {
+                assert!(result.unwrap());
+                assert!(line == raw);
+                assert!(!read_line(&mut input, &mut line).await.unwrap());
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    format!("subagent stdout frame exceeded {DEFAULT_MAX_FRAME_BYTES} bytes")
+                );
+            }
+            assert!(line.capacity() <= DEFAULT_MAX_FRAME_BYTES);
+        }
     }
 }

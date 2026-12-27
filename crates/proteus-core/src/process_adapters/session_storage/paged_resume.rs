@@ -14,7 +14,7 @@ use proteus_contracts::{
         SessionStorageResponse as Response, StorageResumeState, StorageWriterLease,
     },
     domain::MessageId,
-    model_standard::HistoryPages,
+    model_standard::{CanonicalMessage, HistoryPages},
     standard_process_authority::SESSION_STORAGE_PAGED_RESUME_FEATURE,
 };
 use serde::Deserialize;
@@ -24,6 +24,18 @@ use std::collections::HashSet;
 // v1 bounds, matching the history transport's aggregate byte and row limits.
 const MAX_BYTES: usize = 512 * 1024 * 1024;
 const MAX_ROWS: usize = 262_144;
+
+fn reserve_resume_tail(rows: &mut Vec<CanonicalMessage>, added: usize, total: usize) {
+    const NEXT_TURN_ROWS: usize = 32;
+    let capacity = rows.capacity();
+    let target = (total + NEXT_TURN_ROWS).min(MAX_ROWS);
+    // The receipt already bounds this splice. Do not allocate ahead unless
+    // appending this very page would grow the array, and never request more
+    // than its ordinary geometric growth. Leave modest room for the next turn.
+    if capacity >= 1024 && added > capacity - rows.len() && target < capacity.saturating_mul(2) {
+        rows.reserve_exact(target - rows.len());
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -199,6 +211,7 @@ impl<'a> Resume<'a> {
         let reply = match (self.candidate.take(), receipt.prefix, reply) {
             (Some(local), Some(_), Response::Resumed { mut state }) => {
                 let mut rows = local.into_messages();
+                reserve_resume_tail(&mut rows, state.conversation.messages.len(), receipt.total);
                 rows.append(&mut state.conversation.messages);
                 state.conversation.messages = rows;
                 Response::Resumed { state }
@@ -218,6 +231,11 @@ impl<'a> Resume<'a> {
                     state.conversation.revision == conversation.revision
                         && conversation.model_context.is_empty(),
                     "resume continuation changed revision or metadata"
+                );
+                reserve_resume_tail(
+                    &mut state.conversation.messages,
+                    conversation.messages.len(),
+                    receipt.total,
                 );
                 state.conversation.messages.extend(conversation.messages);
             }

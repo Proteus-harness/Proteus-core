@@ -1,6 +1,7 @@
 //! Immutable content pages with a source-bound header published last.
 use std::{
     borrow::{Borrow, Cow},
+    cell::Cell,
     collections::BTreeMap,
     sync::Arc,
 };
@@ -369,6 +370,54 @@ pub(super) fn header(store: &RemoteSessionStore) -> Option<Header> {
     CheckedHeader::read(store, HEAD).map(|checked| checked.0)
 }
 
+pub(super) fn latest_usage_header(
+    store: &RemoteSessionStore,
+    last_published: bool,
+    model: Option<(&str, &str)>,
+) -> Option<Header> {
+    let header = decode_latest_usage_header(read_value(store, HEAD)?, model).ok()?;
+    (matches(store, &header) && (last_published || header.source.display_is_current(store)))
+        .then_some(header)
+}
+
+fn decode_latest_usage_header(
+    mut value: Value,
+    model: Option<(&str, &str)>,
+) -> serde_json::Result<Header> {
+    use proteus_contracts::{contracts::ModelCallOrigin, domain::ModelUsageStatus};
+
+    let mut latest = None;
+    if let Some(Value::Array(rows)) = value
+        .get_mut("usage")
+        .and_then(|usage| usage.get_mut("requests"))
+    {
+        // Validate every row, even after finding a winner. The surrounding
+        // header still uses its ordinary decoder and all source/shape checks.
+        // Keep the last row on equal finish timestamps.
+        let mut latest_finish = None;
+        for raw in std::mem::take(rows) {
+            let row: ModelRequestUsage = serde_json::from_value(raw)?;
+            if row.origin == ModelCallOrigin::Direct
+                && row.status == ModelUsageStatus::Completed
+                && let Some(finish) = row.finished_at_ms
+                && latest_finish.is_none_or(|previous| finish >= previous)
+                && model.is_none_or(|(provider, model)| {
+                    row.model.provider == provider && row.model.model == model
+                })
+            {
+                latest_finish = Some(finish);
+                latest = Some(row);
+            }
+        }
+    }
+    // Other encodings retain the old decoder and projection path.
+    let mut header: Header = serde_json::from_value(value)?;
+    if let Some(row) = latest {
+        header.usage.requests.push(row);
+    }
+    Ok(header)
+}
+
 /// Append writers replace usage; display readers only need its validated identity.
 fn checked_header_without_ledger(
     store: &RemoteSessionStore,
@@ -524,6 +573,38 @@ pub(super) fn load_conversation(store: &RemoteSessionStore) -> Option<Conversati
             .transcript()
             .validate_full::<AppTranscriptMessage>(store)?;
         Some((conversation, message_count))
+    })
+}
+
+pub(super) fn project_conversation<T>(
+    store: &RemoteSessionStore,
+    project: impl FnOnce(
+        u64,
+        &[ModelContextObservation],
+        &dyn Fn(&mut dyn FnMut(CanonicalMessage)) -> Option<()>,
+    ) -> T,
+) -> Option<T> {
+    load_cached(store, |checked| {
+        let context = checked.context().read_full(store)?;
+        let walked = Cell::new(None);
+        let visit = |consume: &mut dyn FnMut(CanonicalMessage)| {
+            let mut count = 0;
+            let result = checked.conversation().visit_from(store, 0, |row| {
+                count += 1;
+                consume(row);
+                Some(())
+            });
+            walked.set(result.map(|()| count));
+            result
+        };
+        let response = project(checked.0.revision, &context, &visit);
+        // Preserve the complete typed display check and the final source check.
+        // Nothing assembled from a partial read escapes this function.
+        let count = walked.get()?;
+        checked
+            .transcript()
+            .validate_full::<AppTranscriptMessage>(store)?;
+        Some((response, count))
     })
 }
 

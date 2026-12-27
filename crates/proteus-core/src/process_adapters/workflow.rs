@@ -8,6 +8,7 @@ use proteus_contracts::standard_process_authority::{
 
 mod append;
 mod inputs;
+mod tool_reply;
 use proteus_module_protocol::{
     ProcessModuleRpcError,
     v1::{AsyncHostRequestDispatcher, ComponentHostRequest, HostRequestFuture},
@@ -30,14 +31,17 @@ use crate::{
         WorkflowSelectToolsRequest, WorkflowVisibleToolsRequest,
     },
     core::workflow_host::WorkflowHostRuntime,
-    domain::AgentTask,
+    domain::{AgentTask, ToolResult},
     model_standard::{CanonicalMessage, CanonicalModelResponse},
 };
 
 use super::{
     ProcessExportClient, ProcessExportConfig,
+    context::encode_context_bundle,
     host_rpc::{decode, encode, encode_operation_with},
 };
+
+use tool_reply::encode_tool_reply;
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
@@ -192,27 +196,20 @@ fn encode_model_response(
     response: CanonicalModelResponse,
     method: &str,
 ) -> Result<serde_json::Value, ProcessModuleRpcError> {
-    encode_with_model_metadata(response, method, &["provider_metadata"], |response| {
-        Some(response)
-    })
+    encode_owned_model_callback(response, method, &[], |response| Some(response))
 }
 
 fn encode_model_stream_item(
     item: WorkflowModelStreamItem,
     method: &str,
 ) -> Result<serde_json::Value, ProcessModuleRpcError> {
-    encode_with_model_metadata(
-        item,
-        method,
-        &["response", "provider_metadata"],
-        |item| match item {
-            WorkflowModelStreamItem::Response { response } => Some(response),
-            _ => None,
-        },
-    )
+    encode_owned_model_callback(item, method, &["response"], |item| match item {
+        WorkflowModelStreamItem::Response { response } => Some(response),
+        _ => None,
+    })
 }
 
-fn encode_with_model_metadata<T: serde::Serialize>(
+fn encode_owned_model_callback<T: serde::Serialize>(
     mut value: T,
     method: &str,
     path: &[&str],
@@ -221,24 +218,166 @@ fn encode_with_model_metadata<T: serde::Serialize>(
     let Some(model) = response(&mut value) else {
         return encode(value, method);
     };
-    if model.provider_metadata.is_null() {
+    let release_rows = model.messages.len() >= 2;
+    if model.provider_metadata.is_null() && !release_rows {
         return encode(value, method);
     }
-    // Encode the typed callback result normally, then move its opaque
-    // provider tree into the existing field rather than copying it.
+    // Keep moving the opaque provider tree. For a multi-item response also
+    // retire each owned row after encoding it instead of pinning the whole
+    // canonical response until an equally large JSON array has been built.
     let metadata = std::mem::take(&mut model.provider_metadata);
+    let rows = release_rows.then(|| std::mem::take(&mut model.messages));
     let mut encoded = encode(&value, method)?;
-    let slot = path
+    let body = path
         .iter()
         .try_fold(&mut encoded, |value, key| value.get_mut(*key));
-    if let Some(slot) = slot.filter(|slot| slot.is_null()) {
-        *slot = metadata;
+    if let Some(body) = body.filter(|body| {
+        body.get("provider_metadata")
+            .is_some_and(serde_json::Value::is_null)
+            && (rows.is_none()
+                || body
+                    .get("messages")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(Vec::is_empty))
+    }) {
+        drop(value);
+        body["provider_metadata"] = metadata;
+        if let Some(rows) = rows {
+            let mut output = Vec::with_capacity(rows.len());
+            for row in rows {
+                output.push(encode(row, method)?);
+            }
+            body["messages"] = serde_json::Value::Array(output);
+        }
         return Ok(encoded);
     }
-    response(&mut value)
-        .expect("unchanged response variant")
-        .provider_metadata = metadata;
+    // The typed serializer is authoritative if its field layout changes.
+    let model = response(&mut value).expect("unchanged response variant");
+    model.provider_metadata = metadata;
+    if let Some(rows) = rows {
+        model.messages = rows;
+    }
+    drop(encoded);
     encode(value, method)
+}
+
+#[cfg(test)]
+#[test]
+fn model_callback_keeps_multi_item_fields_and_cold_rows_in_exact_wire_order() {
+    use crate::model_standard::{
+        FinishReason, HistoryPages, MessagePhase, MessageRole, TokenUsage,
+    };
+
+    let mut commentary =
+        CanonicalMessage::text(MessageRole::Assistant, "ла\n🦀".repeat(256 * 1024));
+    commentary.phase = Some(MessagePhase::Commentary);
+    let mut answer = CanonicalMessage::text(MessageRole::Assistant, "final answer");
+    answer.phase = Some(MessagePhase::FinalAnswer);
+    let response =
+        CanonicalModelResponse::from_messages(vec![commentary, answer], vec![], FinishReason::Stop)
+            .with_usage(TokenUsage::new(63, 17))
+            .with_end_turn(true)
+            .with_provider_metadata(
+                serde_json::json!({"a":-0.0, "debug":{"order":[true,null,"я"]}}),
+            );
+    for cold in [false, true] {
+        let pages = HistoryPages::default();
+        let mut response = response.clone();
+        if cold {
+            pages.evict(&mut response.messages).unwrap();
+            assert!(response.messages[0].parts.is_cold());
+        }
+        let method = "model callback fixture";
+        let expected = encode(&response, method).unwrap();
+        assert!(encode_model_response(response.clone(), method).unwrap() == expected);
+        let item = WorkflowModelStreamItem::Response { response };
+        let expected = serde_json::to_vec(&encode(&item, method).unwrap()).unwrap();
+        let fixed = serde_json::to_vec(&encode_model_stream_item(item, method).unwrap()).unwrap();
+        assert!(fixed == expected);
+    }
+}
+
+fn encode_tool_results(
+    results: Vec<ToolResult>,
+    method: &str,
+) -> Result<serde_json::Value, ProcessModuleRpcError> {
+    // Keep retiring each batch row immediately, and transfer its large
+    // buffers using the same owned encoder as a single tool reply.
+    let mut encoded = Vec::with_capacity(results.len());
+    for result in results {
+        encoded.push(encode_tool_reply(result, method)?);
+    }
+    Ok(serde_json::Value::Array(encoded))
+}
+
+#[cfg(test)]
+#[test]
+fn tool_result_batch_relay_matches_the_canonical_array() {
+    use crate::domain::ToolContent;
+    use serde_json::json;
+
+    for results in [
+        vec![],
+        vec![ToolResult::ok("one".into(), "short 🙂")],
+        vec![
+            ToolResult::ok("two".into(), "large\n🦀".repeat(16_384))
+                .with_content(vec![
+                    ToolContent::Text {
+                        text: "text	".into(),
+                    },
+                    ToolContent::Image {
+                        mime_type: "image/png".into(),
+                        data: "YQ==".into(),
+                    },
+                    ToolContent::Binary {
+                        mime_type: "application/octet-stream".into(),
+                        data: "AA==".into(),
+                    },
+                    ToolContent::Json {
+                        value: json!({"z": [1, "quoted \""], "a": false}),
+                    },
+                ])
+                .with_metadata(json!({"z": {"text": "héllo"}, "a": 17})),
+            ToolResult::error("one".into(), "failed\r\n"),
+            ToolResult::ok("two".into(), "later"),
+        ],
+    ] {
+        let method = WORKFLOW_HOST_EXECUTE_TOOLS_METHOD;
+        let legacy = encode(&results, method).unwrap();
+        let wire = serde_json::to_vec(&legacy).unwrap();
+        let encoded = encode_tool_results(results.clone(), method).unwrap();
+        assert_eq!(serde_json::to_vec(&encoded).unwrap(), wire);
+        assert_eq!(decode::<Vec<ToolResult>>(encoded, method).unwrap(), results);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn batch_relay_transfers_the_buffers_without_reordering_results() {
+    use crate::domain::ToolContent;
+
+    let text = "line 🦀 \t".repeat(16_384).into_boxed_str().into_string();
+    let error = "error\n".repeat(16_384).into_boxed_str().into_string();
+    let data = "QUJD".repeat(32_768);
+    let (text_ptr, error_ptr, data_ptr) = (text.as_ptr(), error.as_ptr(), data.as_ptr());
+    let results = vec![
+        ToolResult::ok("first".into(), text),
+        ToolResult::error("second".into(), error).with_content(vec![ToolContent::Binary {
+            mime_type: "application/octet-stream".into(),
+            data,
+        }]),
+        ToolResult::ok("first".into(), "short repeated ID"),
+    ];
+    let method = WORKFLOW_HOST_EXECUTE_TOOLS_METHOD;
+    let expected = serde_json::to_vec(&encode(&results, method).unwrap()).unwrap();
+    let encoded = encode_tool_results(results, method).unwrap();
+    assert_eq!(serde_json::to_vec(&encoded).unwrap(), expected);
+    assert_eq!(encoded[0]["output"].as_str().unwrap().as_ptr(), text_ptr);
+    assert_eq!(encoded[1]["error"].as_str().unwrap().as_ptr(), error_ptr);
+    assert_eq!(
+        encoded[1]["content"][0]["data"].as_str().unwrap().as_ptr(),
+        data_ptr
+    );
 }
 
 impl AsyncHostRequestDispatcher for ProcessWorkflowDispatcher {
@@ -281,9 +420,11 @@ impl AsyncHostRequestDispatcher for ProcessWorkflowDispatcher {
                 Box::pin(async move { result })
             }
             WORKFLOW_HOST_BUILD_CONTEXT_METHOD => {
-                call!(WorkflowBuildContextRequest, |host, input| {
-                    host.build_context(input.task).await
-                })
+                call!(
+                    WorkflowBuildContextRequest,
+                    |host, input| host.build_context(input.task).await,
+                    encode_context_bundle
+                )
             }
             WORKFLOW_HOST_COMPLETE_MODEL_METHOD => {
                 call!(
@@ -320,14 +461,18 @@ impl AsyncHostRequestDispatcher for ProcessWorkflowDispatcher {
                 })
             }
             WORKFLOW_HOST_EXECUTE_TOOL_METHOD => {
-                call!(WorkflowExecuteToolRequest, |host, input| {
-                    host.execute_tool(input.task, input.call).await
-                })
+                call!(
+                    WorkflowExecuteToolRequest,
+                    |host, input| host.execute_tool(input.task, input.call).await,
+                    encode_tool_reply
+                )
             }
             WORKFLOW_HOST_EXECUTE_TOOLS_METHOD => {
-                call!(WorkflowExecuteToolsRequest, |host, input| {
-                    host.execute_tools(input.task, input.calls).await
-                })
+                call!(
+                    WorkflowExecuteToolsRequest,
+                    |host, input| host.execute_tools(input.task, input.calls).await,
+                    encode_tool_results
+                )
             }
             WORKFLOW_HOST_EMIT_EVENT_METHOD => call!(WorkflowEmitEventRequest, |host, input| {
                 host.emit_event(input.event)

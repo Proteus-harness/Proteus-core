@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
@@ -351,6 +351,9 @@ pub(crate) struct ProcessComponentLauncher {
     config: ProcessComponentConfig,
     binding: ProcessComponentBinding,
     brokers: Mutex<HashMap<PathBuf, ComponentEntry>>,
+    // A handshake may block while a worker starts. Preserve serialized cold
+    // launches and discovery retirement without blocking ready workspace reads.
+    launch_gate: Mutex<()>,
     #[cfg(unix)]
     private_store_control: Option<&'static str>,
 }
@@ -459,6 +462,7 @@ impl ProcessComponentLauncher {
             config,
             binding,
             brokers: Mutex::new(HashMap::new()),
+            launch_gate: Mutex::new(()),
             #[cfg(unix)]
             private_store_control: None,
         }))
@@ -509,15 +513,32 @@ impl ProcessComponentLauncher {
                 workspace.display()
             )
         })?;
-        let mut brokers = self.brokers.lock().map_err(|_| {
-            anyhow::anyhow!("component {:?} broker cache poisoned", self.component_id())
-        })?;
-        if let Some(ComponentEntry::Connected(broker)) = brokers.get(&workspace) {
-            return Ok(Arc::clone(broker));
+        if let Some(broker) = self.cached_broker(&workspace)? {
+            return Ok(broker);
+        }
+        let _launch = self.launch_guard()?;
+        // Another caller may have installed this worker while we waited.
+        if let Some(broker) = self.cached_broker(&workspace)? {
+            return Ok(broker);
         }
         let broker = Arc::new(self.start_broker(&workspace)?);
-        brokers.insert(workspace, ComponentEntry::Connected(Arc::clone(&broker)));
+        let retired = self
+            .broker_cache()?
+            .insert(workspace, ComponentEntry::Connected(Arc::clone(&broker)));
+        drop(retired);
         Ok(broker)
+    }
+
+    fn broker_cache(&self) -> Result<MutexGuard<'_, HashMap<PathBuf, ComponentEntry>>> {
+        self.brokers.lock().map_err(|_| {
+            anyhow::anyhow!("component {:?} broker cache poisoned", self.component_id())
+        })
+    }
+
+    fn launch_guard(&self) -> Result<MutexGuard<'_, ()>> {
+        self.launch_gate.lock().map_err(|_| {
+            anyhow::anyhow!("component {:?} launch gate poisoned", self.component_id())
+        })
     }
 
     fn start_broker(&self, workspace: &Path) -> Result<ComponentBroker> {
@@ -578,26 +599,27 @@ impl ProcessComponentLauncher {
         &self,
         workspace: &Path,
     ) -> Result<ComponentConfigSchemas> {
-        let mut brokers = self.brokers.lock().map_err(|_| {
-            anyhow::anyhow!("component {:?} broker cache poisoned", self.component_id())
-        })?;
-        match brokers.get(workspace) {
-            Some(ComponentEntry::Connected(broker)) => {
-                broker.discovery_manifest().map(component_config_schemas)
+        let launch = self.launch_guard()?;
+        let connected = {
+            let brokers = self.broker_cache()?;
+            match brokers.get(workspace) {
+                Some(ComponentEntry::Connected(broker)) => Some(Arc::clone(broker)),
+                Some(ComponentEntry::Discovered(schemas)) => return Ok(schemas.clone()),
+                None => None,
             }
-            Some(ComponentEntry::Discovered(schemas)) => Ok(schemas.clone()),
-            None => {
-                let broker = self.start_broker(workspace)?;
-                let schemas = component_config_schemas(broker.manifest()?);
-                brokers.insert(
-                    workspace.to_owned(),
-                    ComponentEntry::Discovered(schemas.clone()),
-                );
-                drop(brokers);
-                drop(broker);
-                Ok(schemas)
-            }
+        };
+        if let Some(broker) = connected {
+            return broker.discovery_manifest().map(component_config_schemas);
         }
+        let broker = self.start_broker(workspace)?;
+        let schemas = component_config_schemas(broker.manifest()?);
+        self.broker_cache()?.insert(
+            workspace.to_owned(),
+            ComponentEntry::Discovered(schemas.clone()),
+        );
+        drop(launch);
+        drop(broker);
+        Ok(schemas)
     }
 
     pub(crate) fn release_discovery_brokers(&self) -> Result<()> {
@@ -605,9 +627,8 @@ impl ProcessComponentLauncher {
             || (self.config.release_when_idle
                 && self.config.exports.keys().all(|slot| slot == "tool"));
         let released: Vec<_> = {
-            let mut brokers = self.brokers.lock().map_err(|_| {
-                anyhow::anyhow!("component {:?} broker cache poisoned", self.component_id())
-            })?;
+            let _launch = self.launch_guard()?;
+            let mut brokers = self.broker_cache()?;
             // The cache is the only source of new broker owners. A sole
             // cached owner means no runtime adapter retained this worker.
             let mut released = Vec::new();
@@ -631,9 +652,7 @@ impl ProcessComponentLauncher {
     }
 
     fn cached_broker(&self, workspace: &Path) -> Result<Option<Arc<ComponentBroker>>> {
-        let brokers = self.brokers.lock().map_err(|_| {
-            anyhow::anyhow!("component {:?} broker cache poisoned", self.component_id())
-        })?;
+        let brokers = self.broker_cache()?;
         Ok(match brokers.get(workspace) {
             Some(ComponentEntry::Connected(broker)) => Some(Arc::clone(broker)),
             _ => None,
@@ -734,6 +753,115 @@ impl ProcessExportConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_workspace_does_not_wait_on_another_handshake() -> Result<()> {
+        use proteus_contracts::contracts::PROCESS_MODEL_CATALOG_METHOD;
+        use proteus_module_protocol::v1::InvocationTerminal;
+        use std::{fs, sync::mpsc, thread, time::Instant};
+
+        let directory = tempfile::tempdir()?;
+        let warm = directory.path().join("warm");
+        let cold = directory.path().join("cold");
+        fs::create_dir(&warm)?;
+        fs::create_dir(&cold)?;
+        fs::write(cold.join("first"), [])?;
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/process_model.py");
+        let config: ProcessComponentConfig = serde_json::from_value(serde_json::json!({
+            "command":"python3",
+            "args":["-B", fixture],
+            "handshake_timeout_ms": 7_000,
+            "exports":{"model":{"fixture":{}}}
+        }))?;
+        let binding = ProcessComponentBinding::new(
+            "fixture-model",
+            [ProcessExportBinding::new(
+                "model",
+                "fixture",
+                "v1",
+                serde_json::json!({
+                    "pid_marker":"starts",
+                    "catalog":{"models":[]},
+                    "test_restart_gate":{"first":"first", "ready":"ready", "release":"release"}
+                }),
+            )?],
+            proteus_contracts::standard_process_authority::PROCESS_CONTRACT_AUTHORITIES,
+        )?;
+        let launcher = ProcessComponentLauncher::new(config, binding)?;
+        let ready = launcher.connect(&warm)?;
+        let cold_launcher = Arc::clone(&launcher);
+        let cold_path = cold.clone();
+        let pending = thread::spawn(move || cold_launcher.connect(&cold_path));
+
+        let began = Instant::now();
+        while !cold.join("ready").exists() && began.elapsed() < Duration::from_secs(4) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if !cold.join("ready").exists() {
+            fs::write(cold.join("release"), [])?;
+            let _ = pending.join();
+            bail!("cold worker did not reach its handshake gate");
+        }
+
+        let same_launcher = Arc::clone(&launcher);
+        let same_path = cold.clone();
+        let sibling = thread::spawn(move || same_launcher.connect(&same_path));
+        let (done_tx, done_rx) = mpsc::channel();
+        let warm_launcher = Arc::clone(&launcher);
+        let warm_path = warm.clone();
+        let cached = thread::spawn(move || {
+            let result = (|| -> Result<_> {
+                let broker = warm_launcher.connect(&warm_path)?;
+                let target = ProcessComponentExportRef::new("model", "fixture");
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                runtime.block_on(async {
+                    let mut request = broker
+                        .start_invocation(
+                            &target,
+                            PROCESS_MODEL_CATALOG_METHOD,
+                            serde_json::Value::Null,
+                            Duration::from_secs(2),
+                        )
+                        .await?;
+                    let InvocationTerminal::Success(value) = request.result().await? else {
+                        bail!("ready worker did not return its catalog");
+                    };
+                    assert_eq!(value, serde_json::json!({"models":[]}));
+                    Ok::<_, anyhow::Error>(())
+                })?;
+                Ok(broker)
+            })();
+            let _ = done_tx.send(result);
+        });
+        let before_cold = done_rx.recv_timeout(Duration::from_millis(1_000));
+        // Release and join both handshakes even on the pre-fix failure path.
+        fs::write(cold.join("release"), [])?;
+        let first = pending.join().expect("first cold caller")?;
+        let second = sibling.join().expect("second cold caller")?;
+        cached.join().expect("warm caller");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(fs::read_to_string(cold.join("starts"))?.lines().count(), 1);
+        assert_eq!(fs::read_to_string(warm.join("starts"))?.lines().count(), 1);
+        let fetched = before_cold.expect("cached workspace waited for an unrelated handshake")?;
+        assert!(Arc::ptr_eq(&ready, &fetched));
+
+        // Once live callers release their leases, the same discovery cleanup
+        // leaves schemas without retaining the runtime worker.
+        drop((ready, fetched, first, second));
+        launcher.release_discovery_brokers()?;
+        let warm = fs::canonicalize(warm)?;
+        assert!(launcher.cached_broker(&warm)?.is_none());
+        assert!(launcher.discovery_config_schemas(&warm)?.is_empty());
+        assert_eq!(fs::read_to_string(warm.join("starts"))?.lines().count(), 1);
+        fs::write(warm.join("release"), [])?;
+        let resumed = launcher.connect(&warm)?;
+        assert_eq!(fs::read_to_string(warm.join("starts"))?.lines().count(), 2);
+        assert!(Arc::ptr_eq(&resumed, &launcher.connect(&warm)?));
+        Ok(())
+    }
 
     #[test]
     fn parked_discovery_keeps_schema_order_and_distinguishes_empty_forms() {

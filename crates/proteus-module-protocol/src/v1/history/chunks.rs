@@ -194,7 +194,17 @@ fn inline_page(frame: &Value, size: usize, limit: usize) -> bool {
 
 /// Move complete rows into pages. Leave small exchanges byte-for-byte intact.
 /// Neither a budget violation nor an I/O failure publishes a partial batch.
-pub fn split(mut frame: Value, limit: usize) -> Result<Outgoing, SplitError> {
+pub fn split(frame: Value, limit: usize) -> Result<Outgoing, SplitError> {
+    split_measured(frame, limit).map(|(outgoing, _)| outgoing)
+}
+
+/// If selecting an unchanged single frame required sizing it, return its
+/// exact compact JSON length, excluding the newline. A split never supplies
+/// the original envelope's size alongside a transformed frame.
+pub fn split_measured(
+    mut frame: Value,
+    limit: usize,
+) -> Result<(Outgoing, Option<usize>), SplitError> {
     let fields = paths(&frame);
     let target = TARGET.min(limit);
     // At most six bytes per byte of string (a JSON control escape). Stop
@@ -206,14 +216,14 @@ pub fn split(mut frame: Value, limit: usize) -> Result<Outgoing, SplitError> {
             .iter()
             .any(|path| field(&mut frame, path).is_some_and(|v| v.is_array()))
     {
-        return Ok(Outgoing::Single(frame));
+        return Ok((Outgoing::Single(frame), None));
     }
     let size = bytes(&frame);
     if size < target || inline_page(&frame, size, limit) {
-        return Ok(Outgoing::Single(frame));
+        return Ok((Outgoing::Single(frame), Some(size)));
     }
     let Some(id) = frame.get("id").and_then(Value::as_str).map(str::to_owned) else {
-        return Ok(Outgoing::Single(frame));
+        return Ok((Outgoing::Single(frame), Some(size)));
     };
     let mut out = BufWriter::with_capacity(64 * 1024, spool::create()?);
     let mut budget = Budget::default();
@@ -272,7 +282,7 @@ pub fn split(mut frame: Value, limit: usize) -> Result<Outgoing, SplitError> {
         }
     }
     if budget.parts == 0 {
-        return Ok(Outgoing::Single(frame));
+        return Ok((Outgoing::Single(frame), None));
     }
     // Missing all parts (or a whole field) must not look like a normal RPC.
     frame["history_chunk_count"] = Value::from(budget.parts);
@@ -285,10 +295,13 @@ pub fn split(mut frame: Value, limit: usize) -> Result<Outgoing, SplitError> {
     out.flush()?;
     let mut file = out.into_inner().map_err(|e| e.into_error())?;
     file.rewind()?;
-    Ok(Outgoing::Batch(Batch {
-        file,
-        len: budget.bytes,
-    }))
+    Ok((
+        Outgoing::Batch(Batch {
+            file,
+            len: budget.bytes,
+        }),
+        None,
+    ))
 }
 
 // Serialize straight into a bounded UTF-8 window. Compact JSON contains no

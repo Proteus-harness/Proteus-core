@@ -47,8 +47,24 @@ fn replace_final_text(current: &mut String, text: &str) {
         text.clone_into(current);
         current.shrink_to_fit();
     } else {
+        // The authoritative value will not fit; the old streamed bytes
+        // serve no purpose while the new buffer is allocated.
+        drop(std::mem::take(current));
         *current = text.to_owned();
     }
+}
+
+// Only new bytes advance a stream. Gaps and conflicts wait for a matching
+// delta or the authoritative completion; a replay cannot reopen a row.
+fn append_matching_delta(current: &mut String, offset: usize, text: &str) -> bool {
+    let Ok(overlap) = crate::app_server::text_delta::matching_overlap(current, offset, text) else {
+        return false;
+    };
+    if overlap == text.len() {
+        return false;
+    }
+    current.push_str(&text[overlap..]);
+    true
 }
 
 impl TurnProgress {
@@ -119,6 +135,7 @@ impl TurnProgress {
         } else {
             self.messages.insert(index, row);
             self.reindex_root_tools(index);
+            self.shift_root_subagent_rows(index, true);
         }
         self.reindex_text_suffix(index);
         Some(index)
@@ -141,23 +158,26 @@ impl TurnProgress {
         &mut self,
         message_id: crate::domain::MessageId,
         phase: Option<crate::model_standard::MessagePhase>,
+        offset: Option<usize>,
         text: &str,
-        completed: bool,
         timestamp_ms: i64,
     ) {
-        let Some(index) = self.ensure_text_row(message_id, "assistant", Some(text), timestamp_ms)
+        let initial = matches!(offset, None | Some(0)).then_some(text);
+        let Some(index) = self.ensure_text_row(message_id, "assistant", initial, timestamp_ms)
         else {
             return;
         };
         let message = &mut self.messages[index];
-        if completed {
+        if let Some(offset) = offset {
+            if !append_matching_delta(&mut message.text, offset, text) {
+                return;
+            }
+            message.phase = phase.or(message.phase);
+        } else {
             replace_final_text(&mut message.text, text);
             message.phase = phase;
-        } else {
-            message.text.push_str(text);
-            message.phase = phase.or(message.phase);
         }
-        self.set_streaming(index, !completed);
+        self.set_streaming(index, offset.is_some());
     }
 
     pub(super) fn update_reasoning(
@@ -180,21 +200,15 @@ impl TurnProgress {
             }
             self.reindex_text_suffix(index);
             self.reindex_root_tools(index);
+            self.shift_root_subagent_rows(index, false);
             self.streaming_rows.remove(index);
             return;
         }
         let message = &mut self.messages[index];
         if let Some(offset) = offset {
-            let Ok(overlap) =
-                crate::app_server::text_delta::matching_overlap(&message.text, offset, text)
-            else {
-                return;
-            };
-            if overlap == text.len() {
-                // A retransmission has no new text and cannot reopen a row.
+            if !append_matching_delta(&mut message.text, offset, text) {
                 return;
             }
-            message.text.push_str(&text[overlap..]);
         } else {
             replace_final_text(&mut message.text, text);
         }

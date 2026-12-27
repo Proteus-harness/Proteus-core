@@ -1,6 +1,9 @@
 //! Bound the diagnostic copy of pre-compaction history, not the live hook input.
 use super::{JournalEntry, MAX_HOOK_TRACE_BYTES};
-use crate::contracts::{HookEvent, HookResponse, HookStepOutcome, HookTrace};
+use crate::{
+    contracts::{HookEvent, HookResponse, HookStepOutcome, HookTrace},
+    model_standard::CanonicalMessage,
+};
 use anyhow::Result;
 use std::collections::HashSet;
 
@@ -14,7 +17,9 @@ pub(super) fn journal_entry(trace: &HookTrace) -> Result<JournalEntry> {
 }
 
 fn bound_context_trace(recorded: &mut HookTrace, limit: usize, full: bool) -> Result<()> {
-    if crate::json_size::encoded_len(recorded, limit).is_none() {
+    if stored_bodies_exceed_limit(recorded, limit)
+        || crate::json_size::encoded_len(recorded, limit).is_none()
+    {
         anyhow::ensure!(
             !full,
             "full context hook trace exceeds the journal limit; unset PROTEUS_HOOK_TRACE=full"
@@ -27,6 +32,40 @@ fn bound_context_trace(recorded: &mut HookTrace, limit: usize, full: bool) -> Re
         )?;
     }
     Ok(())
+}
+
+fn stored_bodies_exceed_limit(trace: &HookTrace, limit: usize) -> bool {
+    let HookEvent::BeforeContext { input, output, .. } = &trace.input.event else {
+        return false;
+    };
+    let final_rows = trace.output.iter().filter_map(|event| match event {
+        HookEvent::BeforeContext { input, .. } => Some(&input.messages),
+        _ => None,
+    });
+    // Every listed array is serialized independently in HookTrace. UTF-8
+    // text never encodes to fewer bytes in JSON. Unindexed/non-plain parts
+    // contribute nothing to this lower bound; the exact check remains below.
+    input
+        .messages
+        .iter()
+        .chain(&output.messages)
+        .chain(final_rows.flatten())
+        .filter_map(|row| row.parts.stored_plain_body_bytes())
+        .try_fold(limit, usize::checked_sub)
+        .is_none()
+}
+
+fn disproportionately_large(len: usize, capacity: usize) -> bool {
+    capacity >= 4_096 && len <= capacity / 4
+}
+
+fn copy_archived_rows(target: &mut Vec<CanonicalMessage>, kept: &Vec<CanonicalMessage>) {
+    if disproportionately_large(kept.len(), target.capacity()) {
+        // Copy into a small owner instead of retaining the old full history
+        // slab across the journal handoff.
+        *target = Vec::new();
+    }
+    target.clone_from(kept);
 }
 
 // Storage validates the expanded trace before its on-disk deduplication. The
@@ -83,15 +122,18 @@ fn archive_context_input(trace: &mut HookTrace) {
             .for_each_binding(|id, _, _| keep |= parts.contains(&id));
         keep
     });
+    if disproportionately_large(input.messages.len(), input.messages.capacity()) {
+        input.messages.shrink_to_fit();
+    }
+    copy_archived_rows(&mut seed.messages, &input.messages);
+    if let Some(original) = final_input {
+        copy_archived_rows(&mut original.messages, &input.messages);
+    }
     // The first changed response supersedes the seed, including its metadata.
     // Never annotate a handler response or the actual checkpoint.
     seed.metadata = serde_json::json!({"proteus_archived_trace": {
         "input_messages": ids.len(), "source_message_ids": ids,
     }});
-    seed.messages.clone_from(&input.messages);
-    if let Some(original) = final_input {
-        original.messages.clone_from(&input.messages);
-    }
 }
 
 #[cfg(test)]
@@ -219,5 +261,118 @@ mod tests {
             Some(apply_hook_response(&trace.input.event, &response).unwrap())
         );
         assert!(bound_context_trace(&mut trace, 128, false).is_err());
+    }
+    fn changed_trace(history: Vec<CanonicalMessage>, kept: Vec<CanonicalMessage>) -> HookTrace {
+        let event = HookEvent::BeforeContext {
+            output: ContextPreparationOutput::unchanged(history.clone()),
+            input: ContextPreparationInput::new(history, None),
+            target: None,
+            model_capabilities: None,
+        };
+        let response = HookResponse::ContextPreparation {
+            output: ContextPreparationOutput::changed(kept, Some("summary".into())),
+        };
+        HookTrace {
+            owner: OperationOwner::Workflow,
+            output: Some(apply_hook_response(&event, &response).unwrap()),
+            input: HookInput {
+                event,
+                attribution: ExecutionAttribution::detached(new_execution_id()),
+                cwd: "/fixture".into(),
+                conversation: None,
+            },
+            steps: vec![HookStep {
+                invocation_id: uuid::Uuid::new_v4(),
+                module_id: "compact".into(),
+                outcome: HookStepOutcome::Accepted { response },
+            }],
+        }
+    }
+
+    #[test]
+    fn cold_body_lower_bound_is_strict_and_does_not_replace_final_validation() {
+        let text = "é🦀\n".repeat(512 * 1024);
+        let length = text.len();
+        let mut old = [CanonicalMessage::text(MessageRole::Assistant, text)];
+        crate::model_standard::HistoryPages::default()
+            .evict(&mut old)
+            .unwrap();
+        assert!(old[0].parts.is_cold());
+        let user = CanonicalMessage::text(MessageRole::User, "next");
+        let secondary = CanonicalMessage::text(MessageRole::Assistant, "small older answer");
+        let rows = vec![old[0].clone(), secondary, user.clone()];
+        let mut compact = changed_trace(rows.clone(), vec![user.clone()]);
+        // The old body is serialized in input, seed and final input. Exact
+        // equality is deliberately inconclusive (JSON adds framing).
+        assert!(!stored_bodies_exceed_limit(&compact, 3 * length));
+        assert!(stored_bodies_exceed_limit(&compact, 3 * length - 1));
+        assert_eq!(
+            bound_context_trace(&mut compact, 16_384, true)
+                .unwrap_err()
+                .to_string(),
+            "full context hook trace exceeds the journal limit; unset PROTEUS_HOOK_TRACE=full"
+        );
+        bound_context_trace(&mut compact, 16_384, false).unwrap();
+
+        // The conservative gate only avoids a discarded read. A retained
+        // cold body is still serialized/validated and can refuse the trace.
+        assert!(old[0].parts.is_cold());
+        let mut retained = changed_trace(rows, vec![old[0].clone(), user]);
+        // Composing a result can load its retained body. Re-cool the
+        // equivalent owners so the final serialization must also read it.
+        let pages = crate::model_standard::HistoryPages::default();
+        for event in [&mut retained.input.event, retained.output.as_mut().unwrap()] {
+            let HookEvent::BeforeContext { input, output, .. } = event else {
+                unreachable!()
+            };
+            pages.evict(&mut input.messages).unwrap();
+            pages.evict(&mut output.messages).unwrap();
+        }
+        let HookStepOutcome::Accepted {
+            response: HookResponse::ContextPreparation { output },
+        } = &mut retained.steps[0].outcome
+        else {
+            unreachable!()
+        };
+        pages.evict(&mut output.messages).unwrap();
+        assert!(output.messages[0].parts.is_cold());
+        let error = bound_context_trace(&mut retained, 16_384, false).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("context hook decisions exceed the journal payload limit")
+        );
+        let HookEvent::BeforeContext { input, .. } = &retained.input.event else {
+            unreachable!()
+        };
+        assert!(input.messages[0].parts.is_cold());
+    }
+
+    #[test]
+    fn archived_trace_releases_the_three_discarded_history_slabs() {
+        let mut rows: Vec<_> = (0..4_096)
+            .map(|_| CanonicalMessage::text(MessageRole::Assistant, "discarded"))
+            .collect();
+        let user = CanonicalMessage::text(MessageRole::User, "keep");
+        rows.push(user.clone());
+        let mut trace = changed_trace(rows, vec![user.clone()]);
+        archive_context_input(&mut trace);
+        let HookEvent::BeforeContext { input, output, .. } = &trace.input.event else {
+            unreachable!()
+        };
+        let Some(HookEvent::BeforeContext {
+            input: final_input, ..
+        }) = &trace.output
+        else {
+            unreachable!()
+        };
+        for rows in [&input.messages, &output.messages, &final_input.messages] {
+            assert_eq!(rows.as_slice(), std::slice::from_ref(&user));
+            assert!(rows.capacity() < 4_096, "large discarded slab still held");
+        }
+        assert_eq!(
+            output.metadata["proteus_archived_trace"]["input_messages"],
+            4_097
+        );
     }
 }

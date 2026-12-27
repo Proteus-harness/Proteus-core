@@ -17,6 +17,7 @@ const MAX_RESULTS: usize = 200;
 // A stale index can retain thousands of paths. Keep the extra work needed
 // to distinguish an exact fit from overflow bounded on each search.
 const MAX_OVERFLOW_PROBES: usize = 32;
+const RANK_PREFIX: usize = MAX_RESULTS + MAX_OVERFLOW_PROBES;
 const MAX_WALK_ENTRIES: usize = 50_000;
 const MAX_LISTING_BYTES: usize = 32 * 1024 * 1024;
 
@@ -38,7 +39,7 @@ fn terms(query: &str) -> Vec<String> {
     query.split_whitespace().map(str::to_lowercase).collect()
 }
 
-#[derive(Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Ranked<'a> {
     score: i64,
     path: &'a str,
@@ -59,6 +60,43 @@ impl Ord for Ranked<'_> {
 impl PartialOrd for Ranked<'_> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
+    }
+}
+
+#[derive(Default)]
+struct RankedPrefix<'a> {
+    rows: Vec<Ranked<'a>>,
+    floor: Option<Ranked<'a>>,
+}
+
+impl<'a> RankedPrefix<'a> {
+    fn push(&mut self, row: Ranked<'a>) {
+        if self.floor.is_some_and(|floor| row <= floor) {
+            return;
+        }
+        self.rows.push(row);
+        if self.rows.len() == 2 * RANK_PREFIX {
+            self.trim();
+        }
+    }
+
+    fn trim(&mut self) {
+        // Any row at or below this cutoff cannot improve the retained prefix.
+        // Trim in batches so reverse-ranked arrival does not pay per-row heap
+        // maintenance. An omitted row is reconsidered only on the fallback.
+        let (_, floor, _) = self
+            .rows
+            .select_nth_unstable_by(RANK_PREFIX - 1, |a, b| b.cmp(a));
+        self.floor = Some(*floor);
+        self.rows.truncate(RANK_PREFIX);
+    }
+
+    fn into_descending(mut self) -> (Vec<Ranked<'a>>, bool) {
+        if self.rows.len() > RANK_PREFIX {
+            self.trim();
+        }
+        self.rows.sort_unstable_by(|a, b| b.cmp(a));
+        (self.rows, self.floor.is_some())
     }
 }
 
@@ -86,8 +124,8 @@ pub(super) fn search_until(
         Some(listing) => rank_until(
             root,
             &terms,
-            listing.paths(),
-            std::iter::empty(),
+            || listing.paths(),
+            std::iter::empty,
             listing.truncated,
             canceled,
         )?,
@@ -96,8 +134,8 @@ pub(super) fn search_until(
             rank_until(
                 root,
                 &terms,
-                files.iter().map(String::as_str),
-                empty_dirs.iter().map(String::as_str),
+                || files.iter().map(String::as_str),
+                || empty_dirs.iter().map(String::as_str),
                 truncated,
                 canceled,
             )?
@@ -114,25 +152,70 @@ pub(super) fn search_until(
 fn rank<'a>(
     root: &Path,
     terms: &[String],
-    files: impl Iterator<Item = &'a str>,
-    empty_dirs: impl Iterator<Item = &'a str>,
+    files: impl Iterator<Item = &'a str> + Clone,
+    empty_dirs: impl Iterator<Item = &'a str> + Clone,
     truncated: bool,
 ) -> (Vec<WorkspaceEntry>, bool) {
-    rank_until(root, terms, files, empty_dirs, truncated, &|| false).unwrap()
+    rank_until(
+        root,
+        terms,
+        || files.clone(),
+        || empty_dirs.clone(),
+        truncated,
+        &|| false,
+    )
+    .unwrap()
 }
 
-fn rank_until<'a>(
+fn rank_until<'a, F, D>(
     root: &Path,
+    terms: &[String],
+    files: impl Fn() -> F,
+    empty_dirs: impl Fn() -> D,
+    truncated: bool,
+    canceled: &impl Fn() -> bool,
+) -> Result<(Vec<WorkspaceEntry>, bool)>
+where
+    F: Iterator<Item = &'a str>,
+    D: Iterator<Item = &'a str>,
+{
+    let mut prefix = RankedPrefix::default();
+    score_candidates(terms, files(), empty_dirs(), canceled, |row| {
+        prefix.push(row)
+    })?;
+    let (ranked, omitted) = prefix.into_descending();
+    let (entries, has_more) = classify(root, ranked, truncated, omitted, canceled)?;
+    if !omitted || (entries.len() == MAX_RESULTS && has_more) {
+        return Ok((entries, has_more));
+    }
+
+    // Stale Git entries or distinct ranks for one live path can fill the
+    // prefix. Preserve exact ordering and the original overflow probe
+    // semantics by replaying the captured listing, not by invoking Git again.
+    drop(entries);
+    check_canceled(canceled)?;
+    let mut full = Vec::new();
+    score_candidates(terms, files(), empty_dirs(), canceled, |row| full.push(row))?;
+    let mut heap = BinaryHeap::from(full);
+    classify(
+        root,
+        std::iter::from_fn(|| heap.pop()),
+        truncated,
+        false,
+        canceled,
+    )
+}
+
+fn score_candidates<'a>(
     terms: &[String],
     files: impl Iterator<Item = &'a str>,
     empty_dirs: impl Iterator<Item = &'a str>,
-    truncated: bool,
     canceled: &impl Fn() -> bool,
-) -> Result<(Vec<WorkspaceEntry>, bool)> {
+    mut admit: impl FnMut(Ranked<'a>),
+) -> Result<()> {
     // Git lists files, not directories. Score each unique borrowed
     // parent at discovery, reusing the separators needed to find it.
     let mut directories = HashSet::new();
-    let mut scored = Vec::new();
     let mut ascii_scratch = String::new();
     let mut previous_parent = None;
     for (index, (path, directory)) in files
@@ -175,7 +258,7 @@ fn rank_until<'a>(
                     parent_depth,
                     &mut ascii_scratch,
                 ) {
-                    scored.push(Ranked {
+                    admit(Ranked {
                         score,
                         path: prefix,
                         directory: true,
@@ -188,27 +271,31 @@ fn rank_until<'a>(
         if (!directory || directories.insert(path))
             && let Some(score) = score(terms, path, name_start, depth, &mut ascii_scratch)
         {
-            scored.push(Ranked {
+            admit(Ranked {
                 score,
                 path,
                 directory,
             });
         }
     }
-    drop((directories, ascii_scratch));
-    check_canceled(canceled)?;
-    // Heapify the borrowed candidates and rank only the matches we need.
-    let mut scored = BinaryHeap::from(scored);
+    check_canceled(canceled)
+}
+
+fn classify<'a>(
+    root: &Path,
+    ranked: impl IntoIterator<Item = Ranked<'a>>,
+    truncated: bool,
+    omitted: bool,
+    canceled: &impl Fn() -> bool,
+) -> Result<(Vec<WorkspaceEntry>, bool)> {
     let mut entries = Vec::new();
     let mut emitted = HashSet::new();
     let mut candidate = PathBuf::new();
     let mut overflow_probes = 0;
-    let mut classified = 0;
-    while let Some(Ranked { path, .. }) = scored.pop() {
+    for (classified, Ranked { path, .. }) in ranked.into_iter().enumerate() {
         if classified % 64 == 0 {
             check_canceled(canceled)?;
         }
-        classified += 1;
         let at_limit = entries.len() == MAX_RESULTS;
         if at_limit && (truncated || overflow_probes == MAX_OVERFLOW_PROBES) {
             return Ok((entries, true));
@@ -242,7 +329,11 @@ fn rank_until<'a>(
             },
         ));
     }
-    Ok((entries, truncated))
+    // The original scan reports truncation upon seeing an additional
+    // candidate after exhausting its overflow probes.
+    let probe_limit =
+        omitted && entries.len() == MAX_RESULTS && overflow_probes == MAX_OVERFLOW_PROBES;
+    Ok((entries, truncated || probe_limit))
 }
 
 #[cfg(test)]
@@ -404,6 +495,86 @@ mod tests {
             path.matches('/').count() as i64,
             &mut String::new(),
         )
+    }
+
+    #[test]
+    fn broad_search_keeps_a_bounded_prefix_with_the_exact_rank_order() {
+        let names: Vec<_> = (0..100_000).map(|n| format!("needle-{n:05}")).collect();
+        let query = terms("needle");
+        let count = names.len();
+        for reversed in [false, true] {
+            let paths = || (0..count).map(move |n| if reversed { count - n - 1 } else { n });
+            let mut baseline = Vec::new();
+            let mut prefix = RankedPrefix::default();
+            let mut peak = 0;
+            score_candidates(
+                &query,
+                paths().map(|n| names[n].as_str()),
+                std::iter::empty(),
+                &|| false,
+                |row| {
+                    baseline.push(row);
+                    prefix.push(row);
+                    peak = peak.max(prefix.rows.capacity());
+                },
+            )
+            .unwrap();
+            baseline.sort_unstable_by(|a, b| b.cmp(a));
+            assert_eq!(baseline.len(), names.len());
+            let (ranked, omitted) = prefix.into_descending();
+            assert!(omitted);
+            assert!(peak <= (2 * RANK_PREFIX).next_power_of_two(), "{peak}");
+            assert_eq!(ranked, baseline[..RANK_PREFIX]);
+        }
+    }
+
+    #[test]
+    fn advertised_omitted_tail_preserves_the_overflow_probe_fence() {
+        let temp = tempfile::tempdir().unwrap();
+        let prefix_paths: Vec<_> = (0..RANK_PREFIX).map(|n| format!("needle-{n:03}")).collect();
+        for path in &prefix_paths[..MAX_RESULTS] {
+            fs::write(temp.path().join(path), "").unwrap();
+        }
+        let prefix = || {
+            prefix_paths.iter().map(|path| Ranked {
+                score: 3000,
+                path,
+                directory: false,
+            })
+        };
+        let (exact, clipped) = classify(temp.path(), prefix(), false, false, &|| false).unwrap();
+        assert_eq!(exact.len(), MAX_RESULTS);
+        assert!(!clipped);
+        let (same, clipped) = classify(temp.path(), prefix(), false, true, &|| false).unwrap();
+        assert_eq!(same.len(), MAX_RESULTS);
+        assert!(clipped);
+    }
+
+    #[test]
+    fn stale_prefix_fallback_can_be_cancelled_before_rescoring() {
+        use std::cell::Cell;
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = (0..(RANK_PREFIX + 1))
+            .map(|n| format!("needle-{n:03}"))
+            .collect();
+        let scans = Cell::new(0);
+        let result = rank_until(
+            temp.path(),
+            &terms("needle"),
+            || {
+                scans.set(scans.get() + 1);
+                paths.iter().map(String::as_str)
+            },
+            std::iter::empty,
+            false,
+            &|| scans.get() == 2,
+        );
+        assert_eq!(scans.get(), 2);
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "workspace search canceled"
+        );
     }
 
     #[test]

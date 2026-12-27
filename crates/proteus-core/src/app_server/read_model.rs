@@ -206,11 +206,11 @@ fn rebuild_transcript<T>(
     Ok((revision, result))
 }
 
-/// Read the current conversation without retaining the cached display transcript.
-pub(super) fn current_conversation(store: &SessionStore) -> anyhow::Result<ConversationSnapshot> {
+/// Rebuild only after the caller's probe of the verified cache failed.
+pub(super) fn rebuild_conversation(store: &SessionStore) -> anyhow::Result<ConversationSnapshot> {
     store
-        .read_conversation_and_summary(journal_transcript_from_source)
-        .map(|(conversation, _)| conversation)
+        .project_read_model(journal_transcript_from_source)
+        .map(|(model, _)| model.conversation)
 }
 
 pub(super) fn current_context_summary(

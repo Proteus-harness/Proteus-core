@@ -519,7 +519,7 @@ async fn paged_snapshot_full_history_and_revision_checked_pages_agree() {
 }
 
 #[tokio::test]
-async fn cold_full_history_keeps_exact_bytes_after_the_last_cached_page_goes_missing() {
+async fn cold_history_and_conversation_keep_exact_bytes_after_late_cache_misses() {
     let cwd = tempfile::tempdir().unwrap();
     let config_root = tempfile::tempdir().unwrap();
     let config_path = config_root.path().join("config.toml");
@@ -589,6 +589,40 @@ async fn cold_full_history_keeps_exact_bytes_after_the_last_cached_page_goes_mis
         faults.journal_reads() - journal_reads > warm_journal_reads,
         "must recover after a late miss"
     );
+
+    let url = format!(
+        "/conversation?session_dir={}",
+        store.session_dir().display()
+    );
+    let request = || route_request(state.clone(), authed_get_request(&url));
+    let owned = crate::app_server::conversation::project_view(
+        store.session_id(),
+        store.conversation_snapshot().unwrap(),
+    );
+    assert_eq!(owned.conversation.messages, messages);
+    let expected = serde_json::to_vec(&owned).unwrap();
+    let before = faults.content_reads();
+    let journal_reads = faults.journal_reads();
+    let response = request().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response_bytes(response).await.as_ref(), expected);
+    let leaves = faults.content_reads() - before;
+    let usual_journal_reads = faults.journal_reads() - journal_reads;
+    assert!(leaves >= 3);
+    for missing in [2, leaves] {
+        // A missing middle canonical page leaves a partial JSON array; a
+        // missing last validation page vetoes an already encoded response.
+        faults.corrupt_nth_content_read(missing);
+        let journal_reads = faults.journal_reads();
+        let response = request().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[hyper::header::CONTENT_TYPE],
+            "application/json"
+        );
+        assert_eq!(response_bytes(response).await.as_ref(), expected);
+        assert!(faults.journal_reads() - journal_reads > usual_journal_reads);
+    }
     assert!(
         state
             .server_for_session_dir(store.session_dir())
@@ -938,6 +972,78 @@ async fn route_context_can_read_requested_cold_session_without_changing_live_reg
             .is_some()
     );
 
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_history_reads_only_contiguous_answer_bytes_before_completion() {
+    use crate::{
+        app_server::events::RuntimeEventSink,
+        contracts::EventSink,
+        domain::{Event, EventContext, EventEnvelope, new_message_id, new_thread_id, new_turn_id},
+    };
+
+    let (state, server, _root) = test_state().await;
+    let sink = RuntimeEventSink::default();
+    assert!(sink.0.set(server.events.clone()).is_ok());
+    let turn_id = new_turn_id();
+    let context = EventContext::new(server.runtime.session_id(), new_thread_id(), Some(turn_id));
+    sink.append(EventEnvelope::new(
+        context.clone(),
+        1,
+        Event::TurnStarted {
+            session_id: context.session_id,
+            thread_id: context.thread_id,
+            turn_id,
+        },
+    ))
+    .await
+    .unwrap();
+
+    let message_id = new_message_id();
+    let delta = |offset, text: &str| Event::AssistantTextDelta {
+        message_id,
+        offset,
+        phase: None,
+        text: text.into(),
+    };
+    let uri = format!(
+        "/history?session_dir={}",
+        server.session_dir_path().unwrap().display()
+    );
+    for (step, (event, expected, streaming)) in [
+        (delta(0, "Я🦀"), "Я🦀", true),
+        (delta(0, "Я🦀"), "Я🦀", true),
+        (delta(9, "gap"), "Я🦀", true),
+        (delta("Я".len(), "🦀 дальше"), "Я🦀 дальше", true),
+        (
+            Event::AssistantMessageCompleted {
+                message_id,
+                phase: None,
+                text: "Готово".into(),
+            },
+            "Готово",
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sink.append(EventEnvelope::new(context.clone(), step as u64 + 2, event))
+            .await
+            .unwrap();
+        let response = route_request(state.clone(), authed_get_request(&uri))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let rows: Vec<crate::app_server::AppTranscriptMessage> =
+            serde_json::from_slice(&response_bytes(response).await).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].message_id, rows[0].text.as_str(), rows[0].streaming),
+            (Some(message_id), expected, streaming)
+        );
+    }
     server.shutdown().await;
 }
 

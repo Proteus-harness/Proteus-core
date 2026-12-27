@@ -15,7 +15,7 @@ use crate::{
 use super::{
     AgentRuntime, ReservedRunCompletion,
     execution::ExecutionAdmission,
-    history::prepare_owned_history_update,
+    history::prepare_terminal_history_update,
     steering::{
         ReservedUserMessage, RootTurnSettlement, SteeringModel, UserMessageReservation,
         weave_deliveries_into_output,
@@ -236,10 +236,12 @@ impl AgentRuntime {
             .as_ref()?
             .defer_display_capture()
             .await;
+        let retiring_now = !managed_idle || !success;
         if let Some(capture) = &mut display {
-            capture.local = self.session.history.lock().await.clone();
+            let history = self.session.history.lock().await;
+            capture.attach_local_history(&history, retiring_now);
         }
-        if !managed_idle || !success {
+        if retiring_now {
             // Never reuse failed execution state. Do not evict its storage
             // projection immediately before reading that same revision.
             self.session.unload_history(managed_idle).await;
@@ -588,7 +590,7 @@ impl AgentRuntime {
         drop(checkpoint_recorder);
         // Terminal rows have no checkpoint acknowledgement left to retain
         // them. Move the validated payload into the commit's history.
-        let history_update = match prepare_owned_history_update(
+        let history_update = match prepare_terminal_history_update(
             history,
             &user_message,
             workflow_output.new_messages,

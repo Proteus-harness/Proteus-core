@@ -125,31 +125,60 @@ impl HistoryCapture {
             .map(|binding| (binding.call_id.as_str(), binding))
             .collect::<HashMap<_, _>>();
         self.validate_reused_bindings(&bindings_by_call)?;
-        if compacted || proposed.starts_with(current) {
+        if compacted {
             return Ok((next, proposed.into_owned()));
         }
+        // A completed tool can make the proposed suffix differ after a very
+        // long equal prefix. Keep the first mismatch instead of comparing
+        // that immutable prefix again when checking whether the result can carry.
+        let first_difference = if let Some(prefix) = proposed.get(..current.len()) {
+            let Some(index) = prefix
+                .iter()
+                .zip(current)
+                .position(|(next, old)| next != old)
+            else {
+                return Ok((next, proposed.into_owned()));
+            };
+            Some(index)
+        } else {
+            None
+        };
         let recorded = self.calls.iter().filter(|(_, recorded)| *recorded).count();
         ensure!(
-            self.base + recorded == current.len() && proposed.starts_with(&current[..self.base]),
+            self.base + recorded == current.len()
+                && first_difference.map_or_else(
+                    || proposed.starts_with(&current[..self.base]),
+                    |index| index >= self.base,
+                ),
             "checkpoint discarded committed history without a new compaction"
         );
-        // Only recorded results can be carried across the checkpoint. Index
-        // the smaller side, keeping the first proposed row even for repeated IDs.
+        // Only recorded results can be carried across the checkpoint. One
+        // result needs only the first matching position, not a hash per row.
         let suffix = &current[self.base..];
-        let keys = if suffix.len() < proposed.len() {
-            suffix
-        } else {
-            proposed.as_ref()
-        };
-        let mut proposed_by_id: HashMap<_, _> =
-            keys.iter().map(|message| (message.id, None)).collect();
-        for (index, message) in proposed.iter().enumerate() {
-            if let Some(slot) = proposed_by_id.get_mut(&message.id) {
-                slot.get_or_insert(index);
+        let (single, proposed_by_id) = match suffix {
+            [message] => (
+                proposed.iter().position(|row| row.id == message.id),
+                HashMap::new(),
+            ),
+            _ => {
+                let keys = if suffix.len() < proposed.len() {
+                    suffix
+                } else {
+                    proposed.as_ref()
+                };
+                let mut positions: HashMap<_, _> =
+                    keys.iter().map(|message| (message.id, None)).collect();
+                for (index, message) in proposed.iter().enumerate() {
+                    if let Some(slot) = positions.get_mut(&message.id) {
+                        slot.get_or_insert(index);
+                    }
+                }
+                (None, positions)
             }
-        }
-        let accepted =
-            |message: &CanonicalMessage| proposed_by_id.get(&message.id).copied().flatten();
+        };
+        let accepted = |message: &CanonicalMessage| {
+            single.or_else(|| proposed_by_id.get(&message.id).copied().flatten())
+        };
         // Reserve space before copying the prefix: one pending result should
         // not double the retained capacity of the entire conversation.
         let carry = suffix
@@ -267,6 +296,9 @@ impl HistoryCapture {
                 lookup: OnceLock::new(),
             });
         }
+        if let [binding] = bindings {
+            return Self::new_single(history, appended, base, binding);
+        }
         // Only reserved identities and calls from this checkpoint can affect its
         // validation. Do not build an index of every message and part in the chat.
         let mut message_ids: HashSet<_> = bindings.iter().map(|b| b.message_id).collect();
@@ -289,24 +321,16 @@ impl HistoryCapture {
         }
         let mut calls = Vec::new();
         for binding in bindings {
-            ensure!(
-                binding.execution_call.id == binding.call_id,
-                "checkpoint execution call id disagrees with history binding"
-            );
+            Self::validate_execution_id(binding)?;
             let (count, recorded) = pending.remove(binding.call_id.as_str()).ok_or_else(|| {
                 anyhow::anyhow!("duplicate checkpoint tool binding {}", binding.call_id)
             })?;
-            ensure!(
+            Self::validate_history_binding(
+                binding,
                 message_ids.remove(&binding.message_id) && part_ids.remove(&binding.part_id),
-                "checkpoint result identities are not unique"
-            );
-            ensure!(
-                count != 0,
-                "checkpoint binding {} has no history call",
-                binding.call_id
-            );
-            ensure!(count == 1, "checkpoint binding has ambiguous history call");
-            ensure!(!recorded, "checkpoint binding already has a history result");
+                count,
+                recorded,
+            )?;
             calls.push((binding.clone(), false));
         }
         Ok(Self {
@@ -314,6 +338,61 @@ impl HistoryCapture {
             calls,
             lookup: OnceLock::new(),
         })
+    }
+
+    fn new_single(
+        history: &[CanonicalMessage],
+        appended: &[CanonicalMessage],
+        base: usize,
+        binding: &WorkflowToolResultBinding,
+    ) -> Result<Self> {
+        Self::validate_execution_id(binding)?;
+        let id = Some(binding.call_id.as_str());
+        let mut unique = true;
+        let mut count = 0u8;
+        let mut recorded = false;
+        // One pending call is the usual tool checkpoint. Fixed comparisons
+        // across both slices prove the same facts without request-sized
+        // hash work on unrelated old rows.
+        for message in history.iter().chain(appended) {
+            unique &= message.id != binding.message_id;
+            message.parts.for_each_binding(|part, call, result| {
+                unique &= part != binding.part_id;
+                count = count.saturating_add(u8::from(call == id));
+                recorded |= result == id;
+            });
+        }
+        Self::validate_history_binding(binding, unique, count, recorded)?;
+        Ok(Self {
+            base,
+            calls: vec![(binding.clone(), false)],
+            lookup: OnceLock::new(),
+        })
+    }
+
+    fn validate_execution_id(binding: &WorkflowToolResultBinding) -> Result<()> {
+        ensure!(
+            binding.execution_call.id == binding.call_id,
+            "checkpoint execution call id disagrees with history binding"
+        );
+        Ok(())
+    }
+
+    fn validate_history_binding(
+        binding: &WorkflowToolResultBinding,
+        unique: bool,
+        count: u8,
+        recorded: bool,
+    ) -> Result<()> {
+        ensure!(unique, "checkpoint result identities are not unique");
+        ensure!(
+            count != 0,
+            "checkpoint binding {} has no history call",
+            binding.call_id
+        );
+        ensure!(count == 1, "checkpoint binding has ambiguous history call");
+        ensure!(!recorded, "checkpoint binding already has a history result");
+        Ok(())
     }
 
     pub fn validate_call(&self, call: &ToolCall) -> Result<()> {

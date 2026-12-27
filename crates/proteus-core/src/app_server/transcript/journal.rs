@@ -27,7 +27,9 @@ use crate::{
         ToolCallRecordPhase, TurnSettled, TurnSettlementStatus,
     },
     domain::{CallId, PartId, SessionId, ThreadId, ToolCall, ToolCallResolution, TurnId},
-    model_standard::{CanonicalMessage, CanonicalPart, ContentPart, PartProvenance, PartScope},
+    model_standard::{
+        CanonicalMessage, CanonicalPart, ContentPart, MessageRole, PartProvenance, PartScope,
+    },
 };
 
 use super::{
@@ -582,6 +584,15 @@ fn take_requested_tool(
     super::requested_tool(call, parent_call_id, args)
 }
 
+fn can_donate_part(part: &CanonicalPart, hide_compactor_parts: bool) -> bool {
+    part.scope == PartScope::Conversation
+        && !(hide_compactor_parts && part.provenance == PartProvenance::Compactor)
+}
+
+fn can_donate_large_text(text: &String) -> bool {
+    text.len() >= 16 * 1024 && text.len() == text.capacity() && !text.trim_start().is_empty()
+}
+
 #[derive(Default)]
 struct TranscriptProjectionState {
     timestamps: TranscriptTimestamps,
@@ -601,6 +612,35 @@ impl TranscriptProjectionState {
 
     // Owned display payloads are separate from canonical state.
     fn append_owned_message(&mut self, message: &mut CanonicalMessage, hide_compactor_parts: bool) {
+        if message.parts.len() > 1 {
+            // The final display scan owns both bodies. A reasoning row is
+            // projected separately from the answer and needs no second copy.
+            let assistant = message.role == MessageRole::Assistant;
+            let mut donated = [None, None];
+            for (position, part) in message.parts.as_mut_slice().iter_mut().enumerate() {
+                if !can_donate_part(part, hide_compactor_parts) {
+                    continue;
+                }
+                let (donor, text) = match &mut part.payload {
+                    ContentPart::Text { text } => (&mut donated[0], text),
+                    ContentPart::Reasoning { text, .. }
+                    | ContentPart::ReasoningSummary { text }
+                        if assistant =>
+                    {
+                        (&mut donated[1], text)
+                    }
+                    _ => continue,
+                };
+                if donor.is_none() && can_donate_large_text(text) {
+                    *donor = Some((position, std::mem::take(text)));
+                    if donated[0].is_some() && donated[1].is_some() {
+                        break;
+                    }
+                }
+            }
+            self.append_message_donating(message, hide_compactor_parts, donated);
+            return;
+        }
         if let [part] = message.parts.as_mut_slice()
             && let ContentPart::ToolCall { call } = &mut part.payload
         {
@@ -630,6 +670,17 @@ impl TranscriptProjectionState {
             {
                 append_owned_transcript_tool_result(&mut self.transcript, result, Some(date));
             }
+            return;
+        }
+        if message.role == MessageRole::Assistant
+            && let [part] = message.parts.as_mut_slice()
+            && can_donate_part(part, hide_compactor_parts)
+            && let ContentPart::Reasoning { text, .. } | ContentPart::ReasoningSummary { text } =
+                &mut part.payload
+            && can_donate_large_text(text)
+        {
+            let thought = std::mem::take(text);
+            self.append_message_donating(message, hide_compactor_parts, [None, Some((0, thought))]);
             return;
         }
         if let [part] = message.parts.as_mut_slice()
@@ -667,25 +718,43 @@ impl TranscriptProjectionState {
     }
 
     fn append_message(&mut self, message: &CanonicalMessage, hide_compactor_parts: bool) {
+        self.append_message_donating(message, hide_compactor_parts, [None, None]);
+    }
+
+    fn append_message_donating(
+        &mut self,
+        message: &CanonicalMessage,
+        hide_compactor_parts: bool,
+        mut donated: [Option<(usize, String)>; 2],
+    ) {
         // Keep canonical payloads borrowed: duplicate checkpoints and hidden
         // parts must not be copied merely to discard them before rendering.
         let mut parts = message
             .parts
             .iter()
-            .filter(|part| {
+            .enumerate()
+            .filter_map(|(position, part)| {
                 if !self.seen_parts.insert(part.part_id)
                     || part.scope != PartScope::Conversation
                     || (hide_compactor_parts && part.provenance == PartProvenance::Compactor)
                 {
-                    return false;
+                    return None;
                 }
-                match &part.payload {
+                let visible = match &part.payload {
                     ContentPart::ToolCall { call } => self.seen_calls.insert(call.id.clone()),
                     ContentPart::ToolResult { result } => {
                         self.seen_results.insert(result.call_id.clone())
                     }
                     _ => true,
-                }
+                };
+                visible.then(|| {
+                    let owned = donated
+                        .iter_mut()
+                        .find(|entry| entry.as_ref().is_some_and(|(index, _)| *index == position))
+                        .and_then(Option::take)
+                        .map(|(_, text)| text);
+                    (part, owned)
+                })
             })
             .peekable();
         if parts.peek().is_some() {

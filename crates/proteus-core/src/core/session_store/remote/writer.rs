@@ -2,9 +2,9 @@ use super::*;
 use anyhow::Context;
 use proteus_contracts::{
     contracts::{
-        ExecutionAttribution, SessionStorageFailure, StorageCommit, StorageCommitAck,
-        StorageMetadataDocument, StorageRecordAttribution, StorageResumeState, StorageRevision,
-        StorageSnapshot, StorageWriterLease,
+        ExecutionAttribution, SessionStorageFailure, StorageBlobRef, StorageCommit,
+        StorageCommitAck, StorageMetadataDocument, StorageRecordAttribution, StorageResumeState,
+        StorageRevision, StorageSnapshot, StorageWriterLease,
     },
     domain::new_record_id,
     storage::journal::{HistoryMutated, HistoryMutationKind, JournalEntry, JournalRecord},
@@ -74,6 +74,7 @@ pub(super) struct SessionHandles {
     writer: Arc<tokio::sync::Mutex<RemoteWriter>>,
     display_writer_live: Arc<AtomicBool>,
     pub(super) publishing: std::sync::Mutex<Option<Arc<view::PublishingTranscript>>>,
+    pub(super) context_counts: view::ContextCountMemo,
     // No result lives here. Only competing cold HTTP display repairs use this lock.
     #[cfg(unix)]
     pub(super) display_repair: std::sync::OnceLock<Arc<tokio::sync::Mutex<()>>>,
@@ -129,6 +130,7 @@ pub(super) fn shared_handles(
             display_writer_live: writer.display_writer_live.clone(),
             writer: Arc::new(tokio::sync::Mutex::new(writer)),
             publishing: Default::default(),
+            context_counts: Default::default(),
             #[cfg(unix)]
             display_repair: Default::default(),
         })
@@ -627,6 +629,9 @@ impl RemoteSessionStore {
             }
             (base.snapshot.clone(), records)
         };
+        // Pin a live seed only now. An expired hint takes the same fixed
+        // snapshot read without a local prefix, not a different source.
+        let local = local.resolve();
         let response = self
             .service
             .execute_blocking_with_history(
@@ -634,7 +639,7 @@ impl RemoteSessionStore {
                     snapshot: end.clone(),
                     point: StorageHistoryPoint::Current,
                 },
-                &local,
+                local.as_deref().map(Vec::as_slice).unwrap_or_default(),
             )
             .ok()?;
         drop(local);
@@ -973,13 +978,11 @@ impl RemoteSessionStore {
         })
         .await
     }
-    pub(crate) async fn put_blob(&self, bytes: Vec<u8>) -> Result<(String, PathBuf)> {
-        use base64::Engine as _;
-        let expected = proteus_contracts::contracts::StorageBlobRef {
-            sha256: sha256_bytes(&bytes),
-            bytes: u64::try_from(bytes.len())?,
-        };
-        let data_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    pub(crate) async fn put_blob(
+        &self,
+        data_base64: String,
+        expected: StorageBlobRef,
+    ) -> Result<(String, PathBuf)> {
         self.transaction(move |writer| {
             Box::pin(async move {
                 let lease = writer.acquire().await?;
