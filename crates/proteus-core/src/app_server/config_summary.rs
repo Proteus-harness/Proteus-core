@@ -142,8 +142,8 @@ impl super::AppServerHandle {
         let module_epoch = snapshot.epoch;
         let config = snapshot.assembly_plan.config();
         use super::model_selection::{
-            cached_inactive_model_options, configured_inactive_model_groups,
-            inactive_model_options, selection_summary,
+            cached_inactive_model_catalogs, configured_inactive_model_groups,
+            inactive_model_catalogs, selection_summary,
         };
         if matches!(catalog, CatalogScope::Local) {
             let snapshot = snapshot.clone();
@@ -178,11 +178,11 @@ impl super::AppServerHandle {
             })
         };
         let last_catalog = |provider: &str| snapshot.registry.last_shared_model_catalog(provider);
-        let (active, inactive_options, catalog_pending, rearm_idle) = match catalog {
+        let (active, inactive_catalogs, catalog_pending, rearm_idle) = match catalog {
             CatalogScope::All => {
                 let (active, inactive) = tokio::join!(
                     snapshot.registry.discover_active_model_catalog(),
-                    inactive_model_options(config, model_ref.as_ref(), &snapshot.registry),
+                    inactive_model_catalogs(config, model_ref.as_ref(), &snapshot.registry),
                 );
                 (
                     active_catalog(active.map(|(catalog, _)| catalog)),
@@ -193,7 +193,7 @@ impl super::AppServerHandle {
             }
             scope => {
                 let groups = configured_inactive_model_groups(config, model_ref.as_ref());
-                let cached_inactive = || cached_inactive_model_options(groups, last_catalog);
+                let cached_inactive = || cached_inactive_model_catalogs(groups, last_catalog);
                 if matches!(scope, CatalogScope::Active) {
                     let active = snapshot.registry.discover_active_model_catalog().await;
                     let rearm_idle = !matches!(&active, Ok((_, false)));
@@ -225,15 +225,8 @@ impl super::AppServerHandle {
         let session_settings = super::session_settings::compose(self, &state, &selection).await;
         let reasoning = state.reasoning;
         let mode = state.permission_mode;
-        let model_options = if selection.models.is_empty() {
-            inactive_options
-        } else {
-            // This is the final list; keep any existing capacity, but don't
-            // reserve extra rows for growth after merging the known suffix.
-            selection.models.reserve_exact(inactive_options.len());
-            selection.models.extend(inactive_options);
-            selection.models
-        };
+        let mut model_options = selection.models;
+        inactive_catalogs.append_to(&mut model_options);
         // Report the file list captured with the applied module epoch, not
         // files currently present on disk but not yet loaded.
         let config_files = snapshot

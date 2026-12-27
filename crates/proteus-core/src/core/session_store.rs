@@ -39,6 +39,7 @@ pub(crate) mod read_cache {
         // These text bodies are always emitted with their full UTF-8 bytes
         // or a longer JSON escape, in addition to the row object itself.
         fn raw_body_bytes(&self) -> usize;
+        fn bytes_within(&self, budget: usize) -> Option<usize>;
     }
 
     impl TranscriptRowSize for AppTranscriptMessage {
@@ -50,11 +51,19 @@ pub(crate) mod read_cache {
                     .map_or(0, String::len),
             )
         }
+
+        fn bytes_within(&self, budget: usize) -> Option<usize> {
+            super::remote::view::full_transcript_row_bytes(self, budget)
+        }
     }
 
     impl TranscriptRowSize for super::CompactTextRow {
         fn raw_body_bytes(&self) -> usize {
             self.text.as_str().len()
+        }
+
+        fn bytes_within(&self, budget: usize) -> Option<usize> {
+            self.bytes_within(budget)
         }
     }
 
@@ -100,9 +109,15 @@ pub(crate) mod read_cache {
                 let row = &rows[i];
                 // The mandatory bodies alone exhaust the budget. Do not
                 // walk a huge string in the serializer merely to reject it.
-                if row.raw_body_bytes() < budget
-                    && let Some(bytes) = crate::json_size::encoded_len(row, budget)
-                {
+                let raw = row.raw_body_bytes();
+                let bytes = if raw >= budget {
+                    None
+                } else if raw >= super::remote::view::WIDE_TEXT_BYTES {
+                    row.bytes_within(budget)
+                } else {
+                    crate::json_size::encoded_len(row, budget)
+                };
+                if let Some(bytes) = bytes {
                     budget -= bytes;
                 } else {
                     range.start = (i + 1).min(range.end - 1);

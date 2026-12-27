@@ -97,56 +97,78 @@ impl<'a> TurnUsage<'a> {
         before: usize,
         rows: &mut [AppTranscriptMessage],
     ) {
-        if matches!(entry, JournalEntry::TurnOpened(_))
-            && (!self.unread.is_empty() || !self.deferred.is_empty())
-        {
-            self.turns.entry(turn).or_default();
+        // A render with no usage evidence or tracked turns has no footer
+        // work. A retained turn table still needs the ordinary reset path.
+        if self.unread.is_empty() && self.deferred.is_empty() && self.turns.capacity() == 0 {
+            return;
         }
-        if let JournalEntry::HistoryMutated(mutation) = entry
-            && super::resets_transcript(mutation)
-        {
-            if self.turns.capacity() >= 4_096 {
-                // A replacement invalidates all prior row positions. Do not
-                // carry a large interrupted turn table through the new scan.
-                self.turns = HashMap::new();
-            } else {
-                self.turns.clear();
+        match entry {
+            JournalEntry::TurnOpened(_) if !self.unread.is_empty() || !self.deferred.is_empty() => {
+                let active = self.turns.entry(turn).or_default();
+                active.observe_rows(before, rows);
+                return;
             }
-        }
-        if let JournalEntry::ModelResponseRecorded(response) = entry
-            && let Some(request) = self.request(response.exchange_id)
-            && request.turn_id == Some(turn)
-            && request.origin == ModelCallOrigin::Direct
-            && request.status == ModelUsageStatus::Completed
-        {
-            self.turns.entry(turn).or_default().add(request);
-        }
-        // Only newly visible users close a block: a checkpoint can repeat
-        // the prompt or commit steering after an already rendered response.
-        if let Some(active) = self.turns.get_mut(&turn) {
-            for index in before..rows.len() {
-                if rows[index].role == "user" {
-                    active.finish_block(rows);
+            JournalEntry::HistoryMutated(mutation) if super::resets_transcript(mutation) => {
+                if self.turns.capacity() >= 4_096 {
+                    // A replacement invalidates all prior row positions. Do not
+                    // carry a large interrupted turn table through the new scan.
+                    self.turns = HashMap::new();
                 } else {
-                    active.row = Some(index);
+                    self.turns.clear();
+                }
+                return;
+            }
+            JournalEntry::ModelResponseRecorded(response) => {
+                if let Some(request) = self.request(response.exchange_id)
+                    && request.turn_id == Some(turn)
+                    && request.origin == ModelCallOrigin::Direct
+                    && request.status == ModelUsageStatus::Completed
+                {
+                    let active = self.turns.entry(turn).or_default();
+                    active.add(request);
+                    active.observe_rows(before, rows);
+                    return;
                 }
             }
-        }
-        if matches!(entry, JournalEntry::TurnSettled(_))
-            && let Some(mut done) = self.turns.remove(&turn)
-        {
-            done.finish_block(rows);
-            let capacity = self.turns.capacity();
-            let remaining = self.turns.len();
-            // Reclaim a drained burst without rehashing at every settlement.
-            if capacity >= 4_096 && remaining <= capacity / 4 {
-                self.turns.shrink_to(16.max(remaining * 2));
+            JournalEntry::TurnSettled(_) => {
+                if let Some(mut done) = self.turns.remove(&turn) {
+                    // A failed settlement can itself add a visible row.
+                    done.observe_rows(before, rows);
+                    done.finish_block(rows);
+                    let capacity = self.turns.capacity();
+                    let remaining = self.turns.len();
+                    // Reclaim a drained burst without rehashing at every settlement.
+                    if capacity >= 4_096 && remaining <= capacity / 4 {
+                        self.turns.shrink_to(16.max(remaining * 2));
+                    }
+                }
+                return;
             }
+            _ => {}
+        }
+        // Resolved tool cards, duplicate appends and stream announcements
+        // normally leave the visible rows unchanged. They cannot move a footer.
+        if before < rows.len()
+            && let Some(active) = self.turns.get_mut(&turn)
+        {
+            active.observe_rows(before, rows);
         }
     }
 }
 
 impl Turn {
+    fn observe_rows(&mut self, before: usize, rows: &mut [AppTranscriptMessage]) {
+        // Only newly visible users close a block: a checkpoint can repeat
+        // the prompt or commit steering after an already rendered response.
+        for index in before..rows.len() {
+            if rows[index].role == "user" {
+                self.finish_block(rows);
+            } else {
+                self.row = Some(index);
+            }
+        }
+    }
+
     fn finish_block(&mut self, rows: &mut [AppTranscriptMessage]) {
         if let Some(row) = self.row.take().and_then(|i| rows.get_mut(i)) {
             row.turn_metrics = self.metrics.take();
@@ -388,4 +410,106 @@ fn retiring_open_turns_reclaims_their_metrics_slots_without_losing_new_footers()
         eprintln!("turn slots after reset={reset}: {peak} -> {retained}");
         assert!(retained <= peak / 2);
     }
+}
+
+#[test]
+fn hidden_response_and_settlement_row_keep_usage_on_the_right_block() {
+    use crate::domain::{ModelRef, new_exchange_id, new_turn_id};
+    use proteus_contracts::{
+        model_standard::{
+            CanonicalMessage, CanonicalModelResponse, FinishReason, MessageRole, TokenUsage,
+        },
+        storage::journal::{
+            ModelResponseOutcome, ModelResponseRecorded, TurnSettled, TurnSettlementStatus,
+        },
+    };
+
+    let turn = new_turn_id();
+    let ledger = [10, 20].map(|input| ModelRequestUsage {
+        exchange_id: new_exchange_id(),
+        turn_id: Some(turn),
+        model: ModelRef::new("fixture", "model"),
+        origin: ModelCallOrigin::Direct,
+        started_at_ms: 10,
+        finished_at_ms: Some(14),
+        status: ModelUsageStatus::Completed,
+        finish_reason: None,
+        usage: Some(TokenUsage::new(input, 2)),
+        message_count: 1,
+        tool_count: 0,
+        reasoning_effort: None,
+        max_output_tokens: None,
+    });
+    let response = |index: usize| {
+        JournalEntry::ModelResponseRecorded(ModelResponseRecorded {
+            exchange_id: ledger[index].exchange_id,
+            outcome: ModelResponseOutcome::Response {
+                response: CanonicalModelResponse::new(
+                    CanonicalMessage::text(MessageRole::Assistant, "answer"),
+                    vec![],
+                    FinishReason::Stop,
+                ),
+            },
+        })
+    };
+    let row = |role: &str| AppTranscriptMessage {
+        message_id: None,
+        timestamp_ms: None,
+        phase: None,
+        role: role.into(),
+        text: String::new(),
+        images: vec![],
+        tool: None,
+        subagent: None,
+        streaming: false,
+        turn_metrics: None,
+    };
+    let mut usage = TurnUsage::new(&ledger);
+    let mut rows = vec![row("assistant")];
+    usage.observe(turn, &response(0), 0, &mut rows);
+    // The second response doesn't render another row. It still contributes
+    // to the active block, which a newly visible steering prompt closes.
+    usage.observe(turn, &response(1), 1, &mut rows);
+    rows.push(row("user"));
+    let no_body =
+        JournalEntry::HistoryMutated(proteus_contracts::storage::journal::HistoryMutated {
+            previous_revision: 1,
+            new_revision: 2,
+            mutation: proteus_contracts::storage::journal::HistoryMutationKind::Append,
+            messages: vec![],
+            compaction: None,
+            tool_results: vec![],
+        });
+    usage.observe(turn, &no_body, 1, &mut rows);
+    assert_eq!(
+        rows[0].turn_metrics.as_ref().unwrap().input_tokens,
+        Some(30)
+    );
+    assert!(rows[1].turn_metrics.is_none());
+
+    // A failed settlement can append a new footer host rather than moving a
+    // previously attached block's counters to the failure message.
+    rows.push(row("system"));
+    let failed = JournalEntry::TurnSettled(TurnSettled {
+        status: TurnSettlementStatus::Error,
+        output: None,
+        error: Some("fixture".into()),
+    });
+    usage.observe(turn, &failed, 2, &mut rows);
+    assert_eq!(
+        rows[0].turn_metrics.as_ref().unwrap().input_tokens,
+        Some(30)
+    );
+    assert!(rows[2].turn_metrics.is_none());
+
+    let mut pending = TurnUsage::new(&ledger);
+    let mut rows = vec![row("assistant"), row("system")];
+    pending.observe(turn, &response(0), 0, &mut rows[..1]);
+    pending.observe(turn, &response(1), 1, &mut rows[..1]);
+    pending.observe(turn, &failed, 1, &mut rows);
+    assert!(rows[0].turn_metrics.is_none());
+    assert_eq!(
+        rows[1].turn_metrics.as_ref().unwrap().input_tokens,
+        Some(30)
+    );
 }

@@ -402,6 +402,31 @@ fn walk_until(
     Ok((files, empty_dirs, false))
 }
 
+/// ASCII without uppercase can borrow the original pathname for scoring.
+fn ascii_without_uppercase(bytes: &[u8]) -> bool {
+    const HIGH: u64 = u64::from_ne_bytes([0x80; 8]);
+    const FIRST: u64 = u64::from_ne_bytes([b'A'; 8]);
+    const END: u64 = u64::from_ne_bytes([b'Z' + 1; 8]);
+    // Keep the ordinary early exit for a leading uppercase/Unicode name.
+    if bytes
+        .first()
+        .is_some_and(|byte| !byte.is_ascii() || byte.is_ascii_uppercase())
+    {
+        return false;
+    }
+    let (words, tail) = bytes.as_chunks::<8>();
+    words.iter().all(|&bytes| {
+        let word = u64::from_ne_bytes(bytes);
+        // With every high bit set, subtracting either bound cannot borrow
+        // across byte lanes. The lane keeps that bit iff it meets the bound.
+        let marked = word | HIGH;
+        let uppercase = (marked - FIRST) & !(marked - END);
+        (word | uppercase) & HIGH == 0
+    }) && tail
+        .iter()
+        .all(|byte| byte.is_ascii() && !byte.is_ascii_uppercase())
+}
+
 /// Every term must match the path; `None` otherwise. Higher is better:
 /// a match in the file name beats one spread over directories, a
 /// contiguous match beats a scattered subsequence.
@@ -413,10 +438,7 @@ fn score(
     ascii_scratch: &mut String,
 ) -> Option<i64> {
     let folded;
-    let lower = if path
-        .bytes()
-        .all(|byte| byte.is_ascii() && !byte.is_ascii_uppercase())
-    {
+    let lower = if ascii_without_uppercase(path.as_bytes()) {
         path
     } else if path.is_ascii() {
         // ASCII case folding preserves byte offsets. Reuse storage across
@@ -830,6 +852,22 @@ mod tests {
         assert_eq!(score(&terms("İ"), "путь/i\u{307}"), Some(3999));
         assert_eq!(score(&terms("ЖЯ"), "Я/Ж_Я"), Some(76));
         assert_eq!(score(&terms("ЖЯ İ"), "Я/Ж_Я"), None);
+    }
+
+    #[test]
+    fn packed_ascii_classification_matches_each_byte_at_each_offset() {
+        let mut bytes = [b';'; 31];
+        for offset in 0..bytes.len() {
+            for value in 0..=u8::MAX {
+                bytes[offset] = value;
+                assert_eq!(
+                    ascii_without_uppercase(&bytes),
+                    value.is_ascii() && !value.is_ascii_uppercase(),
+                    "{offset}: {value}"
+                );
+            }
+            bytes[offset] = b';';
+        }
     }
 
     #[test]

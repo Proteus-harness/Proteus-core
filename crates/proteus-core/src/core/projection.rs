@@ -27,6 +27,7 @@ pub(crate) struct Excluded {
 }
 
 pub(super) struct Candidates {
+    input_rows: usize,
     messages: Vec<MessageId>,
     tools: Vec<(MessageId, String)>,
 }
@@ -51,11 +52,72 @@ impl Candidates {
                 _ => {}
             }
         }
-        Some(Self { messages, tools })
+        Some(Self {
+            input_rows: rows.len(),
+            messages,
+            tools,
+        })
+    }
+
+    // Hooks that only add instructions or change text usually preserve the
+    // selected row identities and their order. Prove that before allocating
+    // any membership tables; a mismatch always uses the general projection.
+    fn ordered_ids_survive(&self, after: &[CanonicalMessage]) -> bool {
+        let mut messages = self.messages.as_slice();
+        let mut tools = self.tools.as_slice();
+        if messages.is_empty() && tools.is_empty() {
+            return true;
+        }
+        // Keep the short path and typical truncation on the existing code.
+        if self.input_rows < 128 || after.len() < self.input_rows {
+            return false;
+        }
+        // Reject a changed tail before walking a long prefix. The probe is
+        // bounded since an edited request can end in unrelated rows.
+        let last = after.iter().rev().take(32).find(|row| {
+            row.role == MessageRole::Assistant
+                || (row.role == MessageRole::Tool
+                    && row.tool_call_id.as_ref().is_some_and(|id| !id.is_empty()))
+        });
+        let tail_matches = last.is_some_and(|row| {
+            let expected = if row.role == MessageRole::Assistant {
+                messages.last()
+            } else {
+                tools.last().map(|(id, _)| id)
+            };
+            expected == Some(&row.id)
+        });
+        if !tail_matches {
+            return false;
+        }
+        for row in after {
+            match row.role {
+                MessageRole::Assistant if let Some((id, rest)) = messages.split_first() => {
+                    if *id != row.id {
+                        return false;
+                    }
+                    messages = rest;
+                }
+                MessageRole::Tool
+                    if row.tool_call_id.as_ref().is_some_and(|id| !id.is_empty())
+                        && let Some(((id, _), rest)) = tools.split_first() =>
+                {
+                    if *id != row.id {
+                        return false;
+                    }
+                    tools = rest;
+                }
+                _ => {}
+            }
+            if messages.is_empty() && tools.is_empty() {
+                return true;
+            }
+        }
+        false
     }
 
     fn removed(mut self, after: &[CanonicalMessage]) -> Excluded {
-        if after.len() > ROWS {
+        if after.len() > ROWS || self.ordered_ids_survive(after) {
             return Excluded::default();
         }
         let retained: HashSet<_> = after.iter().map(|m| m.id).collect();
@@ -107,6 +169,44 @@ impl Visibility {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ordered_proof_allows_body_edits_but_does_not_guess_missing_ids() {
+        let rows = (0..256)
+            .map(|i| match i % 3 {
+                0 => CanonicalMessage::text(MessageRole::User, "input"),
+                1 => CanonicalMessage::text(MessageRole::Assistant, "answer"),
+                _ => CanonicalMessage::text(MessageRole::Tool, "result")
+                    .with_tool_call_id(format!("call-{i}")),
+            })
+            .collect::<Vec<_>>();
+        let mut response = rows.clone();
+        response.insert(
+            0,
+            CanonicalMessage::text(MessageRole::System, "instructions"),
+        );
+        response[3].tool_call_id = Some("renamed call".into());
+        let before = || Candidates::capture(&rows).unwrap();
+        assert!(before().ordered_ids_survive(&response));
+        let unchanged = before().removed(&response);
+        assert!(unchanged.messages.is_empty() && unchanged.tools.is_empty());
+
+        let absent = response.remove(2).id;
+        response.push(CanonicalMessage::text(MessageRole::User, "another prompt"));
+        assert!(!before().ordered_ids_survive(&response));
+        assert_eq!(before().removed(&response).messages, [absent]);
+        response.push(
+            CanonicalMessage::text(MessageRole::User, "retained by identity").with_id(absent),
+        );
+        assert!(before().removed(&response).messages.is_empty());
+
+        let call = rows[2].tool_call_id.as_ref().unwrap().clone();
+        response.retain(|row| row.id != rows[2].id);
+        response.push(
+            CanonicalMessage::text(MessageRole::Tool, "rehosted result").with_tool_call_id(call),
+        );
+        assert!(before().removed(&response).tools.is_empty());
+    }
+
     #[test]
     fn projections_follow_ids_not_text_and_never_annotate_ambiguous_calls() {
         let user = CanonicalMessage::text(MessageRole::User, "same");

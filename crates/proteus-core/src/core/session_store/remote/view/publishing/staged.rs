@@ -138,9 +138,216 @@ fn large_text(row: &TranscriptRowRef<'_>) -> bool {
     bytes >= STREAM_TEXT_BYTES
 }
 
+// The staged writer will still serialize and validate every row. This
+// estimate is only used when it can prove the exact JSON exceeds the hot budget.
+fn exceeds_body_lower_bound(rows: &DisplayRows, limit: usize) -> bool {
+    use crate::core::session_read_cache::TranscriptRowSize;
+
+    fn crosses<T: TranscriptRowSize>(
+        rows: &[T],
+        mut remaining: usize,
+        shell: impl Fn(&T) -> usize,
+    ) -> bool {
+        let bound = |row: &T| row.raw_body_bytes().saturating_add(shell(row));
+        let len = rows.len();
+        if len >= 4_096 {
+            // Small reads and short lists with one large result can use
+            // the proof directly. On long lists, skip an unpromising pass.
+            // The sample never decides whether a projection is too large.
+            let sample = [0, len / 4, len / 2, len - 1]
+                .into_iter()
+                .fold(0_usize, |sum, i| sum.saturating_add(bound(&rows[i])));
+            if sample.saturating_mul(len) <= remaining.saturating_mul(4) {
+                return false;
+            }
+        }
+        for row in rows {
+            let lower_bound = bound(row);
+            let Some(next) = remaining.checked_sub(lower_bound) else {
+                return true;
+            };
+            remaining = next;
+        }
+        false
+    }
+
+    // No schema estimate is needed for a short list with one large tool
+    // result. For thousands of rows, the mandatory object fields can alone
+    // exhaust the budget even when every body is empty.
+    let (without_id, with_id) = if rows.len() >= 4_096 {
+        minimum_wire_shells()
+    } else {
+        (0, 0)
+    };
+    // Both row representations have the same object fields; keep the
+    // existing exact serializer for all sizes that this floor cannot prove.
+    // A modern Unix millisecond stamp has at least 13 digits instead of
+    // the single digit in the measured shell. Older or absent times need
+    // no estimate; the exact fallback still counts them.
+    let time_floor = |timestamp_ms| usize::from(timestamp_ms >= 1_000_000_000_000) * 12;
+    match rows {
+        DisplayRows::Full(rows) => crosses(rows, limit, |row| {
+            let shell = if row.message_id.is_some() {
+                with_id
+            } else {
+                without_id
+            };
+            shell
+                .saturating_add(row.role.len())
+                .saturating_add(time_floor(row.timestamp_ms.unwrap_or(0)))
+        }),
+        DisplayRows::Text(rows) => {
+            // Compact rows always have an ID and their shortest role is user.
+            crosses(rows, limit, |row| {
+                with_id
+                    .saturating_add("user".len())
+                    .saturating_add(time_floor(row.timestamp_ms))
+            })
+        }
+    }
+}
+
+fn minimum_wire_shells() -> (usize, usize) {
+    static SHELLS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *SHELLS.get_or_init(|| {
+        // Smallest unconditional JSON fields: a one-digit timestamp, true,
+        // empty required strings/array and null optional fields. A present
+        // phase, image, tool, subagent or metrics field can only add bytes.
+        let mut row = AppTranscriptMessage {
+            message_id: None,
+            timestamp_ms: Some(0),
+            phase: None,
+            role: String::new(),
+            text: String::new(),
+            images: Vec::new(),
+            tool: None,
+            subagent: None,
+            streaming: true,
+            turn_metrics: None,
+        };
+        let size =
+            |row: &AppTranscriptMessage| crate::json_size::exact_encoded_len(row).unwrap_or(0);
+        let without_id = size(&row);
+        row.message_id = Some(crate::domain::MessageId::nil());
+        (without_id, size(&row))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn staging_size_proof_preserves_exact_budget_and_richer_fallback() {
+    use crate::core::CompactTextRow;
+    use proteus_contracts::{
+        app_protocol::AppTranscriptTool,
+        domain::MessageId,
+        model_standard::{MessagePhase, MessageRole},
+    };
+    const HOT: usize = 8 * 1024 * 1024;
+    let row = AppTranscriptMessage {
+        message_id: None,
+        timestamp_ms: Some(0),
+        phase: None,
+        role: String::new(),
+        text: String::new(),
+        images: Vec::new(),
+        tool: None,
+        subagent: None,
+        streaming: true,
+        turn_metrics: None,
+    };
+    let exact = |rows: &DisplayRows| {
+        let size = match rows {
+            DisplayRows::Full(rows) => crate::json_size::exact_encoded_len(rows),
+            DisplayRows::Text(rows) => crate::json_size::exact_encoded_len(rows),
+        };
+        let bytes = size.unwrap();
+        assert!(!exceeds_body_lower_bound(rows, bytes));
+        assert_eq!(Staged::exceeds_budget(rows), bytes > HOT);
+        bytes
+    };
+    let single_empty = crate::json_size::exact_encoded_len(&[&row]).unwrap();
+    for size in [HOT - 1, HOT, HOT + 1] {
+        let single = AppTranscriptMessage {
+            text: "z".repeat(size - single_empty),
+            ..row.clone()
+        };
+        assert_eq!(exact(&DisplayRows::Full(vec![single])), size);
+    }
+
+    // An under-budget raw body can still exceed the limit after escaping.
+    // Unmeasured metadata is left to the same exact serializer.
+    for use_metadata in [false, true] {
+        let mut rich = row.clone();
+        if use_metadata {
+            rich.tool = Some(AppTranscriptTool {
+                parent_call_id: None,
+                terminal: None,
+                call_id: "call".into(),
+                name: "fixture".into(),
+                args: serde_json::Value::Null,
+                effective_args: None,
+                status: "done".into(),
+                result: Some("short".into()),
+                metadata: serde_json::json!({"notes": "x".repeat(HOT)}),
+            });
+        } else {
+            rich.text = "\n".repeat(HOT / 2);
+        }
+        let rows = DisplayRows::Full(vec![rich]);
+        assert!(!exceeds_body_lower_bound(&rows, HOT));
+        assert!(exact(&rows) > HOT);
+    }
+
+    for count in [4_095, 4_096, 50_000] {
+        let full = DisplayRows::Full(
+            (0..count)
+                .map(|i| AppTranscriptMessage {
+                    message_id: (i % 7 != 0).then(|| MessageId::from_u128(i as u128)),
+                    timestamp_ms: (i % 2 == 0).then_some(-91),
+                    phase: (i % 3 == 0).then_some(MessagePhase::Commentary),
+                    role: ["user", "assistant", ""][(i % 3) as usize].into(),
+                    text: "🦀\0\"".into(),
+                    streaming: i % 4 == 0,
+                    ..row.clone()
+                })
+                .collect(),
+        );
+        let mut compact = DisplayRows::Text(
+            (0..count)
+                .map(|i| CompactTextRow {
+                    message_id: MessageId::nil(),
+                    timestamp_ms: if i % 2 == 0 { -12 } else { 0 },
+                    phase: (i % 3 == 0).then_some(MessagePhase::FinalAnswer),
+                    role: if i % 3 == 0 {
+                        MessageRole::User
+                    } else {
+                        MessageRole::Assistant
+                    },
+                    text: String::new().into(),
+                })
+                .collect(),
+        );
+        for rows in [&full, &compact] {
+            exact(rows);
+        }
+        if count == 50_000
+            && let DisplayRows::Text(ref mut rows) = compact
+        {
+            for row in rows {
+                row.timestamp_ms = 1_700_413_321_431;
+            }
+            assert!(exceeds_body_lower_bound(&compact, HOT));
+            assert!(exact(&compact) > HOT);
+        }
+    }
+}
+
 impl Staged {
     pub(super) fn exceeds_budget(rows: &DisplayRows) -> bool {
         const HOT: usize = 8 * 1024 * 1024;
+        if exceeds_body_lower_bound(rows, HOT) {
+            return true;
+        }
         let small = match rows {
             DisplayRows::Full(rows) => crate::json_size::encoded_len(rows, HOT),
             DisplayRows::Text(rows) => crate::json_size::encoded_len(rows, HOT),

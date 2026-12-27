@@ -467,6 +467,64 @@ async fn execute_tool_batch(
     Ok(results)
 }
 
+// The batch has already reserved its final result vector. Append completed
+// values there; only a completion out of order needs a compact permutation.
+struct ParallelResultTail<'a, T> {
+    values: &'a mut Vec<T>,
+    start: usize,
+    order: Option<Vec<usize>>,
+}
+
+impl<'a, T> ParallelResultTail<'a, T> {
+    fn new(values: &'a mut Vec<T>) -> Self {
+        Self {
+            start: values.len(),
+            values,
+            order: None,
+        }
+    }
+
+    fn push(&mut self, index: usize, count: usize, value: T) {
+        let slot = self.values.len() - self.start;
+        if slot != index && self.order.is_none() {
+            let mut order = Vec::with_capacity(count);
+            order.extend(0..slot);
+            self.order = Some(order);
+        }
+        if let Some(order) = &mut self.order {
+            order.push(index);
+        }
+        self.values.push(value);
+    }
+
+    fn discard_all(&mut self) {
+        self.order = None;
+        *self.values = Vec::new();
+        self.start = 0;
+    }
+
+    fn finish(mut self, count: usize) {
+        assert_eq!(self.values.len() - self.start, count, "completed calls");
+        if let Some(order) = &mut self.order {
+            for slot in 0..order.len() {
+                while order[slot] != slot {
+                    let target = order[slot];
+                    self.values.swap(self.start + slot, self.start + target);
+                    order.swap(slot, target);
+                }
+            }
+        }
+        self.start = self.values.len();
+    }
+}
+
+impl<T> Drop for ParallelResultTail<'_, T> {
+    fn drop(&mut self) {
+        // Cancellation cannot expose the incomplete tail or change older results.
+        self.values.truncate(self.start);
+    }
+}
+
 /// Parallel calls must all settle, including after one returns an error.
 /// Keep request order and first-in-request error precedence without retaining
 /// unreturnable outputs behind an unrelated slow sibling.
@@ -483,16 +541,15 @@ async fn collect_parallel_group<T>(
         .enumerate()
         .map(|(index, call)| async move { (index, call.await) })
         .collect();
-    let mut ordered: Vec<_> = std::iter::repeat_with(|| None).take(count).collect();
+    let mut tail = ParallelResultTail::new(results);
     let mut first_error: Option<(usize, anyhow::Error)> = None;
     while let Some((index, outcome)) = pending.next().await {
         match outcome {
-            Ok(value) if first_error.is_none() => ordered[index] = Some(value),
+            Ok(value) if first_error.is_none() => tail.push(index, count, value),
             Ok(_) => {}
             Err(error) => {
                 if first_error.is_none() {
-                    ordered = Vec::new();
-                    *results = Vec::new();
+                    tail.discard_all();
                 }
                 if first_error
                     .as_ref()
@@ -506,7 +563,7 @@ async fn collect_parallel_group<T>(
     if let Some((_, error)) = first_error {
         return Err(error);
     }
-    results.extend(ordered.into_iter().map(|row| row.expect("completed call")));
+    tail.finish(count);
     Ok(())
 }
 
@@ -533,6 +590,31 @@ async fn parallel_group_releases_failed_outputs_without_cancelling_siblings() {
     assert!(weak.upgrade().is_none());
     finish.send(()).unwrap();
     assert_eq!(collection.await.unwrap_err().to_string(), "earlier error");
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn canceling_a_pending_parallel_group_discards_only_its_appended_tail() {
+    let previous = std::sync::Arc::new(0);
+    let completed = std::sync::Arc::new(1);
+    let weak = std::sync::Arc::downgrade(&completed);
+    let mut results = Vec::with_capacity(3);
+    results.push(previous.clone());
+    let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
+    let calls = [
+        Box::pin(async move {
+            receiver.await?;
+            Ok(std::sync::Arc::new(2))
+        }) as std::pin::Pin<Box<dyn Future<Output = _> + Send>>,
+        Box::pin(async move { Ok(completed) }),
+    ];
+    let mut group = Box::pin(collect_parallel_group(calls.into_iter(), &mut results));
+    assert!(futures_util::poll!(&mut group).is_pending());
+    assert!(weak.upgrade().is_some());
+    drop(group);
+    assert!(sender.is_closed());
+    assert!(weak.upgrade().is_none());
+    assert_eq!(results.as_slice(), [previous]);
 }
 
 #[cfg(test)]

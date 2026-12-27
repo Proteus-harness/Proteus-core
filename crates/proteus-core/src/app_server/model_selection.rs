@@ -89,11 +89,11 @@ pub(super) type ConfiguredModelGroups<'a> = BTreeMap<&'a str, Vec<&'a str>>;
 /// Catalogs are grouped by the configured model route, not by model names:
 /// different providers may offer the same model ID. Keep provider order stable
 /// even when their independent metadata calls complete in a different order.
-pub(super) async fn inactive_model_options(
-    config: &AppConfig,
+pub(super) async fn inactive_model_catalogs<'a>(
+    config: &'a AppConfig,
     active: Option<&ModelRef>,
     registry: &RuntimeRegistry,
-) -> Vec<ModelOption> {
+) -> InactiveModelCatalogs<'a> {
     let groups = configured_inactive_model_groups(config, active);
     let deadline = Instant::now() + INACTIVE_CATALOG_LIMIT;
     // Reserve each provider's place before discovery. Unordered completion
@@ -122,36 +122,67 @@ pub(super) async fn inactive_model_options(
         });
     }
     in_flight.collect::<()>().await;
-    resolved_inactive_options(rows)
+    InactiveModelCatalogs(rows)
 }
 
-pub(super) fn cached_inactive_model_options(
-    groups: ConfiguredModelGroups<'_>,
+pub(super) fn cached_inactive_model_catalogs<'a>(
+    groups: ConfiguredModelGroups<'a>,
     mut last_catalog: impl FnMut(&str) -> Option<Arc<ModelCatalog>>,
-) -> Vec<ModelOption> {
-    resolved_inactive_options(
+) -> InactiveModelCatalogs<'a> {
+    from_cached_catalogs(
         groups
             .into_iter()
             .map(|(provider, models)| (provider, models, last_catalog(provider))),
     )
 }
 
-// An empty catalog is authoritative. Only an absent catalog falls back to configured models.
-fn resolved_inactive_options<'a>(
-    groups: impl IntoIterator<Item = (&'a str, Vec<&'a str>, Option<Arc<ModelCatalog>>)>,
-) -> Vec<ModelOption> {
-    let mut options = Vec::new();
-    for (provider, models, catalog) in groups {
-        match catalog {
-            Some(catalog) => append_discovered_options(&mut options, provider, catalog),
-            None => options.extend(
-                models
-                    .into_iter()
-                    .map(|model| configured_option(provider, model)),
-            ),
+type InactiveModelGroup<'a> = (&'a str, Vec<&'a str>, Option<Arc<ModelCatalog>>);
+
+pub(super) struct InactiveModelCatalogs<'a>(Vec<InactiveModelGroup<'a>>);
+
+impl InactiveModelCatalogs<'_> {
+    /// Project into the status response, not a second vector of model rows.
+    /// A present empty catalog is authoritative, not a reason to use presets.
+    pub(super) fn append_to(self, options: &mut Vec<ModelOption>) {
+        let additional = self
+            .0
+            .iter()
+            .try_fold(0usize, |total, (_, models, catalog)| {
+                total.checked_add(
+                    catalog
+                        .as_ref()
+                        .map_or(models.len(), |catalog| catalog.models.len()),
+                )
+            });
+        if let Some(additional) = additional {
+            let _ = options.try_reserve_exact(additional);
+        }
+        for (provider, models, catalog) in self.0 {
+            match catalog {
+                Some(catalog) => append_discovered_options(options, provider, catalog),
+                None => options.extend(
+                    models
+                        .into_iter()
+                        .map(|model| configured_option(provider, model)),
+                ),
+            }
         }
     }
-    options
+}
+
+fn from_cached_catalogs<'a>(
+    groups: impl IntoIterator<Item = InactiveModelGroup<'a>>,
+) -> InactiveModelCatalogs<'a> {
+    InactiveModelCatalogs(
+        groups
+            .into_iter()
+            .filter(|(_, models, catalog)| {
+                catalog
+                    .as_ref()
+                    .map_or(!models.is_empty(), |catalog| !catalog.models.is_empty())
+            })
+            .collect(),
+    )
 }
 
 pub(super) fn selection_summary(
@@ -402,10 +433,12 @@ mod tests {
         let local = selection_summary(&config, &active, &reasoning, Ok(None));
         let groups = configured_inactive_model_groups(&config, active.as_ref());
         let mut calls = Vec::new();
-        let inactive = cached_inactive_model_options(groups, |provider| {
+        let catalogs = cached_inactive_model_catalogs(groups, |provider| {
             calls.push(provider.to_owned());
             None
         });
+        let mut inactive = Vec::new();
+        catalogs.append_to(&mut inactive);
         assert_eq!(calls, ["codex", "fake"]);
         assert_eq!(
             local.models,
@@ -418,6 +451,53 @@ mod tests {
         assert_eq!(inactive, [row("codex", "shared"), row("fake", "local")]);
         assert_eq!(local.efforts, ["none", "high"]);
         assert_eq!(local.error, None);
+    }
+
+    #[test]
+    fn appending_catalogs_keeps_active_order_and_empty_catalog_authority() {
+        let shared = Arc::new(ModelCatalog {
+            models: vec![ModelCatalogEntry {
+                id: "shared".into(),
+                display_name: "Shared model".into(),
+                description: Some("Offline notes".into()),
+                hidden: true,
+                reasoning_efforts: vec!["medium".into()],
+                default_reasoning_effort: Some("medium".into()),
+            }],
+        });
+        let groups = BTreeMap::from([
+            ("cached", vec!["unused"]),
+            ("empty", vec!["also-unused"]),
+            ("fallback", vec!["local"]),
+        ]);
+        let mut calls = Vec::new();
+        let catalogs = cached_inactive_model_catalogs(groups, |provider| {
+            calls.push(provider.to_owned());
+            match provider {
+                "cached" => Some(shared.clone()),
+                "empty" => Some(Arc::new(ModelCatalog { models: Vec::new() })),
+                _ => None,
+            }
+        });
+        assert_eq!(calls, ["cached", "empty", "fallback"]);
+        let mut rows = vec![row("active", "shared")];
+        catalogs.append_to(&mut rows);
+        assert_eq!(
+            rows,
+            [
+                row("active", "shared"),
+                ModelOption {
+                    provider: "cached".into(),
+                    name: "shared".into(),
+                    label: "Shared model".into(),
+                    description: Some("Offline notes".into()),
+                    hidden: true,
+                    reasoning_efforts: vec!["medium".into()],
+                    default_reasoning_effort: Some("medium".into()),
+                },
+                row("fallback", "local"),
+            ]
+        );
     }
 
     #[test]

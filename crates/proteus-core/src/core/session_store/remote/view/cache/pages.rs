@@ -259,6 +259,33 @@ fn staged_row_value(mut row: super::AppTranscriptMessage) -> Option<serde_json::
     Some(value)
 }
 
+/// Reuse the body allocations of large decoded rows only. Small and new
+/// rows keep their ordinary serde conversion.
+fn appended_transcript_value(row: super::AppTranscriptMessage) -> Option<serde_json::Value> {
+    const MIN_MOVED_BYTES: usize = 128 * 1024;
+    let result = row.tool.as_ref().and_then(|tool| tool.result.as_ref());
+    if (row.text.len() >= MIN_MOVED_BYTES
+        || result.is_some_and(|result| result.len() >= MIN_MOVED_BYTES))
+        // As with an ordinary serde copy, do not hold an oversized donor
+        // allocation in the encoded page while the storage write runs.
+        && row.text.capacity() == row.text.len()
+        && result.is_none_or(|result| result.capacity() == result.len())
+    {
+        staged_row_value(row)
+    } else {
+        serde_json::to_value(row).ok()
+    }
+}
+
+pub(in crate::core::session_store::remote::view) fn append_transcript(
+    store: &RemoteSessionStore,
+    source: &RemoteCacheSource,
+    section: Section,
+    added: &[super::AppTranscriptMessage],
+) -> Option<Section> {
+    append_section(store, source, section, added, appended_transcript_value)
+}
+
 /// Existing complete pages are immutable; only a bounded partial tail is read.
 pub(in crate::core::session_store::remote::view) fn append_section<
     T: Serialize + DeserializeOwned,
@@ -267,6 +294,7 @@ pub(in crate::core::session_store::remote::view) fn append_section<
     source: &RemoteCacheSource,
     mut section: Section,
     added: &[T],
+    old_value: impl Fn(T) -> Option<serde_json::Value>,
 ) -> Option<Section> {
     if !valid_section(&section) {
         return None;
@@ -293,15 +321,20 @@ pub(in crate::core::session_store::remote::view) fn append_section<
         New(&'a T),
     }
 
-    write_pages(
+    write_measured_pages(
         store,
         source,
         partial
             .into_iter()
             .map(AppendRow::Old)
-            .chain(added.iter().map(AppendRow::New)),
+            .chain(added.iter().map(AppendRow::New))
+            .map(measure),
         &mut section,
         rows.saturating_sub(PAGE_ROWS),
+        |row| match row {
+            AppendRow::Old(row) => old_value(row),
+            AppendRow::New(row) => serde_json::to_value(row).ok(),
+        },
     )?;
     Some(section)
 }
@@ -566,6 +599,63 @@ mod read_start_tests {
         let value = staged_row_value(row).unwrap();
         assert_eq!(value["text"].as_str().unwrap().as_ptr(), owner);
         assert_eq!(value["tool"]["result"].as_str().unwrap().as_ptr(), result);
+        assert_eq!(serde_json::to_vec(&value).unwrap(), expected);
+    }
+
+    #[test]
+    fn appended_old_row_moves_only_large_bodies_and_keeps_the_same_bytes() {
+        let row = |size: usize, tool_size: Option<usize>| -> super::super::AppTranscriptMessage {
+            let tool = tool_size.map(|size| {
+                serde_json::json!({
+                    "call_id":"read","name":"read_file","args":{"query":[-0.0,true]},
+                    "effective_args":null,"status":"done","result":"z".repeat(size),
+                    "metadata":{"nested":["x",7,null]}
+                })
+            });
+            serde_json::from_value(serde_json::json!({
+                "message_id":null,"timestamp_ms":-5,"phase":"commentary","role":"assistant",
+                "text":"x".repeat(size),"images":[],"tool":tool,"subagent":null,"streaming":false
+            }))
+            .unwrap()
+        };
+        for (text, result, should_move) in [
+            (64, None, false),
+            (128 * 1024 - 1, Some(64), false),
+            (128 * 1024, Some(0), true),
+            (7, Some(128 * 1024), true),
+            (128 * 1024 + 1, None, true),
+        ] {
+            let row = row(text, result);
+            let expected = serde_json::to_vec(&serde_json::to_value(&row).unwrap()).unwrap();
+            let owner = row.text.as_ptr();
+            let tool_owner = row
+                .tool
+                .as_ref()
+                .and_then(|tool| tool.result.as_ref())
+                .map(|s| s.as_ptr());
+            let value = appended_transcript_value(row).unwrap();
+            assert_eq!(
+                value["text"].as_str().unwrap().as_ptr() == owner,
+                should_move
+            );
+            if should_move && let Some(owner) = tool_owner {
+                assert_eq!(value["tool"]["result"].as_str().unwrap().as_ptr(), owner);
+            }
+            assert_eq!(serde_json::to_vec(&value).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn appended_old_row_does_not_transfer_spare_capacity() {
+        let mut row: super::super::AppTranscriptMessage = serde_json::from_value(serde_json::json!({
+            "message_id":null,"timestamp_ms":3,"phase":null,"role":"assistant",
+            "text":"x".repeat(128 * 1024),"images":[],"tool":null,"subagent":null,"streaming":false
+        })).unwrap();
+        row.text.reserve_exact(3 * 1024 * 1024);
+        let oversized = row.text.as_ptr();
+        let expected = serde_json::to_vec(&serde_json::to_value(&row).unwrap()).unwrap();
+        let value = appended_transcript_value(row).unwrap();
+        assert_ne!(value["text"].as_str().unwrap().as_ptr(), oversized);
         assert_eq!(serde_json::to_vec(&value).unwrap(), expected);
     }
 

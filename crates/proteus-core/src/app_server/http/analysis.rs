@@ -204,9 +204,9 @@ fn project(
     let mut revision = 0;
     let mut details = TurnDetails::default();
     let mut turns: Vec<AppAnalysisTurn> = Vec::new();
-    // Journal validation guarantees one opening and at most one settlement per turn.
-    // Only unsettled turns need an index; a requested turn may already have settled.
-    let mut unsettled_indices = HashMap::new();
+    // The newest summary already holds the common sequential open turn.
+    // Keep only older, overlapping openings in the index.
+    let mut earlier_unsettled = HashMap::new();
     let mut missing_requested = requested;
     // The scan validates physical EOF before any result is published.
     // Assemble only the requested or latest opened turn. Never publish a
@@ -224,7 +224,11 @@ fn project(
         let selected = Some(turn_id) == selected_id;
         match &mut record.entry {
             JournalEntry::TurnOpened(opened) => {
-                unsettled_indices.insert(turn_id, turns.len());
+                if let Some(previous) = turns.last()
+                    && previous.status == AppAnalysisTurnStatus::Unsettled
+                {
+                    earlier_unsettled.insert(previous.turn_id, turns.len() - 1);
+                }
                 if missing_requested == Some(turn_id) {
                     missing_requested = None;
                 }
@@ -238,7 +242,14 @@ fn project(
                 });
             }
             JournalEntry::TurnSettled(settled) => {
-                if let Some(index) = unsettled_indices.remove(&turn_id) {
+                let index = if turns.last().is_some_and(|last| {
+                    last.turn_id == turn_id && last.status == AppAnalysisTurnStatus::Unsettled
+                }) {
+                    Some(turns.len() - 1)
+                } else {
+                    earlier_unsettled.remove(&turn_id)
+                };
+                if let Some(index) = index {
                     turns[index].finished_at_ms = Some(record.timestamp_ms);
                     turns[index].status = match settled.status {
                         TurnSettlementStatus::Success => AppAnalysisTurnStatus::Success,
@@ -257,7 +268,7 @@ fn project(
     if missing_requested.is_some() {
         return Err(anyhow!("requested turn does not belong to this session"));
     }
-    drop(unsettled_indices);
+    drop(earlier_unsettled);
     let selected = selected_id.map(|_| details.finish()).transpose()?;
     Ok(AppSessionAnalysis {
         session_id,
@@ -271,8 +282,10 @@ fn prompt_preview(text: &mut String, selected: bool) -> String {
     const LIMIT: usize = 180;
     // Keep the scalar limit, but copy the original UTF-8 instead of encoding
     // each character into a growing string.
-    let end = if text.len() <= LIMIT {
-        text.len()
+    let end = if text.len() <= LIMIT || text.as_bytes()[..LIMIT].is_ascii() {
+        // An ASCII prefix has exactly as many scalars as bytes. The
+        // remainder need not be ASCII to end the preview here.
+        text.len().min(LIMIT)
     } else {
         text.char_indices()
             .nth(LIMIT)

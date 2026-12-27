@@ -82,6 +82,40 @@ fn resolve(root: &Path, relative: &str) -> Result<PathBuf> {
     Ok(resolved)
 }
 
+fn sort_listing_entries(entries: &mut [WorkspaceEntry]) {
+    // Cache one folded key per short ASCII basename without allocating one
+    // String per entry. Preserve Unicode lowercasing for every mixed listing.
+    let mut needs_wide_key = false;
+    if entries.len() >= 512
+        && entries.iter().all(|entry| {
+            let name = entry.name();
+            needs_wide_key |= name.len() > 16;
+            name.len() <= 32 && name.is_ascii()
+        })
+    {
+        if needs_wide_key {
+            entries.sort_by_cached_key(ascii_listing_key::<33>);
+        } else {
+            entries.sort_by_cached_key(ascii_listing_key::<17>);
+        }
+    } else {
+        entries
+            .sort_by_cached_key(|entry| (entry.kind != "directory", entry.name().to_lowercase()));
+    }
+}
+
+fn ascii_listing_key<const N: usize>(entry: &WorkspaceEntry) -> [u8; N] {
+    let name = entry.name().as_bytes();
+    let mut key = [0; N];
+    key[..name.len()].copy_from_slice(name);
+    key[..N - 1].make_ascii_lowercase();
+    // The unused ASCII high bit retains the directory-first grouping.
+    // Length breaks ties arising from zero padding, without moving case ties.
+    key[0] |= u8::from(entry.kind != "directory") << 7;
+    key[N - 1] = name.len() as u8;
+    key
+}
+
 pub(super) fn list(root: &Path, relative: String) -> Result<WorkspaceListing> {
     let path = resolve(root, &relative)?;
     let mut entries = Vec::new();
@@ -118,7 +152,7 @@ pub(super) fn list(root: &Path, relative: String) -> Result<WorkspaceListing> {
         };
         entries.push(WorkspaceEntry::new(path, name_len, kind));
     }
-    entries.sort_by_cached_key(|entry| (entry.kind != "directory", entry.name().to_lowercase()));
+    sort_listing_entries(&mut entries);
     let workspace_path = if relative.is_empty() {
         path.into_os_string().into_string().ok()
     } else {
@@ -221,6 +255,56 @@ mod tests {
             assert_eq!(entry["name"], expected_path.rsplit('/').next().unwrap());
         }
         Ok(())
+    }
+
+    #[test]
+    fn short_ascii_listing_keys_match_owned_lowercase_and_keep_equal_keys_stable() {
+        let shapes = [
+            "",
+            "A",
+            "a",
+            "A-B",
+            "a-b",
+            "A.B",
+            "a  ",
+            "\u{0001}",
+            "\u{007f}",
+            "012345678901234567890123456789AB",
+        ];
+        let make = |fallback: Option<&str>, keys: &[&str]| {
+            (0..512)
+                .map(|i| {
+                    let name = if i == 511 {
+                        fallback.unwrap_or(keys[(i * 37) % keys.len()])
+                    } else {
+                        keys[(i * 37) % keys.len()]
+                    };
+                    let kind = if i % 3 == 0 { "directory" } else { "file" };
+                    WorkspaceEntry::new(format!("fixture/{i}/{name}"), name.len(), kind)
+                })
+                .collect::<Vec<_>>()
+        };
+        let long = "X".repeat(33);
+        for keys in [&shapes[..], &shapes[..shapes.len() - 1]] {
+            for fallback in [
+                None,
+                Some("Final Σ"),
+                Some("İ"),
+                Some(long.as_str()),
+                Some("a\0"),
+            ] {
+                let mut expected = make(fallback, keys);
+                expected.sort_by_cached_key(|item| {
+                    (item.kind != "directory", item.name().to_lowercase())
+                });
+                let mut actual = make(fallback, keys);
+                sort_listing_entries(&mut actual);
+                assert_eq!(
+                    serde_json::to_vec(&actual).unwrap(),
+                    serde_json::to_vec(&expected).unwrap()
+                );
+            }
+        }
     }
 
     #[test]

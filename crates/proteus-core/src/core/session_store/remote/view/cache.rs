@@ -33,8 +33,10 @@ const PREFIX: &str = "display-view-v2-prefix";
 const LEGACY_CATALOG_HEAD: &str = "display-view-v1-head";
 
 mod pages;
+#[cfg(test)]
+pub(super) use pages::append_section;
 pub(super) use pages::{
-    Section, append_section, extend_known_section, read_section, visit_section, write_section,
+    Section, append_transcript, extend_known_section, read_section, visit_section, write_section,
     write_transcript,
 };
 use pages::{valid_section, write_transcript_iter};

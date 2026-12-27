@@ -327,3 +327,58 @@ fn context_diagnostic_projection_is_only_done_for_the_final_selected_turn() {
     assert_eq!(selected.turn_id, latest.0);
     assert!(selected.steps.is_empty());
 }
+
+#[test]
+fn analysis_tracks_newest_unsettled_turn_without_losing_older_openings() {
+    let mut page = Page::new();
+    let first = page.turn(1, "oldest pending");
+    let second = page.turn(2, "middle pending");
+    page.settle(first);
+    let third = page.turn(3, "newest while middle stays pending");
+    page.settle(third);
+    let _ = page.turn(4, "still open after newest settles");
+    page.settle(second);
+
+    let analysis = page.project(Some(second.0)).unwrap();
+    assert_eq!(
+        analysis
+            .turns
+            .iter()
+            .map(|turn| (turn.turn_id, turn.finished_at_ms))
+            .collect::<Vec<_>>(),
+        vec![
+            (first.0, Some(33)),
+            (second.0, Some(77)),
+            (third.0, Some(55)),
+            (TurnId::from_u128(4), None)
+        ],
+    );
+    assert_eq!(analysis.turns[0].status, AppAnalysisTurnStatus::Success);
+    assert_eq!(analysis.turns[1].status, AppAnalysisTurnStatus::Success);
+    assert_eq!(analysis.turns[2].status, AppAnalysisTurnStatus::Success);
+    assert_eq!(analysis.turns[3].status, AppAnalysisTurnStatus::Unsettled);
+    assert_eq!(analysis.selected.unwrap().task.text, "middle pending");
+}
+
+#[test]
+fn analysis_prompt_preview_keeps_the_exact_unicode_scalar_limit() {
+    for raw in [
+        String::new(),
+        "a".repeat(179),
+        "a".repeat(180),
+        format!("{}a🦀", "a".repeat(179)),
+        format!("{}🦀suffix", "a".repeat(179)),
+        format!("{}Україна", "a".repeat(180)),
+        format!("{}α", "🦀".repeat(180)),
+        "e\u{0301}\0\r\n".repeat(128),
+    ] {
+        let expected: String = raw.chars().take(180).collect();
+        for selected in [true, false] {
+            let mut text = raw.clone();
+            assert_eq!(prompt_preview(&mut text, selected), expected);
+            if selected {
+                assert_eq!(text, raw);
+            }
+        }
+    }
+}

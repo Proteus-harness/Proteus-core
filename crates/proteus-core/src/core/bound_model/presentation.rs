@@ -18,7 +18,7 @@ pub(super) fn present_stream(
 ) -> ModelEventStream {
     let mut stream = stream.into_inner();
     Box::pin(async_stream::try_stream! {
-        let mut messages = HashMap::<MessageId, MessagePresentation>::new();
+        let mut messages = MessagePresentations::default();
         let mut anonymous_summary_published = false;
 
         while let Some(event) = stream.next().await {
@@ -54,7 +54,7 @@ pub(super) fn present_stream(
                     phase,
                     text,
                 } => {
-                    let state = messages.entry(*message_id).or_default();
+                    let state = messages.for_id(*message_id);
                     let offset = state.text_bytes;
                     state.text_bytes += text.len();
                     turn
@@ -71,7 +71,7 @@ pub(super) fn present_stream(
                         .await;
                 }
                 ModelStreamEvent::ReasoningDelta { message_id, text } => {
-                    let state = messages.entry(*message_id).or_default();
+                    let state = messages.for_id(*message_id);
                     let offset = state.reasoning_bytes;
                     state.reasoning_bytes += text.len();
                     // Even an empty identified delta affects completion.
@@ -140,6 +140,71 @@ struct MessagePresentation {
     reasoning_streamed: bool,
 }
 
+// Text and identified reasoning usually stream through one or two item IDs.
+// Keep those cursors inline; a third ID promotes without losing either item.
+enum MessagePresentations {
+    Inline([Option<(MessageId, MessagePresentation)>; 2]),
+    Indexed(HashMap<MessageId, MessagePresentation>),
+}
+
+impl Default for MessagePresentations {
+    fn default() -> Self {
+        Self::Inline([None, None])
+    }
+}
+
+impl MessagePresentations {
+    fn for_id(&mut self, id: MessageId) -> &mut MessagePresentation {
+        if let Self::Inline(entries) = &*self {
+            if let Some(slot) = entries
+                .iter()
+                .position(|entry| entry.as_ref().is_none_or(|(key, _)| *key == id))
+            {
+                let Self::Inline(entries) = self else {
+                    unreachable!()
+                };
+                return &mut entries[slot]
+                    .get_or_insert_with(|| (id, MessagePresentation::default()))
+                    .1;
+            }
+            let Self::Inline(entries) = std::mem::take(self) else {
+                unreachable!()
+            };
+            let mut indexed = HashMap::with_capacity(entries.len() + 1);
+            indexed.extend(entries.into_iter().flatten());
+            *self = Self::Indexed(indexed);
+        }
+        let Self::Indexed(indexed) = self else {
+            unreachable!()
+        };
+        indexed.entry(id).or_default()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn presenting_third_item_keeps_both_existing_cursors_and_completion_flags() {
+    let [first, second, third] = [1, 2, 3].map(MessageId::from_u128);
+    let mut messages = MessagePresentations::default();
+    let first_state = messages.for_id(first);
+    first_state.text_bytes = 21;
+    first_state.reasoning_streamed = true;
+    messages.for_id(second).reasoning_bytes = 11;
+    messages.for_id(second).text_projected = true;
+    assert!(matches!(messages, MessagePresentations::Inline(_)));
+
+    let third_state = messages.for_id(third);
+    assert_eq!(third_state.reasoning_bytes, 0);
+    assert!(!third_state.text_projected);
+    third_state.reasoning_attempted = true;
+    assert!(matches!(messages, MessagePresentations::Indexed(_)));
+    assert_eq!(messages.for_id(first).text_bytes, 21);
+    assert!(messages.for_id(first).reasoning_streamed);
+    assert_eq!(messages.for_id(second).reasoning_bytes, 11);
+    assert!(messages.for_id(second).text_projected);
+    assert!(messages.for_id(third).reasoning_attempted);
+}
+
 impl ModelTurnAttribution {
     async fn emit_delta(&self, event: Event) {
         let context = EventContext::new(self.session_id, self.thread_id, Some(self.turn_id));
@@ -164,12 +229,12 @@ impl ModelTurnAttribution {
     async fn emit_message(
         &self,
         message: &crate::model_standard::CanonicalMessage,
-        messages: &mut HashMap<MessageId, MessagePresentation>,
+        messages: &mut MessagePresentations,
         anonymous_summary_published: bool,
         deadline: Option<tokio::time::Instant>,
         cancellation: &CancellationToken,
     ) -> bool {
-        let state = messages.entry(message.id).or_default();
+        let state = messages.for_id(message.id);
         // Anonymous summaries have already been published as progress, but cannot
         // be associated honestly with any canonical item. Identified reasoning
         // still owns its completion; terminal-only reasoning has no prior progress.

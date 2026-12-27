@@ -558,3 +558,48 @@ fn single_binding_extension_checks_cold_prefix_and_appended_call() {
     );
     assert!(history[0].parts.is_cold());
 }
+
+#[test]
+fn two_binding_extension_checks_cold_witnesses_and_keeps_result_order() {
+    let calls = [
+        ToolCall::new("left", "read_file", json!({"path":"left.txt"})),
+        ToolCall::new("right", "read_file", json!({"path":"right.txt"})),
+    ];
+    let mut history = vec![CanonicalMessage::new(
+        MessageRole::Tool,
+        vec![ContentPart::ToolResult {
+            result: ToolResult::ok(calls[0].id.clone(), "previous output\n".repeat(256 * 1024)),
+        }],
+    )];
+    crate::model_standard::HistoryPages::default()
+        .evict(&mut history)
+        .unwrap();
+    assert!(history[0].parts.is_cold());
+
+    let previous = HistoryCapture::new(&history, &[]).unwrap();
+    let appended = call_history(&calls);
+    let bindings = calls.clone().map(WorkflowToolResultBinding::new);
+    assert_eq!(
+        previous
+            .rebase_extension(&history, &appended, &bindings)
+            .unwrap_err()
+            .to_string(),
+        "checkpoint binding already has a history result"
+    );
+
+    let fresh = ToolCall::new("new-left", "read_file", json!({"path":"left.txt"}));
+    let appended = call_history(&[fresh.clone(), calls[1].clone()]);
+    let bindings = [WorkflowToolResultBinding::new(fresh), bindings[1].clone()];
+    let mut capture = previous
+        .rebase_extension(&history, &appended, &bindings)
+        .unwrap();
+    let mut updated = history.clone();
+    updated.extend_from_slice(&appended);
+    let first = ToolResult::ok(bindings[0].call_id.clone(), "left payload");
+    let second = ToolResult::ok(bindings[1].call_id.clone(), "right payload");
+    assert!(capture.record(&mut updated, &second).unwrap());
+    assert!(capture.record(&mut updated, &first).unwrap());
+    assert_eq!(updated[2], bindings[0].message(first));
+    assert_eq!(updated[3], bindings[1].message(second));
+    assert!(history[0].parts.is_cold());
+}

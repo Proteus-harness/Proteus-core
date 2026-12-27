@@ -257,11 +257,10 @@ fn transcript_from_passes(
                 if need_workflow_calls && matches!(owner, OperationOwner::Workflow) {
                     workflow_root_calls.insert(tool.call.id.clone());
                 }
-                visibility
-                    .display_tool_calls
-                    .entry(record.turn_id.expect("root record has a turn"))
-                    .or_default()
-                    .insert(tool.call.id);
+                visibility.record_tool_call(
+                    record.turn_id.expect("root record has a turn"),
+                    tool.call.id,
+                );
             }
             return Ok(());
         }

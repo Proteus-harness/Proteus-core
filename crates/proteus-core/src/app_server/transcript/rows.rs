@@ -4,6 +4,16 @@ use serde_json::Value;
 
 use super::{AppTranscriptMessage, AppTranscriptTool};
 
+// Most plain transcripts need no answer-position lookup. Keep only the first
+// eligible row until a reasoning part actually asks where its answer landed.
+#[derive(Default)]
+enum MessageIndex {
+    #[default]
+    Empty,
+    FirstAnswer(usize),
+    Active,
+}
+
 /// One render's display rows and identity indexes. A late reasoning part can
 /// insert before its existing answer; every index follows that insertion.
 /// Neither result/resolution nor citation/image updates change call IDs or row
@@ -20,6 +30,7 @@ pub(super) struct TranscriptRows {
     // A late thought goes before the first answer. Once a reasoning row
     // exists, all later thoughts append there and need no answer position.
     message_rows: HashMap<crate::domain::MessageId, usize>,
+    message_index: MessageIndex,
     // Only nonzero when the whole staged append is certified text-only.
     text_append_ceiling: usize,
 }
@@ -79,7 +90,15 @@ impl TranscriptRows {
         } else if row.role == "assistant"
             && let Some(id) = row.message_id
         {
-            self.message_rows.entry(id).or_insert(self.rows.len());
+            match self.message_index {
+                MessageIndex::Empty => {
+                    self.message_index = MessageIndex::FirstAnswer(self.rows.len())
+                }
+                MessageIndex::FirstAnswer(_) => {}
+                MessageIndex::Active => {
+                    self.message_rows.entry(id).or_insert(self.rows.len());
+                }
+            }
         }
         if row.role == "reasoning"
             && let Some(id) = row.message_id
@@ -146,8 +165,48 @@ impl TranscriptRows {
         } else {
             self.message_rows.clear();
         }
+        self.message_index = MessageIndex::Empty;
         self.latest_hosted_search = [None; 2];
         self.text_append_ceiling = 0;
+    }
+
+    #[cold]
+    fn activate_message_index(&mut self) {
+        if let MessageIndex::FirstAnswer(first) = self.message_index {
+            for (offset, row) in self.rows[first..].iter().enumerate() {
+                if row.role == "assistant"
+                    && let Some(id) = row.message_id
+                {
+                    // A duplicate answer ID keeps its first position. An
+                    // already inserted reasoning row has priority over it.
+                    self.message_rows.entry(id).or_insert(first + offset);
+                }
+            }
+        }
+        self.message_index = MessageIndex::Active;
+    }
+
+    fn reasoning_position(&mut self, message_id: crate::domain::MessageId) -> Option<usize> {
+        if let Some(&position) = self.message_rows.get(&message_id) {
+            return Some(position);
+        }
+        match self.message_index {
+            MessageIndex::Active => return None,
+            MessageIndex::FirstAnswer(first)
+                if self.message_rows.len() < 2 && self.rows.len() - first >= 512 =>
+            {
+                // One or two thoughts may arrive after thousands of plain
+                // rows. Resolve their first positions without building a map
+                // beside the finished output. Further distinct IDs index the
+                // earlier answers once instead of repeatedly scanning them.
+                return self.rows[first..]
+                    .iter()
+                    .position(|row| row.message_id == Some(message_id) && row.role == "assistant")
+                    .map(|position| first + position);
+            }
+            _ => self.activate_message_index(),
+        }
+        self.message_rows.get(&message_id).copied()
     }
 
     /// Journal part de-duplication happens before this method. Multiple readable
@@ -162,7 +221,7 @@ impl TranscriptRows {
         if text.trim_start().is_empty() {
             return;
         }
-        let current = self.message_rows.get(&message_id).copied();
+        let current = self.reasoning_position(message_id);
         if let Some(index) = current
             && self.rows[index].role == "reasoning"
         {
@@ -195,6 +254,9 @@ impl TranscriptRows {
             self.push(row);
         } else {
             self.shift_inserted_suffix(index);
+            if !matches!(self.message_index, MessageIndex::Active) {
+                self.message_rows.insert(message_id, index);
+            }
             self.rows.insert(index, row);
         }
     }

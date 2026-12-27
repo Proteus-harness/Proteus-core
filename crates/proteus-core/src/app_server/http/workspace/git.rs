@@ -179,7 +179,50 @@ pub(super) struct VisibleFiles {
 
 impl VisibleFiles {
     pub(super) fn paths(&self) -> impl Iterator<Item = &str> {
-        complete_records(&self.bytes).filter_map(|path| std::str::from_utf8(path).ok())
+        let bytes = &self.bytes;
+        // Each NUL ends a complete record. Do not interpret an unfinished
+        // suffix at the byte limit or require the whole listing to be UTF-8.
+        memchr::memchr_iter(0, bytes)
+            .scan(0, |begin, end| {
+                let path = &bytes[*begin..end];
+                *begin = end + 1;
+                Some(path)
+            })
+            .filter(|path| !path.is_empty())
+            .filter_map(|path| std::str::from_utf8(path).ok())
+    }
+}
+
+#[cfg(test)]
+mod visible_path_tests {
+    use super::VisibleFiles;
+
+    #[test]
+    fn visible_paths_borrow_only_complete_individually_valid_names() {
+        for prefix in [0, 1, 7, 8, 15, 16, 31, 32, 63, 64, 127] {
+            let mut bytes = vec![b'x'; prefix];
+            bytes.extend_from_slice(b"\0\0mixed\xff\0");
+            let first = bytes.len();
+            let unicode = "folder/проект\n🦀.rs";
+            bytes.extend_from_slice(unicode.as_bytes());
+            bytes.push(0);
+            let last = bytes.len();
+            bytes.extend_from_slice(b"small\0partial.txt");
+            for truncated in [false, true] {
+                let listing = VisibleFiles {
+                    bytes: bytes.clone(),
+                    truncated,
+                };
+                let actual: Vec<_> = listing.paths().collect();
+                if prefix > 0 {
+                    assert_eq!(actual[0], "x".repeat(prefix));
+                }
+                let valid = &actual[usize::from(prefix > 0)..];
+                assert_eq!(valid, [unicode, "small"]);
+                assert_eq!(valid[0].as_ptr(), listing.bytes[first..].as_ptr());
+                assert_eq!(valid[1].as_ptr(), listing.bytes[last..].as_ptr());
+            }
+        }
     }
 }
 

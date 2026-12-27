@@ -1305,3 +1305,40 @@ fn larger_completion_replaces_partial_answer_and_reasoning_in_place() {
         assert_eq!(row.text.capacity(), final_text.len());
     }
 }
+
+#[test]
+fn recent_tool_feedback_does_not_index_all_old_cards() {
+    let mut progress = TurnProgress::default();
+    let request = |id: String| Event::ToolCallRequested {
+        call: ToolCall::new(id, "probe", json!({})),
+        parent_call_id: None,
+    };
+    let finish = |id: String, text: &str| Event::ToolFinished {
+        result: crate::domain::ToolResult::ok(id, text),
+    };
+    for batch in 0..64 {
+        let ids = [0, 1, 2, 3].map(|offset| format!("call-{}", batch * 4 + offset));
+        for id in &ids {
+            apply(&mut progress, request(id.clone()));
+        }
+        for id in ids {
+            apply(&mut progress, finish(id, "finished at the tail"));
+        }
+    }
+    assert!(progress.root_tool_rows.is_none());
+    assert!(progress.messages.iter().all(|row| {
+        row.tool.as_ref().unwrap().result.as_deref() == Some("finished at the tail")
+    }));
+
+    apply(&mut progress, finish("call-0".into(), "late old feedback"));
+    assert!(progress.root_tool_rows.is_some());
+    assert_eq!(
+        progress.messages[0]
+            .tool
+            .as_ref()
+            .unwrap()
+            .result
+            .as_deref(),
+        Some("late old feedback")
+    );
+}

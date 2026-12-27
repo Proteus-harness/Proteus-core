@@ -228,7 +228,8 @@ fn append_hosted_tool_activity(
         // value in metadata.activity, not in the card's status label.
         _ => "unknown",
     };
-    // Reuse the serialized file queries in the card arguments.
+    // The metadata already contains the serialized search action and file
+    // queries. Avoid rebuilding the larger structured source lists.
     let metadata = serde_json::json!({
         "provider_hosted": true,
         "activity": activity,
@@ -236,7 +237,13 @@ fn append_hosted_tool_activity(
     });
     let args = match activity {
         HostedToolActivity::WebSearch { action, .. } => {
-            serde_json::to_value(action).unwrap_or(Value::Null)
+            if matches!(action, crate::domain::WebSearchAction::Search { sources, .. } if sources.len() >= 4)
+                && let Some(action) = metadata["activity"].get("action")
+            {
+                action.clone()
+            } else {
+                serde_json::to_value(action).unwrap_or(Value::Null)
+            }
         }
         HostedToolActivity::FileSearch { results, .. } => Value::Object(
             [
@@ -792,6 +799,64 @@ mod tests {
                     json!({"provider_hosted": true, "activity": activity, "citations": []}),
                 );
             }
+        }
+    }
+
+    #[test]
+    fn web_search_card_args_match_the_exact_standalone_action_value() {
+        use crate::domain::{WebSearchAction, WebSearchSource};
+        let actions = [
+            WebSearchAction::Search {
+                queries: vec!["snow 🦀 city\nquoted".into(), String::new()],
+                sources: vec![
+                    WebSearchSource::new("https://example.test/weather", None, Some("map".into())),
+                    WebSearchSource::new(
+                        "https://example.test/station",
+                        Some("метка".into()),
+                        None,
+                    ),
+                    WebSearchSource::new("https://example.test/river", None, None),
+                    WebSearchSource::new(
+                        "https://example.test/tides",
+                        Some("title".into()),
+                        Some("agency".into()),
+                    ),
+                    WebSearchSource::new(
+                        "https://example.test/snow",
+                        None,
+                        Some("measurement".into()),
+                    ),
+                ],
+            },
+            WebSearchAction::Search {
+                queries: Vec::new(),
+                sources: Vec::new(),
+            },
+            WebSearchAction::OpenPage { url: String::new() },
+            WebSearchAction::FindInPage {
+                url: "https://example.test/weather".into(),
+                pattern: "a\0b 🦀".into(),
+            },
+            WebSearchAction::Unknown {
+                name: "provider label".into(),
+                raw: serde_json::json!({"z":[-0.0,null,"a"],"a":{"flag":true}}),
+            },
+        ];
+        for action in actions {
+            let expected = serde_json::to_vec(&serde_json::to_value(&action).unwrap()).unwrap();
+            let activity = HostedToolActivity::WebSearch {
+                id: "fixture".into(),
+                status: HostedToolStatus::Completed,
+                action,
+            };
+            let mut rows = TranscriptRows::default();
+            append_hosted_tool_activity(&mut rows, &activity, Some(-9));
+            let tool = rows.rows[0].tool.as_ref().unwrap();
+            assert_eq!(serde_json::to_vec(&tool.args).unwrap(), expected);
+            assert_eq!(
+                serde_json::to_vec(&tool.metadata["activity"]["action"]).unwrap(),
+                expected
+            );
         }
     }
 

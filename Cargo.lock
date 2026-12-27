@@ -1515,6 +1515,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "memchr",
  "miniz_oxide",
  "proteus-contracts",
  "proteus-kernel",

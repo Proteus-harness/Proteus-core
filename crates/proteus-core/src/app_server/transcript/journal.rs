@@ -345,10 +345,39 @@ impl TranscriptReplay<'_> {
     }
 }
 
+// Keep a single tool ID inline in the
+// outer turn index, and allocate an inner set only after a distinct second ID.
+enum TurnToolCalls {
+    One(CallId),
+    Many(HashSet<CallId>),
+}
+
+impl TurnToolCalls {
+    fn insert(&mut self, id: CallId) {
+        match self {
+            Self::One(first) if *first == id => {}
+            Self::One(first) => {
+                let calls = HashSet::from([std::mem::take(first), id]);
+                *self = Self::Many(calls);
+            }
+            Self::Many(calls) => {
+                calls.insert(id);
+            }
+        }
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        match self {
+            Self::One(first) => first == id,
+            Self::Many(calls) => calls.contains(id),
+        }
+    }
+}
+
 #[derive(Default)]
 struct TranscriptVisibility {
     root_threads: HashMap<TurnId, ThreadId>,
-    display_tool_calls: HashMap<TurnId, HashSet<CallId>>,
+    display_tool_calls: HashMap<TurnId, TurnToolCalls>,
     visible_model_responses: HashSet<crate::domain::ExchangeId>,
     certified_text_responses: bool,
 }
@@ -375,11 +404,10 @@ impl TranscriptVisibility {
                 && let ToolCallRecordPhase::Requested { owner } = &tool.phase
                 && visibility.is_root_record(record.thread_id, record.turn_id)
             {
-                visibility
-                    .display_tool_calls
-                    .entry(record.turn_id.expect("root record has a turn"))
-                    .or_default()
-                    .insert(tool.call.id.clone());
+                visibility.record_tool_call(
+                    record.turn_id.expect("root record has a turn"),
+                    tool.call.id.clone(),
+                );
                 if matches!(owner, crate::contracts::OperationOwner::Workflow) {
                     workflow_root_calls.insert(tool.call.id.clone());
                 }
@@ -396,6 +424,16 @@ impl TranscriptVisibility {
             }
         }
         visibility
+    }
+
+    fn record_tool_call(&mut self, turn: TurnId, id: CallId) {
+        use std::collections::hash_map::Entry;
+        match self.display_tool_calls.entry(turn) {
+            Entry::Vacant(slot) => {
+                slot.insert(TurnToolCalls::One(id));
+            }
+            Entry::Occupied(mut slot) => slot.get_mut().insert(id),
+        }
     }
 
     fn observe_root(&mut self, record: &JournalRecord) {
@@ -470,6 +508,45 @@ impl TranscriptVisibility {
             .and_then(|turn| self.display_tool_calls.get(&turn))
             .is_some_and(|calls| calls.contains(call_id))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn tool_visibility_promotes_only_distinct_calls_in_the_same_turn() {
+    let mut visibility = TranscriptVisibility::default();
+    let turn = TurnId::from_u128(1);
+    let other = TurnId::from_u128(2);
+    let root = ThreadId::from_u128(10);
+    let child = ThreadId::from_u128(11);
+    visibility.root_threads.insert(turn, root);
+    visibility.root_threads.insert(other, root);
+
+    for _ in 0..3 {
+        visibility.record_tool_call(turn, "same".into());
+    }
+    visibility.record_tool_call(other, "other".into());
+    assert!(matches!(
+        visibility.display_tool_calls[&turn],
+        TurnToolCalls::One(_)
+    ));
+    assert!(visibility.displays_tool_record(Some(root), Some(turn), None, "same"));
+    assert!(!visibility.displays_tool_record(Some(root), Some(turn), Some(turn), "same"));
+    assert!(!visibility.displays_tool_record(Some(child), Some(turn), None, "same"));
+    assert!(!visibility.displays_tool_record(Some(root), Some(other), None, "same"));
+
+    visibility.record_tool_call(turn, "another".into());
+    visibility.record_tool_call(turn, "same".into());
+    assert!(matches!(
+        visibility.display_tool_calls[&turn],
+        TurnToolCalls::Many(_)
+    ));
+    assert!(matches!(
+        visibility.display_tool_calls[&other],
+        TurnToolCalls::One(_)
+    ));
+    assert!(visibility.displays_tool_record(Some(root), Some(turn), None, "same"));
+    assert!(visibility.displays_tool_record(Some(root), Some(turn), None, "another"));
+    assert!(!visibility.displays_tool_record(Some(root), Some(turn), None, "other"));
 }
 
 #[cfg(test)]

@@ -297,7 +297,10 @@ impl HistoryCapture {
             });
         }
         if let [binding] = bindings {
-            return Self::new_single(history, appended, base, binding);
+            return Self::new_small(history, appended, base, [binding]);
+        }
+        if let [first, second] = bindings {
+            return Self::new_small(history, appended, base, [first, second]);
         }
         // Only reserved identities and calls from this checkpoint can affect its
         // validation. Do not build an index of every message and part in the chat.
@@ -340,32 +343,55 @@ impl HistoryCapture {
         })
     }
 
-    fn new_single(
+    fn new_small<const N: usize>(
         history: &[CanonicalMessage],
         appended: &[CanonicalMessage],
         base: usize,
-        binding: &WorkflowToolResultBinding,
+        bindings: [&WorkflowToolResultBinding; N],
     ) -> Result<Self> {
-        Self::validate_execution_id(binding)?;
-        let id = Some(binding.call_id.as_str());
-        let mut unique = true;
-        let mut count = 0u8;
-        let mut recorded = false;
-        // One pending call is the usual tool checkpoint. Fixed comparisons
-        // across both slices prove the same facts without request-sized
-        // hash work on unrelated old rows.
+        if N == 1 {
+            Self::validate_execution_id(bindings[0])?;
+        }
+        let ids = bindings.map(|binding| Some(binding.call_id.as_str()));
+        let mut unique = [true; N];
+        let mut count = [0u8; N];
+        let mut recorded = [false; N];
+        // Ordinary one- and two-tool checkpoints need no hash probes on
+        // unrelated old rows. Read the same bindings without loading cold bodies.
         for message in history.iter().chain(appended) {
-            unique &= message.id != binding.message_id;
+            for index in 0..N {
+                unique[index] &= message.id != bindings[index].message_id;
+            }
             message.parts.for_each_binding(|part, call, result| {
-                unique &= part != binding.part_id;
-                count = count.saturating_add(u8::from(call == id));
-                recorded |= result == id;
+                for index in 0..N {
+                    unique[index] &= part != bindings[index].part_id;
+                    count[index] = count[index].saturating_add(u8::from(call == ids[index]));
+                    recorded[index] |= result == ids[index];
+                }
             });
         }
-        Self::validate_history_binding(binding, unique, count, recorded)?;
+        for (index, binding) in bindings.iter().enumerate() {
+            if N != 1 {
+                // The indexed path checks the execution id, duplicate call id,
+                // then the reserved identities and history in declaration order.
+                Self::validate_execution_id(binding)?;
+                ensure!(
+                    !ids[..index].contains(&ids[index]),
+                    "duplicate checkpoint tool binding {}",
+                    binding.call_id
+                );
+                unique[index] &= bindings[..index].iter().all(|old| {
+                    old.message_id != binding.message_id && old.part_id != binding.part_id
+                });
+            }
+            Self::validate_history_binding(binding, unique[index], count[index], recorded[index])?;
+        }
         Ok(Self {
             base,
-            calls: vec![(binding.clone(), false)],
+            calls: bindings
+                .into_iter()
+                .map(|binding| (binding.clone(), false))
+                .collect(),
             lookup: OnceLock::new(),
         })
     }

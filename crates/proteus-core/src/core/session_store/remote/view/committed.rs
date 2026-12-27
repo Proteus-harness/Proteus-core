@@ -311,7 +311,7 @@ impl RemoteSessionStore {
             // keep the decoded conversation or context alive during later cache I/O.
             drop(conversation.messages);
             next.transcript =
-                cache::append_section(self, source, next.transcript, &added.transcript)?;
+                cache::append_transcript(self, source, next.transcript, &added.transcript)?;
             next.context = cache::write_section(self, source, &conversation.model_context)?;
             drop(conversation.model_context);
             next.cursor = Some(super::super::snapshot::RemoteJournalCursor {

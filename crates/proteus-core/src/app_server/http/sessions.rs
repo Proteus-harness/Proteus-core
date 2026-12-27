@@ -98,13 +98,205 @@ pub(super) async fn session_summaries(
         let activity = server.current_session_activity().await;
         summaries.push(known_session_summary(server, store, activity, display_only).await?);
     }
-    summaries.sort_by(|left, right| {
+    sort_session_summaries(&mut summaries);
+    Ok(summaries)
+}
+
+#[cfg(unix)]
+fn compare_catalog_siblings(
+    left: &std::path::Path,
+    right: &std::path::Path,
+    parent_len: usize,
+) -> Option<std::cmp::Ordering> {
+    use std::os::unix::ffi::OsStrExt;
+    let (left_parent, left) = left.as_os_str().as_bytes().split_at_checked(parent_len)?;
+    let (right_parent, right) = right.as_os_str().as_bytes().split_at_checked(parent_len)?;
+    // Identical parents (including the separator) contribute the same path
+    // components. Longer single-component leaves cannot be `.` or `..`.
+    if left.len() < 3
+        || right.len() < 3
+        || left_parent.last() != Some(&b'/')
+        || left_parent != right_parent
+        || left.contains(&b'/')
+        || right.contains(&b'/')
+    {
+        return None;
+    }
+    Some(left.cmp(right))
+}
+
+#[cfg(unix)]
+fn sibling_catalog_prefix(rows: &[AppSessionSummary]) -> Option<usize> {
+    use std::os::unix::ffi::OsStrExt;
+    const WINDOW: usize = 8;
+    if rows.len() < 128 {
+        return None;
+    }
+    let tied = |sample: &[AppSessionSummary]| {
+        sample
+            .windows(2)
+            .filter(|pair| pair[0].updated_at_ms == pair[1].updated_at_ms)
+            .take(2)
+            .count()
+            == 2
+    };
+    let head = &rows[..WINDOW];
+    // Cheap rejection for distinct dates. Only sibling-heavy, tied
+    // catalogs need the alternate comparator; each pair is still checked.
+    if !tied(head) {
+        return None;
+    }
+    let first = rows[0].session_dir.as_os_str().as_bytes();
+    let end = first.iter().rposition(|&byte| byte == b'/')? + 1;
+    let siblings = |sample: &[AppSessionSummary]| {
+        sample.iter().all(|row| {
+            row.session_dir
+                .as_os_str()
+                .as_bytes()
+                .starts_with(&first[..end])
+        })
+    };
+    (siblings(head)
+        && [rows.len() / 2, rows.len() - WINDOW]
+            .into_iter()
+            .map(|start| &rows[start..start + WINDOW])
+            .any(|sample| tied(sample) && siblings(sample)))
+    .then_some(end)
+}
+
+fn sort_session_summaries(rows: &mut [AppSessionSummary]) {
+    #[cfg(unix)]
+    if let Some(parent_len) = sibling_catalog_prefix(rows) {
+        rows.sort_by(|left, right| {
+            right.updated_at_ms.cmp(&left.updated_at_ms).then_with(|| {
+                compare_catalog_siblings(&right.session_dir, &left.session_dir, parent_len)
+                    .unwrap_or_else(|| right.session_dir.cmp(&left.session_dir))
+            })
+        });
+        return;
+    }
+    rows.sort_by(|left, right| {
         right
             .updated_at_ms
             .cmp(&left.updated_at_ms)
             .then_with(|| right.session_dir.cmp(&left.session_dir))
     });
-    Ok(summaries)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn catalog_sibling_order_matches_path_order_for_every_accepted_shape() {
+    use std::os::unix::ffi::OsStringExt;
+    let mut samples = Vec::new();
+    for parent in [
+        b"/paths/a/".as_slice(),
+        b"///paths//./a/",
+        b"../a/",
+        b"a/",
+        b"/",
+    ] {
+        for leaf in [
+            b"".as_slice(),
+            b".",
+            b"..",
+            b"alpha",
+            b"Alpha",
+            b".alpha",
+            b"..alpha",
+            b"aaZ",
+            b"only/leaf",
+            b"../leaf",
+            b"leaf/",
+            b"short/./",
+            b"a",
+            b"ab",
+            b"!\xff\n",
+            b"bb\x80",
+            "пример".as_bytes(),
+        ] {
+            let bytes = [parent, leaf].concat();
+            samples.push((
+                PathBuf::from(std::ffi::OsString::from_vec(bytes)),
+                parent.len(),
+            ));
+        }
+    }
+    for (left, prefix_len) in &samples {
+        for (right, _) in &samples {
+            if let Some(order) = compare_catalog_siblings(left, right, *prefix_len) {
+                assert_eq!(order, left.cmp(right), "{left:?} {right:?}");
+            }
+        }
+    }
+    for count in [127, 128, 1_027] {
+        let mut summaries: Vec<_> = (0..count)
+            .rev()
+            .map(|i| {
+                let mut path = &samples[(i >> 1) % samples.len()].0;
+                if path.to_str().is_none() {
+                    path = &samples[3].0;
+                }
+                let path = if i >= count - 8 {
+                    PathBuf::from(format!("/paths/a/s-{}", i >> 1))
+                } else {
+                    path.clone()
+                };
+                AppSessionSummary::new(
+                    path,
+                    proteus_contracts::domain::SessionId::from_u128(i as u128 + 1),
+                    PathBuf::from("/fixture"),
+                    i,
+                    (i % 14 >= 2).then_some((i / 12) as u64),
+                    None,
+                )
+            })
+            .collect();
+        let mut expected = summaries.clone();
+        expected.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| b.session_dir.cmp(&a.session_dir))
+        });
+        sort_session_summaries(&mut summaries);
+        assert_eq!(
+            serde_json::to_vec(&summaries).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        assert_eq!(summaries, expected);
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn catalog_sibling_probe_skips_distinct_or_mixed_catalogs() {
+    let mut rows: Vec<_> = (0..512)
+        .map(|i| {
+            AppSessionSummary::new(
+                PathBuf::from(format!("/fixtures/sessions/s-{i:03}")),
+                proteus_contracts::domain::SessionId::from_u128(i as u128 + 1),
+                PathBuf::from("/fixtures"),
+                i,
+                Some((i / 4) as u64),
+                None,
+            )
+        })
+        .collect();
+    assert_eq!(
+        sibling_catalog_prefix(&rows),
+        Some(b"/fixtures/sessions/".len())
+    );
+    assert_eq!(sibling_catalog_prefix(&rows[..127]), None);
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.updated_at_ms = Some(i as u64);
+    }
+    assert_eq!(sibling_catalog_prefix(&rows), None);
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.updated_at_ms = Some((i / 4) as u64);
+        if i >= 24 {
+            row.session_dir = PathBuf::from(format!("/different-{}/session/s-{i:03}", i % 2));
+        }
+    }
+    assert_eq!(sibling_catalog_prefix(&rows), None);
 }
 
 async fn known_session_summary(

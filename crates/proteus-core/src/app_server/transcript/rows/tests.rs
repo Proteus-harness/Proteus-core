@@ -266,6 +266,7 @@ fn replacing_a_long_transcript_releases_its_lookup_storage_before_replaying() {
         ..message_row("assistant", text.to_owned(), None)
     };
     let mut rows = TranscriptRows::default();
+    rows.append_reasoning(crate::domain::new_message_id(), "old reasoning", None);
     for index in 0..8_192 {
         rows.push(answer("old answer"));
         rows.push(requested_tool_row(
@@ -418,4 +419,46 @@ fn hosted_citations_follow_late_reasoning_reset_and_exact_metadata_marker() {
     append_hosted_tool_activity(&mut rows, &hosted("after reset"), None);
     cite(&mut rows);
     assert_eq!(n(&rows, "after reset"), 1);
+}
+
+#[test]
+fn plain_answers_do_not_allocate_an_index_until_a_nonempty_late_reasoning_part() {
+    let mut rows = TranscriptRows::default();
+    let repeated = CanonicalMessage::text(MessageRole::Assistant, "first answer");
+    rows.push(content_row(&repeated, "first answer".into(), Some(7)));
+    let later = CanonicalMessage::text(MessageRole::Assistant, "another old answer");
+    rows.push(content_row(&later, "another old answer".into(), Some(8)));
+    let last = CanonicalMessage::text(MessageRole::Assistant, "last old answer");
+    rows.push(content_row(&last, "last old answer".into(), Some(8)));
+    for _ in 0..5_120 {
+        let other = CanonicalMessage::text(MessageRole::Assistant, "ordinary answer");
+        rows.push(content_row(&other, "ordinary answer".into(), Some(8)));
+    }
+    rows.push(content_row(
+        &repeated,
+        "same identity later".into(),
+        Some(9),
+    ));
+    rows.append_reasoning(repeated.id, "  ", Some(10));
+    assert_eq!(rows.message_rows.capacity(), 0);
+    rows.append_reasoning(repeated.id, "late thought", Some(11));
+    assert_eq!(rows.rows[0].text, "late thought");
+    assert_eq!(rows.rows[0].timestamp_ms, Some(7));
+    assert_eq!(rows.rows[1].text, "first answer");
+    assert_eq!(rows.rows.last().unwrap().text, "same identity later");
+    rows.append_reasoning(repeated.id, "continuation", Some(12));
+    assert_eq!(rows.rows[0].text, "late thought\ncontinuation");
+    assert_eq!(rows.message_rows.len(), 1);
+    rows.append_reasoning(later.id, "a separate thought", Some(13));
+    assert_eq!(rows.rows[0].text, "late thought\ncontinuation");
+    assert_eq!(rows.rows[2].text, "a separate thought");
+    assert_eq!(rows.rows[2].timestamp_ms, Some(8));
+    assert_eq!(rows.rows[3].text, "another old answer");
+    assert_eq!(rows.message_rows.len(), 2);
+    rows.append_reasoning(last.id, "a third thought", Some(14));
+    assert_eq!(rows.rows[2].text, "a separate thought");
+    assert_eq!(rows.rows[4].text, "a third thought");
+    assert_eq!(rows.rows[4].timestamp_ms, Some(8));
+    assert_eq!(rows.rows[5].text, "last old answer");
+    assert!(rows.message_rows.len() > 5_120);
 }

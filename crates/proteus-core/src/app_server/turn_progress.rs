@@ -486,12 +486,26 @@ impl TurnProgress {
         let index = if call_id.len() <= ROOT_TOOL_INDEX_MAX_ID_BYTES
             && (self.root_tool_rows.is_some() || self.messages.len() >= ROOT_TOOL_INDEX_AFTER_ROWS)
         {
-            let rows = self.root_tool_rows.get_or_insert_with(|| {
-                let mut tools = HashMap::new();
-                index_root_tools(&mut tools, &self.messages, 0);
-                tools
-            });
-            rows.get(call_id).copied()
+            if let Some(rows) = &self.root_tool_rows {
+                rows.get(call_id).copied()
+            } else {
+                // Sequential and small parallel calls usually update a recent
+                // row. Keep the whole-turn index lazy for older feedback.
+                let start = self.messages.len() - 4;
+                if let Some(offset) = self.messages[start..].iter().rposition(|row| {
+                    row.tool
+                        .as_ref()
+                        .is_some_and(|tool| tool.call_id == call_id)
+                }) {
+                    Some(start + offset)
+                } else {
+                    let mut tools = HashMap::new();
+                    index_root_tools(&mut tools, &self.messages, 0);
+                    let matched = tools.get(call_id).copied();
+                    self.root_tool_rows = Some(tools);
+                    matched
+                }
+            }
         } else {
             self.messages.iter().rposition(|row| {
                 row.tool
@@ -717,6 +731,21 @@ fn compact_json(value: &serde_json::Value, max_bytes: usize) -> serde_json::Valu
         Value::Bool(false) => max_bytes >= 5,
         Value::Array(items) if items.is_empty() => max_bytes >= 2,
         Value::Object(fields) if fields.is_empty() => max_bytes >= 2,
+        Value::Object(fields)
+            if fields.len() <= 8 && fields.values().all(small_tool_card_field_shape) =>
+        {
+            max_bytes
+                .checked_sub(2)
+                .and_then(|budget| {
+                    fields.iter().try_fold(budget, |left, (key, value)| {
+                        // Quotes, colon and a comma (even for the first field).
+                        let key = key.len().checked_mul(6)?.checked_add(4)?;
+                        left.checked_sub(key)?
+                            .checked_sub(small_tool_card_field_bound(value)?)
+                    })
+                })
+                .is_some()
+        }
         Value::String(text) => max_bytes >= 2 && text.len() <= (max_bytes - 2) / 6,
         _ => false,
     };
@@ -726,7 +755,7 @@ fn compact_json(value: &serde_json::Value, max_bytes: usize) -> serde_json::Valu
 
     let mut prefix = Vec::new();
     let writer = (&mut prefix).limit(max_bytes).writer();
-    match serde_json::to_writer(writer, value) {
+    match write_tool_preview_json(writer, value, max_bytes) {
         Ok(()) => value.clone(),
         Err(error) if error.io_error_kind() == Some(std::io::ErrorKind::WriteZero) => {
             // Serde writes valid UTF-8. Only the last scalar can be split by the limit.
@@ -737,6 +766,178 @@ fn compact_json(value: &serde_json::Value, max_bytes: usize) -> serde_json::Valu
             serde_json::json!({"truncated": true, "preview": preview})
         }
         Err(error) => panic!("failed to serialize JSON value: {error}"),
+    }
+}
+
+// A large unescaped string can make serde scan well past the bounded
+// writer's clip point. Keep only source bytes that could reach the preview.
+// Every UTF-8 input byte emits at least one JSON byte, so the clipped string
+// still exceeds the budget including its quotes (also inside an object).
+#[inline(never)]
+fn write_tool_preview_json(
+    writer: impl std::io::Write,
+    value: &serde_json::Value,
+    max_bytes: usize,
+) -> serde_json::Result<()> {
+    use serde::{Serialize, Serializer, ser::SerializeMap};
+    use serde_json::{Map, Value};
+
+    fn source_prefix(text: &str, budget: usize) -> &str {
+        &text[..text.ceil_char_boundary(budget)]
+    }
+
+    struct LargeFields<'a>(&'a Map<String, Value>, usize);
+    impl Serialize for LargeFields<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut object = serializer.serialize_map(Some(self.0.len()))?;
+            for (key, value) in self.0 {
+                if let Some(text) = value.as_str().filter(|text| text.len() > self.1) {
+                    object.serialize_entry(key, source_prefix(text, self.1))?;
+                } else {
+                    object.serialize_entry(key, value)?;
+                }
+            }
+            object.end()
+        }
+    }
+
+    // Cover the usual shallow write/command cards without a recursive proof
+    // or an extra scan of wide objects. All escapes still come from serde.
+    let large = max_bytes.max(32 * 1024);
+    match value {
+        Value::String(text) if text.len() > large => {
+            serde_json::to_writer(writer, source_prefix(text, max_bytes))
+        }
+        Value::Object(fields)
+            if fields.len() <= 8
+                && fields
+                    .values()
+                    .any(|field| field.as_str().is_some_and(|text| text.len() > large)) =>
+        {
+            serde_json::to_writer(writer, &LargeFields(fields, max_bytes))
+        }
+        _ => serde_json::to_writer(writer, value),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn large_tool_preview_keeps_the_exact_escaped_prefix() {
+    use serde_json::json;
+    let text = format!(
+        "{}🦀\n\u{0}{}",
+        "é".repeat(4_439),
+        "readable ".repeat(6_000)
+    );
+    let escaped = format!("{}\n\t\u{0}\"\\{}🦀", "x".repeat(10), text);
+    let values = [
+        json!(text),
+        json!(escaped),
+        json!({"path": "пример.txt", "text": text, "after": [true, false]}),
+        json!({"z":{"nested":[-0.0, u64::MAX]}, "before":null, "stdout":escaped, "a":"ignored tail"}),
+        json!({"quoted\n🦀":text, "a":42}),
+        json!({"width":"x".repeat(32*1024), "size":32768}),
+        json!({"structured":{"text":text}, "plain":true}),
+    ];
+    for value in values {
+        let wire = serde_json::to_vec(&value).unwrap();
+        for limit in (0..100).chain(7_990..8_010).chain([
+            32 * 1024 - 1,
+            32 * 1024,
+            wire.len() - 1,
+            wire.len(),
+        ]) {
+            let expected = if wire.len() <= limit {
+                value.clone()
+            } else {
+                let prefix = wire[..limit]
+                    .utf8_chunks()
+                    .next()
+                    .map_or("", |part| part.valid());
+                json!({"truncated":true, "preview":prefix})
+            };
+            assert_eq!(
+                serde_json::to_vec(&compact_json(&value, limit)).unwrap(),
+                serde_json::to_vec(&expected).unwrap()
+            );
+        }
+    }
+}
+
+// A quick shape check avoids formatting a long simple prefix when a
+// later rich field requires the original serializer anyway.
+fn small_tool_card_field_shape(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    let atom = |value: &Value| match value {
+        Value::Array(items) => items.is_empty(),
+        Value::Object(fields) => fields.is_empty(),
+        _ => true,
+    };
+    match value {
+        Value::Array(items) => items.len() <= 8 && items.iter().all(atom),
+        _ => atom(value),
+    }
+}
+
+// Common read/run arguments and result metadata are shallow. Only prove
+// that a small object fits; a wide, nested or uncertain value still uses
+// the real serializer's original bounded-prefix path.
+fn small_tool_card_field_bound(value: &serde_json::Value) -> Option<usize> {
+    use serde_json::Value;
+
+    fn atom(value: &Value) -> Option<usize> {
+        match value {
+            Value::Null | Value::Bool(true) => Some(4),
+            Value::Bool(false) => Some(5),
+            Value::String(text) => text.len().checked_mul(6)?.checked_add(2),
+            // Use the same numeric spelling without allocating a wire buffer.
+            Value::Number(number) => crate::json_size::encoded_len(number, 32),
+            Value::Array(items) if items.is_empty() => Some(2),
+            Value::Object(fields) if fields.is_empty() => Some(2),
+            _ => None,
+        }
+    }
+
+    match value {
+        Value::Array(items) if items.len() <= 8 => {
+            // Include brackets and conservatively charge a comma per item.
+            items
+                .iter()
+                .try_fold(2 + items.len(), |size, item| size.checked_add(atom(item)?))
+        }
+        _ => atom(value),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shallow_tool_card_proof_keeps_exact_json_and_clipping() {
+    use serde_json::json;
+    for value in [
+        json!({"z":true,"a":-0.0,"range":[i64::MIN,u64::MAX],"path":"э\\quoted\n\0"}),
+        json!({"unicode 🦀\0":[],"quote\\":{},"path":["тест\n",null,false,2.4e170]}),
+        json!({"ordinary":1,"then":{"nested":"still use the serializer"}}),
+        json!({"wide":"x".repeat(1_200),"headers":[true, null, false]}),
+        json!({"oversized":"\0".repeat(2_100)}),
+    ] {
+        let wire = serde_json::to_vec(&value).unwrap();
+        let sizes = (0..140).chain([wire.len() - 1, wire.len(), wire.len() + 1, 8_000]);
+        for limit in sizes {
+            let expected = if wire.len() <= limit {
+                value.clone()
+            } else {
+                let end = wire[..limit]
+                    .utf8_chunks()
+                    .next()
+                    .map_or("", |chunk| chunk.valid());
+                json!({"truncated":true,"preview":end})
+            };
+            let actual = compact_json(&value, limit);
+            assert_eq!(
+                serde_json::to_vec(&actual).unwrap(),
+                serde_json::to_vec(&expected).unwrap()
+            );
+        }
     }
 }
 

@@ -33,7 +33,10 @@ mod text_rows;
 pub(crate) use cache::RemoteCacheSource;
 pub(crate) use prefix::PrefixIdentities;
 use startup_history::StartupHistory;
-pub(crate) use text_rows::{CompactTextRow, DisplayRows, TranscriptRowRef, transcript_role};
+pub(crate) use text_rows::{
+    CompactTextRow, DisplayRows, TranscriptRowRef, WIDE_TEXT_BYTES, full_transcript_row_bytes,
+    transcript_role,
+};
 
 #[cfg(test)]
 mod tests;

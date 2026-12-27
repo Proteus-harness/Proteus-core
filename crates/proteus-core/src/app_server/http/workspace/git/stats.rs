@@ -166,17 +166,19 @@ fn count_text_lines(mut input: impl Read) -> LineCounts {
             Err(_) => return None,
         };
         last = buffer[len - 1];
-        // A chunk is at most 8 KiB. Reduce both byte tests together,
-        // without branching once per byte of an ordinary text file.
-        let (contains_nul, count) = buffer[..len].iter().fold((false, 0u16), |acc, &byte| {
-            (acc.0 | (byte == 0), acc.1 + u16::from(byte == b'\n'))
-        });
-        if contains_nul {
-            // Binary files have no line count. Admission already charged the
-            // full metadata size, so the remaining bytes need not be read.
-            return None;
+        // Keep the inner reduction in byte lanes: every group fits a u8
+        // count, including an input made entirely of LF. Widen only once
+        // per group, and stop counting the current read if it is binary.
+        for group in buffer[..len].chunks(192) {
+            let (contains_nul, count) = group.iter().fold((false, 0u8), |acc, &byte| {
+                (acc.0 | (byte == 0), acc.1 + u8::from(byte == b'\n'))
+            });
+            if contains_nul {
+                // Admission charged the full file size before reading.
+                return None;
+            }
+            newlines += u64::from(count);
         }
-        newlines += u64::from(count);
     }
     Some((newlines + u64::from(last != b'\n'), 0))
 }
@@ -190,6 +192,20 @@ mod tests {
         let mut source = std::io::repeat(0).take(MAX_UNTRACKED_FILE_BYTES);
         assert_eq!(count_text_lines(&mut source), None);
         assert!(source.limit() > 0);
+    }
+
+    #[test]
+    fn text_line_count_crosses_counter_and_reader_boundaries() {
+        let mut text = vec![b'\n'; 8_192 * 2 + 3];
+        let expected = Some((text.len() as u64, 0));
+        assert_eq!(count_text_lines(text.as_slice()), expected);
+        *text.last_mut().unwrap() = b'x';
+        assert_eq!(count_text_lines(text.as_slice()), expected);
+        for offset in [0, 191, 192, 383, 384, 8_191, 8_192, text.len() - 1] {
+            let previous = std::mem::replace(&mut text[offset], 0);
+            assert_eq!(count_text_lines(text.as_slice()), None, "NUL at {offset}");
+            text[offset] = previous;
+        }
     }
 
     #[test]

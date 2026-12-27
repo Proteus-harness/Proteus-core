@@ -24,6 +24,7 @@ proteus-tui = { path = "../proteus-tui" }
 proteus-module-sdk = { path = "../proteus-module-sdk", default-features = false, features = ["local-aggregate-lab"] }
 proteus-kernel = { path = "../proteus-kernel" }
 base64 = "0.22"
+memchr = "2.8"
 miniz_oxide = "0.8.9"
 agent-client-protocol = "=2.1.0"
 rmcp = { version = "=3.3.0", default-features = false, features = ["client"] }
