@@ -185,6 +185,15 @@ fn from_cached_catalogs<'a>(
     )
 }
 
+pub(super) fn discovered_efforts(catalog: &ModelCatalog, active: &ModelRef) -> Vec<String> {
+    catalog
+        .models
+        .iter()
+        .find(|model| model.id == active.model)
+        .map(|model| model.reasoning_efforts.clone())
+        .unwrap_or_default()
+}
+
 pub(super) fn selection_summary(
     config: &AppConfig,
     active: &Option<ModelRef>,
@@ -200,12 +209,7 @@ pub(super) fn selection_summary(
     };
     match catalog {
         Ok(Some(catalog)) => {
-            let efforts = catalog
-                .models
-                .iter()
-                .find(|model| model.id == active.model)
-                .map(|model| model.reasoning_efforts.clone())
-                .unwrap_or_default();
+            let efforts = discovered_efforts(&catalog, active);
             let mut models = Vec::with_capacity(catalog.models.len());
             append_discovered_options(&mut models, &active.provider, catalog);
             SelectionSummary {

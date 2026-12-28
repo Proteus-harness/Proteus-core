@@ -6,7 +6,7 @@ use crate::{
     model_standard::{CanonicalMessage, MessageRole},
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 use uuid::Uuid;
@@ -15,6 +15,7 @@ use uuid::Uuid;
 // loses the optional decoration, never eligibility for sampling.
 const ROWS: usize = 32_768;
 const CALL_BYTES: usize = 512 * 1024;
+const MAX_SPARSE_TOOL_OMISSIONS: usize = 64;
 
 #[derive(Default, Clone)]
 pub(crate) struct Visibility(Arc<Mutex<Arc<Excluded>>>);
@@ -122,6 +123,83 @@ impl Candidates {
         }
         let retained: HashSet<_> = after.iter().map(|m| m.id).collect();
         self.messages.retain(|id| !retained.contains(id));
+        let tools = self
+            .removed_sparse_tools(after, &retained)
+            .unwrap_or_else(|| self.removed_tools(after, &retained));
+        Excluded {
+            revision: Uuid::nil(),
+            messages: self.messages,
+            tools,
+        }
+    }
+
+    // A hook often replaces one answer but leaves the tool history intact.
+    // Index only potentially missing calls when the change is sparse. Keep
+    // the general path for short histories and larger truncations.
+    fn removed_sparse_tools(
+        &self,
+        after: &[CanonicalMessage],
+        retained: &HashSet<MessageId>,
+    ) -> Option<Vec<String>> {
+        if self.tools.len() < 128 || after.len().saturating_add(32) < self.input_rows {
+            return None;
+        }
+        // Probe across the history, not just its ends: a hook can
+        // rehost a wide middle block without changing the total length.
+        // This is only an admission hint; verify every ID if it passes.
+        let stride = self.tools.len().div_ceil(64);
+        let mut probe_misses = 0;
+        for (id, _) in self.tools.iter().step_by(stride) {
+            if !retained.contains(id) {
+                probe_misses += 1;
+                if probe_misses >= 3 {
+                    return None;
+                }
+            }
+        }
+        let mut candidates = HashMap::new();
+        let mut missing = 0;
+        for (id, call) in &self.tools {
+            if !retained.contains(id) {
+                missing += 1;
+                if missing > MAX_SPARSE_TOOL_OMISSIONS {
+                    return None;
+                }
+                candidates.insert(call.as_str(), 0u8);
+            }
+        }
+        if candidates.is_empty() {
+            return Some(Vec::new());
+        }
+        // A call repeated in the old input or present on a replacement tool
+        // row is still ambiguous, even when its message ID was removed.
+        for (_, call) in &self.tools {
+            if let Some(count) = candidates.get_mut(call.as_str()) {
+                *count = (*count + 1).min(2);
+            }
+        }
+        for row in after.iter().filter(|row| row.role == MessageRole::Tool) {
+            if let Some(call) = &row.tool_call_id {
+                candidates.remove(call.as_str());
+            }
+        }
+        if candidates.is_empty() {
+            return Some(Vec::new());
+        }
+        Some(
+            self.tools
+                .iter()
+                .filter(|(_, call)| candidates.get(call.as_str()) == Some(&1))
+                .map(|(_, call)| call.clone())
+                .collect(),
+        )
+    }
+
+    fn removed_tools(
+        &self,
+        after: &[CanonicalMessage],
+        retained: &HashSet<MessageId>,
+    ) -> Vec<String> {
         // Tool rows in the transcript have a call ID, not a message ID. A
         // reused ID must never decorate an unrelated, still visible result.
         let mut once = HashSet::new();
@@ -138,17 +216,11 @@ impl Candidates {
                 ambiguous.insert(id.as_str());
             }
         }
-        let tools = self
-            .tools
+        self.tools
             .iter()
             .filter(|(id, call)| !retained.contains(id) && !ambiguous.contains(call.as_str()))
             .map(|(_, call)| call.clone())
-            .collect();
-        Excluded {
-            revision: Uuid::nil(),
-            messages: self.messages,
-            tools,
-        }
+            .collect()
     }
 }
 
@@ -243,5 +315,39 @@ mod tests {
         assert_ne!(first.revision, restored.revision);
         assert!(restored.messages.is_empty() && restored.tools.is_empty());
         assert!(Candidates::capture(&[tool(&"a".repeat(CALL_BYTES + 1))]).is_none());
+    }
+    #[test]
+    fn sparse_omission_keeps_call_order_and_rejects_dupes_and_rehosts() {
+        let tool = |call| CanonicalMessage::text(MessageRole::Tool, "read").with_tool_call_id(call);
+        let mut rows = (0..160)
+            .map(|i| tool(format!("call-{i}")))
+            .collect::<Vec<_>>();
+        rows[80].tool_call_id = rows[6].tool_call_id.clone();
+        let old_answer = CanonicalMessage::text(MessageRole::Assistant, "draft");
+        rows.push(old_answer);
+        let mut after = rows.clone();
+        for i in [100, 93, 8, 7, 6] {
+            after.remove(i);
+        }
+        // Rehost one result with a fresh message ID. The surviving duplicate
+        // has a different row ID, and absent calls keep the original order.
+        after.push(tool("call-8".into()));
+        let before = Candidates::capture(&rows).unwrap();
+        let retained = after.iter().map(|row| row.id).collect();
+        let expected = before.removed_tools(&after, &retained);
+        assert_eq!(expected, ["call-7", "call-93", "call-100"]);
+        assert_eq!(
+            before.removed_sparse_tools(&after, &retained),
+            Some(expected.clone())
+        );
+        assert_eq!(before.removed(&after).tools, expected);
+
+        let mut after = rows.clone();
+        after.drain(48..114);
+        let before = Candidates::capture(&rows).unwrap();
+        let retained = after.iter().map(|row| row.id).collect();
+        assert!(before.removed_sparse_tools(&after, &retained).is_none());
+        let expected = before.removed_tools(&after, &retained);
+        assert_eq!(before.removed(&after).tools, expected);
     }
 }

@@ -433,13 +433,52 @@ impl super::SessionState {
     }
 }
 
+// A dense refresh keeps one move target per matching stored row. Its
+// live index is local to a small batch, so it and the "do not reuse" bit
+// both fit below the durable row index in a single machine word.
+#[derive(Clone, Copy)]
+struct CheckpointTarget(usize);
+
+impl CheckpointTarget {
+    const BATCH: usize = 16;
+    const STRIDE: usize = 2 * Self::BATCH;
+
+    fn new(offset: usize, row: usize) -> Self {
+        debug_assert!(offset < Self::BATCH);
+        Self(row * Self::STRIDE + offset)
+    }
+
+    fn offset(self) -> usize {
+        self.0 % Self::BATCH
+    }
+
+    fn row(self) -> usize {
+        self.0 / Self::STRIDE
+    }
+
+    fn reject(&mut self) {
+        self.0 |= Self::BATCH;
+    }
+
+    fn reusable(self) -> bool {
+        self.0 & Self::BATCH == 0
+    }
+}
+
+const _: () = {
+    assert!(CheckpointTarget::BATCH.is_power_of_two());
+    // A real row indexes an allocated Vec<CanonicalMessage>. Its byte
+    // length bounds the encoded target, including the entire low field.
+    assert!(size_of::<CanonicalMessage>() >= CheckpointTarget::STRIDE);
+};
+
 /// Reload missing committed progress without replacing still-live values with
 /// their redacted disk representation. Changed checkpoint snapshots still win.
 pub(super) fn refresh_committed_history(
     history: &mut Arc<Vec<CanonicalMessage>>,
     mut durable: Vec<CanonicalMessage>,
 ) -> Result<()> {
-    const BATCH: usize = 16;
+    const BATCH: usize = CheckpointTarget::BATCH;
     let count = history.len();
     if count != 0
         && let Some((prefix, added)) = durable.split_at_checked(count)
@@ -544,34 +583,42 @@ pub(super) fn refresh_committed_history(
     for i in 1..offsets.len() {
         offsets[i] += offsets[i - 1];
     }
-    let mut targets = vec![(0usize, 0usize); matched];
+    let mut targets = vec![CheckpointTarget(0); matched];
     // Fill backward from each batch end to preserve durable order within
     // the batch. The decremented offsets then point to its start.
     for (source, index) in positions().rev() {
         let offset = &mut offsets[source / BATCH];
         *offset -= 1;
-        targets[*offset] = (source % BATCH, index);
+        targets[*offset] = CheckpointTarget::new(source % BATCH, index);
     }
     *offsets.last_mut().expect("end offset") = matched;
     drop(originals);
 
     // Validate every row in order before moving any live data. Only matching
     // destinations may inherit the original instead of the stored value.
+    // The same per-row projection can borrow an already journal-safe row.
+    // Comparison never needs to clone that borrow into an owned message.
+    let mut redacted = Vec::with_capacity(BATCH);
     for (live, range) in history.chunks(BATCH).zip(offsets.windows(2)) {
-        let redacted = crate::core::session_journal::redacted_history(live)?;
-        for (source, index) in &mut targets[range[0]..range[1]] {
-            if durable[*index] != redacted[*source] {
-                *source = BATCH;
+        for row in live {
+            redacted.push(redacted_history_row(row)?);
+        }
+        for target in &mut targets[range[0]..range[1]] {
+            if &durable[target.row()] != redacted[target.offset()].as_ref() {
+                target.reject();
             }
         }
+        redacted.clear();
     }
+    drop(redacted);
     if let Some(history) = Arc::get_mut(history) {
         for (live, range) in history.chunks_mut(BATCH).zip(offsets.windows(2)) {
             let mut moved: [Option<usize>; BATCH] = [None; BATCH];
-            for &(source, index) in &targets[range[0]..range[1]] {
-                if source == BATCH {
+            for &target in &targets[range[0]..range[1]] {
+                if !target.reusable() {
                     continue;
                 }
+                let (source, index) = (target.offset(), target.row());
                 if let Some(first) = moved[source] {
                     durable[index] = durable[first].clone();
                 } else {
@@ -583,9 +630,9 @@ pub(super) fn refresh_committed_history(
         *history = durable;
     } else {
         for (live, range) in history.chunks(BATCH).zip(offsets.windows(2)) {
-            for &(source, index) in &targets[range[0]..range[1]] {
-                if source != BATCH {
-                    durable[index].clone_from(&live[source]);
+            for &target in &targets[range[0]..range[1]] {
+                if target.reusable() {
+                    durable[target.row()].clone_from(&live[target.offset()]);
                 }
             }
         }
@@ -1059,6 +1106,54 @@ mod tests {
         .expect_err("replacement must preserve the stored message id");
 
         assert!(error.to_string().contains("exact current user message"));
+    }
+
+    #[test]
+    fn packed_checkpoint_target_retains_index_and_batch_slot_after_rejection() {
+        for row in [0, 1, 19_999, usize::MAX / CheckpointTarget::STRIDE] {
+            for offset in 0..CheckpointTarget::BATCH {
+                let mut target = CheckpointTarget::new(offset, row);
+                assert!(target.reusable());
+                assert_eq!((target.row(), target.offset()), (row, offset));
+                target.reject();
+                assert!(!target.reusable());
+                assert_eq!((target.row(), target.offset()), (row, offset));
+            }
+        }
+        assert_eq!(size_of::<CheckpointTarget>(), size_of::<usize>());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dense_checkpoint_validates_a_late_invalid_row_before_moving_anything() {
+        use crate::model_standard::ContentPart;
+        use std::os::unix::ffi::OsStringExt;
+
+        for shared in [false, true] {
+            let mut rows = (0..65)
+                .map(|i| CanonicalMessage::text(MessageRole::Assistant, i.to_string()))
+                .collect::<Vec<_>>();
+            let mut durable = crate::core::session_journal::redacted_history(&rows).unwrap();
+            durable.rotate_left(3);
+            durable[0].name = Some("must not be installed".into());
+            rows.last_mut().unwrap().parts[0].payload = ContentPart::FileRef {
+                path: std::ffi::OsString::from_vec(vec![0xff]).into(),
+                content: None,
+            };
+            let expected = rows.clone();
+            let mut history = Arc::new(rows);
+            let reader = shared.then(|| history.clone());
+            let original = Arc::as_ptr(&history);
+            let old_first_body = history[0].parts.as_ptr();
+
+            assert!(super::refresh_committed_history(&mut history, durable).is_err());
+            assert_eq!(Arc::as_ptr(&history), original);
+            assert_eq!(history[0].parts.as_ptr(), old_first_body);
+            assert_eq!(*history, expected);
+            if let Some(reader) = reader {
+                assert!(Arc::ptr_eq(&history, &reader));
+            }
+        }
     }
 
     #[test]

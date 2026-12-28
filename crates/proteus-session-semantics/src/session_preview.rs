@@ -222,7 +222,7 @@ impl io::Write for PreviewPrefix {
 }
 
 fn session_preview_text(text: &str) -> Option<String> {
-    let text = text.trim_start();
+    let text = trim_preview_start(text);
     if text.is_empty() {
         return None;
     }
@@ -234,7 +234,7 @@ fn session_preview_text(text: &str) -> Option<String> {
         // inspect the suffix when that first extra scalar is whitespace.
         // Scan forward so the first visible scalar short-circuits even when
         // followed by a long tail of indentation or command-output padding.
-        if next.is_whitespace() && text[end..].trim_start().is_empty() {
+        if next.is_whitespace() && trim_preview_start(&text[end..]).is_empty() {
             return Some(text[..end].trim_end().to_owned());
         }
         let mut preview = String::with_capacity(end + 3);
@@ -243,6 +243,42 @@ fn session_preview_text(text: &str) -> Option<String> {
         return Some(preview);
     }
     Some(text.trim_end().to_owned())
+}
+
+fn trim_preview_start(text: &str) -> &str {
+    // The default path is usually one or no leading scalars.
+    if text.len() >= 256 && matches!(text.as_bytes()[0], b' ' | b'\t'..=b'\r') {
+        return trim_ascii_padding_blocks(text).trim_start();
+    }
+    text.trim_start()
+}
+
+#[inline(never)]
+fn trim_ascii_padding_blocks(text: &str) -> &str {
+    const HIGH: u64 = u64::from_ne_bytes([0x80; 8]);
+    const LOW: u64 = !HIGH;
+    const FIRST_CONTROL: u64 = u64::from_ne_bytes([b'\t'; 8]);
+    const END_CONTROL: u64 = u64::from_ne_bytes([b'\r' + 1; 8]);
+    const SPACES: u64 = u64::from_ne_bytes([b' '; 8]);
+
+    let mut offset = 0;
+    for &block in text.as_bytes().as_chunks::<8>().0 {
+        let word = u64::from_ne_bytes(block);
+        let marked = word | HIGH;
+        // Each lane is at least 0x80, so these subtractions do not borrow
+        // between bytes. Include vertical tab as char::is_whitespace does.
+        let controls = (marked - FIRST_CONTROL) & !(marked - END_CONTROL);
+        let delta = word ^ SPACES;
+        // A low seven-bit value plus 0x7f cannot carry to the next byte.
+        let spaces = !(((delta & LOW) + LOW) | delta);
+        if (controls | spaces) & !word & HIGH != HIGH {
+            break;
+        }
+        offset += 8;
+    }
+    // Skipped groups contain only complete ASCII scalars. Unicode trimming
+    // still handles the first mixed group and any remainder.
+    &text[offset..]
 }
 
 fn preview_limit(text: &str) -> Option<(usize, char)> {
@@ -258,6 +294,38 @@ fn preview_limit(text: &str) -> Option<(usize, char)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_ascii_padding_keeps_full_unicode_whitespace_semantics() {
+        fn expected(text: &str) -> Option<String> {
+            let text = text.trim();
+            if text.is_empty() {
+                None
+            } else if let Some((end, _)) = text.char_indices().nth(PREVIEW_CHARS) {
+                Some(format!("{}...", &text[..end]))
+            } else {
+                Some(text.to_owned())
+            }
+        }
+
+        let padding = " \t\n\x0b\x0c\r".repeat(96);
+        for ch in (0..=127).map(|code| char::from_u32(code).unwrap()).chain([
+            '\u{85}', '\u{a0}', '\u{1680}', '\u{2003}', '\u{200b}', '\u{2028}', '\u{3000}', '界',
+            '🦀',
+        ]) {
+            for offset in 0..8 {
+                let pre = &padding[..padding.len() - offset];
+                for value in [
+                    format!("{pre}{ch}{padding}"),
+                    format!("{pre}{ch}{padding}more"),
+                    format!("{}{pre}{ch}{padding}", "é".repeat(PREVIEW_CHARS)),
+                ] {
+                    assert_eq!(trim_preview_start(&value), value.trim_start());
+                    assert_eq!(session_preview_text(&value), expected(&value));
+                }
+            }
+        }
+    }
 
     #[test]
     fn the_preview_boundary_preserves_scalars_and_trimming() {

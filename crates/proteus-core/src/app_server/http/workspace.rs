@@ -98,6 +98,13 @@ fn sort_listing_entries(entries: &mut [WorkspaceEntry]) {
         } else {
             entries.sort_by_cached_key(ascii_listing_key::<17>);
         }
+    } else if entries.len() >= 512 && mostly_short_ascii_names(entries) {
+        entries.sort_by_cached_key(|entry| {
+            (
+                entry.kind != "directory",
+                MixedListingName::new(entry.name()),
+            )
+        });
     } else {
         entries
             .sort_by_cached_key(|entry| (entry.kind != "directory", entry.name().to_lowercase()));
@@ -115,6 +122,73 @@ fn ascii_listing_key<const N: usize>(entry: &WorkspaceEntry) -> [u8; N] {
     key[N - 1] = name.len() as u8;
     key
 }
+
+const MIXED_INLINE_NAME_BYTES: usize = 16;
+
+// Leave the general Unicode sorter alone for wide or Unicode-heavy
+// directories. One exceptional name need not allocate every folded key.
+fn mostly_short_ascii_names(entries: &[WorkspaceEntry]) -> bool {
+    let mut exceptions = entries.len() / 8;
+    entries.iter().all(|entry| {
+        let name = entry.name();
+        if name.len() <= MIXED_INLINE_NAME_BYTES && name.is_ascii() {
+            true
+        } else if let Some(remaining) = exceptions.checked_sub(1) {
+            exceptions = remaining;
+            true
+        } else {
+            false
+        }
+    })
+}
+
+enum MixedListingName {
+    Inline([u8; MIXED_INLINE_NAME_BYTES + 1]),
+    Folded(Box<str>),
+}
+
+impl MixedListingName {
+    fn new(name: &str) -> Self {
+        if name.len() > MIXED_INLINE_NAME_BYTES || !name.is_ascii() {
+            return Self::Folded(name.to_lowercase().into_boxed_str());
+        }
+        let mut key = [0; MIXED_INLINE_NAME_BYTES + 1];
+        key[..name.len()].copy_from_slice(name.as_bytes());
+        key[..MIXED_INLINE_NAME_BYTES].make_ascii_lowercase();
+        key[MIXED_INLINE_NAME_BYTES] = name.len() as u8;
+        Self::Inline(key)
+    }
+
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline(key) => &key[..key[MIXED_INLINE_NAME_BYTES] as usize],
+            Self::Folded(text) => text.as_bytes(),
+        }
+    }
+}
+
+impl Ord for MixedListingName {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Inline(left), Self::Inline(right)) => left.cmp(right),
+            _ => self.bytes().cmp(other.bytes()),
+        }
+    }
+}
+
+impl PartialOrd for MixedListingName {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for MixedListingName {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes() == other.bytes()
+    }
+}
+
+impl Eq for MixedListingName {}
 
 pub(super) fn list(root: &Path, relative: String) -> Result<WorkspaceListing> {
     let path = resolve(root, &relative)?;
@@ -304,6 +378,53 @@ mod tests {
                     serde_json::to_vec(&expected).unwrap()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn sparse_unicode_listing_keeps_full_case_mapping_and_ties() {
+        let names = [
+            "A.txt",
+            "a.txt",
+            "x\0",
+            "X",
+            "k.txt",
+            "K.txt",
+            "a",
+            "long-ascii-exception.rs",
+            "K.txt",
+            "ΟΣ.txt",
+            "İ.txt",
+            "Кириллица.rs",
+        ];
+        for size in [511, 512, 1_000] {
+            let fixture = || {
+                (0..size)
+                    .map(|i| {
+                        let name = if i % 121 == 0 {
+                            names[7 + i / 121 % 5]
+                        } else {
+                            names[i * 5 % 7]
+                        };
+                        let kind = if i % 3 == 0 { "directory" } else { "file" };
+                        WorkspaceEntry::new(format!("fixture/{i}/{name}"), name.len(), kind)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let mut expected = fixture();
+            expected.sort_by_cached_key(|entry| {
+                (entry.kind != "directory", entry.name().to_lowercase())
+            });
+            let mut actual = fixture();
+            assert!(mostly_short_ascii_names(&actual));
+            sort_listing_entries(&mut actual);
+            assert!(
+                actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(actual, expected)| actual.path == expected.path
+                        && actual.kind == expected.kind)
+            );
         }
     }
 

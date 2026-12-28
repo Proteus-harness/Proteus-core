@@ -3,7 +3,9 @@ use proteus_contracts::contracts::SESSION_STORAGE_MAX_CACHE_BYTES;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{PAGE_ROWS, RemoteCacheSource, RemoteSessionStore, read_content};
-use crate::json_size::encoded_len;
+use crate::{
+    core::session_store::remote::plain_history::PlainHistoryMessage, json_size::encoded_len,
+};
 
 mod packs;
 pub(super) use packs::decode_singleton;
@@ -218,6 +220,24 @@ pub(super) fn write_transcript_iter<T: Serialize>(
     Some(section)
 }
 
+pub(super) fn write_plain_history(
+    store: &RemoteSessionStore,
+    source: &RemoteCacheSource,
+    rows: Vec<PlainHistoryMessage>,
+) -> Option<Section> {
+    let pack_before = rows.len().saturating_sub(PAGE_ROWS);
+    let mut section = Section::default();
+    write_measured_pages(
+        store,
+        source,
+        rows.into_iter().map(measure),
+        &mut section,
+        pack_before,
+        PlainHistoryMessage::into_cache_value,
+    )?;
+    Some(section)
+}
+
 pub(super) fn write_staged(
     store: &RemoteSessionStore,
     source: &RemoteCacheSource,
@@ -245,33 +265,110 @@ pub(super) fn write_staged(
     (section.rows == rows.len()).then_some(section)
 }
 
-fn staged_row_value(mut row: super::AppTranscriptMessage) -> Option<serde_json::Value> {
-    // Give the page the decoded DTO's owned strings. Serialize the remaining
-    // fields normally; text and result are unconditional fields in this DTO.
+const TOOL_TEXT_MOVE_BYTES: usize = 128 * 1024;
+
+enum LargeJsonText {
+    Whole(String),
+    Field { name: String, text: String },
+}
+
+impl LargeJsonText {
+    fn take(value: &mut serde_json::Value) -> Option<Self> {
+        use serde_json::Value;
+
+        fn fit(value: &mut Value) -> Option<&mut String> {
+            let Value::String(text) = value else {
+                return None;
+            };
+            (text.len() >= TOOL_TEXT_MOVE_BYTES && text.len() == text.capacity()).then_some(text)
+        }
+
+        match value {
+            // A module can return arbitrary nested JSON. Check only a bounded
+            // object shell and transfer at most one tight string per field.
+            // Preserve the canonical serializer's fresh maps and arrays.
+            Value::Object(fields) if fields.len() <= 16 => {
+                fields.iter_mut().find_map(|(name, value)| {
+                    if name.len() > 128 {
+                        return None;
+                    }
+                    Some(Self::Field {
+                        text: std::mem::take(fit(value)?),
+                        name: name.clone(),
+                    })
+                })
+            }
+            value => Some(Self::Whole(std::mem::take(fit(value)?))),
+        }
+    }
+
+    fn install(self, value: &mut serde_json::Value) -> Option<()> {
+        let (target, text) = match self {
+            Self::Whole(text) => (value, text),
+            Self::Field { name, text } => (value.get_mut(&name)?, text),
+        };
+        *target = serde_json::Value::String(text);
+        Some(())
+    }
+}
+
+// Give the cache value existing owned strings, but serialize the containing
+// DTO and the rest of its arbitrary JSON in exactly the ordinary field order.
+fn transcript_row_value(
+    mut row: super::AppTranscriptMessage,
+    move_body: bool,
+) -> Option<serde_json::Value> {
     use serde_json::Value;
-    let text = std::mem::take(&mut row.text);
-    let result = row.tool.as_mut().and_then(|tool| tool.result.take());
+
+    let text = move_body.then(|| std::mem::take(&mut row.text));
+    let mut result = None;
+    let mut leaves = [None, None, None];
+    if let Some(tool) = &mut row.tool {
+        if move_body {
+            result = tool.result.take();
+        }
+        leaves = [
+            LargeJsonText::take(&mut tool.args),
+            tool.effective_args.as_mut().and_then(LargeJsonText::take),
+            LargeJsonText::take(&mut tool.metadata),
+        ];
+    }
     let mut value = serde_json::to_value(row).ok()?;
-    *value.get_mut("text")? = Value::String(text);
-    if let Some(result) = result {
-        *value.get_mut("tool")?.get_mut("result")? = Value::String(result);
+    if let Some(text) = text {
+        *value.get_mut("text")? = Value::String(text);
+    }
+    if result.is_some() || leaves.iter().any(Option::is_some) {
+        let tool = value.get_mut("tool")?;
+        if let Some(result) = result {
+            *tool.get_mut("result")? = Value::String(result);
+        }
+        for (name, leaf) in ["args", "effective_args", "metadata"]
+            .into_iter()
+            .zip(leaves)
+        {
+            if let Some(leaf) = leaf {
+                leaf.install(tool.get_mut(name)?)?;
+            }
+        }
     }
     Some(value)
 }
 
-/// Reuse the body allocations of large decoded rows only. Small and new
-/// rows keep their ordinary serde conversion.
+fn staged_row_value(row: super::AppTranscriptMessage) -> Option<serde_json::Value> {
+    transcript_row_value(row, true)
+}
+
+/// Reuse large decoded owners only, never ordinary body slack.
 fn appended_transcript_value(row: super::AppTranscriptMessage) -> Option<serde_json::Value> {
-    const MIN_MOVED_BYTES: usize = 128 * 1024;
     let result = row.tool.as_ref().and_then(|tool| tool.result.as_ref());
-    if (row.text.len() >= MIN_MOVED_BYTES
-        || result.is_some_and(|result| result.len() >= MIN_MOVED_BYTES))
+    let move_body = (row.text.len() >= TOOL_TEXT_MOVE_BYTES
+        || result.is_some_and(|result| result.len() >= TOOL_TEXT_MOVE_BYTES))
         // As with an ordinary serde copy, do not hold an oversized donor
         // allocation in the encoded page while the storage write runs.
         && row.text.capacity() == row.text.len()
-        && result.is_none_or(|result| result.capacity() == result.len())
-    {
-        staged_row_value(row)
+        && result.is_none_or(|result| result.capacity() == result.len());
+    if move_body || row.tool.is_some() {
+        transcript_row_value(row, move_body)
     } else {
         serde_json::to_value(row).ok()
     }
@@ -657,6 +754,71 @@ mod read_start_tests {
         let value = appended_transcript_value(row).unwrap();
         assert_ne!(value["text"].as_str().unwrap().as_ptr(), oversized);
         assert_eq!(serde_json::to_vec(&value).unwrap(), expected);
+    }
+
+    #[test]
+    fn decoded_tool_strings_move_without_rebuilding_any_json_wire_fields() {
+        for encode in [staged_row_value, appended_transcript_value] {
+            let payload = "long tool content 🦀\t\n".repeat(8_192);
+            let mut row: super::super::AppTranscriptMessage =
+                serde_json::from_value(serde_json::json!({
+                    "message_id":null,"timestamp_ms":-7,"phase":null,"role":"assistant",
+                    "text":"short","images":[],"subagent":null,"streaming":false,
+                    "tool":{"name":"write_file","call_id":"one","status":"done","result":"done",
+                        "args":{"z":-0.0,"content":payload,"a":null},
+                        "effective_args":payload,
+                        "metadata":{"short":[false, null],"output":payload,"a":[]}}
+                }))
+                .unwrap();
+            let tool = row.tool.as_mut().unwrap();
+            let receivers = [
+                &mut tool.args["content"],
+                tool.effective_args.as_mut().unwrap(),
+                &mut tool.metadata["output"],
+            ];
+            let owners = receivers.map(|value| {
+                let serde_json::Value::String(text) = value else {
+                    panic!("expected string");
+                };
+                text.shrink_to_fit();
+                text.as_ptr()
+            });
+            let expected = serde_json::to_vec(&serde_json::to_value(&row).unwrap()).unwrap();
+            let value = encode(row).unwrap();
+            assert_eq!(serde_json::to_vec(&value).unwrap(), expected);
+            let tool = &value["tool"];
+            let values = [
+                &tool["args"]["content"],
+                &tool["effective_args"],
+                &tool["metadata"]["output"],
+            ];
+            assert_eq!(values.map(|v| v.as_str().unwrap().as_ptr()), owners);
+        }
+    }
+
+    #[test]
+    fn tool_json_falls_back_for_nested_short_and_spare_values() {
+        use serde_json::Value;
+        for size in [
+            0,
+            TOOL_TEXT_MOVE_BYTES - 1,
+            TOOL_TEXT_MOVE_BYTES,
+            TOOL_TEXT_MOVE_BYTES + 1,
+        ] {
+            let mut value = Value::String("a".repeat(size));
+            let moved = LargeJsonText::take(&mut value);
+            assert_eq!(moved.is_some(), size >= TOOL_TEXT_MOVE_BYTES);
+            if let Some(moved) = moved {
+                moved.install(&mut value).unwrap();
+            }
+            assert_eq!(value.as_str().unwrap().len(), size);
+        }
+        let mut large = "t".repeat(TOOL_TEXT_MOVE_BYTES);
+        let mut nested = serde_json::json!({"nested":[{"output":large}]});
+        assert!(LargeJsonText::take(&mut nested).is_none());
+        large.reserve_exact(2 * TOOL_TEXT_MOVE_BYTES);
+        let mut spare = Value::String(large);
+        assert!(LargeJsonText::take(&mut spare).is_none());
     }
 
     #[test]

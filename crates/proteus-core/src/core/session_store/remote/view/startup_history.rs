@@ -22,17 +22,19 @@ impl StartupHistory {
         if !try_plain || !(4_096..=65_536).contains(&history.len()) {
             return Self::Full(history);
         }
-        // A named message, attachment or tool part near the start makes
-        // compact startup ineligible regardless of the remaining rows.
-        // Check a bounded head first; if a late cold row rejects the bulk,
-        // at most this many shape checks ran before the cold scan.
-        const HEAD_ROWS: usize = 32;
-        let (head, rest) = history.split_at(HEAD_ROWS);
-        if !head
-            .iter()
-            .all(|row| !row.parts.is_cold() && PlainHistoryMessage::accepts(row))
-            || rest.iter().any(|row| row.parts.is_cold())
-            || !rest.iter().all(PlainHistoryMessage::accepts)
+        // A conversation that was plain can acquire a tool, attachment or
+        // cold body in its newest turns. Check both ends before opening the
+        // middle. Preserve the separate middle cold scan so we never decode
+        // an evicted body or start inspecting a large prefix unnecessarily.
+        const END_ROWS: usize = 32;
+        let (head, rest) = history.split_at(END_ROWS);
+        let (middle, tail) = rest.split_at(rest.len() - END_ROWS);
+        let resident_plain =
+            |row: &CanonicalMessage| !row.parts.is_cold() && PlainHistoryMessage::accepts(row);
+        if !head.iter().all(resident_plain)
+            || !tail.iter().all(resident_plain)
+            || middle.iter().any(|row| row.parts.is_cold())
+            || !middle.iter().all(PlainHistoryMessage::accepts)
         {
             return Self::Full(history);
         }
@@ -151,6 +153,48 @@ mod tests {
                 .zip(ids)
                 .all(|(row, ptr)| row.role_and_text().1.as_ptr() == ptr)
         );
+    }
+
+    #[test]
+    fn a_tool_just_before_the_tail_probe_still_rejects_compaction() {
+        let mut rows = fixture();
+        let index = rows.len() - 33;
+        rows[index] = CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![ContentPart::ToolCall {
+                call: crate::domain::ToolCall::new(
+                    "recent-tool",
+                    "read_file",
+                    serde_json::json!({}),
+                ),
+            }],
+        );
+        let original = rows.as_ptr();
+        let StartupHistory::Full(rows) = StartupHistory::prepare(rows, true) else {
+            panic!("the complete middle must still be checked");
+        };
+        assert_eq!(rows.as_ptr(), original);
+        assert!(matches!(
+            rows[index].parts[0].payload,
+            ContentPart::ToolCall { .. }
+        ));
+    }
+
+    #[test]
+    fn a_cold_tail_rejects_compaction_without_hydrating_its_body() {
+        let mut rows = fixture();
+        let index = rows.len() - 12;
+        rows[index] = CanonicalMessage::text(MessageRole::Assistant, "word ".repeat(700_000));
+        crate::model_standard::HistoryPages::default()
+            .evict(&mut rows[index..index + 1])
+            .unwrap();
+        assert!(rows[index].parts.is_cold());
+        let original = rows.as_ptr();
+        let StartupHistory::Full(rows) = StartupHistory::prepare(rows, true) else {
+            panic!("a cold body cannot donate a resident row");
+        };
+        assert_eq!(rows.as_ptr(), original);
+        assert!(rows[index].parts.is_cold());
     }
 
     #[test]

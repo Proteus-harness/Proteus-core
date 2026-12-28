@@ -50,27 +50,67 @@ pub(super) fn repl_header(config: &Value) -> Result<String> {
 }
 
 pub(super) fn small_block(title: &str, lines: &[String]) -> String {
-    let text_width = lines
-        .iter()
-        .map(|line| line.chars().count())
-        .max()
-        .unwrap_or_default()
-        .max(72);
+    // The REPL startup header has at most eight rows. Keep their character
+    // counts locally so the padding pass need not scan their text again.
+    let mut widths = [0; 8];
+    let mut text_width = 72;
+    let mut extra_bytes = 0;
+    for (index, line) in lines.iter().enumerate() {
+        let count = line.chars().count();
+        if let Some(width) = widths.get_mut(index) {
+            *width = count;
+        }
+        text_width = text_width.max(count);
+        extra_bytes += line.len() - count;
+    }
     let inner_width = text_width + 2;
-    let border = "─".repeat(inner_width);
-    let padding = " ".repeat(text_width);
     let right = inner_width.saturating_sub(title.chars().count() + 2);
-    let mut rendered = format!("╭ {title} {}╮\n", &border[..right * '─'.len_utf8()]);
-    for line in lines {
+    let frame_bytes = "╭  ╮\n╰╯".len()
+        + title.len()
+        + (right + inner_width) * '─'.len_utf8()
+        + lines.len() * (text_width + "│  │\n".len())
+        + extra_bytes;
+
+    // Write directly into the exact frame; intermediate borders and
+    // padding are not needed even for a wide tool catalogue.
+    let mut rendered = String::with_capacity(frame_bytes);
+    rendered.push_str("╭ ");
+    rendered.push_str(title);
+    rendered.push(' ');
+    append_run(&mut rendered, "─", right);
+    rendered.push_str("╮\n");
+    for (index, line) in lines.iter().enumerate() {
+        let width = widths
+            .get(index)
+            .copied()
+            .unwrap_or_else(|| line.chars().count());
         rendered.push_str("│ ");
         rendered.push_str(line);
-        rendered.push_str(&padding[..text_width - line.chars().count()]);
+        append_run(&mut rendered, " ", text_width - width);
         rendered.push_str(" │\n");
     }
     rendered.push('╰');
-    rendered.push_str(&border);
+    append_run(&mut rendered, "─", inner_width);
     rendered.push('╯');
     rendered
+}
+
+fn append_run(out: &mut String, unit: &str, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let start = out.len();
+    out.push_str(unit);
+    let mut remaining = count - 1;
+    let mut written = 1;
+    while remaining != 0 {
+        // The interval is wholly within the already written run. Each end
+        // is on a character boundary because copies comprise whole units.
+        let copy = written.min(remaining);
+        out.extend_from_within(start..start + copy * unit.len());
+        remaining -= copy;
+        written += copy;
+    }
 }
 
 /// Borrow complete UTF-8 chunks and mark the ones that flush and pause.
@@ -187,6 +227,50 @@ fn short_id(id: &str) -> &str {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn terminal_frame_keeps_exact_unicode_width_bytes_and_padding() {
+        fn previous(title: &str, lines: &[String]) -> String {
+            let width = lines
+                .iter()
+                .map(|line| line.chars().count())
+                .max()
+                .unwrap_or_default()
+                .max(72);
+            let border = "─".repeat(width + 2);
+            let padding = " ".repeat(width);
+            let right = (width + 2).saturating_sub(title.chars().count() + 2);
+            let mut rendered = format!("╭ {title} {}╮\n", &border[..right * '─'.len_utf8()]);
+            for line in lines {
+                rendered.push_str(&format!(
+                    "│ {line}{} │\n",
+                    &padding[..width - line.chars().count()]
+                ));
+            }
+            rendered.push('╰');
+            rendered.push_str(&border);
+            rendered.push('╯');
+            rendered
+        }
+        for n in [0, 1, 7, 8, 9, 24] {
+            for wide in [0, 1, 71, 72, 73, 257, 4_096] {
+                let lines: Vec<_> = (0..n)
+                    .map(|i| {
+                        if i % 7 == 2 {
+                            "🦀a界".repeat(wide)
+                        } else {
+                            "字e\u{301}\t".repeat(i % 8)
+                        }
+                    })
+                    .collect();
+                for title in ["", "Proteus", "🦀e\u{301}", &"🦀x".repeat(128)] {
+                    let got = small_block(title, &lines);
+                    assert_eq!(got, previous(title, &lines));
+                    assert_eq!(got.capacity(), got.len());
+                }
+            }
+        }
+    }
 
     #[test]
     fn assistant_chunks_keep_the_original_utf8_and_pause_boundaries() {

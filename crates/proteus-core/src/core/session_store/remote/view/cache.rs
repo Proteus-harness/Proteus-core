@@ -1203,7 +1203,7 @@ impl<'a> CacheConversation<'a> {
                         write_transcript_iter(store, source, rows.into_iter())
                     }
                     StartupHistory::Plain { rows, .. } => {
-                        write_transcript_iter(store, source, rows.into_iter())
+                        pages::write_plain_history(store, source, rows)
                     }
                 }?;
                 (section, SavedContextSummary::Computed(summary))

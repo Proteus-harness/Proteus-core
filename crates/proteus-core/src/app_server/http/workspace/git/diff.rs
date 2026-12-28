@@ -36,16 +36,57 @@ impl Diff {
         ensure!(output.success || output.different, "cannot read Git diff");
         self.kind = "binary";
         if let Ok(patch) = String::from_utf8(output.bytes)
-            && !patch.contains('\0')
-            && !patch
-                .lines()
-                .any(|line| line.starts_with("Binary files ") && line.ends_with(" differ"))
+            && is_text_patch(&patch)
         {
             self.kind = "text";
             self.patch = Some(patch);
         }
         Ok(self)
     }
+}
+
+fn is_text_patch(patch: &str) -> bool {
+    const MIN_WIDE_BYTES: usize = 8 * 1024;
+    const PREFIX: &str = "Binary files ";
+    let binary_line = |patch: &str| {
+        patch
+            .lines()
+            .any(|line| line.starts_with(PREFIX) && line.ends_with(" differ"))
+    };
+    if patch.len() < MIN_WIDE_BYTES {
+        return !patch.contains('\0') && !binary_line(patch);
+    }
+
+    let bytes = patch.as_bytes();
+    if memchr::memchr(0, bytes).is_some() {
+        return false;
+    }
+    if patch.starts_with(PREFIX) || memchr::memchr_iter(b'\n', &bytes[..1024]).nth(7).is_none() {
+        // A few long lines already make the ordinary scan cheap.
+        return !binary_line(patch);
+    }
+    let first = memchr::memmem::find(bytes, b"\nBinary files ");
+    // An ASCII newline proves a UTF-8 boundary. Ignore the prefix only after
+    // ruling out an earlier candidate, and keep lines()'s CRLF/EOF rules.
+    first.is_none_or(|offset| !binary_line(&patch[offset + 1..]))
+}
+
+#[cfg(test)]
+#[test]
+fn wide_text_diff_still_honors_marker_line_boundaries() {
+    let mut patch = "+example patch body\r\n".repeat(1_024);
+    patch.push_str("Binary files old and new differ\r");
+    assert!(is_text_patch(&patch), "unterminated CR is content");
+
+    patch.push('\n');
+    assert!(!is_text_patch(&patch), "CRLF terminates a real marker");
+
+    let offset = patch.rfind("Binary files ").unwrap();
+    patch.insert(offset, '+');
+    assert!(is_text_patch(&patch), "an added line is not a marker");
+
+    patch.push('\0');
+    assert!(!is_text_patch(&patch), "NUL still makes the patch binary");
 }
 
 pub(crate) fn diff(root: &Path, relative: String) -> Result<Diff> {

@@ -22,6 +22,19 @@ struct Turn {
     metrics: Option<Box<AppTurnMetrics>>,
 }
 
+const MIN_DEFER_RESERVE: usize = 1_024;
+const DEFER_BUCKET_WORDS: usize = 512;
+
+fn defer_bucket(exchange: ExchangeId) -> usize {
+    exchange.as_u128() as usize & (u64::BITS as usize * DEFER_BUCKET_WORDS - 1)
+}
+
+fn is_deferrable(request: &ModelRequestUsage) -> bool {
+    request.origin == ModelCallOrigin::Direct
+        && request.status == ModelUsageStatus::Completed
+        && request.turn_id.is_some()
+}
+
 impl<'a> TurnUsage<'a> {
     pub(super) fn new(requests: &'a [ModelRequestUsage]) -> Self {
         Self {
@@ -79,13 +92,47 @@ impl<'a> TurnUsage<'a> {
     }
 
     fn defer(&mut self, skipped: &'a [ModelRequestUsage]) {
+        if skipped.len() >= MIN_DEFER_RESERVE
+            && self.deferred.capacity() == 0
+            && is_deferrable(&skipped[0])
+            && is_deferrable(&skipped[1])
+            && defer_bucket(skipped[0].exchange_id) != defer_bucket(skipped[1].exchange_id)
+        {
+            self.reserve_dense_deferrals(skipped);
+        }
         for request in skipped {
-            if request.origin == ModelCallOrigin::Direct
-                && request.status == ModelUsageStatus::Completed
-                && request.turn_id.is_some()
-            {
+            if is_deferrable(request) {
                 self.deferred.insert(request.exchange_id, request);
             }
+        }
+    }
+
+    #[cold]
+    fn reserve_dense_deferrals(&mut self, skipped: &[ModelRequestUsage]) {
+        let mut buckets = [0_u64; DEFER_BUCKET_WORDS];
+        let mut occupied = 0usize;
+        for rows in skipped.chunks(256) {
+            let previous = occupied;
+            let mut eligible = 0;
+            for request in rows.iter().filter(|request| is_deferrable(request)) {
+                eligible += 1;
+                let slot = defer_bucket(request.exchange_id);
+                let word = &mut buckets[slot / 64];
+                let bit = 1_u64 << (slot % 64);
+                occupied += usize::from(*word & bit == 0);
+                *word |= bit;
+            }
+            if eligible < rows.len() / 2 || occupied - previous < rows.len() / 4 {
+                // Sparse, repeated or colliding IDs need no second scan of
+                // the remaining suffix.
+                break;
+            }
+        }
+        // Even if an external display producer repeats IDs, collisions only
+        // undercount distinct requests. Reserve only before the first
+        // allocation so deleted entries cannot affect this estimate.
+        if occupied >= MIN_DEFER_RESERVE / 2 {
+            let _ = self.deferred.try_reserve(occupied);
         }
     }
 

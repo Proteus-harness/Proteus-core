@@ -60,6 +60,73 @@ fn collect_receipts<'a>(
     false
 }
 
+fn outer_receipt_pairs(rows: &[CanonicalMessage]) -> impl Iterator<Item = &[CanonicalMessage]> {
+    let pairs = rows.windows(2);
+    pairs.clone().take(32).chain(pairs.rev().take(32))
+}
+
+fn ends_in_tool(pair: &[CanonicalMessage]) -> bool {
+    pair[1].role == MessageRole::Tool
+}
+
+#[inline(never)]
+fn collect_older_single_receipt(
+    rows: &[CanonicalMessage],
+    steps: &ModelSteps,
+    selected: &mut ModelSteps,
+) -> bool {
+    // Text-only ends suggest the regular pair scan is already cheap.
+    if !outer_receipt_pairs(rows).any(ends_in_tool) {
+        return false;
+    }
+    let (&id, _) = steps.first_key_value().expect("singleton receipt");
+    // Skip unrelated rows before the standard receipt check. In text-heavy
+    // history the cheap role test rejects the pair without comparing identities.
+    let candidates = rows
+        .windows(2)
+        .filter(|pair| ends_in_tool(pair) && pair[0].id == id);
+    collect_receipts(candidates, steps, selected);
+    true
+}
+
+#[inline(never)]
+fn collect_older_few_receipts(
+    rows: &[CanonicalMessage],
+    steps: &ModelSteps,
+    selected: &mut ModelSteps,
+) -> bool {
+    // Only a prefilter: a set bit still needs the full pair and map check.
+    let mut possible = [0_u64; 4];
+    let bucket = |id: crate::domain::MessageId| usize::from(id.as_bytes()[15]);
+    for &id in steps.keys() {
+        let bit = bucket(id);
+        possible[bit / 64] |= 1 << (bit % 64);
+    }
+    let classes: u32 = possible.iter().map(|bits| bits.count_ones()).sum();
+    if classes < (steps.len() as u32).div_ceil(2).max(2) {
+        return false;
+    }
+    let has_bucket = |pair: &[CanonicalMessage]| {
+        let bit = bucket(pair[0].id);
+        possible[bit / 64] & (1 << (bit % 64)) != 0
+    };
+    let mut tried = 0;
+    let mut hits = 0;
+    for pair in outer_receipt_pairs(rows).filter(|pair| ends_in_tool(pair)) {
+        tried += 1;
+        hits += usize::from(has_bucket(pair));
+    }
+    if tried >= 8 && hits * 4 >= tried * 3 {
+        // Dense or clustered rows go through the unchanged ordinary scan.
+        return false;
+    }
+    let candidates = rows
+        .windows(2)
+        .filter(|pair| ends_in_tool(pair) && has_bucket(pair));
+    collect_receipts(candidates, steps, selected);
+    true
+}
+
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct ModelContextState {
     observations: Vec<ModelContextObservation>,
@@ -133,7 +200,15 @@ impl ModelContextState {
         if recent.is_empty()
             || !collect_receipts(recent.windows(2).rev(), &self.steps, &mut selected)
         {
-            collect_receipts(older.windows(2), &self.steps, &mut selected);
+            let used_filter = older.len() >= 512
+                && match self.steps.len() {
+                    1 => collect_older_single_receipt(older, &self.steps, &mut selected),
+                    2..=64 => collect_older_few_receipts(older, &self.steps, &mut selected),
+                    _ => false,
+                };
+            if !used_filter {
+                collect_receipts(older.windows(2), &self.steps, &mut selected);
+            }
         }
         Some(selected)
     }
@@ -331,6 +406,75 @@ mod receipt_window_tests {
     use super::*;
     use crate::contracts::HISTORY_REF_KEY;
     use crate::model_standard::HistoryPages;
+
+    #[test]
+    fn a_single_older_receipt_keeps_role_and_reference_checks() {
+        // The same assistant identity appears in a recent reference, in an
+        // older assistant followed by a tool reference, and in a valid pair.
+        let mut rows = (0..1_024)
+            .map(|_| CanonicalMessage::text(MessageRole::User, "history"))
+            .collect::<Vec<_>>();
+        let mut answer = CanonicalMessage::text(MessageRole::Assistant, "x".repeat(2_200_000));
+        HistoryPages::default()
+            .evict(std::slice::from_mut(&mut answer))
+            .unwrap();
+        assert!(answer.parts.is_cold());
+        let tool = CanonicalMessage::text(MessageRole::Tool, "result");
+        let reference = serde_json::json!({ (HISTORY_REF_KEY): "00".repeat(32) });
+        rows[16] = answer.clone();
+        rows[17] = tool.clone().with_metadata(reference.clone());
+        rows[100] = answer.clone();
+        rows[101] = tool.clone();
+        rows[1_022] = answer.clone().with_metadata(reference);
+        rows[1_023] = tool;
+        let mut state = ModelContextState::default();
+        state.restore_steps(Some(ModelSteps::from([(
+            answer.id,
+            ModelStepUsage {
+                input: 42,
+                cached: Some(13),
+            },
+        )])));
+        assert_eq!(state.steps_for(&rows).unwrap(), state.steps);
+        assert!(rows[100].parts.is_cold());
+        rows[100].role = MessageRole::User;
+        assert!(state.steps_for(&rows).unwrap().is_empty());
+    }
+
+    #[test]
+    fn older_receipt_buckets_never_supply_identity_or_override_exact_usage() {
+        for dense in [false, true] {
+            let mut state = ModelContextState::default();
+            let hit = CanonicalMessage::text(MessageRole::Assistant, "work")
+                .with_id(crate::domain::MessageId::from_u128(0x101));
+            let tool = CanonicalMessage::text(MessageRole::Tool, "result");
+            let mut rows = Vec::new();
+            let mut steps = ModelSteps::new();
+            for i in 1..=16_u128 {
+                steps.insert(
+                    crate::domain::MessageId::from_u128((i << 8) | (1 + (i - 1) % 8)),
+                    ModelStepUsage {
+                        input: i as u32,
+                        cached: None,
+                    },
+                );
+            }
+            for i in 17..=1024 {
+                let last = if dense || i % 29 == 0 { 1 } else { 128 };
+                rows.push(
+                    CanonicalMessage::text(MessageRole::Assistant, "other")
+                        .with_id(crate::domain::MessageId::from_u128((i << 8) | last)),
+                );
+                rows.push(tool.clone());
+            }
+            rows[1_000] = hit.clone();
+            state.restore_steps(Some(steps.clone()));
+            assert_eq!(
+                state.steps_for(&rows),
+                Some(ModelSteps::from([(hit.id, steps[&hit.id])]))
+            );
+        }
+    }
 
     #[test]
     fn recent_receipts_are_probed_first_without_skipping_any_pair() {

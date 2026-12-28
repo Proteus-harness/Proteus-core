@@ -59,17 +59,35 @@ impl TranscriptParts {
     }
 
     pub(in crate::app_server) fn into_rows_after(self, skip: usize) -> Vec<AppTranscriptMessage> {
+        self.into_rows_with_prefix(&[], skip)
+    }
+
+    fn into_rows_with_prefix(
+        self,
+        prefix: &[AppTranscriptMessage],
+        skip: usize,
+    ) -> Vec<AppTranscriptMessage> {
         let completed = &self.history.messages;
-        if skip == completed.len() && self.progress.len() == self.progress.capacity() {
+        if prefix.is_empty()
+            && skip == completed.len()
+            && self.progress.len() == self.progress.capacity()
+        {
             return self.progress;
         }
-        let archived_tail = &completed[skip.min(completed.len())..];
-        let live_tail = self
-            .progress
-            .into_iter()
-            .skip(skip.saturating_sub(completed.len()));
-        let mut rows = Vec::with_capacity(archived_tail.len() + live_tail.len());
-        rows.extend_from_slice(archived_tail);
+        let completed_tail = &completed[skip.min(completed.len())..];
+        let live_skip = skip.saturating_sub(completed.len());
+        let mut live_tail = self.progress.into_iter();
+        if live_skip != 0 {
+            drop(live_tail.nth(live_skip - 1));
+        }
+        // A just-attached archive owns its prefix. Copy that prefix and the
+        // surviving completed rows into the final array, then move live rows
+        // directly; don't build a temporary suffix before growing the prefix.
+        let mut rows = Vec::with_capacity(prefix.len() + completed_tail.len() + live_tail.len());
+        rows.extend_from_slice(prefix);
+        rows.extend_from_slice(completed_tail);
+        // Keep the Vec's IntoIter so extend can move the remaining
+        // payload owners in bulk instead of stepping through a Skip adaptor.
         rows.extend(live_tail);
         rows
     }
@@ -124,9 +142,7 @@ impl SnapshotCapture {
             skip,
         } = transcript;
         let transcript = if let Some(archive) = archive {
-            let mut rows = archive.messages.clone();
-            rows.extend(parts.into_rows_after(skip));
-            rows
+            parts.into_rows_with_prefix(&archive.messages, skip)
         } else {
             parts.into_rows()
         };
@@ -138,6 +154,64 @@ impl SnapshotCapture {
             transcript,
             history,
             execution,
+        }
+    }
+}
+
+#[cfg(test)]
+mod snapshot_splice_tests {
+    use super::*;
+
+    #[test]
+    fn materialized_archive_splice_matches_the_borrowed_wire_and_keeps_order() {
+        let make = |label: &str, count: usize| {
+            (0..count)
+                .map(|index| AppTranscriptMessage {
+                    message_id: None,
+                    timestamp_ms: Some(index as i64),
+                    phase: None,
+                    role: "assistant".into(),
+                    text: format!("{label}-{index} 🦀"),
+                    images: Vec::new(),
+                    tool: None,
+                    subagent: None,
+                    streaming: label == "live",
+                    turn_metrics: None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for skip in [0usize, 2, 4, 6, 11, usize::MAX] {
+            let capture = SnapshotCapture {
+                session_id: SessionId::from_u128(42),
+                stream_id: "fixture".into(),
+                seq: 9,
+                root_thread_id: None,
+                transcript: SnapshotTranscript {
+                    parts: TranscriptParts {
+                        history: Arc::new(CompletedTranscript {
+                            messages: make("known", 4),
+                            ..Default::default()
+                        }),
+                        progress: make("live", 6),
+                    },
+                    archive: Some(Arc::new(CompletedTranscript {
+                        messages: make("archive", 3),
+                        ..Default::default()
+                    })),
+                    skip,
+                },
+                history: Some(AppTranscriptCursor {
+                    revision: "archive-revision".into(),
+                    before: 20,
+                    base: None,
+                }),
+                execution: AppExecutionState::default(),
+            };
+            let expected = serde_json::to_vec(&capture).unwrap();
+            let result = capture.into_snapshot();
+            assert_eq!(serde_json::to_vec(&result).unwrap(), expected);
+            assert_eq!(result.transcript.len(), 3 + 10usize.saturating_sub(skip));
+            assert_eq!(result.transcript.len(), result.transcript.capacity());
         }
     }
 }

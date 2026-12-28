@@ -172,3 +172,37 @@ fn overflow_is_reported_without_wrapping_or_partial_success() {
         "escape expansion must also be checked"
     );
 }
+
+#[test]
+fn block_boundaries_preserve_every_ascii_byte_and_utf8_in_keys_and_values() {
+    for offset in 0..16 {
+        for byte in 0..=127 {
+            let text = format!("{}{}{}", "x".repeat(offset), char::from(byte), "λ🦀\n\0",);
+            assert_size(&json!({(text.clone()): [text]}));
+        }
+    }
+    for len in [4_095, 4_096, 4_097, 8_193] {
+        let text = format!("{}\n\"🦀\0", "x".repeat(len));
+        assert_size(&json!({(text.clone()): text}));
+        assert_size(&json!(text.repeat(5)));
+    }
+}
+
+#[test]
+fn direct_tree_count_checks_overflow_and_falls_back_to_exact_numeric_and_deep_formats() {
+    assert_eq!(add_string_len("x", usize::MAX - 3), Some(usize::MAX));
+    assert_eq!(add_string_len("\0", usize::MAX - 3), None);
+    assert_eq!(add_value_len(&json!([true]), usize::MAX - 3, 32), None);
+    assert_eq!(add_value_len(&json!({"": null}), usize::MAX - 4, 32), None);
+    let numeric_prefix = json!([1, 2.0, -0.0, u64::MAX, {"body": "é\"\n"}]);
+    assert_size(&numeric_prefix);
+    let mut value = json!({"array": numeric_prefix, "empty": []});
+    for depth in 0..72 {
+        value = if depth % 2 == 0 {
+            json!([[value], false, "tail\n"])
+        } else {
+            json!({"embedded": value, "\0": f64::from_bits(1)})
+        };
+    }
+    assert_size(&value);
+}

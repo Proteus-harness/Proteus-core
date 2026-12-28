@@ -1,16 +1,21 @@
 //! Session setting presentation and mutation shared by HTTP, extensions and ACP.
 
-use std::borrow::Borrow;
+use std::{borrow::Borrow, sync::Arc};
 
 use anyhow::Result;
 use proteus_contracts::app_protocol::settings::{
     SessionSetting, SessionSettingChoice, SessionSettingControl, SessionSettingUpdate,
 };
 
-use super::model_selection::{ModelOption, SelectionSummary, selection_summary};
+use super::model_selection::{
+    ModelOption, SelectionSummary, discovered_efforts, selection_summary,
+};
 use super::session_selection::SelectionUpdate;
-use crate::core::{ModelNameScope, RuntimeExecutionState};
 use crate::domain::{ModelRef, PermissionMode, ReasoningConfig};
+use crate::{
+    contracts::{ModelCatalog, ModelCatalogEntry},
+    core::{ModelNameScope, RuntimeExecutionState},
+};
 
 const MODEL_OPTION_PREFIX: &str = "model/";
 const DEFAULT_EFFORT: &str = "_default";
@@ -89,6 +94,46 @@ pub(super) fn render(
         summary.error.is_some(),
         |model| choice(&model.name, &model.label, model.description.clone()),
     )
+}
+
+// ACP only needs settings choices, not the ModelOption catalogue that HTTP
+// also publishes. Project admitted models directly, transferring unique rows.
+fn render_discovered(
+    mode: PermissionMode,
+    active: &ModelRef,
+    reasoning: &ReasoningConfig,
+    catalog: Arc<ModelCatalog>,
+    efforts: &[String],
+) -> Vec<SessionSetting> {
+    let active_name = Some(active.model.as_str());
+    let effort = reasoning.effort.as_deref();
+    let visible = |model: &ModelCatalogEntry| model_visible(&model.id, model.hidden, active_name);
+    match Arc::try_unwrap(catalog) {
+        Ok(catalog) => render_selection(
+            mode,
+            active_name,
+            effort,
+            catalog
+                .models
+                .into_iter()
+                .filter(visible)
+                .map(|model| choice(model.id, model.display_name, model.description)),
+            efforts,
+            false,
+        ),
+        Err(catalog) => render_selection(
+            mode,
+            active_name,
+            effort,
+            catalog
+                .models
+                .iter()
+                .filter(|model| visible(model))
+                .map(|model| choice(&model.id, &model.display_name, model.description.clone())),
+            efforts,
+            false,
+        ),
+    }
 }
 
 // Discovery is transport-specific; the admitted rows and settings are not.
@@ -314,22 +359,49 @@ impl super::AppServerHandle {
         let snapshot = &state.runtime;
         let active = &state.model_ref;
         let catalog = snapshot.registry.interactive_model_catalog().await;
-        let mut summary = selection_summary(
-            snapshot.assembly_plan.config(),
-            active,
-            &state.reasoning,
-            catalog,
-        );
-        summary.project_active_reasoning(&snapshot.registry, active.as_ref(), &mut state.reasoning);
-        let settings = render_catalog(
-            state.permission_mode,
-            active,
-            &state.reasoning,
-            summary.models.into_iter(),
-            &summary.efforts,
-            summary.error.is_some(),
-            |model| choice(model.name, model.label, model.description),
-        );
+        let settings = match (active.as_ref(), catalog) {
+            (Some(active_model), Ok(Some(catalog))) => {
+                let mut projected = SelectionSummary {
+                    models: Vec::new(),
+                    efforts: discovered_efforts(&catalog, active_model),
+                    error: None,
+                };
+                projected.project_active_reasoning(
+                    &snapshot.registry,
+                    Some(active_model),
+                    &mut state.reasoning,
+                );
+                render_discovered(
+                    state.permission_mode,
+                    active_model,
+                    &state.reasoning,
+                    catalog,
+                    &projected.efforts,
+                )
+            }
+            (_, catalog) => {
+                let mut summary = selection_summary(
+                    snapshot.assembly_plan.config(),
+                    active,
+                    &state.reasoning,
+                    catalog,
+                );
+                summary.project_active_reasoning(
+                    &snapshot.registry,
+                    active.as_ref(),
+                    &mut state.reasoning,
+                );
+                render_catalog(
+                    state.permission_mode,
+                    active,
+                    &state.reasoning,
+                    summary.models.into_iter(),
+                    &summary.efforts,
+                    summary.error.is_some(),
+                    |model| choice(model.name, model.label, model.description),
+                )
+            }
+        };
         with_behavior(self, &state, settings).await
     }
 
@@ -587,6 +659,60 @@ mod tests {
         );
         assert_eq!(option_name(&model, "model/local/demo2/level"), None);
         assert_eq!(option_name(&model, "model/local/demo"), None);
+    }
+
+    #[test]
+    fn discovered_choices_match_owned_settings_with_hidden_and_selected_models() {
+        let active = ModelRef::new("route", "active");
+        let mut reasoning = ReasoningConfig::default();
+        reasoning.effort = Some("medium".into());
+        let models = ["other", "active", "hidden", "empty"]
+            .into_iter()
+            .map(|id| ModelCatalogEntry {
+                id: id.into(),
+                display_name: format!("{id} model 🦀"),
+                description: (id != "empty").then(|| "описание".into()),
+                hidden: matches!(id, "active" | "hidden"),
+                reasoning_efforts: vec!["medium".into()],
+                default_reasoning_effort: Some("medium".into()),
+            })
+            .collect::<Vec<_>>();
+        let summary = SelectionSummary {
+            models: models
+                .iter()
+                .map(|model| ModelOption {
+                    provider: "route".into(),
+                    name: model.id.clone(),
+                    label: model.display_name.clone(),
+                    description: model.description.clone(),
+                    hidden: model.hidden,
+                    reasoning_efforts: model.reasoning_efforts.clone(),
+                    default_reasoning_effort: model.default_reasoning_effort.clone(),
+                })
+                .collect(),
+            efforts: vec!["medium".into()],
+            error: None,
+        };
+        let expected = render(
+            PermissionMode::Normal,
+            &Some(active.clone()),
+            &reasoning,
+            &summary,
+        );
+        let catalog = Arc::new(ModelCatalog { models });
+        for input in [catalog.clone(), Arc::new((*catalog).clone())] {
+            let actual = render_discovered(
+                PermissionMode::Normal,
+                &active,
+                &reasoning,
+                input,
+                &summary.efforts,
+            );
+            assert_eq!(
+                serde_json::to_vec(&actual).unwrap(),
+                serde_json::to_vec(&expected).unwrap()
+            );
+        }
     }
 
     #[test]

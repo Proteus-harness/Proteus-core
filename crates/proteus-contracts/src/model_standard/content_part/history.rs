@@ -147,7 +147,12 @@ fn json_escape_bytes(chunk: &[u8]) -> u16 {
         .position(has_json_escape_byte)
         .unwrap_or(words.len())
         * 8;
-    chunk[plain..]
+    scalar_json_escape_bytes(&chunk[plain..])
+}
+
+#[inline]
+fn scalar_json_escape_bytes(chunk: &[u8]) -> u16 {
+    chunk
         .iter()
         .map(|&byte| {
             let short_control = matches!(byte, b'\x08'..=b'\x0A' | b'\x0C'..=b'\x0D');
@@ -155,6 +160,42 @@ fn json_escape_bytes(chunk: &[u8]) -> u16 {
             u16::from(short) + 5 * u16::from(byte < 0x20 && !short_control)
         })
         .sum()
+}
+
+fn shallow_string_content_bytes(text: &str) -> Option<usize> {
+    if text.len() < LARGE_JSON_STRING_BYTES {
+        return json_string_content_bytes(text);
+    }
+    text.as_bytes()
+        .chunks(4_096)
+        .try_fold(text.len(), |length, chunk| {
+            let (words, tail) = chunk.as_chunks::<8>();
+            let first = words
+                .iter()
+                .position(has_json_escape_byte)
+                .unwrap_or(words.len());
+            let remaining = &words[first..];
+            let extras = if remaining
+                .iter()
+                .take(8)
+                .filter(|word| has_json_escape_byte(word))
+                .count()
+                >= 6
+            {
+                // Dense escaped data favors the straight-line count.
+                scalar_json_escape_bytes(&chunk[first * 8..])
+            } else {
+                // A line break does not make the rest of the chunk dense.
+                // Re-admit clean words cheaply, including ordinary Unicode.
+                remaining
+                    .iter()
+                    .filter(|word| has_json_escape_byte(word))
+                    .map(|word| scalar_json_escape_bytes(word))
+                    .sum::<u16>()
+                    + scalar_json_escape_bytes(tail)
+            };
+            length.checked_add(usize::from(extras))
+        })
 }
 
 // Common empty metadata and argument containers have fixed compact JSON sizes.
@@ -176,8 +217,11 @@ fn value_bytes(value: &Value) -> usize {
                     + usize::from(json_escape_bytes(key.as_bytes()))
                     + usize::from(json_escape_bytes(text.as_bytes()))
             } else {
-                json_bytes(value)
+                wide_scalar_object_bytes(fields).unwrap_or_else(|| json_bytes(value))
             }
+        }
+        Value::Object(fields) if fields.len() <= 8 => {
+            wide_scalar_object_bytes(fields).unwrap_or_else(|| json_bytes(value))
         }
         Value::Array(items) if items.is_empty() => b"[]".len(),
         Value::String(text) if text.len() >= LARGE_JSON_STRING_BYTES => {
@@ -187,6 +231,42 @@ fn value_bytes(value: &Value) -> usize {
         }
         _ => json_bytes(value),
     }
+}
+
+// The common large write/patch request has a few scalar fields around
+// its text. Prove the whole shape before touching a large string. Nested
+// values retain the authoritative serializer without a speculative body scan.
+fn wide_scalar_object_bytes(fields: &serde_json::Map<String, Value>) -> Option<usize> {
+    // In regular request envelopes the large content is up front,
+    // usually beside a path. Don't scan the entire ordinary small map
+    // looking for a later optimization opportunity.
+    if !fields
+        .values()
+        .take(2)
+        .any(|field| matches!(field, Value::String(text) if text.len() >= LARGE_JSON_STRING_BYTES))
+    {
+        return None;
+    }
+    for (key, field) in fields {
+        if key.len() > 256 || matches!(field, Value::Array(_) | Value::Object(_)) {
+            return None;
+        }
+    }
+
+    // Match compact serde_json: braces, commas, quoted keys and colons.
+    let punctuation = 2 + fields.len().saturating_sub(1) + fields.len() * 3;
+    fields.iter().try_fold(punctuation, |bytes, (key, field)| {
+        let key_bytes = json_string_content_bytes(key)?;
+        let field_bytes = match field {
+            Value::String(text) => shallow_string_content_bytes(text)?.checked_add(2)?,
+            Value::Null => NULL_JSON_BYTES,
+            Value::Bool(true) => b"true".len(),
+            Value::Bool(false) => b"false".len(),
+            Value::Number(number) => crate::json_size::encoded_len(number).ok()?,
+            _ => return None,
+        };
+        bytes.checked_add(key_bytes)?.checked_add(field_bytes)
+    })
 }
 
 fn tool_content_bytes(item: &ToolContent) -> usize {
@@ -367,6 +447,45 @@ mod exact_size_tests {
                     assert_eq!(
                         value_bytes(&value),
                         serde_json::to_vec(&value).unwrap().len()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_scalar_object_count_preserves_all_compact_json_bytes() {
+        let values = [
+            "",
+            "Réponse\u{2028} 电脑🦀",
+            "line\n\t\r\0\u{0007}\u{0008}\u{000B}\u{000C}\"\\é🦀",
+            "ASCII unchanged words;",
+        ];
+        for escaped in values {
+            for len in [
+                0,
+                63,
+                64,
+                65,
+                LARGE_JSON_STRING_BYTES - 1,
+                LARGE_JSON_STRING_BYTES,
+                LARGE_JSON_STRING_BYTES + 1,
+            ] {
+                let mut text = escaped.repeat(len / escaped.len().max(1));
+                text.extend(std::iter::repeat_n('a', len - text.len()));
+                for value in [
+                    json!({"body":text}),
+                    json!({"\t\"\0clé":text, "t":true, "f":false, "n":null, "num":-0.0, "u":u64::MAX, "i":i64::MIN, "short":"🦀\n"}),
+                    json!({"body":text,"nested":[]}),
+                    json!({"body":text,"nested":{"z":0.125}}),
+                ] {
+                    let want = serde_json::to_vec(&value).unwrap().len();
+                    assert_eq!(value_bytes(&value), want);
+                    let fields = value.as_object().unwrap();
+                    assert_eq!(
+                        wide_scalar_object_bytes(fields),
+                        (len >= LARGE_JSON_STRING_BYTES && !fields.contains_key("nested"))
+                            .then_some(want)
                     );
                 }
             }

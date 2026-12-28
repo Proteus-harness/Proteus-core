@@ -124,7 +124,17 @@ impl Projection {
             } => self.chunk(Answer, message_id, Some(offset), text)?,
             Event::AssistantMessageCompleted {
                 message_id, text, ..
-            } => self.chunk(Answer, message_id, None, text)?,
+            } => {
+                if text.len() >= 32 * 1024
+                    && self
+                        .last_message
+                        .is_some_and(|previous| previous != message_id)
+                {
+                    self.complete_separated_answer(message_id, text)?
+                } else {
+                    self.chunk(Answer, message_id, None, text)?
+                }
+            }
             Event::AssistantReasoningTextDelta {
                 message_id,
                 offset,
@@ -229,6 +239,31 @@ impl Projection {
         let suffix =
             advance(current, offset, text).map_err(|error| chunk_error(&channel, offset, error))?;
         Ok(self.chunk_update(channel, id, suffix))
+    }
+
+    #[inline(never)]
+    fn complete_separated_answer(
+        &mut self,
+        id: MessageId,
+        text: String,
+    ) -> Result<Option<SessionUpdate>> {
+        let current = self.texts.entry(id).or_default();
+        let chunk = complete_chunk(current, text, |suffix| {
+            if suffix.is_empty() {
+                return String::new();
+            }
+            // Build the decorated notification at its final size without an
+            // intermediate copy of the verified suffix.
+            let mut chunk = String::with_capacity(suffix.len() + 2);
+            chunk.push_str("\n\n");
+            chunk.push_str(suffix);
+            chunk
+        })
+        .map_err(|error| chunk_error(&Answer, None, error))?;
+        if !chunk.is_empty() {
+            self.last_message = Some(id);
+        }
+        Ok(message(chunk))
     }
 
     fn chunk_update(
@@ -378,12 +413,7 @@ fn advance(
     text: String,
 ) -> std::result::Result<String, OverlapError> {
     let Some(offset) = offset else {
-        let Some(suffix) = text.strip_prefix(current.as_str()) else {
-            return Err(OverlapError::Conflict);
-        };
-        let suffix = suffix.to_owned();
-        *current = text.into_boxed_str().into_string();
-        return Ok(suffix);
+        return complete_chunk(current, text, str::to_owned);
     };
     let shared = matching_overlap(current, offset, &text)?;
     let suffix = &text[shared..];
@@ -396,8 +426,63 @@ fn advance(
     })
 }
 
+fn complete_chunk(
+    current: &mut String,
+    text: String,
+    output: impl FnOnce(&str) -> String,
+) -> std::result::Result<String, OverlapError> {
+    let Some(suffix) = text.strip_prefix(current.as_str()) else {
+        return Err(OverlapError::Conflict);
+    };
+    let suffix = output(suffix);
+    *current = text.into_boxed_str().into_string();
+    Ok(suffix)
+}
+
 pub(super) fn message(text: String) -> Option<SessionUpdate> {
     (!text.is_empty()).then(|| SessionUpdate::AgentMessageChunk(text_chunk(text)))
+}
+
+#[cfg(test)]
+#[test]
+fn completing_a_separate_answer_decorates_only_the_visible_suffix() {
+    use crate::domain::{new_message_id, new_session_id};
+
+    let previous = new_message_id();
+    let next = new_message_id();
+    let retained = "é界".repeat(16 * 1024);
+    let mut projection = Projection::new(new_session_id());
+    projection.texts.insert(next, retained.clone());
+    projection.last_message = Some(previous);
+
+    assert!(
+        projection
+            .complete_separated_answer(next, retained.clone())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(projection.last_message, Some(previous));
+    assert!(
+        projection
+            .complete_separated_answer(next, "mismatched".repeat(32 * 1024))
+            .is_err()
+    );
+    assert_eq!(projection.texts[&next], retained);
+    assert_eq!(projection.last_message, Some(previous));
+
+    let full = retained + "продолжение";
+    let Some(SessionUpdate::AgentMessageChunk(update)) = projection
+        .complete_separated_answer(next, full.clone())
+        .unwrap()
+    else {
+        panic!("expected assistant text");
+    };
+    let ContentBlock::Text(text) = update.content else {
+        panic!("expected text content");
+    };
+    assert_eq!(text.text, "\n\nпродолжение");
+    assert_eq!(projection.texts[&next], full);
+    assert_eq!(projection.last_message, Some(next));
 }
 
 #[cfg(test)]

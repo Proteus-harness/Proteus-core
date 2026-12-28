@@ -117,28 +117,47 @@ fn parse_matching_numstat(
     let mut counts = HashMap::new();
     let mut records = complete_records(bytes);
     while let Some(record) = records.next() {
-        let Ok(record) = std::str::from_utf8(record) else {
-            continue;
-        };
-        let Some([added, deleted, path]) = super::take_fields(record.splitn(3, '\t')) else {
-            continue;
-        };
-        let path = if path.is_empty() {
-            // A rename: the source and destination follow as separate records.
-            let (Some(_), Some(path)) = (records.next(), records.next()) else {
-                break;
-            };
-            String::from_utf8_lossy(path)
-        } else {
-            Cow::Borrowed(path)
-        };
-        if !include(path.as_ref()) {
-            continue;
+        if let Some((path, fields)) = numstat_record(record, &mut records)
+            && include(path.as_ref())
+        {
+            counts.insert(path, numstat_counts(fields));
         }
-        let lines = added.parse().ok().zip(deleted.parse().ok());
-        counts.insert(path, lines);
     }
     counts
+}
+
+#[inline]
+pub(super) fn numstat_counts([added, deleted]: [&str; 2]) -> LineCounts {
+    added.parse().ok().zip(deleted.parse().ok())
+}
+
+pub(super) fn numstat_records(bytes: &[u8]) -> impl Iterator<Item = (Cow<'_, str>, [&str; 2])> {
+    let mut records = complete_records(bytes);
+    std::iter::from_fn(move || {
+        while let Some(record) = records.next() {
+            if let Some(row) = numstat_record(record, &mut records) {
+                return Some(row);
+            }
+        }
+        None
+    })
+}
+
+#[inline(always)]
+fn numstat_record<'a>(
+    record: &'a [u8],
+    records: &mut impl Iterator<Item = &'a [u8]>,
+) -> Option<(Cow<'a, str>, [&'a str; 2])> {
+    let record = std::str::from_utf8(record).ok()?;
+    let [added, deleted, path] = super::take_fields(record.splitn(3, '\t'))?;
+    let path = if path.is_empty() {
+        // A rename: the source and destination follow as separate records.
+        records.next()?;
+        String::from_utf8_lossy(records.next()?)
+    } else {
+        Cow::Borrowed(path)
+    };
+    Some((path, [added, deleted]))
 }
 
 fn count_untracked(root: &Path, relative: &str, budget: &mut u64) -> LineCounts {

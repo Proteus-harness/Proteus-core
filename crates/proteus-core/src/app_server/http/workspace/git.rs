@@ -181,6 +181,52 @@ impl VisibleFiles {
     pub(super) fn paths(&self) -> impl Iterator<Item = &str> {
         complete_records(&self.bytes).filter_map(|path| std::str::from_utf8(path).ok())
     }
+
+    pub(super) fn lexical_directories(&self, canceled: &impl Fn() -> bool) -> Result<bool> {
+        // Small or mostly flat listings don't build much directory state.
+        if self.bytes.len() < 64 * 1024 {
+            return Ok(false);
+        }
+        // Git can concatenate tracked and untracked runs. A bound at
+        // either edge usually rejects mixed ordering without a full scan.
+        let Some(end) = memchr::memrchr(0, &self.bytes) else {
+            return Ok(false);
+        };
+        let mut next = None;
+        for path in self.bytes[..end]
+            .rsplit(|&byte| byte == 0)
+            .filter(|path| !path.is_empty())
+            .take(16)
+        {
+            if next.is_some_and(|next| path > next) {
+                return Ok(false);
+            }
+            next = Some(path);
+        }
+
+        let mut previous: &[u8] = &[];
+        let mut prior_parent = None;
+        let mut parent_changes = 0;
+        for (index, path) in complete_records(&self.bytes).enumerate() {
+            if index % 256 == 0 {
+                ensure!(!canceled(), "workspace search canceled");
+            }
+            if previous > path {
+                return Ok(false);
+            }
+            if index < 64 {
+                let parent = memchr::memrchr(b'/', path).map(|slash| &path[..slash]);
+                parent_changes += usize::from(parent.is_some() && parent != prior_parent);
+                prior_parent = parent;
+            } else if index == 64 && parent_changes < 16 {
+                return Ok(false);
+            }
+            previous = path;
+        }
+        // Invalid UTF-8 names are still filtered at the original decode boundary.
+        // Discarding them can't change the confirmed order of the remaining rows.
+        Ok(parent_changes >= 16)
+    }
 }
 
 #[cfg(test)]
@@ -196,6 +242,34 @@ mod visible_path_tests {
         assert_eq!(records[1].as_ptr(), raw[6..].as_ptr());
         assert!(complete_records(b"unterminated").next().is_none());
         assert!(complete_records(b"\0\0").next().is_none());
+    }
+
+    #[test]
+    fn lexical_order_is_verified_on_complete_paths_and_cannot_hide_a_late_inversion() {
+        let ranked = |bytes: Vec<u8>| VisibleFiles {
+            bytes,
+            truncated: true,
+        };
+        let mut bytes: Vec<u8> = (0..2_048)
+            .flat_map(|i| format!("section-{i:05}/sub/ordinary-client-file.rs\0").into_bytes())
+            .collect();
+        bytes.extend_from_slice(b"ignored-partial");
+        let mut complete = bytes.clone();
+        complete.truncate(complete.len() - b"ignored-partial".len());
+        let ordered = ranked(bytes);
+        assert!(ordered.lexical_directories(&|| false).unwrap());
+        assert!(ordered.lexical_directories(&|| true).is_err());
+        complete.extend_from_slice(b"section-00000/sub/another-file.rs\0");
+        assert!(!ranked(complete).lexical_directories(&|| false).unwrap());
+        let mut interior = ordered.bytes.clone();
+        let mid =
+            memchr::memchr(0, &interior[interior.len() / 2..]).unwrap() + interior.len() / 2 + 1;
+        interior.splice(mid..mid, b"section-00000/sub/interior.rs\0".iter().copied());
+        assert!(!ranked(interior).lexical_directories(&|| false).unwrap());
+        let flat = (0..3_048)
+            .flat_map(|i| format!("ordinary-client-file-{i:05}.rs\0").into_bytes())
+            .collect();
+        assert!(!ranked(flat).lexical_directories(&|| false).unwrap());
     }
 
     #[test]

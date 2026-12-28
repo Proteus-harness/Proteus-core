@@ -24,16 +24,70 @@ pub(super) struct CompletedMessageProgress {
     response_validation: ModelResponseValidationContext<'static>,
 }
 
-#[derive(Default)]
+const INLINE_ITEM_PARTS: usize = 4;
+
+// Scratch only for uniqueness within one item. Accepted and terminal-prefix
+// identities still use their original retained hash sets.
+enum ItemPartIds {
+    Inline {
+        ids: [PartId; INLINE_ITEM_PARTS],
+        used: usize,
+    },
+    Table(HashSet<PartId>),
+}
+
+impl ItemPartIds {
+    fn new(parts: usize) -> Self {
+        if parts <= INLINE_ITEM_PARTS {
+            Self::Inline {
+                ids: [PartId::nil(); INLINE_ITEM_PARTS],
+                used: 0,
+            }
+        } else {
+            Self::Table(HashSet::new())
+        }
+    }
+
+    fn insert(&mut self, id: PartId) -> bool {
+        match self {
+            Self::Inline { ids, used } => {
+                if ids[..*used].contains(&id) {
+                    return false;
+                }
+                if let Some(slot) = ids.get_mut(*used) {
+                    *slot = id;
+                    *used += 1;
+                } else {
+                    // Do not rely on length metadata to admit or reject an ID.
+                    let mut table = HashSet::with_capacity(INLINE_ITEM_PARTS + 1);
+                    table.extend(ids.iter().copied());
+                    table.insert(id);
+                    *self = Self::Table(table);
+                }
+                true
+            }
+            Self::Table(ids) => ids.insert(id),
+        }
+    }
+
+    fn into_set(self, target: &mut HashSet<PartId>) {
+        match self {
+            Self::Inline { ids, used } => target.extend(ids[..used].iter().copied()),
+            Self::Table(ids) => target.extend(ids),
+        }
+    }
+}
+
 struct CompletedPartIds {
-    parts: HashSet<PartId>,
+    parts: ItemPartIds,
     calls: HashSet<CallId>,
 }
 
 #[derive(Default)]
 struct TerminalSuffix<'a> {
     messages: HashMap<MessageId, &'a CanonicalMessage>,
-    ids: CompletedPartIds,
+    parts: HashSet<PartId>,
+    calls: HashSet<CallId>,
 }
 
 impl CompletedMessageProgress {
@@ -76,7 +130,7 @@ impl CompletedMessageProgress {
             return Ok(false);
         };
         let message = message.into_owned();
-        self.completed_part_ids.extend(ids.parts);
+        ids.parts.into_set(&mut self.completed_part_ids);
         self.call_ids.extend(ids.calls);
         self.positions.insert(message.id, self.messages.len());
         self.messages.push(message);
@@ -127,7 +181,10 @@ impl CompletedMessageProgress {
         // A completed item must be safe to retain as conversation history.
         // Check before accepting it so malformed progress cannot invalidate a
         // later workflow checkpoint containing previously accepted messages.
-        let mut ids = CompletedPartIds::default();
+        let mut ids = CompletedPartIds {
+            parts: ItemPartIds::new(message.parts.len()),
+            calls: HashSet::new(),
+        };
         for part in &message.parts {
             if part.scope != PartScope::Conversation {
                 bail!(
@@ -141,7 +198,7 @@ impl CompletedMessageProgress {
                 .binary_search(&part.part_id.as_u128())
                 .is_ok()
                 || self.completed_part_ids.contains(&part.part_id)
-                || suffix.is_some_and(|suffix| suffix.ids.parts.contains(&part.part_id))
+                || suffix.is_some_and(|suffix| suffix.parts.contains(&part.part_id))
                 || !ids.parts.insert(part.part_id)
             {
                 bail!(
@@ -155,7 +212,7 @@ impl CompletedMessageProgress {
                     .validate_tool_call(call)
                     .map_err(anyhow::Error::msg)?;
                 if self.call_ids.contains(&call.id)
-                    || suffix.is_some_and(|suffix| suffix.ids.calls.contains(&call.id))
+                    || suffix.is_some_and(|suffix| suffix.calls.contains(&call.id))
                     || !ids.calls.insert(call.id.clone())
                 {
                     bail!(
@@ -198,8 +255,8 @@ impl CompletedMessageProgress {
                 );
             };
             suffix.messages.insert(message.id, message);
-            suffix.ids.parts.extend(ids.parts);
-            suffix.ids.calls.extend(ids.calls);
+            ids.parts.into_set(&mut suffix.parts);
+            suffix.calls.extend(ids.calls);
         }
         drop(suffix);
         // Validate the exact accepted messages (not merely equal JSON or paths).
@@ -405,6 +462,64 @@ mod tests {
         let failure = progress.attach_to_failure(invalid_failure);
         assert!(failure.message.contains("contains reused part id"));
         assert_eq!(failure.completed_messages, vec![accepted]);
+    }
+
+    #[test]
+    fn item_scratch_preserves_duplicates_before_and_after_the_inline_cut() {
+        let request = CanonicalModelRequest::new(ModelRef::new("fixture", "model"), vec![]);
+        let prefix = CanonicalMessage::text(MessageRole::Assistant, "accepted");
+        for len in [2, INLINE_ITEM_PARTS, INLINE_ITEM_PARTS + 1, 12] {
+            let mut progress = CompletedMessageProgress::new(&request);
+            assert!(progress.accept(Cow::Borrowed(&prefix)).unwrap());
+            let parts = (0..len)
+                .map(|i| ContentPart::Text {
+                    text: format!("item {i}"),
+                })
+                .collect();
+            let mut row = CanonicalMessage::new(MessageRole::Assistant, parts);
+            let original = row.parts[len - 1].part_id;
+            row.parts[len - 1].part_id = row.parts[0].part_id;
+            assert!(
+                progress
+                    .accept(Cow::Borrowed(&row))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("contains reused part id")
+            );
+            let mut terminal = CanonicalModelResponse::from_messages(
+                vec![prefix.clone(), row.clone()],
+                vec![],
+                FinishReason::Stop,
+            );
+            assert!(
+                progress
+                    .reconcile_response(&mut terminal)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("contains reused part id")
+            );
+            assert_eq!(progress.messages, [prefix.clone()]);
+            assert_eq!(progress.completed_part_ids.len(), 1);
+            row.parts[len - 1].part_id = original;
+            assert!(progress.accept(Cow::Borrowed(&row)).unwrap());
+            assert_eq!(progress.completed_part_ids.len(), len + 1);
+        }
+    }
+
+    #[test]
+    fn inline_growth_retains_every_id_even_without_an_advance_size_hint() {
+        let mut scratch = ItemPartIds::new(0);
+        for i in 0..=INLINE_ITEM_PARTS {
+            let id = PartId::from_u128(i as u128);
+            assert!(scratch.insert(id));
+            assert!(!scratch.insert(id));
+        }
+        let mut accepted = HashSet::new();
+        scratch.into_set(&mut accepted);
+        assert_eq!(accepted.len(), INLINE_ITEM_PARTS + 1);
+        for i in 0..=INLINE_ITEM_PARTS {
+            assert!(accepted.contains(&PartId::from_u128(i as u128)));
+        }
     }
 
     #[test]

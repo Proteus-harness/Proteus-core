@@ -121,14 +121,18 @@ pub(super) fn search_until(
     let listing = super::git::visible_files(&canonical, MAX_LISTING_BYTES)?;
     check_canceled(canceled)?;
     let (entries, truncated) = match listing {
-        Some(listing) => rank_until(
-            root,
-            &terms,
-            || listing.paths(),
-            std::iter::empty,
-            listing.truncated,
-            canceled,
-        )?,
+        Some(listing) => {
+            let lexical = listing.lexical_directories(canceled)?;
+            rank_until(
+                root,
+                &terms,
+                || listing.paths(),
+                std::iter::empty,
+                listing.truncated,
+                lexical,
+                canceled,
+            )?
+        }
         None => {
             let (files, empty_dirs, truncated) = walk_until(&canonical, canceled)?;
             rank_until(
@@ -137,6 +141,7 @@ pub(super) fn search_until(
                 || files.iter().map(String::as_str),
                 || empty_dirs.iter().map(String::as_str),
                 truncated,
+                false,
                 canceled,
             )?
         }
@@ -162,6 +167,7 @@ fn rank<'a>(
         || files.clone(),
         || empty_dirs.clone(),
         truncated,
+        false,
         &|| false,
     )
     .unwrap()
@@ -173,6 +179,7 @@ fn rank_until<'a, F, D>(
     files: impl Fn() -> F,
     empty_dirs: impl Fn() -> D,
     truncated: bool,
+    lexical: bool,
     canceled: &impl Fn() -> bool,
 ) -> Result<(Vec<WorkspaceEntry>, bool)>
 where
@@ -180,7 +187,7 @@ where
     D: Iterator<Item = &'a str>,
 {
     let mut prefix = RankedPrefix::default();
-    score_candidates(terms, files(), empty_dirs(), canceled, |row| {
+    score_candidates(terms, files(), empty_dirs(), lexical, canceled, |row| {
         prefix.push(row)
     })?;
     let (ranked, omitted) = prefix.into_descending();
@@ -195,7 +202,9 @@ where
     drop(entries);
     check_canceled(canceled)?;
     let mut full = Vec::new();
-    score_candidates(terms, files(), empty_dirs(), canceled, |row| full.push(row))?;
+    score_candidates(terms, files(), empty_dirs(), lexical, canceled, |row| {
+        full.push(row)
+    })?;
     let mut heap = BinaryHeap::from(full);
     classify(
         root,
@@ -210,6 +219,7 @@ fn score_candidates<'a>(
     terms: &[String],
     files: impl Iterator<Item = &'a str>,
     empty_dirs: impl Iterator<Item = &'a str>,
+    lexical: bool,
     canceled: &impl Fn() -> bool,
     mut admit: impl FnMut(Ranked<'a>),
 ) -> Result<()> {
@@ -218,6 +228,7 @@ fn score_candidates<'a>(
     let mut directories = HashSet::new();
     let mut ascii_scratch = String::new();
     let mut previous_parent = None;
+    let mut previous_path = "";
     for (index, (path, directory)) in files
         .map(|path| (path, false))
         .chain(empty_dirs.map(|path| (path, true)))
@@ -243,10 +254,18 @@ fn score_candidates<'a>(
             let mut parent_depth = depth;
             while let Some((index, _)) = separators.next() {
                 let prefix = &path[..index];
-                // Every admitted directory already has its ancestor chain
-                // recorded. A known prefix ends discovery, even across
-                // nonconsecutive siblings or different immediate parents.
-                if !directories.insert(prefix) {
+                let seen = if lexical {
+                    // In the verified Git-only order, all paths starting with
+                    // a directory plus '/' are contiguous. Comparing that
+                    // prefix to the previous file is sufficient.
+                    previous_path
+                        .as_bytes()
+                        .starts_with(&path.as_bytes()[..=index])
+                } else {
+                    // The nonlexical listing can revisit a prefix later.
+                    !directories.insert(prefix)
+                };
+                if seen {
                     break;
                 }
                 parent_depth -= 1;
@@ -268,6 +287,7 @@ fn score_candidates<'a>(
             previous_parent = Some((parent, depth));
             depth
         };
+        previous_path = path;
         if (!directory || directories.insert(path))
             && let Some(score) = score(terms, path, name_start, depth, &mut ascii_scratch)
         {
@@ -465,6 +485,9 @@ fn score(
         } else if name_start != 0 && lower.contains(term) {
             // For a top-level candidate the name was already the whole path.
             1000
+        } else if term.len() == 1 {
+            // Both exact substring searches already rejected this one-byte term.
+            return None;
         } else {
             subsequence(term, lower, name_start)?
         };
@@ -475,6 +498,11 @@ fn score(
 /// Scattered match: points for characters that start a segment or fall in
 /// the file name, penalties for gaps.
 fn subsequence(term: &str, path: &str, name_start: usize) -> Option<i64> {
+    // A byte from an ASCII query cannot match inside a multibyte scalar.
+    // Only ASCII separators earn a boundary bonus, even in a Unicode path.
+    if path.len() >= 24 && term.is_ascii() {
+        return ascii_subsequence(term.as_bytes(), path.as_bytes(), name_start);
+    }
     let mut score = 0;
     let mut chars = path.char_indices();
     let mut previous: Option<char> = None;
@@ -505,9 +533,50 @@ fn subsequence(term: &str, path: &str, name_start: usize) -> Option<i64> {
     Some(score)
 }
 
+fn ascii_subsequence(term: &[u8], path: &[u8], name_start: usize) -> Option<i64> {
+    let mut score = 0;
+    let mut next = 0;
+    for &wanted in term {
+        let index = next + memchr::memchr(wanted, path.get(next..)?)?;
+        if index == 0 || matches!(path[index - 1], b'/' | b'_' | b'-' | b'.' | b' ') {
+            score += 30;
+        }
+        if index >= name_start {
+            score += 10;
+        }
+        if next != 0 {
+            score += if index == next { 15 } else { -3 };
+        }
+        next = index + 1;
+    }
+    Some(score)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ascii_scatter_keeps_separator_bonuses_and_unicode_path_offsets() {
+        let path = "modules/very-long-目录/éa_b-c.rs";
+        let name_start = path.rfind('/').unwrap() + 1;
+        assert_eq!(subsequence("abc", path, name_start), Some(84));
+        assert_eq!(subsequence("éac", path, name_start), Some(102));
+        assert_eq!(subsequence("abcd", path, name_start), None);
+        assert_eq!(score(&terms("z"), path), None);
+        assert_eq!(score(&terms("a"), path), Some(1998));
+
+        // Kelvin sign folds to one byte. The basename offset needs to be
+        // recomputed before the scattered ASCII match on the 25-byte path.
+        let folded = format!("{}K/a_b-c", "x".repeat(18));
+        assert_eq!(score(&terms("abc"), &folded), Some(113));
+
+        for len in [23, 24, 25] {
+            let path = format!("{}/a_b-c.rs", "x".repeat(len - 9));
+            assert_eq!(path.len(), len);
+            assert_eq!(subsequence("abc", &path, len - 8), Some(114));
+        }
+    }
 
     fn score(terms: &[String], path: &str) -> Option<i64> {
         super::score(
@@ -517,6 +586,40 @@ mod tests {
             path.matches('/').count() as i64,
             &mut String::new(),
         )
+    }
+
+    #[test]
+    fn lexical_git_directory_admission_matches_the_full_set_in_path_order() {
+        let mut paths = [
+            "Alpha/界.rs",
+            "alpha",
+            "alpha-plain/file",
+            "alpha/beta",
+            "alpha/beta/child",
+            "alpha/beta/child/résumé document",
+            "alpha/beta/child/résumé document",
+            "alpha/beta/δ example",
+            "alpha/gamma/tokens",
+            "α::test/🦀.rs",
+        ];
+        paths.sort_unstable();
+        for query in ["alpha", "a b", "界", "α", "a", "🦀", "absent"] {
+            let terms = terms(query);
+            let collect = |lexical| {
+                let mut scores = Vec::new();
+                score_candidates(
+                    &terms,
+                    paths.into_iter(),
+                    std::iter::empty(),
+                    lexical,
+                    &|| false,
+                    |score| scores.push(score),
+                )
+                .unwrap();
+                scores
+            };
+            assert_eq!(collect(false), collect(true), "{query}");
+        }
     }
 
     #[test]
@@ -533,6 +636,7 @@ mod tests {
                 &query,
                 paths().map(|n| names[n].as_str()),
                 std::iter::empty(),
+                false,
                 &|| false,
                 |row| {
                     baseline.push(row);
@@ -589,6 +693,7 @@ mod tests {
                 paths.iter().map(String::as_str)
             },
             std::iter::empty,
+            false,
             false,
             &|| scans.get() == 2,
         );

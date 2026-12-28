@@ -1,6 +1,7 @@
 //! One commit of the history: metadata, changed files and its patch.
 use std::{
     borrow::Cow,
+    collections::HashMap,
     path::{Component, Path, PathBuf},
 };
 
@@ -15,7 +16,7 @@ use super::{
     empty_tree,
     history::{DETAIL_COMMIT_FORMAT, DETAIL_WITH_PARENTS_FORMAT, parse_commit_time},
     prefix,
-    stats::visible_numstat,
+    stats::{numstat_counts, numstat_records, visible_numstat},
 };
 
 #[derive(Serialize)]
@@ -309,7 +310,7 @@ fn files(top: &Path, base: &str, hash: &str) -> Result<(Vec<CommitFile>, bool)> 
             combined_records(&output.bytes, output.truncated)
     {
         if let Some(start) = numstat_start.filter(|_| !output.truncated) {
-            add_line_counts(&mut files, &output.bytes[start..], truncated);
+            add_combined_line_counts(&mut files, &output.bytes[start..], truncated);
         } else {
             // The status projection survived the cap, but line counts have
             // their own budget. Read only that section again.
@@ -425,6 +426,48 @@ fn commit_file(code: &[u8], original: Option<&[u8]>, path: &[u8]) -> CommitFile 
     }
 }
 
+fn add_combined_line_counts(files: &mut [CommitFile], bytes: &[u8], truncated: bool) {
+    // Git normally emits both sections in the same order. Require unique
+    // display names before applying any counts positionally; lossy or
+    // reordered names can require the original keyed join.
+    if truncated || files.len() < 64 || !files.windows(2).all(|pair| pair[0].path < pair[1].path) {
+        add_line_counts(files, bytes, truncated);
+        return;
+    }
+
+    let mut records = numstat_records(bytes);
+    let mut unmatched = None;
+    for file in files.iter_mut() {
+        let Some((path, fields)) = records.next() else {
+            return;
+        };
+        if path != file.path.as_str() {
+            unmatched = Some((path, fields));
+            break;
+        }
+        if let Some((added, deleted)) = numstat_counts(fields) {
+            file.added = Some(added);
+            file.deleted = Some(deleted);
+        }
+    }
+
+    let Some(first) = unmatched.or_else(|| records.next()) else {
+        return;
+    };
+    // A later duplicate takes precedence, even a binary count. Only the
+    // remaining records need indexing: earlier paths matched uniquely.
+    let remaining: HashMap<_, _> = std::iter::once(first)
+        .chain(records)
+        .map(|(path, fields)| (path, numstat_counts(fields)))
+        .collect();
+    for file in files {
+        if let Some(lines) = remaining.get(file.path.as_str()) {
+            file.added = lines.map(|(added, _)| added);
+            file.deleted = lines.map(|(_, deleted)| deleted);
+        }
+    }
+}
+
 fn add_line_counts(files: &mut [CommitFile], bytes: &[u8], truncated: bool) {
     let counts = visible_numstat(
         bytes,
@@ -523,6 +566,54 @@ mod commit_parent_tests {
         );
         let binary = output.0.iter().find(|file| file.path == "binary").unwrap();
         assert_eq!((binary.added, binary.deleted), (None, None));
+    }
+
+    #[test]
+    fn aligned_counts_keep_keyed_join_precedence_on_partial_and_duplicate_rows() {
+        fn files() -> Vec<CommitFile> {
+            (0..96)
+                .map(|n| commit_file(b"M", None, format!("path-{n:04}").as_bytes()))
+                .collect()
+        }
+        fn compare(bytes: &[u8], duplicate: bool, reordered: bool, truncated: bool) {
+            let mut keyed = files();
+            if duplicate {
+                keyed[63].path = keyed[62].path.clone();
+            }
+            if reordered {
+                keyed.swap(81, 82);
+            }
+            let mut aligned = files();
+            for (file, expected) in aligned.iter_mut().zip(&keyed) {
+                file.path.clone_from(&expected.path);
+            }
+            add_line_counts(&mut keyed, bytes, truncated);
+            add_combined_line_counts(&mut aligned, bytes, truncated);
+            assert_eq!(
+                serde_json::to_vec(&aligned).unwrap(),
+                serde_json::to_vec(&keyed).unwrap(),
+            );
+        }
+        let records: Vec<_> = (0..96).map(|n| format!("{n}\t1\tpath-{n:04}\0")).collect();
+        for mismatch in [0, 1, 63, 64, 81, 95] {
+            let mut raw = String::new();
+            for (n, record) in records.iter().enumerate() {
+                if n == mismatch {
+                    raw.push_str("5\t6\twrong\0");
+                }
+                raw.push_str(record);
+            }
+            raw.push_str("-\t-\tpath-0000\0");
+            raw.push_str("3\t9\t\0old\0path-0081\0");
+            raw.push_str("4\t8\tpath-0080");
+            compare(raw.as_bytes(), false, false, false);
+            compare(raw.as_bytes(), true, false, false);
+            compare(raw.as_bytes(), false, true, false);
+            compare(raw.as_bytes(), false, false, true);
+        }
+        for count in 0..=records.len() {
+            compare(records[..count].concat().as_bytes(), false, false, false);
+        }
     }
 
     #[test]

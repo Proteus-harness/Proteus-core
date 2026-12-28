@@ -24,7 +24,7 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
         writeln!(out, "    {def}").expect("writing to String cannot fail");
     }
 
-    let config_id = node_id(&mut ids, NodeKey::Config);
+    let config_id = node_id(&mut ids, NodeKey::Config, 0);
     writeln!(
         out,
         "    {config_id}([\"{}\"])",
@@ -46,12 +46,22 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
         } else {
             "missing"
         };
-        classes.push((write_slot(&mut out, &mut ids, slot), class));
+        classes.push((write_slot(&mut out, &mut ids, slot, 0), class));
     }
     out.push_str("    end\n");
     classes.push((MermaidId::Static("sg_pipeline"), "zone"));
 
     let tools = &snapshot.tools;
+    // Built snapshots order tools by name and do not render their
+    // registration edges. If no rendered edge addresses a tool, unique
+    // names can still get the same IDs without occupying the lookup map.
+    let direct_tool_ids = tools.len() >= 64
+        && !snapshot.edges.iter().rev().any(|edge| {
+            matches!(edge.kind.as_str(), "runtime" | "uses")
+                && (edge.from.starts_with("tool:") || edge.to.starts_with("tool:"))
+        })
+        && tools.is_sorted_by(|left, right| left.name < right.name);
+    let mut unindexed_tools = 0;
     let registered = tools.iter().filter(|tool| tool.registered).count();
     for (zone, in_registry, count) in [
         ("sg_registry", true, registered),
@@ -71,7 +81,12 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
             out.push_str("    subgraph sg_disabled[\"Provided · не в registry\"]\n");
         }
         for tool in tools.iter().filter(|tool| tool.registered == in_registry) {
-            let id = node_id(&mut ids, NodeKey::Tool(&tool.name));
+            let id = if direct_tool_ids {
+                unindexed_tools += 1;
+                MermaidId::Number(ids.len() + unindexed_tools)
+            } else {
+                node_id(&mut ids, NodeKey::Tool(&tool.name), 0)
+            };
             let label = quoted_node_label([&tool.name]);
             writeln!(out, "        {id}[\"{label}\"]").expect("writing to String cannot fail");
             let class = if in_registry && tool.enabled {
@@ -89,7 +104,10 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
     if backends.peek().is_some() {
         out.push_str("    subgraph sg_backends[\"Backends / post-turn\"]\n");
         for slot in backends {
-            classes.push((write_slot(&mut out, &mut ids, slot), "backend"));
+            classes.push((
+                write_slot(&mut out, &mut ids, slot, unindexed_tools),
+                "backend",
+            ));
         }
         out.push_str("    end\n");
         classes.push((MermaidId::Static("sg_backends"), "zone"));
@@ -120,8 +138,13 @@ pub fn render_topology_mermaid(snapshot: &TopologySnapshot) -> String {
     out
 }
 
-fn write_slot<'a>(out: &mut String, ids: &mut NodeIds<'a>, slot: &'a SlotTopology) -> MermaidId {
-    let id = node_id(ids, NodeKey::Slot(&slot.id));
+fn write_slot<'a>(
+    out: &mut String,
+    ids: &mut NodeIds<'a>,
+    slot: &'a SlotTopology,
+    unindexed_tools: usize,
+) -> MermaidId {
+    let id = node_id(ids, NodeKey::Slot(&slot.id), unindexed_tools);
     let active = slot.active_module.as_deref().unwrap_or("missing");
     let label = quoted_node_label([&slot.id, "<br/>", active]);
     writeln!(out, "        {id}[\"{label}\"]").expect("writing to String cannot fail");
@@ -234,8 +257,10 @@ enum NodeKey<'a> {
 
 type NodeIds<'a> = BTreeMap<NodeKey<'a>, MermaidId>;
 
-fn node_id<'a>(ids: &mut NodeIds<'a>, key: NodeKey<'a>) -> MermaidId {
-    let next = ids.len() + 1;
+fn node_id<'a>(ids: &mut NodeIds<'a>, key: NodeKey<'a>, unindexed_tools: usize) -> MermaidId {
+    // Earlier displayed tools still consume their usual number, even
+    // though no edge lookup needs to retain their names.
+    let next = ids.len() + unindexed_tools + 1;
     *ids.entry(key).or_insert(MermaidId::Number(next))
 }
 
@@ -306,6 +331,47 @@ mod tests {
                 r#"    n2 -->|Раз \"два\" \\ три| n1"#,
             ]
         );
+    }
+
+    #[test]
+    fn unreferenced_ordered_tool_ids_match_the_lookup_with_later_backends() {
+        use crate::core::{ToolTopology, TopologyEdge};
+
+        for registered in [0, 32, 64] {
+            let mut snapshot = TopologySnapshot {
+                tools: (0..64)
+                    .map(|index| ToolTopology {
+                        name: format!(r#"tool_{index:03}:"界"#),
+                        enabled: index % 3 == 0,
+                        registered: index < registered,
+                        ..Default::default()
+                    })
+                    .collect(),
+                slots: [
+                    ("workflow", "pipeline", 0),
+                    ("storage", "backend", 1),
+                    ("workflow", "backend", 2),
+                ]
+                .map(|(id, category, order)| SlotTopology {
+                    id: id.into(),
+                    category: category.into(),
+                    order,
+                    ..Default::default()
+                })
+                .to_vec(),
+                ..Default::default()
+            };
+            let direct = render_topology_mermaid(&snapshot);
+            snapshot.edges.push(TopologyEdge {
+                from: "slot:storage".into(),
+                to: "tool:no-such-tool".into(),
+                kind: "uses".into(),
+                label: None,
+            });
+            // An unresolvable rendered edge forces the map, but cannot
+            // contribute an extra output line.
+            assert_eq!(render_topology_mermaid(&snapshot), direct);
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@ use serde::{Serialize, Serializer, ser::SerializeSeq};
 
 use super::{
     command::run,
-    history::{LOG_COMMIT_FORMAT, encode_window, parse_commit_time},
+    history::{LOG_COMMIT_FORMAT, encode_log_window, encode_window, parse_commit_time},
     worktree_head,
 };
 
@@ -93,25 +93,27 @@ fn encode_log(
         bytes.truncate(end);
     }
     let text = super::compact_display_text(bytes);
-    let (mut body, more) = encode_window(
-        (br#"{"head":"#, br#","entries":"#),
-        head,
-        log_records(&text),
-        limit,
-        truncated,
-        |[hash, short, parents, author, email, time, refs, summary]| {
-            Ok(LogEntry {
-                hash,
-                short,
-                parents,
-                summary,
-                author,
-                email,
-                time: parse_commit_time(time).context("invalid Git commit time")?,
-                refs,
-            })
-        },
-    )?;
+    let keys = (br#"{"head":"#.as_slice(), br#","entries":"#.as_slice());
+    fn parse(
+        [hash, short, parents, author, email, time, refs, summary]: [&str; FIELDS],
+    ) -> Result<LogEntry<'_>> {
+        Ok(LogEntry {
+            hash,
+            short,
+            parents,
+            summary,
+            author,
+            email,
+            time: parse_commit_time(time).context("invalid Git commit time")?,
+            refs,
+        })
+    }
+    let rows = log_records(&text);
+    let (mut body, more) = if crate::json_wire::JsonWireBuffer::may_help_with_text(&text) {
+        encode_log_window(keys, head, rows, limit, truncated, parse)?
+    } else {
+        encode_window(keys, head, rows, limit, truncated, parse)?
+    };
     let footer = if more {
         br#","has_more":true}"#.as_slice()
     } else {
@@ -170,6 +172,26 @@ fn head() -> Ref<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_plain_subject_keeps_small_slack_through_older_commits() {
+        let wide = "wide subject 🧪 ".repeat(65_536);
+        let head = format!("wide\0wide\0\0author\0a@b\x001\0\0{wide}\0");
+        let older = "old\0old\0\0author\0a@b\x000\0\0one ordinary subject\0";
+        let body = encode_log(
+            Some("wide"),
+            (head + &older.repeat(72)).into_bytes(),
+            100,
+            false,
+        )
+        .unwrap();
+        let wire: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(wire["entries"][0]["summary"], wide);
+        assert_eq!(wire["entries"].as_array().unwrap().len(), 73);
+        assert_eq!(wire["has_more"], false);
+        let buffer = body.try_into_mut().unwrap();
+        assert!(buffer.capacity() - buffer.len() <= 32 * 1024);
+    }
 
     #[test]
     fn capped_log_only_emits_terminated_rows_including_empty_subjects() {

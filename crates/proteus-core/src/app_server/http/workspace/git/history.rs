@@ -1,8 +1,10 @@
-use std::{num::ParseIntError, path::Path};
+use std::{io::Write as _, num::ParseIntError, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use serde::{Serialize, Serializer, ser::SerializeSeq};
+
+use crate::json_wire::JsonWireBuffer;
 
 use super::{super::MAX_ENTRIES, command::run, has_head, repository};
 
@@ -154,6 +156,17 @@ fn encode_branches(current: Option<&str>, truncated: bool, mut bytes: Vec<u8>) -
     Ok(body.into())
 }
 
+macro_rules! encode_rows {
+    ($body:ident, $rows:ident, $limit:ident, $parse:ident) => {{
+        let mut encoder = serde_json::Serializer::new(&mut $body);
+        let mut encoded = encoder.serialize_seq(None)?;
+        for row in $rows.by_ref().take($limit) {
+            encoded.serialize_element(&$parse(row)?)?;
+        }
+        encoded.end()?;
+    }};
+}
+
 /// Encode only complete accepted rows; inspect at most one sentinel row,
 /// without parsing it, to report whether the bounded display is incomplete.
 pub(super) fn encode_window<Item, Row: Serialize>(
@@ -168,13 +181,27 @@ pub(super) fn encode_window<Item, Row: Serialize>(
     body.extend_from_slice(header);
     serde_json::to_writer(&mut body, &selected)?;
     body.extend_from_slice(rows_key);
-    let mut encoder = serde_json::Serializer::new(&mut body);
-    let mut encoded = encoder.serialize_seq(None)?;
-    for row in rows.by_ref().take(limit) {
-        encoded.serialize_element(&parse(row)?)?;
-    }
-    encoded.end()?;
+    encode_rows!(body, rows, limit, parse);
     Ok((body, truncated || rows.next().is_some()))
+}
+
+#[inline(never)]
+pub(super) fn encode_log_window<Item, Row: Serialize>(
+    (header, rows_key): (&[u8], &[u8]),
+    selected: Option<&str>,
+    mut rows: impl Iterator<Item = Item>,
+    limit: usize,
+    truncated: bool,
+    mut parse: impl FnMut(Item) -> Result<Row>,
+) -> Result<(Vec<u8>, bool)> {
+    // A wide commit subject is often followed by ordinary older rows. Leave
+    // room for that tail rather than just the shared writer's delimiters.
+    let mut body = JsonWireBuffer::<{ 32 * 1024 }>::with_dominant_suffix_reserve();
+    body.write_all(header)?;
+    serde_json::to_writer(&mut body, &selected)?;
+    body.write_all(rows_key)?;
+    encode_rows!(body, rows, limit, parse);
+    Ok((body.into_vec(), truncated || rows.next().is_some()))
 }
 
 #[cfg(test)]

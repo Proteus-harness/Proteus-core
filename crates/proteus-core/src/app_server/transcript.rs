@@ -340,6 +340,31 @@ impl<'a> PendingText<'a> {
         if self.earlier.is_empty() {
             return Some(last.into_owned());
         }
+        // The archive projection can donate a leading, privately owned body.
+        // Grow that body rather than holding it beside another complete copy.
+        // Bound the sizing probe as well as the appended bytes.
+        if self.earlier.len() <= 32
+            && let Cow::Owned(first) = &self.earlier[0]
+            && first.len() >= 64 * 1024
+            && first.capacity() == first.len()
+            && let Some(extra) = last.len().checked_add(1).and_then(|tail| {
+                self.earlier[1..].iter().try_fold(tail, |len, part| {
+                    len.checked_add(part.len())?.checked_add(1)
+                })
+            })
+            && extra <= (first.len() / 4).min(32 * 1024)
+        {
+            let Cow::Owned(mut text) = std::mem::take(&mut self.earlier[0]) else {
+                unreachable!("matched the owned prefix above");
+            };
+            text.reserve_exact(extra);
+            for part in self.earlier[1..].iter().chain(std::iter::once(&last)) {
+                text.push('\n');
+                text.push_str(part);
+            }
+            self.earlier.clear();
+            return Some(text);
+        }
         self.earlier.push(last);
         let text = self.earlier.join("\n");
         self.earlier.clear();
@@ -569,6 +594,38 @@ mod tests {
         assert_eq!(tool.result.as_deref(), Some(body.as_str()));
         assert!(history[0].parts.is_cold());
         assert!(history[3].parts.is_cold());
+    }
+
+    #[test]
+    fn joined_donated_text_matches_borrowed_segment_bytes_and_capacity() {
+        let values = [
+            ("x".repeat(65_536), "  é🦀\n tail  ".into(), 0, false),
+            ("x".repeat(65_537), String::new(), 0, false),
+            ("x".repeat(65_535), "tail".into(), 0, false),
+            ("x".repeat(130_000), "tail".into(), 250_000, false),
+            ("x".repeat(65_536), "z".repeat(24_000), 0, false),
+            ("x".repeat(65_536), "tail".into(), 0, true),
+        ];
+        for (prefix, tail, slack, prefix_borrowed) in values {
+            let next = Cow::Borrowed("  Ø\t");
+            let mut parts = PendingText::default();
+            if prefix_borrowed {
+                parts.push(Cow::Borrowed(&prefix));
+            } else {
+                let mut owned = String::with_capacity(prefix.len() + slack);
+                owned.push_str(&prefix);
+                parts.push(Cow::Owned(owned));
+            }
+            parts.push(next);
+            parts.push(Cow::Borrowed(&tail));
+            let expected = [prefix.as_str(), "  Ø\t", tail.as_str()].join("\n");
+            let actual = parts.take_joined().unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(actual.capacity(), expected.capacity());
+            assert!(parts.take_joined().is_none());
+            parts.push(Cow::Borrowed("after tool"));
+            assert_eq!(parts.take_joined().as_deref(), Some("after tool"));
+        }
     }
 
     #[test]

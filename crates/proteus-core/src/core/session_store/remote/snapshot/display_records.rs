@@ -283,15 +283,16 @@ impl DisplayRecordWriter {
             self.last_line_bytes = before - self.remaining;
             self.saw_large_line |= self.last_line_bytes > MAX_RETAINED_FINAL_SCAN_BYTES as u64;
             if let Some(stage) = &mut self.causal_stage {
-                // Never inspect compact-only properties for ordinary small
-                // or multi-record stages. This flag only permits trying the
-                // actual first line in the narrower reader.
-                let hint =
-                    if single_record_reserve(self.count, MAX_STAGING_BYTES - self.remaining) != 0 {
-                        stage.note::<true>(record)
-                    } else {
-                        stage.note::<false>(record)
-                    };
+                // A single medium-size text Append can skip the canonical
+                // record owner during rendering too. Do not tie this
+                // decoder choice to the large-line allocation hint.
+                let hint = if self.count == 1
+                    && MAX_STAGING_BYTES - self.remaining <= MAX_LARGE_STAGE_HINT_BYTES
+                {
+                    stage.note::<true>(record)
+                } else {
+                    stage.note::<false>(record)
+                };
                 self.compact_text = hint.unwrap_or(false);
                 if hint.is_none() {
                     self.causal_stage = None;
@@ -339,7 +340,11 @@ impl DisplayRecordWriter {
             causal_roots,
             prefix_witness: None,
             tool_result_witnesses: Vec::new(),
-            compact_text: self.compact_text,
+            compact_text_bytes: if self.count == 1 && self.compact_text {
+                written as usize
+            } else {
+                0
+            },
         })
     }
 }
@@ -369,7 +374,7 @@ pub(crate) struct DisplayRecords {
     causal_roots: Option<RootBindings>,
     prefix_witness: Option<PrefixWitness>,
     tool_result_witnesses: Vec<ToolResultWitness>,
-    compact_text: bool,
+    compact_text_bytes: usize,
 }
 
 // Private to this staged file, and consumed by its next prefix scan.
@@ -500,18 +505,24 @@ impl DisplayRecords {
             return Ok(());
         }
         let expected_bytes = self.single_record_reserve;
-        if self.count != 1 || expected_bytes == 0 {
+        let compact_text_bytes = self.compact_text_bytes;
+        if self.count != 1 || (expected_bytes == 0 && compact_text_bytes == 0) {
             return self.scan(|record| consume(StagedRenderRecord::Journal(record)));
         }
 
-        let compact_text = self.compact_text;
         let mut witness = None;
         self.scan_lines(|line, release, index| {
-            if compact_text
+            if compact_text_bytes != 0
                 && index == 0
-                && line.len() == expected_bytes
+                && line.len() == compact_text_bytes
                 && let Some(append) = StagedTextAppend::decode(line)
             {
+                if expected_bytes == 0 {
+                    // Change only the renderer's owner below the large-line
+                    // threshold. Its independent prefix scan stays unchanged.
+                    release_scan_line(line, release);
+                    return consume(StagedRenderRecord::Text(append));
+                }
                 let sha256 = ring::digest::digest(&ring::digest::SHA256, line);
                 release_scan_line(line, release);
                 let prefix =
@@ -852,6 +863,57 @@ mod tests {
             let sha = ring::digest::digest(&ring::digest::SHA256, &line);
             assert!(!matches_prefix_bytes(&mut line.as_slice(), size, &sha, true).unwrap());
             assert!(matches_prefix_bytes(&mut line.as_slice(), size, &sha, false).unwrap());
+        }
+    }
+
+    #[test]
+    fn medium_plain_append_uses_narrow_renderer_and_keeps_independent_prefix_scan() {
+        let mut record = large_text_append();
+        let JournalEntry::HistoryMutated(mutation) = &mut record.entry else {
+            unreachable!()
+        };
+        for row in &mut mutation.messages {
+            let ContentPart::Text { text } = &mut row.parts[0].payload else {
+                unreachable!()
+            };
+            *text = "cold line with é🦀\n".into();
+        }
+        let expected = mutation.messages.len();
+        let first = mutation.messages[0].parts[0].part_id;
+        let last = mutation.messages.last().unwrap().parts[0].part_id;
+
+        for rich in [false, true] {
+            if rich {
+                let JournalEntry::HistoryMutated(mutation) = &mut record.entry else {
+                    unreachable!()
+                };
+                mutation.messages.last_mut().unwrap().name = Some("named".into());
+            }
+            let (mut staged, roots) = DisplayRecords::stage_for_test(std::slice::from_ref(&record));
+            assert!(roots.is_some());
+            assert_eq!(staged.single_record_reserve, 0);
+            staged
+                .scan_capturing_prefix(|projected| {
+                    match projected {
+                        StagedRenderRecord::Text(append) => {
+                            assert!(!rich);
+                            assert_eq!(append.into_rows().len(), expected);
+                        }
+                        StagedRenderRecord::Journal(decoded) => {
+                            assert!(rich);
+                            assert_eq!(
+                                serde_json::to_vec(&decoded).unwrap(),
+                                serde_json::to_vec(&record).unwrap(),
+                            );
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert!(staged.prefix_witness.is_none());
+            let prefix = staged.scan_prefix().unwrap();
+            assert!(prefix.has_explicit_part(&first));
+            assert!(prefix.has_explicit_part(&last));
         }
     }
 

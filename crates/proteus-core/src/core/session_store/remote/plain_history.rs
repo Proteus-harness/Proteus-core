@@ -146,6 +146,31 @@ impl PlainHistoryMessage {
         }
     }
 
+    /// Startup publication owns this canonical row. Give the value its wide
+    /// text buffer when no display row still shares it. Keep the ordinary
+    /// Serde path for small strings, slack or a genuinely shared body.
+    pub(super) fn into_cache_value(mut self) -> Option<serde_json::Value> {
+        const MIN_MOVED_BYTES: usize = 128 * 1024;
+        let Payload::Text { text } = &mut self.parts[0].payload;
+        let eligible =
+            |text: &String| text.len() >= MIN_MOVED_BYTES && text.len() == text.capacity();
+        let donor = match text {
+            TextBody::Owned(text) if eligible(text) => Some(text),
+            TextBody::Shared(text) if eligible(text) => Arc::get_mut(text),
+            _ => None,
+        };
+        let Some(donor) = donor else {
+            return serde_json::to_value(self).ok();
+        };
+
+        let text = std::mem::take(donor);
+        let mut value = serde_json::to_value(self).ok()?;
+        let part = value.get_mut("parts")?.as_array_mut()?.first_mut()?;
+        *part.get_mut("payload")?.get_mut("Text")?.get_mut("text")? =
+            serde_json::Value::String(text);
+        Some(value)
+    }
+
     pub(super) fn identities(&self) -> (MessageId, PartId) {
         (self.id, self.parts[0].part_id)
     }
@@ -289,6 +314,56 @@ mod tests {
         assert_eq!(serde_json::to_vec(&foreground).unwrap(), expected);
         drop(history);
         assert_eq!(display.into_full().text.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn owned_cache_row_transfers_only_a_tight_wide_unshared_text() {
+        use crate::core::CompactTextRow;
+        for (length, slack, share, should_move) in [
+            (131_072, 0, 0, true),
+            (131_073, 0, 1, true),
+            (131_073, 0, 2, false),
+            (131_073, 260_000, 0, false),
+            (131_071, 0, 0, false),
+        ] {
+            let prefix = "é🦀\t\\\"\n\r\0";
+            let mut content = String::with_capacity(length + slack);
+            for _ in 0..length / prefix.len() {
+                content.push_str(prefix);
+            }
+            content.extend(std::iter::repeat_n('a', length % prefix.len()));
+            let mut donor = CanonicalMessage::text(MessageRole::Assistant, content)
+                .with_phase(MessagePhase::FinalAnswer);
+            let mut row = PlainHistoryMessage::take_from(&mut donor);
+            let display = if share == 0 {
+                None
+            } else {
+                let mut display = CompactTextRow {
+                    message_id: donor.id,
+                    role: donor.role,
+                    timestamp_ms: 912,
+                    phase: donor.phase,
+                    text: row.role_and_text().1.to_owned().into(),
+                };
+                row.share_matching_text(&mut display);
+                (share == 2).then_some(display)
+            };
+            let expected = serde_json::to_value(&row).unwrap();
+            let ptr = row.role_and_text().1.as_ptr();
+            let result = row.into_cache_value().unwrap();
+            assert_eq!(
+                serde_json::to_vec(&result).unwrap(),
+                serde_json::to_vec(&expected).unwrap()
+            );
+            let saved = result["parts"][0]["payload"]["Text"]["text"]
+                .as_str()
+                .unwrap();
+            assert_eq!(saved.as_ptr() == ptr, should_move);
+            if let Some(display) = display {
+                assert_eq!(display.text.as_str(), saved);
+                assert_eq!(display.text.as_str().as_ptr(), ptr);
+            }
+        }
     }
 
     #[test]
